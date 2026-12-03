@@ -22,8 +22,9 @@ write concern · 11 errors · 12 events and observability · 13 testing · 14 co
    (`User.age > 3`). Type checkers catch `User(age="3")` and `User.age > "3"`.
 2. **Values stay values.** A value never becomes an operator, a field path or an expression,
    whatever its type or content ([section 4.2](#42-values-stay-values)).
-3. **Writes mean what they say.** `create()` never overwrites, `save()` writes your changes and
-   checks the version, `put()` replaces, and `update()` is atomic without a read.
+3. **Writes mean what they say.** `create()` and `save()` never overwrite another document,
+   `save()` writes your changes and checks the version, only `put()` replaces, and `update()` is
+   atomic without a read.
 4. **Models hold no client.** One model works with several clusters, databases and test stores.
    Instances remember the repository that read or wrote them.
 5. **Reads are fast.** Rust turns raw BSON batches into model instances. Each model plans its
@@ -73,7 +74,10 @@ class User(bsonic.Model, collection="users"):
     age: Attr[int | None] = field(default=None, ge=0)
     address: Attr[Address | None] = field(default=None)
     tags: Attr[list[str]] = field(default_factory=list)
-    visits: Attr[int] = field(default=0)
+    roles: Attr[set[str]] = field(default_factory=set)
+    active: Attr[bool] = field(default=True)
+    visits: Attr[int] = field(default=0, ge=0)
+    last_seen: Attr[datetime | None] = field(default=None)
     created_at: Attr[datetime] = bsonic.created_at()
     updated_at: Attr[datetime] = bsonic.updated_at()
     version: Attr[str] = bsonic.version()
@@ -102,6 +106,8 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+Later sections use these models, and those they declare.
 
 ## 3. Models
 
@@ -133,14 +139,18 @@ class Account(bsonic.Model, collection="accounts"):
     labels: Attr[dict[str, str]] = field(default_factory=dict)
     legacy_name: Attr[str | None] = field(default=None, stored_name="name")
     country: Attr[str] = field(default="SE", immutable=True)
+    version: Attr[str] = bsonic.version()
 ```
 
 `field()` takes dynamoxy's options: `default`, `default_factory`, `unique`, `min_length`,
 `max_length`, `pattern`, `ge`, `gt`, `le`, `lt`, `validators`, `immutable`, `codec`,
-`description` and `repr`. It adds `stored_name` (dynamoxy's `attribute_name`), `index=True` (a
-single-field index) and `lazy=True` (see [section 5.5](#55-partial-and-lazy-loading)). As in
-dynamoxy, defaults go in `field(default=...)`: a bare `= 0` works at runtime, but type checkers
-reject it.
+`description` and `repr`. It adds `stored_name` (dynamoxy's `attribute_name`), `read_names` (the
+stored names a field had before a rename,
+[section 3.8](#38-undeclared-keys-and-changing-shapes)), `index=True` (a single-field index),
+`secret=True` (kept out of `repr`, of paths chosen by API clients and of page cursors,
+[section 4.2](#42-values-stay-values)) and `lazy=True`
+([section 5.5](#55-partial-and-lazy-loading)). As in dynamoxy, defaults go in
+`field(default=...)`: a bare `= 0` works at runtime, but type checkers reject it.
 
 The other field specifiers are `bsonic.id_field()`, `created_at()`, `updated_at()`, `version()`
 and `ttl()`.
@@ -153,11 +163,12 @@ Class keywords:
 | `database` | A logical database name, when not the client's default. |
 | `abstract` | A base class with shared fields and no collection. |
 | `entity`, `type_attribute` | Polymorphic models ([section 3.13](#313-polymorphic-models)). |
-| `undeclared` | `"keep"` (the default) or `"forbid"` ([section 3.8](#38-undeclared-keys)). |
+| `undeclared` | `"keep"` (the default) or `"forbid"` ([section 3.8](#38-undeclared-keys-and-changing-shapes)). |
+| `on_decode_error` | `"raise"` (the default), `"skip"` or a function ([section 3.8](#38-undeclared-keys-and-changing-shapes)). |
 | `collation` | The collection's default collation, applied when bsonic creates the collection. |
 | `change_stream_images` | Enables pre- and post-images for change streams on the collection ([section 8](#8-change-streams)). |
 | `read_preference`, `read_concern`, `write_concern` | The model's defaults ([section 10](#10-read-preference-read-concern-and-write-concern)). |
-| `validate_reads` | Pydantic models only: validate documents as they are read ([section 3.14](#314-pydantic-models)). |
+| `validate_reads` | Validate documents as they are read ([section 3.7](#37-validation-and-hooks)). |
 
 ### 3.2 The id
 
@@ -166,6 +177,7 @@ Every model has the field `id`, stored as `_id`. `bsonic.Model` declares it as
 redeclares it to use another type:
 
 ```python
+from datetime import date
 from uuid import UUID, uuid4
 
 
@@ -250,7 +262,8 @@ The annotation decides the BSON type ([BSON types][bson-types]):
 | `dict[str, X]` | embedded document | |
 | `bsonic.Document`, pydantic `BaseModel` | embedded document | |
 | `X \| None` | `X`, or null | `X`, null, or a missing key ([section 3.5](#35-optional-fields-defaults-and-missing-keys)) |
-| `X \| Y` | by the value's type | by the stored BSON type |
+| `X \| Y`, of different BSON types | by the value's type | by the stored BSON type |
+| documents with a discriminator | embedded document | by the discriminator's value |
 | `Any`, `bsonic.JsonValue` | as given | documents read as `dict`, arrays as `list` |
 | `bsonic.geo.Point`, `bsonic.geo.Polygon`, ... | GeoJSON | |
 
@@ -261,6 +274,14 @@ loss. Whole doubles are accepted for `int` fields because other writers store in
 doubles (JavaScript's numbers are doubles). Storing an `int` as int32 or int64 by its size
 changes no query: MongoDB compares all numeric types as equivalent
 ([comparison order][comparison-order]).
+
+A union must be decidable from the stored value. Members stored as the same BSON type (two
+document classes, `str` and a `StrEnum` or a `Literal` of strings, `datetime` and `date`, `int`
+and `timedelta`) are refused when the class is defined. Document classes are the exception when
+they have a discriminator, `field(discriminator="kind")` (pydantic: `Field(discriminator="kind")`),
+for which each class declares `kind` as a `Literal`: Rust reads the discriminator first and
+decodes with that class's plan. `int | float` is accepted: int32 and int64 read as `int`,
+doubles as `float`.
 
 Why datetimes are truncated when they are validated: a BSON date holds milliseconds. When a
 native model truncates on assignment, the instance holds what a read returns. Pydantic models
@@ -301,7 +322,9 @@ class Line(bsonic.Document):
 
 class Order(bsonic.Model, collection="orders"):
     customer_id: Attr[bsonic.ObjectId] = field(index=True)
+    placed_at: Attr[datetime]
     lines: Attr[list[Line]] = field(min_length=1)
+    status: Attr[str] = field(default="placed")
     shipping: Attr[Address | None] = field(default=None)
     totals: Attr[dict[str, Decimal]] = field(default_factory=dict)
 ```
@@ -309,6 +332,13 @@ class Order(bsonic.Model, collection="orders"):
 A document read from a stored document remembers the keys that its class does not declare, and
 writes them back ([dynamoxy ADR 0020][dynamoxy-adr-0020]). A document that the application
 builds writes only its own fields.
+
+**References.** Declared as `customer: Attr[bsonic.Ref[Customer]]` in place of `customer_id`,
+an order's field stores the customer's id, typed: `order.customer.id` is the id,
+`await order.customer.fetch(client)` reads the customer, and a condition on the field takes a
+customer or an id. Nothing is fetched implicitly
+([section 16](#16-left-out-on-purpose)): the customers of many orders come from one
+`batch_get()`.
 
 ### 3.7 Validation and hooks
 
@@ -323,12 +353,16 @@ These are dynamoxy's, unchanged:
   `before_delete`, `after_delete` and `after_load` (sync), as model methods or as client hooks
   (`client.hook("after_save", User)`).
 
-Reads do not validate. What a model read was validated when it was written, and decoding checks
-every type exactly ([section 3.4](#34-types-and-how-they-are-stored)). For documents that other
-writers produce, pydantic models offer `validate_reads=True`, and every model has `after_load`
-hooks.
+Reads do not validate by default. What a model reads was validated when it was written, and
+decoding checks every type exactly ([section 3.4](#34-types-and-how-they-are-stored)).
+Constraints and validators that refine a type (`ge=`, `validators=`, pydantic's `EmailStr` or
+`AfterValidator`) are skipped: the value is decoded as its type (`str`, `int`) and kept as
+stored. For collections that other writers produce, `validate_reads=True`, on native and pydantic
+models alike, runs them on every document read, one Python call per document. Pydantic models
+validate in strict mode: a stored `"3"` in an `int` field stays an error, as the decoder makes
+it, rather than becoming `3`. Every model also has `after_load` hooks.
 
-### 3.8 Undeclared keys
+### 3.8 Undeclared keys and changing shapes
 
 Keys of a stored document that no field declares are kept, as dynamoxy keeps undeclared
 attributes ([dynamoxy ADR 0014][dynamoxy-adr-0014]). During a rolling deploy, an older version of
@@ -341,6 +375,39 @@ the application must not erase a field that a newer one added:
 
 `undeclared="forbid"` makes a read of a document with an undeclared key raise
 `DocumentDecodeError`, for collections whose schema must stay exact.
+
+**Changing shapes.** Since decoding is exact, a document that the application cannot read yet (an
+enum member that a newer version added, a field whose type changed) fails to decode. Three tools
+keep such documents from stopping reads during a rolling deploy or a migration:
+
+```python
+from typing import Any
+
+
+class User(bsonic.Model, collection="users", on_decode_error="skip"):
+    ...  # the fields of section 2
+    email: Attr[str] = field(unique=True, read_names=("mail",))  # renamed from mail
+
+    @bsonic.upgrade
+    @classmethod
+    def from_v1(cls, document: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(document.get("age"), str):  # version 1 stored ages as text
+            document["age"] = int(document["age"])
+        return document
+```
+
+- `on_decode_error=`, a class keyword and a query method, says what a read of several documents
+  does with one that fails: `"raise"` (the default) raises `DocumentDecodeError`, `"skip"` leaves
+  it out and emits a `document.skipped` event naming the model, the id and the field, and a
+  function receives the error and returns an instance or `None`. `get()` and `refresh()` always
+  raise.
+- An `@bsonic.upgrade` classmethod receives a document that failed to decode, as a `dict`, and
+  returns it upgraded for bsonic to decode again. It runs only on documents that fail, so those
+  of the current shape stay on the fast path. `save()` of an upgraded instance writes every
+  field, so a background job that saves each document migrates the collection.
+- `read_names=` reads a renamed field from its old stored names too. `save()` of an instance read
+  that way writes the field under its stored name and removes the old key. Filters use the stored
+  name only, so queries by it miss documents not yet rewritten.
 
 ### 3.9 Automatic fields
 
@@ -369,16 +436,19 @@ compound one. A write that the index refuses raises `UniqueConstraintError`, wit
 ```python
 class Member(bsonic.Model, collection="members"):
     email: Attr[str] = field(unique=True, validators=(str.lower,))
-    handle: Attr[str | None] = field(default=None, unique=True)
     org_id: Attr[bsonic.ObjectId]
     number: Attr[int]
+    handle: Attr[str | None] = field(default=None, unique=True)
 
     number_per_org = bsonic.Index("org_id", "number", unique=True)
 ```
 
 - **Telling which field.** MongoDB refuses the write with code 11000, and its message names the
   index (`E11000 duplicate key error collection: app.members index: email_1 dup key: ...`, from
-  [convert to unique][convert-to-unique]). bsonic named that index, so it knows its fields.
+  [convert to unique][convert-to-unique]). bsonic named that index
+  ([section 3.11](#311-indexes-declared-on-the-model)), so it knows its fields; for an index it
+  adopted under another name, it uses the key pattern MongoDB reports with the error where it
+  does ([`bulkWrite` command][bulk-write-command]).
 - **Optional unique fields.** A unique index stores a missing or null value as null, so only one
   document may lack a value ([unique indexes][unique-indexes]). For an optional field, bsonic
   adds a partial filter on the field's BSON types (`{handle: {$type: "string"}}`), so any number
@@ -428,8 +498,8 @@ class Place(bsonic.Model, collection="places"):
     kind: Attr[str]
     rating: Attr[float]
     visited_at: Attr[datetime]
-    description: Attr[str] = field(default="")
     location: Attr[bsonic.geo.Point]
+    description: Attr[str] = field(default="")
     reviews: Attr[list[Review]] = field(default_factory=list)
 
     by_kind_rating = bsonic.Index("kind", bsonic.desc("rating"))           # compound
@@ -446,16 +516,21 @@ class Place(bsonic.Model, collection="places"):
   names. `bsonic.desc()` and `bsonic.hashed()` give the direction or kind of a key. Strings are
   used rather than the field objects, because a field declared without a specifier is not yet a
   class attribute while the class body runs.
-- **Names** default to MongoDB's own (`kind_1_rating_-1`), unless `name=` is given. Indexes
-  created by hand or by other tools are then recognized as the same index. The class attribute
-  names the index in Python: `.hint(Place.by_kind_rating)`.
+- **Names** default to MongoDB's own (`kind_1_rating_-1`) for an index without a partial filter
+  or a collation, so that plain indexes created by hand or by other tools are recognized. An index
+  with a partial filter or a collation, including those bsonic adds for optional unique fields and
+  for subclasses ([section 3.13](#313-polymorphic-models)), gets that name plus 8 hex digits of a
+  hash of its filter and collation (`handle_1_3f9a0c2e`): indexes on the same keys with different
+  options need different names, and bsonic tells unique violations apart by index name. A
+  `name=` given is kept as is. The class attribute names the index in Python:
+  `.hint(Place.by_kind_rating)`.
 - **Single-field shortcuts:** `field(index=True)` and `field(unique=True)`.
 - **TTL.** `bsonic.ttl()` declares a field whose date expires the document: an index with
   `expireAfterSeconds: 0`, as in dynamoxy. `Index(field, expire_after=...)` expires documents that
   long after the field's date. MongoDB deletes expired documents in a task that runs every 60
   seconds, so they can still be read for a while. A document without a date in the field never
-  expires ([TTL indexes][ttl-indexes]). Reads do not filter expired documents out: add
-  `LoginToken.expires_at > now` where that matters.
+  expires ([TTL indexes][ttl-indexes]). Reads do not filter expired documents out: add a
+  condition on the date (`Place.visited_at > now - timedelta(days=90)`) where that matters.
 - **Rules checked when the class is defined**, from MongoDB's: at most 64 indexes per collection
   and 32 fields per compound index ([limits][limits]). One text index per collection
   ([text indexes][text-indexes]). TTL only on a single field that is not `_id`, with
@@ -473,9 +548,7 @@ class Place(bsonic.Model, collection="places"):
 
 ```python
 class Order(bsonic.Model, collection="orders"):
-    customer_id: Attr[bsonic.ObjectId]
-    placed_at: Attr[datetime]
-
+    ...  # the fields of section 3.6
     shard_key = bsonic.ShardKey("customer_id", "id")  # ranged; or ShardKey(bsonic.hashed("id"))
 ```
 
@@ -487,6 +560,14 @@ class Order(bsonic.Model, collection="orders"):
 - Shard key fields are immutable. Changing one moves the document between shards and needs a
   transaction or retryable write with the full shard key in the filter
   ([change a shard key value][shard-key-value]). See [open question 7](#17-open-questions).
+- **MongoDB 7.0.** Before 7.1, `findAndModify` on a sharded collection needs an equality on the
+  full shard key, or a filter that targets one shard: `_id` alone is not enough
+  ([`findAndModify` in 7.0][find-and-modify-70], [in 8.0][find-and-modify]). `update()`,
+  `delete()`, `find_one_and_update()` and `find_one_and_delete()` use it. bsonic adds the shard
+  key from an instance, takes shard key values in calls by id (`update(order_id, ...,
+  customer_id=...)`), and on a 7.0 server refuses such a call without the full shard key with a
+  `ValueError` before any request. It knows each server's version from the connection handshake.
+  `updateOne` and `deleteOne` by `_id` need no shard key ([`updateOne` in 7.0][update-one-70]).
 - Unique indexes must start with the shard key ([section 3.10](#310-unique-fields)).
 - `ensure_indexes()` creates the index that supports the shard key: an ascending prefix or a
   hashed index, never partial, multikey, text or geospatial ([limits][limits]). Sharding the
@@ -581,16 +662,24 @@ async def read_customer(customer_id: bsonic.ObjectId) -> Customer:  # malformed 
 - **Typed paths:** at runtime `Customer.name == "Ada"` builds a condition. Type checkers see
   pydantic's field types instead, so `bsonic.attr(Customer.name) == "Ada"` is typed, as in
   dynamoxy.
-- **Reads build instances without running pydantic's validation.** Rust decodes every type
-  exactly, then sets the instance's `__dict__` and fields-set as `model_construct()` does
-  ([section 15](#15-performance)). Fields of types Rust does not know (`HttpUrl`, a custom
-  type) are validated by pydantic one value at a time. `validate_reads=True` runs pydantic's
-  full validation on every document read, for collections that other services write.
+- **Reads build instances without running pydantic's validation**
+  ([section 3.7](#37-validation-and-hooks)). Rust decodes every type exactly, then sets the
+  instance's `__dict__` and fields-set as `model_construct()` does ([section 15](#15-performance)).
+  Fields of types Rust does not know (`HttpUrl`, a custom type) are validated by pydantic one
+  value at a time, in strict mode. `model_construct()` calls `model_post_init()`, and so does
+  bsonic, once per document, for models that define it; private attributes get their defaults
+  either way.
+- **Partial reads:** `only()` and `exclude()` are refused on pydantic models, since a partial
+  instance breaks `model_dump()` and FastAPI responses. `project(Model)` with a smaller model
+  reads part of a document ([section 5.5](#55-partial-and-lazy-loading)).
 - **Writes validate:** `PydanticModel` sets `validate_assignment=True`, and model validators
   run before every write.
 - **Automatic fields** default to `None`, and bsonic sets them on every write, whatever the
   instance holds. A request body therefore cannot set `created_at` or `version`. It can set
-  `id`, so take request bodies in a model of their own (`CustomerIn` above).
+  `id`, but `save()` and `create()` of a new instance never overwrite a document: a taken id
+  raises `DocumentAlreadyExistsError` ([section 6.1](#61-create-put-save-and-delete)). Take
+  request bodies in a model of their own (`CustomerIn` above) anyway, so that clients cannot
+  choose ids.
 - **Existing pydantic models** are stored without changes by subclassing them together with
   `bsonic.PydanticModel` and redeclaring only the fields that need a marker, as in dynamoxy.
 
@@ -616,7 +705,7 @@ since `and` or `if` with a condition is always a mistake.
 | `User.age != 3` | `{"age": {"$ne": 3}}`, which also matches a missing key |
 | `User.age.between(18, 65)` | `{"age": {"$gte": 18, "$lte": 65}}` |
 | `User.address.city == "Oslo"` | `{"address.city": {"$eq": "Oslo"}}` |
-| `User.status.is_in([...])`, `.not_in([...])` | `$in`, `$nin` |
+| `User.age.is_in([...])`, `.not_in([...])` | `$in`, `$nin` |
 | `User.age.exists()`, `.not_exists()` | `$exists` |
 | `User.age == None` | `{"age": {"$eq": null}}`: null or missing |
 | `User.tags.contains("admin")` | `{"tags": {"$eq": "admin"}}`: an element equals it |
@@ -624,11 +713,11 @@ since `and` or `if` with a condition is always a mistake.
 | `User.tags.size() == 2` | `{"tags": {"$size": 2}}` |
 | `User.tags.size() > 2` | `{"tags.2": {"$exists": true}}`: an element at index 2 exists |
 | `Order.lines.elem_match(Line.sku == "x", Line.qty >= 2)` | `{"lines": {"$elemMatch": {"sku": {"$eq": "x"}, "qty": {"$gte": 2}}}}` |
-| `User.scores.elem_match(lambda score: (score >= 80) & (score < 90))` | `{"scores": {"$elemMatch": {"$gte": 80, "$lt": 90}}}` |
-| `User.name.starts_with("Ad")` | `{"name": {"$regex": "^Ad"}}`, the prefix escaped |
+| `User.tags.elem_match(lambda tag: (tag >= "a") & (tag < "b"))` | `{"tags": {"$elemMatch": {"$gte": "a", "$lt": "b"}}}` |
+| `User.name.starts_with(text)`, `.ends_with(text)`, `.contains_text(text)` | `$regex` of the escaped text, anchored at the start, at the end, or not; `ignore_case=True` adds `"$options": "i"` |
 | `User.name.regex("lov", ignore_case=True)` | `{"name": {"$regex": "lov", "$options": "i"}}` |
 | `bsonic.text_search("ada lovelace")` | `{"$text": {"$search": "ada lovelace"}}` |
-| `Place.location.near(Point(10.75, 59.91), max_distance=1000)` | `$near` with a `$geometry` |
+| `Place.location.near(bsonic.geo.Point(10.75, 59.91), max_distance=1000)` | `$near` with a `$geometry` |
 | `Place.location.within(area)`, `.intersects(area)` | `$geoWithin`, `$geoIntersects` |
 | `a & b` | `{"$and": [a, b]}` |
 | `a \| b` | `{"$or": [a, b]}` |
@@ -646,11 +735,12 @@ since `and` or `if` with a condition is always a mistake.
   element must satisfy both. A document class's own paths (`Line.sku`) are relative, so they work
   only inside `elem_match()` and `pull()`. Using one in a top-level filter raises a `TypeError`
   that points at `Order.lines.elem_match(...)`.
-- **Regular expressions** run in MongoDB's PCRE2 ([`$regex`][regex]). `starts_with()` escapes
-  its prefix and anchors it, so it can use an index. `regex()` takes a pattern that the
-  application wrote: a pattern from user input invites expensive backtracking, so escape it with
-  `bsonic.escape_regex()` first. `$regex` ignores collations, so a case-insensitive index does not
-  help a case-insensitive regex ([`$regex`][regex]).
+- **Regular expressions** run in MongoDB's PCRE2 ([`$regex`][regex]). `starts_with()`,
+  `ends_with()` and `contains_text()` escape the text they are given, so they are the forms for
+  user input. `regex()` takes its pattern as a `LiteralString`, so type checkers flag a pattern
+  built from user input, which could match more than intended or backtrack expensively. Only a
+  case-sensitive `starts_with()` uses an index efficiently, and `$regex` ignores collations, so a
+  case-insensitive index does not help a case-insensitive regex ([`$regex`][regex]).
 
 ### 4.2 Values stay values
 
@@ -671,18 +761,21 @@ A value from user input is never read by MongoDB as an operator, a field path or
    `Any` values may not have keys that start with `$` or contain `.` or NUL, at any depth. Such a
    key raises `ValidationError`, in filters, updates and documents alike.
 4. **No regular expression as a value.** A `re.Pattern` or BSON regex given where a value is
-   expected is refused. Only `starts_with()` and `regex()` match patterns. (`$eq` would compare a
-   regex literally, [`$eq`][eq], but intent must be explicit.)
+   expected is refused. Only the pattern methods of [section 4.1](#41-paths-and-conditions) match
+   patterns. (`$eq` would compare a regex literally, [`$eq`][eq], but intent must be explicit.)
 5. **Constants in aggregation expressions are wrapped in `$literal`.** There, a string that starts
    with `$` is a field path, and a document with `$` keys is an expression
    ([`$literal`][literal]). bsonic wraps every constant it puts in an expression, in `$expr` and
    in aggregation stages. Update operators (`$set`, `$push`, ...) take values literally, so they
    need no wrapping.
-6. **Paths come from code.** `bsonic.F("name")` names a path by its text (an undeclared key, or a
-   field inside the class body that declares it), and refuses names that start with `$` or have
-   empty parts. For sort or filter parameters of an API, `bsonic.path(User, "address.city")`
-   resolves a field name from user input to a declared path, or raises `ValueError`:
-   `.sort(bsonic.path(User, params.sort))`.
+6. **Paths come from code.** `bsonic.F(name)` names a path by its text (an undeclared key, or a
+   field inside the class body that declares it). It takes a `LiteralString`, and refuses names
+   that start with `$` or have empty parts. A path that an API client chooses goes through an
+   allowlist, which `allow=` makes required:
+   `.sort(bsonic.path(User, params.sort, allow=(User.name, User.created_at)))` returns the allowed
+   path of that name or raises `ValueError`. Fields declared `secret=True` (a password hash, a
+   token) cannot be allowed, and `page()` refuses to sort by them: a page cursor carries the sort
+   values of its last document, and even the order of pages would reveal them.
 7. **bsonic never emits `$where`, `$function` or `$accumulator`.** MongoDB runs those as
    server-side JavaScript ([server-side JavaScript][server-js]).
 8. **Cursors of pages are decoded into typed values**, never into a filter
@@ -758,13 +851,15 @@ everyone = await adults.all()  # list[User]
 total = await User.find(client, User.age >= 18).count()  # countDocuments: exact
 present = await adults.exists()
 cities = await User.find(client).distinct(User.address.city)  # list[str]
+plan = await adults.explain()  # the server's explain output, as a dict
 approximate = await users.estimated_count()  # from collection metadata
 ```
 
 Queries are immutable: every method returns a new query, so queries can be shared and extended.
 The builder methods are `filter()`, `sort()`, `limit()`, `skip()`, `batch_size()`,
 `prefetch()`, `page_size()`, `after()`, `hint()`, `collation()`, `timeout()`, `comment()`,
-`read_preference()`, `read_concern()`, `only()`, `exclude()`, `project()` and `raw()`.
+`read_preference()`, `read_concern()`, `on_decode_error()`, `only()`, `exclude()`, `project()`,
+`read_only()` and `raw()`.
 
 `find` replaces dynamoxy's `query` and `scan`. A DynamoDB query reads one partition and a scan
 reads everything, while a MongoDB `find` takes any filter and uses whatever index fits.
@@ -811,7 +906,8 @@ next_page = await recent.after(page.cursor).page()
   ([comparison order][comparison-order]), and no range condition on the field follows that
   order. Iteration, `first()` and `all()` sort on such fields as MongoDB does.
 - Cursors are not signed. They show the sort values of the last document (an email address,
-  when sorting by email). See [open question 5](#17-open-questions).
+  when sorting by email), which is why `page()` refuses fields declared `secret=True`
+  ([section 4.2](#42-values-stay-values)). See [open question 5](#17-open-questions).
 - `.skip(n)` exists for small offsets, but the server walks every skipped document.
 
 **Batches** are the server's. A `find` returns its first batch at once: the lesser of 101
@@ -832,19 +928,36 @@ one operation at a time: the drivers' sessions specification makes sessions "des
 sequential operations" ([driver sessions][driver-sessions]), and the Rust driver takes a session
 by exclusive reference. Without this, a loop that updates each account it reads,
 `async for account in Account.find(session): await account.update(...)`, would have its
-`getMore` and an update in flight on one session at once. The core also runs the operations of one session one after another, so two
-tasks that share a session wait for each other rather than interleave.
+`getMore` and an update in flight on one session at once. The core also runs the operations of
+one session one after another, so two tasks that share a session wait for each other rather than
+interleave.
 
 **Cursor lifetime.** The server closes a cursor that sits idle for 10 minutes, and a session
 that sits idle for 30 ([cursors][cursors]). A consumer that takes longer per batch gets
 `CursorNotFoundError`: lower the batch size, or read in pages. bsonic does not offer
 `noCursorTimeout`, which leaks cursors when a client dies.
 
+**Closing cursors.** The server closes a cursor that reaches its end, and `first()`, `one()`,
+`all()` and `page()` close theirs. A loop that stops early (`break`, an exception) leaves its
+iterator to be freed, which CPython does as the loop ends unless something else holds it; the
+core then kills the server cursor. Otherwise the server closes it after 10 idle minutes. Code that
+must close a cursor at a known point uses a block:
+
+```python
+async with User.find(client, User.active == True).cursor() as cursor:
+    async for user in cursor:
+        if is_last(user):
+            break  # the server cursor is killed when the block ends
+```
+
+A cancelled iteration kills its cursor and drops the prefetched batch
+([section 6.7](#67-cancellation-and-unknown-outcomes)).
+
 ### 5.5 Partial and lazy loading
 
 ```python
 cards = await User.find(client).only(User.name, User.email).all()  # partial instances
-slim = await Post.find(client).exclude(Post.body, Post.comments).all()
+slim = await Place.find(client).exclude(Place.description, Place.reviews).all()
 
 
 class UserCard(bsonic.Document):  # or a pydantic BaseModel
@@ -857,14 +970,19 @@ async for raw in User.find(client).raw():  # bsonic.RawDocument: bytes, decoded 
     ...
 ```
 
-- `only()` and `exclude()` return partial instances of the model. A field that was not read
-  raises `FieldNotLoadedError`, an `AttributeError`. `save()` of a partial instance writes only
-  the changes to fields it read, which is safe because saves send a diff
-  ([section 6.1](#61-create-put-save-and-delete)). `put()`, `create()` and `copy()` refuse a
-  partial instance, since they would store defaults for what was not read.
+- `only()` and `exclude()` return partial instances of the model. They always read the id, the
+  version, the shard key and the type attribute, so `save()` still checks the version and
+  targets one shard. A field that was not read raises `FieldNotLoadedError`, an
+  `AttributeError`. `save()` of a partial instance writes only the changes to fields it read,
+  which is safe because saves send a diff ([section 6.1](#61-create-put-save-and-delete)).
+  `put()`, `create()` and `copy()` refuse a partial instance, since they would store defaults for
+  what was not read. Pydantic models refuse `only()` and `exclude()`
+  ([section 3.14](#314-pydantic-models)).
 - `project(Model)` reads only the fields of a smaller result class and returns its instances,
-  unbound. It is the typed way to shape API responses. A partial pydantic instance cannot be
-  serialized, because its unread fields are missing.
+  unbound. It is the typed way to shape API responses.
+- `read_only()` returns instances that keep no copy of their document's bytes, for bulk reads
+  that never save ([section 15](#15-performance)). `save()` and `update()` refuse them; `delete()`
+  and writes by id work.
 - `raw()` returns `bsonic.RawDocument` objects: read-only mappings over the BSON bytes, decoded
   one value at a time on access. It suits exports and proxies that pass documents through.
 - `field(lazy=True)` (native models) keeps the field's raw BSON and decodes it on first access.
@@ -888,7 +1006,7 @@ deleted = await users.delete(user)  # the deleted document, or None
 | --- | --- | --- |
 | `create(doc)` | `insertOne` | `DocumentAlreadyExistsError` for the `_id`, `UniqueConstraintError` for other unique indexes |
 | `put(doc)` | `replaceOne` with `upsert`; a loaded instance keeps its undeclared keys | `UniqueConstraintError` |
-| `save(doc)`, new instance | `create()` for versioned models, `put()` for others (dynamoxy's rule) | as those |
+| `save(doc)`, new instance | `create()`: a new instance never overwrites a document | as `create()` |
 | `save(doc)`, loaded instance | `updateOne` filtered on `_id`, the shard key and the version read, with `$set` and `$unset` of what changed, `updated_at` and a new version | `DocumentNotFoundError` when the document is gone, `VersionConflictError` when its version changed |
 | `delete(target)` | `findOneAndDelete` filtered on `_id`, the shard key and the version read | `VersionConflictError` when its version changed; returns `None` when the document is gone |
 
@@ -901,10 +1019,15 @@ Every write of an existing document takes `condition=`, which adds a filter. Whe
 does not hold, the write raises `ConditionalCheckFailedError`, with `.document` set to the stored
 document.
 
-**Saves send a diff.** `save()` of a loaded instance encodes it and compares the result with the
-raw BSON of the document as read, which the instance keeps. Only the fields that differ are
-sent. bsonic descends into embedded documents and dicts (`$set: {"address.city": ...}`), and
-compares arrays whole. When nothing changed, `save()` sends nothing and returns.
+**Saves send a diff.** `save()` of a loaded instance compares its encoding with the encoding of
+its state as loaded, and sends only the fields that differ. The instance keeps the bytes of the
+document it read; at save, bsonic decodes them again, reusing the defaults the first decode filled
+in, and encodes the result. Comparing with that rather than with the stored bytes means that what
+decoding normalizes (a missing key read as its default, a whole double read into an `int`, an
+int64 that bsonic would write as int32, a set's order) never looks like a change, and is never
+written over another writer's `$inc` or `$addToSet`. bsonic descends into embedded documents and
+dicts (`$set: {"address.city": ...}`), and compares arrays whole. When nothing changed, `save()`
+sends nothing and returns.
 
 - Why a diff: smaller writes and oplog entries; writers that change other fields do not
   overwrite each other; undeclared keys, including those inside embedded documents, are kept
@@ -912,6 +1035,9 @@ compares arrays whole. When nothing changed, `save()` sends nothing and returns.
 - Why compare encodings rather than track assignments: changes in place, such as
   `user.tags.append("x")` and `user.address.city = "Lund"`, change no attribute of the instance,
   but they change its encoding.
+- Why `save()` of a new instance never overwrites: an instance built from a request body can
+  carry any id, and saving it must not replace someone else's document. Overwriting is `put()`,
+  by name. dynamoxy's `save()` of a new unversioned instance is `put()`.
 - Why a loaded instance whose document is gone raises `DocumentNotFoundError` instead of
   writing the document again, versioned or not: `save()` writes changes to the document that was
   read, and a deleted document stays deleted. `put()` writes it again. This differs from dynamoxy,
@@ -927,18 +1053,18 @@ constraints, before any I/O:
 | Python | MongoDB |
 | --- | --- |
 | `User.name.set("Ada")` | `$set` |
-| `User.nickname.remove()` | `$unset` |
+| `User.last_seen.remove()` | `$unset` |
 | `User.visits.increment(n)`, `.decrement(n)`, `.add(n)` on numbers | `$inc` |
-| `User.score.mul(2)` | `$mul` |
-| `User.best.max(v)`, `User.first_seen.min(v)` | `$max`, `$min` |
+| `User.visits.mul(2)` | `$mul` |
+| `User.last_seen.max(now)`, `User.age.min(v)` | `$max`, `$min` |
 | `User.tags.append(["a", "b"])` | `$push` with `$each` |
 | `User.tags.prepend(["a"])` | `$push` with `$each` and `$position: 0` |
-| `User.history.push(event, slice=-100, sort=None)` | `$push` with `$each`, `$slice`, `$sort` |
+| `User.tags.push("new", slice=-100, sort=None)` | `$push` with `$each`, `$slice`, `$sort` |
 | `User.roles.add({"admin"})` on set fields | `$addToSet` with `$each` |
 | `User.roles.discard({"admin"})` on set fields | `$pull` with `$in` |
 | `User.tags.pull("x")`, `Order.lines.pull(Line.qty == 0)` | `$pull` of a value, or of the elements matching a condition |
 | `User.tags.pop_first()`, `.pop_last()` | `$pop` |
-| `User.joined_at.set_on_insert(now)` | `$setOnInsert` |
+| `User.name.set_on_insert("Ada")` | `$setOnInsert` |
 | `Order.lines[0].qty.set(3)` | `$set` of `lines.0.qty` |
 | `Order.lines.each().qty.increment()` | `$inc` of `lines.$[].qty` |
 | `Order.lines.where(Line.sku == "x").qty.set(0)` | `$set` of `lines.$[l0].qty`, with `arrayFilters: [{"l0.sku": {"$eq": "x"}}]` |
@@ -951,9 +1077,14 @@ constraints, before any I/O:
   set a single field only where it is missing; that needs a pipeline update. `set_on_insert()`
   sets a field when an upsert creates the document.
 - Actions whose paths overlap are refused before any I/O, since MongoDB refuses them too.
+- **Bounds that depend on the stored value** are checked by a guard in the filter.
+  `User.visits.decrement(n)` with `ge=0` adds `{"visits": {"$gte": n}}`, and growing an array
+  with `max_length=m` by k elements adds `{"tags.<m - k>": {"$exists": false}}`. A failed guard
+  raises `ValidationError` for the field. Actions that no guard can bound (`mul` of a bounded
+  number, `pull` and `discard` on a field with `min_length`) are refused before any I/O.
 - Updates of a model set `updated_at` and a new `version`, and re-validate the fields they set.
   `User.visits.increment(0.5)` on an `int` field raises `ValidationError`.
-- Updates that compute a field from other fields (`User.total.set(User.a + User.b)`) need a
+- Updates that compute a field from other fields (`User.last_seen.set(User.created_at)`) need a
   pipeline update and are left out of the first version ([section 16](#16-left-out-on-purpose)).
 
 ### 6.3 Atomic updates of one document, and upserts
@@ -962,15 +1093,19 @@ constraints, before any I/O:
 user = await users.update(user, User.visits.increment(), User.tags.append(["vip"]))  # refreshed in place
 user = await users.update(user_id, User.name.set("Bob"))  # by id: returns the stored result
 await users.update(user, User.visits.increment(), condition=User.visits < 100)
-stats = await client.model(PageStats).update(
-    "home", PageStats.views.increment(), PageStats.first_view.set_on_insert(now), upsert=True
+stats = await client.model(DailyStat).update(
+    StatKey(day=today, page="home"), DailyStat.views.increment(), upsert=True
 )
+user, created = await users.get_or_create(User.email == email, name="Ada")
 ```
 
 - `update()` is `findOneAndUpdate` with `returnDocument: "after"`. It is atomic, reads nothing
   first, and returns the document as stored after the write, so the instance holds the result
-  even when other writers changed the document meanwhile.
-- The filter is `_id`, the shard key, the version of a loaded instance of a versioned model, and
+  even when other writers changed the document meanwhile. Since that refresh would discard
+  unsaved assignments, `update()` of an instance with unsaved changes raises `ValueError` naming
+  the changed fields, before any I/O: `save()` them first, or `refresh()`.
+- The filter is `_id`, the shard key (from the instance, or from keyword arguments of a call by id,
+  [section 3.12](#312-shard-keys)), the version of a loaded instance of a versioned model, and
   `condition=`. When nothing matches, one read by id tells which error to raise:
   `DocumentNotFoundError`, `VersionConflictError` or `ConditionalCheckFailedError`. The extra
   read happens only on failure.
@@ -983,19 +1118,30 @@ stats = await client.model(PageStats).update(
   ([`findOneAndUpdate`][find-one-and-update]). `update(..., returning=False)` sends `updateOne`,
   which is a retryable write too, and returns `None`; an instance is then not refreshed. Hot
   counters use it.
+- `get_or_create(filter, **values)` returns the document that matches the filter's equality
+  conditions, or creates it from those conditions, `values` and the defaults, in one
+  `findOneAndUpdate` with `upsert`, whose result says whether it created one
+  ([`findAndModify`][find-and-modify]). Under concurrency, only one caller creates the document
+  when a unique index covers exactly the filter's fields: MongoDB then turns the losing upsert into
+  an update of the winner's document ([`update`][update-command]). Otherwise two callers could
+  both create one, so bsonic refuses a filter that is not equality on the fields of a unique
+  index, with a `TypeError` before any request.
 
 ### 6.4 Writes by filter
 
 ```python
-job = await jobs.find_one_and_update(
-    Job.status == "queued", Job.status.set("running"), sort=Job.queued_at
-)  # claims the oldest queued job atomically
-gone = await jobs.find_one_and_delete(Job.status == "done", sort=Job.finished_at)
+orders = client.model(Order)
+order = await orders.find_one_and_update(
+    Order.status == "placed", Order.status.set("packing"), sort=Order.placed_at
+)  # claims the oldest placed order atomically
+gone = await orders.find_one_and_delete(Order.status == "cancelled", sort=Order.placed_at)
 result = await users.update_many(User.last_seen < cutoff, User.active.set(False))  # .matched, .modified
 removed = await users.delete_many(User.active == False)  # a count
 ```
 
 - Writes by filter run no instance hooks, as dynamoxy's writes by key run none.
+- On a sharded model and a 7.0 server, `find_one_and_update()` and `find_one_and_delete()` need
+  the full shard key in the filter ([section 3.12](#312-shard-keys)).
 - `update_many()` and `delete_many()` are not retryable writes ([retryable writes][retryable-writes]).
   After a lost answer, bsonic does not repeat them, and raises `WriteOutcomeUnknownError`.
 
@@ -1027,7 +1173,7 @@ await users.batch_delete([user, other_id])
 
 async with client.batch_writer() as batch:  # several kinds of write, several collections
     batch.create(order)
-    batch.update(account, Account.balance.increment(-order.total))
+    batch.update(account, Account.balance.decrement(amount))
     batch.delete(cart)
 ```
 
@@ -1035,14 +1181,52 @@ async with client.batch_writer() as batch:  # several kinds of write, several co
   after an error ([`bulkWrite` command][bulk-write-command]). `ordered=True` stops at the first
   error.
 - bsonic splits a batch at MongoDB's limit of 100,000 writes per request ([limits][limits]) and
-  at the message size. On 8.0, a batch writer sends one `bulkWrite` command across collections
-  ([`bulkWrite` command][bulk-write-command]); on 7.0, one request per collection.
+  at the message size.
+- On 8.0, a batch writer sends one `bulkWrite` command across collections, which reports the
+  result of each write ([`bulkWrite` command][bulk-write-command]). On 7.0, it sends a request per
+  collection and kind of write, and the `update` and `delete` commands report totals for the
+  request ([`update`][update-command]), which cannot say which write matched nothing. So on 7.0,
+  each conditional write (versioned, or with `condition=`) goes as a request of its own, sent
+  concurrently (one after another with `ordered=True`): every write still gets its own answer, at
+  the cost of more requests.
 - A failed write does not fail the batch silently: `BatchWriteError.failed` lists each failed
   write with its specific error (`UniqueConstraintError`, ...), and `.result` counts what was
   done. The writes that succeeded bind their instances and run their `after_*` hooks. This is
   dynamoxy's `UnprocessedItemsError`, renamed because MongoDB reports an error for each failed
   write rather than leaving items unprocessed.
 - Batches are not atomic; transactions are.
+
+### 6.7 Cancellation and unknown outcomes
+
+**Cancellation.** A call cancelled by `task.cancel()` or `asyncio.timeout()` raises
+`CancelledError` at once, as asyncio expects, whatever its request's state:
+
+- A write not yet sent is not sent. A write already sent finishes in the core, detached. An
+  `operation.cancelled` event reports its outcome (applied, refused or unknown), hooks after the
+  write do not run, and the instance keeps its state from before the call, with the write
+  remembered as unresolved (below).
+- An open transaction is aborted. A commit already sent finishes detached, like a write.
+- A cursor is killed, and its prefetched batch dropped ([section 5.4](#54-pages-batches-and-prefetching)).
+
+**Unknown outcomes.** A write whose request was sent but whose answer never came raises
+`WriteOutcomeUnknownError`, on every topology: when the retry of a retryable write fails too,
+when the client's `timeout=` expires after the request was sent, after a lost answer to a write
+that is not retryable (`update_many()`, `delete_many()`, every write on a standalone server), and
+when a commit's outcome is still unknown at the transaction's deadline. bsonic never sends such a
+write again by itself, and the error is not `.retryable`. Its own retries of retryable writes
+cannot apply a write twice, since the server recognizes a retry ([retryable writes][retryable-writes]).
+
+**Resolving them.** An instance remembers its unresolved write: the id bsonic generated for it,
+and the version token the write set on a versioned model. Calling the same method on the instance
+again first reads the document by id to settle it. `create()` succeeds without writing when the
+document with that generated id exists (with that token, on a versioned model). `save()`,
+`update()` and `delete()` of a versioned instance succeed without writing when the stored version
+is that token, and are sent again when it is still the version read. That is what dynamoxy's write
+ids do ([dynamoxy ADR 0016][dynamoxy-adr-0016]), with values bsonic writes anyway. Unversioned
+models can tell less: `put()` and `save()` (whose `$set` is the same the second time) can be
+sent again, but an increment, a push or a write by filter cannot be told apart from another
+writer's, so bsonic raises `WriteOutcomeUnknownError` again until the instance is refreshed. A
+write that must apply once needs a version.
 
 ## 7. Transactions and sessions
 
@@ -1056,24 +1240,22 @@ whole; a commit labelled `UnknownTransactionCommitResult` can be committed again
 # 1. dynamoxy's form: the block registers writes and checks, and bsonic runs them in one
 #    transaction when the block ends.
 async with client.transaction() as tx:
+    tx.update(source, Account.balance.decrement(amount), condition=Account.balance >= amount)
+    tx.update(target, Account.balance.increment(amount))
+    tx.check(fees, Account.status == Status.ACTIVE)  # a write: it replaces fees' version
     tx.create(order)
-    tx.update(account, Account.balance.increment(-order.total), condition=Account.balance >= order.total)
-    tx.check(Inventory, sku_id, Inventory.stock > 0)
-    tx.delete(cart)
 
 
 # 2. Interactive: reads see the transaction's snapshot and its own writes.
-async def transfer(
-    session: bsonic.Session, source_id: bsonic.ObjectId, target_id: bsonic.ObjectId, amount: Decimal
-) -> None:
+async def transfer(session: bsonic.Session) -> None:
     source = await Account.get(session, source_id)  # read in the transaction
     if source is None or source.balance < amount:
         raise InsufficientFunds(source_id)
-    await source.update(Account.balance.increment(-amount))
+    await source.update(Account.balance.decrement(amount))
     await session.model(Account).update(target_id, Account.balance.increment(amount))
 
 
-await client.run_transaction(transfer, source_id, target_id, amount)
+await client.run_transaction(transfer, timeout=30.0)
 ```
 
 - **The first form retries without running your code again.** The block only registers
@@ -1081,14 +1263,32 @@ await client.run_transaction(transfer, source_id, target_id, amount)
   recorded operations again, so code with side effects never runs twice. A failed check or
   condition aborts the transaction and raises `TransactionCanceledError`, whose
   `.cancellation_reasons` explain each operation, as in dynamoxy.
+- **`check()` writes.** A transaction reads from a snapshot, and MongoDB aborts it only when a
+  write outside it modifies a document that it also modifies ([production
+  considerations][transactions-production]). A document it only reads can change before the
+  commit, and both commit. So `tx.check(doc, condition)` is a conditional update that replaces
+  the document's version token, and a concurrent writer of that document then conflicts with
+  the transaction. MongoDB's manual locks a document in a transaction the same way, with an
+  update that must modify it. `check()` therefore needs a versioned model, and raises `TypeError`
+  before any request on others ([open question 12](#17-open-questions)). dynamoxy's `check()` is
+  a DynamoDB condition check, which writes nothing.
 - **The second form runs the function again** on a transient error, as MongoDB's callback API
   does, so the function must not have effects outside the database. It receives a
   `bsonic.Session` in the transaction, which is accepted wherever a client is. Instances it reads
-  are bound to the transaction until it ends, and to the client afterwards.
+  are bound to the transaction until it ends, and to the client afterwards. Documents it only
+  reads are not protected from other writers, as with `check()`: `update(instance)` with no
+  actions replaces a versioned instance's version and protects it.
+- **`run_transaction()` takes a function of the session alone**, as PyMongo's `with_transaction`
+  does, and its own options as keyword arguments: the function's other arguments come from a
+  closure or a lambda. A signature that passed `*args` and `**kwargs` on to the
+  function could not also take keyword options and be typed ([PEP 612][pep-612]).
 - **Retries are bounded by time.** As in the drivers' `with_transaction`, retries stop 120
   seconds after the first attempt ([PyMongo][pymongo-with-transaction]). That is the default of
-  `client.transaction(timeout=...)` and `run_transaction(..., timeout=...)`. When retries run out,
-  the error is `TransactionConflictError`, which is `.retryable`.
+  `client.transaction(timeout=...)` and `run_transaction(..., timeout=...)`. When retries run out
+  after an attempt that MongoDB aborted, nothing was applied, and the error is
+  `TransactionConflictError`, which is `.retryable`. When the last commit's outcome is unknown,
+  the error is `WriteOutcomeUnknownError` ([section 6.7](#67-cancellation-and-unknown-outcomes)),
+  which is not: running the function again could apply its writes twice.
 - **Concerns are set per transaction.** Operations in a transaction use the transaction's read
   concern, write concern and read preference, and MongoDB refuses a write concern on an
   operation inside one ([transactions][transactions]). bsonic raises `ValueError` before sending
@@ -1171,6 +1371,11 @@ async for change in client.model(Order).watch(
   then raises `ChangeStreamInvalidatedError`, which carries a token for `start_after`. A change
   whose image does not decode raises `ChangeDecodeError` with `.resume_token`, so a consumer can
   record it and go on after it, as dynamoxy's `StreamRecordError` lets a Lambda function do.
+- **Subclasses** of a polymorphic model watch their own entities: bsonic drops other entities'
+  events as it decodes them, by the type attribute of `change.new` or `change.old`. A delete
+  event carries only the document key, so a subclass's `watch()` that includes deletes needs
+  pre-images (`change_stream_images=True`), and raises `ConfigurationError` before opening the
+  stream without them.
 - `client.watch(Order, Payment)` watches several models' collections in one stream and yields
   `Change[Order | Payment]`. `raw_pipeline=[...]` adds stages, `$match` included.
 
@@ -1196,6 +1401,11 @@ top = await (
     .into(CityStats)
     .all()
 )  # list[CityStats]
+
+class PlaceDistance(bsonic.Document):
+    name: Attr[str]
+    distance: Attr[float]
+
 
 nearest = await (
     client.model(Place)
@@ -1235,10 +1445,9 @@ class AuditEntry(bsonic.Model, collection="audit", write_concern=bsonic.WriteCon
     ...
 
 
-reports = client.model(Report).with_options(
-    read_preference=bsonic.ReadPreference.secondary(max_staleness=timedelta(seconds=120), tags=[{"region": "eu"}])
-)
-fresh = await Report.find(client).read_concern("majority").all()
+nearby = bsonic.ReadPreference.secondary(max_staleness=timedelta(seconds=120), tags=[{"region": "eu"}])
+analytics = client.model(User).with_options(read_preference=nearby)
+fresh = await User.find(client).read_concern("majority").all()
 await users.update(user, User.visits.increment(), write_concern=bsonic.WriteConcern(w=1))
 ```
 
@@ -1288,7 +1497,7 @@ BsonicError
 ├── BatchWriteError                       .failed, .result
 ├── ChangeStreamInvalidatedError          .resume_token
 ├── TransportError                        network failures, server selection and timeouts
-│   └── WriteOutcomeUnknownError          .document
+│   └── WriteOutcomeUnknownError          .document; not retryable (section 6.7)
 └── ShutdownError
 ```
 
@@ -1305,11 +1514,14 @@ ValueError: Account.balance cannot take a write concern inside a transaction; se
 **Retries.** On replica sets and sharded clusters, single-document writes are retryable writes:
 retried once after a network error or an election, and applied once
 ([retryable writes][retryable-writes]). With a client timeout (`timeout=`), MongoDB's drivers may
-retry until it expires, and bsonic does the same. Reads are retried likewise. On a standalone
-server, and for `update_many()` and `delete_many()`, a write whose answer was lost is not sent
-again: it raises `WriteOutcomeUnknownError`. dynamoxy needs a stored write id (`_wid`) to settle
-such outcomes ([dynamoxy ADR 0016][dynamoxy-adr-0016]). bsonic needs none, because MongoDB's
-retryable writes settle them on the server.
+retry until it expires, and bsonic does the same. Reads are retried likewise. A write whose
+answer is still missing after that raises `WriteOutcomeUnknownError` on every topology: after a
+failed retry, after the timeout, for writes that are not retryable (`update_many()`,
+`delete_many()`, every write on a standalone server), and for a commit whose outcome is unknown
+at the transaction's deadline. bsonic never sends such a write again by itself. dynamoxy stores a
+write id (`_wid`) to settle such outcomes ([dynamoxy ADR 0016][dynamoxy-adr-0016]); bsonic
+settles them with the ids and version tokens it writes anyway
+([section 6.7](#67-cancellation-and-unknown-outcomes)).
 
 ## 12. Events and observability
 
@@ -1319,7 +1531,10 @@ This is dynamoxy's design with MongoDB's subjects:
   Kinds that keep dynamoxy's names: `request.retry`, `request.slow`, `request.gave_up`,
   `operation.failed`, `hook.failed` and `events.dropped`. Kinds that MongoDB adds:
   `topology.changed` (a new primary, a server lost), `pool.cleared`, `transaction.retry`,
-  `changes.resumed` and `index.built`. An event that nothing logs or hooks costs one check.
+  `changes.resumed`, `index.built`, `document.skipped`
+  ([section 3.8](#38-undeclared-keys-and-changing-shapes)) and `operation.cancelled`
+  ([section 6.7](#67-cancellation-and-unknown-outcomes)). An event that nothing logs or hooks
+  costs one check.
 - **OpenTelemetry**, when an SDK is configured (`bsonic[otel]`), turns every command into a
   `CLIENT` span named like `find users`, with the database semantic conventions
   (`db.system.name=mongodb`, `db.namespace`, `db.collection.name`, `db.operation.name`), and
@@ -1383,7 +1598,8 @@ plan = await client.plan_indexes(User, Order)  # the same comparison, without ch
   and options. An index that exists with other options raises `IndexConflictError` before
   anything is changed, naming the index and the option. The exceptions are the options MongoDB
   changes in place (`expireAfterSeconds` and `hidden`, through `collMod`), which `ensure_indexes`
-  applies when given `modify=True`.
+  applies when given `modify=True`. An index with a declared index's keys and options under
+  another name is adopted rather than built again, and listed in `report.adopted`.
 - MongoDB builds an index while reads and writes go on, locking the collection only briefly at
   the start and the end. On a replica set, the build commits when every data-bearing voting member
   has built it (the default `commitQuorum`), so a voting member that is down can make a build
@@ -1454,11 +1670,11 @@ Python. bsonic does that work once, in Rust, from the bytes the server sent.
    the next `getMore` is already in flight ([section 5.4](#54-pages-batches-and-prefetching)).
 6. **Writes in reverse.** An encode plan writes BSON straight from the instance's `__dict__`.
    Validation already happened on assignment (native models) or in pydantic, and model
-   validators run once before the write. `save()` compares the encoding with the stored bytes in
-   Rust ([section 6.1](#61-create-put-save-and-delete)).
+   validators run once before the write. `save()` computes its diff in Rust
+   ([section 6.1](#61-create-put-save-and-delete)).
 7. **What instances cost in memory:** each loaded instance keeps a copy of its document's raw
    bytes for `save()`'s diff and for its undeclared keys, about the size of the document. Reads
-   that never write back can use `project()` or `raw()`.
+   that never save use `read_only()`, `project()` or `raw()`, which keep no copy.
 
 Why Rust plans rather than dynamoxy's generated Python decoder: at thousands of documents, the
 cost is the per-field Python work itself (dictionary lookups, calls, checks), and generating
@@ -1484,8 +1700,8 @@ benchmark, with how it was run.
 | --- | --- |
 | A synchronous API | bsonic is async, like dynamoxy. Wrapping each call in an event loop would cost the speed that is the point. |
 | A client held by the model class, or taken from a context variable | Models hold no client ([dynamoxy ADR 0017][dynamoxy-adr-0017] keeps the door open for an explicit scope later). |
-| References between documents that load themselves | Hidden queries, N+1 reads and unclear consistency. `lookup()` in aggregations, or a second query, says what it reads. |
-| Updates that read other fields (`set(User.a + User.b)`), and `set_if_not_exists()` | They need pipeline updates, whose expressions need `$literal` everywhere ([section 4.2](#42-values-stay-values)). `raw_update([...])` covers them until a typed form is designed. |
+| References between documents that load themselves | Hidden queries, N+1 reads and unclear consistency. `Ref[...]` fields fetch when asked ([section 3.6](#36-embedded-documents)), and `lookup()` in aggregations says what it reads. |
+| Updates that read other fields (`User.last_seen.set(User.created_at)`), and `set_if_not_exists()` | They need pipeline updates, whose expressions need `$literal` everywhere ([section 4.2](#42-values-stay-values)). `raw_update([...])` covers them until a typed form is designed. |
 | Typed conditions on full documents in change streams | A `$match` on looked-up documents can lose its resume token while documents are deleted quickly ([change streams][change-streams]). Filter by operation type, or use `raw_pipeline`. |
 | GridFS, time series and capped collections, views | Other access patterns. The dict-level API reaches them. |
 | Client-side field-level and Queryable Encryption | A large, separate design. |
@@ -1509,9 +1725,9 @@ Each has a recommendation, which this document assumes until someone decides oth
    The alternatives are a mypy plugin, which pyright and pyrefly would not run, or a verbose form
    such as `User.address / Address.city`. **Recommendation:** the runtime check, with typed
    top-level paths, and no plugin. Add the verbose form only if users ask for it.
-3. **Validation of pydantic models on reads.** **Recommendation:** off by default, since the
-   documents were validated when written and decoding is exact. Offer `validate_reads=True`
-   for collections that other services write.
+3. **Validation on reads.** **Recommendation:** off by default, since the documents were
+   validated when written and decoding is exact. Offer `validate_reads=True`, strict for pydantic
+   models, for collections that other services write.
 4. **`save()` of an unchanged instance sends nothing.** It skips the version check and leaves
    `updated_at` alone. **Recommendation:** keep it. A save that should prove the version is
    current uses `update(instance)` with no actions, which checks the version and returns the
@@ -1538,6 +1754,18 @@ Each has a recommendation, which this document assumes until someone decides oth
 11. **Default read concern of transactions.** **Recommendation:** `"snapshot"`, as
     [section 7](#7-transactions-and-sessions) explains, rather than inheriting the client's
     (usually `"local"`).
+12. **`check()` on unversioned models.** A check must modify the document to make a concurrent
+    writer conflict. The alternative to refusing it is to write a lock key, as the manual's
+    example does with `lockId` ([production considerations][transactions-production]), which adds
+    a key that other readers see. **Recommendation:** refuse it, and point at `version()`.
+13. **Conditional writes in batches on 7.0.** One request each gives every write its own answer;
+    one request per collection is faster but can only report how many matched nothing.
+    **Recommendation:** one request each, sent concurrently, until 7.0 is dropped.
+14. **Index names.** MongoDB's key-based names let bsonic recognize indexes made by hand, but
+    collide when partial filters or collations differ. **Recommendation:** key-based names for
+    plain indexes, and a hash suffix for those with a partial filter or a collation
+    ([section 3.11](#311-indexes-declared-on-the-model)), rather than bsonic's own names for every
+    index.
 
 ## 18. Names: dynamoxy and bsonic
 
@@ -1551,7 +1779,9 @@ Each has a recommendation, which this document assumes until someone decides oth
 | `unique=True` with guard items | `unique=True` with a unique index | MongoDB enforces it ([section 3.10](#310-unique-fields)) |
 | `entity=`, `type_attribute=` | the same, for subclasses | Polymorphic reads ([section 3.13](#313-polymorphic-models)) |
 | `datetime_format=` | none | BSON has a date type |
-| `write_ids=`, `_wid` | none | Retryable writes ([section 11](#11-errors)) |
+| `write_ids=`, `_wid` | none | Retryable writes, and the ids and versions bsonic writes ([section 6.7](#67-cancellation-and-unknown-outcomes)) |
+| `save()` of a new unversioned instance: `put()` | `create()` | A new instance never overwrites ([section 6.1](#61-create-put-save-and-delete)) |
+| `tx.check()`: a condition check | `tx.check()`: a conditional update of the version | MongoDB detects conflicts between writes only ([section 7](#7-transactions-and-sessions)) |
 | `query()`, `scan()` | `find()` | No partitions to choose between |
 | `.where()` (sort key condition) | `filter()` | One kind of condition |
 | `.descending()` | `.sort(path.desc())` | Any field sorts |
@@ -1603,6 +1833,8 @@ bsonic follows or departs from them.
 [driver-sessions]: https://github.com/mongodb/specifications/blob/master/source/sessions/driver-sessions.md
 [eq]: https://www.mongodb.com/docs/v8.0/reference/operator/query/eq/
 [estimated-count]: https://www.mongodb.com/docs/v8.0/reference/method/db.collection.estimatedDocumentCount/
+[find-and-modify]: https://www.mongodb.com/docs/v8.0/reference/command/findAndModify/
+[find-and-modify-70]: https://www.mongodb.com/docs/v7.0/reference/command/findAndModify/
 [find-one-and-update]: https://www.mongodb.com/docs/v8.0/reference/method/db.collection.findOneAndUpdate/
 [geo-2dsphere]: https://www.mongodb.com/docs/v8.0/core/indexes/index-types/geospatial/2dsphere/
 [hedged-reads]: https://www.mongodb.com/docs/v8.0/core/read-preference-hedge-option/
@@ -1613,6 +1845,7 @@ bsonic follows or departs from them.
 [maintain-uniqueness]: https://www.mongodb.com/docs/v8.0/tutorial/maintain-uniqueness-in-sharded-clusters/
 [max-staleness]: https://www.mongodb.com/docs/v8.0/core/read-preference-staleness/
 [partial-indexes]: https://www.mongodb.com/docs/v8.0/core/index-partial/
+[pep-612]: https://peps.python.org/pep-0612/
 [pymongo-with-transaction]: https://pymongo.readthedocs.io/en/4.16.0/api/pymongo/client_session.html
 [read-concern]: https://www.mongodb.com/docs/v8.0/reference/read-concern/
 [read-preference]: https://www.mongodb.com/docs/v8.0/core/read-preference/
@@ -1629,5 +1862,6 @@ bsonic follows or departs from them.
 [unique-indexes]: https://www.mongodb.com/docs/v8.0/core/index-unique/
 [update-command]: https://www.mongodb.com/docs/v8.0/reference/command/update/
 [update-one]: https://www.mongodb.com/docs/v8.0/reference/method/db.collection.updateOne/
+[update-one-70]: https://www.mongodb.com/docs/v7.0/reference/method/db.collection.updateOne/
 [watch]: https://www.mongodb.com/docs/v8.0/reference/method/db.collection.watch/
 [write-concern]: https://www.mongodb.com/docs/v8.0/reference/write-concern/
