@@ -1147,11 +1147,14 @@ async for change in client.model(Order).watch(
   names. MongoDB may report an update as a `replace` ([change events][change-events]), so
   handlers of updates also take replaces.
 - `change.new` is the post-image or the looked-up document. `full_document=` takes
-  `"update_lookup"`, `"when_available"` or `"required"`. The last two read post-images, which
-  exist only on a collection with `change_stream_images=True`. Without them, `change.new` of an
-  update is `None` unless the stream asks for `"update_lookup"`, which reads the document as it
-  is when the event is processed, not as the update left it. `change.old` needs pre-images:
-  `change_stream_images=True` on the model makes `ensure_indexes()` set
+  `"update_lookup"`, `"when_available"` or `"required"` ([`watch()`][watch]). The last two read
+  post-images, which exist only on a collection with `change_stream_images=True`. When an
+  update's post-image is missing, `"when_available"` gives `change.new` as `None`, and
+  `"required"` makes MongoDB fail the stream, which `watch()` raises as a `ServerError` with
+  MongoDB's code. `"update_lookup"` needs no images: it reads the most recent majority-committed
+  version of the document, not the one the update left. `full_document_before_change=` takes
+  `"when_available"` or `"required"` with the same meanings for pre-images, which `change.old`
+  holds. `change_stream_images=True` on the model makes `ensure_indexes()` set
   `changeStreamPreAndPostImages` on the collection ([change streams][change-streams]). Images
   decode into instances bound to the repository, and polymorphic models decode by entity.
 - `change.update` holds `updatedFields` decoded with the fields' codecs where the paths are
@@ -1626,4 +1629,5 @@ bsonic follows or departs from them.
 [unique-indexes]: https://www.mongodb.com/docs/v8.0/core/index-unique/
 [update-command]: https://www.mongodb.com/docs/v8.0/reference/command/update/
 [update-one]: https://www.mongodb.com/docs/v8.0/reference/method/db.collection.updateOne/
+[watch]: https://www.mongodb.com/docs/v8.0/reference/method/db.collection.watch/
 [write-concern]: https://www.mongodb.com/docs/v8.0/reference/write-concern/
