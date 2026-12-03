@@ -1,0 +1,35 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.pyrefly_cache/
+.mypy_cache/
+.hypothesis/
+.coverage
+coverage.xml
+htmlcov/
+dist/
+build/
+wheelhouse/
+
+# MongoDB servers started by scripts/mongodb.py and the test fixtures (binaries are cached
+# outside the repository, never committed)
+/.mongodb/
+
+# Publish kits of agents that cannot push (.claude/skills/bsonic-pull-requests)
+/.stacks/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

@@ -1,0 +1,13 @@
+# Architecture decision records
+
+An ADR records a decision that shapes bsonic, with its context and consequences. Write one when a
+change alters a layer boundary, a stored or wire format, a default with behavioural impact, or a
+guarantee (an invariant in [architecture.md](../architecture.md)). Number them in order
+(`NNNN-short-title.md`) and list them below; `scripts/check_consistency.py` checks the list.
+
+Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR adjusts it),
+**Superseded by NNNN**, **Deprecated**.
+
+| ADR | Decision | Status |
+| --- | --- | --- |
+| [0001](0001-rust-core-python-api.md) | Rust core for protocol, timing and I/O; Python for models and application objects | Accepted |

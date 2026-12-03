@@ -1,0 +1,130 @@
+# AGENTS.md - working on bsonic
+
+This file is for AI agents (and humans) changing bsonic itself.
+
+bsonic is a typed, async MongoDB ORM for Python with a Rust core, modelled on
+[dynamoxy](https://github.com/kalaspuff/dynamoxy): a Rust core (`crates/bsonic-core`), a thin
+PyO3 binding (`crates/bsonic-py` → `bsonic._core`) and the Python API (`python/bsonic`). Read
+[docs/architecture.md](docs/architecture.md) before any non-trivial change. It defines the
+layers and the invariants you must preserve.
+
+## Repository map
+
+```text
+crates/bsonic-core/src/          Rust core (no Python)
+crates/bsonic-py/src/            PyO3 binding: the native module bsonic._core
+python/bsonic/                   Python API
+python/bsonic/_core.pyi          Type stubs of the native module - keep in sync with crates/bsonic-py
+tests/unit|integration|e2e       pytest suites
+tests/typecheck/                 Typing suite: what pyright, mypy and pyrefly infer and refuse (scripts/check_typing.py)
+examples/                        Runnable examples
+docs/                            Architecture, ADRs, guides, reference
+.claude/skills/                  Skills for agents developing bsonic (this repository)
+scripts/                         check_consistency.py, check_typing.py, release.py, release_notes.py, smoke_test.py
+.github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml
+```
+
+`docs/design/` and `spikes/` belong to design work of their own: `spikes/` holds prototypes that
+stay out of the build, the linters and CI.
+
+## Setup and commands
+
+Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.astral.sh/uv/). No Docker.
+
+| Task | Command |
+| --- | --- |
+| Install/refresh everything (builds the extension) | `uv sync` |
+| All checks (what CI runs) | `make check` |
+| Python tests | `uv run pytest -n auto --dist worksteal` (`make test`; without `-n` they run one at a time, easier for debugging one test) |
+| Rust tests | `cargo test --workspace` |
+| Lint/format Python | `uv run ruff check --fix python tests examples scripts && uv run ruff format python tests examples scripts` |
+| Type check Python | `uv run pyrefly check` |
+| Typing suite and examples with pyright, mypy and pyrefly | `uv run python scripts/check_typing.py` |
+| Lint/format Rust | `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings` |
+| Docs drift checks | `uv run python scripts/check_consistency.py` |
+| Release wheels for all Linux targets | `make wheels` |
+| Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
+| Lint GitHub workflows | `uvx --from actionlint-py actionlint` (part of `make lint`) |
+
+`uv run ...` rebuilds the native extension automatically when Rust sources change (`[tool.uv]
+cache-keys`). Set `CARGO_TARGET_DIR` outside the repository if the workspace is a slow mounted
+volume.
+
+## Golden rules
+
+1. **Respect the layer split.** Protocol, timing and I/O → Rust core. Models, validation,
+   hooks, logging and OpenTelemetry → Python. The binding crate contains conversions and the
+   asyncio bridge only.
+2. **Never break the invariants** in docs/architecture.md.
+3. **Every behaviour change ships with tests, docs and a changelog-worthy commit message.** CI
+   enforces formatting, lint, types (pyrefly; `tests/typecheck` with pyright and mypy too),
+   clippy `-D warnings`, tests on Python 3.12-3.15, and `scripts/check_consistency.py`.
+4. **Errors are actionable.** Messages say what to change; server errors keep their code.
+5. **The public API is typed and documented.** Google-style docstrings, PEP 695 generics,
+   `from __future__ import annotations`, no `Any` where a real type exists, `@override` on
+   overrides. Rust public items need docs (`missing_docs`); `unsafe` is forbidden.
+6. **No required runtime dependencies** in the Python package. pydantic and OpenTelemetry are
+   extras, imported lazily.
+7. **Values never become operators.** A value from user input must never be read by MongoDB as
+   an operator or a field path.
+8. **Measure before you claim a speed-up.** Performance is a feature: numbers in docs and pull
+   requests come from measurements, with how they were taken.
+
+## Change checklists
+
+**New native API**: Rust binding in `crates/bsonic-py`, `python/bsonic/_core.pyi` (CI compares
+names and methods), Python wrapper, tests.
+
+**New public name**: `python/bsonic/__init__.py` `__all__` (sorted), docs, tests.
+
+**Bug fix**: reproduce with a failing test first, fix, keep the test.
+
+## Testing guidance
+
+* Rust unit tests live next to the code (`#[tokio::test(start_paused = true)]` for timing).
+* CI runs pytest in parallel (`-n auto --dist worksteal`, pytest-xdist): a test must not depend
+  on another having run before it or in the same process, and wall-clock bounds must leave room
+  for a loaded machine.
+* `BSONIC_TEST_EVENT_LOOP=uvloop uv run pytest ...` runs every async test on uvloop's event loop.
+* Examples are tests: if you change the API, update `examples/`.
+* Never pipe test output through `head`/`tail` without `set -o pipefail`.
+
+## Documentation duties
+
+Update in the same change: the guide in `docs/guides/`, `docs/reference/*`, `docs/architecture.md`
+for structural changes, a new ADR for decisions, docstrings everywhere, and `CHANGELOG.md` notes
+under `[Unreleased]` when the commit message is not enough. The README stays short, honest about
+what exists, and links to the docs.
+
+## Commits, PRs and releases
+
+* Conventional commits (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `test:`, `ci:`, `build:`,
+  `chore:`; `feat!:` or `BREAKING CHANGE:` for breaking changes). PR titles are checked, squash
+  merges use them, and git-cliff builds the changelog from them.
+* Agents that can push to GitHub work in their own checkout like any contributor: commit on a
+  branch, push it, open the pull request with `gh pr create`, and follow its checks
+  (`gh pr checks`) and reviews. Merging, pushes to main and releases stay with the maintainer
+  unless they ask.
+* Agents never force-push a published branch or rewrite its commits: fixes, review changes and
+  updates from main are new commits or merges.
+* Pull requests are squash-merged: the title becomes the subject of the commit on main and its
+  changelog line, the description its body. Write descriptions for that history: what changes
+  and why, how it was verified, the migration of a breaking change, and no instructions for
+  whoever merges. Write each paragraph and list item on one line. Split large changes into
+  stacked pull requests that each pass CI. `.claude/skills/bsonic-pull-requests` covers pull
+  requests, stacks, and fixing failed checks.
+* One version for the workspace (`Cargo.toml` `[workspace.package]`); the Python package takes it
+  from the binding crate. While 0.x, breaking changes bump the minor version.
+* Release: run the "Prepare release" workflow, polish the generated CHANGELOG.md section in the PR
+  and squash-merge it. The tag is created and `release.yml` builds, tests and publishes (to PyPI
+  through trusted publishing only). See `.claude/skills/bsonic-release`.
+
+## Things to avoid
+
+* Threads or Tokio runtimes outside the binding's runtime module; calling into Python (or taking
+  the GIL) from Rust threads.
+* Holding a `parking_lot` lock across `.await`.
+* Long timeouts in tests; `time.sleep` in async code; global mutable state in Python modules.
+* Logging document contents or key values (they may contain personal data).
+* Weakening validation to make a test pass.
+* Committing MongoDB binaries, or anything under `spikes/` into the build, lint or CI.

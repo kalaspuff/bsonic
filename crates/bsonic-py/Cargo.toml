@@ -1,0 +1,29 @@
+[package]
+name = "bsonic-py"
+description = "Python bindings for bsonic (built with maturin into bsonic._core)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+# Covered by the Python test suite; a Rust test harness would have to link libpython.
+test = false
+doctest = false
+
+[dependencies]
+bsonic-core.workspace = true
+pyo3.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
