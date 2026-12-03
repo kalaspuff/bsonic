@@ -1219,13 +1219,16 @@ cannot apply a write twice, since the server recognizes a retry ([retryable writ
 **Resolving them.** An instance remembers its unresolved write: the id bsonic generated for it,
 and the version token the write set on a versioned model. Calling the same method on the instance
 again first reads the document by id to settle it. `create()` succeeds without writing when the
-document with that generated id exists (with that token, on a versioned model). `save()`,
-`update()` and `delete()` of a versioned instance succeed without writing when the stored version
-is that token, and are sent again when it is still the version read. That is what dynamoxy's write
-ids do ([dynamoxy ADR 0016][dynamoxy-adr-0016]), with values bsonic writes anyway. Unversioned
-models can tell less: `put()` and `save()` (whose `$set` is the same the second time) can be
-sent again, but an increment, a push or a write by filter cannot be told apart from another
-writer's, so bsonic raises `WriteOutcomeUnknownError` again until the instance is refreshed. A
+document with that generated id exists (with that token, on a versioned model). `save()` and
+`update()` of a versioned instance succeed without writing when the stored version is that token,
+and are sent again when it is still the version read. `delete()` writes no token and leaves
+nothing to read, so a document that is gone counts as deleted, and `delete()` returns `None`, as
+it does for a document already deleted; one still there with the version read is deleted again.
+That is what dynamoxy's write ids do ([dynamoxy ADR 0016][dynamoxy-adr-0016]), with values bsonic
+writes anyway. Unversioned models can tell less: `put()`, `save()` (whose `$set` is the same the
+second time) and `delete()` (on the same terms) can be sent again, but an increment, a push or a
+write by filter cannot be told apart from another writer's, so bsonic raises
+`WriteOutcomeUnknownError` again until the instance is refreshed. A
 write that must apply once needs a version.
 
 ## 7. Transactions and sessions
@@ -1372,10 +1375,13 @@ async for change in client.model(Order).watch(
   whose image does not decode raises `ChangeDecodeError` with `.resume_token`, so a consumer can
   record it and go on after it, as dynamoxy's `StreamRecordError` lets a Lambda function do.
 - **Subclasses** of a polymorphic model watch their own entities: bsonic drops other entities'
-  events as it decodes them, by the type attribute of `change.new` or `change.old`. A delete
-  event carries only the document key, so a subclass's `watch()` that includes deletes needs
-  pre-images (`change_stream_images=True`), and raises `ConfigurationError` before opening the
-  stream without them.
+  events as it decodes them, by the type attribute of `change.new` or `change.old`. Inserts and
+  replaces carry the document, but an update carries it only with `full_document=` or
+  `full_document_before_change=`, and a delete only with `full_document_before_change=`, which
+  needs `change_stream_images=True`. A subclass's `watch()` whose operations lack what tells
+  their entity raises `ConfigurationError` before opening the stream. An event whose entity is
+  still unknown, such as an update whose `"update_lookup"` found the document deleted and that
+  has no pre-image, is dropped with a `document.skipped` event.
 - `client.watch(Order, Payment)` watches several models' collections in one stream and yields
   `Change[Order | Payment]`. `raw_pipeline=[...]` adds stages, `$match` included.
 
