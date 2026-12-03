@@ -1,0 +1,67 @@
+{
+ "machine": {
+  "python": "3.15.0",
+  "platform": "Linux-6.18.35-aarch64-with-glibc2.41",
+  "machine": "aarch64",
+  "cpus": "4"
+ },
+ "encode": {
+  "table": "encode",
+  "python": "3.15",
+  "gc": true,
+  "rows": {
+   "PyMongo bson.encode: dicts": {
+    "1": 4.190080061097821e-06,
+    "10000": 0.040485687999762376
+   },
+   "PyMongo: dataclass -> dict by hand -> bson.encode": {
+    "1": 4.824866533069952e-06,
+    "10000": 0.047082292000141024
+   },
+   "PyMongo: dataclass -> dataclasses.asdict -> bson.encode": {
+    "1": 1.7900132353829307e-05,
+    "10000": 0.17976987499969255
+   },
+   "PyMongo: pydantic -> model_dump(by_alias) -> bson.encode": {
+    "1": 6.796743697933158e-06,
+    "10000": 0.06719429199984006
+   },
+   "Rust: dicts": {
+    "1": 9.721455139687404e-07,
+    "10000": 0.008625084000414063
+   },
+   "Rust: dataclass plan": {
+    "1": 8.679435488316343e-07,
+    "10000": 0.00731412499999351
+   },
+   "Rust: dataclass plan, kept in Rust (no bytes objects)": {
+    "1": 7.997551506918439e-07,
+    "10000": 0.006710520500064376
+   },
+   "Rust: slots dataclass plan": {
+    "1": 6.672574466179829e-07,
+    "10000": 0.0053876664999279456
+   },
+   "Rust: pydantic plan": {
+    "1": 9.654999998993775e-07,
+    "10000": 0.00835262500004319
+   },
+   "Rust, safe PyO3 only: dicts": {
+    "1": 9.766905861852138e-07,
+    "10000": 0.008646458000384882
+   },
+   "Rust, safe PyO3 only: dataclass plan": {
+    "1": 9.027773223818859e-07,
+    "10000": 0.007743875000187472
+   },
+   "Rust, safe PyO3 only: slots dataclass plan": {
+    "1": 9.190888890887622e-07,
+    "10000": 0.007820687499815904
+   },
+   "Rust, safe PyO3 only: pydantic plan": {
+    "1": 1.2323406303510992e-06,
+    "10000": 0.01086166699997193
+   }
+  }
+ }
+}
