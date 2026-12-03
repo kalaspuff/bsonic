@@ -328,12 +328,21 @@ pub fn model(w: &mut Writer, plan: &Plan, instance: &Bound<'_, PyAny>, depth: us
         return Err(PyValueError::new_err("documents nest too deeply"));
     }
     let py = instance.py();
+    // The slot offsets (and the attribute names) are the plan's class's: an object of another
+    // class has other memory at those offsets.
+    if !instance.is_instance(plan.cls.bind(py))? {
+        let name = instance.get_type().name()?;
+        return Err(PyTypeError::new_err(format!("expected an instance of {}, got {name}", plan.cls.bind(py).name()?)));
+    }
     let at = w.start();
     for field in &plan.fields {
         let item = match (plan.storage, field.offset) {
             _ if w.safe => instance.getattr(field.attr.bind(py))?,
             (Storage::Slots, Some(offset)) => {
-                // SAFETY: an object slot of this class; NULL when unset.
+                // SAFETY: an object slot of the plan's class (the instance is one, checked above,
+                // and subclasses keep their bases' slots at the same offsets); NULL when unset.
+                // Sound with the GIL only: on free-threaded Python another thread may replace and
+                // free the value between this read and the reference taken below.
                 let ptr = unsafe { *instance.as_ptr().cast::<u8>().offset(offset).cast::<*mut ffi::PyObject>() };
                 if ptr.is_null() {
                     return Err(PyValueError::new_err(format!("{}: not set", String::from_utf8_lossy(&field.key))));

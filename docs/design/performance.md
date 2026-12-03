@@ -28,10 +28,10 @@ a realistic shape of 15 fields, 529 bytes of BSON on average:
 3. **Native models keep their values in `__slots__`, not in an instance dict behind Python
    descriptors.**
    * A slot read costs 7 ns. A Python descriptor per field costs 72 ns, as dynamoxy's `Attr`
-     does and the model-layer design in review proposes
-     ([pull request #2](https://github.com/kalaspuff/bsonic/pull/2), section 3.1).
-   * Installing a `__dict__` from Rust (that design's section 15) was the slowest way to build
-     an instance, and it slows the class's later instances.
+     does and the model-layer design proposes ([api.md section 3.1](api.md#31-fields)).
+   * Installing a `__dict__` from Rust ([api.md section 15](api.md#15-performance)) was the
+     slowest way to build an instance, and it slows the class's later instances.
+   * This proposal would change those two sections of [api.md](api.md).
 4. **Pydantic models are built from Rust the way `model_construct()` builds them, when that is
    exact.** Exact means no validators, `model_post_init`, private attributes, kept extras,
    constraints, or annotations the plan cannot check. Other pydantic models get Rust-decoded
@@ -185,22 +185,23 @@ once.
 
 | | 1 document | ns per document of 10,000 | 3.15t |
 | --- | ---: | ---: | ---: |
-| PyMongo `bson.encode`: dicts | 4.2 µs | 4,049 | 4,154 |
-| PyMongo: dataclass to dict by hand, then `bson.encode` | 4.8 µs | 4,708 | 5,070 |
-| PyMongo: `dataclasses.asdict()`, then `bson.encode` | 18 µs | 17,977 | 20,123 |
-| PyMongo: pydantic `model_dump(by_alias=True)`, then `bson.encode` | 6.8 µs | 6,719 | 9,369 |
-| Rust: dicts | 1.0 µs | 863 | 2,792 |
-| Rust: dataclass plan (attributes read with `PyObject_GenericGetAttr`) | 0.9 µs | 731 | 1,386 |
-| Rust: dataclass plan, kept in Rust (no `bytes` objects) | 0.8 µs | 671 | 1,322 |
-| **Rust: slots dataclass plan (slots read at offsets)** | 0.7 µs | 539 | 1,213 |
-| Rust: pydantic plan | 1.0 µs | 835 | 1,483 |
-| Rust, safe PyO3 calls only (`getattr`): dicts | 1.0 µs | 865 | 2,802 |
-| Rust, safe PyO3 calls only (`getattr`): dataclass plan | 0.9 µs | 774 | 1,427 |
-| **Rust, safe PyO3 calls only (`getattr`): slots dataclass plan** | 0.9 µs | 782 | 1,463 |
-| Rust, safe PyO3 calls only (`getattr`): pydantic plan | 1.2 µs | 1,086 | 1,815 |
+| PyMongo `bson.encode`: dicts | 4.2 µs | 4,242 | 4,141 |
+| PyMongo: dataclass to dict by hand, then `bson.encode` | 4.8 µs | 4,702 | 4,977 |
+| PyMongo: `dataclasses.asdict()`, then `bson.encode` | 19 µs | 18,629 | 20,051 |
+| PyMongo: pydantic `model_dump(by_alias=True)`, then `bson.encode` | 6.8 µs | 6,734 | 9,319 |
+| Rust: dicts | 1.0 µs | 873 | 2,797 |
+| Rust: dataclass plan (attributes read with `PyObject_GenericGetAttr`) | 0.9 µs | 766 | 1,394 |
+| Rust: dataclass plan, kept in Rust (no `bytes` objects) | 0.8 µs | 742 | 1,336 |
+| **Rust: slots dataclass plan (slots read at offsets)** | 0.7 µs | 597 | 1,218 |
+| Rust: pydantic plan | 1.0 µs | 894 | 1,497 |
+| Rust, safe PyO3 calls only (`getattr`): dicts | 1.0 µs | 928 | 2,809 |
+| Rust, safe PyO3 calls only (`getattr`): dataclass plan | 1.0 µs | 845 | 1,433 |
+| **Rust, safe PyO3 calls only (`getattr`): slots dataclass plan** | 1.0 µs | 906 | 1,467 |
+| Rust, safe PyO3 calls only (`getattr`): pydantic plan | 1.3 µs | 1,129 | 1,818 |
 
 PyMongo needs a dict per document, so its rows include turning the model into one. Every
-encoder's output was checked byte for byte against `bson.encode`.
+encoder's output was checked byte for byte against `bson.encode`. Every Rust row that encodes a
+model first checks that the object is an instance of the plan's class.
 
 ### Awaits
 
@@ -285,7 +286,7 @@ between its ticks show how long the event loop ran nothing else. GC collections 
 | Values in `__slots__` | The fastest to build and to read (7 ns). Fewer GC-tracked objects than instances with a `__dict__` set | Models created with slots (by the metaclass). The persistence state and raw bytes go in slots too | Instances take no attributes beyond their slots |
 | Values in an instance dict, filled by `setattr` | 10 to 14% slower to build than slots at offsets; reads about the same | None | Fast only while the class keeps CPython's shared keys: never replace `__dict__` |
 | A Python data descriptor per field (`Attr` as in dynamoxy) | Reads 10x a slot read (72 ns) | Typed paths on the class for free | Validation on assignment for free |
-| Fast paths with `unsafe` (`tp_alloc`, slot offsets, `PyObject_GenericSetAttr`) | Safe PyO3 calls took 21 to 61% longer to build instances, and up to 45% longer to encode | An exception to `forbid(unsafe_code)`: one module, each call with its invariant | Slots are written only into new, unshared instances, at offsets the class's member descriptors give when the plan is made. Slot reads at offsets are sound only with the GIL |
+| Fast paths with `unsafe` (`tp_alloc`, slot offsets, `PyObject_GenericSetAttr`) | Safe PyO3 calls took 21 to 61% longer to build instances, and up to 52% longer to encode | An exception to `forbid(unsafe_code)`: one module, each call with its invariant | Slots are written only into new, unshared instances, at offsets the class's member descriptors give when the plan is made. Slot reads at offsets are sound only on an instance of the plan's class (checked first), and only with the GIL |
 | Safe PyO3 calls only | 2 to 4.4x faster than PyMongo plus Python | None | A model's own `__setattr__` costs a Python call per field on every read |
 | Pydantic, built as `model_construct()` does, from Rust | 2.8 to 4x faster than `model_validate()` on PyMongo dicts | Detecting when it is exact | For exact models only, equal to `model_validate()`: fields, `model_dump()`, `model_fields_set` |
 | Pydantic, Rust dicts, `TypeAdapter(list[Model])` | 1.2 to 2.3x faster than `model_validate()` per document on PyMongo dicts | None | Full pydantic validation |
@@ -329,12 +330,14 @@ between its ticks show how long the event loop ran nothing else. GC collections 
 
 ### Where a model keeps its values
 
-The model-layer design in review ([pull request #2](https://github.com/kalaspuff/bsonic/pull/2))
-takes dynamoxy's approach (dynamoxy's ADR 0006):
+The model-layer design, [api.md](api.md), takes dynamoxy's approach (dynamoxy's ADR 0006):
 
 * each field is an `Attr` data descriptor, which is the value on instances, a typed path on the
-  class, and validation on assignment;
-* decoding builds each instance's `__dict__` and installs it (its section 15).
+  class, and validation on assignment ([section 3.1](api.md#31-fields));
+* decoding builds each instance's `__dict__` and installs it
+  ([section 15](api.md#15-performance)).
+
+If this proposal is accepted, those two sections of api.md change with it.
 
 The spike measured both choices, and both cost more than they need to:
 
@@ -386,10 +389,15 @@ build instances:
 Each call would carry the invariant that makes it sound. The instance is new and no other thread
 has seen it, even on free-threaded Python.
 
-Dicts and lists cost nothing extra in safe code, so they stay safe. Encoding should read values
-through the member descriptors (`getattr`, 45% slower than offsets) unless the GIL is enabled.
-On free-threaded Python, another thread may replace and free a slot's value between a raw read
-and its reference count increment.
+Dicts and lists cost nothing extra in safe code, so they stay safe. Encoding reads slots at
+offsets on two conditions:
+
+* **The object is an instance of the plan's class, checked before the first read.** Subclasses
+  keep their bases' slots at the same offsets. An object of another class has other memory
+  there: `encode_model(5, plan)` would read past a small int.
+* **The GIL is enabled.** On free-threaded Python, another thread may replace and free a slot's
+  value between a raw read and its reference count increment. There, encoding should read values
+  through the member descriptors (`getattr`, 52% slower than offsets).
 
 If the maintainer prefers to keep `forbid(unsafe_code)`, the safe design is still 2 to 4.4
 times faster than PyMongo plus Python.
@@ -472,9 +480,9 @@ The plan drives encoding too:
 * Datetimes become milliseconds. Naive datetimes are taken as UTC.
 * Dict values are encoded generically, refusing `$`-prefixed keys and NUL characters in keys.
 
-Building the dict that `bson.encode` needs already costs as much as Rust's whole encoding when
-done by hand (0.7 µs), and several times more through `asdict()` or `model_dump()`. So PyMongo's
-encoder has nothing to offer here.
+Building by hand the dict that `bson.encode` needs already costs 0.5 µs, most of what Rust's
+whole encoding costs (0.6 to 0.9 µs). Through `asdict()` or `model_dump()` it costs several
+times more. So PyMongo's encoder has nothing to offer here.
 
 ### Free-threaded Python
 
@@ -484,8 +492,8 @@ The prototype runs on 3.15t (`gil_used = false`), and every check passes there.
 
 * Decoding cost 3 to 35% more than on 3.15: slots models 2,105 against 1,696 ns, pydantic 3,908
   against 3,792, dicts 2,957 against 2,197.
-* Encoding cost 1.8 to 3.2 times more: slots models 1,213 against 539 ns, dicts 2,792 against
-  863. It stayed faster than PyMongo's on 3.15t.
+* Encoding cost 1.6 to 3.2 times more: slots models 1,218 against 597 ns, dicts 2,797 against
+  873. It stayed faster than PyMongo's on 3.15t.
 * PyO3 does reference counting through function calls on free-threaded builds. Holding one
   critical section per container did not change the encoding numbers, since PyO3's iterators
   otherwise take one per item. The rest of the cost is still to profile.

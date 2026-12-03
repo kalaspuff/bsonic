@@ -116,6 +116,10 @@ def main() -> None:
     wrong.age = "old"
     refused(lambda: sd.encode_model(wrong, user), TypeError)
     refused(lambda: sd.decode_dicts(raw[:-3]), ValueError)
+    # Slot offsets are read only from instances of the plan's class.
+    refused(lambda: sd.encode_model(5, slots), TypeError)
+    refused(lambda: sd.encode_models([built[0]], slots), TypeError)
+    refused(lambda: sd.encode_models([models.slots_user_from_dict(native[0]), 5], slots), TypeError)
 
     # Mutation fuzz: whole documents with a few bytes changed decode or raise, never crash.
     rng = random.Random(7)
