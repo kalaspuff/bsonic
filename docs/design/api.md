@@ -1378,10 +1378,13 @@ async for change in client.model(Order).watch(
   events as it decodes them, by the type attribute of `change.new` or `change.old`. Inserts and
   replaces carry the document, but an update carries it only with `full_document=` or
   `full_document_before_change=`, and a delete only with `full_document_before_change=`, which
-  needs `change_stream_images=True`. A subclass's `watch()` whose operations lack what tells
-  their entity raises `ConfigurationError` before opening the stream. An event whose entity is
-  still unknown, such as an update whose `"update_lookup"` found the document deleted and that
-  has no pre-image, is dropped with a `document.skipped` event.
+  needs `change_stream_images=True`, as do `"when_available"` and `"required"`. A subclass's
+  `watch()` whose operations lack what tells their entity, or that asks for images on a model
+  without `change_stream_images=True`, raises `ConfigurationError` before opening the stream.
+  An event that names another entity is dropped. One that arrives without any image (an image
+  that expired, an `"update_lookup"` that found the document deleted) is not taken for another
+  entity's: it raises `ChangeDecodeError` with its `.resume_token`, like a change that does not
+  decode, so the consumer decides whether to go on after it.
 - `client.watch(Order, Payment)` watches several models' collections in one stream and yields
   `Change[Order | Payment]`. `raw_pipeline=[...]` adds stages, `$match` included.
 
