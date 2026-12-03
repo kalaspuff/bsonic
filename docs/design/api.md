@@ -632,7 +632,9 @@ since `and` or `if` with a condition is always a mistake.
 | `Place.location.within(area)`, `.intersects(area)` | `$geoWithin`, `$geoIntersects` |
 | `a & b` | `{"$and": [a, b]}` |
 | `a \| b` | `{"$or": [a, b]}` |
-| `~(User.age > 3)` | `{"age": {"$not": {"$gt": 3}}}`; `~(a & b)` becomes `$nor` |
+| `~(User.age > 3)` | `{"age": {"$not": {"$gt": 3}}}` |
+| `~(a \| b)` | `{"$nor": [a, b]}`: neither |
+| `~(a & b)` | `{"$nor": [{"$and": [a, b]}]}`: not both |
 
 - **Nested paths** (`User.address.city`) are checked against the embedded document's class
   when the expression is built: a typo raises `AttributeError` with a suggestion, usually when
@@ -782,12 +784,32 @@ page.cursor  # opaque text; None on the last page
 next_page = await recent.after(page.cursor).page()
 ```
 
-- bsonic appends `_id` to the sort, so the order is total and no document is skipped or repeated
-  between pages.
+- bsonic appends `_id` to the sort, in the direction of the last sort field, so the order is
+  total and no document is skipped or repeated between pages.
 - A cursor holds the last document's sort values, encoded as BSON, plus a fingerprint of the
   query's sort. `after()` checks the fingerprint, decodes the values with the codecs of the sort
   fields, and turns them into a range condition. A cursor from an API client can therefore only
   move the page, never change the filter.
+- The range condition follows MongoDB's sort order, not only `$gt` and `$lt`, which match values
+  of the operand's BSON type alone ([comparison order][comparison-order]). Null and a missing key
+  sort alike, before every number, string or date. So for an optional sort field, a page that
+  ends on a value adds "or null" to the next condition when the sort is descending, and a page
+  that ends on null continues with the nulls after its `_id`, then (ascending) every value:
+
+  ```python
+  # ascending by User.age, the last page ended on age 30 and id X:
+  {"$or": [{"age": {"$gt": 30}}, {"age": {"$eq": 30}, "_id": {"$gt": X}}]}
+  # descending by User.age, the same last document:
+  {"$or": [{"age": {"$lt": 30}}, {"age": {"$eq": 30}, "_id": {"$lt": X}}, {"age": {"$eq": None}}]}
+  # ascending by User.age, the last page ended on a null age and id X:
+  {"$or": [{"age": {"$eq": None}, "_id": {"$gt": X}}, {"age": {"$ne": None}}]}
+  ```
+
+- `page()` and `after()` refuse, with a `TypeError` before any request, a sort on a field whose
+  values may have more than one BSON type besides null (a union, `Any`) or may be arrays.
+  MongoDB sorts an array by its smallest element ascending and its largest descending
+  ([comparison order][comparison-order]), and no range condition on the field follows that
+  order. Iteration, `first()` and `all()` sort on such fields as MongoDB does.
 - Cursors are not signed. They show the sort values of the last document (an email address,
   when sorting by email). See [open question 5](#17-open-questions).
 - `.skip(n)` exists for small offsets, but the server walks every skipped document.
@@ -804,6 +826,14 @@ is dynamoxy's `.prefetch()`, which bsonic turns on by default, one batch ahead. 
 page read ahead for nothing costs read capacity; in MongoDB, a batch read ahead costs the server
 some work on a cursor it holds anyway. Memory stays bounded at two batches, a loop that stops
 early wastes at most one batch, and `.prefetch(0)` turns it off.
+
+A query on an explicit `bsonic.Session`, or in a transaction, does not prefetch. A session runs
+one operation at a time: the drivers' sessions specification makes sessions "designed for
+sequential operations" ([driver sessions][driver-sessions]), and the Rust driver takes a session
+by exclusive reference. Without this, a loop that updates each account it reads,
+`async for account in Account.find(session): await account.update(...)`, would have its
+`getMore` and an update in flight on one session at once. The core also runs the operations of one session one after another, so two
+tasks that share a session wait for each other rather than interleave.
 
 **Cursor lifetime.** The server closes a cursor that sits idle for 10 minutes, and a session
 that sits idle for 30 ([cursors][cursors]). A consumer that takes longer per batch gets
@@ -859,8 +889,13 @@ deleted = await users.delete(user)  # the deleted document, or None
 | `create(doc)` | `insertOne` | `DocumentAlreadyExistsError` for the `_id`, `UniqueConstraintError` for other unique indexes |
 | `put(doc)` | `replaceOne` with `upsert`; a loaded instance keeps its undeclared keys | `UniqueConstraintError` |
 | `save(doc)`, new instance | `create()` for versioned models, `put()` for others (dynamoxy's rule) | as those |
-| `save(doc)`, loaded instance | `updateOne` filtered on `_id`, the shard key and the version read, with `$set` and `$unset` of what changed, `updated_at` and a new version | `VersionConflictError` (versioned), `DocumentNotFoundError` (unversioned) |
-| `delete(target)` | `findOneAndDelete` filtered on `_id`, the shard key and the version read | `VersionConflictError` |
+| `save(doc)`, loaded instance | `updateOne` filtered on `_id`, the shard key and the version read, with `$set` and `$unset` of what changed, `updated_at` and a new version | `DocumentNotFoundError` when the document is gone, `VersionConflictError` when its version changed |
+| `delete(target)` | `findOneAndDelete` filtered on `_id`, the shard key and the version read | `VersionConflictError` when its version changed; returns `None` when the document is gone |
+
+When the filter of `save()`, `update()` or `delete()` matches nothing, one read by id tells
+why: the document is gone, its version changed, or `condition=` does not hold. The read
+happens only on failure, so a document that another writer deleted is never reported as saved by
+another writer.
 
 Every write of an existing document takes `condition=`, which adds a filter. When the condition
 does not hold, the write raises `ConditionalCheckFailedError`, with `.document` set to the stored
@@ -877,9 +912,9 @@ compares arrays whole. When nothing changed, `save()` sends nothing and returns.
 - Why compare encodings rather than track assignments: changes in place, such as
   `user.tags.append("x")` and `user.address.city = "Lund"`, change no attribute of the instance,
   but they change its encoding.
-- Why a loaded, unversioned instance whose document is gone raises `DocumentNotFoundError`
-  instead of writing the document again: `save()` writes changes to the document that was read,
-  and a deleted document stays deleted. `put()` writes it again. This differs from dynamoxy,
+- Why a loaded instance whose document is gone raises `DocumentNotFoundError` instead of
+  writing the document again, versioned or not: `save()` writes changes to the document that was
+  read, and a deleted document stays deleted. `put()` writes it again. This differs from dynamoxy,
   whose `save()` is `put()` for unversioned models.
 - Arrays are replaced whole. Concurrent edits of one array need update actions (`push`, `pull`)
   or a version.
@@ -1085,6 +1120,10 @@ a secondary right after the write needs a causally consistent session to see it
 ## 8. Change streams
 
 ```python
+class Order(bsonic.Model, collection="orders", change_stream_images=True):  # pre- and post-images
+    ...
+
+
 async for change in client.model(Order).watch(
     operations=("insert", "update", "replace", "delete"), full_document="when_available"
 ):
@@ -1108,7 +1147,10 @@ async for change in client.model(Order).watch(
   names. MongoDB may report an update as a `replace` ([change events][change-events]), so
   handlers of updates also take replaces.
 - `change.new` is the post-image or the looked-up document. `full_document=` takes
-  `"update_lookup"`, `"when_available"` or `"required"`. `change.old` needs pre-images:
+  `"update_lookup"`, `"when_available"` or `"required"`. The last two read post-images, which
+  exist only on a collection with `change_stream_images=True`. Without them, `change.new` of an
+  update is `None` unless the stream asks for `"update_lookup"`, which reads the document as it
+  is when the event is processed, not as the update left it. `change.old` needs pre-images:
   `change_stream_images=True` on the model makes `ensure_indexes()` set
   `changeStreamPreAndPostImages` on the collection ([change streams][change-streams]). Images
   decode into instances bound to the repository, and polymorphic models decode by entity.
@@ -1403,9 +1445,10 @@ Python. bsonic does that work once, in Rust, from the bytes the server sent.
    call per document. `validate_reads=True` adds one call to pydantic's validator (pydantic-core,
    also Rust) per document.
 5. **The loop stays responsive.** A batch is converted on the event loop's thread, which holds
-   the GIL anyway, about a millisecond at a time. Between steps, other tasks run, as in
-   dynamoxy's asyncio bridge ([dynamoxy ADR 0010][dynamoxy-adr-0010]). The next `getMore` is
-   already in flight ([section 5.4](#54-pages-batches-and-prefetching)).
+   the GIL anyway, in steps bounded by a time budget. Between steps, other tasks run, as in
+   dynamoxy's asyncio bridge ([dynamoxy ADR 0010][dynamoxy-adr-0010]), whose budget is set to
+   1 ms; bsonic's budget is set once the benchmark measures what a step costs. Outside sessions,
+   the next `getMore` is already in flight ([section 5.4](#54-pages-batches-and-prefetching)).
 6. **Writes in reverse.** An encode plan writes BSON straight from the instance's `__dict__`.
    Validation already happened on assignment (native models) or in pydantic, and model
    validators run once before the write. `save()` compares the encoding with the stored bytes in
@@ -1554,6 +1597,7 @@ bsonic follows or departs from them.
 [convert-to-unique]: https://www.mongodb.com/docs/v8.0/core/index-unique/convert-to-unique/
 [cursors]: https://www.mongodb.com/docs/v8.0/core/cursors/
 [dot-dollar]: https://www.mongodb.com/docs/v8.0/core/dot-dollar-considerations/
+[driver-sessions]: https://github.com/mongodb/specifications/blob/master/source/sessions/driver-sessions.md
 [eq]: https://www.mongodb.com/docs/v8.0/reference/operator/query/eq/
 [estimated-count]: https://www.mongodb.com/docs/v8.0/reference/method/db.collection.estimatedDocumentCount/
 [find-one-and-update]: https://www.mongodb.com/docs/v8.0/reference/method/db.collection.findOneAndUpdate/
