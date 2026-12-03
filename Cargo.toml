@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/bsonic-core", "crates/bsonic-py"]
+
+# The single version of the project: the Python package takes it from the binding crate.
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/kalaspuff/bsonic"
+authors = ["Carl Oscar Aaro <hello@carloscar.com>"]
+
+[workspace.dependencies]
+bsonic-core = { path = "crates/bsonic-core", version = "0.1.0" }
+pyo3 = { version = "0.30", features = ["abi3-py312"] }
+
+# Local/editable builds: optimized but quick to compile.
+[profile.release]
+lto = false
+codegen-units = 16
+strip = "symbols"
+
+# Published wheels (`maturin build --profile dist`): maximum optimization.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+# Dependencies stay reasonably fast in debug builds and tests.
+[profile.dev.package."*"]
+opt-level = 1

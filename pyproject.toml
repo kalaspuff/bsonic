@@ -1,0 +1,182 @@
+[build-system]
+requires = ["maturin>=1.15,<2"]
+build-backend = "maturin"
+
+[project]
+name = "bsonic"
+description = "A typed, async MongoDB ORM for Python with a Rust core."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Carl Oscar Aaro", email = "hello@carloscar.com" }]
+keywords = ["mongodb", "bson", "orm", "asyncio", "pydantic", "rust", "opentelemetry"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+dynamic = ["version"]
+# No required dependencies: integrations are extras, imported lazily.
+dependencies = []
+
+[project.optional-dependencies]
+pydantic = ["pydantic>=2.7"]
+otel = ["opentelemetry-api>=1.25"]
+all = ["pydantic>=2.7", "opentelemetry-api>=1.25"]
+
+[project.urls]
+Homepage = "https://github.com/kalaspuff/bsonic"
+Documentation = "https://github.com/kalaspuff/bsonic/tree/main/docs"
+Repository = "https://github.com/kalaspuff/bsonic"
+Issues = "https://github.com/kalaspuff/bsonic/issues"
+Changelog = "https://github.com/kalaspuff/bsonic/blob/main/CHANGELOG.md"
+
+[project.scripts]
+bsonic = "bsonic.__main__:main"
+
+[dependency-groups]
+test = [
+    "pytest>=9",
+    "pytest-asyncio>=1.4",
+    "pytest-timeout>=2.4",
+    "pytest-cov>=7",
+    "pytest-xdist>=3.8",
+    "hypothesis>=6.140",
+    # The asyncio bridge under uvloop (BSONIC_TEST_EVENT_LOOP=uvloop).
+    "uvloop>=0.21; sys_platform != 'win32'",
+]
+lint = [
+    "ruff>=0.17",
+    "pyrefly>=1.3",
+    "mypy>=2.4",
+    "pyright[nodejs]>=1.1.414",
+]
+dev = [{ include-group = "test" }, { include-group = "lint" }, "maturin>=1.15,<2"]
+
+[tool.uv]
+default-groups = ["dev"]
+# Rebuild the native extension when Rust sources change (`uv run` keeps it fresh).
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "crates/**/*.rs" },
+    { file = "crates/**/Cargo.toml" },
+]
+
+[tool.maturin]
+manifest-path = "crates/bsonic-py/Cargo.toml"
+python-source = "python"
+module-name = "bsonic._core"
+include = [{ path = "LICENSE", format = "sdist" }]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["python", "tests", "examples", "scripts"]
+# spikes/ holds prototypes that are not part of the library, its checks or CI.
+extend-exclude = ["target", "spikes"]
+
+[tool.ruff.format]
+docstring-code-format = true
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "UP",       # pyupgrade (modern syntax for 3.12+)
+    "B",        # bugbear
+    "C4",       # comprehensions
+    "SIM",      # simplify
+    "RUF",      # ruff-specific
+    "ASYNC",    # async pitfalls
+    "PT",       # pytest style
+    "PIE",      # misc lints
+    "RET",      # return statements
+    "PERF",     # performance
+    "FURB",     # refurb
+    "TC",       # type-checking imports
+    "PYI",      # stub style
+    "N",        # naming
+    "D",        # docstrings (public API)
+    "BLE",      # blind except
+    "T20",      # print statements
+    "LOG",      # logging
+    "G",        # logging format
+    "S",        # security (bandit)
+    "ANN",      # annotations
+    "TRY",      # exception handling
+    "PGH",      # pygrep hooks
+    "FA",       # future annotations
+]
+ignore = [
+    "D105",    # magic method docstrings
+    "D107",    # __init__ docstrings (documented on the class)
+    "D203",    # conflicts with D211
+    "D213",    # conflicts with D212
+    "ANN401",  # Any is sometimes the honest type
+    "TRY003",  # long messages in exceptions are helpful
+    "S101",    # assert is used for invariants
+    "TC006",   # quoting cast() targets is noise
+    "ASYNC109", # `timeout` parameters are part of the public API
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+# Overrides are documented by the method they override.
+ignore-decorators = ["typing.override"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D", "ANN", "S", "PLR2004", "T20", "BLE001", "TRY", "N802", "PERF", "TC"]
+"examples/**" = ["D", "T20", "S", "ANN", "BLE001", "TRY", "TC", "PT"]
+"scripts/**" = ["T20", "S", "D", "ANN"]
+"python/bsonic/_core.pyi" = ["D", "PYI021", "N818"]
+"python/bsonic/__main__.py" = ["T20"]
+
+[tool.ruff.lint.flake8-type-checking]
+quote-annotations = true
+
+[tool.pyrefly]
+project-includes = ["python", "tests", "examples", "scripts"]
+project-excludes = ["spikes/**"]
+python-version = "3.12"
+search-path = ["python", "scripts"]
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+pythonpath = [".", "scripts"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+timeout = 180
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+filterwarnings = [
+    "error",
+    # Free-threaded interpreters turn the GIL on when they import bsonic._core.
+    "ignore:The global interpreter lock \\(GIL\\) has been enabled to load module 'bsonic._core':RuntimeWarning",
+]
+
+[tool.coverage.run]
+source = ["bsonic"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = ["if TYPE_CHECKING:", "@overload", "raise NotImplementedError", "\\.\\.\\."]

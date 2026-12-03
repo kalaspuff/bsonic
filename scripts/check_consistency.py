@@ -1,0 +1,206 @@
+"""Checks that code, stubs and documentation agree. Run by CI and ``make check``.
+
+    uv run python scripts/check_consistency.py
+
+Each check yields what to fix. Add a check whenever a new "remember to also update X" rule
+appears, so that agents and humans cannot forget it.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import sys
+import tomllib
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import bsonic
+from bsonic import _core
+
+ROOT = Path(__file__).resolve().parents[1]
+
+Check = Callable[[], Iterator[str]]
+CHECKS: list[Check] = []
+
+
+def check(function: Check) -> Check:
+    CHECKS.append(function)
+    return function
+
+
+def read(path: str) -> str:
+    return (ROOT / path).read_text(encoding="utf-8")
+
+
+def stub_names(tree: ast.Module) -> set[str]:
+    names = {node.name for node in tree.body if isinstance(node, ast.ClassDef | ast.FunctionDef)}
+    names |= {
+        node.target.id for node in tree.body if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    }
+    names |= {
+        target.id
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    names |= {node.name.id for node in tree.body if isinstance(node, ast.TypeAlias)}
+    return names
+
+
+def typed_dicts(tree: ast.Module) -> set[str]:
+    """Names of the stub's TypedDict classes, including subclasses of other TypedDicts."""
+    found = {"TypedDict"}
+    changed = True
+    while changed:
+        changed = False
+        for node in tree.body:
+            if (
+                isinstance(node, ast.ClassDef)
+                and node.name not in found
+                and any(isinstance(base, ast.Name) and base.id in found for base in node.bases)
+            ):
+                found.add(node.name)
+                changed = True
+    return found - {"TypedDict"}
+
+
+def type_aliases(tree: ast.Module) -> set[str]:
+    """Names the stub declares with ``type X = ...`` (typing-only)."""
+    return {node.name.id for node in tree.body if isinstance(node, ast.TypeAlias)}
+
+
+@check
+def stub_matches_native_module() -> Iterator[str]:
+    tree = ast.parse(read("python/bsonic/_core.pyi"))
+    names = stub_names(tree) - typed_dicts(tree) - type_aliases(tree)
+    runtime = {name for name in dir(_core) if not name.startswith("__") or name == "__version__"}
+    for name in sorted(runtime - names):
+        yield f"python/bsonic/_core.pyi is missing `{name}` (exported by crates/bsonic-py)"
+    for name in sorted(names - runtime):
+        yield f"python/bsonic/_core.pyi declares `{name}`, which the native module does not export"
+    for class_name in sorted(names & runtime):
+        runtime_object = getattr(_core, class_name)
+        if not isinstance(runtime_object, type) or issubclass(runtime_object, BaseException):
+            continue
+        stub_class = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+        stub_members = {
+            node.name for node in stub_class.body if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        }
+        stub_members |= {
+            node.target.id
+            for node in stub_class.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+        }
+        runtime_members = {member for member in vars(runtime_object) if not member.startswith("_")}
+        for member in sorted(runtime_members - stub_members):
+            yield f"python/bsonic/_core.pyi: `{class_name}.{member}` is missing"
+        for member in sorted(stub_members - runtime_members - {"__init__", "__new__", "__eq__", "__hash__"}):
+            if not member.startswith("_") and not hasattr(runtime_object, member):
+                yield f"python/bsonic/_core.pyi: `{class_name}.{member}` does not exist at runtime"
+
+
+@check
+def public_api_defined() -> Iterator[str]:
+    for name in bsonic.__all__:  # ruff (RUF022) keeps the list sorted
+        if not hasattr(bsonic, name):
+            yield f"bsonic.__all__ lists `{name}`, which the package does not define"
+
+
+@check
+def submodules_typed() -> Iterator[str]:
+    # Runtime binds every imported submodule on the package; type checkers only see the ones
+    # `__init__.py` imports as `from bsonic import m as m` or lists in `__all__`.
+    tree = ast.parse(read("python/bsonic/__init__.py"))
+    bound = {
+        alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.module == "bsonic"
+        for alias in node.names
+        if alias.asname == alias.name or alias.name in bsonic.__all__
+    }
+    for path in sorted((ROOT / "python" / "bsonic").glob("*.py")):
+        if not path.stem.startswith("_") and path.stem not in bound:
+            yield f"python/bsonic/__init__.py must import `from bsonic import {path.stem} as {path.stem}`"
+
+
+@check
+def examples_listed() -> Iterator[str]:
+    readme = read("examples/README.md")
+    for path in sorted((ROOT / "examples").glob("*.py")):
+        if not path.stem.startswith("_") and f"]({path.name})" not in readme:
+            yield f"examples/README.md does not list {path.name}"
+
+
+@check
+def docs_linked() -> Iterator[str]:
+    index = read("docs/index.md")
+    for folder in ("guides", "reference"):
+        for path in sorted((ROOT / "docs" / folder).glob("*.md")):
+            if f"{folder}/{path.name}" not in index:
+                yield f"docs/index.md does not link docs/{folder}/{path.name}"
+
+
+@check
+def adrs_indexed() -> Iterator[str]:
+    index = read("docs/adr/README.md")
+    for path in sorted((ROOT / "docs" / "adr").glob("[0-9][0-9][0-9][0-9]-*.md")):
+        if f"({path.name})" not in index:
+            yield f"docs/adr/README.md does not list {path.name}"
+        if not re.search(r"^Status: \*{0,2}\w", path.read_text(encoding="utf-8"), re.MULTILINE):
+            yield f"docs/adr/{path.name} needs a 'Status: ...' line"
+
+
+@check
+def versions_agree() -> Iterator[str]:
+    cargo = tomllib.loads(read("Cargo.toml"))
+    version = cargo["workspace"]["package"]["version"]
+    if bsonic.__version__ != version:
+        yield f"installed bsonic {bsonic.__version__} != Cargo.toml {version} (rebuild: `uv sync`)"
+    core_dependency = cargo["workspace"]["dependencies"]["bsonic-core"]["version"]
+    if core_dependency != version:
+        yield f"Cargo.toml workspace dependency bsonic-core = {core_dependency}, expected {version}"
+    changelog = read("CHANGELOG.md")
+    if "## [Unreleased]" not in changelog:
+        yield "CHANGELOG.md must keep a '## [Unreleased]' section"
+    if f"## [{version}]" not in changelog:
+        yield f"CHANGELOG.md has no section for the current version {version}"
+
+
+@check
+def skills_have_frontmatter() -> Iterator[str]:
+    for path in sorted((ROOT / ".claude" / "skills").glob("*/SKILL.md")):
+        text = path.read_text(encoding="utf-8")
+        match = re.match(r"---\nname: ([a-z0-9-]+)\ndescription: (.+?)\n---\n", text, re.DOTALL)
+        relative = path.relative_to(ROOT)
+        if match is None:
+            yield f"{relative} needs frontmatter with `name` and `description`"
+        elif match.group(1) != path.parent.name:
+            yield f"{relative}: name {match.group(1)!r} must match its directory {path.parent.name!r}"
+        elif "Use when" not in match.group(2):
+            yield f"{relative}: the description must say when to use the skill ('Use when ...')"
+
+
+@check
+def no_mongodb_binaries_in_the_repository() -> Iterator[str]:
+    # The test harness caches MongoDB releases outside the repository (scripts/mongodb.py).
+    for name in ("mongod", "mongos", "mongod.exe", "mongos.exe"):
+        for path in ROOT.rglob(name):
+            if not any(part in {"target", ".venv", ".mongodb", ".git"} for part in path.relative_to(ROOT).parts):
+                yield f"{path.relative_to(ROOT)}: MongoDB binaries must not be in the repository"
+
+
+def main() -> int:
+    problems = [problem for function in CHECKS for problem in function()]
+    for problem in problems:
+        print(f"✗ {problem}")
+    if problems:
+        print(f"\n{len(problems)} consistency problem(s). See AGENTS.md for the rules.")
+        return 1
+    print(f"✓ {len(CHECKS)} consistency checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
