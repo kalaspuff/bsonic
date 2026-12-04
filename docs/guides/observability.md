@@ -56,7 +56,8 @@ The counters are kept in Rust without locks and read on demand. Each operation h
 `ping`, `server_version` (its first call; later ones answer without a request), `command`,
 `list_database_names`, `drop_database`, `list_collection_names`, `insert_one`, `insert_many`,
 `find_one`, `find` (the first batch of a query), `get_more` (each further batch), `update_one`,
-`update_many`, `replace_one`, `delete_one`, `delete_many`, `count_documents`, `aggregate`,
+`update_many`, `replace_one`, `delete_one`, `delete_many`, `find_one_and_update`,
+`find_one_and_replace`, `find_one_and_delete`, `count_documents`, `aggregate`,
 `create_indexes`, `list_indexes`, `drop_index` and `drop`, the session operations of the
 core, `start_session`, `commit_transaction` and `abort_transaction`, and change streams: `watch`
 (opening one) and `watch_get_more` (each batch, which waits for changes up to `max_await_time`,

@@ -176,6 +176,7 @@ class CoreClient:
         raw: Literal[True],
         session: CoreSession | None = None,
     ) -> Awaitable[tuple[RawBatch, CoreCursor[RawBatch] | None]]: ...
+    @overload
     def find_one(
         self,
         database: str,
@@ -189,8 +190,68 @@ class CoreClient:
         max_time: float | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        raw: Literal[False] = False,
         session: CoreSession | None = None,
     ) -> Awaitable[Document | None]: ...
+    @overload
+    def find_one(
+        self,
+        database: str,
+        collection: str,
+        filter: Mapping[str, Any],
+        *,
+        projection: Mapping[str, Any] | None = None,
+        sort: Mapping[str, Any] | None = None,
+        skip: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[True],
+        session: CoreSession | None = None,
+    ) -> Awaitable[bytes | None]: ...
+    @overload
+    def find_and_modify(
+        self,
+        database: str,
+        collection: str,
+        filter: Mapping[str, Any],
+        *,
+        update: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        replacement: Mapping[str, Any] | None = None,
+        sort: Mapping[str, Any] | None = None,
+        projection: Mapping[str, Any] | None = None,
+        upsert: bool = False,
+        return_after: bool = False,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        max_time: float | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[False] = False,
+        session: CoreSession | None = None,
+    ) -> Awaitable[Document | None]: ...
+    @overload
+    def find_and_modify(
+        self,
+        database: str,
+        collection: str,
+        filter: Mapping[str, Any],
+        *,
+        update: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        replacement: Mapping[str, Any] | None = None,
+        sort: Mapping[str, Any] | None = None,
+        projection: Mapping[str, Any] | None = None,
+        upsert: bool = False,
+        return_after: bool = False,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        max_time: float | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[True],
+        session: CoreSession | None = None,
+    ) -> Awaitable[bytes | None]: ...
     def update(
         self,
         database: str,
