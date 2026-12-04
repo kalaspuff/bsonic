@@ -48,6 +48,8 @@ async def model_streams(client: bsonic.Client, at: bsonic.Timestamp) -> None:
                 assert_type(change.update.touches("status"), bool)
                 assert_type(change.update.get(Order.status), str | None)
                 assert_type(change.update.get(Order.total, 0), int)
+                assert_type(f"{change.update.get(Order.status)}", str)  # no context to infer from
+                assert_type(change.update.get(Order.status) or "", str)
                 assert_type(change.update.updated, Mapping[str, Any])
                 assert_type(change.update.removed, tuple[str, ...])
                 assert_type(change.update.truncated, Mapping[str, int])

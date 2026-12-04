@@ -44,7 +44,7 @@ from bsonic.change_stream import (
 )
 from bsonic.concerns import NONE
 from bsonic.errors import ChangeDecodeError, ChangeStreamInvalidatedError, DocumentDecodeError, FieldError
-from bsonic.expressions import Path
+from bsonic.expressions import Path, _Value
 from bsonic.types import Timestamp
 
 if TYPE_CHECKING:
@@ -124,9 +124,9 @@ class UpdateDescription:
         return False
 
     @overload
-    def get[T](self, path: Path[T], /) -> T | None: ...
+    def get[T](self, path: _Value[T], /) -> T | None: ...
     @overload
-    def get[T, D](self, path: Path[T], default: D, /) -> T | D: ...
+    def get[T, D](self, path: _Value[T], default: D, /) -> T | D: ...
     @overload
     def get(self, path: str, default: Any = None, /) -> Any: ...
     def get(self, path: Path[Any] | str, default: Any = None, /) -> Any:
