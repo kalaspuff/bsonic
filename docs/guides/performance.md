@@ -91,11 +91,13 @@ python scripts/mongodb.py run -- uv run --with pymongo --with pydantic python sc
 ```
 
 `uv run` builds a quicker, less optimized extension than the published one. For numbers to
-compare with these, build the wheel as it is published, on an otherwise idle machine:
+compare with these, build the wheel as it is published, for the interpreter of the environment it
+goes into (wheels are made for one Python version each), and measure on an otherwise idle machine:
 
 ```sh
-maturin build --locked --profile dist --out target/benchmark
+rm -rf target/benchmark
 uv venv -p 3.15 target/benchmark/venv
+uv run maturin build --locked --profile dist --out target/benchmark -i target/benchmark/venv/bin/python
 uv pip install --python target/benchmark/venv target/benchmark/bsonic-*.whl pymongo pydantic
 python scripts/mongodb.py run -- target/benchmark/venv/bin/python scripts/benchmark.py
 ```

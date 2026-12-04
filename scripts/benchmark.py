@@ -24,10 +24,13 @@ of one. Time per call, which includes the round trips, is reported too. The summ
 the README's format.
 
 The README's numbers come from the extension built as it is published (``uv run`` builds a quicker,
-less optimized one) on an otherwise idle machine; the script warns when the load is high:
+less optimized one) on an otherwise idle machine; the script warns when the load is high. The wheel
+is built for the interpreter of the environment it goes into (``-i``), since wheels are made for
+one Python version each:
 
-    maturin build --locked --profile dist --out target/benchmark
+    rm -rf target/benchmark
     uv venv -p 3.15 target/benchmark/venv
+    uv run maturin build --locked --profile dist --out target/benchmark -i target/benchmark/venv/bin/python
     uv pip install --python target/benchmark/venv target/benchmark/bsonic-*.whl pymongo pydantic
     python scripts/mongodb.py run -- target/benchmark/venv/bin/python scripts/benchmark.py
 """
