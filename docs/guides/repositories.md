@@ -144,8 +144,9 @@ does with the documents they cannot fix is its `on_decode_error`, or the model's
 | `"skip"` | Leaves it out and emits `document.skipped`, which names the model, the collection and the fields (never the id or the values) |
 | a function | Receives the error and returns an instance in its place, or `None` to leave it out |
 
-`get()` and `refresh()` always raise. A document read through an upgrade keeps its stored bytes,
-so `save()` writes what the upgrade changed: a job that saves each document migrates a collection.
+`get()`, `refresh()` and deletes (once the document is deleted) always raise. A document read
+through an upgrade keeps its stored bytes, so `save()` writes what the upgrade changed: a job that
+saves each document migrates a collection.
 
 ## Writes of one document
 
@@ -242,8 +243,10 @@ ones) are not bound: their methods raise `RuntimeError` before any I/O, naming t
 
 Methods marked `@bsonic.before_save`, `after_save`, `before_update`, `after_update`,
 `before_delete` and `after_delete` (sync or async) run around the writes of instances: a `before_*`
-hook that raises aborts the write, an `after_*` one raises after it. `@bsonic.after_load` methods (sync) run on each instance read by `get()`,
-`refresh()` and queries. Writes by filter and by id run no instance hooks.
+hook that raises aborts the write, an `after_*` one raises after it. Writes by filter and by id run
+no instance hooks. `@bsonic.after_load` methods (sync) run on every instance built or refilled from
+a stored document: those that reads and queries return, an instance that `refresh()` or `update()`
+refilled, and the documents that deletes and writes by filter return.
 
 ## Polymorphic models
 

@@ -251,6 +251,16 @@ async def test_upgraded_documents_are_read_and_saved_upgraded(models: bsonic.Cli
     assert sorted(item.age for item in await repository.find().all()) == [7, 41]
     await instance.save()  # writes what the upgrade changed
     assert (await stored(models, Versioned, old))["age"] == 41
+    gone = ObjectId()
+    await repository.collection.insert_one({"_id": gone, "age": "3"})
+    deleted = await repository.delete(gone)  # a delete returns the document upgraded, unbound
+    assert deleted is not None
+    assert deleted.age == 3
+    assert not deleted.is_loaded
+    await repository.collection.insert_one({"_id": gone, "age": "three"})
+    with pytest.raises(bsonic.DocumentDecodeError):
+        await repository.delete(gone)  # deleted, but it does not fit
+    assert await repository.collection.count_documents({"_id": gone}) == 0
 
 
 # ---- put ---------------------------------------------------------------------------------------
@@ -492,7 +502,11 @@ async def test_hooks_run_around_writes_and_after_reads(models: bsonic.Client) ->
     assert read.events == ["after_load"]
     assert [found.events for found in await hooked.find().all()] == [["after_load"]]
     await read.update(Hooked.name.set("b"))
-    assert read.events == ["after_load", "before_update", "after_update"]
+    assert read.events == ["after_load", "after_update"]  # the stored result refilled it
+    deleted = await read.delete()
+    assert deleted is not None
+    assert deleted.events == ["after_load"]
+    assert not deleted.is_loaded
     keep = await hooked.create(Hooked(name="keep"))
     with pytest.raises(ValueError, match="kept"):
         await keep.delete()

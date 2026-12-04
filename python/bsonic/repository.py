@@ -304,6 +304,18 @@ class Repository[M: Model]:
             _after_load(instance)
         return instance
 
+    def _deleted(self, data: bytes) -> M:
+        """A document a delete returned, as an unbound instance that is not loaded (upgraded if it must be)."""
+        try:
+            instance = _core.decode_model(self._plan, data, keep_raw=False)
+        except DocumentDecodeError as error:
+            instance = self._upgraded(data, error)
+            object.__setattr__(instance, "_bsonic_raw", None)
+            object.__setattr__(instance, "_bsonic_repo", None)
+        if self._loads:
+            _after_load(instance)
+        return instance
+
     def _upgraded(self, data: bytes, error: DocumentDecodeError) -> Any:
         """The document upgraded by the ``@bsonic.upgrade`` methods of the class it was read as.
 
@@ -779,6 +791,8 @@ class Repository[M: Model]:
         if instance is None:
             return self._load(data)
         self._refill(instance, data)
+        if self._loads:
+            _after_load(instance)
         await _run_hooks(instance, kind.schema, "after_update")
         return instance
 
@@ -887,6 +901,7 @@ class Repository[M: Model]:
         Raises:
             VersionConflictError: Another writer changed the instance's document since it was read.
             ConditionalCheckFailedError: ``condition`` does not hold.
+            DocumentDecodeError: The deleted document does not fit the model (it is deleted).
         """
         model = self.model_class
         instance: Any = target if isinstance(target, model) else None
@@ -912,7 +927,7 @@ class Repository[M: Model]:
             if not isinstance(refusal, DocumentNotFoundError):
                 raise refusal
             return None
-        deleted = _decoded(self._plan, data)
+        deleted = self._deleted(data)
         if instance is not None:
             object.__setattr__(instance, "_bsonic_raw", None)
             await _run_hooks(instance, kind.schema, "after_delete")
@@ -974,11 +989,15 @@ class Repository[M: Model]:
     async def find_one_and_delete(
         self, filter: Condition | bool, /, *, sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None = None
     ) -> M | None:
-        """Deletes the first document that meets ``filter`` (in ``sort`` order) and returns it, or ``None``."""
+        """Deletes the first document that meets ``filter`` (in ``sort`` order) and returns it, or ``None``.
+
+        Raises:
+            DocumentDecodeError: The deleted document does not fit the model (it is deleted).
+        """
         model = self.model_class
         query = self._scoped(compile_filter(_condition(filter), model))
         data = await self.collection._find_and_modify_raw(query, sort=_sort(sort, model))
-        return None if data is None else _decoded(self._plan, data)
+        return None if data is None else self._deleted(data)
 
     async def update_many(self, filter: Condition | bool, /, *actions: UpdateAction) -> UpdateResult:
         """Applies update actions to every document that meets ``filter`` (no instance hooks).
