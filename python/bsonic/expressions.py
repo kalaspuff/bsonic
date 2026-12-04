@@ -271,7 +271,10 @@ class Path[T]:
             if model is not None and self._root == _ABSOLUTE and not self._positional():
                 from bsonic.indexes import unique_types
 
-                found = unique_types(model).get(".".join(str(segment) for segment in self._stored))
+                types = unique_types(model)
+                if types is None:
+                    return None  # the indexes are not known yet: this condition goes without
+                found = types.get(".".join(str(segment) for segment in self._stored))
             self._unique = found
         return found
 

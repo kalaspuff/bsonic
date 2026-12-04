@@ -349,7 +349,7 @@ class Repository[M: Model]:
             found[path] = {"$eq": None if value is None else typed._encode(value)}
         return found
 
-    async def _check_shard_key(self, document: Mapping[str, Any], method: str) -> None:
+    async def _check_shard_key(self, document: Mapping[str, Any], method: str, *, instance: bool = False) -> None:
         """Refuses a ``findAndModify`` without an equality on the whole shard key on a server before 7.1.
 
         MongoDB 7.0 needs one on a sharded collection: the id alone does not do.
@@ -364,11 +364,14 @@ class Repository[M: Model]:
         if version >= (7, 1):
             return
         name = self.model_class.__name__
-        keywords = ", ".join(f"{field}=..." for field in missing)
+        if instance:
+            how = f"the instance has no value for {', '.join(missing)}"
+        else:
+            keywords = ", ".join(f"{field}=..." for field in missing)
+            how = f"give {keywords} (or a condition {name}.{missing[0]} == ...)"
         raise ValueError(
             f"{method}() of {name}: before MongoDB 7.1, findAndModify on a sharded collection needs an equality on "
-            f"the whole shard key, and the server is {version}; give {keywords} (or a condition "
-            f"{name}.{missing[0]} == ...)"
+            f"the whole shard key, and the server is {version}; {how}"
         )
 
     # ---- decoding ------------------------------------------------------------------------------
@@ -880,6 +883,8 @@ class Repository[M: Model]:
         model = self.model_class
         instance: Any = target if isinstance(target, model) else None
         cls: type = type(instance) if instance is not None else model
+        if instance is not None and shard_key:
+            raise TypeError(f"update() of a {cls.__name__} instance takes its shard key from the instance")
         kind = self._kind(cls)
         update, array_filters, guards = self._compile_update(actions, cls, kind)
         if instance is not None:
@@ -890,8 +895,6 @@ class Repository[M: Model]:
                 _refuse_unsaved(instance, kind, raw, self)
             id_value = _get(instance, "id")
             expected = _version_of(instance, kind) if loaded else _UNCHECKED
-            if shard_key:
-                raise TypeError(f"update() of a {cls.__name__} instance takes its shard key from the instance")
             shard = self._shard_of(instance)
         else:
             if isinstance(target, Model):
@@ -913,7 +916,7 @@ class Repository[M: Model]:
                 partial.update(parts)
             self._complete(update, cls, kind, instance, frozenset(given), partial)
         if returning:
-            await self._check_shard_key(filter, "update")
+            await self._check_shard_key(filter, "update", instance=instance is not None)
         try:
             if returning:
                 data = await self.collection._find_and_modify_raw(
@@ -1126,7 +1129,7 @@ class Repository[M: Model]:
             if spec is not None:
                 inserts[spec.stored] = _token() if value is None else value
         given, partial = _equalities(document, kind)
-        self._complete(update, model, kind, None, given | {"_id"} if "_id" in equal else given, partial)
+        self._complete(update, model, kind, None, given, partial)
         query = self._scoped(document)
         await self._check_shard_key(query, "get_or_create")
         try:
@@ -1201,14 +1204,14 @@ class Repository[M: Model]:
         model = self.model_class
         instance: Any = target if isinstance(target, model) else None
         cls: type = type(instance) if instance is not None else model
+        if instance is not None and shard_key:
+            raise TypeError(f"delete() of a {cls.__name__} instance takes its shard key from the instance")
         kind = self._kind(cls)
         if instance is not None:
             await _run_hooks(instance, kind.schema, "before_delete")
             raw = _get(instance, "_bsonic_raw")
             id_value = _get(instance, "id")
             expected = _version_of(instance, kind) if raw is not MISSING and raw is not None else _UNCHECKED
-            if shard_key:
-                raise TypeError(f"delete() of a {cls.__name__} instance takes its shard key from the instance")
             shard = self._shard_of(instance)
         else:
             if isinstance(target, Model):
@@ -1220,7 +1223,7 @@ class Repository[M: Model]:
         filter = self._write_filter(id_value, kind, expected, conditions, shard)
         if instance is None:
             filter = self._scoped(filter)
-        await self._check_shard_key(filter, "delete")
+        await self._check_shard_key(filter, "delete", instance=instance is not None)
         data = await self.collection._find_and_modify_raw(filter)
         if data is None:
             refusal = await self._refusal(cls, id_value, kind, expected, conditions, [], "delete", shard)

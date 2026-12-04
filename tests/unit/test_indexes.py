@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import sys
+import types
 from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
@@ -91,13 +93,13 @@ def test_index_keys_are_names_pairs_a_mapping_or_a_list_of_pairs() -> None:
         (lambda: bsonic.Index("a", ("b", True)), ValueError, "the kind of index key 'b'"),
         (lambda: bsonic.Index("a", "a"), ValueError, "index key 'a' is given twice"),
         (lambda: bsonic.Index(""), ValueError, "an index key needs a field name"),
-        (lambda: bsonic.Index(3), TypeError, "index keys are field names or"),
-        (lambda: bsonic.Index("a", unique=1), TypeError, "unique must be a bool"),
-        (lambda: bsonic.Index("a", partial_filter=3), TypeError, "partial_filter must be a filter or a condition"),
-        (lambda: bsonic.Index("a", collation="en"), TypeError, "collation must be a mapping"),
-        (lambda: bsonic.desc(3), TypeError, "desc() takes a field name"),
+        (lambda: bsonic.Index(3), TypeError, "index keys are field names or"),  # type: ignore[arg-type]
+        (lambda: bsonic.Index("a", unique=1), TypeError, "unique must be a bool"),  # type: ignore[arg-type]
+        (lambda: bsonic.Index("a", partial_filter=3), TypeError, "partial_filter must be a filter or a condition"),  # type: ignore[arg-type]
+        (lambda: bsonic.Index("a", collation="en"), TypeError, "collation must be a mapping"),  # type: ignore[arg-type]
+        (lambda: bsonic.desc(3), TypeError, "desc() takes a field name"),  # type: ignore[arg-type]
         (lambda: bsonic.hashed(""), TypeError, "hashed() takes a field name"),
-        (lambda: bsonic.ShardKey("a", bsonic.desc("b")), ValueError, "shard key 'b' must be ranged (1) or hashed"),
+        (lambda: bsonic.ShardKey("a", bsonic.desc("b")), ValueError, "shard key 'b' must be ranged (1) or hashed"),  # type: ignore[arg-type]
         (
             lambda: bsonic.ShardKey(bsonic.hashed("a"), bsonic.hashed("b")),
             ValueError,
@@ -274,6 +276,31 @@ def test_equality_on_an_optional_unique_field_adds_the_type_of_its_partial_index
     assert (Card.holder == "Ada").to_filter() == {"holder": {"$eq": "Ada", "$type": "string"}}
     assert (Visa.holder == "Ada").to_filter() == {"holder": {"$eq": "Ada", "$type": "string"}}
     assert (Payment.note == "n").to_filter() == {"note": {"$eq": "n", "$type": "string"}}
+
+
+def test_equality_before_a_class_an_annotation_names_is_defined_adds_the_type_once_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = types.ModuleType("bsonic_test_forward")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    namespace = module.__dict__
+    namespace.update(bsonic=bsonic, Attr=Attr, field=field)
+    exec(
+        """
+from __future__ import annotations
+
+class Person(bsonic.Model, collection="people"):
+    handle: Attr[str | None] = field(default=None, unique=True)
+
+class Owner(Person, entity="owner"):
+    pet: Attr[Pet | None] = None
+""",
+        namespace,
+    )
+    person = namespace["Person"]
+    assert (person.handle == "ada").to_filter() == {"handle": {"$eq": "ada"}}  # Owner's indexes are not known yet
+    exec("class Pet(bsonic.Document):\n    name: Attr[str]\n", namespace)
+    assert (person.handle == "ada").to_filter() == {"handle": {"$eq": "ada", "$type": "string"}}
 
 
 # ---- repositories --------------------------------------------------------------------------------

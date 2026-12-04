@@ -501,7 +501,7 @@ def index_named(cls: type, name: str) -> DeclaredIndex | None:
     return next((index for index in indexes if index.name == name), None)
 
 
-def unique_types(cls: type) -> Mapping[str, Any]:
+def unique_types(cls: type) -> Mapping[str, Any] | None:
     """The ``$type`` conditions that equality conditions on a model's optional unique fields add, by stored path.
 
     A unique index on an optional field indexes only the documents with a value (its partial
@@ -509,6 +509,10 @@ def unique_types(cls: type) -> Mapping[str, Any]:
     implies that partial filter: ``{"handle": {"$eq": "ada", "$type": "string"}}`` does, while
     ``{"handle": {"$eq": "ada"}}`` scans the collection. The condition changes no result for
     documents that fit the model. Built once per class.
+
+    Returns:
+        ``None`` while the collection's indexes cannot be resolved because a class that an
+        annotation of one of its models names is not defined yet: ask again later.
     """
     namespace = type.__getattribute__(cls, "__dict__")
     found = namespace.get("__bsonic_unique_types__")
@@ -518,7 +522,9 @@ def unique_types(cls: type) -> Mapping[str, Any]:
         if options is not None and options.is_model and not options.abstract:
             try:
                 indexes = model_indexes(cls)
-            except (TypeError, NameError):
+            except NameError:
+                return None
+            except TypeError:
                 indexes = ()
             for index in indexes:
                 if index.unique and index.types and (index.model is None or issubclass(cls, index.model)):
