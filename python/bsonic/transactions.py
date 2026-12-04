@@ -489,7 +489,7 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
         )
         writes = [write for _, _, write in planned[start:end]]
         answered, _, failure = await client._bulk_write(
-            [write.request() for write in writes],
+            [write.request(*write.repository._namespace()) for write in writes],
             ordered=True,
             concerns=NONE,
             target=target_of(writes),
