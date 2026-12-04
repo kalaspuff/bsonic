@@ -6,9 +6,9 @@
 
 > Status: **pre-alpha**. What exists: an async client of databases, collections and cursors on
 > the official MongoDB Rust driver, BSON conversion in Rust, typed errors, events, metrics and
-> OpenTelemetry, typed models with the indexes they declare, repositories that read and write
-> them, one document or a batch at a time, and an in-memory MongoDB for tests. Nothing is
-> published to PyPI yet.
+> OpenTelemetry, typed models with the indexes they declare, pydantic models stored the same way,
+> repositories that read and write them, one document or a batch at a time, and an in-memory
+> MongoDB for tests. Nothing is published to PyPI yet.
 
 ```python
 import asyncio
@@ -49,7 +49,25 @@ asyncio.run(main())
 ```
 
 Collections of dicts are there too (`client["app"]["users"].find(...)`), with the same checks of
-what is sent.
+what is sent. A pydantic model is stored the same way, and stays a pydantic model for an API's
+requests and responses (`uv add 'bsonic[pydantic]'`):
+
+```python
+from typing import Annotated
+
+from pydantic import Field
+
+
+class Customer(bsonic.PydanticModel, collection="customers"):
+    email: Annotated[str, bsonic.Unique()]
+    name: str = Field(min_length=1)
+    visits: int = Field(default=0, ge=0)
+
+
+ada = await Customer.create(client, email="ada@example.com", name="Ada")
+await ada.increment(bsonic.attr(Customer.visits))  # bsonic.attr() types the path for type checkers
+ada.model_dump_json()  # '{"id":"…","email":"ada@example.com","name":"Ada","visits":1}'
+```
 
 ## What there is
 
@@ -83,6 +101,10 @@ what is sent.
   validated on construction and assignment, stored as their annotations say, embedded documents,
   unions, enums, polymorphic models and codecs; a Rust plan per class reads documents straight
   into instances.
+- **Pydantic models** ([pydantic guide](docs/guides/pydantic.md)): `bsonic.PydanticModel` is a
+  pydantic model and a bsonic model, with field options as `Annotated` markers
+  (`bsonic.Unique()`, `bsonic.StoredName(...)`, ...); reads build instances in Rust as
+  `model_construct()` does, or have pydantic validate them when the model's validators must run.
 - **Repositories** ([reading and writing models](docs/guides/repositories.md)): `client.model(User)`
   creates, reads and finds instances with typed conditions ([queries](docs/guides/queries.md)),
   iterates with the next batch read ahead, pages with keyset cursors, saves only what changed with
@@ -94,9 +116,9 @@ what is sent.
   or 8.0 answers it (errors included) by a query engine that differential tests hold to real
   servers: documents, models, unique and partial indexes, cursors, sessions and transactions,
   with faults to inject. What it does not implement it refuses by name, never with a guess.
-- **Fast:** reading 100,000 documents into models takes 241 ms of the client's CPU, against
-  365 ms for PyMongo's dicts and 1.05 s for PyMongo with pydantic's `model_validate()`, in safe
-  Rust ([performance](#performance)).
+- **Fast:** reading 100,000 documents into models takes 251 ms of the client's CPU (388 ms into
+  pydantic models), against 373 ms for PyMongo's dicts and 1.07 s for PyMongo with pydantic's
+  `model_validate()`, in safe Rust ([performance](#performance)).
 - **Typed** for pyright, mypy and pyrefly, and **no required dependencies**.
 - **CPython 3.12 to 3.15, and free-threaded 3.14t and 3.15t** without the GIL: the native module
   is built for each interpreter, which encodes in less than half the time the stable ABI takes
@@ -107,16 +129,18 @@ what is sent.
 The CPU time of the client per call, against PyMongo's async client on the same server, with
 documents of 10 fields and an embedded document (`scripts/benchmark.py`):
 
-| | bsonic models | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
-| --- | ---: | ---: | ---: | ---: |
-| get one by id | 99 µs | 138 µs | 140 µs | 142 µs |
-| find 100 | 284 µs | 341 µs | 462 µs | 526 µs |
-| find 10,000 | 20.5 ms | 26.0 ms | 41.5 ms | 62.1 ms |
-| find 100,000 | 241 ms | 365 ms | 520 ms | 1,051 ms |
-| insert one | 98 µs | 127 µs | 145 µs | 136 µs |
-| insert 1,000 in one call | 7.8 ms | 3.9 ms | 12.0 ms | 7.6 ms |
+| | bsonic models | bsonic + pydantic | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| get one by id | 99 µs | 98 µs | 139 µs | 139 µs | 142 µs |
+| find 100 | 296 µs | 321 µs | 335 µs | 456 µs | 520 µs |
+| find 10,000 | 21.1 ms | 30.7 ms | 26.1 ms | 41.3 ms | 60.4 ms |
+| find 100,000 | 251 ms | 388 ms | 373 ms | 518 ms | 1,066 ms |
+| insert one | 103 µs | 105 µs | 128 µs | 147 µs | 137 µs |
+| insert 1,000 in one call | 7.6 ms | 8.0 ms | 3.9 ms | 11.8 ms | 7.5 ms |
 
 Writes include building the objects, which bsonic's models and pydantic's check as they are made.
+"bsonic + pydantic" reads `bsonic.PydanticModel`s that bsonic builds as `model_construct()` does;
+those that pydantic validates on reads take 470 ms for 100,000.
 Python 3.15, MongoDB 9.0, bsonic built as it is published, on a VM on Apple silicon with 4 CPUs.
 The [performance guide](docs/guides/performance.md) says how it is measured, and how to measure
 it again.

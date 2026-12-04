@@ -36,6 +36,7 @@ from bsonic._schema import schema_of
 from bsonic.expressions import Path
 from bsonic.indexes import model_indexes
 from bsonic.models import _get
+from bsonic.testing import memory_client
 
 
 class Address(BaseModel):  # a plain pydantic model: an embedded document
@@ -608,6 +609,29 @@ def test_validation_aliases_that_are_paths_are_refused_when_validated() -> None:
 
         class Nested(bsonic.PydanticModel, collection="nested", validate_reads=True):
             name: str = Field(validation_alias=AliasPath("names", 0))
+
+
+# ---- on the in-memory MongoDB -----------------------------------------------------------------------
+
+
+async def test_pydantic_models_run_on_the_in_memory_mongodb() -> None:
+    async with memory_client() as client:
+        await client.ensure_indexes(Customer)
+        ada = await Customer.create(client, email="ada@example.com", name="Ada", address=Address(street="Main 1"))
+        with pytest.raises(bsonic.UniqueConstraintError, match=r"Customer\.email is taken"):
+            await Customer.create(client, email="ada@example.com", name="Other")
+        ada.visits = 2
+        await ada.save()
+        await ada.increment(bsonic.attr(Customer.visits))
+        found = await Customer.find(client, bsonic.attr(Customer.address).city == "Oslo").all()
+        assert found == [ada]
+        assert (found[0].visits, found[0].version) == (3, ada.version)
+        stale = await Customer.get(client, ada.id)
+        assert stale is not None
+        await ada.update(bsonic.attr(Customer.name).set("Ada L"))
+        stale.name = "Mine"
+        with pytest.raises(bsonic.VersionConflictError):
+            await stale.save()
 
 
 # ---- bsonic without pydantic -----------------------------------------------------------------------

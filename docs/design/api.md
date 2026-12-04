@@ -390,10 +390,13 @@ validators that refine a type (`ge=`, `validators=`) are skipped: the value is d
 type (`str`, `int`) and kept as stored. Pydantic models that are not exact are always validated
 by pydantic, since only validation builds them as `model_validate()` would: their validators and
 `model_post_init()` run on every read. For collections that other writers produce,
-`validate_reads=True` validates the rest too: native models with one Python call per document,
-and exact pydantic models as the others are. Pydantic models validate in strict mode: a stored
-`"3"` in an `int` field stays an error, as the decoder makes it, rather than becoming `3`. Every
-model also has `after_load` hooks.
+`validate_reads=True` validates the rest too: native models with one Python call per document
+(constraints, `validators=`, embedded documents and `@bsonic.validator` methods, as constructing
+the instance would), and exact pydantic models as the others are. Pydantic validates in lax mode,
+from the values that Rust decoded exactly: a stored `"3"` in an `int` field stays an error, since
+the decoder refuses it before pydantic sees it, while the JSON forms of the types that bsonic does
+not know (an `IPv4Address` stored as `"10.0.0.1"`) validate. Every model also has `after_load`
+hooks.
 
 ### 3.8 Undeclared keys and changing shapes
 
@@ -704,24 +707,43 @@ async def read_customer(customer_id: bsonic.ObjectId) -> Customer:  # malformed 
   pydantic's field types instead, so `bsonic.attr(Customer.name) == "Ada"` is typed, as in
   dynamoxy.
 - **Reads build exact models without running pydantic's validation**
-  ([section 3.7](#37-validation-and-hooks)). A model is exact when building it as
-  `model_construct()` does gives what `model_validate()` would. That excludes:
-  - validators and `model_post_init()`;
+  ([section 3.7](#37-validation-and-hooks), [ADR 0020](../adr/0020-pydantic-models.md)). A model
+  is exact when building it as `model_construct()` does, from a document that bsonic wrote, gives
+  what `model_validate()` would. That excludes:
+  - validators (decorators and `Annotated` metadata) and `model_post_init()`;
   - private attributes and `extra="allow"`;
-  - `Field` constraints and default factories;
-  - types that Rust does not decode (`EmailStr`, `HttpUrl`, a custom type).
+  - configuration and metadata that change values (`str_strip_whitespace`, `str_to_lower`,
+    `str_to_upper`, `use_enum_values`, `validate_default`, `StringConstraints` that strip or
+    change case), fields with `validate_default=True`, and default factories that take the
+    validated data;
+  - the class keyword `validate_reads=True`.
 
-  For an exact model, Rust decodes every type exactly. Then it sets the instance's `__dict__`
-  (where pydantic keeps values) and the `__pydantic_fields_set__`, `__pydantic_extra__` and
-  `__pydantic_private__` slots, as `model_construct()` does ([section 15](#15-performance)).
-  Pydantic validates the other models, in strict mode, with one
-  `TypeAdapter(list[Model]).validate_python()` call per batch of Rust-decoded dicts. That path
-  runs their validators and `model_post_init()`.
+  Constraints do not, nor do default factories without arguments: as for native models,
+  constraints are checked when values are set, and not again on reads. For an exact model, Rust
+  decodes every type exactly. Then it sets the instance's `__dict__` (where pydantic keeps
+  values) and the `__pydantic_fields_set__`, `__pydantic_extra__` and `__pydantic_private__`
+  slots, as `model_construct()` does ([section 15](#15-performance)). Pydantic validates the
+  other models in lax mode, with one `validate_python()` call per document, from a dict of the
+  values that Rust decoded exactly, under the keys that pydantic reads them from: a document that
+  fails, fails alone, and calls from Rust cost per document what one call for a whole batch
+  does. That path runs their validators and `model_post_init()`.
+- **Types bsonic does not know** (`HttpUrl`, `EmailStr`, IP addresses, fixed tuples, dicts with
+  keys other than strings, dataclasses, `RootModel`s) are stored as pydantic dumps them to JSON,
+  and validated back by the same `TypeAdapter`, in exact models too. `SecretStr` and
+  `SecretBytes` are stored as their values. Unions that a stored value cannot tell apart,
+  discriminators that are functions and `NaiveDatetime` are refused when the class is created.
+  With `use_enum_values=True`, enum fields hold their members' values, which must then be `str`,
+  `int` or `bool`.
 - **Partial reads:** `only()` and `exclude()` are refused on pydantic models, since a partial
   instance breaks `model_dump()` and FastAPI responses. `project(Model)` with a smaller model
   reads part of a document ([section 5.5](#55-partial-and-lazy-loading)).
-- **Writes validate:** `PydanticModel` sets `validate_assignment=True`, and model validators
-  run before every write.
+- **Writes validate:** `PydanticModel` sets `validate_assignment=True`, model validators run
+  before every write, and update actions check their values with the field's schema (its
+  constraints and field validators, except those that take a `ValidationInfo`).
+- **bsonic's state is in slots:** pydantic keeps the field values in the instance's `__dict__`,
+  and `PydanticModel`'s slots hold the undeclared keys, the stored document's bytes and the
+  repository, since pydantic's validated assignment of an `extra="allow"` model moves every other
+  key of `__dict__` into its extra values. Copies keep them; pickles leave out the repository.
 - **Automatic fields** default to `None`, and bsonic sets them on every write, whatever the
   instance holds. A request body therefore cannot set `created_at` or `version`. It can set
   `id`, but `save()` and `create()` of a new instance never overwrite a document: a taken id
@@ -736,7 +758,9 @@ async def read_customer(customer_id: bsonic.ObjectId) -> Customer:  # malformed 
 Fields cannot be named `create`, `get`, `find`, `save`, `delete`, `update`, `add`, `increment`,
 `decrement`, `refresh`, `to_document`, `from_document`, `copy`, `validate`, `to_dict` or
 `is_loaded`. The class is refused with a `TypeError` that suggests `stored_name=`. Documents
-reserve only `to_document`, `from_document`, `copy`, `validate` and `to_dict`.
+reserve only `to_document`, `from_document`, `copy`, `validate` and `to_dict`. Pydantic models
+reserve the same names but `copy`, `validate` and `to_dict` (pydantic's `model_*` names are
+pydantic's), and suggest `bsonic.StoredName(...)`.
 
 ## 4. Typed query paths
 
@@ -1803,9 +1827,9 @@ Python. bsonic does that work once, in Rust, from the bytes the server sent.
    `__setattr__` and no validation, since the values have the declared types by construction.
    For an exact pydantic model ([section 3.14](#314-pydantic-models)), Rust sets `__dict__`,
    `__pydantic_fields_set__`, `__pydantic_extra__` and `__pydantic_private__`, as
-   `model_construct()` does. Pydantic validates the other pydantic models with one
-   `TypeAdapter` call per batch (pydantic-core, also Rust), and `validate_reads=True` sends exact
-   models that way too.
+   `model_construct()` does. Pydantic validates the other pydantic models (pydantic-core, also
+   Rust), with one call per document from the values that Rust decoded, and
+   `validate_reads=True` sends exact models that way too.
 
    Instance building sits behind one narrow interface in the binding: create an instance, set a
    field, set a pydantic model's state, and read a field for encoding. Both crates keep
@@ -1848,10 +1872,12 @@ document, `find` of 100, 10,000 and 100,000 documents of a 10-field model with a
 document, `insert` of one, and a batch insert of 1,000, as native models and dicts in bsonic, and
 as PyMongo's dicts, dataclasses built from them, and pydantic's `model_validate()` of them. The
 target was that building instances should cost no more CPU than PyMongo spends building dicts of
-the same documents: native models read 100,000 documents with 241 ms of CPU, against 365 ms for
-PyMongo's dicts and 1.05 s for `model_validate()`
+the same documents: native models read 100,000 documents with 251 ms of CPU, against 373 ms for
+PyMongo's dicts and 1.07 s for `model_validate()`
 ([the performance guide](../guides/performance.md)). The target for exact pydantic models that
-bsonic's plans read without `validate_reads` is a fraction of `model_validate()`'s CPU.
+bsonic's plans read without `validate_reads` was a fraction of `model_validate()`'s CPU: they
+read them with 388 ms, and pydantic models that pydantic validates with 470 ms
+([ADR 0020](../adr/0020-pydantic-models.md)).
 Performance claims in docs and pull requests come from this benchmark, with how it was run.
 
 ## 16. Left out on purpose
@@ -1886,11 +1912,12 @@ Each has a recommendation, which this document assumes until someone decides oth
    The alternatives are a mypy plugin, which pyright and pyrefly would not run, or a verbose form
    such as `User.address / Address.city`. **Recommendation:** the runtime check, with typed
    top-level paths, and no plugin. Add the verbose form only if users ask for it.
-3. **Validation on reads.** **Recommendation:** off by default for native models and exact
-   pydantic models, since the documents were validated when written and decoding is exact.
-   Pydantic models that are not exact are validated on every read, since only validation builds
-   them right ([section 3.14](#314-pydantic-models)). Offer `validate_reads=True`, strict for
-   pydantic models, for collections that other services write.
+3. **Validation on reads.** **Decided:** off by default for native models and exact pydantic
+   models, since the documents were validated when written and decoding is exact. Pydantic
+   models that are not exact are validated on every read, since only validation builds them
+   right ([section 3.14](#314-pydantic-models)). `validate_reads=True` validates the others too,
+   for collections that other services write; pydantic validates in lax mode, from values that
+   Rust decoded exactly ([ADR 0020](../adr/0020-pydantic-models.md)).
 4. **`save()` of an unchanged instance sends nothing.** It skips the version check and leaves
    `updated_at` alone. **Recommendation:** keep it. A save that should prove the version is
    current uses `update(instance)` with no actions, which checks the version and returns the

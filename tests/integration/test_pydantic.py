@@ -154,7 +154,8 @@ async def test_update_actions_check_values_and_guard_bounds(models: bsonic.Clien
         await ada.increment(bsonic.attr(Customer.visits))  # 10 is the bound
     with pytest.raises(bsonic.ValidationError, match="String should have at least 1 character"):
         await ada.update(bsonic.attr(Customer.name).set(""))
-    await ada.update(bsonic.attr(Customer.website).set("https://bsonic.dev"))
+    # A str, as pydantic takes one for an HttpUrl (type checkers want the HttpUrl).
+    await ada.update(bsonic.attr(Customer.website).set("https://bsonic.dev"))  # pyrefly: ignore[no-matching-overload]
     assert ada.website == HttpUrl("https://bsonic.dev/")
     assert (await stored(models, Customer, ada.id))["website"] == "https://bsonic.dev/"
 

@@ -33,7 +33,8 @@ code stays forbidden ([ADR 0018](0018-no-unsafe-code.md)).
   stored document's bytes and the repository): pydantic's validated assignment of an
   `extra="allow"` model moves every other key of `__dict__` into its extra values. A plain
   pydantic model that a document embeds keeps its undeclared keys in `__dict__`, which
-  comparisons and `model_dump()` leave out; the encoder finds them among the extra values too.
+  comparisons and `model_dump()` leave out (and where the validated assignment of an
+  `extra="allow"` model moves them, bsonic finds them among its extra values).
 * **Exact models are built in Rust**, by the class's `DocumentPlan`: each value is decoded
   exactly, and the instance's `__dict__`, fields set, extra values and private attributes are
   set as `model_construct()` sets them. A model is exact when validating a document that bsonic
@@ -51,7 +52,8 @@ code stays forbidden ([ADR 0018](0018-no-unsafe-code.md)).
   (`"10.0.0.1"` for an `IPv4Address`), which strict mode refuses, while the types that Rust
   decodes are exact already. One `validate_python()` per document rather than a
   `TypeAdapter(list[Model])` per batch: a batch call fails as a whole, where each document must
-  fail alone (`on_decode_error="skip"`), and it saves little (see Consequences).
+  fail alone (`on_decode_error="skip"`), and called from Rust it saves nothing (see
+  Consequences).
 * **Types bsonic does not know are stored as pydantic dumps them to JSON**
   (`TypeAdapter(T).dump_python(value, mode="json")`), and read back through the same adapter's
   validation: `HttpUrl`, `EmailStr`, IP addresses, fixed tuples, dicts with keys other than
@@ -78,12 +80,14 @@ code stays forbidden ([ADR 0018](0018-no-unsafe-code.md)).
   I/O). The same calls from a Python loop cost 2.6 µs, because the cyclic garbage collector runs
   between them; Rust runs no bytecode between documents, so the collector waits until the batch
   is built.
-* Validated models cost little more to read than exact ones, so the exactness rule matters less
-  than the design expected; it stays, since it skips work that cannot change the result.
+* Validated models cost about a fifth more to read than exact ones (0.8 µs per document), less
+  than the design expected; the exactness rule stays, since it skips work that cannot change the
+  result.
 * Models with validators run them on every read, including validators that normalize values;
   `validate_reads=True` makes a model check its constraints on reads (native models take the
   keyword too).
 * A field without a default that overrides one with a default (a model's own `id`) needs
   `= Field()` for pyright: `id: Annotated[str, bsonic.Id()] = Field()`.
-* pydantic 2.11 or later: earlier versions read class attributes where bsonic's paths are while
-  they rebuild a model.
+* The extra requires pydantic 2.11 or later, the oldest release tested (on Python 3.12): its
+  `validate_by_name` and `validate_by_alias` settings say which keys validated reads hand over,
+  and releases before 2.10 lack the classes' `__pydantic_fields__`, which bsonic reads.
