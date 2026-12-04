@@ -9,7 +9,8 @@ client, databases, collections and cursors; typed models come next.
 pip install bsonic        # or: uv add bsonic
 ```
 
-Wheels need no other package: no pymongo, no driver to install. Python 3.12 or newer.
+Wheels need no other package: no pymongo, no driver to install. Python 3.12 or newer, and
+MongoDB 7.0 and later: bsonic is tested on 7.0, 8.0 and 9.0.
 
 ## Connect
 
@@ -39,6 +40,21 @@ asyncio.run(main())
   suitable server, then raises `ServerSelectionError`.
 * `async with` closes the client at the end (`await client.close()` does too). A client can
   also be used without it, and from several event loops (one per thread, say).
+
+## The server's version
+
+bsonic supports MongoDB 7.0 and later. `await client.server_version()` says which version a
+client talks to, for code that depends on it: a `ServerVersion`, which compares with tuples.
+
+```python
+version = await client.server_version()  # ServerVersion(major=8, minor=0, patch=4); str(): "8.0.4"
+if version >= (8, 0):
+    ...
+```
+
+It is the version of the primary (or, during an election, of another member), or of the
+`mongos` of a sharded cluster. The first call asks the server and the client keeps the answer,
+so a client created before an upgrade reports the old version until it is created again.
 
 ## Databases and collections
 

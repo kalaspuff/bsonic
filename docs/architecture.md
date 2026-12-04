@@ -62,6 +62,11 @@ are plain Rust types and raw BSON (`RawDocumentBuf`):
 * **Errors** keep MongoDB's codes and labels. A backend builds them with `Error::server` (the
   kind follows the code) and `Error::duplicate_key`, so callers see the same errors from every
   backend.
+* **The server's version** (`server_version`, a `ServerVersion` that compares in release order)
+  is what the layers above decide by where MongoDB versions differ. The driver backend asks
+  `buildInfo` (the primary, or another member during an election, or the `mongos`); a backend
+  that is not a server reports the version whose behaviour it follows. The core's `Client` asks
+  once and keeps the answer ([ADR 0007](adr/0007-mongodb-versions.md)).
 
 `DriverBackend` (`backend/driver/`) implements the port on the official `mongodb` crate
 ([ADR 0002](adr/0002-official-driver-transport.md)): its raw batch cursors, its sessions and
@@ -194,4 +199,4 @@ These are relied upon across layers; tests cover each of them.
 | Error classification | `crates/bsonic-core/src/backend/driver/errors.rs` |
 | Request validation | `crates/bsonic-core/src/validate.rs`, `python/bsonic/collection.py` (arguments) |
 | BSON ⇄ Python | `crates/bsonic-py/src/codec.rs`, `python/bsonic/types.py` |
-| The test deployments | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
+| The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |

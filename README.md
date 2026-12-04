@@ -42,6 +42,9 @@ asyncio.run(main())
   `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `count_documents`,
   `aggregate`, indexes and commands. Every topology, authentication mechanism, TLS and retryable reads and writes come
   from the [official Rust driver](https://www.mongodb.com/docs/drivers/rust/).
+- **MongoDB 7.0 and later**, tested on 7.0, 8.0 and 9.0 (every topology on the newest, standalone
+  servers and replica sets on the others); `await client.server_version()` says which one a client
+  talks to.
 - **BSON in Rust.** Documents convert straight between Python objects and BSON bytes; a batch
   of a cursor is decoded in steps that leave the event loop free. Every BSON type maps to one
   Python type, and nothing needs pymongo.
@@ -77,6 +80,7 @@ Docker: the tests download MongoDB and start their own servers.
 uv sync        # install the dependencies and build the native extension
 make check     # everything CI runs: lint, types, consistency checks, Rust and Python tests
 python scripts/mongodb.py run --topology replset -- uv run pytest tests/integration
+python scripts/mongodb.py run --server-version 7.0 -- uv run pytest tests/integration
 ```
 
 [AGENTS.md](AGENTS.md) is the guide to working on bsonic, for humans and agents alike, and

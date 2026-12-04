@@ -13,7 +13,7 @@ from bsonic._core import CoreClient
 from bsonic._utils import LoopLocal, count, seconds
 from bsonic.database import Database
 from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
-from bsonic.results import MetricsSnapshot
+from bsonic.results import MetricsSnapshot, ServerVersion
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -397,6 +397,24 @@ class Client:
         """Checks that a server answers (waits up to ``server_selection_timeout`` for one)."""
         core = self._core_client or await self._core()
         await self._run(core.ping())
+
+    async def server_version(self) -> ServerVersion:
+        """The version of the deployment's servers (bsonic supports MongoDB 7.0 and later).
+
+        It is the version of the primary (or, during an election, of another member), or of the
+        ``mongos`` of a sharded cluster. The first call asks the server (``buildInfo``); later
+        calls answer without a request, so a client created before an upgrade reports the version
+        it found until it is created again. A call that fails is not remembered: the next one
+        asks again.
+
+        Example::
+
+            if await client.server_version() >= (8, 0):
+                ...  # the bulkWrite command exists
+        """
+        core = self._core_client or await self._core()
+        major, minor, patch = await self._run(core.server_version())
+        return ServerVersion(major, minor, patch)
 
     async def list_database_names(self) -> list[str]:
         """The names of the deployment's databases."""

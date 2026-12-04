@@ -1,7 +1,7 @@
 # Development tasks. All Python commands run through uv, which rebuilds the native
 # extension when Rust sources change.
 
-.PHONY: help sync check lint fmt typecheck test test-rust test-topologies docs-check wheels sdist clean
+.PHONY: help sync check lint fmt typecheck test test-rust test-topologies test-versions docs-check wheels sdist clean
 
 help:  ## List targets
 	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -33,11 +33,26 @@ test:  ## Python tests, one worker per CPU (integration tests on a standalone mo
 test-rust:  ## Rust tests (the driver tests on a standalone mongod started for them)
 	uv run python scripts/mongodb.py run --topology standalone -- cargo test --workspace
 
+# The MongoDB series to start (SERVER_VERSION=7.0 make test-topologies); the newest when empty.
+SERVER_VERSION ?=
+# The older series CI tests on standalone servers and replica sets (docs/adr/0007-mongodb-versions.md):
+# the ones scripts/mongodb.py pins, the newest left out.
+OLDER_SERVER_VERSIONS ?= 8.0 7.0
+
 test-topologies:  ## Integration and Rust driver tests on a standalone server, a replica set and a sharded cluster
 	@for topology in standalone replset sharded; do \
 		echo "==> $$topology"; \
-		uv run python scripts/mongodb.py run --topology $$topology -- uv run pytest tests/integration -n 4 --dist worksteal || exit 1; \
-		uv run python scripts/mongodb.py run --topology $$topology -- cargo test -p bsonic-core --test driver || exit 1; \
+		uv run python scripts/mongodb.py run $(if $(SERVER_VERSION),--server-version $(SERVER_VERSION)) --topology $$topology -- uv run pytest tests/integration -n 4 --dist worksteal || exit 1; \
+		uv run python scripts/mongodb.py run $(if $(SERVER_VERSION),--server-version $(SERVER_VERSION)) --topology $$topology -- cargo test -p bsonic-core --test driver || exit 1; \
+	done
+
+test-versions:  ## Integration and Rust driver tests on a standalone server and a replica set of each older MongoDB
+	@for version in $(OLDER_SERVER_VERSIONS); do \
+		for topology in standalone replset; do \
+			echo "==> MongoDB $$version $$topology"; \
+			uv run python scripts/mongodb.py run --server-version $$version --topology $$topology -- uv run pytest tests/integration -n 4 --dist worksteal || exit 1; \
+			uv run python scripts/mongodb.py run --server-version $$version --topology $$topology -- cargo test -p bsonic-core --test driver || exit 1; \
+		done; \
 	done
 
 docs-check:  ## Code/docs consistency checks

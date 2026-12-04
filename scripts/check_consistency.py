@@ -20,6 +20,7 @@ from typing import Any
 
 import bsonic
 import generate_reference
+import mongodb
 from bsonic import _core, errors
 from bsonic.events import PYTHON_EVENT_KINDS, EventKind
 
@@ -301,6 +302,31 @@ def wheel_interpreters_agree() -> Iterator[str]:
         yield "pyproject.toml: a Free Threading classifier goes with free-threaded wheels (3.14t, ...), only with them"
     if gil_pythons and project["requires-python"] != f">={gil_pythons[0]}":
         yield f"pyproject.toml: requires-python must be '>={gil_pythons[0]}', the oldest interpreter with wheels"
+
+
+@check
+def server_versions_agree() -> Iterator[str]:
+    """The MongoDB series bsonic supports are pinned, tested and documented (ADR 0007)."""
+    pinned = list(mongodb.RELEASES)
+    newest, oldest = pinned[0], pinned[-1]
+    tested: dict[str, set[str]] = {}
+    for version, topology in re.findall(
+        r'^ +- \{ mongodb: "([^"]+)", topology: (\w+)', read(".github/workflows/ci.yml"), re.MULTILINE
+    ):
+        tested.setdefault(version, set()).add(topology)
+    for version in tested.keys() - set(pinned):
+        yield f".github/workflows/ci.yml tests MongoDB {version}, which scripts/mongodb.py does not pin (RELEASES)"
+    for version in pinned:
+        needed = set(mongodb.TOPOLOGIES) if version == newest else {"standalone", "replset"}
+        if missing := needed - tested.get(version, set()):
+            topologies = ", ".join(sorted(missing))
+            yield f".github/workflows/ci.yml: the integration job does not test MongoDB {version} on {topologies}"
+    older = re.search(r"^OLDER_SERVER_VERSIONS \?= (.+)$", read("Makefile"), re.MULTILINE)
+    if older is None or older.group(1).split() != pinned[1:]:
+        yield f"Makefile: OLDER_SERVER_VERSIONS must be {' '.join(pinned[1:])} (the pinned series but the newest)"
+    for path in ("README.md", "docs/guides/getting-started.md"):
+        if f"MongoDB {oldest} and later" not in read(path):
+            yield f"{path} must say that bsonic supports MongoDB {oldest} and later (the oldest pinned series)"
 
 
 @check

@@ -12,7 +12,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bson::{Document, RawArray, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf};
+use bson::{Document, RawArray, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf, cstr};
 use futures_util::StreamExt;
 use mongodb::event::EventHandler;
 use mongodb::event::cmap::{CmapEvent, ConnectionCheckoutFailedReason};
@@ -28,8 +28,8 @@ use mongodb::{ClientSession, Collection, IndexModel};
 
 use super::{
     AggregateRequest, Backend, Batch, BatchSource, CountRequest, CursorPage, CursorPort, DeleteRequest, FindRequest,
-    Hint, IndexSpec, Namespace, QueryOptions, ReplaceRequest, SessionOptions, SessionPort, TransactionOptions, Update,
-    UpdateOutput, UpdateRequest,
+    Hint, IndexSpec, Namespace, QueryOptions, ReplaceRequest, ServerVersion, SessionOptions, SessionPort,
+    TransactionOptions, Update, UpdateOutput, UpdateRequest,
 };
 use crate::config::{Acknowledgment, ClientConfig, WriteConcernConfig, duration};
 use crate::error::{Error, ErrorKind, Result};
@@ -492,6 +492,23 @@ fn page(
 impl Backend for DriverBackend {
     fn name(&self) -> &'static str {
         "mongodb"
+    }
+
+    async fn server_version(&self) -> Result<ServerVersion> {
+        let mut command = RawDocumentBuf::new();
+        command.append(cstr!("buildInfo"), 1);
+        // Any member answers (buildInfo reads no data); the primary when there is one.
+        let preference = ReadPreference::PrimaryPreferred { options: None };
+        let reply = self
+            .client
+            .database("admin")
+            .run_raw_command(command)
+            .selection_criteria(SelectionCriteria::ReadPreference(preference))
+            .await
+            .map_err(classify)?;
+        let reply = RawDocumentBuf::try_from(&reply)
+            .map_err(|error| Error::new(ErrorKind::InvalidResponse, error.to_string()))?;
+        ServerVersion::from_build_info(&reply)
     }
 
     async fn start_session(&self, options: SessionOptions) -> Result<Box<dyn SessionPort>> {

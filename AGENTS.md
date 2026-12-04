@@ -40,6 +40,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Python tests without the GIL (free-threaded 3.15t, in an environment of its own) | `UV_PROJECT_ENVIRONMENT=.venv-3.15t uv run -p 3.15t pytest -n auto --dist worksteal` |
 | Rust tests | `cargo test --workspace` (the driver tests in `crates/bsonic-core/tests/driver.rs` skip without `BSONIC_TEST_URI`; `make test-rust` runs them on a standalone mongod) |
 | Tests against a replica set or a sharded cluster | `python scripts/mongodb.py run --topology replset -- uv run pytest tests/integration -n 4` (`standalone`, `replset`, `sharded`; also `-- cargo test -p bsonic-core --test driver`; `make test-topologies` runs both on all three) |
+| Tests against an older MongoDB (7.0 and later are supported) | `python scripts/mongodb.py run --server-version 7.0 --topology replset -- uv run pytest tests/integration -n 4` (`make test-versions` runs standalone and replica set on every older series, as CI does; `make test-topologies SERVER_VERSION=7.0` every topology on one) |
 | A deployment to try things on | `python scripts/mongodb.py serve --topology replset` (prints its URI; Ctrl-C stops it) |
 | Regenerate the reference docs derived from code | `uv run python scripts/generate_reference.py` |
 | Lint/format Python | `uv run ruff check --fix python tests examples scripts && uv run ruff format python tests examples scripts` |
@@ -101,12 +102,18 @@ names and methods), Python wrapper, tests.
   GIL fails them.
 * Tests that need a server run against a real one ([ADR 0003](docs/adr/0003-real-mongod-without-docker.md)):
   `scripts/mongodb.py run` starts a standalone server, a replica set or a sharded cluster on free
-  ports and sets `BSONIC_TEST_URI` and `BSONIC_TEST_TOPOLOGY` for the command it runs (the first
-  run downloads MongoDB into `~/.cache/bsonic/mongodb`).
+  ports and sets `BSONIC_TEST_URI`, `BSONIC_TEST_TOPOLOGY` and `BSONIC_TEST_SERVER_VERSION` for the
+  command it runs (the first run of a version downloads it into `~/.cache/bsonic/mongodb`).
+* bsonic supports MongoDB 7.0 and later ([ADR 0007](docs/adr/0007-mongodb-versions.md)): the
+  harness pins the latest release of each series (`--server-version 7.0`; the newest by default),
+  and CI runs the integration tests on every topology of the newest and on standalone servers and
+  replica sets of the others. A behaviour that differs between versions is decided by
+  `server_version()` in the code and checked on each version in the tests.
 * The Python integration tests use `BSONIC_TEST_URI` when it is set, else a standalone mongod
-  that `tests/conftest.py` starts once per run. Use the `client`, `database` (unique per test,
-  dropped after it) and `collection` fixtures, and check what differs between topologies with
-  the `topology` fixture.
+  that `tests/conftest.py` starts once per run (`BSONIC_MONGODB_VERSION=7.0` picks its version).
+  Use the `client`, `database` (unique per test, dropped after it) and `collection` fixtures, check
+  what differs between topologies with the `topology` fixture, and between versions with `await
+  client.server_version()` (the `deployment_version` fixture is what the harness started).
 * A `failCommand` fail point is a setting of the whole server (a later one replaces an earlier
   one): tests that set one take turns and limit it to their client's `appName` (in Python, the
   `fail_points` fixture does both, across xdist workers). Turning one off (or setting the next)

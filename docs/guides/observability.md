@@ -53,9 +53,9 @@ client.reset_metrics()
 ```
 
 The counters are kept in Rust without locks and read on demand. Each operation has its own:
-`ping`, `command`, `list_database_names`, `drop_database`, `list_collection_names`,
-`insert_one`, `insert_many`, `find_one`, `find` (the first batch of a query), `get_more` (each
-further batch), `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`,
-`count_documents`, `aggregate`, `create_indexes`, `list_indexes`, `drop_index` and `drop`, and
-the session operations of the core, `start_session`, `commit_transaction` and
-`abort_transaction`.
+`ping`, `server_version` (its first call; later ones answer without a request), `command`,
+`list_database_names`, `drop_database`, `list_collection_names`, `insert_one`, `insert_many`,
+`find_one`, `find` (the first batch of a query), `get_more` (each further batch), `update_one`,
+`update_many`, `replace_one`, `delete_one`, `delete_many`, `count_documents`, `aggregate`,
+`create_indexes`, `list_indexes`, `drop_index` and `drop`, and the session operations of the
+core, `start_session`, `commit_transaction` and `abort_transaction`.

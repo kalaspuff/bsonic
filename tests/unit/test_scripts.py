@@ -159,3 +159,54 @@ def test_smoke_test_refuses_another_interpreter() -> None:
     )
     assert result.returncode == 1
     assert f"the smoke test of the Python 3.11 wheel runs on Python {_running_python()}" in result.stderr
+
+
+@pytest.fixture
+def mongodb_script(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.delenv("BSONIC_MONGODB_VERSION", raising=False)
+    monkeypatch.delenv("BSONIC_MONGODB_BIN", raising=False)
+    return load("mongodb")
+
+
+def test_mongodb_versions_name_their_pinned_release(
+    mongodb_script: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    releases = mongodb_script.RELEASES
+    assert list(releases) == sorted(releases, key=lambda series: tuple(map(int, series.split("."))), reverse=True)
+    assert "7.0" in releases, "bsonic supports MongoDB 7.0 and later: the harness must start it"
+    assert mongodb_script.release() == releases[mongodb_script.NEWEST]
+    assert mongodb_script.release("8.0") == releases["8.0"]
+    assert mongodb_script.release(releases["7.0"]) == releases["7.0"]
+    monkeypatch.setenv("BSONIC_MONGODB_VERSION", "7.0")
+    assert mongodb_script.release() == releases["7.0"]
+    with pytest.raises(
+        mongodb_script.MongoDBError, match=r"MongoDB 6\.0 is not pinned here: choose one of 9\.0, 8\.0, 7\.0"
+    ):
+        mongodb_script.release("6.0")
+
+
+def test_every_pinned_release_downloads_for_every_platform(mongodb_script: ModuleType) -> None:
+    platforms = {(system, machine) for (_, system, machine, _) in mongodb_script.CHECKSUMS}
+    for pinned in mongodb_script.RELEASES.values():
+        for system, machine in platforms:
+            builds = [key for key in mongodb_script.CHECKSUMS if key[:3] == (pinned, system, machine)]
+            assert builds, f"MongoDB {pinned} has no download for {system}/{machine}"
+    assert all(len(sha256) == 64 for sha256 in mongodb_script.CHECKSUMS.values())
+
+
+def test_a_release_without_an_ubuntu_2404_build_falls_back_on_2204(
+    mongodb_script: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mongodb_script, "target", lambda: ("linux", "x86_64", "ubuntu2404"))
+    build, url, sha256 = mongodb_script.archive("7.0")
+    assert build == "ubuntu2204"
+    assert (
+        url == f"https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2204-{mongodb_script.RELEASES['7.0']}.tgz"
+    )
+    assert sha256 == mongodb_script.CHECKSUMS[(mongodb_script.RELEASES["7.0"], "linux", "x86_64", "ubuntu2204")]
+    assert mongodb_script.archive("9.0")[0] == "ubuntu2404"
+    monkeypatch.setattr(mongodb_script, "target", lambda: ("darwin", "arm64", "macos"))
+    assert mongodb_script.archive("8.0")[1].startswith("https://fastdl.mongodb.org/osx/mongodb-macos-arm64-")
+    monkeypatch.setattr(mongodb_script, "target", lambda: ("win32", "x86_64", ""))
+    assert mongodb_script.archive("8.0") is None
+    assert not mongodb_script.supported("8.0")

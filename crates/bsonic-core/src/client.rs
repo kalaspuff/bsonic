@@ -8,12 +8,13 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bson::{RawBson, RawDocument, RawDocumentBuf, cstr};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OnceCell};
 
 use crate::backend::driver::DriverBackend;
 use crate::backend::{
     AggregateRequest, Backend, Batch, CountRequest, CursorPage, CursorPort, DeleteRequest, FindRequest, IndexSpec,
-    Namespace, ReplaceRequest, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput, UpdateRequest,
+    Namespace, ReplaceRequest, ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput,
+    UpdateRequest,
 };
 use crate::config::ClientConfig;
 use crate::error::{Error, ErrorKind, Result};
@@ -29,6 +30,8 @@ struct Inner {
     timeout: Option<Duration>,
     slow_operation_threshold: Option<Duration>,
     closed: AtomicBool,
+    /// The deployment's version, once [`Client::server_version`] has asked for it.
+    server_version: OnceCell<ServerVersion>,
 }
 
 /// A client of one deployment. Cheap to clone: clones share the connections.
@@ -111,6 +114,7 @@ impl Client {
                 timeout: config.timeout(),
                 slow_operation_threshold: config.slow_operation_threshold(),
                 closed: AtomicBool::new(false),
+                server_version: OnceCell::new(),
             }),
         }
     }
@@ -246,6 +250,24 @@ impl Client {
         let mut command = RawDocumentBuf::new();
         command.append(cstr!("ping"), 1);
         self.call(Operation::Ping, None, self.inner.backend.command("admin", command, None)).await.map(drop)
+    }
+
+    /// The version of the deployment's servers: of the primary (or, during an election, of
+    /// another member), or of the router of a sharded cluster.
+    ///
+    /// The first call asks the server (`buildInfo`); later calls return its answer without a
+    /// request, so a client created before an upgrade reports the version it found until it is
+    /// created again. A call that fails is not remembered: the next one asks again.
+    pub async fn server_version(&self) -> Result<ServerVersion> {
+        if let Some(version) = self.inner.server_version.get()
+            && !self.is_closed()
+        {
+            return Ok(*version);
+        }
+        self.call(Operation::ServerVersion, None, async {
+            self.inner.server_version.get_or_try_init(|| self.inner.backend.server_version()).await.copied()
+        })
+        .await
     }
 
     /// Runs a database command and returns the server's reply.
