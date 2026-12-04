@@ -20,11 +20,12 @@ Batches are unordered by default: MongoDB may apply their writes in any order, a
 a write fails. With ``ordered=True`` they are applied in order, and the first that fails stops
 the batch, a write that matched nothing too (a stale version, a condition that does not hold),
 which MongoDB itself would go on after: each write that may match nothing ends a request, and the
-next request goes only if it did not fail. They are not atomic: a write that failed leaves the others written. Each written
-instance is bound, gets its automatic fields and runs its ``after_*`` hooks, as with the
-repository's method; and when writes failed, :class:`~bsonic.errors.BatchWriteError` lists each
-with its error (``.failed``), the writes that were not sent (``.unsent``) and what was written
-(``.result``). bsonic sends nothing again by itself.
+next request goes only if it did not fail. They are not atomic: a write that failed leaves the
+others written. Each written instance is bound, gets its automatic fields and runs its
+``after_*`` hooks, as with the repository's method; and when writes failed,
+:class:`~bsonic.errors.BatchWriteError` lists each with its error (``.failed``), the writes that
+were not sent (``.unsent``) and what was written (``.result``). bsonic sends nothing again by
+itself.
 """
 
 from __future__ import annotations
