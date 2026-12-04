@@ -1,0 +1,57 @@
+# Errors reference
+
+Every exception bsonic raises for a failed operation derives from `bsonic.BsonicError` and is
+exported from `bsonic` (and `bsonic.errors`). `scripts/check_consistency.py` verifies that every
+name in `bsonic.errors.__all__` is documented here. Invalid arguments of Python calls (a negative
+`limit`, a `str` where a number goes) raise `TypeError` and `ValueError` as usual.
+
+Every error has `.retryable` (whether the same call may succeed when made again: network
+failures, failovers, time limits; the driver has already retried a retryable read or write
+once), `.message` and `.operation` (`"insert_one"`, which the message starts with). Errors the
+server returned also carry `.code` (`11000`), `.code_name` (`"DuplicateKey"`), `.labels`
+(error labels such as `"RetryableWriteError"`) and `.details` (the server's `errInfo`, such as
+the reasons of a schema validation failure).
+
+Messages never quote document values (they may hold personal data and end up in logs). Errors
+carry them as attributes: `DuplicateKeyError.key_value`.
+
+```text
+BsonicError
+├── ConfigurationError          invalid settings or connection string
+├── ValidationError             an invalid request, refused before it is sent
+│   └── InvalidDocumentError    a value that cannot be stored as BSON
+├── ServerError                 MongoDB refused the operation
+│   ├── CommandError            a command failed
+│   ├── WriteError              a write was refused                  .index
+│   │   ├── DuplicateKeyError                                       .index_name .key_pattern .key_value
+│   │   └── BulkWriteError      documents of an insert_many refused  .write_errors .write_concern_error .inserted
+│   └── WriteConcernError       applied, but not acknowledged as the write concern asks
+├── NetworkError                the connection failed (retryable)
+│   └── ServerSelectionError    no suitable server within server_selection_timeout
+├── OperationTimeoutError       the server's time limit or the client's timeout (retryable)
+├── AuthenticationError         the server refused the credentials
+├── InvalidResponseError        a reply bsonic cannot read
+└── ShutdownError               the client is closed, or used in a forked child, or the interpreter is exiting
+```
+
+| Error | When | What to do |
+| --- | --- | --- |
+| `BsonicError` | Base class | Catch it to handle every bsonic failure |
+| `ConfigurationError` | `Client(...)` with invalid settings, or a connection string that does not parse (the password is hidden in the message) | Fix the setting the message names |
+| `ValidationError` | An update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many` | Fix the request; to replace a document use `replace_one`, to change fields `update_one` |
+| `InvalidDocumentError` | A value BSON cannot store (a naive datetime, a set, an int over 64 bits, a key with NUL), named by its path (`document.tags[1]`) | Convert the value as the message says |
+| `ServerError` | Base class of the server's refusals | Check `.code` and `.code_name` |
+| `CommandError` | A command failed (an unknown index name in a hint, a conflicting index, a bad operator) | Fix the command; `.code` says why |
+| `WriteError` | A write was refused (document validation, say); `.index` is the position in an `insert_many` | Check `.code` and `.details` |
+| `DuplicateKeyError` | A write would store a second document with the same key in a unique index (`_id` included) | `.index_name` names the index; `.key_value` has the key for updates and replacements (inserts only name the index) |
+| `BulkWriteError` | Some documents of an `insert_many` were refused | `.write_errors` says which (`.index`) and why; `.inserted` lists the positions inserted |
+| `WriteConcernError` | The write was applied but not acknowledged by enough members in time | The write stays applied: check before writing again |
+| `NetworkError` | The connection failed (after the driver's one retry of retryable operations) | Retry later; a write may have been applied |
+| `ServerSelectionError` | No suitable server within `server_selection_timeout` (none reachable, no primary) | Check the deployment and the connection string |
+| `OperationTimeoutError` | The client's `timeout` or the server's `max_time` (code 50) ran out | Retry, or give it more time; a write may have been applied |
+| `AuthenticationError` | The server refused the credentials (code 18) | Check the user, password and `auth_source` |
+| `InvalidResponseError` | A reply bsonic cannot read (a datetime outside years 1-9999, a DBPointer) | Convert the stored value, or report a bug |
+| `ShutdownError` | The client is closed, was created before `fork()`, or the interpreter is exiting | Create a new `Client` |
+
+Errors pickle and copy with their attributes, so they cross process boundaries
+(`multiprocessing`, task queues) intact.

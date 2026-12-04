@@ -87,8 +87,16 @@ impl Client {
     /// A client of the deployment `config` names, through the official driver (see
     /// [`DriverBackend::connect`]: no server is contacted yet).
     pub async fn connect(config: ClientConfig) -> Result<Self> {
+        Self::connect_with_events(config, &[]).await
+    }
+
+    /// [`Client::connect`], recording events of `kinds` from the start: the driver monitors
+    /// servers and opens pools as soon as the client exists, so the first `server.changed` and
+    /// `pool.*` events come before a later [`EventBus::set_enabled`] could ask for them.
+    pub async fn connect_with_events(config: ClientConfig, kinds: &[EventKind]) -> Result<Self> {
         config.validate()?;
         let events = Arc::new(EventBus::new(config.event_capacity));
+        events.set_enabled(kinds);
         let backend = DriverBackend::connect(&config, events.clone()).await?;
         Ok(Self::with_backend(&config, Arc::new(backend), events))
     }

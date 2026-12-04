@@ -9,16 +9,31 @@ appears, so that agents and humans cannot forget it.
 from __future__ import annotations
 
 import ast
+import dataclasses
+import inspect
 import re
 import sys
 import tomllib
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import bsonic
-from bsonic import _core
+import generate_reference
+from bsonic import _core, errors
+from bsonic.events import PYTHON_EVENT_KINDS, EventKind
 
 ROOT = Path(__file__).resolve().parents[1]
+
+#: Sections of docs/reference/configuration.md and the callables they document.
+CONFIGURATION: dict[str, Any] = {
+    "`Client(...)`": bsonic.Client,
+    "`WriteConcern(...)`": bsonic.WriteConcern,
+    "`LoggingConfig(...)`": bsonic.LoggingConfig,
+    "`Index(...)`": bsonic.Index,
+    "`Collection.find(...)`": bsonic.Collection.find,
+    "`Collection.aggregate(...)`": bsonic.Collection.aggregate,
+}
 
 Check = Callable[[], Iterator[str]]
 CHECKS: list[Check] = []
@@ -31,6 +46,88 @@ def check(function: Check) -> Check:
 
 def read(path: str) -> str:
     return (ROOT / path).read_text(encoding="utf-8")
+
+
+def parameters(target: Any) -> list[str]:
+    """Documented names of a constructor, function or dataclass (``self``/``cls`` excluded)."""
+    if dataclasses.is_dataclass(target):
+        return [field.name for field in dataclasses.fields(target)]
+    return [name for name in inspect.signature(target).parameters if name not in ("self", "cls", "kwargs")]
+
+
+def sections(markdown: str) -> dict[str, str]:
+    """Markdown text by `## ` heading."""
+    parts: dict[str, str] = {}
+    current = ""
+    for line in markdown.splitlines():
+        if line.startswith("## "):
+            current = line[3:].strip()
+            parts[current] = ""
+        else:
+            parts[current] = parts.get(current, "") + line + "\n"
+    return parts
+
+
+@check
+def generated_references() -> Iterator[str]:
+    if read("docs/reference/events.md") != generate_reference.render_events():
+        yield "docs/reference/events.md is stale: run `uv run python scripts/generate_reference.py`"
+
+
+@check
+def event_kinds_match() -> Iterator[str]:
+    rust = [name for name, _, _ in _core.event_kinds()]
+    python = [kind.value for kind in EventKind]
+    if python[: len(rust)] != rust:
+        yield (
+            f"EventKind differs between crates/bsonic-core/src/events.rs {rust} and the first members of "
+            f"python/bsonic/events.py {python[: len(rust)]}"
+        )
+    extra = python[len(rust) :]
+    documented = [kind.value for kind in PYTHON_EVENT_KINDS]
+    if extra != documented:
+        yield f"python/bsonic/events.py: PYTHON_EVENT_KINDS {documented} must list the Python-only kinds {extra}"
+
+
+@check
+def configuration_reference() -> Iterator[str]:
+    docs = sections(read("docs/reference/configuration.md"))
+    for section, target in CONFIGURATION.items():
+        text = docs.get(section)
+        if text is None:
+            yield f"docs/reference/configuration.md has no section {section}"
+            continue
+        names = parameters(target)
+        documented = set(re.findall(r"^\| `([a-z0-9_]+)` \|", text, re.MULTILINE))
+        for name in names:
+            if name not in documented:
+                yield f"docs/reference/configuration.md section {section} does not document `{name}`"
+        for name in sorted(documented - set(names)):
+            yield f"docs/reference/configuration.md section {section} documents unknown parameter `{name}`"
+    for section in sorted(set(docs) - set(CONFIGURATION) - {""}):
+        yield f"docs/reference/configuration.md section {section} is not checked: add it to CONFIGURATION"
+
+
+@check
+def error_reference() -> Iterator[str]:
+    text = read("docs/reference/errors.md")
+    for name in errors.__all__:
+        if f"`{name}`" not in text:
+            yield f"docs/reference/errors.md does not document `{name}`"
+    exported = set(bsonic.__all__)
+    for name in errors.__all__:
+        if name not in exported:
+            yield f"bsonic.{name} is not exported from python/bsonic/__init__.py"
+
+
+@check
+def operation_names_documented() -> Iterator[str]:
+    text = read("docs/guides/observability.md")
+    for name in _core.operation_names():
+        if f"`{name}`" not in text:
+            yield (
+                f"docs/guides/observability.md does not list the operation `{name}` (crates/bsonic-core/src/metrics.rs)"
+            )
 
 
 def stub_names(tree: ast.Module) -> set[str]:

@@ -1,7 +1,17 @@
 # Examples
 
-Runnable programs that show bsonic's API, executed by the test suite. The first ones arrive with
-the client API.
+Every example is a runnable script with an `async def main(client=None, database=...)`. It
+connects to `BSONIC_TEST_URI`, else to a server on this machine; `scripts/mongodb.py` starts one
+for it:
+
+```sh
+python scripts/mongodb.py run -- uv run python examples/quickstart.py
+```
+
+The test suite runs each one against every topology (`tests/integration/test_examples.py`).
 
 | Example | Shows |
 | --- | --- |
+| [quickstart.py](quickstart.py) | A unique index, inserts, queries with sort and projection, updates, duplicate keys, deletes |
+| [aggregation.py](aggregation.py) | Cursors read in batches, `to_list(length)`, an aggregation pipeline, `$literal` for untrusted values |
+| [observability.py](observability.py) | Event hooks, logging configuration, slow operations and metrics |

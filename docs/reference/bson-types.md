@@ -1,0 +1,37 @@
+# BSON types
+
+How documents convert between Python and BSON ([ADR 0005](../adr/0005-bson-type-mapping.md)).
+Decoding gives the type in the second column; encoding accepts the third.
+
+| BSON | Read as | Stored from |
+| --- | --- | --- |
+| double | `float` | `float` |
+| string | `str` | `str` |
+| document | `dict` (key order kept) | `dict`, any `Mapping` |
+| array | `list` | `list`, `tuple` |
+| binary, subtype 0 | `bytes` | `bytes`, `bytearray`, `memoryview` |
+| binary, subtype 4 (UUID) | `uuid.UUID` | `uuid.UUID` |
+| binary, other subtypes | `bsonic.Binary(data, subtype)` | `bsonic.Binary` |
+| ObjectId | `bsonic.ObjectId` | `bsonic.ObjectId` |
+| boolean | `bool` | `bool` |
+| UTC datetime | `datetime` in UTC (`tzinfo=UTC`), millisecond precision | aware `datetime` (any time zone; converted to UTC) |
+| null, undefined | `None` | `None` |
+| regular expression | `bsonic.Regex(pattern, flags)` | `bsonic.Regex`, `re.Pattern` (flags `i`, `m`, `s`, `x`) |
+| JavaScript code (with scope) | `bsonic.Code(code, scope)` | `bsonic.Code` |
+| 32-bit integer | `int` | `int` from -2**31 to 2**31 - 1 |
+| 64-bit integer | `int` | other `int`s up to 64 bits, `bsonic.Int64` |
+| timestamp | `bsonic.Timestamp(time, increment)` | `bsonic.Timestamp` |
+| decimal128 | `decimal.Decimal` | `decimal.Decimal` (34 significant digits) |
+| min key, max key | `bsonic.MinKey()`, `bsonic.MaxKey()` | the same |
+| symbol (deprecated) | `str` | - |
+| DBPointer (deprecated) | refused (`InvalidResponseError`) | - |
+
+Refused when storing (`InvalidDocumentError`, with the value's path): naive datetimes, `date`,
+`set` and `frozenset`, integers beyond 64 bits, decimals beyond decimal128, `str` keys or
+patterns with NUL characters, non-`str` keys, documents nested more than 100 levels, and every
+other type.
+
+`ObjectId(oid=None)` creates a new id, or parses 24 hexadecimal digits, 12 bytes or another
+ObjectId; it has `.binary`, `.generation_time` (aware, UTC), `ObjectId.from_datetime(dt)` (the
+smallest id of a second, for range queries) and `ObjectId.is_valid(value)`. ObjectIds are
+immutable, hashable, ordered, and pickle.

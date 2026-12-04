@@ -146,8 +146,9 @@ impl fmt::Debug for ClientConfig {
     }
 }
 
-/// `uri` with the password of its user information replaced by `***`
-/// (`mongodb://ada:***@db.example.com/`), for messages and `repr()`.
+/// `uri` with the password of its user information and the values of secret options replaced
+/// by `***` (`mongodb://ada:***@db.example.com/?tlsCertificateKeyFilePassword=***`), for
+/// messages, events and `repr()`.
 ///
 /// A connection string whose user information is not percent-encoded as it must be (a password
 /// with `/` or `?` in it) cannot be told apart from one with an `@` in its path or query: then
@@ -155,6 +156,43 @@ impl fmt::Debug for ClientConfig {
 /// string without a scheme (`ada:secret@localhost`, a mistake the configuration error names) is
 /// redacted the same way.
 pub fn redact_uri(uri: &str) -> String {
+    redact_options(&redact_userinfo(uri))
+}
+
+/// Options of a connection string whose values are secrets, in lower case (names are
+/// case-insensitive): a TLS key's password, a SOCKS5 proxy's password, and the properties of an
+/// authentication mechanism (`AWS_SESSION_TOKEN:...`).
+const SECRET_OPTIONS: [&str; 4] =
+    ["authmechanismproperties", "proxypassword", "sslclientcertificatekeypassword", "tlscertificatekeyfilepassword"];
+
+/// `uri` with the values of [`SECRET_OPTIONS`] replaced by `***`.
+fn redact_options(uri: &str) -> String {
+    let Some(start) = uri.find('?') else {
+        return uri.to_owned();
+    };
+    let mut redacted = String::with_capacity(uri.len());
+    redacted.push_str(&uri[..=start]);
+    let mut rest = &uri[start + 1..];
+    loop {
+        // `&` separates options, and `;` too in older connection strings.
+        let end = rest.find(['&', ';']).unwrap_or(rest.len());
+        match rest[..end].split_once('=') {
+            Some((name, _)) if SECRET_OPTIONS.contains(&name.to_ascii_lowercase().as_str()) => {
+                redacted.push_str(name);
+                redacted.push_str("=***");
+            }
+            _ => redacted.push_str(&rest[..end]),
+        }
+        let Some(separator) = rest[end..].chars().next() else {
+            return redacted;
+        };
+        redacted.push(separator);
+        rest = &rest[end + 1..];
+    }
+}
+
+/// `uri` with the password of its user info replaced by `***`.
+fn redact_userinfo(uri: &str) -> String {
     let (scheme, rest) = match uri.split_once("://") {
         Some((scheme, rest)) => (&uri[..scheme.len() + 3], rest),
         None => ("", uri),
@@ -351,6 +389,33 @@ mod tests {
         assert_eq!(redact_uri("ada:secret@localhost:27017"), "ada:***@localhost:27017");
         assert_eq!(redact_uri("ada:se/cret@localhost"), "***@localhost");
         assert_eq!(redact_uri("localhost:27017"), "localhost:27017");
+    }
+
+    #[test]
+    fn redacting_hides_secret_options() {
+        assert_eq!(
+            redact_uri("mongodb://localhost/?tls=true&tlsCertificateKeyFilePassword=s3cret&appName=app"),
+            "mongodb://localhost/?tls=true&tlsCertificateKeyFilePassword=***&appName=app"
+        );
+        assert_eq!(
+            redact_uri(
+                "mongodb://ada:pw@localhost/db?authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:t0ken"
+            ),
+            "mongodb://ada:***@localhost/db?authMechanism=MONGODB-AWS&authMechanismProperties=***"
+        );
+        assert_eq!(
+            redact_uri("mongodb://h/?PROXYPASSWORD=x;proxyUsername=u"),
+            "mongodb://h/?PROXYPASSWORD=***;proxyUsername=u"
+        );
+        assert_eq!(
+            redact_uri("mongodb://h/?sslClientCertificateKeyPassword=x&"),
+            "mongodb://h/?sslClientCertificateKeyPassword=***&"
+        );
+        assert_eq!(
+            redact_uri("mongodb://h/?appName=a&tlsCertificateKeyFilePassword"),
+            "mongodb://h/?appName=a&tlsCertificateKeyFilePassword"
+        );
+        assert_eq!(redact_uri("mongodb://h/?"), "mongodb://h/?");
         let config = ClientConfig { uri: "ada:secret@localhost:27017".into(), ..Default::default() };
         let error = config.validate().unwrap_err();
         assert!(error.message.contains("mongodb://") && !error.message.contains("secret"), "{}", error.message);

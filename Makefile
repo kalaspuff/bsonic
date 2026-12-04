@@ -27,15 +27,16 @@ typecheck:  ## Python type checking (pyrefly; the typing suite and examples with
 	uv run pyrefly check
 	uv run python scripts/check_typing.py
 
-test:  ## Python tests, one worker per CPU
+test:  ## Python tests, one worker per CPU (integration tests on a standalone mongod started for them)
 	uv run pytest -n auto --dist worksteal
 
 test-rust:  ## Rust tests (the driver tests on a standalone mongod started for them)
 	uv run python scripts/mongodb.py run --topology standalone -- cargo test --workspace
 
-test-topologies:  ## Rust driver tests on a standalone server, a replica set and a sharded cluster
+test-topologies:  ## Integration and Rust driver tests on a standalone server, a replica set and a sharded cluster
 	@for topology in standalone replset sharded; do \
 		echo "==> $$topology"; \
+		uv run python scripts/mongodb.py run --topology $$topology -- uv run pytest tests/integration -n 4 --dist worksteal || exit 1; \
 		uv run python scripts/mongodb.py run --topology $$topology -- cargo test -p bsonic-core --test driver || exit 1; \
 	done
 

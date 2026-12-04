@@ -11,6 +11,7 @@ use std::time::Duration;
 use bsonic_core::backend::{CountRequest, FindRequest, IndexSpec, ReplaceRequest, Update, UpdateRequest};
 use bsonic_core::bson::{RawBson, RawDocumentBuf, rawdoc};
 use bsonic_core::config::{Acknowledgment, WriteConcernConfig};
+use bsonic_core::events::EventKind;
 use bsonic_core::{Client, ClientConfig, ErrorKind, Namespace, SessionOptions, TransactionOptions};
 
 fn uri() -> Option<String> {
@@ -261,6 +262,29 @@ async fn the_client_timeout_limits_each_operation() {
     assert!(error.message.contains("timeout (0.25 s)"), "{}", error.message);
     assert!(started.elapsed() < Duration::from_millis(1_800), "before the server answers");
     setup.drop_database(&namespace.database).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_enabled_at_connect_include_the_first_discovery() {
+    let Some(uri) = uri() else { return };
+    let client = Client::connect_with_events(ClientConfig { uri, ..Default::default() }, &[EventKind::ServerChanged])
+        .await
+        .expect("connect");
+    client.ping().await.expect("ping");
+    // A server becomes known (it was `Unknown`) once, while the client starts: the event of
+    // the first server to answer is recorded, however soon after connect() it comes.
+    let mut discovered = false;
+    for _ in 0..50 {
+        discovered = client.events().drain(100).iter().any(|event| {
+            event.kind == EventKind::ServerChanged
+                && event.fields.iter().any(|(name, value)| *name == "previous" && value == "Unknown")
+        });
+        if discovered {
+            break;
+        }
+        client.events().wait(Duration::from_millis(100)).await;
+    }
+    assert!(discovered, "no server.changed event from Unknown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
