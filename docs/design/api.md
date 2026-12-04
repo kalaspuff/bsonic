@@ -486,20 +486,23 @@ class Member(bsonic.Model, collection="members"):
   bsonic then reads the index's keys from the collection (one `listIndexes`, on that error only),
   and takes the value from the document it sent.
 - **Optional unique fields.** A unique index stores a missing or null value as null, so only one
-  document may lack a value ([unique indexes][unique-indexes]). For an optional field, bsonic
-  adds a partial filter on the field's BSON types (`{handle: {$type: "string"}}`), so any number
-  of members can have no handle. The uniqueness then covers only documents that match the filter,
-  and a query uses the index only when its filter implies the index's filter
-  ([partial indexes][partial-indexes]). So bsonic adds the same `$type` condition to equality
-  conditions on such a field, which changes no result, and lookups by handle use the index.
+  document may lack a value ([unique indexes][unique-indexes]). For an optional field, bsonic adds a
+  partial filter on the field's BSON types (`{handle: {$type: "string"}}`), so any number of members
+  can have no handle. The uniqueness then covers only documents that match the filter, and a query
+  uses the index only when its filter implies the index's filter ([partial
+  indexes][partial-indexes]). So bsonic adds the same `$type` condition to equality conditions on
+  such a field, which changes no result, and lookups by handle use the index. Every unique key that
+  a document can lack gets the same: a field of an optional embedded document, a path through an
+  array (an empty array has no value there either, measured on 7.0), and an array field, with its
+  elements' types; an equality with a whole array takes no `$type`.
 - **Case.** Normalize the value with a validator (`validators=(str.lower,)`), as above. An index
   with a case-insensitive collation works too, but a query uses it only when it specifies the
   same collation ([case-insensitive indexes][case-insensitive]).
 - **Arrays.** A unique index on an array field keeps two documents from sharing an element.
   Within one document, a repeated element is allowed ([unique indexes][unique-indexes]).
-- **Sharded collections.** MongoDB enforces a unique index across shards only when the index
-  starts with the full shard key ([limits][limits]), and hashed indexes are never unique
-  ([unique indexes][unique-indexes]). The prefix compares field names, so a collection sharded on
+- **Sharded collections.** MongoDB enforces a unique index across shards only when the index starts
+  with the full shard key ([limits][limits]), and hashed indexes are never unique ([unique
+  indexes][unique-indexes]). The prefix compares field names, so a collection sharded on
   `hashed("org_id")` can have `Index("org_id", "email", unique=True)`. A model whose shard key is
   not a prefix of a unique index is refused when it is defined:
 

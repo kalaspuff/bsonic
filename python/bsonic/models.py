@@ -414,6 +414,17 @@ class ModelMeta(type):
                 )
             value = namespace.pop(attr, MISSING)
             info = value if isinstance(value, FieldInfo) else FieldInfo(default=value)
+            if not is_model and (info.unique or info.index or info.role == "ttl"):
+                if info.role == "ttl":
+                    option, keywords = "bsonic.ttl()", ", expire_after=0"
+                elif info.unique:
+                    option, keywords = "field(unique=True)", ", unique=True"
+                else:
+                    option, keywords = "field(index=True)", ""
+                raise TypeError(
+                    f"{where}.{attr}: {option} declares an index, and indexes are declared on models: declare "
+                    f'bsonic.Index("<field>.{attr}"{keywords}) on the models that embed {name}'
+                )
             declared = Declared(info, None)
             infos[attr] = declared
             own.append(declared)

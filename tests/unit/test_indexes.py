@@ -150,6 +150,65 @@ def test_a_partial_filter_or_a_collation_adds_a_hash_to_the_name() -> None:
     assert model_indexes(Place) == model_indexes(Place)
 
 
+class Address(bsonic.Document):
+    city: Attr[str]
+    zip: Attr[str | None] = field(default=None)
+
+
+class Profile(bsonic.Model, collection="profiles"):
+    home: Attr[Address]
+    work: Attr[Address | None] = field(default=None)
+    reviews: Attr[list[Review]] = field(default_factory=list)
+    aliases: Attr[list[str]] = field(default_factory=list, unique=True)
+
+    by_home_city = bsonic.Index("home.city", unique=True)
+    by_home_zip = bsonic.Index("home.zip", unique=True)
+    by_work_city = bsonic.Index("work.city", unique=True)
+    by_reviewer = bsonic.Index("reviews.author", unique=True)
+    by_work_city_and_home = bsonic.Index("work.city", "home.city", unique=True)
+
+
+def test_unique_keys_that_a_document_can_lack_index_only_the_documents_with_a_value() -> None:
+    # A unique index takes a document without a value for null, once (the field missing or null,
+    # an empty array on the way): those documents stay out of the index.
+    indexes = declared(Profile)
+    assert indexes["Profile.by_home_city"].partial_filter is None  # every document has one
+    assert indexes["Profile.by_home_city"].name == "home.city_1"
+    assert indexes["Profile.by_home_zip"].partial_filter == {"home.zip": {"$type": "string"}}
+    assert indexes["Profile.by_work_city"].partial_filter == {"work.city": {"$type": "string"}}
+    assert re.fullmatch(r"work\.city_1_[0-9a-f]{8}", indexes["Profile.by_work_city"].name)
+    assert indexes["Profile.by_reviewer"].partial_filter == {"reviews.author": {"$type": "string"}}
+    assert indexes["Profile.aliases"].partial_filter == {"aliases": {"$type": "string"}}  # the elements' types
+    assert indexes["Profile.by_work_city_and_home"].partial_filter == {"work.city": {"$type": "string"}}
+
+
+def test_equalities_on_such_keys_add_the_type_where_it_changes_no_result() -> None:
+    assert (Profile.work.city == "Oslo").to_filter() == {"work.city": {"$eq": "Oslo", "$type": "string"}}
+    assert (Profile.home.city == "Oslo").to_filter() == {"home.city": {"$eq": "Oslo"}}
+    assert (Profile.reviews.author == "Ada").to_filter() == {"reviews.author": {"$eq": "Ada", "$type": "string"}}
+    assert Profile.aliases.contains("ada").to_filter() == {"aliases": {"$eq": "ada", "$type": "string"}}
+    # An array value has none of the elements' types: [] would match nothing with them.
+    assert (Profile.aliases == []).to_filter() == {"aliases": {"$eq": []}}
+    assert (Profile.aliases == ["ada"]).to_filter() == {"aliases": {"$eq": ["ada"]}}
+
+
+def test_index_options_on_fields_of_embedded_documents_are_refused() -> None:
+    with pytest.raises(TypeError, match=re.escape('declare bsonic.Index("<field>.city", unique=True) on the models')):
+
+        class Unique(bsonic.Document):
+            city: Attr[str] = field(unique=True)
+
+    with pytest.raises(TypeError, match=re.escape("Indexed.city: field(index=True) declares an index")):
+
+        class Indexed(bsonic.Document):
+            city: Attr[str] = field(index=True)
+
+    with pytest.raises(TypeError, match=re.escape('bsonic.Index("<field>.expires", expire_after=0)')):
+
+        class Expiring(bsonic.Document):
+            expires: Attr[datetime | None] = bsonic.ttl(default=None)
+
+
 def test_the_indexes_of_a_subclass_cover_its_entities() -> None:
     indexes = declared(Payment)
     assert indexes["Payment.note"].partial_filter == {"note": {"$type": "string"}}

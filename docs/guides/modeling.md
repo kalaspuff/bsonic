@@ -283,9 +283,11 @@ report = await client.ensure_indexes(Member)  # a deployment step: creates what 
 
 - **Keys** are field names, or dotted paths through embedded documents (`"address.city"`), with
   `bsonic.desc()` and `bsonic.hashed()` for the direction or kind. They are checked when the class
-  is created, with a suggestion for a typo, and translated to stored names. Strings are used
-  rather than the paths, which do not exist yet while the class body runs. Text and geospatial
-  indexes are created with `Collection.create_indexes()`.
+  is created, with a suggestion for a typo, and translated to stored names. Strings are used rather
+  than the paths, which do not exist yet while the class body runs. Indexes are declared on models:
+  a field of an embedded document takes no `unique=`, `index=` or `bsonic.ttl()`, and the models
+  that embed it declare `bsonic.Index("address.city", ...)`. Text and geospatial indexes are created
+  with `Collection.create_indexes()`.
 - **Names** are MongoDB's own (`org_id_1_number_1`), so that indexes created by hand or by other
   tools are recognized. An index with a partial filter or a collation adds 8 hex digits of a hash
   of them (`number_1_3f9a0c2e`), since indexes on the same keys with other options need other
@@ -298,11 +300,16 @@ report = await client.ensure_indexes(Member)  # a deployment step: creates what 
   `$type`, `$in`, `$or` and a top-level `$and`. Models take no `sparse=`: a partial filter does
   more, and MongoDB refuses the two together.
 - **An optional unique field** (`handle` above) would let only one document lack a value, since a
-  unique index takes a missing value for null. Its index gets a partial filter on the field's
-  types (`{"handle": {"$type": "string"}}`), so that any number of documents can have none. The
-  query planner uses such an index only for a filter that implies its partial filter, so
-  `Member.handle == "ada"` compiles to `{"handle": {"$eq": "ada", "$type": "string"}}`, which
-  changes no result: without the `$type`, a lookup by handle scans the collection.
+  unique index takes a document without a value for null. Its index gets a partial filter on the
+  field's types (`{"handle": {"$type": "string"}}`), so that any number of documents can have none.
+  The same goes for every unique key that a document can lack: a field of an optional embedded
+  document (`"work.city"`), a path through an array (`"reviews.author"`, which an empty array
+  lacks), and an array field, whose index holds its elements (`{"aliases": {"$type": "string"}}`).
+  The query planner uses such an index only for a filter that implies its partial filter, so
+  `Member.handle == "ada"` compiles to `{"handle": {"$eq": "ada", "$type": "string"}}`, and
+  `contains()` on such an array adds the `$type` too; it changes no result, and without it a lookup
+  by handle scans the collection. An equality with a whole array (`Member.aliases == []`) takes no
+  `$type`.
 - **The indexes of a subclass** of a [polymorphic model](#polymorphic-models) cover its entities:
   their partial filter is on the type attribute (`{"kind": {"$in": ["card"]}}`), so a unique
   field of `Card` is unique among cards.

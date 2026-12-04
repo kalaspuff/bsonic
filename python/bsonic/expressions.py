@@ -478,7 +478,9 @@ class Path[T]:
                 return _Field(self, (("$size", 0),))
             return _Field(self, (("$size", len(unique)), ("$all", unique)))
         typed = self._unique_type()
-        if typed is not None:  # so that the query planner can use the field's partial unique index
+        if typed is not None and (base is None or base.form not in _ARRAYS):
+            # So that the query planner can use the field's partial unique index (of an array, its
+            # elements' types: an array value has none of them).
             return _Field(self, (("$eq", self._encode(other)), ("$type", typed)))
         return _Field(self, (("$eq", self._encode(other)),))
 
@@ -575,7 +577,11 @@ class Path[T]:
     def contains[E](self: _Elements[E], value: E) -> Condition:
         """``{path: {"$eq": value}}`` on an array: an element equals ``value``."""
         path = _path(self)
-        return _Field(path, (("$eq", path._encode_element(value, "contains")),))
+        encoded = path._encode_element(value, "contains")
+        typed = path._unique_type() if value is not None else None
+        if typed is not None:  # so that the query planner can use the array's partial unique index
+            return _Field(path, (("$eq", encoded), ("$type", typed)))
+        return _Field(path, (("$eq", encoded),))
 
     def contains_all[E](self: _Elements[E], values: Iterable[E]) -> Condition:
         """``{path: {"$all": [...]}}``: the array has every one of ``values``."""

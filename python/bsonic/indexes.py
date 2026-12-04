@@ -358,6 +358,54 @@ def _stored(cls: type, dotted: str, where: str) -> tuple[str, Any]:
     return str(path), path
 
 
+#: The forms of types stored as BSON arrays (``TypeSpec.form``).
+_ARRAY_FORMS: Final = frozenset({"list", "tuple", "set", "frozenset"})
+
+
+def _types_when_absent(cls: type, dotted: str) -> list[str] | None:
+    """The BSON types of a unique key's values, when a document of the model can have none at its path.
+
+    A unique index takes a document without a value at the path (the field missing or null, or
+    an empty array on the way) for null, and allows that once. A document can have none when
+    the field is optional or an array (which can be empty), or under an optional embedded
+    document, an array, or a union of document classes (whose other members lack the field).
+    The partial filter ``{path: {"$type": types}}`` leaves those documents out of the index;
+    for an array, the types are its elements', which the index holds.
+
+    Returns:
+        The types, or ``None`` when every document has a value, or the types are not known
+        (``Any``).
+    """
+    names = dotted.split(".")
+    path: Any = type.__getattribute__(cls, "__bsonic_paths__")[names[0]]
+    absent = False
+    for name in names[1:]:
+        parent = path._type()
+        absent = absent or parent is None or parent.nullable or _base(parent).form != "document"
+        path = getattr(path, name)
+    spec = path._type()
+    if spec is None:
+        return None
+    absent = absent or spec.nullable
+    base = _base(spec)
+    if base.form in _ARRAY_FORMS:
+        absent = True
+        spec = base.element
+        if spec is None:
+            return None
+    if not absent:
+        return None
+    kinds = sorted(spec.bson - {"null"})
+    return kinds if kinds and "*" not in kinds else None
+
+
+def _base(spec: Any) -> Any:
+    """The type of the values of ``X | None`` other than ``None``, or ``spec``."""
+    while spec.form == "optional" and spec.inner is not None:
+        spec = spec.inner
+    return spec
+
+
 def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | None) -> DeclaredIndex:
     from bsonic.expressions import Condition, compile_filter
 
@@ -367,16 +415,14 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
     partial: dict[str, Any] = {}
     types: dict[str, Any] = {}
     for field, kind in index.keys:
-        stored, path = _stored(cls, field, where)
+        stored, _ = _stored(cls, field, where)
         keys.append((stored, kind))
         fields.append(field)
-        spec = path._type()
-        if index.unique and spec is not None and spec.nullable:
-            # A unique index takes a missing value as null, once: index the documents that have one.
-            kinds = sorted(spec.bson - {"null"})
-            if kinds and "*" not in kinds:
-                partial[stored] = {"$type": kinds[0] if len(kinds) == 1 else kinds}
-                types[stored] = partial[stored]["$type"]
+        kinds = _types_when_absent(cls, field) if index.unique else None
+        if kinds:
+            # A unique index takes a document without a value for null, once: index those with one.
+            partial[stored] = {"$type": kinds[0] if len(kinds) == 1 else kinds}
+            types[stored] = partial[stored]["$type"]
     given = index.partial_filter
     if isinstance(given, Condition):
         given = _core.decode(_core.encode(compile_filter(given, cls)))  # plain values, as listIndexes returns them
@@ -502,13 +548,14 @@ def index_named(cls: type, name: str) -> DeclaredIndex | None:
 
 
 def unique_types(cls: type) -> Mapping[str, Any] | None:
-    """The ``$type`` conditions that equality conditions on a model's optional unique fields add, by stored path.
+    """The ``$type`` conditions that equality conditions on a model's unique keys add, by stored path.
 
-    A unique index on an optional field indexes only the documents with a value (its partial
-    filter is on the field's types), and the query planner uses it only for a filter that
-    implies that partial filter: ``{"handle": {"$eq": "ada", "$type": "string"}}`` does, while
-    ``{"handle": {"$eq": "ada"}}`` scans the collection. The condition changes no result for
-    documents that fit the model. Built once per class.
+    A unique index on a key that a document can lack (an optional field, say) indexes only the
+    documents with a value (its partial filter is on the value's types), and the query planner
+    uses it only for a filter that implies that partial filter:
+    ``{"handle": {"$eq": "ada", "$type": "string"}}`` does, while ``{"handle": {"$eq": "ada"}}``
+    scans the collection. The condition changes no result for documents that fit the model.
+    Built once per class.
 
     Returns:
         ``None`` while the collection's indexes cannot be resolved because a class that an
