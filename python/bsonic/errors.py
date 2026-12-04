@@ -13,7 +13,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
 
     BsonicError
     ├── ConfigurationError          invalid client configuration or connection string
-    │   └── UnsupportedTopologyError transactions or snapshot reads on a standalone server
+    │   └── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
     ├── ValidationError             an invalid request or value, refused before it is sent (.errors)
     │   ├── InvalidDocumentError    a value that cannot be stored as BSON
     │   └── DocumentDecodeError     a stored document that does not fit its model (.model, .id)

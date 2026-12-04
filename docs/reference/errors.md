@@ -18,7 +18,7 @@ carry them as attributes: `DuplicateKeyError.key_value`.
 ```text
 BsonicError
 ├── ConfigurationError          invalid settings or connection string
-│   └── UnsupportedTopologyError transactions or snapshot reads on a standalone server
+│   └── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
 ├── ValidationError             an invalid request or value, refused before it is sent  .errors
 │   ├── InvalidDocumentError    a value that cannot be stored as BSON
 │   └── DocumentDecodeError     a stored document that does not fit its model     .model .id .errors
@@ -43,7 +43,7 @@ BsonicError
 | --- | --- | --- |
 | `BsonicError` | Base class | Catch it to handle every bsonic failure |
 | `ConfigurationError` | `Client(...)` with invalid settings, or a connection string that does not parse (the password is hidden in the message) | Fix the setting the message names |
-| `UnsupportedTopologyError` | A transaction (code 20, `IllegalOperation`) or a snapshot read (code 123, `NotAReplicaSet`) on a standalone server: refused when the client knows it is connected to one, else as the server refuses | Run a replica set (a single-node one will do for development) or a sharded cluster |
+| `UnsupportedTopologyError` | A transaction (code 20, `IllegalOperation`), a snapshot read (code 123, `NotAReplicaSet`) or a change stream (code 40573) on a standalone server: refused when the client knows it is connected to one, else as the server refuses | Run a replica set (a single-node one will do for development) or a sharded cluster |
 | `ValidationError` | A value that a model's field refuses (`.errors` lists each problem), an update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many`; a session in use by another operation, ended, or a snapshot session given a write; a commit or abort without a transaction | Fix the value or the request; to replace a document use `replace_one`, to change fields `update_one`; give each task a session of its own |
 | `DocumentDecodeError` | A stored document does not fit its model: a value of another type, a required field missing, a key that an `undeclared="forbid"` model does not declare. The message names the model, the fields and the stored BSON types, never the values | `.errors` lists the fields, `.id` is the document's `_id`: fix the document, or read it with an `@bsonic.upgrade` method |
 | `FieldNotLoadedError` | A field without a value was read: a projection left it out, or bsonic sets it on the first write (`created_at`). It is an `AttributeError`, so `getattr(user, "email", None)` and `hasattr()` work | Read the document with the field, or write it first |
