@@ -94,9 +94,11 @@ names and methods), Python wrapper, tests.
 * The native module is built for each interpreter (`python/bsonic/_core.cpython-315-*.so`, `...-315t-*.so`;
   [ADR 0006](docs/adr/0006-version-specific-wheels.md)), and editable installs put it in
   `python/bsonic/`. Python loads a version-specific module before `_core.abi3.so`, even an older
-  one: after checking out a commit from before ADR 0006, run `make clean` (or delete
-  `python/bsonic/_core.*.so`) so that `uv run` rebuilds what you test. Free-threaded runs turn the
-  GIL warning into an error, so a dependency that needs the GIL fails them.
+  one: after checking out a commit from before ADR 0006, run `make clean`, which deletes them and
+  has the next `uv run` build what you test. (Deleting them by hand is not enough: uv builds again
+  only when one of its cache keys changes, `touch pyproject.toml` or `uv sync --reinstall-package
+  bsonic`.) Free-threaded runs turn the GIL warning into an error, so a dependency that needs the
+  GIL fails them.
 * Tests that need a server run against a real one ([ADR 0003](docs/adr/0003-real-mongod-without-docker.md)):
   `scripts/mongodb.py run` starts a standalone server, a replica set or a sharded cluster on free
   ports and sets `BSONIC_TEST_URI` and `BSONIC_TEST_TOPOLOGY` for the command it runs (the first

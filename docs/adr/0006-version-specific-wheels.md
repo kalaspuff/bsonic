@@ -41,8 +41,11 @@ bsonic's bridge can go later.
   loops of several threads connect a client at once; event routes and filters update under a
   lock).
 * CI runs the whole test suite on 3.14t and 3.15t (and under uvloop on 3.15t) with warnings as
-  errors, so a module that turns the GIL back on fails the run; the smoke test of every wheel
-  checks the same.
+  errors, so a module that turns the GIL back on fails the run; the smoke test checks the same.
+  The release installs every wheel it built on the interpreter it is for and runs the smoke test
+  (`scripts/smoke_test.py 3.14t` refuses another interpreter): musllinux wheels in Alpine, with
+  the interpreters uv installs there. CI does so on every pull request for the aarch64 musllinux
+  wheels and for two of the macOS and Windows ones.
 * Linux wheels are cross-built with zig, with maturin's bundled sysconfig for interpreters that
   are not installed. macOS and Windows wheels are built natively with interpreters that uv
   installs (Windows links against each interpreter's import library); CI's `release-wheels` job
@@ -64,4 +67,4 @@ bsonic's bridge can go later.
 * Editable installs put the native module in `python/bsonic/`. A checkout that switches between
   commits before and after this change keeps both `_core.abi3.so` and a version-specific module
   there, and Python loads the version-specific one first, even when it is the older:
-  `make clean` removes them.
+  `make clean` removes them (and has the next `uv run` build the current one).

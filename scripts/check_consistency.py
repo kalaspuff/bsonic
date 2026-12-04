@@ -304,6 +304,17 @@ def wheel_interpreters_agree() -> Iterator[str]:
 
 
 @check
+def pinned_tools_agree() -> Iterator[str]:
+    """CI builds and smoke-tests wheels with the tools the release uses."""
+    workflows = (".github/workflows/ci.yml", ".github/workflows/release.yml")
+    for name in ("MATURIN_VERSION", "ZIG_VERSION", "UV_ALPINE_IMAGE"):
+        values = {path: re.findall(rf"^  {name}: (.+)$", read(path), re.MULTILINE) for path in workflows}
+        if any(len(found) != 1 for found in values.values()) or len({found[0] for found in values.values()}) != 1:
+            pinned = "; ".join(f"{path}: {', '.join(found) or 'none'}" for path, found in values.items())
+            yield f"{name} must be pinned once in each workflow, to the same value ({pinned})"
+
+
+@check
 def skills_have_frontmatter() -> Iterator[str]:
     for path in sorted((ROOT / ".claude" / "skills").glob("*/SKILL.md")):
         text = path.read_text(encoding="utf-8")

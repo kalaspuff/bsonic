@@ -29,4 +29,4 @@ description: Prepare and publish a bsonic release - version bump, changelog from
    `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z`.
 7. **Local wheel check**: `make wheels`, then smoke-test foreign wheels with uv-managed
    interpreters (`uv venv -p cpython-3.12-linux-x86_64-musl ...`, `python -I
-   scripts/smoke_test.py`).
+   scripts/smoke_test.py 3.12`: the argument is the interpreter the wheel is for).

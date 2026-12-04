@@ -61,3 +61,6 @@ sdist:  ## Source distribution
 clean:  ## Remove build artifacts (the native modules that editable installs put in python/bsonic too)
 	cargo clean
 	rm -rf target/wheels .pytest_cache .ruff_cache python/bsonic/_core.*.so python/bsonic/_core.*.pyd
+	@# uv builds the extension again only when one of its cache keys ([tool.uv] in pyproject.toml)
+	@# changes: a newer pyproject.toml has the next `uv run` build the modules removed above.
+	touch pyproject.toml
