@@ -91,6 +91,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<client::PyCoreClient>()?;
     m.add_class::<client::PyCoreCursor>()?;
     m.add_class::<client::PyCoreSession>()?;
+    m.add_class::<client::PyCoreChangeStream>()?;
     m.add_class::<raw::PyRawBatch>()?;
     m.add_class::<plan::DocumentPlan>()?;
     m.add_class::<encoder::PyRawDocument>()?;

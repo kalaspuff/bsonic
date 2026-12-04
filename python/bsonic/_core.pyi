@@ -279,6 +279,44 @@ class CoreClient:
         raw: Literal[True],
         session: CoreSession | None = None,
     ) -> Awaitable[tuple[RawBatch, CoreCursor[RawBatch] | None]]: ...
+    @overload
+    def watch(
+        self,
+        database: str | None,
+        collection: str | None,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        full_document: str | None = None,
+        full_document_before_change: str | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        start_after: Mapping[str, Any] | None = None,
+        start_at_operation_time: tuple[int, int] | None = None,
+        batch_size: int | None = None,
+        max_await_time: float | None = None,
+        show_expanded_events: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[False] = False,
+    ) -> Awaitable[CoreChangeStream[list[Document]]]: ...
+    @overload
+    def watch(
+        self,
+        database: str | None,
+        collection: str | None,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        full_document: str | None = None,
+        full_document_before_change: str | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        start_after: Mapping[str, Any] | None = None,
+        start_at_operation_time: tuple[int, int] | None = None,
+        batch_size: int | None = None,
+        max_await_time: float | None = None,
+        show_expanded_events: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[True],
+    ) -> Awaitable[CoreChangeStream[RawBatch]]: ...
     def create_indexes(self, database: str, collection: str, indexes: Sequence[IndexDict]) -> Awaitable[list[str]]: ...
     def list_indexes(
         self, database: str, collection: str
@@ -300,6 +338,13 @@ class CoreCursor[T]:
     @property
     def exhausted(self) -> bool: ...
     def next_batch(self) -> Awaitable[T]: ...
+    def close(self) -> None: ...
+
+@final
+class CoreChangeStream[T]:
+    @property
+    def exhausted(self) -> bool: ...
+    def next_batch(self) -> Awaitable[tuple[T, dict[str, Any] | None]]: ...
     def close(self) -> None: ...
 
 @final

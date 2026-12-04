@@ -22,7 +22,7 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `auth_source` | `None` | The database that holds the user's credentials (default: the connection string's database, else `admin`); needs credentials |
 | `connect_timeout` | `None` (10 s) | Time limit to establish a connection |
 | `server_selection_timeout` | `None` (30 s) | How long an operation waits for a suitable server (a primary during a failover, say); then `ServerSelectionError` |
-| `timeout` | `None` (no limit) | Time limit of each operation, waiting for a server included; then `OperationTimeoutError` (a write may have been applied) |
+| `timeout` | `None` (no limit) | Time limit of each operation, waiting for a server included (a change stream's read: beyond its `max_await_time`); then `OperationTimeoutError` (a write may have been applied) |
 | `max_pool_size` | `None` (100) | Connections per server, at most |
 | `min_pool_size` | `None` (0) | Connections per server kept open |
 | `max_idle_time` | `None` (no limit) | How long a connection may stay idle in the pool |
@@ -132,3 +132,25 @@ retrying as MongoDB's drivers do. `Session.run_transaction` takes the same param
 | `read_concern` | `"snapshot"` | What the transaction's reads see: `"snapshot"`, `"majority"` or `"local"` |
 | `write_concern` | `None` (the client's, else the server's: `"majority"`) | A `WriteConcern` for the commit; `w=0` is refused |
 | `max_commit_time` | `None` | The server's time limit for each commit (seconds or a `timedelta`) |
+
+## `Collection.watch(...)`
+
+A change stream of the collection: a `ChangeStream` of change events (dicts).
+`Collection.watch_raw_batches`, `Database.watch`, `Database.watch_raw_batches`, `Client.watch` and
+`Client.watch_raw_batches` take the same parameters. See [change streams](../guides/change-streams.md).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `pipeline` | `()` | Stages after `$changeStream` (`$match`, `$project`, `$addFields`, ...), each a mapping with one `$stage` key; they must keep `_id`, the resume token |
+| `full_document` | `None` (`"default"`) | What update events carry as `fullDocument`: `"default"` (nothing), `"update_lookup"` (the document when the event is read), `"when_available"` or `"required"` (the post-image) |
+| `full_document_before_change` | `None` (`"off"`) | `"when_available"` or `"required"`: update, replace and delete events carry the pre-image as `fullDocumentBeforeChange` |
+| `resume_after` | `None` | A resume token (`stream.resume_token`, a change's `_id`): start after its change |
+| `start_after` | `None` | As `resume_after`, and also after an invalidation |
+| `start_at_operation_time` | `None` | A `Timestamp`: start at that cluster time |
+| `batch_size` | `None` (the server's) | Changes per batch |
+| `max_await_time` | `None` (the server's: 1 s) | How long the server waits for changes before it answers with none (seconds or a `timedelta`); `try_next()` returns `None` then |
+| `show_expanded_events` | `None` | Report DDL events too (`create`, `createIndexes`, ...) |
+| `collation` | `None` | Language-aware string comparison for the pipeline |
+| `comment` | `None` | Shown with the operation in the server's logs and profiler |
+
+At most one of `resume_after`, `start_after` and `start_at_operation_time`.

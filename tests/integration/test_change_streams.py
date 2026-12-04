@@ -1,0 +1,265 @@
+"""Change streams on replica sets and sharded clusters, and their refusal on a standalone server."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+
+import bsonic
+from tests.integration.conftest import FailPoints
+
+#: Short server waits, so that a batch without changes comes back at once.
+WAIT = 0.1
+
+
+@pytest.fixture
+def replicated(topology: str) -> None:
+    if topology == "standalone":
+        pytest.skip("change streams need a replica set or a sharded cluster")
+
+
+@pytest.fixture
+async def items(collection: bsonic.Collection) -> bsonic.Collection:
+    """The test's collection, created before the streams open."""
+    await collection.insert_one({"_id": 0})
+    return collection
+
+
+async def changes(stream: bsonic.ChangeStream, count: int) -> list[dict[str, Any]]:
+    """The next ``count`` changes (within 10 seconds)."""
+    seen: list[dict[str, Any]] = []
+    async with asyncio.timeout(10):
+        while len(seen) < count:
+            seen.append(await anext(stream))
+    return seen
+
+
+def kinds(events: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+    return [(event["operationType"], event.get("documentKey", {}).get("_id")) for event in events]
+
+
+async def test_a_standalone_server_refuses_change_streams(items: bsonic.Collection, topology: str) -> None:
+    if topology != "standalone":
+        pytest.skip("a standalone server refuses change streams")
+    for stream in (items.watch(), items.database.watch(), items.database.client.watch_raw_batches()):
+        with pytest.raises(bsonic.UnsupportedTopologyError, match="change streams need a replica set") as caught:
+            async with stream:
+                pass
+        assert caught.value.code == 40573
+        assert not caught.value.retryable
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_a_collection_stream_reports_its_changes(items: bsonic.Collection) -> None:
+    async with items.watch(max_await_time=WAIT) as stream:
+        assert repr(stream) == "<bsonic.ChangeStream open>"
+        start = stream.resume_token
+        assert isinstance(start, dict)
+        assert await stream.try_next() is None  # nothing changed yet
+        await items.insert_one({"_id": 1, "name": "Ada"})
+        await items.update_one({"_id": 1}, {"$set": {"name": "Ada Lovelace"}})
+        await items.replace_one({"_id": 1}, {"name": "Grace"})
+        await items.delete_one({"_id": 1})
+        seen = await changes(stream, 4)
+        assert kinds(seen) == [("insert", 1), ("update", 1), ("replace", 1), ("delete", 1)]
+        assert seen[0]["fullDocument"] == {"_id": 1, "name": "Ada"}
+        assert seen[1]["updateDescription"]["updatedFields"] == {"name": "Ada Lovelace"}
+        assert "fullDocument" not in seen[1]
+        assert seen[0]["ns"] == {"db": items.database.name, "coll": items.name}
+        assert isinstance(seen[0]["clusterTime"], bsonic.Timestamp)
+        assert stream.resume_token not in (None, start)
+    assert not stream.alive
+    assert repr(stream) == "<bsonic.ChangeStream closed>"
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_pipelines_filter_and_reshape_the_events(items: bsonic.Collection) -> None:
+    pipeline = [
+        {"$match": {"operationType": "insert", "fullDocument.kind": {"$eq": "order"}}},
+        {"$project": {"operationType": 1, "documentKey": 1}},
+    ]
+    async with items.watch(pipeline, max_await_time=WAIT) as stream:
+        await items.insert_many([{"_id": 1, "kind": "note"}, {"_id": 2, "kind": "order"}])
+        [change] = await changes(stream, 1)
+        assert kinds([change]) == [("insert", 2)]
+        assert set(change) == {"_id", "operationType", "documentKey"}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_full_documents_and_images(items: bsonic.Collection) -> None:
+    # Pre- and post-images need the collection to keep them.
+    images = items.database["with_images"]
+    await items.database.command({"create": images.name, "changeStreamPreAndPostImages": {"enabled": True}})
+    await images.insert_one({"_id": 1, "n": 1})
+    await items.insert_one({"_id": 1, "n": 1})
+    lookup = items.watch(full_document="update_lookup", max_await_time=WAIT)
+    both = images.watch(full_document="required", full_document_before_change="required", max_await_time=WAIT)
+    async with lookup, both:
+        await items.update_one({"_id": 1}, {"$inc": {"n": 1}})
+        await images.update_one({"_id": 1}, {"$inc": {"n": 1}})
+        [looked_up] = await changes(lookup, 1)
+        assert looked_up["fullDocument"] == {"_id": 1, "n": 2}
+        [imaged] = await changes(both, 1)
+        assert imaged["fullDocumentBeforeChange"] == {"_id": 1, "n": 1}
+        assert imaged["fullDocument"] == {"_id": 1, "n": 2}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_streams_resume_after_a_token_start_after_it_or_at_a_time(items: bsonic.Collection) -> None:
+    async with items.watch(max_await_time=WAIT) as stream:
+        start = stream.resume_token
+        await items.insert_many([{"_id": 1}, {"_id": 2}, {"_id": 3}])
+        inserted = await changes(stream, 3)
+    assert start is not None
+    async with items.watch(resume_after=start, max_await_time=WAIT) as resumed:
+        assert kinds(await changes(resumed, 3)) == [("insert", 1), ("insert", 2), ("insert", 3)]
+    async with items.watch(start_after=inserted[0]["_id"], max_await_time=WAIT) as resumed:
+        assert kinds(await changes(resumed, 2)) == [("insert", 2), ("insert", 3)]
+    # From a cluster time: the changes at that time and after (inserts of one batch may share one).
+    at = inserted[1]["clusterTime"]
+    expected = [change for change in inserted if (change["clusterTime"].time, change["clusterTime"].increment) >= (
+        at.time, at.increment)]  # fmt: skip
+    async with items.watch(start_at_operation_time=at, max_await_time=WAIT) as resumed:
+        assert kinds(await changes(resumed, len(expected))) == kinds(expected)
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_the_resume_token_follows_each_change_read(items: bsonic.Collection) -> None:
+    async with items.watch(max_await_time=WAIT) as stream:
+        await items.insert_many([{"_id": 1}, {"_id": 2}, {"_id": 3}])
+        first = await anext(stream)
+        token = stream.resume_token
+    # A stream resumed from the token after the first change sees the others.
+    async with items.watch(resume_after=token, max_await_time=WAIT) as resumed:
+        assert kinds(await changes(resumed, 2)) == [("insert", 2), ("insert", 3)]
+    assert first["documentKey"] == {"_id": 1}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_database_and_deployment_streams(items: bsonic.Collection) -> None:
+    database = items.database
+    client = database.client
+    other = database["other"]
+    async with database.watch(max_await_time=WAIT) as of_database, client.watch(max_await_time=WAIT) as of_all:
+        await items.insert_one({"_id": 1})
+        await other.insert_one({"_id": 2})
+        seen = await changes(of_database, 2)
+        assert {(event["ns"]["coll"], event["documentKey"]["_id"]) for event in seen} == {(items.name, 1), ("other", 2)}
+        everywhere: list[dict[str, Any]] = []
+        async with asyncio.timeout(10):
+            while len([event for event in everywhere if event["ns"].get("db") == database.name]) < 2:
+                everywhere.append(await anext(of_all))
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_raw_batches_and_their_resume_token(items: bsonic.Collection) -> None:
+    async with items.watch_raw_batches(max_await_time=WAIT) as stream:
+        assert repr(stream) == "<bsonic.RawBatchChangeStream open>"
+        start = stream.resume_token
+        assert await stream.try_next() is None
+        await items.insert_many([{"_id": 1}, {"_id": 2}])
+        events: list[dict[str, Any]] = []
+        async with asyncio.timeout(10):
+            async for batch in stream:
+                assert isinstance(batch, bsonic.RawBatch)
+                assert len(batch) > 0
+                events.extend(batch.decode())
+                if len(events) >= 2:
+                    break
+        assert kinds(events) == [("insert", 1), ("insert", 2)]
+        assert stream.resume_token not in (None, start)
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_dropping_the_collection_ends_its_stream(items: bsonic.Collection) -> None:
+    async with items.watch(max_await_time=WAIT) as stream:
+        await items.drop()
+        seen = await changes(stream, 2)
+        assert [change["operationType"] for change in seen] == ["drop", "invalidate"]
+        assert not stream.alive  # without another read, on a sharded cluster too
+        assert [change async for change in stream] == []
+        assert await stream.try_next() is None
+        invalidated = stream.resume_token
+    # start_after goes on after an invalidation: the collection created again.
+    async with items.watch(start_after=invalidated, max_await_time=WAIT) as after:
+        await items.insert_one({"_id": 5})
+        assert kinds(await changes(after, 1)) == [("insert", 5)]
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_resumable_errors_are_resumed_without_losing_changes(
+    client: bsonic.Client, items: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    resumed: list[bsonic.Event] = []
+    client.on("change_stream.resumed", resumed.append)
+    async with items.watch(max_await_time=WAIT) as stream:
+        await items.insert_one({"_id": 1})
+        assert kinds(await changes(stream, 1)) == [("insert", 1)]
+        await items.insert_one({"_id": 2})
+        async with fail_points.fail(["getMore"], errorCode=6, errorLabels=["ResumableChangeStreamError"]):
+            await items.insert_one({"_id": 3})
+            assert kinds(await changes(stream, 2)) == [("insert", 2), ("insert", 3)]
+    assert len(resumed) == 1
+    assert resumed[0].fields["code"] == "6"
+    assert resumed[0].fields["code_name"] == "HostUnreachable"
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_a_stream_that_cannot_be_opened_again_yet_raises_and_tries_again(
+    items: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    async with items.watch(max_await_time=WAIT) as stream:
+        await items.insert_one({"_id": 1})
+        assert kinds(await changes(stream, 1)) == [("insert", 1)]
+        await items.insert_one({"_id": 2})
+        # The read fails, and so does opening the stream again (a failover that outlasts it): the
+        # getMore, the aggregate and the driver's retry of it (a retryable read).
+        resumable = {"errorCode": 6, "errorLabels": ["ResumableChangeStreamError"]}
+        async with fail_points.fail(["getMore", "aggregate"], times=3, **resumable):
+            with pytest.raises(bsonic.BsonicError) as caught:
+                await stream.try_next()
+        assert caught.value.code == 6
+        assert stream.alive
+        # The next read opens it again where it was.
+        assert kinds(await changes(stream, 1)) == [("insert", 2)]
+
+
+async def test_the_client_timeout_leaves_out_the_wait_for_changes(
+    mongodb_uri: str, items: bsonic.Collection, topology: str
+) -> None:
+    if topology == "standalone":
+        pytest.skip("change streams need a replica set or a sharded cluster")
+    # The timeout leaves room for a new client's first command on a loaded machine.
+    async with bsonic.Client(mongodb_uri, timeout=1) as client:
+        collection = client[items.database.name][items.name]
+        async with collection.watch(max_await_time=1.5) as stream:
+            assert await stream.try_next() is None  # waited 1.5 s for changes, beyond the timeout
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_other_errors_end_the_stream(items: bsonic.Collection, fail_points: FailPoints) -> None:
+    async with items.watch(max_await_time=WAIT) as stream:
+        await items.insert_one({"_id": 1})
+        await changes(stream, 1)
+        async with fail_points.fail(["getMore"], errorCode=280):  # ChangeStreamFatalError
+            with pytest.raises(bsonic.CommandError) as caught:
+                await stream.try_next()
+        assert caught.value.code == 280
+        assert not stream.alive
+        token = stream.resume_token
+    # The token goes on where the failed stream stopped.
+    await items.insert_one({"_id": 2})
+    async with items.watch(resume_after=token, max_await_time=WAIT) as resumed:
+        assert kinds(await changes(resumed, 1)) == [("insert", 2)]
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_cancelling_a_read_leaves_the_stream_usable(items: bsonic.Collection) -> None:
+    async with items.watch(max_await_time=0.5) as stream:
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await anext(stream)
+        await items.insert_one({"_id": 1})
+        assert kinds(await changes(stream, 1)) == [("insert", 1)]
