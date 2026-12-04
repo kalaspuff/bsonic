@@ -30,6 +30,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIGURATION: dict[str, Any] = {
     "`Client(...)`": bsonic.Client,
     "`WriteConcern(...)`": bsonic.WriteConcern,
+    "`ReadPreference(...)`": bsonic.ReadPreference,
+    "`Collection.with_options(...)`": bsonic.Collection.with_options,
     "`LoggingConfig(...)`": bsonic.LoggingConfig,
     "`Index(...)`": bsonic.Index,
     "`Collection.find(...)`": bsonic.Collection.find,

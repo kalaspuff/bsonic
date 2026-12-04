@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import threading
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Self, overload, override
 
 from bsonic import _core
@@ -17,6 +16,15 @@ from bsonic.change_stream import (
     change_stream,
     raw_batch_change_stream,
     watch_arguments,
+)
+from bsonic.concerns import (
+    ReadConcern,
+    ReadPreference,
+    ReadPreferenceMode,
+    WriteConcern,
+    read_concern_argument,
+    read_preference_argument,
+    write_concern_argument,
 )
 from bsonic.database import Database
 from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
@@ -31,62 +39,16 @@ if TYPE_CHECKING:
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
     from bsonic.types import Timestamp
 
-__all__ = ["DEFAULT_URI", "Client", "Compressor", "ReadConcern", "ReadPreference", "WriteConcern"]
+__all__ = ["DEFAULT_URI", "Client", "Compressor"]
 
 #: The connection string of a client created without one: a server on this machine.
 DEFAULT_URI = "mongodb://localhost:27017"
-
-#: Read preference modes: which members of a replica set serve reads.
-type ReadPreference = Literal["primary", "primaryPreferred", "secondary", "secondaryPreferred", "nearest"]
-
-#: Read concern levels: how durable (and recent) the data a read returns is.
-type ReadConcern = Literal["local", "majority", "linearizable", "available", "snapshot"]
 
 #: Wire compressors this build supports.
 type Compressor = Literal["snappy", "zlib"]
 
 # Events taken from the core at a time; a call's events are all delivered, in such batches.
 _DRAIN_BATCH = 1024
-
-
-@dataclass(frozen=True, slots=True)
-class WriteConcern:
-    """How many members acknowledge a write before it returns.
-
-    Attributes:
-        w: Members that acknowledge the write (``1``, ``2``, ...), ``"majority"``, or the name of
-            a custom write concern (a tag set). ``None``: the server's default (``"majority"``
-            on replica sets). ``0``, unacknowledged writes, is not supported: bsonic reports the
-            outcome of every write.
-        journal: Acknowledge writes only once they are in the on-disk journal.
-        timeout: How long the server waits for the acknowledgments (seconds or ``timedelta``).
-            When it runs out, the write raises :class:`~bsonic.errors.WriteConcernError`, and
-            stays applied. Stored as float seconds.
-    """
-
-    w: int | str | None = None
-    journal: bool | None = None
-    timeout: float | timedelta | None = None
-
-    def __post_init__(self) -> None:
-        w = self.w
-        if isinstance(w, int) and not isinstance(w, bool) and w == 0:
-            raise ValueError("WriteConcern(w=0), unacknowledged writes, is not supported: bsonic reports every outcome")
-        if isinstance(w, str):
-            if not w:
-                raise ValueError('WriteConcern.w must be a number of members, "majority" or a tag set name, got ""')
-        elif w is not None:
-            count(w, "WriteConcern.w")
-        object.__setattr__(self, "timeout", seconds(self.timeout, "WriteConcern.timeout"))
-
-    @classmethod
-    def majority(cls, *, journal: bool | None = None, timeout: float | timedelta | None = None) -> WriteConcern:
-        """Acknowledged by a majority of the replica set: the write survives a failover."""
-        return cls(w="majority", journal=journal, timeout=timeout)
-
-    def to_core(self) -> dict[str, Any]:
-        """The core configuration (``WriteConcernConfig`` in ``crates/bsonic-core/src/config.rs``)."""
-        return {"w": self.w, "journal": self.journal, "timeout": self.timeout}
 
 
 class Client:
@@ -131,9 +93,11 @@ class Client:
         retry_writes: Retry a write once after a network error or a failover, where MongoDB
             makes that safe (replica sets and sharded clusters; default ``True``).
         direct_connection: Connect to the one host given, whatever its role.
-        read_preference: Which members serve reads (default ``"primary"``).
-        read_concern: The read concern level (default: the server's).
-        write_concern: How writes are acknowledged (default: the server's).
+        read_preference: Which members serve reads: a :class:`~bsonic.ReadPreference` or a mode's
+            name (default ``"primary"``). Databases, collections and calls can set their own.
+        read_concern: The read concern level (default: the server's, ``"local"``).
+        write_concern: How writes are acknowledged, a :class:`~bsonic.WriteConcern` (default: the
+            server's, ``"majority"`` on replica sets).
         compressors: Wire compressors to offer the server, in order of preference.
         slow_operation_threshold: Operations slower than this emit ``operation.slow``
             (default: none do).
@@ -158,7 +122,7 @@ class Client:
         retry_reads: bool | None = None,
         retry_writes: bool | None = None,
         direct_connection: bool | None = None,
-        read_preference: ReadPreference | None = None,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
         read_concern: ReadConcern | None = None,
         write_concern: WriteConcern | None = None,
         compressors: Sequence[Compressor] | None = None,
@@ -168,8 +132,19 @@ class Client:
     ) -> None:
         if not isinstance(uri, str):
             raise TypeError(f"uri must be a str, got {type(uri).__name__}")
-        if write_concern is not None and not isinstance(write_concern, WriteConcern):
-            raise TypeError(f"write_concern must be a WriteConcern, got {type(write_concern).__name__}")
+        # A mode's name and a level are checked with the other settings (ConfigurationError).
+        if isinstance(read_preference, ReadPreference):
+            preference: dict[str, Any] | None = dict(read_preference.to_core())
+        elif isinstance(read_preference, str):
+            preference = {"mode": read_preference, "tags": [], "max_staleness": None}
+        elif read_preference is None:
+            preference = None
+        else:
+            raise TypeError(
+                "read_preference must be a bsonic.ReadPreference or a mode's name, got "
+                f"{type(read_preference).__name__}"
+            )
+        self._write_concern = write_concern_argument(write_concern)
         if isinstance(compressors, str):
             raise TypeError(f"compressors must be a list of names, such as [{compressors!r}]")
         self._config: dict[str, Any] = {
@@ -187,14 +162,16 @@ class Client:
             "retry_reads": retry_reads,
             "retry_writes": retry_writes,
             "direct_connection": direct_connection,
-            "read_preference": read_preference,
+            "read_preference": preference,
             "read_concern": read_concern,
-            "write_concern": write_concern.to_core() if write_concern is not None else None,
+            "write_concern": None if self._write_concern is None else self._write_concern.to_core(),
             "compressors": list(compressors) if compressors is not None else None,
             "slow_operation_threshold": seconds(slow_operation_threshold, "slow_operation_threshold") or 0.0,
             "event_capacity": count(event_buffer, "event_buffer"),
         }
         _core.validate_config(self._config)
+        self._read_preference = read_preference_argument(read_preference)
+        self._read_concern = read_concern_argument(read_concern)
         self.events = EventDispatcher(logging)
         self.events.on_change(self._update_event_filter)
         self._core_client: CoreClient | None = None
@@ -333,6 +310,21 @@ class Client:
         """Whether :meth:`close` was called."""
         return self._closed
 
+    @property
+    def read_preference(self) -> ReadPreference | None:
+        """The client's read preference (``None``: the connection string's, else ``"primary"``)."""
+        return self._read_preference
+
+    @property
+    def read_concern(self) -> ReadConcern | None:
+        """The client's read concern level (``None``: the connection string's, else the server's)."""
+        return self._read_concern
+
+    @property
+    def write_concern(self) -> WriteConcern | None:
+        """The client's write concern (``None``: the connection string's, else the server's)."""
+        return self._write_concern
+
     async def _pump(self, core: CoreClient) -> None:
         # Delivers events while no call is running (server monitoring, pools). Events are only
         # ever taken synchronously here and in _dispatch_buffered, so their order is kept.
@@ -394,13 +386,31 @@ class Client:
 
     # ---- databases ------------------------------------------------------------------------
 
-    def database(self, name: str) -> Database:
+    def database(
+        self,
+        name: str,
+        *,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> Database:
         """The database ``name`` (it is created when something is written to it).
 
+        Args:
+            name: The database's name.
+            read_preference: Which members serve its reads (default: the client's).
+            read_concern: The read concern level of its reads (default: the client's).
+            write_concern: How its writes are acknowledged (default: the client's).
+
         Raises:
-            ValueError: ``name`` is not a valid database name.
+            ValueError: ``name`` is not a valid database name, or a setting is invalid.
         """
-        return Database(self, name)
+        database = Database(self, name)
+        if read_preference is None and read_concern is None and write_concern is None:
+            return database
+        return database.with_options(
+            read_preference=read_preference, read_concern=read_concern, write_concern=write_concern
+        )
 
     def __getitem__(self, name: str) -> Database:
         return Database(self, name)

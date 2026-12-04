@@ -34,7 +34,7 @@ pub use crate::backend::{
     ServerVersion, SessionOptions, StartPoint, TransactionOptions, WatchRequest, WatchTarget,
 };
 pub use crate::client::{Client, Session};
-pub use crate::config::ClientConfig;
+pub use crate::config::{ClientConfig, Concerns, ReadPreferenceConfig};
 pub use crate::error::{Error, ErrorKind, Result};
 
 /// Version of the core crate.

@@ -93,6 +93,13 @@ combinations that make no sense when the class is created), the plan if Rust nee
 `tests/unit/test_models.py`, the typing suite (`tests/typecheck/check_models.py`) and the table
 in `docs/guides/modeling.md`.
 
+**New condition or update action** (a method of `Path`): the method in
+`python/bsonic/expressions.py` (check values with the path's field, and refuse misuse when the
+condition or action is built, never when it is sent), its compiled form and refusals in
+`tests/unit/test_expressions.py`, what it matches or changes on a real server in
+`tests/integration/test_expressions.py`, the typing suite (`tests/typecheck/check_expressions.py`)
+and the tables in `docs/guides/queries.md` and `docs/design/api.md`.
+
 **New field type**: a `Kind` in `crates/bsonic-py/src/plan.rs` (`Kind::parse`, `describe`,
 `bson_types`), its decoding in `decoder.rs` (exact: refuse what does not convert losslessly)
 and encoding in `encoder.rs` (`expected`, `typed`), its `TypeSpec` and check in

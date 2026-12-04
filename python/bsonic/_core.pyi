@@ -97,6 +97,16 @@ class WriteConcernDict(TypedDict):
     journal: bool | None
     timeout: float | None
 
+class ReadPreferenceDict(TypedDict):
+    mode: str
+    tags: list[dict[str, str]]
+    max_staleness: float | None
+
+class ConcernsDict(TypedDict):
+    read_preference: ReadPreferenceDict | None
+    read_concern: str | None
+    write_concern: WriteConcernDict | None
+
 class IndexDict(TypedDict):
     keys: Mapping[str, Any]
     name: str | None
@@ -111,6 +121,7 @@ class IndexDict(TypedDict):
 class CoreClient:
     @staticmethod
     def connect(config: Mapping[str, Any], events: Sequence[str] = ()) -> Awaitable[CoreClient]: ...
+    def with_concerns(self, concerns: ConcernsDict) -> CoreClient: ...
     @property
     def backend(self) -> str: ...
     @property
@@ -415,6 +426,19 @@ class RawDocument:
     def nbytes(self) -> int: ...
     def decode(self) -> Document: ...
 
+@final
+class ValueKind:
+    """The kind of a field's values: encodes the values of filters and updates as the field stores them."""
+
+    def __new__(cls, spec: Kind) -> Self: ...
+    def encode(self, value: object, what: object) -> EncodedValue: ...
+
+@final
+class EncodedValue:
+    """One BSON value, encoded once and written as it is wherever a value goes."""
+
+    def decode(self) -> Any: ...
+
 def decode_model(
     plan: DocumentPlan,
     data: bytes,
@@ -434,7 +458,6 @@ def decode_models(
     errors: list[tuple[int, BaseException]] | None = None,
 ) -> list[Any]: ...
 def encode_model(plan: DocumentPlan, instance: object, overrides: dict[str, Any] | None = None) -> RawDocument: ...
-def encode_field_value(plan: DocumentPlan, name: str, value: object) -> RawDocument: ...
 def diff_documents(new: RawDocument, old: bytes) -> tuple[RawDocument | None, RawDocument | None]: ...
 def event_kinds() -> list[tuple[str, str, str]]: ...
 def operation_names() -> list[str]: ...

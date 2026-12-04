@@ -77,8 +77,9 @@ await client.run_transaction(
 
 * The default read concern is `"snapshot"`: every read of the transaction sees the data as of
   one point in time (majority-committed), the strongest guarantee.
-* Operations in a transaction take no read or write concern of their own: the transaction's
-  apply to all of them.
+* Operations in a transaction take no read preference, read concern or write concern of their
+  own: the transaction's apply to all of them, a collection's give way, and a call's raise
+  `ValueError` ([read preference and concerns](read-preference-and-concerns.md#in-a-transaction)).
 * A transaction reads from the primary.
 
 ### Cancellation
@@ -132,7 +133,8 @@ A snapshot session (`client.start_session(snapshot=True)`) reads all its data as
 time: the time of its first read. It is for reports that read several collections and must see
 them consistent with each other without a transaction. A snapshot session only reads (a write
 raises `ValidationError`), runs no transactions, and needs a replica set or a sharded cluster
-(`UnsupportedTopologyError` on a standalone server).
+(`UnsupportedTopologyError` on a standalone server). Its reads use read concern `"snapshot"`,
+whatever the client's, a database's or a collection's.
 
 ```python
 async with client.start_session(snapshot=True) as session:

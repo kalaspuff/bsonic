@@ -13,7 +13,7 @@ use bsonic_core::bson::{RawBson, RawDocumentBuf, rawdoc};
 use bsonic_core::config::{Acknowledgment, WriteConcernConfig};
 use bsonic_core::events::EventKind;
 use bsonic_core::{
-    ChangeStreamPort, Client, ClientConfig, ErrorKind, Namespace, ServerVersion, SessionOptions, StartPoint,
+    ChangeStreamPort, Client, ClientConfig, Concerns, ErrorKind, Namespace, ServerVersion, SessionOptions, StartPoint,
     TransactionOptions, WatchRequest, WatchTarget,
 };
 
@@ -556,5 +556,57 @@ async fn change_streams_report_changes_resume_and_end() {
     assert!(client.next_changes(stream.as_mut(), None).await.unwrap().is_none());
     let dropped = changes(&client, database.as_mut(), 1).await;
     assert_eq!(dropped.first().map(|(kind, _)| kind.as_str()), Some("drop"));
+    client.drop_database(&namespace.database).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concerns_replace_the_clients_and_sessions_refuse_read_concerns_they_cannot_read_with() {
+    let Some(uri) = uri() else { return };
+    let client = client(ClientConfig { uri, ..Default::default() }).await;
+    let namespace = namespace("concerns");
+    client.insert_one(&namespace, rawdoc! { "_id": 1 }, None).await.unwrap();
+
+    // Checked before anything is sent.
+    let invalid = Concerns { read_concern: Some("strong".into()), ..Concerns::default() };
+    assert_eq!(client.with_concerns(&invalid).unwrap_err().kind, ErrorKind::InvalidArgument);
+
+    // More members than the deployment has: the server says so, after it wrote (a replica set),
+    // or before (a standalone server).
+    let unsatisfiable = WriteConcernConfig { w: Some(Acknowledgment::Nodes(5)), journal: None, timeout: Some(1.0) };
+    let strict = client.with_concerns(&Concerns { write_concern: Some(unsatisfiable), ..Concerns::default() }).unwrap();
+    let error = strict.insert_one(&namespace, rawdoc! { "_id": 2 }, None).await.unwrap_err();
+    if topology().as_deref() == Some("standalone") {
+        assert_eq!((&error.kind, error.code), (&ErrorKind::Command, Some(2)), "{error:?}");
+    } else {
+        assert_eq!((&error.kind, error.code), (&ErrorKind::WriteConcern, Some(100)), "{error:?}");
+    }
+    // The client keeps its own.
+    client.insert_one(&namespace, rawdoc! { "_id": 3 }, None).await.unwrap();
+
+    // A snapshot session reads with "snapshot", whatever the level of the view (the driver would
+    // keep "majority", and not read a snapshot).
+    if topology().as_deref() != Some("standalone") {
+        let majority =
+            client.with_concerns(&Concerns { read_concern: Some("majority".into()), ..Concerns::default() }).unwrap();
+        let options = SessionOptions { snapshot: Some(true), ..Default::default() };
+        let snapshot = client.start_session(options).await.unwrap();
+        for _ in 0..2 {
+            // The second read is at the cluster time of the first.
+            let found = majority.find_one(&namespace, FindRequest::default(), Some(&snapshot)).await.unwrap();
+            assert!(found.is_some());
+        }
+        assert_eq!(majority.count_documents(&namespace, count_all(), Some(&snapshot)).await.unwrap(), 3);
+        client.end_session(&snapshot).await.unwrap();
+    }
+
+    // A causally consistent session reads with "local", "majority" or "snapshot" only.
+    let available =
+        client.with_concerns(&Concerns { read_concern: Some("available".into()), ..Concerns::default() }).unwrap();
+    let session = client.start_session(SessionOptions::default()).await.unwrap();
+    let error = available.find_one(&namespace, FindRequest::default(), Some(&session)).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidArgument);
+    assert!(error.message.contains("causally consistent session"), "{}", error.message);
+    assert!(available.find_one(&namespace, FindRequest::default(), None).await.unwrap().is_some());
+    client.end_session(&session).await.unwrap();
     client.drop_database(&namespace.database).await.unwrap();
 }

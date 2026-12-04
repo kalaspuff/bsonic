@@ -759,10 +759,8 @@ impl<'a> Translator<'a> {
                     Ok(number) if number <= MAX_GROUP_NUMBER && (number < 10 || c >= '8' || number <= self.groups) => {
                         self.numbered_reference(number)
                     }
-                    _ if c >= '8' => {
-                        self.position = start + 1;
-                        self.literal(c)
-                    }
+                    // Only a number too big for a group gets here with an 8 or a 9.
+                    _ if c >= '8' => return Err(invalid("subpattern number is too big")),
                     _ => {
                         self.position = start;
                         let mut value = 0;
@@ -1467,9 +1465,13 @@ mod tests {
         // A digit after a reference is a literal.
         assert!(matches(r"^(a)\g{1}2$", "", "aa2"));
         assert!(matches(r"^(a)\1\x32$", "", "aa2"));
-        // \N that is no back-reference: octal, or a literal 8 or 9.
+        // \N that is no back-reference is octal; one that starts with 8 or 9 always is one.
         assert!(matches(r"^\101$", "", "A"));
         assert!(matches(r"^\18$", "", "\u{1}8"));
+        assert!(matches(r"^\100000$", "", "@000"));
+        for pattern in [r"\99999", r"\800000", r"(a)\9999999", r"\99999["] {
+            assert_eq!(refusal(pattern), "subpattern number is too big", "{pattern}");
+        }
         for pattern in [r"\8", r"(a)\2", r"\g{0}", r"\g0", r"\g{-1}", r"\g+1", r"\k<x>", r"(?P=x)", r"\g{x}"] {
             assert_eq!(refusal(pattern), "reference to non-existent subpattern", "{pattern}");
         }

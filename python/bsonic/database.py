@@ -12,13 +12,16 @@ from bsonic.change_stream import (
     watch_arguments,
 )
 from bsonic.collection import Collection, _native
+from bsonic.concerns import NONE, scoped_core
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from datetime import timedelta
 
+    from bsonic._core import CoreClient
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
     from bsonic.client import Client
+    from bsonic.concerns import Concerns, ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
     from bsonic.session import Session
     from bsonic.types import Timestamp
 
@@ -46,14 +49,66 @@ class Database:
     """A database of a deployment: ``client["app"]`` or ``client.database("app")``.
 
     Cheap to create (nothing is sent): MongoDB creates the database when something is written
-    to it.
+    to it. Its read preference, read concern and write concern are the client's, unless
+    :meth:`with_options` (or ``client.database(name, ...)``) sets its own; its collections take
+    them.
     """
 
-    __slots__ = ("_client", "_name")
+    __slots__ = ("_client", "_concerns", "_core_view", "_name")
 
     def __init__(self, client: Client, name: str) -> None:
         self._client = client
         self._name = _check_name(name)
+        self._concerns: Concerns = NONE
+        self._core_view: CoreClient | None = None
+
+    async def _core(self) -> CoreClient:
+        """The core client of the database's operations (with its settings)."""
+        core = await scoped_core(self._client, self._concerns)
+        self._core_view = core
+        return core
+
+    def with_options(
+        self,
+        *,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> Database:
+        """This database with other settings (those not given stay as they are); nothing is sent.
+
+        Example::
+
+            reports = client["app"].with_options(read_preference=bsonic.ReadPreference.secondary_preferred())
+
+        Args:
+            read_preference: Which members serve its reads: a :class:`~bsonic.ReadPreference` or
+                a mode's name.
+            read_concern: The read concern level of its reads.
+            write_concern: How its writes are acknowledged.
+
+        Raises:
+            TypeError: A setting of the wrong type.
+            ValueError: An invalid setting.
+        """
+        database = Database(self._client, self._name)
+        database._concerns = self._concerns.replaced(read_preference, read_concern, write_concern)
+        return database
+
+    @property
+    def read_preference(self) -> ReadPreference | None:
+        """The read preference of its reads: its own, else the client's (``None``: ``"primary"``)."""
+        return self._concerns.read_preference or self._client.read_preference
+
+    @property
+    def read_concern(self) -> ReadConcern | None:
+        """The read concern level of its reads: its own, else the client's (``None``: the server's)."""
+        return self._concerns.read_concern or self._client.read_concern
+
+    @property
+    def write_concern(self) -> WriteConcern | None:
+        """How its writes are acknowledged: its own, else the client's (``None``: the server's)."""
+        return self._concerns.write_concern or self._client.write_concern
 
     @property
     def name(self) -> str:
@@ -79,13 +134,31 @@ class Database:
     def __hash__(self) -> int:
         return hash((id(self._client), self._name))
 
-    def collection(self, name: str) -> Collection:
+    def collection(
+        self,
+        name: str,
+        *,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> Collection:
         """The collection ``name`` (it is created when something is written to it).
 
+        Args:
+            name: The collection's name.
+            read_preference: Which members serve its reads (default: the database's).
+            read_concern: The read concern level of its reads (default: the database's).
+            write_concern: How its writes are acknowledged (default: the database's).
+
         Raises:
-            ValueError: ``name`` is not a valid collection name.
+            ValueError: ``name`` is not a valid collection name, or a setting is invalid.
         """
-        return Collection(self, name)
+        collection = Collection(self, name)
+        if read_preference is None and read_concern is None and write_concern is None:
+            return collection
+        return collection.with_options(
+            read_preference=read_preference, read_concern=read_concern, write_concern=write_concern
+        )
 
     def __getitem__(self, name: str) -> Collection:
         return Collection(self, name)
@@ -95,7 +168,9 @@ class Database:
 
         The command document is sent as given: its first key names the command
         (``{"collStats": "users"}``, ``{"dbStats": 1}``). A reply with ``"ok": 0`` raises
-        :class:`~bsonic.errors.CommandError`.
+        :class:`~bsonic.errors.CommandError`. It runs on the primary, whatever the read preference,
+        and the database's read and write concerns do not apply: put ``readConcern`` or
+        ``writeConcern`` in the command document.
 
         Args:
             command: The command document. Values from user input must be checked first, as in
@@ -185,7 +260,7 @@ class Database:
             collation=collation,
             comment=comment,
         )
-        return change_stream(self._client, self._name, None, stages, options)
+        return change_stream(self._client, self._name, None, stages, options, self._concerns)
 
     def watch_raw_batches(
         self,
@@ -223,10 +298,12 @@ class Database:
             collation=collation,
             comment=comment,
         )
-        return raw_batch_change_stream(self._client, self._name, None, stages, options)
+        return raw_batch_change_stream(self._client, self._name, None, stages, options, self._concerns)
 
     async def drop(self) -> None:
-        """Deletes the database and everything in it (nothing happens if it does not exist)."""
-        client = self._client
-        core = client._core_client or await client._core()
-        await client._run(core.drop_database(self._name))
+        """Deletes the database and everything in it (nothing happens if it does not exist).
+
+        With the database's write concern.
+        """
+        core = self._core_view or await self._core()
+        await self._client._run(core.drop_database(self._name))

@@ -587,6 +587,104 @@ impl PyRawDocument {
     }
 }
 
+// ---- values of filters and updates ----------------------------------------------------------
+
+/// The kind of a field's values, kept to encode the values that filters and updates compare and
+/// write exactly as the field stores them (api.md section 4.2): a filter on a `date` field
+/// compares the stored datetime, an update of a `set` field writes the sorted array.
+#[pyclass(name = "ValueKind", module = "bsonic._core", frozen)]
+pub struct PyValueKind {
+    kind: Kind,
+}
+
+#[pymethods]
+impl PyValueKind {
+    /// The kind that `spec` describes (the `kind` of a `TypeSpec` in `python/bsonic/_schema.py`).
+    #[new]
+    fn new(spec: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(Self { kind: Kind::parse(spec)? })
+    }
+
+    /// Encodes `value` as the kind stores it, with keys checked; `what` names it in errors (a
+    /// `str`, or an object whose `repr()` does, taken only when there is an error).
+    ///
+    /// Raises `InvalidDocumentError` (a `ValidationError`) for a value that is not of the kind, or
+    /// that holds a key MongoDB would read as an operator or a path.
+    fn encode(&self, value: &Bound<'_, PyAny>, what: &Bound<'_, PyAny>) -> PyResult<PyEncodedValue> {
+        let py = value.py();
+        let mut encoder = Encoder::new(py, true)?;
+        match encoder.typed(&self.kind, value, 1) {
+            Ok(tag) => Ok(PyEncodedValue { tag, bytes: encoder.buffer }),
+            Err(error) => {
+                let name = match what.cast::<PyString>() {
+                    Ok(text) => text.to_str()?.to_owned(),
+                    Err(_) => what.repr()?.to_str()?.to_owned(),
+                };
+                Err(error.into_py(py, &name))
+            }
+        }
+    }
+}
+
+/// One BSON value, encoded once by a [`PyValueKind`] and written as it is wherever a value goes
+/// (a filter, an update, a pipeline).
+#[pyclass(name = "EncodedValue", module = "bsonic._core", frozen)]
+pub struct PyEncodedValue {
+    tag: u8,
+    bytes: Vec<u8>,
+}
+
+impl PyEncodedValue {
+    /// The value's BSON type.
+    pub(crate) fn tag(&self) -> u8 {
+        self.tag
+    }
+
+    /// The value's bytes, without its type and key.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[pymethods]
+impl PyEncodedValue {
+    /// The value, decoded as bsonic decodes documents (an `int` for an int64, a `datetime` for a
+    /// date).
+    fn decode<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let mut document = Vec::with_capacity(self.bytes.len() + 8);
+        document.extend_from_slice(&[0; 4]);
+        document.push(self.tag);
+        document.extend_from_slice(b"v\0");
+        document.extend_from_slice(&self.bytes);
+        document.push(0);
+        let length = document.len() as i32;
+        document[..4].copy_from_slice(&length.to_le_bytes());
+        let invalid =
+            |error: bsonic_core::bson::error::Error| InvalidResponseError::new_err(format!("invalid BSON: {error}"));
+        let document = bsonic_core::bson::RawDocument::from_bytes(&document).map_err(invalid)?;
+        let value = document.get("v").map_err(invalid)?;
+        let value =
+            value.ok_or_else(|| InvalidResponseError::new_err("invalid BSON: an encoded value without its value"))?;
+        crate::codec::decode_value(py, value)
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other.cast::<PyEncodedValue>().is_ok_and(|other| other.get().tag == self.tag && other.get().bytes == self.bytes)
+    }
+
+    fn __hash__(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.tag.hash(&mut hasher);
+        self.bytes.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!("EncodedValue({})", self.decode(py)?.repr()?))
+    }
+}
+
 // ---- the functions plans offer Python -------------------------------------------------------
 
 /// Encodes `instance` as a document of `plan` (its class's): fields in declaration order, the id
@@ -604,32 +702,6 @@ pub fn encode_model(
     let py = plan.py();
     let mut encoder = Encoder::new(py, true)?;
     encoder.instance(plan, instance, 1, overrides).map_err(|error| error.into_py(py, &plan.get().name))?;
-    Ok(PyRawDocument::of(encoder.buffer))
-}
-
-/// Encodes `value` as `plan`'s field `name` stores it, checked against the field's type, as the
-/// document `{"v": value}` (for the values of filters and updates).
-#[pyfunction]
-pub fn encode_field_value(
-    plan: &Bound<'_, DocumentPlan>,
-    name: &str,
-    value: &Bound<'_, PyAny>,
-) -> PyResult<PyRawDocument> {
-    let py = plan.py();
-    let body = plan.get().body()?;
-    let Some(field) = body.fields.iter().find(|field| field.label == name) else {
-        return Err(PyValueError::new_err(format!("{} has no field {name:?}", plan.get().name)));
-    };
-    let mut encoder = Encoder::new(py, true)?;
-    encoder.buffer.extend_from_slice(&[0; 4]);
-    encoder.buffer.push(0);
-    encoder.buffer.extend_from_slice(b"v\0");
-    let tag = encoder
-        .typed(&field.kind, value, 1)
-        .map_err(|error| error.into_py(py, &format!("{}.{name}", plan.get().name)))?;
-    encoder.buffer[4] = tag;
-    encoder.buffer.push(0);
-    encoder.patch_length(0).map_err(|error| error.into_py(py, name))?;
     Ok(PyRawDocument::of(encoder.buffer))
 }
 
