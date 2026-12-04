@@ -1,9 +1,10 @@
 # Decoding and encoding performance
 
-Status: accepted (December 2026), from a spike. Exception: the `unsafe` module of decision 9
-still waits for the maintainer. [api.md](api.md) follows these decisions. Prototype, benchmarks
-and raw results: [spikes/decode](../../spikes/decode/README.md), and for typing,
-[spikes/typing](../../spikes/typing/README.md).
+Status: accepted (December 2026), from a spike; the `unsafe` module of decision 9 was declined
+([ADR 0018](../adr/0018-no-unsafe-code.md)). [api.md](api.md) follows these decisions. Prototype,
+benchmarks and raw results: [spikes/decode](../../spikes/decode/README.md), and for typing,
+[spikes/typing](../../spikes/typing/README.md). What the package itself measures against PyMongo is
+in the [performance guide](../guides/performance.md).
 
 The usual complaint about MongoDB ODMs for Python is that fetching a lot of data and building
 models from it is slow. This spike measured how bsonic should fetch documents, turn them into
@@ -52,9 +53,10 @@ a realistic shape of 15 fields, 529 bytes of BSON on average:
 8. **Wheels are version-specific, not abi3**: cp312 to cp315, plus cp314t and cp315t. The stable
    ABI made the recommended decoding paths 24 to 34% slower, and free-threaded Python has no abi3
    before 3.15's abi3t.
-9. **Not yet: `unsafe` for building instances.** Both crates keep `forbid(unsafe_code)` for
-   now. Instance building sits behind one narrow interface in `bsonic-py`, where the contained
-   `unsafe` module would go if the maintainer approves it
+9. **No `unsafe` for building instances.** Both crates keep `forbid(unsafe_code)`, and the
+   contained `unsafe` module this spike measured is declined: a bug there would crash the
+   process rather than raise ([ADR 0018](../adr/0018-no-unsafe-code.md)). Instance building sits
+   behind one narrow interface in `bsonic-py`, of safe PyO3 calls
    ([`unsafe` in the binding](#unsafe-in-the-binding)).
    * With safe PyO3 calls only, decoding into slots models took 25% longer, and pydantic models
      21% longer.
@@ -433,22 +435,24 @@ The decoding table measures what that costs:
 | pydantic, built as `model_construct()` does | 3,792 ns | 4,577 ns (+21%) |
 | dicts | 2,197 ns | 2,099 ns (the same) |
 
-**Decided for now: `forbid(unsafe_code)` stays.** Instance building sits behind one narrow
-interface in `bsonic-py`, which the decode and encode plans call and nothing else does:
+**Decided: `forbid(unsafe_code)` stays** ([ADR 0018](../adr/0018-no-unsafe-code.md)). Instance
+building sits behind one narrow interface in `bsonic-py`, which the decode and encode plans call
+and nothing else does:
 
-* **`new_instance(plan)`** returns an empty instance of the plan's class, without `__init__`.
-  For now it calls `object.__new__(cls)`.
+* **`new_instance(plan)`** returns an empty instance of the plan's class, without `__init__`. It
+  calls `object.__new__(cls)`.
 * **`set_field(instance, field, value)`** writes a field of an instance that `new_instance`
-  returned, bypassing the class's `__setattr__`. For now it calls `object.__setattr__`.
+  returned, bypassing the class's `__setattr__`. It calls `object.__setattr__`.
 * **`set_pydantic(instance, values, fields_set)`** sets `__dict__` and the three slots that
-  `model_construct()` sets. For now it calls `object.__setattr__` four times.
-* **`get_field(instance, field)`** reads a field for encoding. For now it uses `getattr`.
+  `model_construct()` sets, calling `object.__setattr__` four times.
+* **`get_field(instance, field)`** reads a field for encoding. It uses `getattr`.
 
 These are the "safe PyO3 calls only" rows. Models with validation on assignment decoded in
 2.6 µs per document, against 8.8 µs for PyMongo plus Python.
 
-If the maintainer allows a contained `unsafe` module, it replaces these four functions and
-nothing else:
+The contained `unsafe` module that was proposed would have replaced these four functions and
+nothing else. It was declined, since a mistake in it would corrupt memory rather than raise, and it
+is recorded here with the invariants it would have needed:
 
 * the class's `tp_alloc`;
 * slot writes at offsets, which come from the class's member descriptors when the plan is made.
@@ -613,8 +617,6 @@ price of the fast path, and are what this proposal recommends.
 * **Encoding on free-threaded Python** took 1.7 to 3.2 times longer than on 3.15. PyO3's
   out-of-line reference counting explains part of it, and the rest is to profile in bsonic's own
   encoder.
-* **The `unsafe` module** of decision 9 waits for the maintainer. Until then, the four functions
-  of the instance-building interface use safe PyO3 calls.
 * **The step budget** of about 5 ms is to measure again in bsonic's own bridge.
 
 ## Machine and how to reproduce

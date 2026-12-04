@@ -20,8 +20,9 @@ tests/typecheck/                 Typing suite: what pyright, mypy and pyrefly in
 examples/                        Runnable examples
 docs/                            Architecture, ADRs, guides, reference
 .claude/skills/                  Skills for agents developing bsonic (this repository)
-scripts/                         benchmark_telemetry.py, check_consistency.py, check_typing.py, generate_reference.py,
-                                 mongodb.py (test deployments), release.py, release_notes.py, smoke_test.py
+scripts/                         benchmark.py (against PyMongo), benchmark_telemetry.py, check_consistency.py,
+                                 check_typing.py, generate_reference.py, mongodb.py (test deployments), release.py,
+                                 release_notes.py, smoke_test.py
 .github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml
 ```
 
@@ -51,6 +52,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Docs drift checks | `uv run python scripts/check_consistency.py` |
 | Release wheels for all Linux targets | `make wheels` |
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
+| Benchmark against PyMongo (the numbers of the README and [docs/guides/performance.md](docs/guides/performance.md)) | `python scripts/mongodb.py run -- uv run --with pymongo --with pydantic python scripts/benchmark.py` (the published numbers come from the wheel built with `--profile dist`; see the script's docstring) |
 | Lint GitHub workflows | `uvx --from actionlint-py actionlint` (part of `make lint`) |
 
 `uv run ...` rebuilds the native extension automatically when Rust sources change (`[tool.uv]
@@ -131,6 +133,12 @@ and encoding in `encoder.rs` (`expected`, `typed`), its `TypeSpec` and check in
 `python/bsonic/_schema.py` (`resolve_type`; the check normalizes values to what a read returns),
 round trips and refusals in `tests/unit/test_model_types.py`, and the tables in
 `docs/guides/modeling.md`. A type that needs no Rust is a codec (`bsonic.Codec`), not a kind.
+
+**A change that may move the numbers** (decoding, encoding, the bridge, the hot paths of
+repositories and batches): run `scripts/benchmark.py` on the wheel built with `--profile dist`
+before and after (the script's docstring says how), and update the tables in `README.md` and
+`docs/guides/performance.md` when they move; give the numbers and how they were taken in the pull
+request.
 
 ## Testing guidance
 
