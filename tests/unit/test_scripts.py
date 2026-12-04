@@ -212,3 +212,15 @@ def test_a_release_without_an_ubuntu_2404_build_falls_back_on_2204(
     monkeypatch.setattr(mongodb_script, "target", lambda: ("win32", "x86_64", ""))
     assert mongodb_script.archive("8.0") is None
     assert not mongodb_script.supported("8.0")
+
+
+def test_the_telemetry_benchmark_refuses_unknown_modes() -> None:
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS / "benchmark_telemetry.py"), "--modes", "plain,fast"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "unknown modes fast; modes: plain, off, collect, middleware, tracing, metrics, sdk" in result.stderr

@@ -1638,27 +1638,35 @@ settles them with the ids and version tokens it writes anyway
 
 ## 12. Events and observability
 
-This is dynamoxy's design with MongoDB's subjects:
+This is dynamoxy's design with MongoDB's subjects ([ADR 0016](../adr/0016-observability.md);
+[the guide](../guides/observability.md) has the details):
 
 - **Events** are logged to `bsonic.*` loggers, and hooks subscribe with `client.on("kind.*")`.
-  Kinds that keep dynamoxy's names: `request.retry`, `request.slow`, `request.gave_up`,
-  `operation.failed`, `hook.failed` and `events.dropped`. Kinds that MongoDB adds:
-  `topology.changed` (a new primary, a server lost), `pool.cleared`, `transaction.retry`,
-  `changes.resumed`, `index.built`, `document.skipped`
-  ([section 3.8](#38-undeclared-keys-and-changing-shapes)) and `operation.cancelled`
-  ([section 6.7](#67-cancellation-and-unknown-outcomes)). An event that nothing logs or hooks
-  costs one check.
+  Kinds that keep dynamoxy's names: `operation.succeeded` (debug), `operation.failed`,
+  `operation.slow`, `hook.failed` and `events.dropped`. The driver retries, not bsonic, so a retry
+  is `operation.retried`, reported once the operation finished, with its attempts and outcome.
+  Kinds that MongoDB adds: `topology.changed` (a replica set lost or found its primary),
+  `server.changed`, `pool.cleared`, `transaction.retry`, `change_stream.resumed`,
+  `document.skipped` ([section 3.8](#38-undeclared-keys-and-changing-shapes)) and
+  `client.close_timed_out`; `index.built` and `operation.cancelled`
+  ([section 6.7](#67-cancellation-and-unknown-outcomes)) are still to come. An event that nothing
+  logs or hooks costs one check.
 - **OpenTelemetry**, when an SDK is configured (`bsonic[otel]`), turns every command into a
   `CLIENT` span named like `find users`, with the database semantic conventions
   (`db.system.name=mongodb`, `db.namespace`, `db.collection.name`, `db.operation.name`), and
-  records the operation duration and the documents returned.
-  `Telemetry(record_queries=True)` adds the query's shape with every value replaced by `?`.
-- **On demand:** `with bsonic.collect() as usage:` counts calls, documents, bytes, retries and
-  time in a block, for request logs. `client.metrics()` holds the counters since the client
-  started.
-- **Middleware:** `client.use(middleware)` wraps every operation with its model, collection and
-  operation name, for example for tenant checks.
-- Documents, filters and update values are never logged, traced or put in events.
+  records the operation duration, the documents returned and written, the bytes moved, retries
+  and the connection pools. A transaction is a span of its own. A model operation that sends
+  several commands is their parent span (`client._model_span(User, "save")`). The query is never
+  recorded: `Telemetry(record_queries=True)`, the query's shape with every value replaced by
+  `?`, is not built, since field names can carry values too (a map keyed by email addresses).
+- **On demand:** `with bsonic.collect() as usage:` records calls, documents, bytes, retries,
+  errors and time in a block, for request logs. `client.metrics()` holds the counters since the
+  client started, and each server's connection pool.
+- **Middleware:** `client.use(middleware)` wraps every command with its model, database,
+  collection and operation name, for example for tenant checks; it can refuse, time or repeat a
+  command, never change what is sent.
+- Documents, filters, update values and the server's error messages are never logged, traced or
+  put in events, records or metrics.
 
 ## 13. Testing
 
@@ -1931,6 +1939,9 @@ Each has a recommendation, which this document assumes until someone decides oth
 | `ensure_tables()` | `ensure_indexes()` | MongoDB creates collections on first write; the indexes are the work |
 | `streams.changes(event, ...)` | `repository.watch()`, `client.watch(...)` | A change stream is a live cursor, not a Lambda event |
 | `testing.memory_client()`, `inject_fault()`, `purge_expired()`, `capture_events()` | the same | |
+| `request.retry`, `request.throttled`, `request.gave_up` | `operation.retried` | The driver retries a command at most once; the event reports the attempts and the outcome when the operation finished |
+| middleware `Request.method`, `Request.params` | `Request.operation`, `.command`, `.database`, `.collection`, `.model` | Middleware sees what an operation acts on, never its values, and cannot change what is sent ([ADR 0016](../adr/0016-observability.md)) |
+| `Response.stats` (`CallStats`) | `Response.record` (`OperationRecord`) | The record `collect()` keeps, with documents and bytes in place of capacity units |
 
 ## 19. References
 

@@ -19,6 +19,7 @@ use futures_util::StreamExt;
 use mongodb::event::EventHandler;
 use mongodb::event::cmap::{CmapEvent, ConnectionCheckoutFailedReason};
 use mongodb::event::sdam::{SdamEvent, TopologyDescription, TopologyType};
+use mongodb::options::ServerAddress;
 use mongodb::options::{
     Acknowledgment as DriverAcknowledgment, AggregateOptions, ClientOptions, Collation, CollectionOptions, Compressor,
     CountOptions, DatabaseOptions, DeleteOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions,
@@ -30,6 +31,7 @@ use mongodb::options::{
 use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor, SessionRawBatchCursor};
 use mongodb::{ClientSession, Collection, IndexModel};
 use mongodb::{ServerInfo, ServerType};
+use parking_lot::RwLock;
 
 use super::{
     AggregateRequest, Backend, Batch, BatchSource, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
@@ -40,6 +42,7 @@ use super::{
 use crate::config::{Acknowledgment, ClientConfig, Concerns, ReadPreferenceConfig, WriteConcernConfig, duration};
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{Event, EventBus, EventKind};
+use crate::metrics::{self, PoolCounters, PoolMetrics};
 pub use errors::classify;
 
 /// The server's code for a database or collection that does not exist.
@@ -110,9 +113,12 @@ impl DriverBackend {
     ///
     /// Must run on the Tokio runtime that runs the operations (the driver starts its monitors
     /// on it).
-    pub async fn connect(config: &ClientConfig, events: Arc<EventBus>) -> Result<Self> {
+    ///
+    /// What the driver's connection pools do is counted in `pools`, and each connection an
+    /// operation checks out is an attempt of it ([`metrics::attempt_started`]).
+    pub async fn connect(config: &ClientConfig, events: Arc<EventBus>, pools: Arc<PoolMetrics>) -> Result<Self> {
         let deployment = Arc::new(DeploymentState::default());
-        let options = client_options(config, events, Arc::clone(&deployment)).await?;
+        let options = client_options(config, events, pools, Arc::clone(&deployment)).await?;
         let client =
             mongodb::Client::with_options(options).map_err(|error| errors::configuration(error, &config.uri))?;
         Ok(Self { client, deployment, options: None })
@@ -172,6 +178,7 @@ fn read_preference(config: &ReadPreferenceConfig) -> Result<ReadPreference> {
 async fn client_options(
     config: &ClientConfig,
     events: Arc<EventBus>,
+    pools: Arc<PoolMetrics>,
     deployment: Arc<DeploymentState>,
 ) -> Result<ClientOptions> {
     let mut options =
@@ -248,7 +255,8 @@ async fn client_options(
         options.compressors = Some(compressors);
     }
     let pool_events = events.clone();
-    options.cmap_event_handler = Some(EventHandler::callback(move |event| pool_event(&pool_events, event)));
+    let pools = Pools { metrics: pools, by_address: RwLock::new(Vec::new()) };
+    options.cmap_event_handler = Some(EventHandler::callback(move |event| pool_event(&pool_events, &pools, event)));
     options.sdam_event_handler = Some(EventHandler::callback(move |event| server_event(&events, &deployment, event)));
     Ok(options)
 }
@@ -376,32 +384,104 @@ macro_rules! run {
     };
 }
 
-fn pool_event(events: &EventBus, event: CmapEvent) {
+/// The counters of the driver's pools, found by their server's address without allocating.
+struct Pools {
+    metrics: Arc<PoolMetrics>,
+    by_address: RwLock<Vec<(ServerAddress, Arc<PoolCounters>)>>,
+}
+
+impl Pools {
+    /// The counters of the pool to `address` (`None` before it was created, or once it closed).
+    fn of(&self, address: &ServerAddress) -> Option<Arc<PoolCounters>> {
+        self.by_address.read().iter().find(|(known, _)| known == address).map(|(_, counters)| Arc::clone(counters))
+    }
+}
+
+fn pool_event(events: &EventBus, pools: &Pools, event: CmapEvent) {
     match event {
-        CmapEvent::PoolCleared(cleared) => events.emit(EventKind::PoolCleared, || {
-            Event::new(EventKind::PoolCleared, format!("the connection pool of {} was cleared", cleared.address))
-                .field("address", &cleared.address)
-        }),
-        CmapEvent::ConnectionCheckoutFailed(failed) => events.emit(EventKind::PoolCheckoutFailed, || {
-            let reason = match failed.reason {
-                ConnectionCheckoutFailedReason::Timeout => "timeout",
-                ConnectionCheckoutFailedReason::ConnectionError => "connection_error",
-                _ => "other",
-            };
-            Event::new(
-                EventKind::PoolCheckoutFailed,
-                format!("no connection to {} could be checked out", failed.address),
-            )
-            .field("address", &failed.address)
-            .field("reason", reason)
-        }),
+        // Called in the task of the operation that checks the connection out.
+        CmapEvent::ConnectionCheckoutStarted(started) => {
+            metrics::attempt_started();
+            if let Some(pool) = pools.of(&started.address) {
+                pool.checkout_started();
+            }
+        }
+        CmapEvent::ConnectionCheckedOut(checked_out) => {
+            if let Some(pool) = pools.of(&checked_out.address) {
+                pool.checked_out(checked_out.duration);
+            }
+        }
+        CmapEvent::ConnectionCheckedIn(checked_in) => {
+            if let Some(pool) = pools.of(&checked_in.address) {
+                pool.checked_in();
+            }
+        }
+        CmapEvent::ConnectionCreated(created) => {
+            if let Some(pool) = pools.of(&created.address) {
+                pool.connection_created();
+            }
+        }
+        CmapEvent::ConnectionClosed(closed) => {
+            if let Some(pool) = pools.of(&closed.address) {
+                pool.connection_closed();
+            }
+        }
+        CmapEvent::PoolCreated(created) => {
+            let max_size = created.options.as_ref().and_then(|options| options.max_pool_size).unwrap_or(0);
+            let counters = pools.metrics.created(created.address.to_string(), u64::from(max_size));
+            let mut by_address = pools.by_address.write();
+            by_address.retain(|(known, _)| known != &created.address);
+            by_address.push((created.address, counters));
+        }
+        CmapEvent::PoolClosed(closed) => {
+            pools.metrics.closed(&closed.address.to_string());
+            pools.by_address.write().retain(|(known, _)| known != &closed.address);
+        }
+        CmapEvent::PoolCleared(cleared) => {
+            if let Some(pool) = pools.of(&cleared.address) {
+                pool.cleared();
+            }
+            events.emit(EventKind::PoolCleared, || {
+                Event::new(EventKind::PoolCleared, format!("the connection pool of {} was cleared", cleared.address))
+                    .field("address", &cleared.address)
+            });
+        }
+        CmapEvent::ConnectionCheckoutFailed(failed) => {
+            if let Some(pool) = pools.of(&failed.address) {
+                pool.checkout_failed(failed.duration, matches!(failed.reason, ConnectionCheckoutFailedReason::Timeout));
+            }
+            events.emit(EventKind::PoolCheckoutFailed, || {
+                let reason = match failed.reason {
+                    ConnectionCheckoutFailedReason::Timeout => "timeout",
+                    ConnectionCheckoutFailedReason::ConnectionError => "connection_error",
+                    _ => "other",
+                };
+                Event::new(
+                    EventKind::PoolCheckoutFailed,
+                    format!("no connection to {} could be checked out", failed.address),
+                )
+                .field("address", &failed.address)
+                .field("reason", reason)
+            });
+        }
         _ => {}
     }
 }
 
 fn server_event(events: &EventBus, deployment: &DeploymentState, event: SdamEvent) {
     match event {
-        SdamEvent::TopologyDescriptionChanged(changed) => deployment.update(&changed.new_description),
+        SdamEvent::TopologyDescriptionChanged(changed) => {
+            deployment.update(&changed.new_description);
+            let previous = changed.previous_description.topology_type();
+            let new = changed.new_description.topology_type();
+            if previous != new {
+                events.emit(EventKind::TopologyChanged, || {
+                    Event::new(EventKind::TopologyChanged, format!("the topology is now {new:?} (was {previous:?})"))
+                        .field("previous", format!("{previous:?}"))
+                        .field("new", format!("{new:?}"))
+                });
+            }
+        }
         SdamEvent::ServerDescriptionChanged(changed) => {
             let previous = changed.previous_description.server_type();
             let new = changed.new_description.server_type();

@@ -35,6 +35,7 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `compressors` | `None` (none) | Wire compressors to offer, in order of preference: `"snappy"`, `"zlib"` |
 | `slow_operation_threshold` | `None` (off) | Operations slower than this emit `operation.slow` |
 | `logging` | `None` | `LoggingConfig`; default: every event to the `bsonic.*` loggers at its default level |
+| `telemetry` | `Telemetry()` | OpenTelemetry spans and metrics, recorded once the application configures an OpenTelemetry SDK; `None` turns them off (see `Telemetry(...)`) |
 | `event_buffer` | `10000` | Core events buffered for hooks and logging before new ones are dropped (`events.dropped`) |
 | `default_database` | `None` (the connection string's) | The database of models whose class names none, and of `client.collection(name)` |
 | `collection_prefix` | `""` | Put before the collection name of every model and of `client.collection(name)` (`"dev_"`), to keep environments that share a deployment apart |
@@ -88,6 +89,17 @@ refused (`ValueError`). See [read preference and concerns](../guides/read-prefer
 | `levels` | `{}` | Level overrides by kind or glob (`{"server.changed": "debug", "pool.*": "info"}`); an exact kind wins over globs, the longest glob over shorter ones |
 | `disabled` | `()` | Kinds or globs never logged |
 | `include_fields` | `True` | Append `key=value` fields to the message |
+
+## `Telemetry(...)`
+
+OpenTelemetry settings of a client ([observability guide](../guides/observability.md)). Needs the `otel` extra (`opentelemetry-api`); without an SDK configured, nothing is built or recorded.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `tracing` | `True` | A span per operation (`insert_one`, `find`, each `getMore`, ...) and per transaction |
+| `metrics` | `True` | The `db.client.operation.duration` histogram and the connection pool instruments |
+| `tracer_provider` | `None` (the global one) | The tracer provider to create spans with |
+| `meter_provider` | `None` (the global one) | The meter provider to record metrics with |
 
 ## `Index(...)`
 

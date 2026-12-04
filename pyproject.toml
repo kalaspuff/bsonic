@@ -58,6 +58,9 @@ test = [
     "pytest-cov>=7",
     "pytest-xdist>=3.8",
     "hypothesis>=6.140",
+    # Telemetry (bsonic.Telemetry) against the SDK's in-memory exporters and readers.
+    "opentelemetry-api>=1.25",
+    "opentelemetry-sdk>=1.25",
     # The asyncio bridge under uvloop (BSONIC_TEST_EVENT_LOOP=uvloop).
     "uvloop>=0.21; sys_platform != 'win32'",
 ]

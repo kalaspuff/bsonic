@@ -22,7 +22,16 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
         and sum(row["orders"] for row in totals) == 980
         and {row["label"] for row in totals} == {"$total"}
     ),
-    "observability": lambda calls: calls["insert_many"] == 1 and calls["find"] == 1 and calls["get_more"] == 2,
+    "observability": lambda result: (
+        result["calls"]["insert_many"] == 1
+        and result["calls"]["find"] == 1
+        and result["calls"]["get_more"] == 2
+        and result["collected"] == {"insert_many": 1, "find": 1, "get_more": 2}
+        and result["spans"]
+        == ["insert notes", "find notes", "getMore notes", "getMore notes", "import notes", "drop notes"]
+        and "db.client.operation.duration" in result["metrics"]
+        and "db.client.connection.count" in result["metrics"]
+    ),
     "transactions": lambda balances: balances == {"ada": 70, "grace": 50},
     "models": lambda result: (
         result
@@ -47,6 +56,8 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
         }
     ),
 }
+#: Examples that make a client of their own (with settings the test's client does not have).
+OWN_CLIENT = {"observability"}
 #: What an example returns on a standalone server, where it differs (no transactions).
 STANDALONE: dict[str, Callable[[Any], bool]] = {
     "transactions": lambda balances: balances is None,
@@ -59,8 +70,19 @@ def test_every_example_is_checked() -> None:
 
 
 @pytest.mark.parametrize("name", EXAMPLES)
-async def test_example_runs(name: str, models: bsonic.Client, database: bsonic.Database, topology: str) -> None:
+async def test_example_runs(
+    name: str,
+    models: bsonic.Client,
+    database: bsonic.Database,
+    topology: str,
+    mongodb_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     module = importlib.import_module(f"examples.{name}")
-    result = await module.main(models, database.name)  # a client whose default database is the test's
+    if name in OWN_CLIENT:
+        monkeypatch.setenv("BSONIC_TEST_URI", mongodb_uri)
+        result = await module.main(None, database.name)
+    else:
+        result = await module.main(models, database.name)  # a client whose default database is the test's
     expected = STANDALONE.get(name, EXPECTED[name]) if topology == "standalone" else EXPECTED[name]
     assert expected(result), result

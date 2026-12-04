@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
     from bsonic._core import CoreCursor
     from bsonic.client import Client
+    from bsonic.collection import Collection
+    from bsonic.session import Session
 
 __all__ = ["Cursor", "RawBatch", "RawBatchCursor"]
 
@@ -43,10 +45,20 @@ class Cursor:
                     break
     """
 
-    __slots__ = ("_buffer", "_client", "_closed", "_core", "_lock", "_start")
+    __slots__ = ("_buffer", "_client", "_closed", "_core", "_lock", "_session", "_start", "_target")
 
-    def __init__(self, client: Client, start: Start[list[Document]]) -> None:
+    def __init__(
+        self,
+        client: Client,
+        start: Start[list[Document]],
+        *,
+        target: Collection | None = None,
+        session: Session | None = None,
+    ) -> None:
         self._client = client
+        # What each further batch (``get_more``) is recorded against.
+        self._target = target
+        self._session = session
         self._start: Start[list[Document]] | None = start
         self._core: CoreCursor[list[Document]] | None = None
         self._buffer: deque[Document] = deque()
@@ -91,7 +103,9 @@ class Cursor:
                         return False
                     self._core = first
                 elif (core := self._core) is not None:
-                    documents = await self._client._run(core.next_batch())
+                    documents = await self._client._call(
+                        "get_more", self._target, lambda stats: core.next_batch(stats=stats), session=self._session
+                    )
                     if core.exhausted:
                         self._core = None
                 else:
@@ -177,10 +191,19 @@ class RawBatchCursor:
     or at once with :meth:`close` or ``async with``.
     """
 
-    __slots__ = ("_client", "_closed", "_core", "_lock", "_start")
+    __slots__ = ("_client", "_closed", "_core", "_lock", "_session", "_start", "_target")
 
-    def __init__(self, client: Client, start: Start[RawBatch]) -> None:
+    def __init__(
+        self,
+        client: Client,
+        start: Start[RawBatch],
+        *,
+        target: Collection | None = None,
+        session: Session | None = None,
+    ) -> None:
         self._client = client
+        self._target = target
+        self._session = session
         self._start: Start[RawBatch] | None = start
         self._core: CoreCursor[RawBatch] | None = None
         self._closed = False
@@ -221,7 +244,9 @@ class RawBatchCursor:
                         break
                     self._core = first
                 elif (core := self._core) is not None:
-                    batch = await self._client._run(core.next_batch())
+                    batch = await self._client._call(
+                        "get_more", self._target, lambda stats: core.next_batch(stats=stats), session=self._session
+                    )
                     if core.exhausted:
                         self._core = None
                 else:

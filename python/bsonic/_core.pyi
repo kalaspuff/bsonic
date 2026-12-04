@@ -84,13 +84,48 @@ class ObjectId:
 class OperationMetricsDict(TypedDict):
     calls: int
     errors: int
+    attempts: int
+    retries: int
     duration: float
     latency_buckets: list[int]
+
+class PoolMetricsDict(TypedDict):
+    address: str
+    max_size: int
+    connections: int
+    in_use: int
+    pending: int
+    checkouts: int
+    checkout_failures: int
+    timeouts: int
+    wait_time: float
+    cleared: int
 
 class MetricsDict(TypedDict):
     operations: dict[str, OperationMetricsDict]
     in_flight: int
     latency_buckets_ms: list[float]
+    pools: list[PoolMetricsDict]
+
+@final
+class CallStats:
+    """What one operation did (pass it as ``stats=``, read it once the operation has finished)."""
+
+    def __init__(self) -> None: ...
+    @property
+    def duration(self) -> float: ...
+    @property
+    def attempts(self) -> int: ...
+    @property
+    def retries(self) -> int: ...
+    @property
+    def documents_read(self) -> int: ...
+    @property
+    def bytes_read(self) -> int: ...
+    @property
+    def documents_written(self) -> int: ...
+    @property
+    def bytes_written(self) -> int: ...
 
 class WriteConcernDict(TypedDict):
     w: int | str | None
@@ -127,16 +162,27 @@ class CoreClient:
     @property
     def closed(self) -> bool: ...
     def close(self) -> Awaitable[None]: ...
-    def ping(self) -> Awaitable[None]: ...
-    def server_version(self) -> Awaitable[tuple[int, int, int]]: ...
+    def ping(self, *, stats: CallStats | None = None) -> Awaitable[None]: ...
+    def server_version(self, *, stats: CallStats | None = None) -> Awaitable[tuple[int, int, int]]: ...
     def command(
-        self, database: str, command: Mapping[str, Any], *, session: CoreSession | None = None
+        self,
+        database: str,
+        command: Mapping[str, Any],
+        *,
+        session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[Document]: ...
-    def list_database_names(self) -> Awaitable[list[str]]: ...
-    def drop_database(self, database: str) -> Awaitable[None]: ...
-    def list_collection_names(self, database: str) -> Awaitable[list[str]]: ...
+    def list_database_names(self, *, stats: CallStats | None = None) -> Awaitable[list[str]]: ...
+    def drop_database(self, database: str, *, stats: CallStats | None = None) -> Awaitable[None]: ...
+    def list_collection_names(self, database: str, *, stats: CallStats | None = None) -> Awaitable[list[str]]: ...
     def insert_one(
-        self, database: str, collection: str, document: Mapping[str, Any], *, session: CoreSession | None = None
+        self,
+        database: str,
+        collection: str,
+        document: Mapping[str, Any],
+        *,
+        session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[Any]: ...
     def insert_many(
         self,
@@ -146,6 +192,7 @@ class CoreClient:
         *,
         ordered: bool = True,
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[list[Any]]: ...
     @overload
     def find(
@@ -166,6 +213,7 @@ class CoreClient:
         comment: str | None = None,
         raw: Literal[False] = False,
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
     @overload
     def find(
@@ -186,6 +234,7 @@ class CoreClient:
         comment: str | None = None,
         raw: Literal[True],
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[tuple[RawBatch, CoreCursor[RawBatch] | None]]: ...
     @overload
     def find_one(
@@ -203,6 +252,7 @@ class CoreClient:
         comment: str | None = None,
         raw: Literal[False] = False,
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[Document | None]: ...
     @overload
     def find_one(
@@ -220,6 +270,7 @@ class CoreClient:
         comment: str | None = None,
         raw: Literal[True],
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[bytes | None]: ...
     @overload
     def find_and_modify(
@@ -241,6 +292,7 @@ class CoreClient:
         comment: str | None = None,
         raw: Literal[False] = False,
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[Document | None]: ...
     @overload
     def find_and_modify(
@@ -262,6 +314,7 @@ class CoreClient:
         comment: str | None = None,
         raw: Literal[True],
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[bytes | None]: ...
     def update(
         self,
@@ -277,6 +330,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[tuple[int, int, Any]]: ...
     def replace_one(
         self,
@@ -290,6 +344,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[tuple[int, int, Any]]: ...
     def delete(
         self,
@@ -302,6 +357,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[int]: ...
     def count_documents(
         self,
@@ -316,6 +372,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[int]: ...
     @overload
     def aggregate(
@@ -333,6 +390,7 @@ class CoreClient:
         comment: str | None = None,
         raw: Literal[False] = False,
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
     @overload
     def aggregate(
@@ -350,6 +408,7 @@ class CoreClient:
         comment: str | None = None,
         raw: Literal[True],
         session: CoreSession | None = None,
+        stats: CallStats | None = None,
     ) -> Awaitable[tuple[RawBatch, CoreCursor[RawBatch] | None]]: ...
     @overload
     def watch(
@@ -369,6 +428,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         raw: Literal[False] = False,
+        stats: CallStats | None = None,
     ) -> Awaitable[CoreChangeStream[list[Document]]]: ...
     @overload
     def watch(
@@ -388,13 +448,18 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         raw: Literal[True],
+        stats: CallStats | None = None,
     ) -> Awaitable[CoreChangeStream[RawBatch]]: ...
-    def create_indexes(self, database: str, collection: str, indexes: Sequence[IndexDict]) -> Awaitable[list[str]]: ...
+    def create_indexes(
+        self, database: str, collection: str, indexes: Sequence[IndexDict], *, stats: CallStats | None = None
+    ) -> Awaitable[list[str]]: ...
     def list_indexes(
-        self, database: str, collection: str
+        self, database: str, collection: str, *, stats: CallStats | None = None
     ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
-    def drop_index(self, database: str, collection: str, name: str) -> Awaitable[None]: ...
-    def drop_collection(self, database: str, collection: str) -> Awaitable[None]: ...
+    def drop_index(
+        self, database: str, collection: str, name: str, *, stats: CallStats | None = None
+    ) -> Awaitable[None]: ...
+    def drop_collection(self, database: str, collection: str, *, stats: CallStats | None = None) -> Awaitable[None]: ...
     def start_session(
         self, *, causal_consistency: bool | None = None, snapshot: bool | None = None
     ) -> Awaitable[CoreSession]: ...
@@ -409,14 +474,14 @@ class CoreClient:
 class CoreCursor[T]:
     @property
     def exhausted(self) -> bool: ...
-    def next_batch(self) -> Awaitable[T]: ...
+    def next_batch(self, *, stats: CallStats | None = None) -> Awaitable[T]: ...
     def close(self) -> None: ...
 
 @final
 class CoreChangeStream[T]:
     @property
     def exhausted(self) -> bool: ...
-    def next_batch(self) -> Awaitable[tuple[T, dict[str, Any] | None]]: ...
+    def next_batch(self, *, stats: CallStats | None = None) -> Awaitable[tuple[T, dict[str, Any] | None]]: ...
     def close(self) -> None: ...
 
 @final
@@ -432,8 +497,8 @@ class CoreSession:
         write_concern: WriteConcernDict | Mapping[str, Any] | None = None,
         max_commit_time: float | None = None,
     ) -> Awaitable[None]: ...
-    def commit_transaction(self) -> Awaitable[None]: ...
-    def abort_transaction(self) -> Awaitable[None]: ...
+    def commit_transaction(self, *, stats: CallStats | None = None) -> Awaitable[None]: ...
+    def abort_transaction(self, *, stats: CallStats | None = None) -> Awaitable[None]: ...
     def end(self) -> Awaitable[None]: ...
 
 @final

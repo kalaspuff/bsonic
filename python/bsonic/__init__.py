@@ -42,11 +42,13 @@ from bsonic import errors as errors
 from bsonic import events as events
 from bsonic import expressions as expressions
 from bsonic import indexes as indexes
+from bsonic import middleware as middleware
 from bsonic import models as models
 from bsonic import query as query
 from bsonic import repository as repository
 from bsonic import results as results
 from bsonic import session as session
+from bsonic import telemetry as telemetry
 from bsonic import types as types
 from bsonic._core import __version__ as __version__
 from bsonic.attributes import created_at, field, id_field, ttl, updated_at, version
@@ -112,6 +114,7 @@ from bsonic.expressions import (
     raw_update,
 )
 from bsonic.indexes import IndexEntry, IndexReport, ShardKey, desc, hashed
+from bsonic.middleware import CallNext, Middleware, Request, Response
 from bsonic.models import (
     Document,
     Model,
@@ -134,10 +137,13 @@ from bsonic.results import (
     InsertOneResult,
     MetricsSnapshot,
     OperationMetrics,
+    OperationRecord,
+    PoolMetrics,
     ServerVersion,
     UpdateResult,
 )
 from bsonic.session import Session, TransactionReadConcern
+from bsonic.telemetry import Collector, Telemetry, collect
 from bsonic.types import Binary, Code, Int64, JsonValue, MaxKey, MinKey, ObjectId, Regex, Timestamp
 
 __all__ = [
@@ -146,11 +152,13 @@ __all__ = [
     "Binary",
     "BsonicError",
     "BulkWriteError",
+    "CallNext",
     "ChangeStream",
     "Client",
     "Code",
     "Codec",
     "Collection",
+    "Collector",
     "CommandError",
     "Compressor",
     "Condition",
@@ -189,14 +197,17 @@ __all__ = [
     "LoggingConfig",
     "MaxKey",
     "MetricsSnapshot",
+    "Middleware",
     "MinKey",
     "Model",
     "NetworkError",
     "ObjectId",
     "OperationMetrics",
+    "OperationRecord",
     "OperationTimeoutError",
     "Page",
     "Path",
+    "PoolMetrics",
     "Projection",
     "Query",
     "QueryCursor",
@@ -209,6 +220,8 @@ __all__ = [
     "ReadPreferenceMode",
     "Regex",
     "Repository",
+    "Request",
+    "Response",
     "ResumeToken",
     "ServerError",
     "ServerSelectionError",
@@ -218,6 +231,7 @@ __all__ = [
     "ShutdownError",
     "Sort",
     "SortKey",
+    "Telemetry",
     "Timestamp",
     "TransactionConflictError",
     "TransactionReadConcern",
@@ -241,6 +255,7 @@ __all__ = [
     "before_delete",
     "before_save",
     "before_update",
+    "collect",
     "created_at",
     "desc",
     "field",
