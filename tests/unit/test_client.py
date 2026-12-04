@@ -29,6 +29,13 @@ def test_repr_hides_the_password() -> None:
     assert repr(client) == "<bsonic.Client mongodb://ada:***@db.example.com:27017/app?authSource=admin>"
 
 
+def test_a_connection_string_without_its_scheme_is_refused_without_its_password() -> None:
+    with pytest.raises(bsonic.ConfigurationError, match="must start with mongodb://") as caught:
+        bsonic.Client("ada:s3cret@db.example.com:27017")
+    assert "s3cret" not in str(caught.value)
+    assert "ada:***@db.example.com:27017" in str(caught.value)
+
+
 @pytest.mark.parametrize(
     ("arguments", "error", "message"),
     [
