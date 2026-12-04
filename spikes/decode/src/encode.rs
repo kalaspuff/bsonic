@@ -329,8 +329,15 @@ pub fn model(w: &mut Writer, plan: &Plan, instance: &Bound<'_, PyAny>, depth: us
     }
     let py = instance.py();
     // The slot offsets (and the attribute names) are the plan's class's: an object of another
-    // class has other memory at those offsets.
-    if !instance.is_instance(plan.cls.bind(py))? {
+    // class has other memory at those offsets. isinstance() also believes an object's
+    // `__class__` (which `Mock(spec=...)` fakes), so the raw reads check the real type.
+    let is_instance = if w.safe {
+        instance.is_instance(plan.cls.bind(py))?
+    } else {
+        // SAFETY: two valid type objects.
+        unsafe { ffi::PyType_IsSubtype(instance.get_type().as_type_ptr(), plan.cls.bind(py).as_type_ptr()) != 0 }
+    };
+    if !is_instance {
         let name = instance.get_type().name()?;
         return Err(PyTypeError::new_err(format!("expected an instance of {}, got {name}", plan.cls.bind(py).name()?)));
     }
@@ -339,8 +346,9 @@ pub fn model(w: &mut Writer, plan: &Plan, instance: &Bound<'_, PyAny>, depth: us
         let item = match (plan.storage, field.offset) {
             _ if w.safe => instance.getattr(field.attr.bind(py))?,
             (Storage::Slots, Some(offset)) => {
-                // SAFETY: an object slot of the plan's class (the instance is one, checked above,
-                // and subclasses keep their bases' slots at the same offsets); NULL when unset.
+                // SAFETY: an object slot of the plan's class (the instance's type is the class or
+                // a subtype, checked above, and subtypes keep their bases' slots at the same
+                // offsets); NULL when unset.
                 // Sound with the GIL only: on free-threaded Python another thread may replace and
                 // free the value between this read and the reference taken below.
                 let ptr = unsafe { *instance.as_ptr().cast::<u8>().offset(offset).cast::<*mut ffi::PyObject>() };

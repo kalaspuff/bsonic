@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import random
 import struct
+import unittest.mock
 from typing import Any
 
 import bson
@@ -120,6 +121,17 @@ def main() -> None:
     refused(lambda: sd.encode_model(5, slots), TypeError)
     refused(lambda: sd.encode_models([built[0]], slots), TypeError)
     refused(lambda: sd.encode_models([models.slots_user_from_dict(native[0]), 5], slots), TypeError)
+
+    class Impostor:  # isinstance(Impostor(), SlotsUser) is True: it claims the class
+        @property
+        def __class__(self) -> type:
+            return models.SlotsUser
+
+    assert isinstance(Impostor(), models.SlotsUser)
+    assert isinstance(unittest.mock.Mock(spec=models.SlotsUser), models.SlotsUser)
+    refused(lambda: sd.encode_model(Impostor(), slots), TypeError)
+    refused(lambda: sd.encode_model(unittest.mock.Mock(spec=models.SlotsUser), slots), TypeError)
+    refused(lambda: sd.encode_models([unittest.mock.Mock(spec=models.SlotsUser)], slots), TypeError)
 
     # Mutation fuzz: whole documents with a few bytes changed decode or raise, never crash.
     rng = random.Random(7)
