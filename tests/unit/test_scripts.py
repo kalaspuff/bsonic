@@ -430,6 +430,17 @@ def test_check_dist_passes_a_release_with_a_wheel_for_each_named_platform_and_in
     assert "8 wheels" in output
 
 
+def test_best_effort_spares_a_named_platform_without_wheels(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # The release's Windows arm64 wheels may be missing: it names the platform as best effort.
+    directory = _release(tmp_path / "dist", RELEASE_PLATFORMS[:3])
+    named = [*NAMED, "--platform", "win_arm64"]
+    status, output = _check_release(directory, *named, "--best-effort", "win_arm64", capsys=capsys)
+    assert status == 0, output
+    status, output = _check_release(directory, *named, capsys=capsys)
+    assert status == 1
+    assert "✗ no wheels for win_arm64" in output, output
+
+
 @pytest.mark.parametrize(
     ("platforms", "abis", "arguments", "problem"),
     [
@@ -444,7 +455,7 @@ def test_check_dist_passes_a_release_with_a_wheel_for_each_named_platform_and_in
             ["--platform", "manylinux2014_x86_64"],
             "manylinux_2_17_x86_64.manylinux2014_x86_64: no wheel for Python 3.13t",
         ),
-        # Best effort spares a platform that has no wheels, or not all of them, but no other.
+        # Best effort spares a platform without all of its wheels, but no other.
         (
             RELEASE_PLATFORMS[:2],
             ("cp312",),
