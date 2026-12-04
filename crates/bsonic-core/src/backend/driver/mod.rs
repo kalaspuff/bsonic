@@ -33,7 +33,7 @@ use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor, SessionRawBatchCursor}
 use mongodb::results::VerboseBulkWriteResult;
 use mongodb::{ClientSession, Collection, IndexModel};
 use mongodb::{ServerInfo, ServerType};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use super::{
     AggregateRequest, Backend, Batch, BatchSource, BulkWriteOutput, ChangeStreamPort, CountRequest, CursorPage,
@@ -66,9 +66,22 @@ enum Deployment {
     Cluster = 2,
 }
 
-/// The [`Deployment`], updated by the driver's server monitoring.
+/// The [`Deployment`], updated by the driver's server monitoring, and what it saw of each server
+/// (for [`Backend::explain_selection`]).
 #[derive(Debug, Default)]
-struct DeploymentState(AtomicU8);
+struct DeploymentState(AtomicU8, Mutex<Seen>);
+
+/// What server monitoring last saw of the deployment's servers.
+#[derive(Debug, Default)]
+struct Seen {
+    /// The replica set the connection string names (`replicaSet`).
+    set_name: Option<String>,
+    /// The servers of the topology: address, type, and the error of the last check that failed.
+    servers: Vec<(String, ServerType, Option<String>)>,
+    /// Servers that answered as members of another replica set than `set_name` (`None`: of
+    /// none), which the driver then leaves out of the topology: address and the set they named.
+    other_sets: Vec<(String, Option<String>)>,
+}
 
 impl DeploymentState {
     fn get(&self) -> Deployment {
@@ -95,6 +108,73 @@ impl DeploymentState {
             _ => Deployment::Cluster,
         };
         self.0.store(deployment as u8, Ordering::Release);
+        let mut servers: Vec<(String, ServerType, Option<String>)> = description
+            .servers()
+            .values()
+            .map(|server| {
+                let error = server.error().map(|error| classify(error.clone()).into_info().message);
+                (server.address().to_string(), server.server_type(), error)
+            })
+            .collect();
+        servers.sort_by(|a, b| a.0.cmp(&b.0));
+        self.1.lock().servers = servers;
+    }
+
+    /// Notes the replica set a server named (`None`: none), when it is not the one the
+    /// connection string names.
+    fn named_set(&self, address: &ServerAddress, name: Option<&str>) {
+        let mut seen = self.1.lock();
+        let Some(expected) = seen.set_name.as_deref() else { return };
+        let other = name != Some(expected);
+        let address = address.to_string();
+        seen.other_sets.retain(|(known, _)| *known != address);
+        if other {
+            seen.other_sets.push((address, name.map(str::to_owned)));
+        }
+    }
+
+    /// Why no server could be selected, from what monitoring saw (`None`: it saw nothing).
+    fn selection_failure(&self) -> Option<String> {
+        let seen = self.1.lock();
+        let mut reasons: Vec<String> = Vec::new();
+        let expected = seen.set_name.as_deref().unwrap_or_default();
+        for (address, name) in &seen.other_sets {
+            reasons.push(match name {
+                Some(name) => format!(
+                    "{address} is a member of the replica set {name:?}, not of {expected:?} that the connection \
+                     string names (replicaSet={expected})"
+                ),
+                None => format!(
+                    "{address} is not a member of a replica set (a standalone server or a mongos), and the \
+                     connection string names one (replicaSet={expected}): remove replicaSet"
+                ),
+            });
+        }
+        let mut available: Vec<String> = Vec::new();
+        for (address, kind, error) in &seen.servers {
+            if seen.other_sets.iter().any(|(other, _)| other == address) {
+                continue;
+            }
+            match (kind, error) {
+                (ServerType::Unknown, Some(error)) => reasons.push(format!("{address} could not be reached ({error})")),
+                (ServerType::Unknown, None) => reasons.push(format!("{address} has not answered yet")),
+                (ServerType::RsGhost, _) => {
+                    reasons.push(format!("{address} is a replica set member that is not initialized yet"));
+                }
+                (kind, _) => available.push(format!("{address} ({kind:?})")),
+            }
+        }
+        if !available.is_empty() {
+            reasons.push(format!(
+                "none of {} suits the operation (a write, or a read of the primary, needs a primary; a read \
+                 preference with tags or max_staleness may exclude members)",
+                available.join(", ")
+            ));
+        }
+        if reasons.is_empty() {
+            return None;
+        }
+        Some(reasons.join("; "))
     }
 }
 
@@ -186,6 +266,7 @@ async fn client_options(
     let mut options =
         ClientOptions::parse(&config.uri).await.map_err(|error| errors::configuration(error, &config.uri))?;
     errors::check_credential(options.credential.as_ref())?;
+    deployment.1.lock().set_name.clone_from(&options.repl_set_name);
     if let Some(name) = &config.app_name {
         options.app_name = Some(name.clone());
     } else if let Some(name) = &options.app_name {
@@ -488,6 +569,11 @@ fn server_event(events: &EventBus, deployment: &DeploymentState, event: SdamEven
                         .field("new", format!("{new:?}"))
                 });
             }
+        }
+        // A member of another replica set is left out of the topology without a change of its
+        // description: its answer is where its set's name shows.
+        SdamEvent::ServerHeartbeatSucceeded(succeeded) => {
+            deployment.named_set(&succeeded.server_address, succeeded.reply.get_str("setName").ok());
         }
         SdamEvent::ServerDescriptionChanged(changed) => {
             let previous = changed.previous_description.server_type();
@@ -859,6 +945,10 @@ impl Backend for DriverBackend {
     fn retries_writes(&self) -> bool {
         // With `retryWrites=false` the driver does not check a connection out for a retry.
         self.deployment.get() != Deployment::Standalone
+    }
+
+    fn explain_selection(&self) -> Option<String> {
+        self.deployment.selection_failure()
     }
 
     fn with_concerns(&self, concerns: &Concerns) -> Result<Option<Arc<dyn Backend>>> {
@@ -1253,5 +1343,53 @@ impl Backend for DriverBackend {
     /// monitor waits for it to be (mongodb 3.10.2).
     async fn shutdown(&self) {
         self.client.clone().shutdown().immediate(true).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(set_name: Option<&str>, servers: Vec<(&str, ServerType, Option<&str>)>) -> DeploymentState {
+        let state = DeploymentState::default();
+        let mut seen = state.1.lock();
+        seen.set_name = set_name.map(str::to_owned);
+        seen.servers = servers
+            .into_iter()
+            .map(|(address, kind, error)| (address.to_owned(), kind, error.map(str::to_owned)))
+            .collect();
+        drop(seen);
+        state
+    }
+
+    #[test]
+    fn selection_failures_say_why_each_server_was_left_out() {
+        assert_eq!(DeploymentState::default().selection_failure(), None);
+        let refused = state(None, vec![("a:1", ServerType::Unknown, Some("network error: Connection refused"))]);
+        assert_eq!(
+            refused.selection_failure().unwrap(),
+            "a:1 could not be reached (network error: Connection refused)"
+        );
+        let secondaries =
+            state(Some("rs0"), vec![("a:1", ServerType::RsSecondary, None), ("b:2", ServerType::Unknown, None)]);
+        assert_eq!(
+            secondaries.selection_failure().unwrap(),
+            "b:2 has not answered yet; none of a:1 (RsSecondary) suits the operation (a write, or a read of the \
+             primary, needs a primary; a read preference with tags or max_staleness may exclude members)"
+        );
+        let other = state(Some("wrong"), vec![]);
+        let address = ServerAddress::Tcp { host: "a".into(), port: Some(1) };
+        other.named_set(&address, Some("rs0"));
+        let other_address = ServerAddress::Tcp { host: "b".into(), port: Some(2) };
+        other.named_set(&other_address, None);
+        assert_eq!(
+            other.selection_failure().unwrap(),
+            "a:1 is a member of the replica set \"rs0\", not of \"wrong\" that the connection string names \
+             (replicaSet=wrong); b:2 is not a member of a replica set (a standalone server or a mongos), and the \
+             connection string names one (replicaSet=wrong): remove replicaSet"
+        );
+        // A server that names the right set again is no longer reported.
+        other.named_set(&address, Some("wrong"));
+        assert!(!other.selection_failure().unwrap().contains("a:1"));
     }
 }

@@ -35,6 +35,9 @@ if TYPE_CHECKING:
 __all__ = ["Event", "EventDispatcher", "EventHook", "EventKind", "LoggingConfig"]
 
 _logger = logging.getLogger("bsonic")
+# A library's loggers stay quiet until the application configures logging: without this, Python
+# would print warnings to stderr through its last-resort handler.
+_logger.addHandler(logging.NullHandler())
 
 
 class EventKind(StrEnum):
@@ -359,7 +362,10 @@ class EventDispatcher:
                 kind = EventKind(name)
             except ValueError:  # a newer core with kinds this Python layer does not know
                 continue
-            self.dispatch_event(Event(kind=kind, message=message, fields=dict(fields), level=self.level(kind)))
+            level = self.level(kind)
+            if kind is EventKind.SERVER_CHANGED and fields.get("new") == "Unknown" and level == "info":
+                level = "warning"  # a server that stopped answering
+            self.dispatch_event(Event(kind=kind, message=message, fields=dict(fields), level=level))
 
     def dispatch_event(self, event: Event) -> None:
         """Logs ``event`` and calls the hooks that match it."""

@@ -14,8 +14,8 @@ contents.
 | `operation.slow` | `bsonic.operation` | warning | core | An operation took longer than slow_operation_threshold. |
 | `pool.cleared` | `bsonic.pool` | warning | core | The connection pool of a server was cleared after an error (a network failure, a failover): its connections are closed and opened again. |
 | `pool.checkout_failed` | `bsonic.pool` | warning | core | No connection to a server could be checked out of its pool (the server could not be reached, or the pool was cleared or closed). |
-| `server.changed` | `bsonic.server` | info | core | A server changed its role (a new primary was elected, a member became a secondary or unreachable). |
-| `server.heartbeat_failed` | `bsonic.server` | warning | core | A server did not answer the monitor's heartbeat: it is unreachable or not responding. |
+| `server.changed` | `bsonic.server` | info | core | A server changed its role (a new primary was elected, a member became a secondary or unreachable): a warning when it became unreachable (Unknown), info otherwise. |
+| `server.heartbeat_failed` | `bsonic.server` | debug | core | A server did not answer the monitor's heartbeat: it is unreachable or not responding (each check that fails; server.changed reports when a server becomes unreachable). |
 | `change_stream.resumed` | `bsonic.change_stream` | info | core | A change stream was opened again from its last resume token after a resumable error (a failover, a network error). |
 | `operation.retried` | `bsonic.operation` | info | core | The driver sent an operation again after a retryable error (a network error, a failover, a cleared pool): the event says how many commands it sent, how many of them again, and its outcome. |
 | `topology.changed` | `bsonic.topology` | info | core | The deployment's topology changed its type (a replica set lost or found its primary, servers were discovered). |

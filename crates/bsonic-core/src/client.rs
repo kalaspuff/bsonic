@@ -781,7 +781,17 @@ impl Client {
                 }
             });
         }
-        result.map_err(|error| error.with_operation(operation.as_str()))
+        result.map_err(|error| self.explained(error).with_operation(operation.as_str()))
+    }
+
+    /// `error`, with the backend's account of the servers when no server could be selected.
+    fn explained(&self, mut error: Error) -> Error {
+        if error.kind == ErrorKind::ServerSelection
+            && let Some(why) = self.inner.backend.explain_selection()
+        {
+            error.message = format!("no suitable server was found within server_selection_timeout: {why}");
+        }
+        error
     }
 
     /// Runs the write `request` as `operation` ([`Client::call_as`]) on the session's turn for a

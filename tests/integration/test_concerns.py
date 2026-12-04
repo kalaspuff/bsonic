@@ -167,7 +167,7 @@ async def test_tag_sets_choose_among_the_secondaries(
         nowhere = client[database.name]["items"].with_options(
             read_preference=ReadPreference.secondary(tags=[{"region": "nowhere"}])
         )
-        with pytest.raises(bsonic.ServerSelectionError):
+        with pytest.raises(bsonic.ServerSelectionError, match=r"none of .*\(RsSecondary\).* suits the operation"):
             await nowhere.find_one({})
         # The empty tag set matches every secondary, as a last resort.
         anywhere = ReadPreference.secondary(tags=[{"region": "nowhere"}, {}])

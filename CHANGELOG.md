@@ -72,7 +72,8 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
   succeed, and pickle.
 - **Observability**: structured events and logs, hooks, OpenTelemetry spans and metrics in the
   database conventions (`bsonic[otel]`), usage records (`bsonic.collect()`), middleware
-  (`client.use()`) and `client.metrics()`. Document contents are never logged. `close()` waits up
+  (`client.use()`) and `client.metrics()`. Document contents are never logged, and nothing is
+  logged until the application configures logging (a `NullHandler` on `bsonic`). `close()` waits up
   to 5 seconds for async hooks still running (`client.hooks_timed_out`).
 - **In-memory MongoDB for tests**: `bsonic.testing.memory_client()`, on a query engine in Rust
   that differential tests hold to MongoDB 7.0 and 8.0, with indexes, transactions, fault
