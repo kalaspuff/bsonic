@@ -42,6 +42,15 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `collection_names` | `None` | Collection names in place of the ones models declare (`{"users": "users_v2"}`); they take no prefix |
 | `store` | `None` | A `bsonic.testing.MemoryStore`: the client uses that in-memory MongoDB instead of a server, and ignores the connection's settings (see [Testing](../guides/testing.md)) |
 
+The connection string takes the options of MongoDB's connection string specification, as the
+official Rust driver reads them, except those of features bsonic is built without, which raise
+`ConfigurationError` on first use: `authMechanism=MONGODB-AWS` and `authMechanism=GSSAPI`
+(Kerberos), SOCKS5 proxies (`proxyHost`, `proxyPort`, `proxyUsername`, `proxyPassword`),
+encrypted client keys (`tlsCertificateKeyFilePassword`) and `zstd` compression. TLS is on with
+`tls=true`, and with `mongodb+srv://` unless the string says `tls=false`; `tlsInsecure=true` and
+`tlsAllowInvalidCertificates=true` turn the check of the server's certificate off, which only a
+test deployment should do.
+
 ## `bsonic.testing.MemoryStore(...)`
 
 An in-memory MongoDB, which the clients given it share. See [Testing](../guides/testing.md).

@@ -93,11 +93,45 @@ pub fn configuration(error: DriverError, uri: &str) -> Error {
         DriverErrorKind::InvalidArgument { message, .. } => message,
         _ => return classify(error),
     };
+    if let Some(unsupported) = unsupported(&message) {
+        return Error::config(format!("invalid connection string: {unsupported}"));
+    }
     let message = match password(uri) {
         Some(password) if !password.is_empty() => message.replace(password, "***"),
         _ => message,
     };
     Error::config(format!("invalid connection string: {message}"))
+}
+
+/// What the connection string asks for that bsonic is built without, and what to do instead, for
+/// a message of the driver's that names the Cargo feature it would need (which an application
+/// cannot act on).
+fn unsupported(message: &str) -> Option<&'static str> {
+    const UNSUPPORTED: [(&str, &str); 5] = [
+        (
+            "MONGODB-AWS",
+            "authMechanism=MONGODB-AWS is not supported (bsonic is built without AWS authentication): use \
+             SCRAM-SHA-256 or MONGODB-X509",
+        ),
+        (
+            "GSSAPI",
+            "authMechanism=GSSAPI (Kerberos) is not supported (bsonic is built without it): use SCRAM-SHA-256 or \
+             MONGODB-X509",
+        ),
+        (
+            "socks5-proxy",
+            "proxyHost, proxyPort, proxyUsername and proxyPassword are not supported (bsonic is built without \
+             SOCKS5 proxies): connect to the servers directly, or through a tunnel the hosts point to",
+        ),
+        (
+            "cert-key-password",
+            "tlsCertificateKeyFilePassword is not supported (bsonic is built without encrypted client keys): give \
+             tlsCertificateKeyFile a file whose private key is not encrypted",
+        ),
+        ("compression feature flag", "bsonic supports the compressors snappy and zlib (compressors=snappy,zlib)"),
+    ];
+    let (_, text) = UNSUPPORTED.into_iter().find(|(needle, _)| message.contains(needle))?;
+    message.contains("feature").then_some(text)
 }
 
 /// The password in the user information of a connection string.
@@ -231,6 +265,25 @@ mod tests {
     use bson::rawdoc;
 
     use super::*;
+
+    #[test]
+    fn features_bsonic_is_built_without_are_named_as_options() {
+        for (driver, expected) in [
+            ("MONGODB-AWS auth is only supported with the aws-auth feature flag and the tokio runtime", "MONGODB-AWS"),
+            ("GSSAPI auth is only supported with the gssapi-auth feature flag", "GSSAPI"),
+            ("cannot specify proxyhost if socks5-proxy feature is not enabled", "proxyHost"),
+            (
+                "the cert-key-password feature must be enabled to specify tlsCertificateKeyFilePassword in the URI",
+                "tlsCertificateKeyFilePassword",
+            ),
+            ("Enable the zstd-compression feature flag to use zstd compression", "snappy and zlib"),
+        ] {
+            let text = unsupported(driver).expect(driver);
+            assert!(text.contains(expected) && !text.contains("feature"), "{text}");
+        }
+        // Other messages that name a mechanism keep the driver's words.
+        assert_eq!(unsupported("GSSAPI requires a username"), None);
+    }
 
     #[test]
     fn standalone_refusals_of_transactions_say_why() {

@@ -104,6 +104,28 @@ def test_invalid_settings_are_refused_at_once(arguments: dict[str, Any], error: 
         bsonic.Client(uri, **arguments)
 
 
+@pytest.mark.parametrize(
+    ("query", "message"),
+    [
+        ("authMechanism=MONGODB-AWS", "authMechanism=MONGODB-AWS is not supported"),
+        ("authMechanism=GSSAPI", "authMechanism=GSSAPI .Kerberos. is not supported"),
+        ("proxyHost=proxy.example.com", "proxyHost, proxyPort, proxyUsername and proxyPassword are not supported"),
+        (
+            "tls=true&tlsCertificateKeyFile=/client.pem&tlsCertificateKeyFilePassword=s3cret",
+            "tlsCertificateKeyFilePassword is not supported",
+        ),
+        ("compressors=zstd", "bsonic supports the compressors snappy and zlib"),
+    ],
+)
+async def test_options_bsonic_is_built_without_are_refused_with_what_to_do(query: str, message: str) -> None:
+    # The driver's messages name the Cargo features bsonic is built without, which an application cannot act on.
+    with pytest.raises(bsonic.ConfigurationError, match=message) as caught:
+        async with bsonic.Client(f"mongodb://user:s3cret@127.0.0.1:1/?{query}") as client:
+            await client.ping()
+    assert "feature" not in str(caught.value)
+    assert "s3cret" not in str(caught.value)
+
+
 async def test_settings_are_accepted_by_the_driver() -> None:
     client = bsonic.Client(
         UNREACHABLE,
