@@ -42,7 +42,8 @@ found to be, or why it could not be reached:
 
 ```text
 ServerSelectionError: ping: no suitable server was found within server_selection_timeout:
-127.0.0.1:1 could not be reached (network error: Connection refused (os error 111))
+127.0.0.1:1 could not be reached (network error: Connection refused (os error 111)); is each server
+running and reachable from here, and are the connection string's hosts and ports right?
 ```
 
 A server that cannot be reached fails a heartbeat every half second while operations wait for it,
