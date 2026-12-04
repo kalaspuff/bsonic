@@ -295,6 +295,41 @@ def test_abstract_classes_and_classes_that_define_init_keep_their_signatures() -
     assert list(inspect.signature(Named).parameters) == ["values"]
     assert list(inspect.signature(bsonic.Model).parameters) == ["values"]
 
+    class Signed(bsonic.Model, collection="signed"):
+        text: Attr[str]
+        __signature__ = inspect.Signature([inspect.Parameter("words", inspect.Parameter.KEYWORD_ONLY)])
+
+    assert str(inspect.signature(Signed)) == "(*, words)"
+
+
+def test_the_signature_shows_a_copy_of_a_mutable_default() -> None:
+    class Shelf(bsonic.Model, collection="shelves"):
+        tags: Attr[list[str]] = field(default=["a"])
+
+    inspect.signature(Shelf).parameters["tags"].default.append("x")
+    assert Shelf().tags == ["a"]
+    assert inspect.signature(Shelf).parameters["tags"].default == ["a"]
+
+
+def test_the_signature_waits_for_the_classes_that_annotations_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    namespace: dict[str, Any] = {"__annotations__": {"stop": "Attr[LaterStop]"}, "__module__": __name__}
+    trip = type(bsonic.Model)("Trip", (bsonic.Model,), namespace, collection="trips")
+    assert list(inspect.signature(trip).parameters) == ["values"]
+
+    class Stop(bsonic.Document):
+        name: Attr[str]
+
+    monkeypatch.setitem(globals(), "LaterStop", Stop)
+    parameters = inspect.signature(trip).parameters
+    assert (list(parameters), parameters["stop"].annotation) == (["id", "stop"], Stop)
+
+
+def test_a_field_named_like_a_keyword_leaves_the_generic_signature() -> None:
+    namespace: dict[str, Any] = {"__annotations__": {"name": "Attr[str]", "class": "Attr[str]"}, "__module__": __name__}
+    lesson = type(bsonic.Model)("Lesson", (bsonic.Model,), namespace, collection="lessons")
+    assert list(inspect.signature(lesson).parameters) == ["values"]
+    assert getattr(lesson(name="a", **{"class": "b"}), "class") == "b"
+
 
 def test_a_class_that_defines_init_keeps_it() -> None:
     class Greeting(bsonic.Model, collection="greetings"):

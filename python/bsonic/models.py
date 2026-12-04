@@ -485,10 +485,17 @@ def _constructor_signature(cls: type) -> inspect.Signature | None:
         schema = schema_of(cls)
     except NameError:  # an annotation names a class not defined yet: the generic signature until it is
         return None
+    if not all(spec.name.isidentifier() and not keyword.iskeyword(spec.name) for spec in schema.init_fields):
+        return None  # a field no parameter can be named after (a keyword, in a class built with type())
     parameters = []
     for spec in schema.init_fields:
         _, _, how, payload = spec.step
-        default = inspect.Parameter.empty if how == REQUIRED else _FACTORY if how == FACTORY else payload
+        if how == REQUIRED:
+            default = inspect.Parameter.empty
+        elif how == FACTORY:
+            default = _FACTORY
+        else:  # a copy of a mutable default, which each instance gets a copy of
+            default = _copy.deepcopy(payload) if how == COPY else payload
         parameters.append(
             inspect.Parameter(spec.name, inspect.Parameter.KEYWORD_ONLY, default=default, annotation=spec.annotation)
         )
