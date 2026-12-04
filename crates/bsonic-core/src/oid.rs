@@ -18,9 +18,16 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// A new ObjectId, as its 12 bytes.
 pub fn generate() -> [u8; 12] {
+    let unique = process_unique();
+    next(&COUNTER, unique)
+}
+
+/// The next ObjectId of a process value and a counter.
+fn next(counter: &AtomicU32, unique: u64) -> [u8; 12] {
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-    // The timestamp is 32 bits and wraps in 2106, as everywhere else.
-    from_parts(seconds as u32, process_unique(), COUNTER.fetch_add(1, Ordering::Relaxed))
+    // The timestamp is 32 bits and wraps in 2106, as everywhere else. The counter's last 24 bits
+    // count: it wraps at 2^32, a multiple of 2^24.
+    from_parts(seconds as u32, unique, counter.fetch_add(1, Ordering::Relaxed))
 }
 
 /// The bytes of an ObjectId with the given creation time and nothing else (`ObjectId.from_datetime`),
@@ -99,14 +106,12 @@ mod tests {
 
     #[test]
     fn the_counter_wraps_at_24_bits() {
-        // `generate()` takes the next value of a u32 counter, which wraps at 2^32, a multiple of
-        // 2^24. (On the values themselves: other tests of this binary generate ids too.)
-        for top in [0xFF_FFFF, u32::MAX] {
-            let last = from_parts(1, 2, top);
-            let wrapped = from_parts(1, 2, top.wrapping_add(1));
-            assert_eq!(last[9..], [0xFF; 3]);
-            assert_eq!(wrapped[9..], [0; 3]);
-            assert_eq!(last[..9], wrapped[..9]);
+        // A counter of its own: other tests of this binary generate ids with the process's.
+        for top in [0xFF_FFFE, u32::MAX - 1] {
+            let counter = AtomicU32::new(top);
+            let ids = [next(&counter, 7), next(&counter, 7), next(&counter, 7)];
+            assert_eq!(ids.map(|id| [id[9], id[10], id[11]]), [[0xFF, 0xFF, 0xFE], [0xFF; 3], [0; 3]]);
+            assert!(ids.iter().all(|id| id[4..9] == [0, 0, 0, 0, 7]), "the process value");
         }
     }
 
