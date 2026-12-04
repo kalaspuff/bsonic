@@ -1,0 +1,180 @@
+"""What type checkers infer for models, embedded documents and their fields (``scripts/check_typing.py``)."""
+
+from __future__ import annotations
+
+import enum
+import uuid
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Literal, assert_type
+
+import bsonic
+from bsonic import Attr, ObjectId, field
+from bsonic.expressions import Path
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class Address(bsonic.Document):
+    street: Attr[str]
+    city: Attr[str] = field(default="Oslo")
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+    age: Attr[int | None] = field(default=None, ge=0)
+    address: Attr[Address | None] = field(default=None)
+    tags: Attr[list[str]] = field(default_factory=list)
+    color: Attr[Color] = field(default=Color.RED)
+    mode: Attr[Literal["fast", "safe"]] = field(default="safe")
+    amount: Attr[Decimal] = field(default=Decimal(0))
+    key: Attr[uuid.UUID] = field(default_factory=uuid.uuid4)
+    created_at: Attr[datetime] = bsonic.created_at()
+    updated_at: Attr[datetime] = bsonic.updated_at()
+    version: Attr[str] = bsonic.version()
+
+
+class Country(bsonic.Model, collection="countries", database="geo"):
+    id: Attr[str] = bsonic.id_field()
+    name: Attr[str]
+
+
+class Typed(bsonic.Model, collection="typed"):
+    id: Attr[ObjectId] = bsonic.id_field(default_factory=ObjectId)
+
+
+class Base(bsonic.Model, abstract=True):
+    title: Attr[str]
+
+
+class Article(Base, collection="articles", undeclared="forbid"):
+    body: Attr[str] = field(default="")
+
+
+class Payment(bsonic.Model, collection="payments", type_attribute="kind"):
+    amount: Attr[Decimal]
+
+
+class Card(Payment, entity="card"):
+    last4: Attr[str]
+
+
+def construction() -> None:
+    user = User(email="ada@example.com", name="Ada")
+    assert_type(user, User)
+    User(email="ada@example.com", name="Ada", age=36, address=Address(street="Main 1"), tags=["a"])
+    User(email="ada@example.com", name="Ada", color=Color.BLUE, mode="fast")
+    Country(id="SE", name="Sweden")
+    User(id=ObjectId(), email="ada@example.com", name="Ada")
+    Typed(id=ObjectId())
+    Typed()
+    Article(title="t")
+    Card(amount=Decimal(1), last4="4242")
+    User(name="Ada")  # type: ignore[call-arg]
+    User(email="ada@example.com", name="Ada", age="36")  # type: ignore[arg-type]
+    User(email="ada@example.com", name="Ada", address={"street": "x"})  # type: ignore[arg-type]
+    User(email="ada@example.com", name="Ada", mode="slow")  # type: ignore[arg-type]
+    User(email="ada@example.com", name="Ada", nickname="A")  # type: ignore[call-arg]
+    User(email="ada@example.com", name="Ada", created_at=datetime.now())  # type: ignore[call-arg]
+    User(email="ada@example.com", name="Ada", version="v")  # type: ignore[call-arg]
+    User("ada@example.com", "Ada")  # type: ignore[call-arg]
+    Typed(id="5f1d7f1b2c3a4b5c6d7e8f90")  # type: ignore[arg-type]
+    Country(name="Sweden")  # type: ignore[call-arg]
+
+
+def instances(user: User, country: Country, card: Card) -> None:
+    assert_type(user.id, Any)  # see bsonic.Model.id
+    assert_type(user.email, str)
+    assert_type(user.age, int | None)
+    assert_type(user.address, Address | None)
+    assert_type(user.tags, list[str])
+    assert_type(user.color, Color)
+    assert_type(user.mode, Literal["fast", "safe"])
+    assert_type(user.created_at, datetime)
+    assert_type(user.version, str)
+    assert_type(country.id, str)
+    assert_type(card.amount, Decimal)
+    assert_type(card.last4, str)
+    user.age = 37
+    user.age = None
+    user.tags = ["b"]
+    user.age = "37"  # type: ignore[assignment]
+    user.email = None  # type: ignore[assignment]
+    country.id = 1  # type: ignore[assignment]
+
+
+def paths() -> None:
+    assert_type(User.age, Attr[int | None])
+    assert_type(User.id, Attr[Any])
+    assert_type(Typed.id, Attr[ObjectId])
+    assert_type(Country.id, Attr[str])
+    assert_type(User.address, Attr[Address | None])
+    assert_type(Card.last4, Attr[str])
+    assert_type(Card.amount, Attr[Decimal])
+    assert_type(User.age.stored, str)
+    assert_type(User.age.name, str)
+    assert_type(User.age.model, type)
+    path: Path[int | None] = User.age
+    wrong: Attr[str] = User.age  # type: ignore[assignment]
+    del path, wrong
+
+
+def methods(user: User, document: dict[str, Any]) -> None:
+    assert_type(user.to_document(), dict[str, Any])
+    assert_type(user.to_dict(), dict[str, Any])
+    assert_type(User.from_document(document), User)
+    assert_type(Card.from_document(document), Card)
+    assert_type(user.copy(name="Grace"), User)
+    assert_type(user.validate(), None)
+    assert_type(bsonic.undeclared(user), dict[str, Any])
+    assert_type(Address(street="x").to_document(), dict[str, Any])
+
+
+class Hooks(bsonic.Model, collection="hooks"):
+    starts: Attr[datetime]
+    ends: Attr[datetime]
+
+    @bsonic.validator
+    def ordered(self) -> None:
+        if self.ends < self.starts:
+            raise ValueError("ends before starts")
+
+    @bsonic.upgrade
+    @classmethod
+    def from_v1(cls, document: dict[str, Any]) -> dict[str, Any]:
+        return document
+
+    @bsonic.before_save
+    async def stamp(self) -> None:
+        pass
+
+
+def hooks(instance: Hooks) -> None:
+    assert_type(instance.ordered(), None)
+    assert_type(Hooks.from_v1({}), dict[str, Any])
+
+
+class Money:
+    cents: int
+
+
+class MoneyCodec(bsonic.Codec[Money]):
+    def validate(self, value: object) -> Money:
+        if not isinstance(value, Money):
+            raise ValueError("expected Money")
+        return value
+
+
+class Invoice(bsonic.Model, collection="invoices"):
+    total: Attr[Money] = field(codec=MoneyCodec())
+
+
+def codecs(invoice: Invoice) -> None:
+    assert_type(invoice.total, Money)
+    assert_type(MoneyCodec().validate(1), Money)
+    assert_type(bsonic.UUIDCodec(legacy="java").decode(b""), uuid.UUID)
+    bsonic.UUIDCodec(legacy="ruby")  # type: ignore[arg-type]

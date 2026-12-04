@@ -1,0 +1,292 @@
+"""Stored documents and models: keys, undeclared keys, renames, upgrades, entities and the Rust plans."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+import bsonic
+from bsonic import Attr, DocumentDecodeError, FieldNotLoadedError, ObjectId, RawBatch, _core, field, undeclared
+
+
+class Address(bsonic.Document):
+    street: Attr[str]
+    city: Attr[str] = field(default="Oslo")
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str]
+    name: Attr[str] = field(stored_name="n", read_names=("full_name", "fullName"))
+    age: Attr[int | None] = field(default=None)
+    address: Attr[Address | None] = field(default=None)
+    tags: Attr[list[str]] = field(default_factory=list)
+    created_at: Attr[datetime] = bsonic.created_at()
+    version: Attr[str] = bsonic.version()
+
+
+class Strict(bsonic.Model, collection="strict", undeclared="forbid"):
+    name: Attr[str]
+
+
+def encode(document: dict[str, Any]) -> bytes:
+    return _core.encode(document)
+
+
+def test_documents_use_stored_names_with_the_id_first() -> None:
+    user = User(email="ada@example.com", name="Ada", address=Address(street="Main 1"))
+    document = user.to_document()
+    assert list(document) == ["_id", "email", "n", "age", "address", "tags"]
+    assert document["_id"] == user.id
+    assert document["address"] == {"street": "Main 1", "city": "Oslo"}
+
+
+def test_reads_fill_defaults_and_leave_automatic_fields_empty() -> None:
+    user = User.from_document({"_id": ObjectId(), "email": "a@b.c", "n": "Ada"})
+    assert user.age is None
+    assert user.tags == []
+    with pytest.raises(FieldNotLoadedError):
+        _ = user.created_at
+    stamped = User.from_document(
+        {
+            "_id": ObjectId(),
+            "email": "a@b.c",
+            "n": "Ada",
+            "created_at": datetime(2026, 1, 1, tzinfo=UTC),
+            "version": "v1",
+        }
+    )
+    assert stamped.created_at == datetime(2026, 1, 1, tzinfo=UTC)
+    assert stamped.version == "v1"
+
+
+def test_reads_report_missing_required_fields() -> None:
+    with pytest.raises(DocumentDecodeError) as caught:
+        User.from_document({"n": "Ada"})
+    assert [(error.path, error.message) for error in caught.value.errors] == [
+        ("id", "a required field is missing"),
+        ("email", "a required field is missing"),
+    ]
+    assert caught.value.id is None
+    with pytest.raises(DocumentDecodeError) as caught:
+        User.from_document({"_id": "custom", "n": "Ada"})
+    assert caught.value.id == "custom"
+    assert "custom" not in str(caught.value)
+
+
+def test_read_names_read_renamed_fields() -> None:
+    old = User.from_document({"_id": ObjectId(), "email": "a@b.c", "full_name": "Ada"})
+    assert old.name == "Ada"
+    older = User.from_document({"_id": ObjectId(), "email": "a@b.c", "fullName": "Ada"})
+    assert older.name == "Ada"
+    both = User.from_document({"_id": ObjectId(), "full_name": "Old", "email": "a@b.c", "n": "New"})
+    assert both.name == "New"  # the field's own key wins, wherever it is
+    first = User.from_document({"_id": ObjectId(), "n": "New", "email": "a@b.c", "full_name": "Old"})
+    assert first.name == "New"
+    assert old.to_document()["n"] == "Ada"
+
+
+def test_undeclared_keys_are_kept_and_written_back() -> None:
+    document = {"_id": ObjectId(), "email": "a@b.c", "n": "Ada", "legacy": {"x": [1, 2]}, "$odd": 1}
+    user = User.from_document(document)
+    assert undeclared(user) == {"legacy": {"x": [1, 2]}, "$odd": 1}
+    assert user.to_document() == {**document, "age": None, "address": None, "tags": []}
+    nested = User.from_document({**document, "address": {"street": "s", "zip": "123"}})
+    assert nested.address is not None
+    assert undeclared(nested.address) == {"zip": "123"}
+    assert nested.to_document()["address"] == {"street": "s", "city": "Oslo", "zip": "123"}
+    assert undeclared(User(email="a@b.c", name="A")) == {}
+    with pytest.raises(TypeError):
+        undeclared({"a": 1})  # type: ignore[arg-type]
+
+
+def test_forbidden_undeclared_keys_fail_reads() -> None:
+    with pytest.raises(DocumentDecodeError, match='the key "extra" that no field declares'):
+        Strict.from_document({"_id": ObjectId(), "name": "x", "extra": 1})
+
+
+def test_upgrades_run_for_documents_that_fail() -> None:
+    calls: list[dict[str, Any]] = []
+
+    class Versioned(bsonic.Model, collection="versioned"):
+        age: Attr[int]
+
+        @bsonic.upgrade
+        @classmethod
+        def from_text(cls, document: dict[str, Any]) -> dict[str, Any]:
+            calls.append(dict(document))
+            if isinstance(document.get("age"), str):
+                document["age"] = int(document["age"])
+            return document
+
+    assert Versioned.from_document({"_id": ObjectId(), "age": 3}).age == 3
+    assert calls == []  # the fast path
+    assert Versioned.from_document({"_id": ObjectId(), "age": "4"}).age == 4
+    assert len(calls) == 1
+    with pytest.raises(DocumentDecodeError, match="age: expected int, got BSON string"):
+        Versioned.from_document({"_id": ObjectId(), "age": "four"})
+
+
+def test_upgrade_marks_classmethods_only() -> None:
+    with pytest.raises(TypeError, match=r"Wrong\.plain: @bsonic\.upgrade marks a classmethod"):
+
+        class Wrong(bsonic.Model, collection="wrong"):
+            @bsonic.upgrade
+            def plain(self, document: dict[str, Any]) -> dict[str, Any]:
+                return document
+
+
+# ---- polymorphic models ----------------------------------------------------------------------
+
+
+class Payment(bsonic.Model, collection="payments", type_attribute="kind"):
+    amount: Attr[Decimal]
+
+
+class Card(Payment, entity="card"):
+    last4: Attr[str]
+
+
+class GoldCard(Card, entity="gold"):
+    perks: Attr[list[str]] = field(default_factory=list)
+
+
+class Invoice(Payment, entity="invoice"):
+    due: Attr[datetime]
+
+
+class Content(bsonic.Model, collection="content", abstract=True):
+    title: Attr[str]
+
+
+class Article(Content, entity="article"):
+    body: Attr[str] = field(default="")
+
+
+def test_reads_through_a_base_return_each_entity_class() -> None:
+    card = Card(amount=Decimal(5), last4="4242")
+    document = card.to_document()
+    assert document["kind"] == "card"
+    assert list(document)[:2] == ["_id", "kind"]
+    assert type(Payment.from_document(document)) is Card
+    gold = GoldCard(amount=Decimal(1), last4="0000", perks=["lounge"]).to_document()
+    assert type(Payment.from_document(gold)) is GoldCard
+    assert type(Card.from_document(gold)) is GoldCard
+    invoice = Invoice(amount=Decimal(9), due=datetime(2027, 1, 1, tzinfo=UTC))
+    assert Payment.from_document(invoice.to_document()) == invoice
+    assert undeclared(Payment.from_document(document)) == {}
+
+
+def test_unknown_entities_read_as_the_base() -> None:
+    document = {"_id": ObjectId(), "kind": "voucher", "amount": Decimal(2), "code": "X"}
+    payment = Payment.from_document(document)
+    assert type(payment) is Payment
+    assert undeclared(payment) == {"kind": "voucher", "code": "X"}  # kept, and written back
+    assert payment.to_document() == document
+    with pytest.raises(DocumentDecodeError, match='Content is abstract, and the document\'s "_type" names no class'):
+        Content.from_document({"_id": ObjectId(), "_type": "video", "title": "x"})
+    assert type(Content.from_document(Article(title="t").to_document())) is Article
+
+
+def test_models_without_entities_keep_a_type_key() -> None:
+    document = {"_id": ObjectId(), "email": "a@b.c", "n": "A", "_type": "user"}
+    assert undeclared(User.from_document(document)) == {"_type": "user"}
+
+
+def test_the_type_attribute_cannot_be_a_field() -> None:
+    with pytest.raises(TypeError, match="the type attribute 'kind' is also the stored name of kind"):
+
+        class Shape(bsonic.Model, collection="shapes", type_attribute="kind"):
+            kind: Attr[str]
+
+    with pytest.raises(TypeError, match="type_attribute= is declared where the collection is"):
+
+        class Sub(Payment, type_attribute="type"):
+            pass
+
+
+# ---- the plans, as the repositories use them -------------------------------------------------
+
+
+def test_partial_reads_leave_fields_empty() -> None:
+    plan = User.__bsonic_plan__
+    user = _core.decode_model(plan, encode({"_id": ObjectId(), "email": "a@b.c"}), partial=True)
+    assert user.email == "a@b.c"
+    with pytest.raises(FieldNotLoadedError, match=r"User\.name was not read: a projection left it out"):
+        _ = user.name
+    assert "name" not in user.to_dict()
+    assert "n" not in user.to_document()
+    with pytest.raises(ValueError, match="holds only the fields a projection read"):
+        user.copy()
+
+
+def test_reads_keep_the_raw_document_and_bind_slots() -> None:
+    plan = User.__bsonic_plan__
+    data = encode({"_id": ObjectId(), "email": "a@b.c", "n": "A"})
+    user = _core.decode_model(plan, data, bind=[("_bsonic_repo", "repository")])
+    assert object.__getattribute__(user, "_bsonic_raw") == data
+    assert object.__getattribute__(user, "_bsonic_repo") == "repository"
+    bare = _core.decode_model(plan, data, keep_raw=False)
+    with pytest.raises(AttributeError):
+        object.__getattribute__(bare, "_bsonic_raw")
+
+
+def test_a_read_can_refill_an_instance() -> None:
+    plan = User.__bsonic_plan__
+    user = User.from_document({"_id": ObjectId(), "email": "a@b.c", "n": "A", "extra": 1})
+    data = encode({"_id": user.id, "email": "new@b.c", "n": "B"})
+    same = _core.decode_model(plan, data, target=user)
+    assert same is user
+    assert user.email == "new@b.c"
+    assert undeclared(user) == {}
+
+
+def test_batches_decode_with_their_errors_collected() -> None:
+    plan = User.__bsonic_plan__
+    good = encode({"_id": ObjectId(), "email": "a@b.c", "n": "A"})
+    bad = encode({"_id": ObjectId(), "email": 5, "n": "A"})
+    batch = RawBatch.from_documents([good, bad, good])
+    errors: list[tuple[int, BaseException]] = []
+    users = _core.decode_models(plan, batch, errors=errors)
+    assert len(users) == 2
+    assert [position for position, _ in errors] == [1]
+    assert isinstance(errors[0][1], DocumentDecodeError)
+    with pytest.raises(DocumentDecodeError):
+        _core.decode_models(plan, batch)
+
+
+def test_field_values_encode_as_the_field_stores_them() -> None:
+    plan = User.__bsonic_plan__
+    assert _core.encode_field_value(plan, "tags", ["a"]).decode() == {"v": ["a"]}
+    with pytest.raises(bsonic.InvalidDocumentError, match=r"User.tags\[0\]: expected str"):
+        _core.encode_field_value(plan, "tags", [1])
+    with pytest.raises(ValueError, match='User has no field "nope"'):
+        _core.encode_field_value(plan, "nope", 1)
+
+
+def test_raw_documents_are_written_as_they_are() -> None:
+    raw = _core.RawDocument(encode({"$set": {"a": 1}}))
+    assert raw.decode() == {"$set": {"a": 1}}
+    assert raw.nbytes == len(bytes(raw))
+    assert _core.decode(_core.encode({"update": raw})) == {"update": {"$set": {"a": 1}}}
+
+
+def diff(new: dict[str, Any], old: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    set_doc, unset_doc = _core.diff_documents(_core.RawDocument(encode(new)), encode(old))
+    return (set_doc.decode() if set_doc else None, unset_doc.decode() if unset_doc else None)
+
+
+def test_diffs_set_changed_paths_and_unset_removed_keys() -> None:
+    old = {"_id": 1, "a": 1, "b": {"c": 1, "d": [1, 2]}, "gone": True}
+    assert diff(old, old) == (None, None)
+    assert diff({"_id": 1, "a": 2, "b": {"c": 1, "d": [1, 2]}}, old) == ({"a": 2}, {"gone": ""})
+    assert diff({"_id": 1, "a": 1, "b": {"c": 2, "d": [1, 2]}, "gone": True}, old) == ({"b.c": 2}, None)
+    assert diff({"_id": 1, "a": 1, "b": {"c": 1, "d": [1, 3]}, "gone": True}, old) == ({"b.d": [1, 3]}, None)
+    assert diff({"_id": 1, "a": 1, "b": {"c": 1}, "gone": True}, old) == ({"b": {"c": 1}}, None)
+    assert diff({"_id": 1, "a": 1, "b": {"c": 1, "d": [1, 2]}, "gone": True, "new": 0}, old) == ({"new": 0}, None)
+    with pytest.raises(ValueError, match="the id cannot change once stored"):
+        diff({"_id": 2, "a": 1}, {"_id": 1, "a": 1})
+    with pytest.raises(ValueError, match="not a BSON document"):
+        RawBatch.from_documents([b"nope"])

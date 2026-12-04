@@ -223,6 +223,12 @@ class DailyStat(bsonic.Model, collection="daily_stats"):
     views: Attr[int] = field(default=0)
 ```
 
+- Type checkers see the inherited id as `Attr[Any]`: an override of `Attr[ObjectId]` by
+  `Attr[str]` is refused by mypy and pyrefly, and `Any` is the only declaration whose override
+  pyright, mypy and pyrefly all accept (unions with `Attr[Any]`, protocols and a generic
+  `Model[IdT = ObjectId]` each fail one of them; the generic one also makes mypy refuse
+  `User.id`). A model that wants its ObjectId typed redeclares it
+  ([ADR 0010](../adr/0010-models-in-slots-built-by-rust-plans.md)).
 - The Python name is always `id`. Pydantic treats names with a leading underscore as private,
   and API clients expect `id`. With one name in every model, `User.get(client, id)` and
   `user.id` read the same everywhere.
@@ -1385,7 +1391,7 @@ async for change in client.model(Order).watch(
 
 - Change streams need a replica set or a sharded cluster ([change streams][change-streams]). On a
   standalone server, `watch()` raises `UnsupportedTopologyError`. The model layer builds on the
-  low-level `ChangeStream` (`collection.watch()`, [ADR 0010](../adr/0010-change-streams.md)),
+  low-level `ChangeStream` (`collection.watch()`, [ADR 0011](../adr/0011-change-streams.md)),
   which hands out MongoDB's events as dicts, ends after an invalidation event, and resumes by
   itself after resumable errors.
 - `Change[M]` has `operation_type`, `id` (from `documentKey`, typed as the model's id), `key`
