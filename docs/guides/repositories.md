@@ -41,6 +41,7 @@ adults = await users.find(User.age >= 18).sort(User.name).limit(50).all()
 | `instance.create(client)` | Inserts an instance built elsewhere and binds it |
 | `client.model(User).with_options(read_preference=..., ...)` | The repository with other settings for its collection |
 | `class UserRepository(bsonic.Repository[User])` | A repository of your own, for the queries of an aggregate: `UserRepository(client)` |
+| `session.model(User)`, `User.get(session, id)` | The repository of `User` in a session, and in its transaction: a session goes wherever a client goes ([transactions of a function](transactions-and-sessions.md#transactions-of-a-function)) |
 
 A model's collection is in the database its class names (`database="..."`), else in the client's
 default database: `Client(default_database="app")`, or the connection string's
@@ -356,7 +357,8 @@ refused document too, for a quarter of the client's CPU.
   `VersionConflictError`, `DocumentNotFoundError`, ...), the writes an ordered batch did not send
   (`.unsent`, safe to send again), and what was written (`.result`). The writes that succeeded
   bound their instances and ran their `after_*` hooks. Writes that must all happen or none belong
-  in a [transaction](transactions-and-sessions.md).
+  in a transaction: `async with client.transaction() as tx:` takes the same writes
+  ([transactions of models](transactions-and-sessions.md#transactions-of-models)).
 - **Prepared before anything is sent.** The hooks before the writes, the model validators and the
   encodings run in the batch's order as it is sent; one that raises stops the batch with its error,
   which notes the write's place in the batch, and nothing is sent.
@@ -404,6 +406,8 @@ user.is_loaded  # whether a repository read or wrote it
 
 Instances that no repository read or wrote (new ones, `from_document()`, `copy()`, unpickled
 ones) are not bound: their methods raise `RuntimeError` before any I/O, naming the call to use.
+An instance that a session's repository read or wrote writes itself in that session (and its
+transaction) until the session ends, and through the client's repository of its model afterwards.
 
 ## Hooks
 

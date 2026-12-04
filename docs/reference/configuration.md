@@ -275,6 +275,20 @@ retrying as MongoDB's drivers do. `Session.run_transaction` takes the same param
 | `write_concern` | `None` (the client's, else the server's: `"majority"`) | A `WriteConcern` for the commit; `w=0` is refused |
 | `max_commit_time` | `None` | The server's time limit for each commit (seconds or a `timedelta`) |
 
+## `Client.transaction(...)`
+
+A transaction of model writes: `tx.create`, `tx.put`, `tx.save`, `tx.update`, `tx.delete` and
+`tx.check` register writes, which are sent in one transaction when the `async with` block ends
+(or by `await tx.commit()`), and sent again when MongoDB aborts it. See [transactions of
+models](../guides/transactions-and-sessions.md#transactions-of-models).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `timeout` | `120` | Seconds (or a `timedelta`) during which conflicts are retried and unknown commits committed again; then `TransactionConflictError` or `WriteOutcomeUnknownError` |
+| `read_concern` | `"snapshot"` | What the transaction's reads see: `"snapshot"`, `"majority"` or `"local"` |
+| `write_concern` | `None` (the client's, else the server's: `"majority"`) | A `WriteConcern` for the commit; `w=0` is refused |
+| `max_commit_time` | `None` | The server's time limit for each commit (seconds or a `timedelta`) |
+
 ## `Collection.watch(...)`
 
 A change stream of the collection: a `ChangeStream` of change events (dicts).

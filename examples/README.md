@@ -22,5 +22,5 @@ needs no server.
 | [observability.py](observability.py) | Event hooks, logging configuration, slow operations, the client's metrics, a request's usage records (`collect()`), middleware that refuses an operation and audits writes, OpenTelemetry spans and metrics |
 | [read_preference_and_concerns.py](read_preference_and_concerns.py) | Settings on a database, a collection and a call; reading your own writes from secondaries in a causally consistent session |
 | [change_streams.py](change_streams.py) | A model's changes as they happen (`client.model(Order).watch()`): typed changes with the order before and after (`change_stream_images=True`), an update's fields, a resume token stored as text and resumed from; a collection's change events with `update_lookup` |
-| [transactions.py](transactions.py) | A transfer in a transaction with `run_transaction`, an abort by exception, a causally consistent session |
+| [transactions.py](transactions.py) | Transfers between accounts: writes registered in `client.transaction()` with a check, a cancelled transaction, and a function of a session in `run_transaction` that reads models and aborts by exception |
 | [testing.py](testing.py) | The in-memory MongoDB of `bsonic.testing` (no server): a unique index's refusal, faults the client retries, a lost answer, expired documents purged, `collect()` |

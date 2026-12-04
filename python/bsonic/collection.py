@@ -337,7 +337,7 @@ class Collection:
     ``"snapshot"``.
     """
 
-    __slots__ = ("_client", "_concerns", "_core_view", "_database", "_model", "_name")
+    __slots__ = ("_client", "_concerns", "_core_view", "_database", "_model", "_name", "_session")
 
     def __init__(self, database: Database, name: str) -> None:
         self._database = database
@@ -348,6 +348,17 @@ class Collection:
         # The model class whose documents the collection holds, when a repository uses it: its
         # operations name it to middleware, spans (``bsonic.model``) and usage records.
         self._model: type | None = None
+        # The session its operations run in when they are given none: a session's repositories
+        # (``session.model(User)``) read and write through such a collection.
+        self._session: Session | None = None
+
+    def _in_session(self, session: Session | None) -> Collection:
+        """This collection, its operations run in ``session`` unless they are given one."""
+        collection = Collection(self._database, self._name)
+        collection._concerns = self._concerns
+        collection._model = self._model
+        collection._session = session
+        return collection
 
     async def _core(self) -> CoreClient:
         """The core client of the collection's operations (with its settings)."""
@@ -395,6 +406,7 @@ class Collection:
         collection = Collection(self._database, self._name)
         collection._concerns = self._concerns.replaced(read_preference, read_concern, write_concern)
         collection._model = self._model
+        collection._session = self._session
         return collection
 
     @property
@@ -468,6 +480,7 @@ class Collection:
             DuplicateKeyError: A unique index (``_id``'s included) has the document's key already.
             InvalidDocumentError: A value BSON cannot store.
         """
+        session = self._session if session is None else session
         client = self._client
         if write_concern is None:
             core = self._core_view or await self._core()
@@ -507,6 +520,7 @@ class Collection:
             BulkWriteError: Documents were refused: ``.write_errors`` says which and why
                 (``.index``), ``.inserted`` the positions of the documents inserted.
         """
+        session = self._session if session is None else session
         client = self._client
         if write_concern is None:
             core = self._core_view or await self._core()
@@ -558,6 +572,7 @@ class Collection:
             ValidationError: ``update`` is not made of update operators (to replace a whole
                 document, use :meth:`replace_one`).
         """
+        session = self._session if session is None else session
         return await self._update(
             filter, update, False, upsert, array_filters, hint, collation, comment, session, write_concern
         )
@@ -576,6 +591,7 @@ class Collection:
         write_concern: WriteConcern | None = None,
     ) -> UpdateResult:
         """Updates every document the filter matches (``{}`` for all); see :meth:`update_one`."""
+        session = self._session if session is None else session
         return await self._update(
             filter, update, True, upsert, array_filters, hint, collation, comment, session, write_concern
         )
@@ -593,6 +609,7 @@ class Collection:
         session: Session | None,
         write_concern: WriteConcern | None,
     ) -> UpdateResult:
+        session = self._session if session is None else session
         client = self._client
         if write_concern is None:
             core = self._core_view or await self._core()
@@ -648,6 +665,7 @@ class Collection:
         Raises:
             ValidationError: ``replacement`` contains update operators (use :meth:`update_one`).
         """
+        session = self._session if session is None else session
         client = self._client
         if write_concern is None:
             core = self._core_view or await self._core()
@@ -687,6 +705,7 @@ class Collection:
 
         ``write_concern``: how the delete is acknowledged (default: the collection's).
         """
+        session = self._session if session is None else session
         return await self._delete(filter, False, hint, collation, comment, session, write_concern)
 
     async def delete_many(
@@ -703,6 +722,7 @@ class Collection:
 
         ``write_concern``: how the delete is acknowledged (default: the collection's).
         """
+        session = self._session if session is None else session
         return await self._delete(filter, True, hint, collation, comment, session, write_concern)
 
     async def _delete(
@@ -715,6 +735,7 @@ class Collection:
         session: Session | None,
         write_concern: WriteConcern | None,
     ) -> DeleteResult:
+        session = self._session if session is None else session
         client = self._client
         if write_concern is None:
             core = self._core_view or await self._core()
@@ -760,6 +781,7 @@ class Collection:
 
         Arguments are those of :meth:`find`.
         """
+        session = self._session if session is None else session
         client = self._client
         if read_preference is None and read_concern is None:
             core = self._core_view or await self._core()
@@ -800,6 +822,7 @@ class Collection:
         read_preference: ReadPreference | ReadPreferenceMode | None = None,
     ) -> bytes | None:
         """The first document the filter matches, as its bytes (for the model layer; arguments checked)."""
+        session = self._session if session is None else session
         client = self._client
         if read_preference is None:
             core = self._core_view or await self._core()
@@ -881,6 +904,7 @@ class Collection:
         Raises:
             ValidationError: ``update`` is not made of update operators.
         """
+        session = self._session if session is None else session
         return await self._find_and_modify(
             "find_one_and_update",
             filter,
@@ -923,6 +947,7 @@ class Collection:
             ValidationError: ``replacement`` has update operators (``$set``): use
                 :meth:`find_one_and_update`.
         """
+        session = self._session if session is None else session
         return await self._find_and_modify(
             "find_one_and_replace",
             filter,
@@ -959,6 +984,7 @@ class Collection:
         Returns:
             The deleted document, or ``None`` when none matched.
         """
+        session = self._session if session is None else session
         return await self._find_and_modify(
             "find_one_and_delete",
             filter,
@@ -991,6 +1017,7 @@ class Collection:
         session: Session | None = None,
         write_concern: WriteConcern | None = None,
     ) -> Document | None:
+        session = self._session if session is None else session
         client = self._client
         if write_concern is None:
             core = self._core_view or await self._core()
@@ -1034,6 +1061,7 @@ class Collection:
         ``answered`` gets the core's answer as it comes, before middleware does (see
         ``Client._bulk_write``). See ``CoreClient.bulk_write``: it raises only when nothing was sent.
         """
+        session = self._session if session is None else session
         client = self._client
         core = self._core_view or await self._core()
         native = await _native(client, session)
@@ -1059,6 +1087,7 @@ class Collection:
         session: Session | None = None,
     ) -> bytes | None:
         """:meth:`_find_and_modify`, returning the document's bytes (for the model layer)."""
+        session = self._session if session is None else session
         client = self._client
         core = self._core_view or await self._core()
         native = await _native(client, session)
@@ -1137,6 +1166,7 @@ class Collection:
             TypeError: An argument of the wrong type.
             ValueError: A negative ``skip`` or ``limit``, or another value out of range.
         """
+        session = self._session if session is None else session
         client = self._client
         database = self._database.name
         name = self._name
@@ -1209,6 +1239,7 @@ class Collection:
             TypeError: An argument of the wrong type.
             ValueError: A negative ``skip`` or ``limit``, or another value out of range.
         """
+        session = self._session if session is None else session
         client = self._client
         database = self._database.name
         name = self._name
@@ -1264,6 +1295,7 @@ class Collection:
                 transaction, which has its own, and only ``"snapshot"`` in a snapshot session, which
                 reads with it whatever the collection's.
         """
+        session = self._session if session is None else session
         client = self._client
         if read_preference is None and read_concern is None:
             core = self._core_view or await self._core()
@@ -1334,6 +1366,7 @@ class Collection:
         Raises:
             TypeError: ``pipeline`` is not a list of stages.
         """
+        session = self._session if session is None else session
         client = self._client
         database = self._database.name
         name = self._name
@@ -1398,6 +1431,7 @@ class Collection:
         Raises:
             TypeError: ``pipeline`` is not a list of stages.
         """
+        session = self._session if session is None else session
         client = self._client
         database = self._database.name
         name = self._name

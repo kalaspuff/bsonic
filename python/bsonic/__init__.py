@@ -56,6 +56,7 @@ from bsonic import results as results
 from bsonic import session as session
 from bsonic import telemetry as telemetry
 from bsonic import testing as testing
+from bsonic import transactions as transactions
 from bsonic import types as types
 from bsonic._core import __version__ as __version__
 from bsonic.aggregation import (
@@ -114,6 +115,7 @@ from bsonic.errors import (
     BatchWriteError,
     BsonicError,
     BulkWriteError,
+    CancellationReason,
     ChangeDecodeError,
     ChangeStreamInvalidatedError,
     CommandError,
@@ -134,6 +136,7 @@ from bsonic.errors import (
     ServerError,
     ServerSelectionError,
     ShutdownError,
+    TransactionCanceledError,
     TransactionConflictError,
     UniqueConstraintError,
     UnsupportedFeatureError,
@@ -194,6 +197,7 @@ from bsonic.results import (
 )
 from bsonic.session import Session, TransactionReadConcern
 from bsonic.telemetry import Collector, Telemetry, collect
+from bsonic.transactions import Transaction
 from bsonic.types import Binary, Code, Int64, JsonValue, MaxKey, MinKey, ObjectId, Regex, Timestamp
 
 if TYPE_CHECKING:
@@ -214,6 +218,7 @@ __all__ = [
     "BsonicError",
     "BulkWriteError",
     "CallNext",
+    "CancellationReason",
     "Change",
     "ChangeDecodeError",
     "ChangeStream",
@@ -304,6 +309,8 @@ __all__ = [
     "StoredName",
     "Telemetry",
     "Timestamp",
+    "Transaction",
+    "TransactionCanceledError",
     "TransactionConflictError",
     "TransactionReadConcern",
     "UUIDCodec",

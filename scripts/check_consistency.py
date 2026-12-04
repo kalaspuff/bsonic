@@ -58,6 +58,7 @@ CONFIGURATION: dict[str, Any] = {
     ),
     "`Client.start_session(...)`": bsonic.Client.start_session,
     "`Client.run_transaction(...)`": bsonic.Client.run_transaction,
+    "`Client.transaction(...)`": bsonic.Client.transaction,
     "`Collection.watch(...)`": bsonic.Collection.watch,
     "`Repository.watch(...)`": bsonic.Repository.watch,
     "`bsonic.testing.MemoryStore(...)`": bsonic.testing.MemoryStore,

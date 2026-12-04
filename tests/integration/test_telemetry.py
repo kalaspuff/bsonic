@@ -572,3 +572,27 @@ async def test_a_model_operation_span_costs_nothing_without_tracing(client: bson
     with client._model_span(Gadget, "save"):
         pass
     assert client._recorder.start_internal("x") is None
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_a_transaction_of_models_is_the_parent_of_its_attempts(
+    mongodb_uri: str, app_name: str, database: bsonic.Database, telemetry: Telemetry
+) -> None:
+    async with bsonic.Client(
+        mongodb_uri, app_name=app_name, default_database=database.name, telemetry=telemetry.settings
+    ) as client:
+        gadgets = client.model(Gadget)
+        lamp = await gadgets.create(Gadget(name="lamp"))
+        async with client.transaction() as tx:
+            tx.update(lamp, Gadget.name.set("desk lamp"))
+            tx.create(Gadget(name="chair"))
+    spans = telemetry.spans()
+
+    def children(name: str) -> list[str]:
+        (parent,) = [span for span in spans if span.name == name]
+        return [span.name for span in spans if span.parent is not None and span.parent.span_id == span_id(parent)]
+
+    assert children("Gadget.transact") == ["run_transaction"]
+    assert children("run_transaction") == ["transaction"]
+    # The writes in one operation (on 8.0 one command), and the updated instance read back.
+    assert children("transaction") == ["bulkWrite gadgets", "find gadgets", "commitTransaction"]

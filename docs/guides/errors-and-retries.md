@@ -110,7 +110,10 @@ transaction after `TransientTransactionError` (a write conflict, a failover; not
 applied), and only the commit after `UnknownTransactionCommitResult`. When it gives up, it
 raises `TransactionConflictError` (nothing was applied; `.retryable`) or
 `WriteOutcomeUnknownError` (the transaction may have been applied; check before running it
-again). See [transactions and sessions](transactions-and-sessions.md#retries).
+again). See [transactions and sessions](transactions-and-sessions.md#retries-of-a-function).
+`client.transaction()` retries the same way, sending its registered writes again; a write of it
+that fails raises `TransactionCanceledError`, whose `.errors` are the errors the same writes of
+one document raise ([transactions of models](transactions-and-sessions.md#when-a-write-fails)).
 
 ## Errors as values
 

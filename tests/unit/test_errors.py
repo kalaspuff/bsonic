@@ -14,7 +14,7 @@ from bsonic import errors
 def test_every_error_derives_from_the_base_class() -> None:
     for name in errors.__all__:
         error_class = getattr(errors, name)
-        if name in ("FieldError", "BatchWrite", "FailedWrite"):  # what errors list: problems, writes
+        if name in ("FieldError", "BatchWrite", "FailedWrite", "CancellationReason"):  # what errors list
             assert getattr(bsonic, name) is error_class
             continue
         assert issubclass(error_class, bsonic.BsonicError), name

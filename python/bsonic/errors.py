@@ -31,6 +31,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     │   │   ├── DuplicateKeyError   (.index_name, .key_pattern, .key_value)
     │   │   └── BulkWriteError      (.write_errors, .write_concern_error, .inserted)
     │   ├── WriteConcernError       applied, but not acknowledged as the write concern asks
+    │   ├── TransactionCanceledError a write of client.transaction() failed (.cancellation_reasons, .errors)
     │   └── TransactionConflictError MongoDB aborted a transaction on every attempt (retryable)
     ├── NetworkError                the connection failed
     │   └── ServerSelectionError    no suitable server within server_selection_timeout
@@ -92,6 +93,7 @@ __all__ = [
     "BatchWriteError",
     "BsonicError",
     "BulkWriteError",
+    "CancellationReason",
     "ChangeDecodeError",
     "ChangeStreamInvalidatedError",
     "CommandError",
@@ -112,6 +114,7 @@ __all__ = [
     "ServerError",
     "ServerSelectionError",
     "ShutdownError",
+    "TransactionCanceledError",
     "TransactionConflictError",
     "UniqueConstraintError",
     "UnsupportedFeatureError",
@@ -432,3 +435,63 @@ class BatchWriteError(BsonicError):
         self.unsent = tuple(unsent)
         self.result = result if result is not None else BatchWriteResult()
         self.write_concern_error = write_concern_error
+
+
+#: What a write of a cancelled transaction did, as :class:`CancellationReason` says: ``"None"``
+#: (it did not fail; it was undone with the rest), ``"NotSent"`` (it came after the write that
+#: failed), ``"ConditionalCheckFailed"`` (its document did not meet its condition or version, or
+#: was gone), ``"DuplicateKey"`` (a unique index refused it), or the code name of MongoDB's error.
+type CancellationCode = str
+
+
+@dataclass(frozen=True, slots=True)
+class CancellationReason:
+    """Why a write of a cancelled transaction (``client.transaction()``) failed, or that it did not.
+
+    Attributes:
+        index: The write's position in the transaction (in the order it was registered).
+        operation: What the write was: ``"update Account"``, ``"check Account"``, ...
+        code: ``"None"`` (it did not fail), ``"NotSent"`` (it came after the one that failed),
+            ``"ConditionalCheckFailed"``, ``"DuplicateKey"``, or the code name of MongoDB's
+            error.
+        error: The error the same write of one document would raise
+            (:class:`VersionConflictError`, :class:`UniqueConstraintError`,
+            :class:`DocumentNotFoundError`, ...), or ``None`` when it did not fail.
+        target: The instance written, or the id of a write by id (left out of ``repr()``).
+    """
+
+    index: int
+    operation: str
+    code: CancellationCode
+    error: BsonicError | None = None
+    target: Any = field(default=None, repr=False, compare=False)
+
+    @property
+    def failed(self) -> bool:
+        """Whether this write failed (and cancelled the transaction)."""
+        return self.code not in ("None", "NotSent")
+
+
+class TransactionCanceledError(ServerError):
+    """A write of a transaction (``client.transaction()``) failed: the transaction was aborted.
+
+    Nothing was applied. A write's condition or version did not hold, its document was gone, or
+    MongoDB refused it (a unique index). ``.cancellation_reasons`` has one entry per write, and
+    ``.errors`` the error of each that failed, as the same write of one document raises it.
+
+    Attributes:
+        cancellation_reasons: A :class:`CancellationReason` for each write of the transaction.
+        errors: The errors of the writes that failed (:class:`VersionConflictError`, ...).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cancellation_reasons: Sequence[CancellationReason] = (),
+        errors: Sequence[BsonicError] = (),
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.cancellation_reasons = tuple(cancellation_reasons)
+        self.errors = tuple(errors)
