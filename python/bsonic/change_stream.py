@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, override
 
 from bsonic._core import RawBatch
 from bsonic._utils import count, seconds
+from bsonic.concerns import NONE, Concerns, scoped_core
 from bsonic.types import Timestamp
 
 if TYPE_CHECKING:
@@ -402,11 +403,15 @@ def change_stream(
     collection: str | None,
     pipeline: list[Mapping[str, Any]],
     options: dict[str, Any],
+    concerns: Concerns = NONE,
 ) -> ChangeStream:
-    """A :class:`ChangeStream` of ``database.collection`` (the database's, or the deployment's, with ``None``)."""
+    """A :class:`ChangeStream` of ``database.collection`` (the database's, or the deployment's, with ``None``).
+
+    It reads with the read preference and read concern of ``concerns``, else the client's.
+    """
 
     async def open_stream() -> CoreChangeStream[list[Document]]:
-        core = client._core_client or await client._core()
+        core = await scoped_core(client, concerns)
         return await client._run(core.watch(database, collection, pipeline, raw=False, **options))
 
     return ChangeStream(client, open_stream)
@@ -418,11 +423,12 @@ def raw_batch_change_stream(
     collection: str | None,
     pipeline: list[Mapping[str, Any]],
     options: dict[str, Any],
+    concerns: Concerns = NONE,
 ) -> RawBatchChangeStream:
     """A :class:`RawBatchChangeStream` of ``database.collection`` (or the database's, or the deployment's)."""
 
     async def open_stream() -> CoreChangeStream[RawBatch]:
-        core = client._core_client or await client._core()
+        core = await scoped_core(client, concerns)
         return await client._run(core.watch(database, collection, pipeline, raw=True, **options))
 
     return RawBatchChangeStream(client, open_stream)

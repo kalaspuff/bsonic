@@ -17,7 +17,7 @@ use crate::backend::{
     ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest,
     WatchTarget,
 };
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, Concerns};
 use crate::error::{Error, ErrorKind, Result, UNKNOWN_TRANSACTION_COMMIT_RESULT};
 use crate::events::{Event, EventBus, EventKind};
 use crate::metrics::{Metrics, Operation};
@@ -30,6 +30,8 @@ const DEFAULT_MAX_AWAIT_TIME: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 struct Inner {
     backend: Arc<dyn Backend>,
+    /// The client's read concern level (`ClientConfig::read_concern`).
+    read_concern: Option<Arc<str>>,
     events: Arc<EventBus>,
     metrics: Metrics,
     timeout: Option<Duration>,
@@ -40,9 +42,19 @@ struct Inner {
 }
 
 /// A client of one deployment. Cheap to clone: clones share the connections.
+///
+/// [`Client::with_concerns`] gives a client whose operations have another read preference, read
+/// concern or write concern, and shares everything else (connections, sessions, events, metrics,
+/// shutdown) with this one.
 #[derive(Clone, Debug)]
 pub struct Client {
     inner: Arc<Inner>,
+    /// The backend of the operations: the client's, or one with other concerns.
+    backend: Arc<dyn Backend>,
+    /// The read concern level of the operations (`None`: the server's default).
+    read_concern: Option<Arc<str>>,
+    /// The concerns this view gives ([`Client::with_concerns`]; `None`: the client's).
+    concerns: Option<Arc<Concerns>>,
 }
 
 /// A session of a [`Client`] ([`Client::start_session`]): the operations given it see each
@@ -214,9 +226,14 @@ impl Client {
 
     /// A client of `backend`, whose events go to `events`.
     pub fn with_backend(config: &ClientConfig, backend: Arc<dyn Backend>, events: Arc<EventBus>) -> Self {
+        let read_concern: Option<Arc<str>> = config.read_concern.as_deref().map(Arc::from);
         Self {
+            backend: Arc::clone(&backend),
+            read_concern: read_concern.clone(),
+            concerns: None,
             inner: Arc::new(Inner {
                 backend,
+                read_concern,
                 events,
                 metrics: Metrics::default(),
                 timeout: config.timeout(),
@@ -225,6 +242,22 @@ impl Client {
                 server_version: OnceCell::new(),
             }),
         }
+    }
+
+    /// This client for operations with another read preference, read concern or write concern:
+    /// those `concerns` gives replace the client's (not those of this one, when it has some
+    /// already). Operations in a transaction use the transaction's instead, and reads in a
+    /// snapshot session read concern `"snapshot"`. Checked here, before anything is sent
+    /// ([`ErrorKind::InvalidArgument`]).
+    pub fn with_concerns(&self, concerns: &Concerns) -> Result<Self> {
+        concerns.validate()?;
+        let base = &self.inner.backend;
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            backend: base.with_concerns(concerns)?.unwrap_or_else(|| Arc::clone(base)),
+            read_concern: concerns.read_concern.as_deref().map(Arc::from).or_else(|| self.inner.read_concern.clone()),
+            concerns: Some(Arc::new(concerns.clone())),
+        })
     }
 
     /// The name of the backend (`"mongodb"`).
@@ -363,6 +396,40 @@ impl Client {
         self.lock(session).await
     }
 
+    /// The session's turn for a read ([`Self::lock`]), and the backend to read with when it is
+    /// not this client's: a snapshot session reads with read concern `"snapshot"`, whatever the
+    /// level of the client (its connection string's too) or of this view, as MongoDB's drivers
+    /// read; the driver would keep another level, and not read a snapshot. Refuses the read
+    /// concerns a causally consistent session cannot read with, which MongoDB refuses with its
+    /// `afterClusterTime` (code 72).
+    async fn lock_for_read<'s>(
+        &self,
+        session: Option<&'s Session>,
+    ) -> Result<(Option<Turn<'s>>, Option<Arc<dyn Backend>>)> {
+        let mut snapshot = None;
+        if let Some(session) = session
+            && !session.in_transaction()
+        {
+            let options = &session.inner.options;
+            let level = self.read_concern.as_deref();
+            if options.snapshot == Some(true) {
+                if level != Some("snapshot") {
+                    let mut concerns = self.concerns.as_deref().cloned().unwrap_or_default();
+                    concerns.read_concern = Some("snapshot".to_owned());
+                    snapshot = self.inner.backend.with_concerns(&concerns)?;
+                }
+            } else if options.causal_consistency != Some(false)
+                && let Some(level @ ("available" | "linearizable")) = level
+            {
+                return Err(Error::invalid_argument(format!(
+                    "a causally consistent session reads with read concern \"local\", \"majority\" or \"snapshot\", \
+                     not {level:?}: choose one of those, or start the session with causal_consistency=False"
+                )));
+            }
+        }
+        Ok((self.lock(session).await?, snapshot))
+    }
+
     /// The session's turn ([`Session::turn`]). Refuses a session of another client.
     async fn lock<'s>(&self, session: Option<&'s Session>) -> Result<Option<Turn<'s>>> {
         let Some(session) = session else { return Ok(None) };
@@ -475,24 +542,24 @@ impl Client {
         }
         self.call(Operation::Command, None, async {
             let mut turn = self.lock(session).await?;
-            self.inner.backend.command(database, command, port(&mut turn)).await
+            self.backend.command(database, command, port(&mut turn)).await
         })
         .await
     }
 
     /// The names of the databases.
     pub async fn list_database_names(&self) -> Result<Vec<String>> {
-        self.call(Operation::ListDatabaseNames, None, self.inner.backend.list_database_names()).await
+        self.call(Operation::ListDatabaseNames, None, self.backend.list_database_names()).await
     }
 
     /// Drops a database.
     pub async fn drop_database(&self, database: &str) -> Result<()> {
-        self.call(Operation::DropDatabase, None, self.inner.backend.drop_database(database)).await
+        self.call(Operation::DropDatabase, None, self.backend.drop_database(database)).await
     }
 
     /// The names of the collections of a database.
     pub async fn list_collection_names(&self, database: &str) -> Result<Vec<String>> {
-        self.call(Operation::ListCollectionNames, None, self.inner.backend.list_collection_names(database)).await
+        self.call(Operation::ListCollectionNames, None, self.backend.list_collection_names(database)).await
     }
 
     /// Inserts a document and returns its `_id` (a new ObjectId, put first, when it has none).
@@ -505,7 +572,7 @@ impl Client {
         let (document, id) = with_id(document).map_err(|error| error.with_operation("insert_one"))?;
         self.call(Operation::InsertOne, Some(namespace), async {
             let mut turn = self.lock_for_write(session).await?;
-            self.inner.backend.insert_one(namespace, document, port(&mut turn)).await
+            self.backend.insert_one(namespace, document, port(&mut turn)).await
         })
         .await?;
         Ok(id)
@@ -535,7 +602,7 @@ impl Client {
             .unzip();
         let inserting = async {
             let mut turn = self.lock_for_write(session).await?;
-            self.inner.backend.insert_many(namespace, documents, ordered, port(&mut turn)).await
+            self.backend.insert_many(namespace, documents, ordered, port(&mut turn)).await
         };
         match self.call(Operation::InsertMany, Some(namespace), inserting).await {
             Ok(()) => Ok(ids),
@@ -557,8 +624,8 @@ impl Client {
         session: Option<&Session>,
     ) -> Result<CursorPage> {
         self.call(Operation::Find, Some(namespace), async {
-            let mut turn = self.lock(session).await?;
-            self.inner.backend.find(namespace, request, port(&mut turn)).await
+            let (mut turn, snapshot) = self.lock_for_read(session).await?;
+            snapshot.as_ref().unwrap_or(&self.backend).find(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -571,8 +638,8 @@ impl Client {
         session: Option<&Session>,
     ) -> Result<Option<RawDocumentBuf>> {
         self.call(Operation::FindOne, Some(namespace), async {
-            let mut turn = self.lock(session).await?;
-            self.inner.backend.find_one(namespace, request, port(&mut turn)).await
+            let (mut turn, snapshot) = self.lock_for_read(session).await?;
+            snapshot.as_ref().unwrap_or(&self.backend).find_one(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -602,7 +669,7 @@ impl Client {
         .map_err(|error| error.with_operation(operation.as_str()))?;
         self.call(operation, Some(namespace), async {
             let mut turn = self.lock_for_write(session).await?;
-            self.inner.backend.update(namespace, request, port(&mut turn)).await
+            self.backend.update(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -617,7 +684,7 @@ impl Client {
         validate::replacement(&request.replacement).map_err(|error| error.with_operation("replace_one"))?;
         self.call(Operation::ReplaceOne, Some(namespace), async {
             let mut turn = self.lock_for_write(session).await?;
-            self.inner.backend.replace_one(namespace, request, port(&mut turn)).await
+            self.backend.replace_one(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -662,7 +729,7 @@ impl Client {
         let operation = if request.many { Operation::DeleteMany } else { Operation::DeleteOne };
         self.call(operation, Some(namespace), async {
             let mut turn = self.lock_for_write(session).await?;
-            self.inner.backend.delete(namespace, request, port(&mut turn)).await
+            self.backend.delete(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -679,8 +746,8 @@ impl Client {
             request.limit = None;
         }
         self.call(Operation::CountDocuments, Some(namespace), async {
-            let mut turn = self.lock(session).await?;
-            self.inner.backend.count_documents(namespace, request, port(&mut turn)).await
+            let (mut turn, snapshot) = self.lock_for_read(session).await?;
+            snapshot.as_ref().unwrap_or(&self.backend).count_documents(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -696,8 +763,8 @@ impl Client {
         validate::pipeline(request.pipeline.iter().map(AsRef::as_ref))
             .map_err(|error| error.with_operation("aggregate"))?;
         self.call(Operation::Aggregate, Some(namespace), async {
-            let mut turn = self.lock(session).await?;
-            self.inner.backend.aggregate(namespace, request, port(&mut turn)).await
+            let (mut turn, snapshot) = self.lock_for_read(session).await?;
+            snapshot.as_ref().unwrap_or(&self.backend).aggregate(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -715,13 +782,12 @@ impl Client {
             ))
             .with_operation("create_indexes"));
         }
-        self.call(Operation::CreateIndexes, Some(namespace), self.inner.backend.create_indexes(namespace, indexes))
-            .await
+        self.call(Operation::CreateIndexes, Some(namespace), self.backend.create_indexes(namespace, indexes)).await
     }
 
     /// The indexes of a collection (none when it does not exist).
     pub async fn list_indexes(&self, namespace: &Namespace) -> Result<CursorPage> {
-        self.call(Operation::ListIndexes, Some(namespace), self.inner.backend.list_indexes(namespace)).await
+        self.call(Operation::ListIndexes, Some(namespace), self.backend.list_indexes(namespace)).await
     }
 
     /// Drops an index by name.
@@ -730,12 +796,12 @@ impl Client {
             return Err(Error::invalid_argument("drop_index takes the name of one index, not \"*\"")
                 .with_operation("drop_index"));
         }
-        self.call(Operation::DropIndex, Some(namespace), self.inner.backend.drop_index(namespace, name)).await
+        self.call(Operation::DropIndex, Some(namespace), self.backend.drop_index(namespace, name)).await
     }
 
     /// Drops a collection with its indexes (no error when it does not exist).
     pub async fn drop_collection(&self, namespace: &Namespace) -> Result<()> {
-        self.call(Operation::Drop, Some(namespace), self.inner.backend.drop_collection(namespace)).await
+        self.call(Operation::Drop, Some(namespace), self.backend.drop_collection(namespace)).await
     }
 
     /// Opens a change stream on a collection, a database or the deployment: the events after
@@ -751,7 +817,7 @@ impl Client {
             WatchTarget::Collection(namespace) => Some(namespace.clone()),
             _ => None,
         };
-        self.call(Operation::Watch, namespace.as_ref(), self.inner.backend.watch(target, request)).await
+        self.call(Operation::Watch, namespace.as_ref(), self.backend.watch(target, request)).await
     }
 
     /// The next batch of a change stream (possibly empty: nothing changed within the server's

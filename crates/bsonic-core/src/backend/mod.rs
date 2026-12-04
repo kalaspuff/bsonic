@@ -17,12 +17,13 @@ pub mod driver;
 
 use std::any::Any;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bson::{RawArray, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf};
 
-use crate::config::WriteConcernConfig;
+use crate::config::{Concerns, WriteConcernConfig};
 use crate::error::{Error, ErrorKind, Result};
 
 /// A collection: the name of its database and its own.
@@ -550,6 +551,17 @@ pub trait SessionPort: Send + fmt::Debug + 'static {
 pub trait Backend: Send + Sync + fmt::Debug + 'static {
     /// A short name of the backend (`"mongodb"`).
     fn name(&self) -> &'static str;
+
+    /// This backend for operations with another read preference, read concern or write concern
+    /// (those `concerns` gives replace the client's; they are valid), as a database, a collection
+    /// or one call sets them; `None`: this backend as it is. Operations in a transaction use the
+    /// transaction's instead. The default returns `None`: right for a backend that keeps one copy
+    /// of the data, which every read sees and every write reaches; a backend of a replicated
+    /// deployment overrides it.
+    fn with_concerns(&self, concerns: &Concerns) -> Result<Option<Arc<dyn Backend>>> {
+        let _ = concerns;
+        Ok(None)
+    }
 
     /// The version of the deployment's servers: of the primary (or, during an election, of
     /// another member), or of the router of a sharded cluster. A backend that is not a MongoDB

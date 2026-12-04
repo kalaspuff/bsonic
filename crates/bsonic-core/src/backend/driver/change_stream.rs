@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use bson::{Document, RawBsonRef, RawDocumentBuf, Timestamp, cstr};
 use futures_util::StreamExt;
 use mongodb::error::ErrorKind as DriverErrorKind;
-use mongodb::options::AggregateOptions;
+use mongodb::options::{AggregateOptions, CollectionOptions};
 use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor};
 
 use super::{Deployment, DeploymentState, DriverBatch, classify, closes_cursor, collation, document};
@@ -35,6 +35,8 @@ const CURSOR_NOT_FOUND: i32 = 43;
 #[derive(Debug)]
 pub(super) struct DriverChangeStream {
     client: mongodb::Client,
+    /// The read preference and read concern of the backend that opened it.
+    options: Option<CollectionOptions>,
     target: WatchTarget,
     request: WatchRequest,
     cursor: Option<RawBatchCursor>,
@@ -56,6 +58,7 @@ impl DriverChangeStream {
     /// Opens a change stream.
     pub(super) async fn open(
         client: mongodb::Client,
+        options: Option<CollectionOptions>,
         deployment: &Arc<DeploymentState>,
         target: WatchTarget,
         request: WatchRequest,
@@ -63,7 +66,8 @@ impl DriverChangeStream {
         if deployment.get() == Deployment::Standalone {
             return Err(Error::standalone_change_streams());
         }
-        let (cursor, first) = aggregate(&client, &target, &request, request.start.as_ref()).await?.map_err(classify)?;
+        let opened = aggregate(&client, options.as_ref(), &target, &request, request.start.as_ref()).await?;
+        let (cursor, first) = opened.map_err(classify)?;
         let initial_operation_time = match &request.start {
             None if first_batch_is_empty(&first) && post_batch_resume_token(&first).is_none() => operation_time(&first),
             _ => None,
@@ -74,6 +78,7 @@ impl DriverChangeStream {
         };
         Ok(Self {
             client,
+            options,
             target,
             request,
             cursor: Some(cursor),
@@ -150,7 +155,9 @@ impl ChangeStreamPort for DriverChangeStream {
             // cancelled meanwhile leaves `resuming` set, and the next one opens it.
             self.cursor = None;
             let point = self.resume_point();
-            return match aggregate(&self.client, &self.target, &self.request, point.as_ref()).await {
+            return match aggregate(&self.client, self.options.as_ref(), &self.target, &self.request, point.as_ref())
+                .await
+            {
                 Ok(Ok((cursor, first))) => {
                     self.resuming = false;
                     self.cursor = Some(cursor);
@@ -210,6 +217,7 @@ fn resumable(error: &mongodb::error::Error) -> bool {
 /// [`resumable`] tells about).
 async fn aggregate(
     client: &mongodb::Client,
+    concerns: Option<&CollectionOptions>,
     target: &WatchTarget,
     request: &WatchRequest,
     start: Option<&StartPoint>,
@@ -224,6 +232,10 @@ async fn aggregate(
     options.max_await_time = request.max_await_time;
     options.collation = collation(request.collation.as_ref())?;
     options.comment = request.comment.clone().map(bson::Bson::String);
+    if let Some(concerns) = concerns {
+        options.selection_criteria.clone_from(&concerns.selection_criteria);
+        options.read_concern.clone_from(&concerns.read_concern);
+    }
     let opened = match target {
         WatchTarget::Collection(namespace) => {
             let collection = client.database(&namespace.database).collection::<Document>(&namespace.collection);
@@ -294,6 +306,7 @@ mod tests {
     async fn stream(start: Option<StartPoint>) -> DriverChangeStream {
         DriverChangeStream {
             client: mongodb::Client::with_uri_str("mongodb://127.0.0.1:1/").await.expect("a valid URI"),
+            options: None,
             target: WatchTarget::Database("app".into()),
             request: WatchRequest { start, ..Default::default() },
             cursor: None,

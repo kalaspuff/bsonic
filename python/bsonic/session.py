@@ -36,7 +36,8 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from bsonic._core import CoreSession
-    from bsonic.client import Client, WriteConcern
+    from bsonic.client import Client
+    from bsonic.concerns import WriteConcern
 
 __all__ = ["DEFAULT_TRANSACTION_TIMEOUT", "Session", "TransactionReadConcern"]
 
@@ -192,7 +193,7 @@ class Session:
         write_concern: WriteConcern | None,
         max_commit_time: float | timedelta | None,
     ) -> dict[str, Any]:
-        from bsonic.client import WriteConcern
+        from bsonic.concerns import WriteConcern
 
         if self._snapshot:
             raise ValueError("a snapshot session runs no transactions: start a session without snapshot=True")

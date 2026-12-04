@@ -75,7 +75,7 @@ asyncio.run(main())
 | | |
 | --- | --- |
 | [Getting started](docs/guides/getting-started.md) | Connecting, the first documents |
-| [Guides](docs/index.md) | Modeling, reading and writing, transactions and sessions, change streams, errors and retries, observability |
+| [Guides](docs/index.md) | Modeling, reading and writing, transactions and sessions, change streams, read preference and concerns, errors and retries, observability |
 | [Examples](examples/README.md) | Runnable programs |
 | [Reference](docs/reference/configuration.md) | Configuration, [errors](docs/reference/errors.md), [events](docs/reference/events.md), [BSON types](docs/reference/bson-types.md) |
 | [Architecture](docs/architecture.md) | How it works, invariants, [decisions](docs/adr/README.md) |
