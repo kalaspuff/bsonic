@@ -31,6 +31,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   delivered to hooks with `client.on()`, and metrics per operation (`client.metrics()`).
 - `scripts/mongodb.py`: downloads a pinned MongoDB and starts a standalone server, a replica set
   or a sharded cluster for the tests, without Docker.
+- Wheels for each interpreter, CPython 3.12 to 3.15 and the free-threaded 3.14t and 3.15t, on
+  which bsonic runs without the GIL: the stable ABI (abi3) made decoding 24 to 34% slower and has
+  no free-threaded variant before 3.15.
 
 ## [0.1.0] - Unreleased
 

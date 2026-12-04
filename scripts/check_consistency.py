@@ -296,9 +296,9 @@ def wheel_interpreters_agree() -> Iterator[str]:
     for python in gil_pythons:
         if f"Programming Language :: Python :: {python}" not in classifiers:
             yield f"pyproject.toml lacks the classifier 'Programming Language :: Python :: {python}'"
-    free_threading = any(classifier.startswith("Programming Language :: Python :: Free Threading") for classifier in classifiers)
+    free_threading = any(name.startswith("Programming Language :: Python :: Free Threading") for name in classifiers)
     if free_threading != any(python.endswith("t") for python in pythons):
-        yield "pyproject.toml: a Free Threading classifier goes with free-threaded wheels (3.14t, ...), and only with them"
+        yield "pyproject.toml: a Free Threading classifier goes with free-threaded wheels (3.14t, ...), only with them"
     if gil_pythons and project["requires-python"] != f">={gil_pythons[0]}":
         yield f"pyproject.toml: requires-python must be '>={gil_pythons[0]}', the oldest interpreter with wheels"
 
@@ -322,7 +322,8 @@ def no_mongodb_binaries_in_the_repository() -> Iterator[str]:
     # The test harness caches MongoDB releases outside the repository (scripts/mongodb.py).
     for name in ("mongod", "mongos", "mongod.exe", "mongos.exe"):
         for path in ROOT.rglob(name):
-            if not any(part in {"target", ".venv", ".mongodb", ".git"} for part in path.relative_to(ROOT).parts):
+            parts = path.relative_to(ROOT).parts
+            if not any(part in {"target", ".mongodb", ".git"} or part.startswith(".venv") for part in parts):
                 yield f"{path.relative_to(ROOT)}: MongoDB binaries must not be in the repository"
 
 

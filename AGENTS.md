@@ -37,6 +37,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Install/refresh everything (builds the extension) | `uv sync` |
 | All checks (what CI runs) | `make check` |
 | Python tests | `uv run pytest -n auto --dist worksteal` (`make test`; without `-n` they run one at a time, easier for debugging one test) |
+| Python tests without the GIL (free-threaded 3.15t, in an environment of its own) | `UV_PROJECT_ENVIRONMENT=.venv-3.15t uv run -p 3.15t pytest -n auto --dist worksteal` |
 | Rust tests | `cargo test --workspace` (the driver tests in `crates/bsonic-core/tests/driver.rs` skip without `BSONIC_TEST_URI`; `make test-rust` runs them on a standalone mongod) |
 | Tests against a replica set or a sharded cluster | `python scripts/mongodb.py run --topology replset -- uv run pytest tests/integration -n 4` (`standalone`, `replset`, `sharded`; also `-- cargo test -p bsonic-core --test driver`; `make test-topologies` runs both on all three) |
 | A deployment to try things on | `python scripts/mongodb.py serve --topology replset` (prints its URI; Ctrl-C stops it) |
@@ -90,6 +91,12 @@ names and methods), Python wrapper, tests.
   on another having run before it or in the same process, and wall-clock bounds must leave room
   for a loaded machine.
 * `BSONIC_TEST_EVENT_LOOP=uvloop uv run pytest ...` runs every async test on uvloop's event loop.
+* The native module is built for each interpreter (`python/bsonic/_core.cpython-315-*.so`, `...-315t-*.so`;
+  [ADR 0006](docs/adr/0006-version-specific-wheels.md)), and editable installs put it in
+  `python/bsonic/`. Python loads a version-specific module before `_core.abi3.so`, even an older
+  one: after checking out a commit from before ADR 0006, run `make clean` (or delete
+  `python/bsonic/_core.*.so`) so that `uv run` rebuilds what you test. Free-threaded runs turn the
+  GIL warning into an error, so a dependency that needs the GIL fails them.
 * Tests that need a server run against a real one ([ADR 0003](docs/adr/0003-real-mongod-without-docker.md)):
   `scripts/mongodb.py run` starts a standalone server, a replica set or a sharded cluster on free
   ports and sets `BSONIC_TEST_URI` and `BSONIC_TEST_TOPOLOGY` for the command it runs (the first

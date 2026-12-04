@@ -23,8 +23,8 @@ def main() -> None:
     # Free-threaded interpreters keep running without the GIL: an extension that needs it would
     # turn it back on when imported.
     free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
-    if free_threaded:
-        assert not sys._is_gil_enabled(), "importing bsonic turned the GIL on"  # noqa: SLF001
+    if free_threaded and sys.version_info >= (3, 13):  # free-threaded builds start at 3.13
+        assert not sys._is_gil_enabled(), "importing bsonic turned the GIL on"
     python = sys.version.split()[0] + ("t, without the GIL" if free_threaded else "")
     print(f"bsonic {bsonic.__version__} OK on {platform.system()} {platform.machine()} Python {python}")
 
