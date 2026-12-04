@@ -183,11 +183,11 @@ def test_sums_and_averages_take_numbers() -> None:
     bsonic.sum(User.online)  # durations add up as milliseconds
     bsonic.sum(F("anything"))
     with pytest.raises(TypeError, match=r"sum\(\) takes a path of numbers or durations; User.name is str"):
-        bsonic.sum(User.name)  # type: ignore[call-overload]
+        bsonic.sum(User.name)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match=re.escape("User.active is bool")):
         bsonic.sum(User.active)
     with pytest.raises(TypeError, match=r"avg\(\) takes a path of numbers; User.online is timedelta"):
-        bsonic.avg(User.online)  # type: ignore[call-overload]
+        bsonic.avg(User.online)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="takes a path"):
         bsonic.min("$age")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="takes a path"):
@@ -361,7 +361,7 @@ def test_lookups_join_models_of_the_same_database(client: bsonic.Client) -> None
     with pytest.raises(ValueError, match=re.escape("contain '.'")):
         users.lookup(Order, local=User.id, foreign=Order.customer_id, into="a.b")
     with pytest.raises(TypeError, match="repository is of a model class"):
-        users.lookup(Address, local=User.id, foreign=Address.city, into="a")  # type: ignore[type-var]
+        users.lookup(Address, local=User.id, foreign=Address.city, into="a")  # type: ignore[arg-type]
 
 
 def test_subclasses_of_polymorphic_models_aggregate_their_own_documents(client: bsonic.Client) -> None:
@@ -453,4 +453,4 @@ def test_models_aggregate_through_their_repository(client: bsonic.Client) -> Non
     with pytest.raises(TypeError, match="aggregate is a name of the model API"):
 
         class Report(bsonic.Model, collection="reports"):
-            aggregate: Attr[str]
+            aggregate: Attr[str]  # type: ignore[assignment]
