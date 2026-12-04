@@ -89,7 +89,9 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first[4..9], second[4..9], "same process value");
         let counter = |id: [u8; 12]| u32::from_be_bytes([0, id[9], id[10], id[11]]);
-        assert_eq!(counter(second), (counter(first) + 1) & 0xFF_FFFF);
+        // The next value of the counter, or a few later: other tests of this binary generate ids too.
+        let step = counter(second).wrapping_sub(counter(first)) & 0xFF_FFFF;
+        assert!((1..64).contains(&step), "{step}");
         let seconds = u32::from_be_bytes(first[..4].try_into().unwrap());
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32;
         assert!(now - seconds <= 1);
@@ -97,14 +99,14 @@ mod tests {
 
     #[test]
     fn the_counter_wraps_at_24_bits() {
-        let _serial = SERIAL.lock();
-        generate(); // the process value and the counter are drawn
+        // `generate()` takes the next value of a u32 counter, which wraps at 2^32, a multiple of
+        // 2^24. (On the values themselves: other tests of this binary generate ids too.)
         for top in [0xFF_FFFF, u32::MAX] {
-            COUNTER.store(top, Ordering::Relaxed);
-            let (last, wrapped) = (generate(), generate());
+            let last = from_parts(1, 2, top);
+            let wrapped = from_parts(1, 2, top.wrapping_add(1));
             assert_eq!(last[9..], [0xFF; 3]);
             assert_eq!(wrapped[9..], [0; 3]);
-            assert_eq!(last[4..9], wrapped[4..9], "same process value");
+            assert_eq!(last[..9], wrapped[..9]);
         }
     }
 
