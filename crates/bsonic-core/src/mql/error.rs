@@ -37,6 +37,8 @@ pub mod codes {
     pub const IMMUTABLE_FIELD: i32 = 66;
     /// `InvalidOptions`.
     pub const INVALID_OPTIONS: i32 = 72;
+    /// `InvalidPipelineOperator`.
+    pub const INVALID_PIPELINE_OPERATOR: i32 = 168;
     /// `QueryFeatureNotAllowed`.
     pub const QUERY_FEATURE_NOT_ALLOWED: i32 = 224;
     /// `BSONObjectTooLarge`.
@@ -63,6 +65,7 @@ pub fn code_name(code: i32) -> Cow<'static, str> {
         codes::DOTTED_FIELD_NAME => "DottedFieldName",
         codes::IMMUTABLE_FIELD => "ImmutableField",
         codes::INVALID_OPTIONS => "InvalidOptions",
+        codes::INVALID_PIPELINE_OPERATOR => "InvalidPipelineOperator",
         codes::QUERY_FEATURE_NOT_ALLOWED => "QueryFeatureNotAllowed",
         codes::BSON_OBJECT_TOO_LARGE => "BSONObjectTooLarge",
         codes::DUPLICATE_KEY => "DuplicateKey",

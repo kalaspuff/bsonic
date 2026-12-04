@@ -18,7 +18,7 @@ use super::display::{self, Length};
 use super::error::{Error, Result};
 use super::path::{Leaf, Path, any_value};
 use super::regex::Regex;
-use super::value::{Doc, Value, type_from_name, type_from_number};
+use super::value::{Arr, Doc, Value, type_from_name, type_from_number};
 use super::{Options, Version};
 
 /// The most parts MongoDB accepts in a path (`BSONDepth::getMaxDepthForUserStorage`).
@@ -75,6 +75,27 @@ impl Filter {
     /// The collator.
     pub fn collator(&self) -> &Collator {
         &self.collator
+    }
+
+    /// The position of the first element of an array that the filter's `$elemMatch` matches, when
+    /// the filter is a single `{field: {$elemMatch: ...}}` (a find's `$elemMatch` projection; the
+    /// server's `elemMatchKey`).
+    pub(crate) fn elem_match_position(&self, items: Arr<'_>) -> Result<Option<usize>> {
+        let Node::Leaf { test, .. } = &self.root else { return Ok(None) };
+        let cx = Cx { collator: &self.collator, exhausted: OnceCell::new() };
+        let position = match test {
+            Test::ElemMatchObject(filter) => items.iter().position(|element| {
+                matches!(element, Value::Document(_) | Value::Array(_)) && filter.matches(element, &cx)
+            }),
+            Test::ElemMatchValue(conditions) => items
+                .iter()
+                .position(|element| conditions.iter().all(|condition| condition.matches_single(Some(element), &cx))),
+            _ => None,
+        };
+        match cx.exhausted.into_inner() {
+            Some(error) => Err(error),
+            None => Ok(position),
+        }
     }
 
     /// The tree of conditions.
