@@ -19,6 +19,8 @@ env:
   # Build tools, pinned to the versions used locally (update together).
   MATURIN_VERSION: "1.15.0"
   ZIG_VERSION: "0.17.0"
+  # Checks that PyPI renders the description (README.md).
+  TWINE_VERSION: "7.0.0"
   # The musllinux wheels' smoke test runs in Alpine, with the interpreters uv installs there.
   UV_ALPINE_IMAGE: ghcr.io/astral-sh/uv:0.13.4-alpine
   # The interpreters wheels are built for: version-specific, free-threaded ones included
@@ -247,13 +249,11 @@ jobs:
         # rust-cache treats target/<triple>/ as a profile directory unless it holds a CACHEDIR.TAG,
         # and then deletes target/<triple>/release with every crate built for the target.
         run: touch target/aarch64-unknown-linux-musl/CACHEDIR.TAG
-      - name: A wheel for each interpreter
+      - name: What the sdist and a wheel for each interpreter hold, and their metadata (as the release checks them)
         run: |
           ls -l dist
-          for python in $PYTHONS; do
-            tag="cp${python//./}"; tag="${tag%t}-${tag}"
-            ls dist/bsonic-*-"$tag"-musllinux_1_2_aarch64.whl
-          done
+          python3 scripts/check_dist.py dist --pythons "$PYTHONS"
+          uvx --from "twine==$TWINE_VERSION" twine check --strict dist/*
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-aarch64-musl

@@ -369,7 +369,7 @@ def server_versions_agree() -> Iterator[str]:
 def pinned_tools_agree() -> Iterator[str]:
     """CI builds and smoke-tests wheels with the tools the release uses."""
     workflows = (".github/workflows/ci.yml", ".github/workflows/release.yml")
-    for name in ("MATURIN_VERSION", "ZIG_VERSION", "UV_ALPINE_IMAGE"):
+    for name in ("MATURIN_VERSION", "ZIG_VERSION", "UV_ALPINE_IMAGE", "TWINE_VERSION"):
         values = {path: re.findall(rf"^  {name}: (.+)$", read(path), re.MULTILINE) for path in workflows}
         if any(len(found) != 1 for found in values.values()) or len({found[0] for found in values.values()}) != 1:
             pinned = "; ".join(f"{path}: {', '.join(found) or 'none'}" for path, found in values.items())
