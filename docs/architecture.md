@@ -395,8 +395,9 @@ These are relied upon across layers; tests cover each of them.
    module; a `Client` checks its settings and creates its connection pool on first use.
 4. **Everything is bounded.** The event buffer (`event_buffer`), the connection pool
    (`max_pool_size`), each operation (`timeout`, `server_selection_timeout`), closing a client
-   (5 s for the backend to stop, `SHUTDOWN_WAIT`), nesting (100 levels) and the key cache of a
-   batch (4096 keys) have limits; overflow is reported (`events.dropped`, and
+   (5 s for async event hooks, and 5 s for the backend to stop, `SHUTDOWN_WAIT`), nesting (100
+   levels) and the key cache of a batch (4096 keys) have limits; overflow is reported
+   (`events.dropped`, `client.hooks_timed_out` for hooks still running, and
    `client.close_timed_out` for a backend still stopping), never silent.
 5. **Writes are acknowledged.** `w=0` is refused: every write's outcome is reported. A write
    that was sent and got no answer (a broken connection, the client's `timeout`, a retry that
