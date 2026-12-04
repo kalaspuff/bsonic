@@ -42,6 +42,9 @@ CONFIGURATION: dict[str, Any] = {
     "`Client.start_session(...)`": bsonic.Client.start_session,
     "`Client.run_transaction(...)`": bsonic.Client.run_transaction,
     "`Collection.watch(...)`": bsonic.Collection.watch,
+    "`bsonic.testing.MemoryStore(...)`": bsonic.testing.MemoryStore,
+    "`bsonic.testing.memory_client(...)`": bsonic.testing.memory_client,
+    "`bsonic.testing.inject_fault(...)`": bsonic.testing.inject_fault,
 }
 
 Check = Callable[[], Iterator[str]]

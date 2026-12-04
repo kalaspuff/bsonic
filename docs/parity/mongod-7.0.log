@@ -2322,14 +2322,138 @@ documents: as above
 find: { filter: { r: { $id: 1 } } }
 answer: error 2: unknown operator: $id
 
-### filter/refused/expr
+### filter/expr/truth-of-a-field-false-null-missing-undefined-and-zeros-are-false
 documents: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+find: { filter: { $expr: "$a" } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+
+### filter/expr/truth-of-a-negation
+documents: as above
+find: { filter: { $expr: { $not: [ "$a" ] } } }
+answer: [ { _id: 7, a: null }, { _id: 8 }, { _id: 17, a: undefined }, { _id: 24, a: -0.0 } ]
+
+### filter/expr/compares-as-expressions-do-without-type-brackets
+documents: as above
+find: { filter: { $expr: { $gt: [ "$a", 1 ] } } }
+answer: [ { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 16, a: MaxKey }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] } ]
+
+### filter/expr/equality-of-expressions-does-not-read-into-arrays
+documents: as above
 find: { filter: { $expr: { $eq: [ "$a", 1 ] } } }
 answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') } ]
-the engine refuses this on purpose
+
+### filter/expr/a-constant-true-matches-every-document
+documents: as above
+find: { filter: { $expr: true } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+
+### filter/expr/a-constant-zero-matches-none
+documents: as above
+find: { filter: { $expr: 0 } }
+answer: []
+
+### filter/expr/an-array-is-true
+documents: as above
+find: { filter: { $expr: [ 0 ] } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+
+### filter/expr/reads-the-whole-document-as-root
+documents: as above
+find: { filter: { $expr: { $eq: [ { $type: "$$ROOT" }, "object" ] } } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+
+### filter/expr/now-is-a-date
+documents: as above
+find: { filter: { $expr: { $lt: [ "$$NOW", Date(4102444800000) ] } } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+
+### filter/expr/with-conditions-on-paths
+documents: as above
+find: { filter: { a: { $type: "number" }, $expr: { $gte: [ "$a", 1 ] } } }
+answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 25, a: Infinity }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 39, a: [ MinKey, 5 ] } ]
+
+### filter/expr/sizes-of-arrays-guarded-by-is-array-at-least
+documents: [ { _id: 1, a: [], b: 1 }, { _id: 2, a: [ 1 ], b: 2 }, { _id: 3, a: [ 1, 2 ], b: 3 }, { _id: 4, a: [ [ 1, 2, 3 ] ], b: 4 }, { _id: 5, a: "ab", b: 5 }, { _id: 6, b: 6 }, { _id: 7, a: { b: [ 1, 2 ] }, b: 7 } ]
+find: { filter: { $expr: { $and: [ { $isArray: "$a" }, { $gte: [ { $size: "$a" }, 2 ] } ] } } }
+answer: [ { _id: 3, a: [ 1, 2 ], b: 3 } ]
+
+### filter/expr/sizes-of-arrays-guarded-by-is-array-at-most
+documents: as above
+find: { filter: { $expr: { $and: [ { $isArray: "$a" }, { $lte: [ { $size: "$a" }, 1 ] } ] } } }
+answer: [ { _id: 1, a: [], b: 1 }, { _id: 2, a: [ 1 ], b: 2 }, { _id: 4, a: [ [ 1, 2, 3 ] ], b: 4 } ]
+
+### filter/expr/negated-size-guard-matches-what-is-not-an-array
+documents: as above
+find: { filter: { $nor: [ { $expr: { $and: [ { $isArray: "$a" }, { $gte: [ { $size: "$a" }, 1 ] } ] } } ] } }
+answer: [ { _id: 1, a: [], b: 1 }, { _id: 5, a: "ab", b: 5 }, { _id: 6, b: 6 }, { _id: 7, a: { b: [ 1, 2 ] }, b: 7 } ]
+
+### filter/expr/compares-two-fields-of-a-document
+documents: as above
+find: { filter: { $expr: { $gt: [ "$b", { $size: { $ifNull: [ "$a", [] ] } } ] } } }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### filter/expr/an-error-while-it-runs-fails-the-find
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### filter/expr/runs-after-the-conditions-on-paths-whatever-their-order
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] }, a: { $type: "array" } } }
+answer: [ { _id: 2, a: [ 1 ], b: 2 }, { _id: 3, a: [ 1, 2 ], b: 3 }, { _id: 4, a: [ [ 1, 2, 3 ] ], b: 4 } ]
+
+### filter/expr/runs-after-a-condition-on-a-path-inside-and
+documents: as above
+find: { filter: { $and: [ { $expr: { $gt: [ { $size: "$a" }, 0 ] } } ], a: { $type: "array" } } }
+answer: [ { _id: 2, a: [ 1 ], b: 2 }, { _id: 3, a: [ 1, 2 ], b: 3 }, { _id: 4, a: [ [ 1, 2, 3 ] ], b: 4 } ]
+
+### filter/expr/an-or-runs-before-the-conditions-on-paths
+documents: as above
+find: { filter: { b: 2, $or: [ { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, { c: 1 } ] } }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### filter/expr/or-stops-at-a-path-condition-that-matches
+documents: as above
+find: { filter: { $or: [ { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, { a: { $type: "array" } } ] } }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### filter/expr/a-constant-error-fails-before-any-document
+documents: as above
+find: { filter: { $expr: { $divide: [ 1, 0 ] }, b: 99 } }
+answer: error 2: Failed to optimize expression :: caused by :: Failed to optimize expression :: caused by :: can't $divide by zero
+
+### filter/expr/an-error-of-the-parser-comes-before-an-optimization-error
+documents: as above
+find: { filter: { $expr: { $divide: [ 1, 0 ] }, b: { $bad: 1 } } }
+answer: error 2: unknown operator: $bad
+
+### filter/expr/an-undefined-variable
+documents: as above
+find: { filter: { $expr: { $eq: [ "$$x", 1 ] } } }
+answer: error 17276: Use of undefined variable: x
+
+### filter/expr/an-unknown-operator
+documents: as above
+find: { filter: { $expr: { $nope: 1 } } }
+answer: error 168: Unrecognized expression '$nope'
+
+### filter/expr/only-at-the-top-not-in-elem-match
+documents: as above
+find: { filter: { a: { $elemMatch: { $expr: true } } } }
+answer: error 2: $expr can only be applied to the top-level document
+
+### filter/expr/not-an-operator-of-a-path
+documents: as above
+find: { filter: { a: { $not: { $expr: true } } } }
+answer: error 2: unknown operator: $expr
+
+### filter/expr/not-an-operator-of-a-path-alone
+documents: as above
+find: { filter: { a: { $expr: true } } }
+answer: error 2: unknown operator: $expr
 
 ### filter/refused/where
-documents: as above
+documents: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
 find: { filter: { $where: "this.a == 1" } }
 answer: [ { _id: 1, a: 1 }, { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 6, a: "1" }, { _id: 13, a: true }, { _id: 20, a: ObjectId('000000000000000000000001') } ]
 the engine refuses this on purpose
@@ -2370,7 +2494,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 18, a: Date(0) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 22, a: BinData(0, '0102') }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 31, a: Long(9007199254740993) }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] } ]
+answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 13, a: true }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 19, a: Timestamp(1, 1) }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
 the engine refuses this on purpose
 
 ## find
@@ -2821,6 +2945,91 @@ documents: as above
 find: { filter: { _id: /s/ }, sort: { a: 1, c: 1 } }
 answer: error 2: Executor error during find command :: caused by :: cannot sort with keys that are parallel arrays
 
+### find/id-index/range
+documents: [ { _id: 3, a: 1, k: 0 }, { _id: "b", a: 2, k: 0 }, { _id: 1, a: 1, k: 0 }, { _id: 2.5, a: 2, k: 0 }, { _id: "a", a: 1, k: 0 }, { _id: { x: 1 }, a: 2, k: 0 } ]
+find: { filter: { _id: { $gte: 1 } } }
+answer: [ { _id: 1, a: 1, k: 0 }, { _id: 2.5, a: 2, k: 0 }, { _id: 3, a: 1, k: 0 } ]
+
+### find/id-index/in
+documents: as above
+find: { filter: { _id: { $in: [ "b", 3, "a", 1 ] } } }
+answer: [ { _id: 1, a: 1, k: 0 }, { _id: 3, a: 1, k: 0 }, { _id: "a", a: 1, k: 0 }, { _id: "b", a: 2, k: 0 } ]
+
+### find/id-index/not-equal
+documents: as above
+find: { filter: { _id: { $ne: 2.5 } } }
+answer: [ { _id: 1, a: 1, k: 0 }, { _id: 3, a: 1, k: 0 }, { _id: "a", a: 1, k: 0 }, { _id: "b", a: 2, k: 0 }, { _id: { x: 1 }, a: 2, k: 0 } ]
+
+### find/id-index/not-in
+documents: as above
+find: { filter: { _id: { $nin: [ 2.5 ] } } }
+answer: [ { _id: 1, a: 1, k: 0 }, { _id: 3, a: 1, k: 0 }, { _id: "a", a: 1, k: 0 }, { _id: "b", a: 2, k: 0 }, { _id: { x: 1 }, a: 2, k: 0 } ]
+
+### find/id-index/not-in-with-a-regex-scans
+documents: as above
+find: { filter: { _id: { $nin: [ /^b/ ] } } }
+answer: [ { _id: 3, a: 1, k: 0 }, { _id: 1, a: 1, k: 0 }, { _id: 2.5, a: 2, k: 0 }, { _id: "a", a: 1, k: 0 }, { _id: { x: 1 }, a: 2, k: 0 } ]
+
+### find/id-index/regex
+documents: as above
+find: { filter: { _id: /^[ab]/ } }
+answer: [ { _id: "a", a: 1, k: 0 }, { _id: "b", a: 2, k: 0 } ]
+
+### find/id-index/type
+documents: as above
+find: { filter: { _id: { $type: "number" } } }
+answer: [ { _id: 1, a: 1, k: 0 }, { _id: 2.5, a: 2, k: 0 }, { _id: 3, a: 1, k: 0 } ]
+
+### find/id-index/not-of-a-range
+documents: as above
+find: { filter: { _id: { $not: { $gt: 2 } } } }
+answer: [ { _id: 1, a: 1, k: 0 }, { _id: "a", a: 1, k: 0 }, { _id: "b", a: 2, k: 0 }, { _id: { x: 1 }, a: 2, k: 0 } ]
+
+### find/id-index/exists
+documents: as above
+find: { filter: { _id: { $exists: true } } }
+answer: [ { _id: 1, a: 1, k: 0 }, { _id: 2.5, a: 2, k: 0 }, { _id: 3, a: 1, k: 0 }, { _id: "a", a: 1, k: 0 }, { _id: "b", a: 2, k: 0 }, { _id: { x: 1 }, a: 2, k: 0 } ]
+
+### find/id-index/in-a-top-level-and
+documents: as above
+find: { filter: { $and: [ { a: 1 }, { _id: { $lt: 10 } } ] } }
+answer: [ { _id: 1, a: 1, k: 0 }, { _id: 3, a: 1, k: 0 } ]
+
+### find/id-index/with-another-field
+documents: as above
+find: { filter: { a: 2, _id: { $gt: 0 } } }
+answer: [ { _id: 2.5, a: 2, k: 0 } ]
+
+### find/id-index/another-field-scans
+documents: as above
+find: { filter: { a: 1 } }
+answer: [ { _id: 3, a: 1, k: 0 }, { _id: 1, a: 1, k: 0 }, { _id: "a", a: 1, k: 0 } ]
+
+### find/id-index/or-scans
+documents: as above
+find: { filter: { $or: [ { _id: { $gt: 0 } }, { a: 2 } ] } }
+answer: [ { _id: 3, a: 1, k: 0 }, { _id: "b", a: 2, k: 0 }, { _id: 1, a: 1, k: 0 }, { _id: 2.5, a: 2, k: 0 }, { _id: { x: 1 }, a: 2, k: 0 } ]
+
+### find/id-index/everything-scans
+documents: as above
+find: { filter: {} }
+answer: [ { _id: 3, a: 1, k: 0 }, { _id: "b", a: 2, k: 0 }, { _id: 1, a: 1, k: 0 }, { _id: 2.5, a: 2, k: 0 }, { _id: "a", a: 1, k: 0 }, { _id: { x: 1 }, a: 2, k: 0 } ]
+
+### find/id-index/ties-of-a-sort-follow-the-index
+documents: as above
+find: { filter: { _id: { $gte: 1 } }, sort: { k: 1 } }
+answer: [ { _id: 1, a: 1, k: 0 }, { _id: 2.5, a: 2, k: 0 }, { _id: 3, a: 1, k: 0 } ]
+
+### find/id-index/natural-order-scans
+documents: as above
+find: { filter: { _id: { $gte: 1 } }, sort: { $natural: 1 } }
+answer: [ { _id: 3, a: 1, k: 0 }, { _id: 1, a: 1, k: 0 }, { _id: 2.5, a: 2, k: 0 } ]
+
+### find/id-index/a-skip-and-limit-count-in-the-index
+documents: as above
+find: { filter: { _id: { $gte: 0 } }, skip: 1, limit: 2 }
+answer: [ { _id: 2.5, a: 2, k: 0 }, { _id: 3, a: 1, k: 0 } ]
+
 ### find/parse-order/filter-before-sort
 documents: [ { _id: 0, k: 0, j: 0 }, { _id: 1, k: 1, j: 1 }, { _id: 2, k: 2, j: 0 } ]
 find: { filter: { $bad: 1 }, sort: { a: "x" } }
@@ -2895,6 +3104,46 @@ answer: error 15: BSONObj exceeds maximum nested object depth in element with fi
 documents: as above
 find: { filter: { x: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }, sort: { $natural: 2 } }
 answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'filter.x.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### find/limit/the-scan-stops-before-a-document-that-fails
+documents: [ { _id: 3, a: [ 3 ] }, { _id: 1, a: [ 1 ] }, { _id: 4, a: "x" }, { _id: 2, a: [ 2 ] } ]
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, limit: 2 }
+answer: [ { _id: 3, a: [ 3 ] }, { _id: 1, a: [ 1 ] } ]
+
+### find/limit/the-scan-reaches-a-document-that-fails
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, limit: 3 }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### find/limit/skipped-documents-count-towards-the-limit
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, skip: 1, limit: 2 }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### find/limit/without-a-limit-the-scan-reads-every-document
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### find/limit/the-reverse-scan-stops-at-the-limit
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, sort: { $natural: -1 }, limit: 1 }
+answer: [ { _id: 2, a: [ 2 ] } ]
+
+### find/limit/a-sort-reads-every-document
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, sort: { b: 1 }, limit: 1 }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### find/limit/the-scan-of-the-id-index-stops-at-the-limit
+documents: as above
+find: { filter: { _id: { $gte: 0 }, $expr: { $gt: [ { $size: "$a" }, 0 ] } }, limit: 3 }
+answer: [ { _id: 1, a: [ 1 ] }, { _id: 2, a: [ 2 ] }, { _id: 3, a: [ 3 ] } ]
+
+### find/limit/the-scan-of-the-id-index-reaches-a-document-that-fails
+documents: as above
+find: { filter: { _id: { $gte: 0 }, $expr: { $gt: [ { $size: "$a" }, 0 ] } }, limit: 4 }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
 
 ## projection
 
@@ -3579,6 +3828,16 @@ answer: [ { _id: 1, s: [ { k: 2, v: 30 } ] }, { _id: 2 }, { _id: 3 }, { _id: 4 }
 documents: as above
 find: { filter: { n: 5 }, projection: { n: { $elemMatch: { $lt: 6 } } } }
 answer: [ { _id: 1, n: [ 1 ] }, { _id: 3 } ]
+
+### projection/expr/not-in-an-elem-match-projection
+documents: [ { _id: 1, a: [ 1, 2 ] } ]
+find: { filter: {}, projection: { a: { $elemMatch: { $expr: true } } } }
+answer: error 2: $expr can only be applied to the top-level document
+
+### projection/expr/a-filter-with-expr-and-a-positional-projection
+documents: [ { _id: 1, a: [ 1, 5, 9 ], b: 2 }, { _id: 2, a: [ 4 ], b: 1 } ]
+find: { filter: { a: { $gt: 3 }, $expr: { $gt: [ { $size: "$a" }, "$b" ] } }, projection: { "a.$": 1 } }
+answer: error 224: $expr is not allowed in this context
 
 ## expression
 
@@ -6623,6 +6882,61 @@ documents: as above
 update: { q: { a: 9 }, u: { $inc: { b: 1 } }, multi: true }
 answer: matched 0, modified 0; documents: [ { _id: 1, a: 1 }, { _id: 2, a: 2 }, { _id: 3, a: "x" }, { _id: 4, a: 4 } ]
 
+### update/expr/filters-the-documents
+documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+update: { q: { $expr: { $gt: [ "$a", "$b" ] } }, u: { $set: { x: 1 } }, multi: true }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [], x: 1 }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
+### update/expr/filters-the-first-document
+documents: as above
+update: { q: { $expr: { $gt: [ "$a", "$b" ] } }, u: { $set: { x: 1 } } }
+answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [], x: 1 }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
+### update/expr/an-error-while-it-runs-is-a-write-error
+documents: as above
+update: { q: { $expr: { $add: [ "$list", 1 ] } }, u: { $set: { x: 1 } }, multi: true }
+answer: error 14: $add only supports numeric or date types, not array; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
+### update/expr/a-constant-error-is-a-write-error
+documents: as above
+update: { q: { $expr: { $divide: [ 1, 0 ] } }, u: { $set: { x: 1 } } }
+answer: error 2: Failed to optimize expression :: caused by :: can't $divide by zero; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
+### update/expr/not-in-the-filter-of-an-upsert
+documents: as above
+update: { q: { $expr: { $gt: [ "$a", "$b" ] } }, u: { $set: { x: 1 } }, upsert: true }
+answer: error 224: $expr is not allowed in the query predicate for an upsert; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
+### update/expr/not-in-the-filter-of-an-upsert-under-and
+documents: as above
+update: { q: { $and: [ { a: 7 }, { $expr: { $gt: [ "$a", "$b" ] } } ] }, u: { $set: { x: 1 } }, upsert: true }
+answer: error 224: $expr is not allowed in the query predicate for an upsert; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
+### update/expr/not-in-the-filter-of-a-replacing-upsert
+documents: as above
+update: { q: { $expr: { $gt: [ "$a", "$b" ] } }, u: { y: 1 }, upsert: true }
+answer: error 224: $expr is not allowed in the query predicate for an upsert; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
+### update/expr/the-update-is-parsed-before-the-filter
+documents: as above
+update: { q: { $expr: { $divide: [ 1, 0 ] } }, u: { $nope: { x: 1 } } }
+answer: error 9: Unknown modifier: $nope. Expected a valid update modifier or pipeline-style update specified as an array; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
+### update/expr/not-in-array-filters
+documents: as above
+update: { q: {}, u: { $set: { "list.$[x]": 0 } }, arrayFilters: [ { $expr: { $gt: [ "$x", 1 ] } } ] }
+answer: error 224: Error parsing array filter :: caused by :: $expr is not allowed in this context; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
+### update/expr/not-in-array-filters-beside-an-identifier
+documents: as above
+update: { q: {}, u: { $set: { "list.$[x]": 0 } }, arrayFilters: [ { x: { $gt: 1 }, $expr: true } ] }
+answer: error 224: Error parsing array filter :: caused by :: $expr is not allowed in this context; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
+### update/expr/not-in-pull
+documents: as above
+update: { q: {}, u: { $pull: { list: { $expr: true } } } }
+answer: error 224: $expr is not allowed in this context; documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: [ 7 ] } ]
+
 ## pipeline
 
 ### pipeline/parse/empty-pipeline-returns-the-collection
@@ -6977,8 +7291,23 @@ documents: as above
 aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $skip: 2 }, { $limit: 2 } ]
 answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
 
-### pipeline/optimize/a-thousand-matches-join
+### pipeline/optimize/a-limit-stops-the-match-before-a-document-that-fails
+documents: [ { _id: 1, a: [ 1 ] }, { _id: 2, a: [ 2 ] }, { _id: 3, a: "x" } ]
+aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 2 } ]
+answer: [ { _id: 1, a: [ 1 ] }, { _id: 2, a: [ 2 ] } ]
+
+### pipeline/optimize/a-skip-and-a-limit-stop-a-count-before-a-document-that-fails
 documents: as above
+aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $skip: 1 }, { $limit: 1 }, { $group: { _id: 1, n: { $sum: 1 } } } ]
+answer: [ { _id: 1, n: 1 } ]
+
+### pipeline/optimize/a-larger-limit-reaches-a-document-that-fails
+documents: as above
+aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 3 } ]
+answer: error 17124: PlanExecutor error during aggregation :: caused by :: The argument to $size must be an array, but was of type: string
+
+### pipeline/optimize/a-thousand-matches-join
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
 aggregate: [ { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $ ... (32013 characters in all)
 answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
 
@@ -7181,6 +7510,46 @@ answer: [ { _id: 2, k: 2, j: 0, arr: [ 2, -2 ] }, { _id: 8, k: 2, j: 0, arr: [ 8
 documents: as above
 aggregate: [ { $match: { j: 0 } }, { $sort: { k: 1 } }, { $limit: 3 } ]
 answer: [ { _id: 12, k: 0, j: 0, arr: [ 12, -12 ] }, { _id: 6, k: 0, j: 0, arr: [ 6, -6 ] }, { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] } ]
+
+### pipeline/expr/match
+documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: "x" } ]
+aggregate: [ { $match: { $expr: { $gt: [ "$a", "$b" ] } } }, { $project: { a: 1 } } ]
+answer: [ { _id: 2, a: 3 } ]
+
+### pipeline/expr/match-after-a-stage-that-changes-what-it-reads
+documents: as above
+aggregate: [ { $set: { a: { $multiply: [ "$a", 10 ] } } }, { $match: { $expr: { $gt: [ "$a", "$b" ] } } } ]
+answer: [ { _id: 1, a: 10, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 30, b: 2, list: [] }, { _id: 3, a: 50, b: 9, list: "x" } ]
+
+### pipeline/expr/match-after-a-stage-that-renames-what-it-reads
+documents: as above
+aggregate: [ { $project: { a: "$b", b: "$a" } }, { $match: { $expr: { $gt: [ "$a", "$b" ] } } } ]
+answer: [ { _id: 1, a: 2, b: 1 }, { _id: 3, a: 9, b: 5 } ]
+
+### pipeline/expr/match-after-a-stage-that-changes-something-else
+documents: as above
+aggregate: [ { $set: { c: { $size: "$list" } } }, { $match: { $expr: { $gt: [ "$a", "$b" ] } } } ]
+answer: [ { _id: 2, a: 3, b: 2, list: [], c: 0 } ]
+
+### pipeline/expr/match-reading-root-after-a-stage
+documents: as above
+aggregate: [ { $set: { c: 1 } }, { $match: { $expr: { $eq: [ { $type: "$$ROOT.c" }, "int" ] } } } ]
+answer: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ], c: 1 }, { _id: 2, a: 3, b: 2, list: [], c: 1 }, { _id: 3, a: 5, b: 9, list: "x", c: 1 } ]
+
+### pipeline/expr/an-error-while-it-runs
+documents: as above
+aggregate: [ { $match: { $expr: { $add: [ "$list", 1 ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not array
+
+### pipeline/expr/a-constant-error-fails-the-optimizer
+documents: as above
+aggregate: [ { $match: { $expr: { $divide: [ 1, 0 ] } } } ]
+answer: error 2: Failed to optimize pipeline :: caused by :: Failed to optimize expression :: caused by :: can't $divide by zero
+
+### pipeline/expr/a-later-stage-that-does-not-parse-comes-first
+documents: as above
+aggregate: [ { $match: { $expr: { $divide: [ 1, 0 ] } } }, { $nope: 1 } ]
+answer: error 40324: Unrecognized pipeline stage name: '$nope'
 
 ## stage
 
@@ -7870,6 +8239,21 @@ aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku"
 answer: [ { _id: 1, item: "a", qty: 2, found: [ { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] } ]
 
 ## slots
+
+### slots/expr/a-match-before-a-group-runs-in-the-slot-engine
+documents: [ { _id: 1, a: 1, b: 2, list: [ 1, 5, 9 ] }, { _id: 2, a: 3, b: 2, list: [] }, { _id: 3, a: 5, b: 9, list: "x" } ]
+aggregate: [ { $match: { $expr: { $add: [ "$list", 1 ] } } }, { $group: { _id: null, n: { $sum: 1 } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not array
+
+### slots/expr/a-match-before-a-group-counts
+documents: as above
+aggregate: [ { $match: { $expr: { $gt: [ "$a", "$b" ] } } }, { $group: { _id: null, n: { $sum: 1 } } } ]
+answer: [ { _id: null, n: 1 } ]
+
+### slots/expr/an-expression-the-slot-engine-does-not-compile-keeps-the-classic-engine
+documents: as above
+aggregate: [ { $match: { $expr: { $and: [ { $add: [ "$list", 1 ] }, { $size: { $ifNull: [ "$nope", [] ] } } ] } } }, { $group: { _id: null, n: { $sum: 1 } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not array
 
 ### slots/add-is-null-before-it-checks-types
 documents: [ { _id: 1, a: 1, s: "x", n: null, z: 0, imin: -2147483648, lmin: Long(-9223372036854775808), d: Date(0), latest: Date(9223372036854775807), before: Date(-1), year10000: Date(253402300800000), t: Timestamp(5, 1), arr: [ 1, 2 ], mk: MinKey } ]

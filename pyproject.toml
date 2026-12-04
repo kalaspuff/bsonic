@@ -177,6 +177,9 @@ asyncio_default_fixture_loop_scope = "function"
 asyncio_default_test_loop_scope = "function"
 timeout = 180
 addopts = ["-ra", "--strict-markers", "--strict-config"]
+markers = [
+    "server(reason): needs a MongoDB server; skipped when the integration tests run on the in-memory MongoDB (BSONIC_TEST_BACKEND=memory)",
+]
 # Errors include the warning of a free-threaded interpreter that turns the GIL on to import a
 # module that needs it: the suite runs without the GIL on 3.14t and 3.15t.
 filterwarnings = ["error"]

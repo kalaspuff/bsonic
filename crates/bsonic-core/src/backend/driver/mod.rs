@@ -532,14 +532,7 @@ fn hint(hint: Option<&Hint>) -> Result<Option<DriverHint>> {
 }
 
 fn collation(raw: Option<&RawDocumentBuf>) -> Result<Option<Collation>> {
-    raw.map(|raw| {
-        bson::deserialize_from_document(document(raw)?).map_err(|error| {
-            Error::invalid_argument(format!(
-                "invalid collation (a document such as {{\"locale\": \"en\", \"strength\": 2}}): {error}"
-            ))
-        })
-    })
-    .transpose()
+    super::parse_collation(raw)
 }
 
 fn comment(options: &QueryOptions) -> Option<bson::Bson> {

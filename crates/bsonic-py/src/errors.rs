@@ -19,7 +19,8 @@
 //! ├── WriteOutcomeUnknownError    a write (a commit) whose outcome is unknown; not retryable
 //! ├── AuthenticationError         the server refused the credentials
 //! ├── InvalidResponseError        a reply bsonic cannot read
-//! └── ShutdownError               the client is closed or the interpreter is exiting
+//! ├── ShutdownError               the client is closed or the interpreter is exiting
+//! └── UnsupportedFeatureError     (also a NotImplementedError) what the backend does not implement
 //! ```
 //!
 //! The native classes name `bsonic.errors` as their module: it re-exports them, so tracebacks
@@ -27,10 +28,11 @@
 
 use bsonic_core::{Error, ErrorKind};
 use pyo3::create_exception;
-use pyo3::exceptions::PyException;
+use pyo3::exceptions::{PyException, PyNotImplementedError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyTuple, PyType};
 
 use crate::codec::decode_document;
 
@@ -99,6 +101,27 @@ create_exception!(bsonic.errors, AuthenticationError, BsonicError, "The server r
 create_exception!(bsonic.errors, InvalidResponseError, BsonicError, "A reply from the server that bsonic cannot read.");
 create_exception!(bsonic.errors, ShutdownError, BsonicError, "The client is closed or the interpreter is exiting.");
 
+/// `UnsupportedFeatureError`, a `BsonicError` and a `NotImplementedError` (which a native
+/// exception class cannot derive from both): made once, as a Python class.
+static UNSUPPORTED_FEATURE_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
+/// The class of errors of what the backend does not implement (`ErrorKind::Unsupported`).
+fn unsupported_feature_error(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    let class = UNSUPPORTED_FEATURE_ERROR.get_or_try_init(py, || -> PyResult<Py<PyType>> {
+        let bases = PyTuple::new(py, [py.get_type::<BsonicError>(), py.get_type::<PyNotImplementedError>()])?;
+        let namespace = PyDict::new(py);
+        namespace.set_item("__module__", "bsonic.errors")?;
+        namespace.set_item(
+            "__doc__",
+            "The backend does not implement what was asked, which a MongoDB server does: bsonic's in-memory MongoDB \
+             names the operator, stage, option or command it refuses (also a NotImplementedError).",
+        )?;
+        let class = py.get_type::<PyType>().call1(("UnsupportedFeatureError", bases, namespace))?;
+        Ok(class.cast_into::<PyType>()?.unbind())
+    })?;
+    Ok(class.bind(py))
+}
+
 fn class(kind: &ErrorKind) -> fn(String) -> PyErr {
     match kind {
         ErrorKind::Configuration => ConfigurationError::new_err,
@@ -126,7 +149,10 @@ pub fn error_in(py: Python<'_>, error: Error) -> PyErr {
 
 fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
     let retryable = error.is_retryable();
-    let err = class(&error.kind)(error.to_string());
+    let err = match error.kind {
+        ErrorKind::Unsupported => PyErr::from_type(unsupported_feature_error(py)?.clone(), error.to_string()),
+        ref kind => class(kind)(error.to_string()),
+    };
     let value = err.value(py);
     value.setattr(intern!(py, "retryable"), retryable)?;
     let info = error.into_info();
@@ -192,6 +218,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     for (name, class) in classes {
         m.add(name, &class)?;
     }
+    m.add("UnsupportedFeatureError", unsupported_feature_error(py)?)?;
     // Class-level defaults on the base class; instances created by `error_in` override them.
     let base = py.get_type::<BsonicError>();
     base.setattr("retryable", false)?;

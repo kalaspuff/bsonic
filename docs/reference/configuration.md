@@ -40,6 +40,51 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `default_database` | `None` (the connection string's) | The database of models whose class names none, and of `client.collection(name)` |
 | `collection_prefix` | `""` | Put before the collection name of every model and of `client.collection(name)` (`"dev_"`), to keep environments that share a deployment apart |
 | `collection_names` | `None` | Collection names in place of the ones models declare (`{"users": "users_v2"}`); they take no prefix |
+| `store` | `None` | A `bsonic.testing.MemoryStore`: the client uses that in-memory MongoDB instead of a server, and ignores the connection's settings (see [Testing](../guides/testing.md)) |
+
+## `bsonic.testing.MemoryStore(...)`
+
+An in-memory MongoDB, which the clients given it share. See [Testing](../guides/testing.md).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `server_version` | `"8.0"` | The release whose answers it gives: `"7.0"` or `"8.0"` |
+| `topology` | `"replica_set"` | `"replica_set"` (a replica set of one member) or `"standalone"` (no transactions, snapshot reads or retryable writes, as a standalone server) |
+| `transaction_lifetime` | `60.0` | Seconds a transaction may run before the deployment aborts it (MongoDB's `transactionLifetimeLimitSeconds`) |
+
+## `bsonic.testing.memory_client(...)`
+
+A `Client` of an in-memory MongoDB.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `store` | `None` (a new one) | The `MemoryStore` to use; clients of one store see the same data |
+| `server_version` | `None` (`"8.0"`) | The release a new store follows (with `store`, refused: it is the store's) |
+| `topology` | `None` (`"replica_set"`) | The topology of a new store (with `store`, refused) |
+| `default_database` | `"test"` | The database of models whose class names none |
+| `options` | | Every other `Client` option (`app_name`, `timeout`, `retry_writes`, concerns, hooks, `telemetry`, ...); those of connections are not used |
+
+## `bsonic.testing.inject_fault(...)`
+
+Makes the next commands of an in-memory MongoDB fail, wait or lose their answer. Each attempt is a
+command: a read or a write the client retries meets the fault again while it has `times` left.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `target` | | A client of an in-memory MongoDB, or its `MemoryStore` (a fault applies to every client of the store) |
+| `commands` | `None` (every command) | The commands it applies to: `"insert"`, `"find"`, `"getMore"`, `"update"`, `"delete"`, `"findAndModify"`, `"aggregate"`, `"bulkWrite"` (a batch, as MongoDB 8.0), `"count"`, `"createIndexes"`, `"commitTransaction"`, ... |
+| `database` | `None` | Only commands on this database |
+| `collection` | `None` | Only commands on this collection |
+| `app_name` | `None` | Only commands of clients with this `app_name` |
+| `error` | `None` | Fail the command, without running it, with this code (`10107`), its name (`"NotWritablePrimary"`) or a short name (`"not_primary"`, `"primary_stepped_down"`, `"shutdown"`, `"interrupted"`, `"network_timeout"`, `"host_unreachable"`, `"exceeded_time_limit"`, `"max_time_expired"`, `"write_conflict"`, `"duplicate_key"`, `"unauthorized"`, `"internal"`) |
+| `message` | `None` (MongoDB's own) | The error's message |
+| `labels` | `None` (those MongoDB and the driver give it) | The error's labels |
+| `close_connection` | `False` | Close the connection before the command runs: a `NetworkError`, nothing applied |
+| `lose_response` | `False` | Run the command, then lose its answer: a `NetworkError`, the write applied (a retry is not applied twice) |
+| `write_concern_error` | `None` | Run the write, then report this write concern error: a code, a name, or `{"code": ..., "codeName": ..., "errmsg": ...}` |
+| `latency` | `None` | Seconds (or a `timedelta`) to wait before the command runs |
+| `times` | `1` | How many matching commands it applies to; `None`: every one until `clear_faults()` |
+| `skip` | `0` | How many matching commands to let through first |
 
 ## `WriteConcern(...)`
 

@@ -1,0 +1,648 @@
+//! The data of an in-memory deployment: databases, collections, the versions of their documents,
+//! their indexes, and the transactions that write them.
+//!
+//! Every document is a record that keeps its versions, each the document as a commit left it (or
+//! its deletion), and a transaction's uncommitted change, if one has changed it. A read sees the
+//! latest committed version, a transaction its snapshot and its own changes, and a snapshot read
+//! the version of its time. A write outside a transaction commits at once; a transaction's write
+//! waits in the record until the transaction commits (or aborts), and holds the record: another
+//! transaction that writes it conflicts (`WriteConflict`), and a write outside a transaction waits
+//! for it, as MongoDB's storage engine does. Versions no reader needs are dropped as readers
+//! finish.
+//!
+//! Unique indexes keep, for each key, the records whose latest version or uncommitted change has
+//! it: a write checks those, and refuses a second document with the key (`DuplicateKey`), or
+//! conflicts with the transaction that holds one of them.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Instant;
+
+use bson::{Bson, RawDocument, RawDocumentBuf};
+
+use super::index::Index;
+use crate::backend::Namespace;
+use crate::error::{Error, ErrorKind, TRANSIENT_TRANSACTION_ERROR};
+
+/// A stored document, shared by the versions and readers that hold it.
+pub(super) type Stored = Arc<RawDocumentBuf>;
+
+/// Who reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reader {
+    /// The latest committed versions.
+    Latest,
+    /// The versions as of a time (a snapshot session).
+    At(u64),
+    /// A transaction: its snapshot, and its own changes.
+    Transaction {
+        /// The transaction.
+        id: u64,
+        /// The time of its snapshot.
+        snapshot: u64,
+    },
+}
+
+/// Who writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Writer {
+    /// A write outside a transaction: committed at once.
+    Direct,
+    /// A transaction's write: committed with the transaction.
+    Transaction {
+        /// The transaction.
+        id: u64,
+        /// The time of its snapshot.
+        snapshot: u64,
+    },
+}
+
+impl Writer {
+    /// What the writer reads.
+    pub(super) fn reader(self) -> Reader {
+        match self {
+            Writer::Direct => Reader::Latest,
+            Writer::Transaction { id, snapshot } => Reader::Transaction { id, snapshot },
+        }
+    }
+
+    fn transaction(self) -> Option<u64> {
+        match self {
+            Writer::Direct => None,
+            Writer::Transaction { id, .. } => Some(id),
+        }
+    }
+}
+
+/// Why a write was not made.
+#[derive(Debug)]
+pub(super) enum Failure {
+    /// A transaction's write met another transaction's change, or a commit after its snapshot:
+    /// MongoDB's `WriteConflict`, which aborts the transaction.
+    Conflict,
+    /// A write outside a transaction met the change of an open transaction: it waits for the
+    /// transaction to end, and is made again.
+    Blocked(u64),
+    /// Refused (a duplicate key, a document an index cannot hold).
+    Refused(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Failure::Refused(error)
+    }
+}
+
+/// Why the deployment aborted a transaction (its later operations and its commit fail with
+/// `NoSuchTransaction`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Aborted {
+    /// One of its operations failed.
+    Failed,
+    /// It ran longer than the deployment's transaction lifetime.
+    Expired,
+    /// Its session started another transaction or ended.
+    Replaced,
+}
+
+/// A transaction the deployment knows.
+#[derive(Debug)]
+pub(super) struct Transaction {
+    /// The time of its snapshot.
+    pub snapshot: u64,
+    /// When it started (it expires after the transaction lifetime).
+    pub started: Instant,
+    /// The records it changed.
+    writes: Vec<(Namespace, u64)>,
+    /// Why the deployment aborted it, if it did.
+    pub aborted: Option<Aborted>,
+}
+
+/// A record: the versions of one document.
+#[derive(Debug, Default)]
+pub(super) struct Record {
+    /// The committed versions, oldest first: the time of the commit and the document (`None`:
+    /// deleted).
+    versions: Vec<(u64, Option<Stored>)>,
+    /// A transaction's change, not committed yet.
+    pending: Option<(u64, Option<Stored>)>,
+}
+
+impl Record {
+    /// The latest committed version.
+    pub(super) fn latest(&self) -> Option<&Stored> {
+        self.versions.last().and_then(|(_, document)| document.as_ref())
+    }
+
+    /// Whether an open transaction changed the document (its change is not committed yet).
+    pub(super) fn is_held(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// The time of the latest commit.
+    fn latest_time(&self) -> u64 {
+        self.versions.last().map_or(0, |(time, _)| *time)
+    }
+
+    /// The version as of `time`.
+    fn at(&self, time: u64) -> Option<&Stored> {
+        self.versions.iter().rev().find(|(committed, _)| *committed <= time).and_then(|(_, document)| document.as_ref())
+    }
+
+    /// The document as `reader` sees it.
+    pub(super) fn read(&self, reader: Reader) -> Option<&Stored> {
+        match reader {
+            Reader::Latest => self.latest(),
+            Reader::At(time) => self.at(time),
+            Reader::Transaction { id, snapshot } => match &self.pending {
+                Some((owner, document)) if *owner == id => document.as_ref(),
+                _ => self.at(snapshot),
+            },
+        }
+    }
+
+    /// The transaction whose change this record holds, if it is not `writer`.
+    fn held_against(&self, writer: Writer) -> Option<u64> {
+        match &self.pending {
+            Some((owner, _)) if writer.transaction() != Some(*owner) => Some(*owner),
+            _ => None,
+        }
+    }
+
+    /// The documents unique indexes hold keys of: the latest version and the pending change.
+    fn current(&self) -> impl Iterator<Item = &Stored> {
+        self.latest().into_iter().chain(self.pending.as_ref().and_then(|(_, document)| document.as_ref()))
+    }
+
+    /// Drops the versions no reader at `oldest` or later needs; whether nothing is left.
+    fn prune(&mut self, oldest: Option<u64>) -> bool {
+        let keep_from = match oldest {
+            None => self.versions.len().saturating_sub(1),
+            Some(oldest) => self.versions.iter().rposition(|(committed, _)| *committed <= oldest).unwrap_or(0),
+        };
+        if keep_from > 0 {
+            self.versions.drain(..keep_from);
+        }
+        // Only a deletion is left: no reader sees the document.
+        let deleted = matches!(self.versions.as_slice(), [(_, None)]);
+        self.pending.is_none() && (self.versions.is_empty() || deleted)
+    }
+}
+
+/// A collection.
+#[derive(Debug)]
+pub(super) struct Collection {
+    records: BTreeMap<u64, Record>,
+    next_record: u64,
+    /// The indexes, `_id_` first.
+    pub indexes: Vec<Index>,
+}
+
+impl Collection {
+    fn new() -> Self {
+        Collection { records: BTreeMap::new(), next_record: 1, indexes: vec![Index::id()] }
+    }
+
+    /// The documents `reader` sees, in the collection's order, with their records.
+    pub(super) fn scan(&self, reader: Reader) -> Vec<(u64, Stored)> {
+        self.records
+            .iter()
+            .filter_map(|(id, record)| record.read(reader).map(|document| (*id, Arc::clone(document))))
+            .collect()
+    }
+
+    /// The records whose latest version or pending change has `_id` equal to `id`: what the
+    /// unique index of `_id` finds.
+    pub(super) fn by_id(&self, id: &Bson) -> Vec<u64> {
+        self.indexes[0].find(std::slice::from_ref(id))
+    }
+
+    /// The record.
+    pub(super) fn record(&self, id: u64) -> Option<&Record> {
+        self.records.get(&id)
+    }
+
+    /// The index named `name`.
+    pub(super) fn index(&self, name: &str) -> Option<&Index> {
+        self.indexes.iter().find(|index| index.name == name)
+    }
+
+    /// Adds an index, with the entries of the documents stored: refuses a unique index of keys
+    /// that repeat, or of documents an index cannot hold.
+    pub(super) fn add_index(&mut self, mut index: Index) -> Result<(), Error> {
+        for (id, record) in &self.records {
+            for document in record.current() {
+                index.insert(*id, document)?;
+            }
+        }
+        if index.unique
+            && let Some((key, _)) = index.repeated()
+        {
+            return Err(index.duplicate_key(&key));
+        }
+        self.indexes.push(index);
+        Ok(())
+    }
+
+    /// Checks `document` against the unique indexes, as `writer` writes it to record `id`.
+    fn check(&self, id: u64, document: &RawDocument, writer: Writer) -> Result<(), Failure> {
+        for index in &self.indexes {
+            let keys = index.keys_of(document)?;
+            if !index.unique {
+                continue;
+            }
+            for key in keys {
+                for other in index.find(&key) {
+                    if other == id {
+                        continue;
+                    }
+                    let Some(record) = self.records.get(&other) else { continue };
+                    if let Some(owner) = record.held_against(writer) {
+                        return Err(match writer {
+                            Writer::Direct => Failure::Blocked(owner),
+                            Writer::Transaction { .. } => Failure::Conflict,
+                        });
+                    }
+                    let current = match writer {
+                        Writer::Transaction { id: transaction, .. } => match &record.pending {
+                            Some((owner, document)) if *owner == transaction => document.as_ref(),
+                            _ => record.latest(),
+                        },
+                        Writer::Direct => record.latest(),
+                    };
+                    let Some(current) = current else { continue };
+                    if index.keys_of(current)?.iter().any(|other| compare_keys(other, &key).is_eq()) {
+                        if let Writer::Transaction { snapshot, .. } = writer
+                            && record.latest_time() > snapshot
+                        {
+                            return Err(Failure::Conflict);
+                        }
+                        return Err(Failure::Refused(index.duplicate_key(&key)));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces the entries of record `id` in the indexes: those of `before` go, those of its
+    /// current documents come.
+    fn reindex(&mut self, id: u64, before: &[Stored]) {
+        let Some(record) = self.records.get(&id) else {
+            for index in &mut self.indexes {
+                for document in before {
+                    index.remove(id, document);
+                }
+            }
+            return;
+        };
+        let after: Vec<Stored> = record.current().cloned().collect();
+        for index in &mut self.indexes {
+            for document in before {
+                index.remove(id, document);
+            }
+            for document in &after {
+                // Checked before the write: an index holds every document written.
+                let _ = index.insert(id, document);
+            }
+        }
+    }
+}
+
+/// A database.
+#[derive(Debug, Default)]
+pub(super) struct Database {
+    /// Its collections.
+    pub collections: BTreeMap<String, Collection>,
+}
+
+/// The data of a deployment.
+#[derive(Debug, Default)]
+pub(super) struct State {
+    /// The databases.
+    pub databases: BTreeMap<String, Database>,
+    /// The time of the latest commit (a logical clock).
+    pub clock: u64,
+    next_transaction: u64,
+    /// The transactions that wrote or read, until their session lets them go.
+    pub transactions: HashMap<u64, Transaction>,
+    /// The times readers hold (transactions and snapshot sessions), by how many hold each.
+    snapshots: BTreeMap<u64, usize>,
+    /// Records that may hold versions no reader needs once the oldest snapshot is released.
+    unpruned: Vec<(Namespace, u64)>,
+    /// The clock of `$currentDate` and of the timestamps updates fill in.
+    pub update_clock: crate::mql::update::SystemClock,
+}
+
+impl State {
+    /// The collection, if it exists.
+    pub(super) fn collection(&self, namespace: &Namespace) -> Option<&Collection> {
+        self.databases.get(&namespace.database)?.collections.get(&namespace.collection)
+    }
+
+    /// The collection, created (with the index of `_id`) when it does not exist.
+    pub(super) fn collection_mut(&mut self, namespace: &Namespace) -> &mut Collection {
+        self.databases
+            .entry(namespace.database.clone())
+            .or_default()
+            .collections
+            .entry(namespace.collection.clone())
+            .or_insert_with(Collection::new)
+    }
+
+    /// The collection, if it exists.
+    pub(super) fn existing_mut(&mut self, namespace: &Namespace) -> Option<&mut Collection> {
+        self.databases.get_mut(&namespace.database)?.collections.get_mut(&namespace.collection)
+    }
+
+    /// The documents of a collection that `reader` sees, in the collection's order.
+    pub(super) fn scan(&self, namespace: &Namespace, reader: Reader) -> Vec<(u64, Stored)> {
+        self.collection(namespace).map(|collection| collection.scan(reader)).unwrap_or_default()
+    }
+
+    /// Writes `document` to record `id` of the collection (`None`: a new record; a document of
+    /// `None` deletes), as `writer` writes it. Returns the record.
+    pub(super) fn write(
+        &mut self,
+        namespace: &Namespace,
+        id: Option<u64>,
+        document: Option<Stored>,
+        writer: Writer,
+    ) -> Result<u64, Failure> {
+        if let Writer::Transaction { id: transaction, .. } = writer
+            && self.transactions.get(&transaction).is_none_or(|transaction| transaction.aborted.is_some())
+        {
+            return Err(Failure::Refused(no_such_transaction(transaction)));
+        }
+        let time = self.clock + 1;
+        let oldest = self.snapshots.keys().next().copied();
+        let collection = self.collection_mut(namespace);
+        let id = match id {
+            Some(id) => id,
+            None => {
+                let id = collection.next_record;
+                collection.next_record += 1;
+                id
+            }
+        };
+        if let Some(record) = collection.records.get(&id) {
+            if let Some(owner) = record.held_against(writer) {
+                return Err(match writer {
+                    Writer::Direct => Failure::Blocked(owner),
+                    Writer::Transaction { .. } => Failure::Conflict,
+                });
+            }
+            if let Writer::Transaction { snapshot, .. } = writer
+                && record.latest_time() > snapshot
+            {
+                return Err(Failure::Conflict);
+            }
+        }
+        if let Some(document) = &document {
+            collection.check(id, document, writer)?;
+        }
+        let before: Vec<Stored> =
+            collection.records.get(&id).map(|record| record.current().cloned().collect()).unwrap_or_default();
+        let record = collection.records.entry(id).or_default();
+        let mut remove = false;
+        match writer {
+            Writer::Direct => {
+                record.versions.push((time, document));
+                remove = record.prune(oldest);
+            }
+            Writer::Transaction { id: transaction, .. } => record.pending = Some((transaction, document)),
+        }
+        if remove {
+            collection.records.remove(&id);
+        }
+        collection.reindex(id, &before);
+        match writer {
+            Writer::Direct => {
+                self.clock = time;
+                if oldest.is_some() && !remove {
+                    self.unpruned.push((namespace.clone(), id));
+                }
+            }
+            Writer::Transaction { id: transaction, .. } => {
+                if let Some(transaction) = self.transactions.get_mut(&transaction) {
+                    transaction.writes.push((namespace.clone(), id));
+                }
+            }
+        }
+        Ok(id)
+    }
+
+    /// Starts a transaction whose snapshot is now.
+    pub(super) fn begin(&mut self) -> (u64, u64) {
+        self.next_transaction += 1;
+        let id = self.next_transaction;
+        let snapshot = self.clock;
+        self.hold(snapshot);
+        self.transactions
+            .insert(id, Transaction { snapshot, started: Instant::now(), writes: Vec::new(), aborted: None });
+        (id, snapshot)
+    }
+
+    /// Commits a transaction: its changes become the latest versions, at one time.
+    pub(super) fn commit(&mut self, id: u64) -> Result<(), Error> {
+        let Some(transaction) = self.transactions.get_mut(&id) else {
+            return Err(no_such_transaction(id));
+        };
+        if transaction.aborted.is_some() {
+            return Err(no_such_transaction(id));
+        }
+        let writes = std::mem::take(&mut transaction.writes);
+        let snapshot = transaction.snapshot;
+        self.transactions.remove(&id);
+        self.release(snapshot);
+        let time = self.clock + 1;
+        self.clock = time;
+        let oldest = self.snapshots.keys().next().copied();
+        for (namespace, record_id) in dedup(writes) {
+            let Some(collection) = self.existing_mut(&namespace) else { continue };
+            let Some(record) = collection.records.get_mut(&record_id) else { continue };
+            let Some((owner, document)) = record.pending.take() else { continue };
+            if owner != id {
+                record.pending = Some((owner, document));
+                continue;
+            }
+            let before: Vec<Stored> = record.latest().cloned().into_iter().chain(document.clone()).collect();
+            record.versions.push((time, document));
+            let remove = record.prune(oldest);
+            if remove {
+                collection.records.remove(&record_id);
+            }
+            collection.reindex(record_id, &before);
+            if oldest.is_some() && !remove {
+                self.unpruned.push((namespace, record_id));
+            }
+        }
+        self.prune();
+        Ok(())
+    }
+
+    /// Aborts a transaction: its changes are discarded. The deployment remembers why (its
+    /// session's later operations fail with `NoSuchTransaction`) until [`Self::forget`].
+    pub(super) fn abort(&mut self, id: u64, why: Aborted) {
+        let Some(transaction) = self.transactions.get_mut(&id) else { return };
+        if transaction.aborted.is_some() {
+            return;
+        }
+        transaction.aborted = Some(why);
+        let writes = std::mem::take(&mut transaction.writes);
+        let snapshot = transaction.snapshot;
+        self.release(snapshot);
+        for (namespace, record_id) in dedup(writes) {
+            let Some(collection) = self.existing_mut(&namespace) else { continue };
+            let Some(record) = collection.records.get_mut(&record_id) else { continue };
+            if !matches!(&record.pending, Some((owner, _)) if *owner == id) {
+                continue;
+            }
+            let before: Vec<Stored> = record.current().cloned().collect();
+            record.pending = None;
+            if record.versions.is_empty() {
+                collection.records.remove(&record_id);
+            }
+            collection.reindex(record_id, &before);
+        }
+        self.prune();
+    }
+
+    /// Lets go of a transaction the session no longer runs (aborting it if it is open).
+    pub(super) fn forget(&mut self, id: u64) {
+        self.abort(id, Aborted::Replaced);
+        self.transactions.remove(&id);
+    }
+
+    /// Why the deployment aborted a transaction, or `None` while it is open.
+    pub(super) fn aborted(&self, id: u64) -> Option<Aborted> {
+        match self.transactions.get(&id) {
+            Some(transaction) => transaction.aborted,
+            None => Some(Aborted::Replaced),
+        }
+    }
+
+    /// Holds the versions of `time` for a reader.
+    pub(super) fn hold(&mut self, time: u64) {
+        *self.snapshots.entry(time).or_default() += 1;
+    }
+
+    /// Releases a time [`Self::hold`] held.
+    pub(super) fn release(&mut self, time: u64) {
+        if let Some(count) = self.snapshots.get_mut(&time) {
+            *count -= 1;
+            if *count == 0 {
+                self.snapshots.remove(&time);
+                self.prune();
+            }
+        }
+    }
+
+    /// Drops the versions of the records written while readers held older ones, once no reader
+    /// needs them.
+    fn prune(&mut self) {
+        let oldest = self.snapshots.keys().next().copied();
+        if self.unpruned.is_empty() || oldest.is_some_and(|oldest| oldest >= self.clock) {
+            return;
+        }
+        let unpruned = std::mem::take(&mut self.unpruned);
+        for (namespace, record_id) in unpruned {
+            let Some(collection) = self.existing_mut(&namespace) else { continue };
+            let Some(record) = collection.records.get_mut(&record_id) else { continue };
+            if record.prune(oldest) {
+                collection.records.remove(&record_id);
+            } else if oldest.is_some() && record.versions.len() > 1 {
+                self.unpruned.push((namespace, record_id));
+            }
+        }
+    }
+
+    /// Aborts the open transactions that changed a collection of `database` (or the collection
+    /// `collection` of it), as dropping it does.
+    pub(super) fn abort_writers(&mut self, database: &str, collection: Option<&str>) {
+        let writers: Vec<u64> = self
+            .transactions
+            .iter()
+            .filter(|(_, transaction)| {
+                transaction.aborted.is_none()
+                    && transaction.writes.iter().any(|(namespace, _)| {
+                        namespace.database == database && collection.is_none_or(|name| name == namespace.collection)
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in writers {
+            self.abort(id, Aborted::Failed);
+        }
+    }
+
+    /// The open transactions older than `lifetime`.
+    pub(super) fn expired(&self, lifetime: std::time::Duration) -> Vec<u64> {
+        self.transactions
+            .iter()
+            .filter(|(_, transaction)| transaction.aborted.is_none() && transaction.started.elapsed() >= lifetime)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+}
+
+/// The records in the order they were first written, each once.
+fn dedup(writes: Vec<(Namespace, u64)>) -> Vec<(Namespace, u64)> {
+    let mut seen = BTreeSet::new();
+    writes
+        .into_iter()
+        .filter(|(namespace, id)| seen.insert((namespace.database.clone(), namespace.collection.clone(), *id)))
+        .collect()
+}
+
+/// MongoDB's answer to an operation or a commit of a transaction it aborted (251,
+/// `NoSuchTransaction`, labelled `TransientTransactionError`: run the transaction again).
+pub(super) fn no_such_transaction(number: u64) -> Error {
+    Error::server(
+        251,
+        Some("NoSuchTransaction".to_owned()),
+        format!("Transaction with {{ txnNumber: {number} }} has been aborted."),
+    )
+    .with_labels([TRANSIENT_TRANSACTION_ERROR])
+}
+
+/// MongoDB's answer to a transaction's write that met another transaction's change (112,
+/// `WriteConflict`, labelled `TransientTransactionError`).
+pub(super) fn write_conflict() -> Error {
+    Error::server(
+        112,
+        Some("WriteConflict".to_owned()),
+        "Caused by :: Write conflict during plan execution and yielding is disabled. :: Please retry your operation \
+         or multi-document transaction.",
+    )
+    .with_labels([TRANSIENT_TRANSACTION_ERROR])
+}
+
+/// Whether an error is a refusal of the write (its kind becomes [`ErrorKind::Write`]).
+pub(super) fn as_write_error(mut error: Error, index: Option<usize>) -> Error {
+    match &mut error.kind {
+        ErrorKind::Command => {
+            error.kind = ErrorKind::Write { index };
+            error.code_name = None;
+        }
+        ErrorKind::DuplicateKey { index: position, .. } => {
+            *position = index;
+            error.code_name = None;
+        }
+        _ => {}
+    }
+    error
+}
+
+/// Orders index keys as MongoDB compares them (numbers by value, strings by bytes).
+pub(super) fn compare_keys(a: &[Bson], b: &[Bson]) -> Ordering {
+    let simple = crate::mql::Collator::simple();
+    for (a, b) in a.iter().zip(b) {
+        let order = crate::mql::compare::compare(a.into(), b.into(), &simple);
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    a.len().cmp(&b.len())
+}

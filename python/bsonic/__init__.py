@@ -53,6 +53,7 @@ from bsonic import repository as repository
 from bsonic import results as results
 from bsonic import session as session
 from bsonic import telemetry as telemetry
+from bsonic import testing as testing
 from bsonic import types as types
 from bsonic._core import __version__ as __version__
 from bsonic.attributes import (
@@ -113,6 +114,7 @@ from bsonic.errors import (
     ShutdownError,
     TransactionConflictError,
     UniqueConstraintError,
+    UnsupportedFeatureError,
     UnsupportedTopologyError,
     ValidationError,
     VersionConflictError,
@@ -277,6 +279,7 @@ __all__ = [
     "UUIDCodec",
     "Unique",
     "UniqueConstraintError",
+    "UnsupportedFeatureError",
     "UnsupportedTopologyError",
     "UpdateAction",
     "UpdateResult",

@@ -710,9 +710,20 @@ fn engine_aggregate(
     let parsed = mql::pipeline::Pipeline::parse(mql::value::Arr::Owned(&stages), database, options)?;
     let mut catalog: HashMap<String, Vec<Document>> = case.collections.iter().cloned().collect();
     catalog.insert("c".to_owned(), case.documents.clone());
-    let docs: Vec<mql::value::Doc<'_>> = case.documents.iter().map(Into::into).collect();
+    let mut docs: Vec<mql::value::Doc<'_>> = case.documents.iter().map(Into::into).collect();
+    if parsed.reads_id_index() {
+        in_id_order(&mut docs);
+    }
     let context = mql::expression::Context::default();
     Ok(Answer::Documents(parsed.run(&docs, &catalog, &context)?))
+}
+
+/// The documents in the order of the index of `_id`, as the server reads them through it.
+fn in_id_order(documents: &mut [mql::value::Doc<'_>]) {
+    let simple = mql::collation::Collator::default();
+    let null = mql::value::Value::Null;
+    documents
+        .sort_by(|a, b| mql::compare::compare(a.get("_id").unwrap_or(null), b.get("_id").unwrap_or(null), &simple));
 }
 
 fn engine_find(documents: &[Document], find: &Find, options: &mql::Options) -> Result<Answer, mql::Error> {
@@ -727,7 +738,10 @@ fn engine_find(documents: &[Document], find: &Find, options: &mql::Options) -> R
         limit: find.limit.map(|limit| u64::try_from(limit).expect("a limit of at least 0")),
     };
     let parsed = mql::find::Find::parse(spec, options)?;
-    let docs: Vec<mql::value::Doc<'_>> = documents.iter().map(Into::into).collect();
+    let mut docs: Vec<mql::value::Doc<'_>> = documents.iter().map(Into::into).collect();
+    if parsed.reads_id_index() {
+        in_id_order(&mut docs);
+    }
     let found = parsed.select(&docs, NAMESPACE)?;
     let context = mql::expression::Context::default();
     let projected: Result<Vec<Document>, mql::Error> =
@@ -767,7 +781,12 @@ fn engine_update(documents: &[Document], update: &Update, options: &mql::Options
     if update.collation.is_some() {
         return Answer::NotImplemented("collations".to_owned());
     }
-    let filter = match mql::filter::Filter::parse(&update.filter, options) {
+    let filter = if update.upsert {
+        mql::filter::Filter::parse_upsert(&update.filter, options)
+    } else {
+        mql::filter::Filter::parse(&update.filter, options)
+    };
+    let filter = match filter {
         Ok(filter) => filter,
         Err(error) => return failed(error, documents.to_vec()),
     };

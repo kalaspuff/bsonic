@@ -255,7 +255,7 @@ async def test_an_optional_unique_field_is_unique_among_documents_with_a_value(m
 
 
 async def test_unique_keys_under_optional_documents_and_arrays_are_unique_among_documents_with_a_value(
-    models: bsonic.Client,
+    models: bsonic.Client, backend: str
 ) -> None:
     report = await models.ensure_indexes(Profile)
     profiles = models.model(Profile)
@@ -273,14 +273,19 @@ async def test_unique_keys_under_optional_documents_and_arrays_are_unique_among_
         assert raised.value.field == field_name
     (by_city,) = [name for name in names(report.created) if name.startswith("work.city_1_")]
     condition = Profile.work.city == "Oslo"
-    collection = profiles.collection
-    explained = await collection.database.command(
-        {"explain": {"find": collection.name, "filter": condition.to_filter()}, "verbosity": "queryPlanner"}
-    )
-    assert by_city in scanned(explained["queryPlanner"])
+    if backend == "mongodb":  # the in-memory MongoDB has no query planner to explain
+        assert by_city in await planned(profiles.collection, condition)
     assert len(await profiles.find(condition).all()) == 1
     assert len(await profiles.find(Profile.aliases.contains("ada")).all()) == 1
     assert len(await profiles.find(Profile.aliases == []).all()) == 3
+
+
+async def planned(collection: bsonic.Collection, condition: bsonic.Condition) -> set[str]:
+    """The indexes the server's plans of a ``find`` of ``condition`` scan."""
+    explained = await collection.database.command(
+        {"explain": {"find": collection.name, "filter": condition.to_filter()}, "verbosity": "queryPlanner"}
+    )
+    return scanned(explained["queryPlanner"])
 
 
 def scanned(explained: Any) -> set[str]:
@@ -297,7 +302,7 @@ def scanned(explained: Any) -> set[str]:
     return found
 
 
-async def test_lookups_by_an_optional_unique_field_use_its_partial_index(models: bsonic.Client) -> None:
+async def test_lookups_by_an_optional_unique_field_use_its_partial_index(models: bsonic.Client, backend: str) -> None:
     report = await models.ensure_indexes(Member)
     (handle,) = [name for name in names(report.created) if name.startswith("handle_1_")]
     members = models.model(Member)
@@ -306,11 +311,8 @@ async def test_lookups_by_an_optional_unique_field_use_its_partial_index(models:
         await members.create(Member(email=f"{number}@example.com", org_id=org, number=number, handle=f"h{number}"))
     condition = Member.handle == "h1"
     assert condition.to_filter() == {"handle": {"$eq": "h1", "$type": "string"}}
-    collection = members.collection
-    explained = await collection.database.command(
-        {"explain": {"find": collection.name, "filter": condition.to_filter()}, "verbosity": "queryPlanner"}
-    )
-    assert handle in scanned(explained["queryPlanner"])
+    if backend == "mongodb":  # the in-memory MongoDB has no query planner to explain
+        assert handle in await planned(members.collection, condition)
     assert [member.number for member in await members.find(condition).all()] == [1]
 
     ada, created = await members.get_or_create(Member.handle == "ada", email="ada@example.com", org_id=org, number=9)

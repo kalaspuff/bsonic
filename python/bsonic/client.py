@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Self, overload, override
 from urllib.parse import unquote
 
 from bsonic import _core
-from bsonic._core import CoreClient
+from bsonic._core import CoreClient, MemoryStore
 from bsonic._utils import LoopLocal, count, seconds
 from bsonic.change_stream import (
     ChangeStream,
@@ -73,6 +73,10 @@ DEFAULT_URI = "mongodb://localhost:27017"
 
 #: Wire compressors this build supports.
 type Compressor = Literal["snappy", "zlib"]
+
+#: What ``CoreClient.bulk_write`` answers: an outcome for each write, the write concern error, and
+#: the failure that left writes without an answer.
+type BulkWriteAnswer = tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]
 
 # Events taken from the core at a time; a call's events are all delivered, in such batches.
 _DRAIN_BATCH = 1024
@@ -139,6 +143,9 @@ class Client:
             :meth:`collection` (``"dev_"``), to keep environments that share a deployment apart.
         collection_names: Physical names of logical collection names (``{"users": "users_v2"}``);
             they take no prefix.
+        store: Use this in-memory MongoDB instead of a deployment (see :mod:`bsonic.testing`,
+            whose :func:`~bsonic.testing.memory_client` makes one): the connection string and the
+            options of connections are not used.
     """
 
     def __init__(
@@ -169,9 +176,13 @@ class Client:
         default_database: str | None = None,
         collection_prefix: str = "",
         collection_names: Mapping[str, str] | None = None,
+        store: MemoryStore | None = None,
     ) -> None:
         if not isinstance(uri, str):
             raise TypeError(f"uri must be a str, got {type(uri).__name__}")
+        if store is not None and not isinstance(store, MemoryStore):
+            raise TypeError(f"store must be a bsonic.testing.MemoryStore, got {type(store).__name__}")
+        self._store = store
         if not isinstance(collection_prefix, str):
             raise TypeError(f"collection_prefix must be a str, got {type(collection_prefix).__name__}")
         names = dict(collection_names or {})
@@ -229,7 +240,7 @@ class Client:
         self.events = EventDispatcher(logging)
         self.events.on_change(self._update_event_filter)
         self.telemetry = telemetry
-        self._recorder = TelemetryRecorder(telemetry, uri)
+        self._recorder = TelemetryRecorder(telemetry, uri if store is None else "memory")
         # The middleware as a tuple, replaced (never changed) when one is added or removed: a call
         # runs the chain it started with.
         self._middleware: tuple[Middleware, ...] = ()
@@ -245,7 +256,14 @@ class Client:
 
     @override
     def __repr__(self) -> str:
+        if self._store is not None:
+            return "<bsonic.Client memory>"
         return f"<bsonic.Client {_core.redact_uri(self._config['uri'])}>"
+
+    @property
+    def store(self) -> MemoryStore | None:
+        """The in-memory MongoDB the client uses (:mod:`bsonic.testing`); ``None`` for a server."""
+        return self._store
 
     # ---- lifecycle ------------------------------------------------------------------------
 
@@ -271,7 +289,11 @@ class Client:
             if self._core_client is None:
                 # The kinds hooks and logging want are recorded from the start: the first events
                 # of server monitoring come before connect() returns.
-                created = await CoreClient.connect(self._config, [kind.value for kind in self.events.wanted()])
+                wanted = [kind.value for kind in self.events.wanted()]
+                if self._store is not None:
+                    created = CoreClient.memory(self._config, self._store, wanted)
+                else:
+                    created = await CoreClient.connect(self._config, wanted)
                 # The loop of another thread may have connected meanwhile (each loop has its own
                 # connect lock): the first native client stored is the client's, and the others close.
                 with self._lock:
@@ -286,7 +308,10 @@ class Client:
                     self.events.emit(
                         EventKind.CLIENT_CONNECTED,
                         "client created",
-                        {"backend": created.backend, "uri": _core.redact_uri(self._config["uri"])},
+                        {
+                            "backend": created.backend,
+                            "uri": "memory" if self._store is not None else _core.redact_uri(self._config["uri"]),
+                        },
                     )
         core = self._core_client
         if core is None:  # closed by another thread while connecting
@@ -908,12 +933,15 @@ class Client:
         concerns: Concerns,
         target: Database | Collection,
         session: Session | None = None,
-    ) -> tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]:
+        answered: Callable[[BulkWriteAnswer], object] | None = None,
+    ) -> BulkWriteAnswer:
         """Writes on collections, an outcome each, in ``session`` (and its transaction) if given.
 
         ``target`` is what middleware and spans see the writes act on: their collection, or the
         database of their collections (a call writes to one database, so that guards of the
-        database see every write).
+        database see every write). ``answered`` gets the core's answer as it comes, before
+        middleware does: middleware that raises after ``call_next`` returned raises once the
+        writes were applied, and batches settle them from that answer.
 
         See ``CoreClient.bulk_write``: it raises only when nothing was sent.
         """
@@ -922,12 +950,14 @@ class Client:
 
         core = await scoped_core(self, concerns)
         native = await _native(self, session)
-        return await self._call(
-            "bulk_write",
-            target,
-            lambda stats: core.bulk_write(writes, ordered=ordered, session=native, stats=stats),
-            session=session,
-        )
+
+        async def perform(stats: CallStats | None) -> BulkWriteAnswer:
+            answer = await core.bulk_write(writes, ordered=ordered, session=native, stats=stats)
+            if answered is not None:
+                answered(answer)
+            return answer
+
+        return await self._call("bulk_write", target, perform, session=session)
 
     # ---- sessions and transactions -------------------------------------------------------
 

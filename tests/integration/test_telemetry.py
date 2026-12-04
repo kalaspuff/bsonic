@@ -314,11 +314,26 @@ async def test_operation_metrics_follow_the_database_conventions(
     assert "bsonic.client.operation.retries" not in found
 
 
+async def checked_in(client: bsonic.Client) -> tuple[bsonic.PoolMetrics, ...]:
+    """The client's pools once its operations gave their connections back.
+
+    An operation returns its connection as it ends, and the pool's own task checks it in (and
+    reports it) a moment later, so ``in_use`` can still count it right after the operation.
+    """
+    pools = client.metrics().pools
+    for _ in range(200):
+        if all(pool.in_use == 0 for pool in pools):
+            break
+        await asyncio.sleep(0.01)
+        pools = client.metrics().pools
+    return pools
+
+
 async def test_connection_pools_are_measured(
     traced: bsonic.Client, items: bsonic.Collection, telemetry: Telemetry
 ) -> None:
     await asyncio.gather(*(items.insert_one({"_id": n}) for n in range(8)))
-    pools = traced.metrics().pools
+    pools = await checked_in(traced)
     assert pools
     assert sum(pool.checkouts for pool in pools) >= 8
     assert all(pool.max_size == 100 and pool.in_use == 0 for pool in pools)

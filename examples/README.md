@@ -8,7 +8,9 @@ for it:
 python scripts/mongodb.py run -- uv run python examples/quickstart.py
 ```
 
-The test suite runs each one against every topology (`tests/integration/test_examples.py`).
+The test suite runs each one against every topology, and on the in-memory MongoDB
+(`tests/integration/test_examples.py`). `testing.py` makes an in-memory MongoDB of its own and
+needs no server.
 
 | Example | Shows |
 | --- | --- |
@@ -20,3 +22,4 @@ The test suite runs each one against every topology (`tests/integration/test_exa
 | [read_preference_and_concerns.py](read_preference_and_concerns.py) | Settings on a database, a collection and a call; reading your own writes from secondaries in a causally consistent session |
 | [change_streams.py](change_streams.py) | Changes as they happen with `watch()`, `update_lookup`, a resume token stored and resumed from |
 | [transactions.py](transactions.py) | A transfer in a transaction with `run_transaction`, an abort by exception, a causally consistent session |
+| [testing.py](testing.py) | The in-memory MongoDB of `bsonic.testing` (no server): a unique index's refusal, faults the client retries, a lost answer, expired documents purged, `collect()` |

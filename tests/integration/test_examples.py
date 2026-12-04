@@ -61,6 +61,9 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
             "events": ["Launch"],
         }
     ),
+    "testing": lambda result: (
+        result == {"taken": "email", "balance": 25, "unknown": True, "expired": 1, "calls": 1, "accounts": 1}
+    ),
     "read_preference_and_concerns": lambda result: (
         result
         == {
@@ -74,6 +77,10 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
 }
 #: Examples that make a client of their own (with settings the test's client does not have).
 OWN_CLIENT = {"observability"}
+#: Examples that make an in-memory MongoDB of their own, whatever the tests run on.
+OWN_MEMORY = {"testing"}
+#: Examples that need what the in-memory MongoDB does not implement.
+SERVER_ONLY = {"change_streams": "change streams"}
 #: What an example returns on a standalone server, where it differs (no transactions).
 STANDALONE: dict[str, Callable[[Any], bool]] = {
     "transactions": lambda balances: balances is None,
@@ -91,12 +98,17 @@ async def test_example_runs(
     models: bsonic.Client,
     database: bsonic.Database,
     topology: str,
-    mongodb_uri: str,
+    backend: str,
+    request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if backend == "memory" and name in SERVER_ONLY:
+        pytest.skip(f"in-memory MongoDB: {SERVER_ONLY[name]}")
     module = importlib.import_module(f"examples.{name}")
     if name in OWN_CLIENT:
-        monkeypatch.setenv("BSONIC_TEST_URI", mongodb_uri)
+        monkeypatch.setenv("BSONIC_TEST_URI", request.getfixturevalue("mongodb_uri"))  # skips on memory
+        result = await module.main(None, database.name)
+    elif name in OWN_MEMORY:
         result = await module.main(None, database.name)
     else:
         result = await module.main(models, database.name)  # a client whose default database is the test's

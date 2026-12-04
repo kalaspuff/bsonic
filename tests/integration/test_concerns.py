@@ -29,6 +29,7 @@ def hosts(uri: str) -> list[str]:
     return uri.removeprefix("mongodb://").split("/", 1)[0].split(",")
 
 
+@pytest.mark.server("the profiler, which records the commands")
 async def test_read_concerns_reach_the_server(database: bsonic.Database, topology: str) -> None:
     if topology == "sharded":
         pytest.skip("mongos does not profile: the shards would")

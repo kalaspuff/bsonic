@@ -27,7 +27,8 @@ others written. Each written instance is bound, gets its automatic fields and ru
 ``after_*`` hooks, as with the repository's method; and when writes failed,
 :class:`~bsonic.errors.BatchWriteError` lists each with its error (``.failed``), the writes that
 were not sent (``.unsent``) and what was written (``.result``). bsonic sends nothing again by
-itself.
+itself, and a write whose request the server answered is never queued again: when middleware
+raises after the answer came, the writes are settled from it, and the exception raised then.
 """
 
 from __future__ import annotations
@@ -83,9 +84,16 @@ _INSERTED, _UPDATED, _DELETED, _FAILED, _NOT_SENT, _UNKNOWN = range(6)
 #: Writes of a batch that go in one request: all of them are to collections of one database.
 type Part = Sequence[tuple[Queued, _Prepared]]
 
-#: Sends a part of a batch: an outcome for each write, the write concern error, and the failure that
-#: left writes without an answer (``CoreClient.bulk_write``).
-type Send = Callable[[Part], Awaitable[tuple[list[BulkWriteOutcome], Any, Any]]]
+#: The answer to a part of a batch: an outcome for each write, the write concern error, and the
+#: failure that left writes without an answer (``CoreClient.bulk_write``).
+type Answer = tuple[list[BulkWriteOutcome], Any, Any]
+
+#: Takes the answer to a part of a batch as it comes, before middleware sees it.
+type Answered = Callable[[Answer], object]
+
+#: Sends a part of a batch, and gives ``Answered`` its answer as it comes: middleware may raise
+#: after the server answered, and the answer still says what the writes did.
+type Send = Callable[[Part, Answered], Awaitable[Answer]]
 
 
 @dataclass(slots=True)
@@ -151,22 +159,34 @@ def requests(part: Part) -> list[BulkWriteSpec]:
 
 
 async def write_batch(
-    prepared: Sequence[tuple[Queued, _Prepared]], send: Send, *, ordered: bool = False
+    prepared: Sequence[tuple[Queued, _Prepared]],
+    send: Send,
+    *,
+    ordered: bool = False,
+    settled: Callable[[BatchWriteResult], object] | None = None,
 ) -> BatchWriteResult:
     """Sends prepared writes with ``send``, settles each with its outcome, and runs ``after_*`` hooks.
 
     ``send`` sends a part of the batch, whose writes are all in one database, and applies the
     batch's order; ``ordered`` says whether it does, so that the batch stops at a write that
-    matched nothing too (:func:`_send`).
+    matched nothing too (:func:`_send`). ``settled`` gets what was written once the writes are
+    settled, before anything is raised.
+
+    Middleware that raises after the server answered a part does not make its writes look unsent:
+    they are settled from the answer, and the middleware's exception is raised once the batch is
+    settled (an ordered batch sends nothing after that part).
 
     Raises:
         BatchWriteError: Writes failed, were not sent, or were not acknowledged as the write
             concern asks; the others were written.
         BsonicError: The batch was not sent (nothing was written).
+        Exception: An ``after_*`` hook raised, or middleware raised after the server answered;
+            the writes are settled.
     """
     if not prepared:
         return BatchWriteResult()
-    outcomes, concern, error, explained = await _send(prepared, send, ordered)
+    late: list[Exception] = []
+    outcomes, concern, error, explained = await _send(prepared, send, ordered, late)
     counts = {"created": 0, "replaced": 0, "updated": 0, "deleted": 0}
     done: list[_Prepared] = []
     failed: dict[int, BsonicError] = {}
@@ -234,6 +254,10 @@ async def write_batch(
             except Exception as problem:  # noqa: BLE001 - raised once every hook ran
                 hook_errors.append(problem)
     result = BatchWriteResult(**counts)
+    if settled is not None:
+        settled(result)
+    # Raised once the batch is settled: a hook's exception, or middleware's after an answer.
+    surfaced = hook_errors[0] if hook_errors else late[0] if late else None
     if failed or unsent or concern is not None:
         failures = [
             FailedWrite(entry.kind, entry.target, entry.model, failed[index])
@@ -248,13 +272,13 @@ async def write_batch(
             write_concern_error=concern if isinstance(concern, WriteConcernError) else None,
         )
         raised.operation = "bulk_write"
-        if hook_errors:
-            raise raised from hook_errors[0]
+        if surfaced is not None:
+            raise raised from surfaced
         if isinstance(error, Exception):
             raise raised from error  # why writes were not sent, or got no answer
         raise raised
-    if hook_errors:
-        raise hook_errors[0]
+    if surfaced is not None:
+        raise surfaced
     return result
 
 
@@ -285,26 +309,47 @@ def _ends_part(prepared: Part, index: int) -> bool:
     )
 
 
+async def _answer(send: Send, part: Part, late: list[Exception]) -> Answer:
+    """Sends ``part``: its answer, even when middleware raised after the server gave it.
+
+    That exception goes in ``late``, to be raised once the batch is settled: the writes were
+    sent, and must not look unsent (whoever sends them again might apply them twice).
+
+    Raises:
+        Exception: Nothing was sent: what the core raised (it raises only then), or what middleware
+            raised before the request went.
+    """
+    answers: list[Answer] = []
+    try:
+        return await send(part, answers.append)
+    except Exception as problem:
+        if not answers:
+            raise
+        late.append(problem)
+        return answers[-1]
+
+
 async def _send(
-    prepared: Part, send: Send, ordered: bool
+    prepared: Part, send: Send, ordered: bool, late: list[Exception]
 ) -> tuple[list[BulkWriteOutcome], Any, Any, dict[int, Explained]]:
     """Sends the batch: an outcome for each write, and what else the answers said.
 
     It returns the outcomes, the write concern error, the failure that left writes without an
-    answer, and the errors of the writes that matched nothing that it read already.
+    answer, and the errors of the writes that matched nothing that it read already. What
+    middleware raised after a part was answered goes in ``late`` (:func:`_answer`).
 
     The writes to each database go in parts of their own (an operation each, which middleware
     sees the database of). MongoDB stops an ordered bulk write only at a write it refuses: a write
     that matched nothing (a stale version, a condition that does not hold) is an answer like any
     other, and the writes after it are applied. So an ordered batch goes in parts that each end at
     a write that may match nothing (or before a write to another database), and the next part goes
-    only if that write did not fail.
+    only if that write did not fail. It stops after a part whose middleware raised too.
 
     Raises:
         Exception: Nothing was sent: what the first part raised.
     """
     if not ordered:
-        return await _send_unordered(prepared, send)
+        return await _send_unordered(prepared, send, late)
     outcomes: list[BulkWriteOutcome] = []
     concern: Any = None
     error: Any = None
@@ -313,7 +358,7 @@ async def _send(
         start = len(outcomes)
         end = next((index + 1 for index in range(start, len(prepared)) if _ends_part(prepared, index)), len(prepared))
         try:
-            answered, part_concern, part_error = await send(prepared[start:end])
+            answered, part_concern, part_error = await _answer(send, prepared[start:end], late)
         except Exception as problem:
             if not outcomes:
                 raise
@@ -322,6 +367,8 @@ async def _send(
         outcomes.extend(answered)
         concern = part_concern if concern is None else concern
         error = part_error if error is None else error
+        if late:
+            break  # middleware raised after this part was answered
         if any(code not in (_INSERTED, _UPDATED, _DELETED) for code, _ in answered):
             break  # MongoDB stopped at a write it refused, or the answer was lost
         last = end - 1
@@ -333,13 +380,15 @@ async def _send(
     return outcomes, concern, error, explained
 
 
-async def _send_unordered(prepared: Part, send: Send) -> tuple[list[BulkWriteOutcome], Any, Any, dict[int, Explained]]:
+async def _send_unordered(
+    prepared: Part, send: Send, late: list[Exception]
+) -> tuple[list[BulkWriteOutcome], Any, Any, dict[int, Explained]]:
     """Sends an unordered batch: in one part, or a part for each database it writes to (each goes on its own)."""
     parts: dict[str, list[int]] = {}
     for index, (_, write) in enumerate(prepared):
         parts.setdefault(_database(write), []).append(index)
     if len(parts) == 1:
-        outcomes, concern, error = await send(prepared)
+        outcomes, concern, error = await _answer(send, prepared, late)
         return outcomes, concern, error, {}
     outcomes = [(_NOT_SENT, None)] * len(prepared)
     concern: Any = None
@@ -348,7 +397,7 @@ async def _send_unordered(prepared: Part, send: Send) -> tuple[list[BulkWriteOut
     sent = False
     for positions in parts.values():
         try:
-            answered, part_concern, part_error = await send([prepared[index] for index in positions])
+            answered, part_concern, part_error = await _answer(send, [prepared[index] for index in positions], late)
         except Exception as problem:  # noqa: BLE001 - its writes were not sent; raised if no part was
             refused = problem if refused is None else refused
             continue
@@ -583,7 +632,9 @@ class BatchWriter:
                 sent (``.unsent``); the others were written, and are no longer queued.
             Exception: A write could not be prepared (a hook or a model validator raised, a
                 value cannot be stored), or the batch could not be sent: nothing was sent, and
-                the writes stay queued, but for the one that could not be prepared.
+                the writes stay queued, but for the one that could not be prepared. Or an
+                ``after_*`` hook, or middleware after the server answered, raised: the writes
+                were made, are settled and counted in :attr:`result`, and are no longer queued.
         """
         pending, self._pending = self._pending, []
         self._instances = set()
@@ -610,27 +661,28 @@ class BatchWriter:
             if write is not None:
                 prepared.append((entry, write))
 
-        answered = False
+        answered = False  # whether the server answered a part: its writes are never queued again
 
-        async def send(part: Part) -> tuple[list[BulkWriteOutcome], Any, Any]:
-            nonlocal answered
-            outcomes = await self.client._bulk_write(
-                requests(part), ordered=self.ordered, concerns=self._concerns, target=_target(part)
+        async def send(part: Part, answer: Answered) -> Answer:
+            def heard(output: Answer) -> None:
+                nonlocal answered
+                answered = True
+                answer(output)
+
+            return await self.client._bulk_write(
+                requests(part), ordered=self.ordered, concerns=self._concerns, target=_target(part), answered=heard
             )
-            answered = True
-            return outcomes
 
         try:
-            result = await write_batch(prepared, send, ordered=self.ordered)
-        except BatchWriteError as error:
-            self.result += error.result
-            raise
+            return await write_batch(prepared, send, ordered=self.ordered, settled=self._count)
         except Exception:
             if not answered:
                 self._requeue(pending)  # the core raises only when nothing was sent
             raise
+
+    def _count(self, result: BatchWriteResult) -> None:
+        """Adds what a flush wrote to :attr:`result`, also when it raises."""
         self.result += result
-        return result
 
     def _requeue(self, entries: list[Queued]) -> None:
         """Puts writes that were not sent back ahead of those queued since."""
