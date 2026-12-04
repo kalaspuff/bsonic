@@ -31,10 +31,31 @@ client = bsonic.Client(
 ones. Log records carry the event as `record.bsonic` (kind, message, fields, level), so JSON
 formatters can emit structured logs.
 
+bsonic logs nothing until the application configures logging. As Python's [logging
+HOWTO](https://docs.python.org/3/howto/logging.html#configuring-logging-for-a-library) asks of
+libraries, the `bsonic` logger has a `logging.NullHandler`, so that Python's last-resort handler
+does not print its warnings to stderr; once the application configures logging
+(`logging.basicConfig()`, a handler on the root logger or on `bsonic`), the records go where it
+says, at the levels below. Errors are raised, never only logged: a client that cannot reach its
+servers fails its operations with `ServerSelectionError`, whose message says what each server was
+found to be, or why it could not be reached:
+
+```text
+ServerSelectionError: ping: no suitable server was found within server_selection_timeout:
+127.0.0.1:1 could not be reached (network error: Connection refused (os error 111)); is each server
+running and reachable from here, and are the connection string's hosts and ports right?
+```
+
+A server that cannot be reached fails a heartbeat every half second while operations wait for it,
+and every `heartbeatFrequencyMS` of the connection string (10 s) otherwise: `server.heartbeat_failed` is a debug event, one
+for each check. The change of state is the warning: `server.changed` is logged at warning level
+when a server becomes unreachable (`Unknown`), and at info level for the other changes (a new
+primary, a member back). A level in `LoggingConfig(levels=...)` replaces both.
+
 | Category | Kinds | Why you care |
 | --- | --- | --- |
 | `operation` | `succeeded` (debug), `failed` and `retried` (info), `slow` and `cancelled` (warning) | every operation, with its duration, attempts, documents and bytes; retries after network errors and failovers; latency; a write cancelled after it was sent, and what it did |
-| `server`, `topology` | `server.changed`, `server.heartbeat_failed`, `topology.changed` | a new primary, a member that stopped answering, a replica set that lost its primary |
+| `server`, `topology` | `server.changed` (info; warning when a server becomes unreachable), `server.heartbeat_failed` (debug), `topology.changed` (info) | a new primary, a member that stopped answering, a replica set that lost its primary |
 | `pool` | `cleared`, `checkout_failed` | connections dropped after errors, a pool that cannot give a connection |
 | `transaction`, `change_stream` | `transaction.retry`, `change_stream.resumed` | transactions run again, streams that resumed after a failover |
 | `document` | `skipped` | documents a query left out because they do not fit their model |

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -265,6 +266,12 @@ async def test_an_unreachable_server_fails_server_selection() -> None:
         assert caught.value.retryable
         assert caught.value.operation == "ping"
         assert isinstance(caught.value, bsonic.NetworkError)
+        # What was tried and why it failed, without the driver's labels of a refused connection.
+        # (Windows takes longer than the 50 ms to refuse it: the server has not answered yet.)
+        message = str(caught.value)
+        assert re.search(r"127\.0\.0\.1:1 (could not be reached \(network error: |has not answered yet)", message)
+        assert "is each server running and reachable from here" in message
+        assert "labels" not in message
         metrics = client.metrics()
         assert metrics.operations["ping"].calls == 1
         assert metrics.operations["ping"].errors == 1
@@ -449,6 +456,45 @@ def test_a_driver_that_does_not_stop_in_time_is_logged_as_a_warning(caplog: pyte
     assert record.getMessage() == f"{message} backend=mongodb wait=5"
     assert [event.kind for event in seen] == [EventKind.CLIENT_CLOSE_TIMED_OUT]
     assert seen[0].level == "warning"
+
+
+def test_a_server_that_stops_answering_is_a_warning_and_its_heartbeats_debug(caplog: pytest.LogCaptureFixture) -> None:
+    dispatcher = EventDispatcher()
+    seen: list[bsonic.Event] = []
+    dispatcher.subscribe("server.*", seen.append)
+    with caplog.at_level(logging.DEBUG, logger="bsonic"):
+        dispatcher.dispatch(
+            [
+                ("server.heartbeat_failed", "a:1 did not answer its heartbeat", {"address": "a:1"}),
+                ("server.changed", "a:1 is now Unknown (was RsPrimary)", {"new": "Unknown", "previous": "RsPrimary"}),
+                ("server.changed", "a:1 is now RsPrimary (was Unknown)", {"new": "RsPrimary", "previous": "Unknown"}),
+            ]
+        )
+    levels = [record.levelno for record in caplog.records if record.name == "bsonic.server"]
+    assert levels == [logging.DEBUG, logging.WARNING, logging.INFO]
+    assert [event.level for event in seen] == ["debug", "warning", "info"]
+    # A level the application chose wins.
+    configured = EventDispatcher(LoggingConfig(levels={"server.changed": "error"}))
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="bsonic"):
+        configured.dispatch([("server.changed", "a:1 is now Unknown (was RsPrimary)", {"new": "Unknown"})])
+    assert [record.levelno for record in caplog.records if record.name == "bsonic.server"] == [logging.ERROR]
+
+
+def test_bsonic_logs_nothing_until_the_application_configures_logging() -> None:
+    # Python's last-resort handler prints warnings of loggers without handlers to stderr: bsonic's
+    # logger has a NullHandler, as libraries should, so its warnings wait for the application's.
+    import subprocess
+    import sys
+
+    program = (
+        "import logging, bsonic\n"
+        "logging.getLogger('bsonic.server').warning('a:1 is now Unknown')\n"
+        "logging.basicConfig()\n"
+        "logging.getLogger('bsonic.server').warning('configured')\n"
+    )
+    done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=True)
+    assert done.stderr == "WARNING:bsonic.server:configured\n"
 
 
 def test_the_python_event_kinds_mirror_the_core() -> None:

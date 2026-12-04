@@ -654,6 +654,14 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
         true
     }
 
+    /// Why no server could be selected for an operation that failed with
+    /// [`ErrorKind::ServerSelection`](crate::error::ErrorKind::ServerSelection), in words: what
+    /// each server was found to be, or why it could not be reached. `None` (the default): the
+    /// error's own message says it.
+    fn explain_selection(&self) -> Option<String> {
+        None
+    }
+
     /// The version of the deployment's servers: of the primary (or, during an election, of
     /// another member), or of the router of a sharded cluster. A backend that is not a MongoDB
     /// server reports the version whose behaviour it follows.
