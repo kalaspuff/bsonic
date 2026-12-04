@@ -114,19 +114,22 @@ class Queued:
     def described(self) -> BatchWrite:
         return BatchWrite(self.kind, self.target, self.model)
 
-    async def prepared(self) -> _Prepared | None:
-        """The write, prepared as its repository prepares it (``None``: a save of an unchanged instance)."""
+    def prepared(self) -> Awaitable[_Prepared | None]:
+        """The write, prepared as its repository prepares it (``None``: a save of an unchanged instance).
+
+        It is the repository's coroutine itself, which saves a coroutine of its own for each write.
+        """
         repository = self.repository
         if self.kind == "create":
-            return await repository._prepare_create(self.target, "create")
+            return repository._prepare_create(self.target, "create")
         if self.kind == "put":
-            return await repository._prepare_put(self.target, "put")
+            return repository._prepare_put(self.target, "put")
         if self.kind == "save":
-            return await repository._prepare_save(self.target, self.condition, "save")
+            return repository._prepare_save(self.target, self.condition, "save")
         assert self.plan is not None
         if self.kind == "update":
-            return await repository._prepare_update(self.plan)
-        return await repository._prepare_delete(self.plan)
+            return repository._prepare_update(self.plan)
+        return repository._prepare_delete(self.plan)
 
 
 async def prepare(queued: Sequence[Queued]) -> list[tuple[Queued, _Prepared]]:
@@ -155,7 +158,15 @@ def note(error: BaseException, position: int, entry: Queued) -> None:
 
 def requests(part: Part) -> list[BulkWriteSpec]:
     """The writes of ``part`` as ``CoreClient.bulk_write`` takes them."""
-    return [write.request() for _, write in part]
+    specs: list[BulkWriteSpec] = []
+    repository: Repository[Any] | None = None
+    namespace = ("", "")
+    for _, write in part:
+        if write.repository is not repository:  # the writes of a batch are mostly of one repository
+            repository = write.repository
+            namespace = repository._namespace()
+        specs.append(write.request(*namespace))
+    return specs
 
 
 async def write_batch(
@@ -255,7 +266,7 @@ async def write_batch(
             write.repository._written(instance, write.document, write.stamps)
     hook_errors: list[Exception] = []
     for write in done:  # every instance is final before the first hook runs
-        if write.instance is not None:
+        if write.instance is not None and _AFTER[write.kind] in write.info.schema.hooks:
             try:
                 await _run_hooks(write.instance, write.info.schema, _AFTER[write.kind])
             except Exception as problem:  # noqa: BLE001 - raised once every hook ran
@@ -391,6 +402,10 @@ async def _send_unordered(
     prepared: Part, send: Send, late: list[Exception]
 ) -> tuple[list[BulkWriteOutcome], Any, Any, dict[int, Explained]]:
     """Sends an unordered batch: in one part, or a part for each database it writes to (each goes on its own)."""
+    repository = prepared[0][1].repository
+    if all(write.repository is repository for _, write in prepared):  # one collection
+        outcomes, concern, error = await _answer(send, prepared, late)
+        return outcomes, concern, error, {}
     parts: dict[str, list[int]] = {}
     for index, (_, write) in enumerate(prepared):
         parts.setdefault(_database(write), []).append(index)

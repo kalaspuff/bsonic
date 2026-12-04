@@ -137,8 +137,8 @@ documents of 10 fields and an embedded document (`scripts/benchmark.py`):
 | find 100 | 296 µs | 321 µs | 335 µs | 456 µs | 520 µs |
 | find 10,000 | 21.1 ms | 30.7 ms | 26.1 ms | 41.3 ms | 60.4 ms |
 | find 100,000 | 251 ms | 388 ms | 373 ms | 518 ms | 1,066 ms |
-| insert one | 103 µs | 105 µs | 128 µs | 147 µs | 137 µs |
-| insert 1,000 in one call | 7.6 ms | 8.0 ms | 3.9 ms | 11.8 ms | 7.5 ms |
+| insert one | 102 µs | 107 µs | 129 µs | 146 µs | 139 µs |
+| insert 1,000 in one call | 6.0 ms | 7.6 ms | 3.8 ms | 11.9 ms | 7.6 ms |
 
 Writes include building the objects, which bsonic's models and pydantic's check as they are made.
 "bsonic + pydantic" reads `bsonic.PydanticModel`s that bsonic builds as `model_construct()` does;
