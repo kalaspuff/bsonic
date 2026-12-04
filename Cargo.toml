@@ -13,7 +13,26 @@ authors = ["Carl Oscar Aaro <hello@carloscar.com>"]
 
 [workspace.dependencies]
 bsonic-core = { path = "crates/bsonic-core", version = "0.1.0" }
+async-trait = "0.1"
+# The `bson` crate the driver uses (bson 3, selected by the driver's `bson-3` feature).
+bson = { version = "3.1", default-features = false, features = ["compat-3-0-0", "serde"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.3"
+# The official MongoDB driver: connection strings, SRV, TLS (rustls with ring), authentication,
+# server selection, pooling, sessions, retryable reads and writes. Its default features select
+# bson 2; `bson-3` and `compat-3-3-0` select bson 3 instead.
+mongodb = { version = "3.10", default-features = false, features = [
+    "compat-3-3-0",
+    "bson-3",
+    "rustls-tls",
+    "dns-resolver",
+    "snappy-compression",
+    "zlib-compression",
+] }
+parking_lot = "0.13"
 pyo3 = { version = "0.30", features = ["abi3-py312"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync", "macros"] }
 
 # Local/editable builds: optimized but quick to compile.
 [profile.release]

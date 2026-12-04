@@ -11,6 +11,19 @@ readme = "../../README.md"
 keywords = ["mongodb", "bson", "orm", "database"]
 categories = ["database", "asynchronous"]
 
+[dependencies]
+async-trait.workspace = true
+bson.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+mongodb.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

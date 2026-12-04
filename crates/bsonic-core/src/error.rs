@@ -1,0 +1,378 @@
+//! Error model for the core.
+//!
+//! Every fallible operation returns [`Result<T>`]. An [`Error`] has a [`ErrorKind`] (a small,
+//! typed set that the Python layer maps to exception classes), the server's code, code name and
+//! error labels where the server sent them, and [`Error::is_retryable`] tells callers whether
+//! trying the same operation again may succeed.
+//!
+//! The driver's errors are classified in one place, `backend::driver::errors`; nothing of the
+//! driver's error types leaves that module.
+//!
+//! Messages never quote document values, with one exception that cannot be helped: the
+//! server's own `errmsg` of a command error, which some commands write with values in it. The
+//! message of a duplicate key error, whose server message always quotes the key, is bsonic's own
+//! and names the index and its key pattern; the key itself is in [`ErrorKind::DuplicateKey`].
+
+use std::fmt;
+
+use bson::RawDocumentBuf;
+
+/// Convenience alias used throughout the crate.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Error codes of duplicate key errors (`DuplicateKey`, and the codes of older servers).
+pub const DUPLICATE_KEY_CODES: [i32; 3] = [11000, 11001, 12582];
+
+/// Error codes of operations that ran out of time on the server (`MaxTimeMSExpired`,
+/// `ExceededTimeLimit`).
+pub const TIME_LIMIT_CODES: [i32; 2] = [50, 262];
+
+/// Error codes of authentication failures (`AuthenticationFailed`).
+pub const AUTHENTICATION_CODES: [i32; 1] = [18];
+
+/// Error codes after which the same operation may succeed when sent again: the server stepped
+/// down, is shutting down or not reachable, or the write concern timed out (see the retryable
+/// reads and writes specifications).
+pub const RETRYABLE_CODES: [i32; 13] = [6, 7, 89, 91, 134, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436];
+
+/// Error labels that mark an error as retryable.
+pub const RETRYABLE_LABELS: [&str; 3] = ["RetryableWriteError", "RetryableError", "TransientTransactionError"];
+
+/// What went wrong, in the small typed set the Python layer maps to exception classes.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Invalid client configuration or connection string, detected before any I/O.
+    Configuration,
+    /// An invalid argument, detected before any I/O (by bsonic or by the driver).
+    InvalidArgument,
+    /// The server answered with bytes that are not valid BSON, or a reply bsonic cannot read.
+    InvalidResponse,
+    /// The server refused a command (see [`Error::code`]).
+    Command,
+    /// The server refused a write.
+    Write {
+        /// The position of the document in an `insert_many`, if the write was one of many.
+        index: Option<usize>,
+    },
+    /// A write would have stored a second document with the same key in a unique index.
+    DuplicateKey {
+        /// The position of the document in an `insert_many`, if the write was one of many.
+        index: Option<usize>,
+        /// The name of the unique index.
+        index_name: Option<String>,
+        /// The index's key pattern (`{"email": 1}`).
+        key_pattern: Option<RawDocumentBuf>,
+        /// The key the write would have stored a second time (`{"email": "ada@example.com"}`).
+        key_value: Option<RawDocumentBuf>,
+    },
+    /// The write was applied, but not acknowledged by as many members as its write concern asks
+    /// for (or not in time).
+    WriteConcern,
+    /// Some writes of an `insert_many` were refused.
+    BulkWrite {
+        /// The refused writes, each a [`ErrorKind::Write`] or [`ErrorKind::DuplicateKey`] error
+        /// with its position.
+        write_errors: Vec<Error>,
+        /// The write concern error, if the writes that were applied were not acknowledged as
+        /// asked.
+        write_concern_error: Option<Box<Error>>,
+        /// The positions of the documents that were inserted.
+        inserted: Vec<usize>,
+    },
+    /// A network failure: the connection could not be established, broke or timed out.
+    Network,
+    /// No server suitable for the operation was found within the server selection timeout.
+    ServerSelection,
+    /// The operation ran out of time: the server's time limit (`MaxTimeMSExpired`), or the
+    /// client's `timeout`. A write that ran out of time on the client may have been applied.
+    Timeout,
+    /// The server refused the credentials, or the authentication mechanism failed.
+    Authentication,
+    /// The client is closed, or the interpreter is exiting.
+    Shutdown,
+    /// Anything else (an incompatible server, an internal error of the driver).
+    Other,
+}
+
+impl ErrorKind {
+    /// A short name of the kind (`"duplicate_key"`), for events and logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Configuration => "configuration",
+            Self::InvalidArgument => "invalid_argument",
+            Self::InvalidResponse => "invalid_response",
+            Self::Command => "command",
+            Self::Write { .. } => "write",
+            Self::DuplicateKey { .. } => "duplicate_key",
+            Self::WriteConcern => "write_concern",
+            Self::BulkWrite { .. } => "bulk_write",
+            Self::Network => "network",
+            Self::ServerSelection => "server_selection",
+            Self::Timeout => "timeout",
+            Self::Authentication => "authentication",
+            Self::Shutdown => "shutdown",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Everything that can go wrong in the core: an [`ErrorInfo`], boxed so that results stay small
+/// (its fields are reached through `Deref`: `error.kind`, `error.message`, ...).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Error(Box<ErrorInfo>);
+
+/// What an [`Error`] says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ErrorInfo {
+    /// What went wrong.
+    pub kind: ErrorKind,
+    /// What happened, and what to change where bsonic knows it.
+    pub message: String,
+    /// The operation that failed (`"insert_one"`), when the error comes from a call.
+    pub operation: Option<&'static str>,
+    /// The server's error code, when the server sent one.
+    pub code: Option<i32>,
+    /// The server's name of the code (`"DuplicateKey"`), when the server sent one.
+    pub code_name: Option<String>,
+    /// The error labels of the server and the driver (`"RetryableWriteError"`, ...).
+    pub labels: Vec<String>,
+    /// More information from the server (`errInfo`: the write concern, a validation failure).
+    pub details: Option<RawDocumentBuf>,
+}
+
+impl std::ops::Deref for Error {
+    type Target = ErrorInfo;
+
+    fn deref(&self) -> &ErrorInfo {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Error {
+    fn deref_mut(&mut self) -> &mut ErrorInfo {
+        &mut self.0
+    }
+}
+
+impl Error {
+    /// An error of `kind` with `message`, without a code.
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self(Box::new(ErrorInfo {
+            kind,
+            message: message.into(),
+            operation: None,
+            code: None,
+            code_name: None,
+            labels: Vec::new(),
+            details: None,
+        }))
+    }
+
+    /// What the error says, unboxed (to move fields out of it).
+    pub fn into_info(self) -> ErrorInfo {
+        *self.0
+    }
+
+    /// An invalid configuration.
+    pub fn config(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Configuration, message)
+    }
+
+    /// An invalid argument.
+    pub fn invalid_argument(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::InvalidArgument, message)
+    }
+
+    /// The client is closed.
+    pub fn shutdown() -> Self {
+        Self::new(ErrorKind::Shutdown, "this bsonic client is closed; create a new Client")
+    }
+
+    /// An error a server returned with `code` (or a backend that acts as one), of the kind the
+    /// code means: a time limit ([`ErrorKind::Timeout`]), an authentication failure, or else a
+    /// command error. Duplicate keys have [`Error::duplicate_key`]; a refused write is a
+    /// command error whose kind becomes [`ErrorKind::Write`].
+    pub fn server(code: i32, code_name: Option<String>, message: impl Into<String>) -> Self {
+        let kind = if TIME_LIMIT_CODES.contains(&code) {
+            ErrorKind::Timeout
+        } else if AUTHENTICATION_CODES.contains(&code) {
+            ErrorKind::Authentication
+        } else {
+            ErrorKind::Command
+        };
+        let message = message.into();
+        let message =
+            if message.is_empty() { format!("the server refused the operation (code {code})") } else { message };
+        Self::new(kind, message).with_code(code, code_name)
+    }
+
+    /// A duplicate key error (code 11000) in the unique index `index_name`, whose message names
+    /// the index and the fields of its key pattern but not the key: the key is in
+    /// [`ErrorKind::DuplicateKey`]. `index` is the position of the document in a batch of
+    /// writes.
+    pub fn duplicate_key(
+        index: Option<usize>,
+        index_name: Option<String>,
+        key_pattern: Option<RawDocumentBuf>,
+        key_value: Option<RawDocumentBuf>,
+    ) -> Self {
+        let mut text = String::from("duplicate key");
+        if let Some(name) = &index_name {
+            text.push_str(&format!(" in unique index {name:?}"));
+        }
+        if let Some(pattern) = &key_pattern {
+            let fields: Vec<&str> = pattern
+                .iter_elements()
+                .filter_map(|element| element.ok().map(|element| element.key().as_str()))
+                .collect();
+            text.push_str(&format!(" on {}", fields.join(", ")));
+        }
+        text.push_str(": a document with the same key exists already");
+        Self::new(ErrorKind::DuplicateKey { index, index_name, key_pattern, key_value }, text)
+            .with_code(DUPLICATE_KEY_CODES[0], Some("DuplicateKey".to_owned()))
+    }
+
+    /// The error with the error labels `labels` added (`"TransientTransactionError"`, ...).
+    #[must_use]
+    pub fn with_labels<L: Into<String>>(mut self, labels: impl IntoIterator<Item = L>) -> Self {
+        for label in labels {
+            let label = label.into();
+            if !self.labels.contains(&label) {
+                self.labels.push(label);
+            }
+        }
+        self
+    }
+
+    /// The operation that failed.
+    #[must_use]
+    pub fn with_operation(mut self, operation: &'static str) -> Self {
+        if self.operation.is_none() {
+            self.operation = Some(operation);
+        }
+        if let ErrorKind::BulkWrite { write_errors, write_concern_error, .. } = &mut self.kind {
+            for error in write_errors {
+                error.operation.get_or_insert(operation);
+            }
+            if let Some(error) = write_concern_error {
+                error.operation.get_or_insert(operation);
+            }
+        }
+        self
+    }
+
+    /// The server's code and its name.
+    #[must_use]
+    pub fn with_code(mut self, code: i32, code_name: Option<String>) -> Self {
+        self.code = Some(code);
+        self.code_name = code_name.filter(|name| !name.is_empty());
+        self
+    }
+
+    /// Whether trying the same operation again may succeed: network failures, server selection
+    /// failures, time limits, and server errors that are retryable by their code or labels. The
+    /// driver already retried a retryable read or write once (when `retry_reads` and
+    /// `retry_writes` are on, as by default) before such an error is returned.
+    pub fn is_retryable(&self) -> bool {
+        match &self.kind {
+            ErrorKind::Network | ErrorKind::ServerSelection | ErrorKind::Timeout => true,
+            ErrorKind::Configuration
+            | ErrorKind::InvalidArgument
+            | ErrorKind::InvalidResponse
+            | ErrorKind::Authentication
+            | ErrorKind::Shutdown
+            | ErrorKind::DuplicateKey { .. } => false,
+            ErrorKind::BulkWrite { write_errors, write_concern_error, .. } => {
+                self.has_retryable_label()
+                    || write_concern_error.as_ref().is_some_and(|error| error.is_retryable())
+                    || (!write_errors.is_empty() && write_errors.iter().all(Error::is_retryable))
+            }
+            _ => self.has_retryable_label() || self.code.is_some_and(|code| RETRYABLE_CODES.contains(&code)),
+        }
+    }
+
+    fn has_retryable_label(&self) -> bool {
+        self.labels.iter().any(|label| RETRYABLE_LABELS.contains(&label.as_str()))
+    }
+
+    /// Whether the error has the error label `label`.
+    pub fn has_label(&self, label: &str) -> bool {
+        self.labels.iter().any(|candidate| candidate == label)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(operation) = self.operation
+            && !matches!(self.kind, ErrorKind::Configuration | ErrorKind::Shutdown)
+        {
+            write!(f, "{operation}: ")?;
+        }
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retryable_by_kind_code_and_label() {
+        assert!(Error::new(ErrorKind::Network, "reset").is_retryable());
+        assert!(Error::new(ErrorKind::ServerSelection, "none").is_retryable());
+        assert!(!Error::new(ErrorKind::Command, "unknown operator").with_code(2, None).is_retryable());
+        assert!(Error::new(ErrorKind::Command, "stepped down").with_code(189, None).is_retryable());
+        let mut labelled = Error::new(ErrorKind::Write { index: None }, "x").with_code(1, None);
+        labelled.labels.push("RetryableWriteError".into());
+        assert!(labelled.is_retryable());
+        let duplicate = Error::new(
+            ErrorKind::DuplicateKey { index: None, index_name: None, key_pattern: None, key_value: None },
+            "dup",
+        )
+        .with_code(11000, None);
+        assert!(!duplicate.is_retryable());
+    }
+
+    #[test]
+    fn server_errors_take_their_kind_from_the_code() {
+        assert_eq!(Error::server(50, None, "time limit").kind, ErrorKind::Timeout);
+        assert_eq!(Error::server(18, None, "bad password").kind, ErrorKind::Authentication);
+        let error = Error::server(112, Some("WriteConflict".into()), "").with_labels(["TransientTransactionError"]);
+        assert_eq!(error.kind, ErrorKind::Command);
+        assert_eq!(error.code_name.as_deref(), Some("WriteConflict"));
+        assert_eq!(error.message, "the server refused the operation (code 112)");
+        assert!(error.has_label("TransientTransactionError"));
+        assert!(error.is_retryable());
+        let pattern = bson::rawdoc! { "email": 1 };
+        let key = bson::rawdoc! { "email": "ada@example.com" };
+        let duplicate = Error::duplicate_key(Some(2), Some("email_1".into()), Some(pattern), Some(key));
+        assert_eq!(duplicate.code, Some(11000));
+        assert_eq!(
+            duplicate.message,
+            "duplicate key in unique index \"email_1\" on email: a document with the same key exists already"
+        );
+        assert!(!duplicate.message.contains("ada@"));
+    }
+
+    #[test]
+    fn messages_name_the_operation() {
+        let error = Error::new(ErrorKind::Network, "connection reset").with_operation("insert_one");
+        assert_eq!(error.to_string(), "insert_one: connection reset");
+        assert_eq!(Error::shutdown().with_operation("find").to_string(), Error::shutdown().message);
+    }
+
+    #[test]
+    fn bulk_write_errors_name_the_operation_of_each_write_error() {
+        let inner = Error::new(ErrorKind::Write { index: Some(1) }, "refused");
+        let error = Error::new(
+            ErrorKind::BulkWrite { write_errors: vec![inner], write_concern_error: None, inserted: vec![0] },
+            "1 of 2 documents refused",
+        )
+        .with_operation("insert_many");
+        let ErrorKind::BulkWrite { write_errors, .. } = &error.kind else { unreachable!() };
+        assert_eq!(write_errors[0].operation, Some("insert_many"));
+    }
+}

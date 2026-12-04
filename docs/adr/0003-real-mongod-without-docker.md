@@ -1,0 +1,39 @@
+# 0003: Tests run against real mongod processes, downloaded and started without Docker
+
+Status: Accepted
+
+## Context
+
+Most of what can go wrong between bsonic and MongoDB only shows against a real server: error
+codes and labels, cursor batches, retryable writes on replica sets, routing through `mongos`,
+fail points. Docker is not available everywhere bsonic is developed (agents' sandboxes, macOS
+runners), and a service container per CI job pins one topology. MongoDB publishes release
+archives of `mongod` and `mongos` for Linux and macOS that start in a fraction of a second.
+
+## Decision
+
+* `scripts/mongodb.py` (standard library only) downloads a pinned MongoDB Community release
+  for the machine (Linux x86_64 and aarch64 on Ubuntu 22.04/24.04 builds, macOS), checks its
+  SHA-256, and keeps only `mongod` and `mongos` in a cache outside the repository
+  (`~/.cache/bsonic/mongodb`, or `BSONIC_MONGODB_CACHE`).
+* It starts a standalone server, a three-member replica set or a sharded cluster (a config
+  server replica set, two shards and a `mongos`) on free ports with small caches, and stops
+  them and deletes their data afterwards. `run --topology T -- command` runs a command with
+  `BSONIC_TEST_URI` and `BSONIC_TEST_TOPOLOGY` set.
+* Tests that need a server use the deployment `BSONIC_TEST_URI` names, and skip without one.
+  `make test-rust` runs the Rust driver tests on a standalone server, and CI runs them once per
+  topology.
+* Tests that need the server to fail use its `failCommand` fail point, limited to the test
+  client's `appName`, and take turns, since a fail point is a setting of the whole server.
+
+## Consequences
+
+* `make check` runs everything, the driver tests included, on a machine with only Rust and uv;
+  the first run downloads about 150 MB (about 500 MB unpacked in the cache).
+* Windows has no harness: tests that need a server skip there unless `BSONIC_TEST_URI` names a
+  deployment.
+* Signalled `mongod` and `mongos` processes would wait 15 s each for clients to go away; the
+  harness turns that off (`shutdownTimeoutMillisForSignaledShutdown=0`), so that a replica set
+  stops in a second rather than 45.
+* The pinned version is updated in one place (`VERSION` and the checksums in
+  `scripts/mongodb.py`). No MongoDB binary is ever committed (`scripts/check_consistency.py`).

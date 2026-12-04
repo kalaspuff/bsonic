@@ -1,0 +1,253 @@
+//! Classification of the driver's errors into bsonic's [`Error`].
+//!
+//! Nothing of the driver's error types leaves this module. Messages are bsonic's own where the
+//! driver's would quote document values or the server's whole reply (the driver's `Display` does).
+
+use bson::{RawBsonRef, RawDocument, RawDocumentBuf};
+use mongodb::error::{
+    Error as DriverError, ErrorKind as DriverErrorKind, IndexedWriteError, InsertManyError, WriteConcernError,
+    WriteFailure,
+};
+
+use crate::error::{DUPLICATE_KEY_CODES, Error, ErrorKind};
+
+/// Classifies a driver error.
+pub fn classify(error: DriverError) -> Error {
+    let mut labels: Vec<String> = error.labels().iter().cloned().collect();
+    labels.sort_unstable();
+    let response = error.server_response().cloned();
+    let mut classified = match *error.kind {
+        DriverErrorKind::InvalidArgument { message, .. } => Error::invalid_argument(message),
+        DriverErrorKind::Authentication { message, .. } => {
+            Error::new(ErrorKind::Authentication, format!("authentication failed: {message}"))
+        }
+        DriverErrorKind::BsonSerialization(error) => {
+            Error::invalid_argument(format!("could not encode the request: {error}"))
+        }
+        DriverErrorKind::Bson(error) => Error::invalid_argument(format!("invalid BSON: {error}")),
+        DriverErrorKind::BsonDeserialization(error) => {
+            Error::new(ErrorKind::InvalidResponse, format!("could not read the server's reply: {error}"))
+        }
+        DriverErrorKind::InvalidResponse { message, .. } => {
+            Error::new(ErrorKind::InvalidResponse, format!("invalid reply from the server: {message}"))
+        }
+        DriverErrorKind::Command(command) => {
+            from_code(command.code, Some(command.code_name), command.message, None, response.as_deref())
+        }
+        DriverErrorKind::Write(WriteFailure::WriteError(write)) => {
+            let details = write.details.as_ref().and_then(|details| RawDocumentBuf::try_from(details).ok());
+            let write_kind = Some(ErrorKind::Write { index: None });
+            let mut error = from_code(write.code, write.code_name, write.message, write_kind, response.as_deref());
+            error.details = details;
+            error
+        }
+        DriverErrorKind::Write(WriteFailure::WriteConcernError(concern)) => write_concern(concern),
+        DriverErrorKind::InsertMany(failure) => insert_many(failure),
+        DriverErrorKind::Io(error) => Error::new(ErrorKind::Network, format!("network error: {error}")),
+        DriverErrorKind::ConnectionPoolCleared { message, .. } => {
+            Error::new(ErrorKind::Network, format!("the connection pool was cleared: {message}"))
+        }
+        DriverErrorKind::DnsResolve { message, .. } => {
+            Error::new(ErrorKind::Network, format!("could not resolve the host: {message}"))
+        }
+        DriverErrorKind::ServerSelection { message, .. } => Error::new(
+            ErrorKind::ServerSelection,
+            format!(
+                "no suitable server was found within server_selection_timeout (is the server running and \
+                 reachable, and the connection string right?): {message}"
+            ),
+        ),
+        DriverErrorKind::InvalidTlsConfig { message, .. } => {
+            Error::config(format!("invalid TLS configuration: {message}"))
+        }
+        DriverErrorKind::Transaction { message, .. } => Error::invalid_argument(message),
+        DriverErrorKind::IncompatibleServer { message, .. } => {
+            Error::new(ErrorKind::Other, format!("incompatible server: {message}"))
+        }
+        DriverErrorKind::Shutdown => Error::shutdown(),
+        DriverErrorKind::SessionsNotSupported => {
+            Error::new(ErrorKind::Other, "the deployment does not support sessions")
+        }
+        DriverErrorKind::Internal { message, .. } => {
+            Error::new(ErrorKind::Other, format!("internal driver error: {message}"))
+        }
+        _ => Error::new(ErrorKind::Other, "unexpected driver error"),
+    };
+    if classified.labels.is_empty() {
+        classified.labels = labels;
+    } else {
+        for label in labels {
+            if !classified.labels.contains(&label) {
+                classified.labels.push(label);
+            }
+        }
+    }
+    classified
+}
+
+/// A configuration error from parsing a connection string, without the password in it.
+pub fn configuration(error: DriverError, uri: &str) -> Error {
+    let message = match *error.kind {
+        DriverErrorKind::InvalidArgument { message, .. } => message,
+        _ => return classify(error),
+    };
+    let message = match password(uri) {
+        Some(password) if !password.is_empty() => message.replace(password, "***"),
+        _ => message,
+    };
+    Error::config(format!("invalid connection string: {message}"))
+}
+
+/// The password in the user information of a connection string.
+fn password(uri: &str) -> Option<&str> {
+    let (_, rest) = uri.split_once("://")?;
+    let at = rest.rfind('@')?;
+    rest[..at].split_once(':').map(|(_, password)| password)
+}
+
+/// An error with a server code: a duplicate key, a time limit, an authentication failure, or
+/// else `write` (a [`ErrorKind::Write`] with the position of the document in a batch of writes)
+/// or a command error.
+fn from_code(
+    code: i32,
+    code_name: Option<String>,
+    message: String,
+    write: Option<ErrorKind>,
+    response: Option<&RawDocument>,
+) -> Error {
+    let index = match write {
+        Some(ErrorKind::Write { index }) => index,
+        _ => None,
+    };
+    if DUPLICATE_KEY_CODES.contains(&code) {
+        let (key_pattern, key_value) = response.map(|response| duplicate_details(response, index)).unwrap_or_default();
+        return Error::duplicate_key(index, index_name(&message), key_pattern, key_value).with_code(code, code_name);
+    }
+    let mut error = Error::server(code, code_name, message);
+    if let (ErrorKind::Command, Some(write)) = (&error.kind, write) {
+        error.kind = write;
+    }
+    error
+}
+
+/// The index name in the server's message of a duplicate key error
+/// (`E11000 duplicate key error collection: app.users index: email_1 dup key: { ... }`).
+fn index_name(message: &str) -> Option<String> {
+    let start = message.find(" index: ")? + " index: ".len();
+    let end = message[start..].find(" dup key:").map_or(message.len(), |end| start + end);
+    let name = message[start..end].trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The key pattern and key of a duplicate key error, from the server's reply: the write error at
+/// `index` (or the only one), or the reply itself (commands such as `findAndModify`).
+fn duplicate_details(response: &RawDocument, index: Option<usize>) -> (Option<RawDocumentBuf>, Option<RawDocumentBuf>) {
+    let write_error = response.get_array("writeErrors").ok().and_then(|errors| {
+        errors.into_iter().filter_map(|error| error.ok()?.as_document()).find(|error| {
+            index.is_none()
+                || error.get("index").ok().flatten().and_then(|position| match position {
+                    RawBsonRef::Int32(position) => usize::try_from(position).ok(),
+                    RawBsonRef::Int64(position) => usize::try_from(position).ok(),
+                    _ => None,
+                }) == index
+        })
+    });
+    let source = write_error.unwrap_or(response);
+    let document = |key: &str| source.get_document(key).ok().map(ToOwned::to_owned);
+    (document("keyPattern"), document("keyValue"))
+}
+
+fn write_concern(concern: WriteConcernError) -> Error {
+    let details = concern.details.as_ref().and_then(|details| RawDocumentBuf::try_from(details).ok());
+    let message = if concern.message.is_empty() {
+        "the write was not acknowledged as the write concern asks".to_owned()
+    } else {
+        format!("the write was not acknowledged as the write concern asks: {}", concern.message)
+    };
+    let mut error = Error::new(ErrorKind::WriteConcern, message).with_code(concern.code, Some(concern.code_name));
+    error.details = details;
+    error
+}
+
+fn indexed_write_error(write: IndexedWriteError) -> Error {
+    let details = write.details.as_ref().and_then(|details| RawDocumentBuf::try_from(details).ok());
+    let write_kind = Some(ErrorKind::Write { index: Some(write.index) });
+    let mut error = from_code(write.code, write.code_name, write.message, write_kind, None);
+    error.details = details;
+    error
+}
+
+/// The errors of an `insert_many`. The driver does not keep the server's replies of the batches,
+/// so duplicate keys name their index (from the server's message) but not the key pattern.
+fn insert_many(failure: InsertManyError) -> Error {
+    let write_errors: Vec<Error> =
+        failure.write_errors.unwrap_or_default().into_iter().map(indexed_write_error).collect();
+    let write_concern_error = failure.write_concern_error.map(|concern| Box::new(write_concern(concern)));
+    let message = match (write_errors.len(), &write_concern_error) {
+        (0, Some(concern)) => concern.message.clone(),
+        (1, _) => format!("1 document was refused: {}", write_errors[0].message),
+        (count, _) => format!("{count} documents were refused; the first: {}", write_errors[0].message),
+    };
+    Error::new(ErrorKind::BulkWrite { write_errors, write_concern_error, inserted: Vec::new() }, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::rawdoc;
+
+    use super::*;
+
+    #[test]
+    fn index_names_are_read_from_duplicate_key_messages() {
+        let message = r#"E11000 duplicate key error collection: app.users index: email_1 dup key: { email: "a@b.c" }"#;
+        assert_eq!(index_name(message).as_deref(), Some("email_1"));
+        assert_eq!(index_name("E11000 duplicate key error").as_deref(), None);
+    }
+
+    #[test]
+    fn duplicate_key_messages_name_the_index_and_fields_but_not_the_key() {
+        let response = rawdoc! {
+            "ok": 1,
+            "writeErrors": [{
+                "index": 0,
+                "code": 11000,
+                "errmsg": r#"E11000 duplicate key error collection: app.users index: email_1 dup key: { email: "a@b.c" }"#,
+                "keyPattern": { "email": 1 },
+                "keyValue": { "email": "a@b.c" },
+            }],
+        };
+        let message = r#"E11000 duplicate key error collection: app.users index: email_1 dup key: { email: "a@b.c" }"#;
+        let error = from_code(11000, Some("DuplicateKey".into()), message.into(), None, Some(&response));
+        assert_eq!(
+            error.message,
+            "duplicate key in unique index \"email_1\" on email: a document with the same key exists already"
+        );
+        assert!(!error.message.contains("a@b.c"));
+        let ErrorKind::DuplicateKey { index_name, key_pattern, key_value, .. } = &error.kind else {
+            panic!("{error:?}")
+        };
+        assert_eq!(index_name.as_deref(), Some("email_1"));
+        assert_eq!(key_pattern, &Some(rawdoc! { "email": 1 }));
+        assert_eq!(key_value, &Some(rawdoc! { "email": "a@b.c" }));
+        assert_eq!(error.code_name.as_deref(), Some("DuplicateKey"));
+    }
+
+    #[test]
+    fn codes_choose_the_kind() {
+        let kind = |code| from_code(code, None, "refused".into(), None, None).into_info().kind;
+        assert_eq!(kind(50), ErrorKind::Timeout);
+        assert_eq!(kind(18), ErrorKind::Authentication);
+        assert_eq!(kind(2), ErrorKind::Command);
+        let write = Some(ErrorKind::Write { index: Some(3) });
+        assert_eq!(from_code(121, None, "invalid".into(), write, None).kind, ErrorKind::Write { index: Some(3) });
+    }
+
+    #[test]
+    fn passwords_are_left_out_of_connection_string_errors() {
+        assert_eq!(password("mongodb://ada:secret@localhost/"), Some("secret"));
+        assert_eq!(password("mongodb://localhost/"), None);
+        let message = "bad port in ada:secret@x:y";
+        let redacted = message.replace(password("mongodb://ada:secret@x:y").unwrap(), "***");
+        assert_eq!(redacted, "bad port in ada:***@x:y");
+    }
+}

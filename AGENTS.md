@@ -20,7 +20,8 @@ tests/typecheck/                 Typing suite: what pyright, mypy and pyrefly in
 examples/                        Runnable examples
 docs/                            Architecture, ADRs, guides, reference
 .claude/skills/                  Skills for agents developing bsonic (this repository)
-scripts/                         check_consistency.py, check_typing.py, release.py, release_notes.py, smoke_test.py
+scripts/                         check_consistency.py, check_typing.py, mongodb.py (test deployments), release.py,
+                                 release_notes.py, smoke_test.py
 .github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml
 ```
 
@@ -36,7 +37,9 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Install/refresh everything (builds the extension) | `uv sync` |
 | All checks (what CI runs) | `make check` |
 | Python tests | `uv run pytest -n auto --dist worksteal` (`make test`; without `-n` they run one at a time, easier for debugging one test) |
-| Rust tests | `cargo test --workspace` |
+| Rust tests | `cargo test --workspace` (the driver tests in `crates/bsonic-core/tests/driver.rs` skip without `BSONIC_TEST_URI`; `make test-rust` runs them on a standalone mongod) |
+| Tests against a replica set or a sharded cluster | `python scripts/mongodb.py run --topology replset -- cargo test -p bsonic-core --test driver` (`standalone`, `replset`, `sharded`; `make test-topologies` runs all three) |
+| A deployment to try things on | `python scripts/mongodb.py serve --topology replset` (prints its URI; Ctrl-C stops it) |
 | Lint/format Python | `uv run ruff check --fix python tests examples scripts && uv run ruff format python tests examples scripts` |
 | Type check Python | `uv run pyrefly check` |
 | Typing suite and examples with pyright, mypy and pyrefly | `uv run python scripts/check_typing.py` |
@@ -86,6 +89,17 @@ names and methods), Python wrapper, tests.
   on another having run before it or in the same process, and wall-clock bounds must leave room
   for a loaded machine.
 * `BSONIC_TEST_EVENT_LOOP=uvloop uv run pytest ...` runs every async test on uvloop's event loop.
+* Tests that need a server run against a real one ([ADR 0003](docs/adr/0003-real-mongod-without-docker.md)):
+  `scripts/mongodb.py run` starts a standalone server, a replica set or a sharded cluster on free
+  ports and sets `BSONIC_TEST_URI` and `BSONIC_TEST_TOPOLOGY` for the command it runs (the first
+  run downloads MongoDB into `~/.cache/bsonic/mongodb`).
+* A `failCommand` fail point is a setting of the whole server (a later one replaces an earlier
+  one): tests that set one take turns and limit it to their client's `appName`. Turning one off
+  (or setting the next) waits for the commands it blocks (`blockConnection`): keep `blockTimeMS`
+  short.
+* Errors such as `ShutdownInProgress` (91) make the driver mark the server unknown, and the next
+  operation waits for a heartbeat (seconds): prefer codes that are not state changes in fail
+  points.
 * Examples are tests: if you change the API, update `examples/`.
 * Never pipe test output through `head`/`tail` without `set -o pipefail`.
 
