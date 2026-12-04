@@ -151,20 +151,23 @@ impl fmt::Debug for ClientConfig {
 ///
 /// A connection string whose user information is not percent-encoded as it must be (a password
 /// with `/` or `?` in it) cannot be told apart from one with an `@` in its path or query: then
-/// everything before the last `@` is hidden, which hides too much rather than a password.
+/// everything before the last `@` is hidden, which hides too much rather than a password. A
+/// string without a scheme (`ada:secret@localhost`, a mistake the configuration error names) is
+/// redacted the same way.
 pub fn redact_uri(uri: &str) -> String {
-    let Some((scheme, rest)) = uri.split_once("://") else {
-        return uri.to_owned();
+    let (scheme, rest) = match uri.split_once("://") {
+        Some((scheme, rest)) => (&uri[..scheme.len() + 3], rest),
+        None => ("", uri),
     };
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     if let Some(at) = rest[..authority_end].rfind('@') {
         return match rest[..at].split_once(':') {
-            Some((user, _)) => format!("{scheme}://{user}:***{}", &rest[at..]),
+            Some((user, _)) => format!("{scheme}{user}:***{}", &rest[at..]),
             None => uri.to_owned(),
         };
     }
     match rest.rfind('@') {
-        Some(at) => format!("{scheme}://***{}", &rest[at..]),
+        Some(at) => format!("{scheme}***{}", &rest[at..]),
         None => uri.to_owned(),
     }
 }
@@ -344,5 +347,13 @@ mod tests {
         assert_eq!(redact_uri("mongodb://ada:pa/ss@localhost"), "mongodb://***@localhost");
         assert_eq!(redact_uri("mongodb://h1,h2/?appName=a@b"), "mongodb://***@b");
         assert_eq!(redact_uri("not a uri"), "not a uri");
+        // Without a scheme, as the configuration error quotes it.
+        assert_eq!(redact_uri("ada:secret@localhost:27017"), "ada:***@localhost:27017");
+        assert_eq!(redact_uri("ada:se/cret@localhost"), "***@localhost");
+        assert_eq!(redact_uri("localhost:27017"), "localhost:27017");
+        let config = ClientConfig { uri: "ada:secret@localhost:27017".into(), ..Default::default() };
+        let error = config.validate().unwrap_err();
+        assert!(error.message.contains("mongodb://") && !error.message.contains("secret"), "{}", error.message);
+        assert!(!format!("{config:?}").contains("secret"));
     }
 }
