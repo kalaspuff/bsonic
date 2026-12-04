@@ -139,7 +139,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `validators=(f, ...)` | `value -> value` callables that check (raise `ValueError`) or normalize |
 | `unique=True`, `index=True` | Indexes on the field |
 | `immutable=True` | Cannot change once stored |
-| `secret=True`, `repr=False` | Kept out of `repr()` (secret fields also cannot be sorted pages or `bsonic.path()` targets) |
+| `secret=True`, `repr=False` | Kept out of `repr()` (secret values also out of the reprs of conditions, updates and queries; a secret field, or a document that holds one, cannot sort pages or be a `bsonic.path()` target) |
 | `codec=`, `discriminator=`, `description=` | A codec; which `Literal` field tells a union of documents apart; documentation |
 
 - Defaults go in `field(default=...)` (type checkers refuse a bare `= 0`). A field without a
@@ -335,8 +335,8 @@ next_page = await recent.after(page.cursor).page()  # keyset: nothing skipped or
 ```
 
 Cursors are opaque text that cannot change the filter, but are not signed: never use them for
-authorization. `page()` refuses `skip()`/`limit()`, sorts on secret fields and on fields whose
-values MongoDB sorts across types (`str | int`, `Any`, arrays).
+authorization. `page()` refuses `skip()`/`limit()`, sorts on secret fields (or documents that
+hold one) and on fields whose values MongoDB sorts across types (`str | int`, `Any`, arrays).
 
 ## 6. Writing
 

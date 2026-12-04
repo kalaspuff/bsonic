@@ -110,7 +110,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `get()`, `get_or_raise()`, `exists()`, `refresh()` and `batch_get()` read by id; `find()` builds
   an immutable `Query` (`filter`, `sort`, `limit`, `skip`, `batch_size`, `prefetch`, `hint`,
   `comment`, `timeout`) that iterates with the next batch read ahead, closes its server cursor
-  when a read is cancelled or `async with query.cursor()` ends, and has `first()`, `one()`,
+  when `async with query.cursor()` ends (a cancelled read leaves the batch on its way to the next), and has `first()`, `one()`,
   `all()`, `count()` and `exists()`. `page()` and `after()` page with keyset cursors that follow
   MongoDB's sort order (nulls included) and refuse sorts whose order no range condition can
   follow. `create()` never overwrites a document (`DocumentAlreadyExistsError`), `put()` replaces

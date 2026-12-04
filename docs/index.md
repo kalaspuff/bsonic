@@ -40,7 +40,8 @@ bsonic is alpha: the API may change in 0.x minor versions, and the
 - Batches don't settle an instance's earlier write whose outcome was unknown, and a cancelled
   batch leaves no trace on its instances ([issue #38](https://github.com/kalaspuff/bsonic/issues/38);
   [Batches](guides/repositories.md#batches)).
-- A task cancelled just after its native call finished drops the call's outcome
+- A write whose task is cancelled just after its native call finished reports no
+  `operation.cancelled` event
   ([issue #52](https://github.com/kalaspuff/bsonic/issues/52);
   [Errors and retries](guides/errors-and-retries.md)).
 - The driver is built without MONGODB-AWS and GSSAPI (Kerberos) authentication, SOCKS5 proxies,

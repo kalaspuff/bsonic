@@ -104,8 +104,9 @@ async with users.find(User.age >= 18).cursor() as cursor:
             break  # the server cursor is closed as the block ends
 ```
 
-A read that is cancelled (`task.cancel()`, `asyncio.timeout()`) closes its server cursor and
-drops the batch read ahead. `first()`, `one()`, `all()` and `page()` close theirs.
+A read that is cancelled (`task.cancel()`, `asyncio.timeout()`) loses nothing: the cursor stays
+open, the batch on its way goes to the next read, and the next operation in the query's session
+waits for it. `first()`, `one()`, `all()` and `page()` close their cursors.
 
 Groups, lookups and other pipelines are aggregations: `users.aggregate()`
 ([Aggregations of models](aggregation.md)).
@@ -133,7 +134,8 @@ next_page = await recent.after(page.cursor).page()
 - The range follows MongoDB's sort order, in which null and a missing key come before every
   other value: a descending page that ends on a value continues with the nulls after it.
 - Cursors are not signed, and show the sort values of the last document. `page()` refuses, with
-  `TypeError` before any request, a sort on a field declared `secret=True`, on one whose values
+  `TypeError` before any request, a sort on a field declared `secret=True` (or on embedded
+  documents that hold one), on one whose values
   may fall in several of MongoDB's type brackets (`str | int`, `Any`; numbers of all kinds are one)
   or be arrays, which no range condition orders as MongoDB sorts them, and on untyped paths
   (`bsonic.F()`). Iteration, `first()` and `all()` sort

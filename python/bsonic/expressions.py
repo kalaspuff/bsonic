@@ -129,11 +129,11 @@ _EACH: Final = _Each()
 class _Matching:
     """``$[<identifier>]``: the elements of an array that a condition matches (updates only)."""
 
-    __slots__ = ("condition", "documents")
+    __slots__ = ("condition", "element")
 
-    def __init__(self, condition: Condition, documents: tuple[type, ...]) -> None:
+    def __init__(self, condition: Condition, element: TypeSpec | None) -> None:
         self.condition = condition
-        self.documents = documents
+        self.element = element
 
     @override
     def __repr__(self) -> str:
@@ -160,6 +160,110 @@ def _documents_of(spec: TypeSpec | None) -> tuple[type, ...]:
     if spec.form in ("document", "tagged", "union"):
         return spec.documents
     return ()
+
+
+def _secret_inside(spec: TypeSpec | None) -> str | None:
+    """A ``secret=True`` field of the embedded documents that values of ``spec`` hold, at any depth.
+
+    Its name (``"Login.password"``), or ``None``. Subclasses of the documents count: a field of a
+    document class takes their instances too.
+    """
+    if spec is None:
+        return None
+    pending = list(spec.documents)
+    seen: set[type] = set()
+    while pending:
+        cls = pending.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        try:
+            fields = schema_of(cls).fields.values()
+        except NameError:  # a subclass whose annotations name a class not defined yet: no instance yet
+            continue
+        for field in fields:
+            if field.info.secret:
+                return f"{cls.__name__}.{field.name}"
+            pending.extend(field.type.documents)
+        pending.extend(cls.__subclasses__())
+    return None
+
+
+def _secret_on(path: Path[Any], element: TypeSpec | None = None) -> FieldSpec | None:
+    """The ``secret=True`` field that ``path`` is, or goes through.
+
+    Where the documents at a step may be of several classes (a union), a secret field of any of
+    them that has the name counts: the others declare it with the same type, but not as secret.
+    A path of an array's element (the one given to a function in ``elem_match()``, ``pull()`` and
+    ``where()``) is walked from ``element``, the element's type.
+    """
+    stored = path._stored
+    if path._root == _ELEMENT:
+        return _secret_from(element, stored)
+    for depth in range(1, len(stored) + 1):
+        field = _field_at(path, stored[:depth])
+        if field is not None and field.info.secret:
+            return field
+        if depth > 1 and isinstance(segment := stored[depth - 1], str):
+            for cls in _documents_of(_unwrap(_type_at(path, stored[: depth - 1]))):
+                other = schema_of(cls).by_stored.get(segment)
+                if other is not None and other.info.secret:
+                    return other
+    return None
+
+
+def _secret_from(spec: TypeSpec | None, stored: tuple[_Segment, ...]) -> FieldSpec | None:
+    """The ``secret=True`` field that the path ``stored``, from a value of type ``spec``, is or goes through.
+
+    Walked as ``_walk`` walks (a dict's values and an array's elements are one segment each), along
+    every class of a union.
+    """
+    specs = [spec]  # the types the value at the step may have
+    for segment in stored:
+        following: list[TypeSpec | None] = []
+        for each in specs:
+            base = _unwrap(each)
+            if base is None:
+                continue
+            if (base.form in _ARRAYS and (not isinstance(segment, str) or segment.isdigit())) or base.form == "dict":
+                following.append(base.element)
+                continue
+            if not isinstance(segment, str):
+                continue
+            for cls in _documents_of(base):
+                field = schema_of(cls).by_stored.get(segment)
+                if field is None:
+                    continue
+                if field.info.secret:
+                    return field
+                following.append(field.type)
+        specs = following
+    return None
+
+
+def _hides(path: Path[Any], element: TypeSpec | None = None) -> bool:
+    """Whether a ``repr()`` hides the values of ``path``: a secret field's, or documents that hold one.
+
+    ``element``: the element's type, for a path of an array's element.
+    """
+    if _secret_on(path, element) is not None:
+        return True
+    spec = path._type() if path._root == _ELEMENT else _type_at(path, path._stored)
+    return _secret_inside(spec) is not None
+
+
+class _Hidden:
+    """Stands for a secret value in reprs of conditions and updates."""
+
+    __slots__ = ()
+
+    @override
+    def __repr__(self) -> str:
+        return "<secret>"
+
+
+#: What reprs show for the values of secret fields.
+_SECRET: Final = _Hidden()
 
 
 def _is_text(spec: TypeSpec) -> bool:
@@ -467,10 +571,9 @@ class Path[T]:
         """
         path = _path(self)
         element = path._element()
-        documents = _documents_of(element._type())
         matched = _matching(element, condition, "where")
-        _compile(matched, _Context(None, documents=documents, prefix="l"))  # refuse bad paths now
-        return path._child(f"{path._python}.where(…)", _Matching(matched, documents), None, element._type())
+        _compile(matched, _Context(None).inside(element._type(), "l"))  # refuse bad paths now
+        return path._child(f"{path._python}.where(…)", _Matching(matched, element._type()), None, element._type())
 
     # ---- conditions -------------------------------------------------------------------------
 
@@ -634,7 +737,7 @@ class Path[T]:
             raise ValueError(f"{path!r}.elem_match() needs at least one condition")
         element = path._element()
         parts = [_matching(element, condition, "elem_match") for condition in conditions]
-        return _ElemMatch(path, tuple(parts), _documents_of(element._type()))
+        return _ElemMatch(path, tuple(parts), element._type())
 
     def starts_with(self: _Value[str], text: str, *, ignore_case: bool = False) -> Condition:
         """``$regex`` of the escaped ``text`` anchored at the start (the form for user input).
@@ -868,8 +971,7 @@ class Path[T]:
         element = path._element()
         if isinstance(value, Condition) or (callable(value) and not isinstance(value, type)):
             condition = _matching(element, value, "pull")
-            documents = _documents_of(element._type())
-            compiled = _compile(condition, _Context(None, documents=documents))  # refuse bad paths now
+            compiled = _compile(condition, _Context(None).inside(element._type()))  # refuse bad paths now
             base = _unwrap(element._type())
             if base is not None and base.form in _ARRAYS and not _is_operators(compiled):
                 # $pull tests the fields of document elements only: one of an array's indexes never matches.
@@ -877,7 +979,7 @@ class Path[T]:
                     f"{path!r}.pull(): MongoDB tests indexes of elements that are documents only, and these are "
                     "arrays; compare whole elements, their size() with == or !=, or what they contain()"
                 )
-            return UpdateAction("$pull", path, _Pull(condition, documents), path._parent_guard())
+            return UpdateAction("$pull", path, _Pull(condition, element._type()), path._parent_guard())
         return UpdateAction("$pull", path, {"$eq": element._encode(value)}, path._parent_guard())
 
     def pop_first(self: _Sequence[Any]) -> UpdateAction:
@@ -1063,7 +1165,7 @@ class Path[T]:
         if position is not None:
             modifiers["$position"] = position
         if sort is not None:
-            modifiers["$sort"] = _PushSort(sort, _documents_of(self._element()._type()), self)
+            modifiers["$sort"] = _PushSort(sort, self._element()._type(), self)
         guard: _Guard | None
         field = self._field_spec()
         if slice is not None:
@@ -1395,8 +1497,8 @@ def path(model: type, name: str, *, allow: Iterable[Path[Any]]) -> Path[Any]:
     are the Python ones, dotted into embedded documents (``"address.city"``).
 
     Raises:
-        ValueError: ``name`` is not one of ``allow``'s, or ``allow`` has a ``secret=True`` field
-            (whose order, in a sort, would reveal its values).
+        ValueError: ``name`` is not one of ``allow``'s, or ``allow`` has a ``secret=True`` field,
+            or a path whose documents hold one (whose order, in a sort, would reveal its values).
         TypeError: ``allow`` has a path of another model.
     """
     if not isinstance(name, str):
@@ -1410,10 +1512,11 @@ def path(model: type, name: str, *, allow: Iterable[Path[Any]]) -> Path[Any]:
         assert owner is not None
         if not (issubclass(owner, model) or issubclass(model, owner)):
             raise TypeError(f"path(): {candidate!r} is not a path of {model.__name__}")
-        for depth in range(1, len(candidate._stored) + 1):
-            field = _field_at(candidate, candidate._stored[:depth])
-            if field is not None and field.info.secret:
-                raise ValueError(f"path(): {candidate!r} is a secret field, which cannot be allowed")
+        if _secret_on(candidate) is not None:
+            raise ValueError(f"path(): {candidate!r} is a secret field, which cannot be allowed")
+        inside = _secret_inside(_type_at(candidate, candidate._stored))
+        if inside is not None:
+            raise ValueError(f"path(): {candidate!r} holds a secret field ({inside}), which cannot be allowed")
         names.append(candidate._python)
         if found is None and candidate._python == name:
             found = candidate
@@ -1539,13 +1642,14 @@ class _Context:
         model: The model of the query (absolute paths must be of its class, a base or a subclass).
         documents: Inside ``elem_match()``, ``pull()`` or ``where()``: the element's document
             classes; ``None`` at the top level.
+        element: Inside ``elem_match()``, ``pull()`` or ``where()``: the element's type.
         prefix: The identifier of a ``where()`` array filter, put before its paths.
         update: Compiling an update: ``$[]`` and ``$[x]`` are allowed.
-        lenient: ``repr()``: no checks.
+        lenient: ``repr()``: no checks, and the values of secret fields hidden.
         filters: The array filters of an update, by the ``where()`` they come from.
     """
 
-    __slots__ = ("documents", "filters", "lenient", "model", "prefix", "update")
+    __slots__ = ("documents", "element", "filters", "lenient", "model", "prefix", "update")
 
     def __init__(
         self,
@@ -1559,15 +1663,24 @@ class _Context:
     ) -> None:
         self.model = model
         self.documents = documents
+        self.element: TypeSpec | None = None
         self.prefix = prefix
         self.update = update
         self.lenient = lenient
         self.filters = filters
 
-    def inside(self, documents: tuple[type, ...], prefix: str = "") -> _Context:
-        return _Context(
-            self.model, documents=documents, prefix=prefix, update=False, lenient=self.lenient, filters=self.filters
+    def inside(self, element: TypeSpec | None, prefix: str = "") -> _Context:
+        """The context of the conditions on the elements of an array whose elements are of type ``element``."""
+        context = _Context(
+            self.model,
+            documents=_documents_of(element),
+            prefix=prefix,
+            update=False,
+            lenient=self.lenient,
+            filters=self.filters,
         )
+        context.element = element
+        return context
 
     def key(self, path: Path[Any]) -> str:
         """The stored path to put in a filter or an update, checked for this context."""
@@ -1595,7 +1708,7 @@ class _Context:
             return known[0]
         identifier = f"l{len(filters)}"
         filters[matching] = (identifier, {})  # reserved before its own where()s get theirs
-        compiled = _compile(matching.condition, self.inside(matching.documents, identifier))
+        compiled = _compile(matching.condition, self.inside(matching.element, identifier))
         filters[matching] = (identifier, compiled)
         return identifier
 
@@ -1651,22 +1764,27 @@ class _Field(Condition):
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
         key = context.key(self.path)
-        document = dict(self.operators)
+        if context.lenient and _hides(self.path, context.element):
+            document = {name: value if name == "$exists" else _SECRET for name, value in self.operators}
+        else:
+            document = dict(self.operators)
         return {key: document} if key else document
 
 
 class _ElemMatch(Condition):
-    __slots__ = ("documents", "parts", "path")
+    __slots__ = ("element", "parts", "path")
 
-    def __init__(self, path: Path[Any], parts: tuple[Condition, ...], documents: tuple[type, ...]) -> None:
+    def __init__(self, path: Path[Any], parts: tuple[Condition, ...], element: TypeSpec | None) -> None:
         self.path = path
         self.parts = parts
-        self.documents = documents
+        self.element = element
 
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
         key = context.key(self.path)
-        inner = context.inside(self.documents)
+        if context.lenient and _secret_on(self.path, context.element) is not None:
+            return {key: {"$elemMatch": _SECRET}} if key else {"$elemMatch": _SECRET}
+        inner = context.inside(self.element)
         merged = _merge([_compile(part, inner) for part in self.parts], f"{self.path!r}.elem_match()")
         document = {"$elemMatch": merged}
         return {key: document} if key else document
@@ -1879,9 +1997,9 @@ def compile_sort(keys: Iterable[SortKey | Path[Any]], model: type | None = None)
 class _PushSort:
     """The ``$sort`` of a ``push()``: a direction for values, or the element's paths for documents."""
 
-    __slots__ = ("documents", "path", "sort")
+    __slots__ = ("element", "path", "sort")
 
-    def __init__(self, sort: Any, documents: tuple[type, ...], path: Path[Any]) -> None:
+    def __init__(self, sort: Any, element: TypeSpec | None, path: Path[Any]) -> None:
         if type(sort) is int and sort in (1, -1):  # not `sort in (1, -1)` first: a path's == is a condition
             pass
         elif isinstance(sort, (SortKey, Path)):
@@ -1893,7 +2011,7 @@ class _PushSort:
         else:
             raise TypeError(f"{path!r}.push(sort=...) takes 1, -1, or paths of the elements, got {sort!r}")
         self.sort = sort
-        self.documents = documents
+        self.element = element
         self.path = path
         if isinstance(sort, tuple):
             self.compile(_Context(None))  # refuse bad paths now
@@ -1901,7 +2019,7 @@ class _PushSort:
     def compile(self, context: _Context) -> int | dict[str, int]:
         if not isinstance(self.sort, tuple):
             return self.sort
-        inner = context.inside(self.documents)
+        inner = context.inside(self.element)
         document: dict[str, int] = {}
         for item in self.sort:
             key = item if isinstance(item, SortKey) else SortKey(item, 1)
@@ -1922,11 +2040,11 @@ class _Guard(NamedTuple):
 class _Pull:
     """The condition of a ``pull()``, compiled relative to the elements."""
 
-    __slots__ = ("condition", "documents")
+    __slots__ = ("condition", "element")
 
-    def __init__(self, condition: Condition, documents: tuple[type, ...]) -> None:
+    def __init__(self, condition: Condition, element: TypeSpec | None) -> None:
         self.condition = condition
-        self.documents = documents
+        self.element = element
 
 
 class UpdateAction:
@@ -2069,8 +2187,10 @@ def compile_update(
         key = context.key(path)
         claim(key, action.operator, path)
         value = action._value
-        if isinstance(value, _Pull):
-            value = _compile(value.condition, context.inside(value.documents))
+        if lenient and _hides(path):
+            value = _SECRET
+        elif isinstance(value, _Pull):
+            value = _compile(value.condition, context.inside(value.element))
         elif isinstance(value, dict) and isinstance(value.get("$sort"), _PushSort):
             value = {**value, "$sort": value["$sort"].compile(context)}
         update.setdefault(action.operator, {})[key] = value

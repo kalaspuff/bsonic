@@ -122,6 +122,7 @@ class Session:
         "_causal_consistency",
         "_client",
         "_ended",
+        "_left",
         "_native",
         "_repositories",
         "_snapshot",
@@ -135,6 +136,9 @@ class Session:
         self._snapshot = snapshot
         self._native: CoreSession | None = None
         self._ended = False
+        # A cursor's batch that a cancelled read left in flight: it holds the session until it
+        # comes, and the next operation waits for it (a session runs one operation at a time).
+        self._left: asyncio.Task[Any] | None = None
         # The OpenTelemetry span of the current (or last) transaction, and the span that was
         # current when it started (see `bsonic.client._transaction_parent`).
         self._transaction_span: Any = None
@@ -208,10 +212,27 @@ class Session:
         built = Repository(self, model)
         return self._repositories.setdefault(model, built)
 
+    def _leave(self, fetch: asyncio.Task[Any] | None) -> None:
+        """Has the next operation wait for ``fetch``, a cursor's batch that a cancelled read left in flight."""
+        if fetch is not None:
+            self._left = fetch
+
+    async def _settle(self) -> None:
+        """Waits for the batch that a cancelled read left in flight, if any (a cursor's next read takes it)."""
+        left = self._left
+        if left is None:
+            return
+        if not left.done() and left.get_loop() is asyncio.get_running_loop():
+            await asyncio.wait((left,))
+        if self._left is left:
+            self._left = None
+
     async def _core_session(self, client: Client) -> CoreSession:
         """The native session, started on first use. Refuses another client's session."""
         if client is not self._client:
             raise ValueError("the session was started by another client: use it with the client that started it")
+        if self._left is not None:
+            await self._settle()
         native = self._native
         if native is not None and not self._ended:
             return native

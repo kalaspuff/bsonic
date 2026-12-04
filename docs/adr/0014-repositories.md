@@ -46,7 +46,8 @@ server, which the client never sees.
   field without a default, or an action on part of a field, is refused before any I/O.
 * **Queries are immutable builders**, compiled when they are read. Iteration keeps up to
   `prefetch` batches in flight in a task that runs only while batches are missing, so a loop that
-  stops early leaves no task behind; a cancelled read closes its server cursor.
+  stops early leaves no task behind; a cancelled read leaves its cursor open, and the batch on its
+  way to the next read (amended by #53: closing it lost that batch).
 * **Pages use keyset cursors** that hold the last document's sort values as BSON and a
   fingerprint of the order, base64url-encoded and unsigned. `after()` uses the values only as
   operands, in range conditions that follow MongoDB's sort order (null and missing first), and

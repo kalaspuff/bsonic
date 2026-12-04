@@ -364,6 +364,17 @@ impl State {
         self.collection(namespace).map(|collection| collection.scan(reader)).unwrap_or_default()
     }
 
+    /// Refuses the writes of a transaction that has ended (251), as the server does before it
+    /// looks at what they write.
+    pub(super) fn check_writer(&self, writer: Writer) -> Result<(), Failure> {
+        if let Writer::Transaction { id: transaction, .. } = writer
+            && self.transactions.get(&transaction).is_none_or(|transaction| transaction.aborted.is_some())
+        {
+            return Err(Failure::Refused(no_such_transaction(transaction)));
+        }
+        Ok(())
+    }
+
     /// Writes `document` to record `id` of the collection (`None`: a new record; a document of
     /// `None` deletes), as `writer` writes it. Returns the record.
     pub(super) fn write(
@@ -373,11 +384,7 @@ impl State {
         document: Option<Stored>,
         writer: Writer,
     ) -> Result<u64, Failure> {
-        if let Writer::Transaction { id: transaction, .. } = writer
-            && self.transactions.get(&transaction).is_none_or(|transaction| transaction.aborted.is_some())
-        {
-            return Err(Failure::Refused(no_such_transaction(transaction)));
-        }
+        self.check_writer(writer)?;
         let time = self.clock + 1;
         let oldest = self.snapshots.keys().next().copied();
         let collection = self.collection_mut(namespace);
