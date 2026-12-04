@@ -27,9 +27,9 @@ from bsonic.expressions import (
     SortKey,
     _compile,
     _Context,
-    _field_at,
     _plain,
     _secret_inside,
+    _secret_on,
     _type_at,
     _unwrap,
     and_,
@@ -573,10 +573,8 @@ def _check_page_path(path: Path[Any], model: str) -> None:
             "untyped path has no order a cursor can continue"
         )
     stored = path._stored
-    for depth in range(1, len(stored) + 1):
-        field = _field_at(path, stored[:depth])
-        if field is not None and field.info.secret:
-            raise TypeError(f"page() cannot sort on {path!r}, a secret field: its cursors would show its values")
+    if _secret_on(path) is not None:
+        raise TypeError(f"page() cannot sort on {path!r}, a secret field: its cursors would show its values")
     inside = _secret_inside(_type_at(path, stored))
     if inside is not None:
         raise TypeError(

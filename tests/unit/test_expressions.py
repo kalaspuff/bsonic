@@ -451,6 +451,16 @@ class Voucher(bsonic.Document):
     code: Attr[str] = field(default="", secret=True)
 
 
+class Ticket(bsonic.Document):
+    kind: Attr[Literal["ticket"]] = field(default="ticket")
+    number: Attr[str] = field(default="")
+
+
+class Seal(bsonic.Document):
+    kind: Attr[Literal["seal"]] = field(default="seal")
+    number: Attr[str] = field(default="", secret=True)
+
+
 class Account(bsonic.Model, collection="accounts"):
     name: Attr[str] = field(default="")
     token: Attr[str] = field(default="", secret=True)
@@ -460,6 +470,7 @@ class Account(bsonic.Model, collection="accounts"):
     logins: Attr[list[Login]] = field(default_factory=list)
     holder: Attr[Holder | None] = field(default=None)
     payment: Attr[Card | Voucher | None] = field(default=None, discriminator="kind")
+    pass_: Attr[Ticket | Seal | None] = field(default=None, discriminator="kind", stored_name="pass")
 
 
 SENTINEL = "S3NTINEL"
@@ -509,6 +520,19 @@ def test_reprs_hide_the_values_of_secret_fields() -> None:
     assert SENTINEL not in repr(Account.logins.where(Login.password == SENTINEL).name.set("x"))
     assert repr(Account.token.set(SENTINEL)) == "UpdateAction({'$set': {'token': <secret>}})"
     assert repr(Account.name.set("ada")) == "UpdateAction({'$set': {'name': 'ada'}})"
+
+
+def test_a_field_that_one_document_of_a_union_keeps_secret_is_secret_on_the_path() -> None:
+    # Ticket.number is not secret, Seal.number is: the path stands for both.
+    for shown in (
+        repr(Account.pass_.number == SENTINEL),
+        repr(Account.pass_.number.is_in([SENTINEL])),
+        repr(Account.pass_.number.set(SENTINEL)),
+    ):
+        assert SENTINEL not in shown, shown
+        assert "<secret>" in shown
+    with pytest.raises(ValueError, match="is a secret field"):
+        bsonic.path(Account, "pass.number", allow=(Account.pass_.number,))
 
 
 def test_paths_through_documents_that_hold_secrets_cannot_be_allowed() -> None:

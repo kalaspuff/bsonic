@@ -6,7 +6,7 @@ import base64
 import copy
 import pickle
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -238,14 +238,25 @@ def test_page_and_after_refuse_documents_that_hold_secrets(client: bsonic.Client
     class Holder(bsonic.Document):
         login: Attr[Login | None] = field(default=None)
 
+    class Ticket(bsonic.Document):
+        kind: Attr[Literal["ticket"]] = field(default="ticket")
+        number: Attr[str] = field(default="")
+
+    class Seal(bsonic.Document):
+        kind: Attr[Literal["seal"]] = field(default="seal")
+        number: Attr[str] = field(default="", secret=True)
+
     class Account(bsonic.Model, collection="accounts"):
         login: Attr[Login | None] = field(default=None)
         holder: Attr[Holder | None] = field(default=None)
+        ticket: Attr[Ticket | Seal | None] = field(default=None, discriminator="kind")
 
     accounts = client.model(Account)
     for path in (Account.login, Account.holder, Account.holder.login):
         with pytest.raises(TypeError, match=r"Login\.password, a secret field"):
             accounts.find().sort(path)._keyset()
+    with pytest.raises(TypeError, match=r"ticket\.number, a secret field"):
+        accounts.find().sort(Account.ticket.number)._keyset()  # secret in one of the documents
     keys = accounts.find().sort(Account.holder.login.name)._keyset()
     assert [name for name, _, _ in keys] == ["holder.login.name", "_id"]
 

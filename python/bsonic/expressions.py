@@ -190,12 +190,21 @@ def _secret_inside(spec: TypeSpec | None) -> str | None:
 
 
 def _secret_on(path: Path[Any]) -> FieldSpec | None:
-    """The ``secret=True`` field that ``path`` is, or goes through."""
+    """The ``secret=True`` field that ``path`` is, or goes through.
+
+    Where the documents at a step may be of several classes (a union), a secret field of any of
+    them that has the name counts: the others declare it with the same type, but not as secret.
+    """
     stored = path._stored
     for depth in range(1, len(stored) + 1):
         field = _field_at(path, stored[:depth])
         if field is not None and field.info.secret:
             return field
+        if depth > 1 and isinstance(segment := stored[depth - 1], str):
+            for cls in _documents_of(_unwrap(_type_at(path, stored[: depth - 1]))):
+                other = schema_of(cls).by_stored.get(segment)
+                if other is not None and other.info.secret:
+                    return other
     return None
 
 
