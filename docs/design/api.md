@@ -500,8 +500,8 @@ class Member(bsonic.Model, collection="members"):
 - **Sharded collections.** MongoDB enforces a unique index across shards only when the index
   starts with the full shard key ([limits][limits]), and hashed indexes are never unique
   ([unique indexes][unique-indexes]). The prefix compares field names, so a collection sharded on
-  `hashed("org_id")` can have `Index("org_id", "email", unique=True)`. A model whose shard key is not a prefix of a unique index
-  is refused when it is defined:
+  `hashed("org_id")` can have `Index("org_id", "email", unique=True)`. A model whose shard key is
+  not a prefix of a unique index is refused when it is defined:
 
   ```text
   TypeError: Member: MongoDB cannot enforce the unique index email_1 across shards; a unique
