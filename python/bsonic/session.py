@@ -269,6 +269,8 @@ class Session:
     def _end_span(self, outcome: str, error: BaseException | None = None) -> None:
         """Ends the transaction's span with its outcome (``committed``, ``aborted``, ...)."""
         span = self._transaction_span
+        # Operations after the transaction are not its children.
+        self._transaction_span = self._transaction_outer = None
         if span is None or not span.is_recording():
             return
         span.set_attribute("bsonic.transaction.outcome", outcome)

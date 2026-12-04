@@ -41,6 +41,7 @@ def record(**overrides: Any) -> OperationRecord:
         "model": None,
         "duration": 0.002,
         "attempts": 1,
+        "retries": 0,
         "documents_read": 3,
         "bytes_read": 120,
         "documents_written": 0,
@@ -50,6 +51,13 @@ def record(**overrides: Any) -> OperationRecord:
         "timestamp": 0.0,
     }
     return OperationRecord(**(fields | overrides))
+
+
+def takes_bucket_advice() -> bool:
+    """Whether the installed OpenTelemetry takes histogram bucket boundaries as advice (1.30 and later)."""
+    from opentelemetry.sdk.version import __version__
+
+    return tuple(int(part) for part in __version__.split(".")[:2]) >= (1, 30)
 
 
 def tracing() -> tuple[TracerProvider, InMemorySpanExporter]:
@@ -154,7 +162,7 @@ def test_collectors_sum_their_records() -> None:
         usage.records.extend(
             [
                 record(),
-                record(operation="get_more", command="getMore", documents_read=2, bytes_read=80, attempts=2),
+                record(operation="get_more", command="getMore", documents_read=2, bytes_read=80, attempts=2, retries=1),
                 record(
                     operation="insert_one",
                     command="insert",
@@ -238,7 +246,7 @@ def test_a_record_counts_retries_and_reports_no_values() -> None:
         "code_name": "DuplicateKey",
     }
     assert "secret" not in repr(finished) + repr(fields)
-    assert record(attempts=3).retries == 2
+    assert record_fields(record(attempts=3, retries=2))["retries"] == 2
 
 
 # ---- spans and metrics ------------------------------------------------------------------------
@@ -318,11 +326,12 @@ def test_metrics_record_durations_rows_documents_bytes_and_retries() -> None:
     provider, reader = metering()
     recorder = TelemetryRecorder(bsonic.Telemetry(meter_provider=provider, tracing=False), "mongodb://db")
     assert recorder.recording_metrics()
-    recorder.record_metrics(record(attempts=2))
-    recorder.record_metrics(
+    recorder.record_metrics(record(attempts=2, retries=1))
+    recorder.record_metrics(  # two batches, no retry
         record(
-            operation="insert_one",
+            operation="insert_many",
             command="insert",
+            attempts=2,
             documents_read=0,
             bytes_read=0,
             documents_written=1,
@@ -353,7 +362,8 @@ def test_metrics_record_durations_rows_documents_bytes_and_retries() -> None:
         "error.type": "DuplicateKeyError",
         "db.response.status_code": "11000",
     }
-    assert list(durations[0].explicit_bounds) == [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0]
+    if takes_bucket_advice():
+        assert list(durations[0].explicit_bounds) == [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0]
     (rows,) = found["db.client.response.returned_rows"]  # reads that succeeded
     assert (rows.count, rows.sum) == (1, 3)
     assert dict(rows.attributes) == {
@@ -369,6 +379,45 @@ def test_metrics_record_durations_rows_documents_bytes_and_retries() -> None:
     assert written.value == 1
     sizes = {point.attributes["bsonic.direction"]: point.value for point in found["bsonic.client.bytes"]}
     assert sizes == {"read": 120, "write": 40}
+
+
+def test_metrics_never_change_the_attributes_they_were_given() -> None:
+    # SDKs before 1.42 keep the dict a new series was recorded with.
+    given: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    class Instrument:
+        def record(self, value: float, attributes: dict[str, Any]) -> None:
+            given.append((attributes, dict(attributes)))
+
+        add = record
+
+    provider, _ = metering()
+    recorder = TelemetryRecorder(bsonic.Telemetry(meter_provider=provider, tracing=False), "mongodb://db")
+    assert recorder.recording_metrics()
+    recorder._instruments = dict.fromkeys(("duration", "rows", "retries", "written", "bytes"), Instrument())
+    recorder.record_metrics(record(attempts=2, retries=1))
+    recorder.record_metrics(record(operation="update_one", command="update", documents_written=1, bytes_written=40))
+    assert len(given) == 8
+    for attributes, when_given in given:
+        assert attributes == when_given
+
+
+def test_histograms_keep_the_default_buckets_where_opentelemetry_takes_no_advice() -> None:
+    from bsonic.telemetry import _histogram
+
+    class OldMeter:  # opentelemetry-api and -sdk before 1.30
+        def __init__(self) -> None:
+            self.created: list[tuple[str, str, str]] = []
+
+        def create_histogram(self, name: str, unit: str = "", description: str = "") -> str:
+            self.created.append((name, unit, description))
+            return name
+
+    meter = OldMeter()
+    assert _histogram(meter, "db.client.operation.duration", "s", "Duration.", (0.001, 1.0)) == (
+        "db.client.operation.duration"
+    )
+    assert meter.created == [("db.client.operation.duration", "s", "Duration.")]
 
 
 def test_clients_of_one_meter_provider_share_its_instruments() -> None:

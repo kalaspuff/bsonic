@@ -31,8 +31,12 @@ span, which bsonic pays per operation.
   metrics, collectors, events and middleware share.
 * **Attempts from connection checkouts.** The driver checks out a connection for each attempt, in
   the operation's task: the core counts `ConnectionCheckoutStarted` events in a task-local counter.
-  Command monitoring stays off. More than one attempt is a retry: `operation.retried` (info) with
-  the outcome and the server's code, and `retries` in metrics and records.
+  Command monitoring stays off. The attempts beyond the commands an operation sends without a
+  retry are retries: one command, except for an `insert_many` the driver splits into batches (at
+  most 100,000 documents or about 48 MB each), whose batches the core counts as the driver splits
+  them, erring towards more batches, so that a split is never a retry. Retries emit
+  `operation.retried` (info) with the outcome and the server's code, and count as `retries` in
+  metrics and records.
 * **Spans follow the conventions, per command.** A `CLIENT` span for each command an operation
   sends (`find users`, then `getMore users` for each further batch), `db.operation.name` the
   command, `bsonic.operation` bsonic's name (`find_one`, `insert_many`), `bsonic.model` when a
@@ -48,7 +52,8 @@ span, which bsonic pays per operation.
   proxies read, and builds no span and records no measurement until one is. `telemetry=None` turns
   it off. Instruments are created once per meter provider and shared by its clients (the SDK warns
   about, and drops the callbacks of, instruments created twice).
-* **Three measurements per operation.** `db.client.operation.duration` (the conventions' buckets)
+* **Three measurements per operation.** `db.client.operation.duration` (the conventions' buckets,
+  advised to OpenTelemetry 1.30 and later; older ones keep the SDK's)
   with the span's attributes, the documents moved (`db.client.response.returned_rows` for reads,
   `bsonic.client.documents_written` for writes) and `bsonic.client.bytes` by `bsonic.direction`,
   with fewer attributes; `bsonic.client.operation.retries` only when there were retries. The

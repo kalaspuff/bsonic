@@ -8,7 +8,9 @@
 //! says nothing of it. Each attempt checks a connection out of a pool, in the task that runs the
 //! operation: the driver backend reports each checkout it starts ([`attempt_started`]) and
 //! [`counting_attempts`] counts those of a future in a task-local, so an operation knows how many
-//! commands it sent without command monitoring (whose events carry the documents).
+//! commands it sent without command monitoring (whose events carry the documents). The attempts
+//! beyond the commands an operation sends without a retry (one, or each batch of a large insert)
+//! are its retries.
 
 use std::cell::Cell;
 use std::future::Future;
@@ -110,6 +112,7 @@ pub async fn counting_attempts<F: Future>(future: F) -> (F::Output, u32) {
 pub struct CallStats {
     duration_nanos: AtomicU64,
     attempts: AtomicU32,
+    retries: AtomicU32,
     documents_read: AtomicU64,
     bytes_read: AtomicU64,
     documents_written: AtomicU64,
@@ -133,6 +136,12 @@ impl CallStats {
         self.attempts.load(Ordering::Relaxed)
     }
 
+    /// The commands the operation sent again after a retryable error: its attempts beyond those
+    /// it sends without a retry (one, or each batch the driver splits a large insert into).
+    pub fn retries(&self) -> u32 {
+        self.retries.load(Ordering::Relaxed)
+    }
+
     /// The documents the server returned.
     pub fn documents_read(&self) -> u64 {
         self.documents_read.load(Ordering::Relaxed)
@@ -154,9 +163,10 @@ impl CallStats {
         self.bytes_written.load(Ordering::Relaxed)
     }
 
-    fn finish(&self, duration: Duration, attempts: u32) {
+    fn finish(&self, duration: Duration, attempts: u32, retries: u32) {
         self.duration_nanos.fetch_add(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
         self.attempts.fetch_add(attempts, Ordering::Relaxed);
+        self.retries.fetch_add(retries, Ordering::Relaxed);
     }
 }
 
@@ -184,9 +194,9 @@ pub(crate) fn written(documents: u64) {
     let _ = CALL.try_with(|stats| stats.documents_written.fetch_add(documents, Ordering::Relaxed));
 }
 
-/// Records the duration and attempts of an operation in the observed call, if any.
-pub(crate) fn finished(duration: Duration, attempts: u32) {
-    let _ = CALL.try_with(|stats| stats.finish(duration, attempts));
+/// Records the duration, attempts and retries of an operation in the observed call, if any.
+pub(crate) fn finished(duration: Duration, attempts: u32, retries: u32) {
+    let _ = CALL.try_with(|stats| stats.finish(duration, attempts, retries));
 }
 
 #[derive(Debug, Default)]
@@ -208,7 +218,7 @@ pub struct OperationMetrics {
     pub errors: u64,
     /// Commands sent, the driver's retries included ([`CallStats::attempts`]).
     pub attempts: u64,
-    /// Commands sent again: the attempts beyond the first of each call.
+    /// Commands sent again after a retryable error ([`CallStats::retries`]).
     pub retries: u64,
     /// Total time spent, in seconds.
     pub duration: f64,
@@ -257,8 +267,9 @@ impl Metrics {
         &self.pools
     }
 
-    /// Records a finished call that sent `attempts` commands.
-    pub fn record(&self, operation: Operation, duration: Duration, failed: bool, attempts: u32) {
+    /// Records a finished call that sent `attempts` commands, `retries` of them again after a
+    /// retryable error.
+    pub fn record(&self, operation: Operation, duration: Duration, failed: bool, attempts: u32, retries: u32) {
         let counters = &self.counters[operation as usize];
         counters.calls.fetch_add(1, Ordering::Relaxed);
         if failed {
@@ -266,9 +277,9 @@ impl Metrics {
         }
         if attempts > 0 {
             counters.attempts.fetch_add(u64::from(attempts), Ordering::Relaxed);
-            if attempts > 1 {
-                counters.retries.fetch_add(u64::from(attempts - 1), Ordering::Relaxed);
-            }
+        }
+        if retries > 0 {
+            counters.retries.fetch_add(u64::from(retries), Ordering::Relaxed);
         }
         let micros = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
         counters.duration_micros.fetch_add(micros, Ordering::Relaxed);
@@ -491,8 +502,8 @@ mod tests {
         {
             let _call = metrics.start();
             assert_eq!(metrics.snapshot().in_flight, 1);
-            metrics.record(Operation::InsertOne, Duration::from_millis(3), false, 1);
-            metrics.record(Operation::InsertOne, Duration::from_secs(20), true, 3);
+            metrics.record(Operation::InsertOne, Duration::from_millis(3), false, 1, 0);
+            metrics.record(Operation::InsertOne, Duration::from_secs(20), true, 3, 2);
         }
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.in_flight, 0);
@@ -535,13 +546,13 @@ mod tests {
                 read(2, 100);
                 sent(40);
                 written(1);
-                finished(Duration::from_millis(5), 2);
+                finished(Duration::from_millis(5), 2, 1);
             })
             .await;
         assert!(!observed());
         assert_eq!((stats.documents_read(), stats.bytes_read()), (2, 100));
         assert_eq!((stats.documents_written(), stats.bytes_written()), (1, 40));
-        assert_eq!((stats.duration(), stats.attempts()), (Duration::from_millis(5), 2));
+        assert_eq!((stats.duration(), stats.attempts(), stats.retries()), (Duration::from_millis(5), 2, 1));
     }
 
     #[test]

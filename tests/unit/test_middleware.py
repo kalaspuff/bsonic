@@ -156,6 +156,18 @@ async def test_middleware_cannot_send_another_request(client: bsonic.Client) -> 
     assert native.calls == []
 
 
+async def test_middleware_that_returns_no_response_is_named(client: bsonic.Client) -> None:
+    async def forgetful(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
+        await call_next(request)
+        return None  # type: ignore[return-value]
+
+    client.use(forgetful)
+    native = Native()
+    with pytest.raises(TypeError, match=r"middleware .*forgetful returned NoneType for find, not a Response"):
+        await client._call("find", client["app"]["users"], native)
+    assert len(native.calls) == 1
+
+
 async def test_middleware_share_data_in_the_request_context(client: bsonic.Client) -> None:
     async def tag(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
         request.context["tenant"] = "acme"

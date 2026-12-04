@@ -33,7 +33,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
@@ -387,6 +387,20 @@ class _PoolInstruments:
         ]
 
 
+def _histogram(meter: Any, name: str, unit: str, description: str, buckets: Sequence[float]) -> Any:
+    """A histogram with the conventions' bucket boundaries where the API and SDK take them (1.30 and later).
+
+    Older versions have no ``explicit_bucket_boundaries_advisory``: their histograms keep the
+    SDK's default boundaries (or those of the application's views).
+    """
+    try:
+        return meter.create_histogram(
+            name, unit=unit, description=description, explicit_bucket_boundaries_advisory=buckets
+        )
+    except TypeError:
+        return meter.create_histogram(name, unit=unit, description=description)
+
+
 class _Instruments:
     """The instruments of one meter provider, created once for every client that uses it.
 
@@ -398,17 +412,11 @@ class _Instruments:
 
     def __init__(self, meter: Any) -> None:
         self.operations: dict[str, Any] = {
-            "duration": meter.create_histogram(
-                "db.client.operation.duration",
-                unit="s",
-                description="Duration of MongoDB operations.",
-                explicit_bucket_boundaries_advisory=DURATION_BUCKETS,
+            "duration": _histogram(
+                meter, "db.client.operation.duration", "s", "Duration of MongoDB operations.", DURATION_BUCKETS
             ),
-            "rows": meter.create_histogram(
-                "db.client.response.returned_rows",
-                unit="{row}",
-                description="Documents a read returned.",
-                explicit_bucket_boundaries_advisory=ROW_BUCKETS,
+            "rows": _histogram(
+                meter, "db.client.response.returned_rows", "{row}", "Documents a read returned.", ROW_BUCKETS
             ),
             "retries": meter.create_counter(
                 "bsonic.client.operation.retries",
@@ -663,19 +671,20 @@ class TelemetryRecorder:
             instruments["bytes"].add(record.bytes_read, {**attributes, "bsonic.direction": "read"})
         if record.bytes_written:
             instruments["bytes"].add(record.bytes_written, {**attributes, "bsonic.direction": "write"})
+        # A new dict: SDKs before 1.42 keep the dict a new series was recorded with.
+        attributes = {**attributes, "bsonic.operation": record.operation}
         server = self._server
         if server is not None:
             attributes["server.address"] = server[0]
             if server[1] is not None:
                 attributes["server.port"] = server[1]
-        attributes["bsonic.operation"] = record.operation
         if record.error is not None:
             attributes["error.type"] = record.error
             if record.code is not None:
                 attributes["db.response.status_code"] = str(record.code)
         instruments["duration"].record(record.duration, attributes)
-        if record.attempts > 1:
-            instruments["retries"].add(record.attempts - 1, attributes)
+        if record.retries:
+            instruments["retries"].add(record.retries, attributes)
 
 
 def operation_record(
@@ -701,6 +710,7 @@ def operation_record(
         model=model,
         duration=duration if duration > 0 else wall,
         attempts=stats.attempts,
+        retries=stats.retries,
         documents_read=stats.documents_read,
         bytes_read=stats.bytes_read,
         documents_written=stats.documents_written,
@@ -722,7 +732,7 @@ def record_fields(record: OperationRecord, error: BaseException | None = None) -
         fields["model"] = record.model
     fields["duration_ms"] = round(record.duration * 1000, 3)
     fields["attempts"] = record.attempts
-    for name in ("documents_read", "bytes_read", "documents_written", "bytes_written"):
+    for name in ("retries", "documents_read", "bytes_read", "documents_written", "bytes_written"):
         value = getattr(record, name)
         if value:
             fields[name] = value

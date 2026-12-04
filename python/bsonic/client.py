@@ -374,7 +374,15 @@ class Client:
                 )
             return await self._chain(chain, index + 1, request, perform)
 
-        return await chain[index](request, call_next)
+        middleware = chain[index]
+        response = await middleware(request, call_next)
+        if not isinstance(response, Response):
+            name = getattr(middleware, "__qualname__", None) or type(middleware).__qualname__
+            raise TypeError(
+                f"middleware {name} returned {type(response).__name__} for {request.operation}, not a Response: "
+                "return the Response that call_next(request) returned (the operation was sent if it called call_next)"
+            )
+        return response
 
     async def _observe[T](
         self, request: Request, perform: Callable[[CallStats | None], Awaitable[T]]
@@ -608,7 +616,8 @@ class Client:
         An operation runs the middleware registered when it starts: adding or removing one (also
         from inside a middleware, or from another task) applies to operations that start
         afterwards. Middleware that calls ``call_next`` again sends the operation again (a
-        ``get_more`` fetches the next batch).
+        ``get_more`` fetches the next batch). Middleware that returns no ``Response`` makes the
+        operation raise ``TypeError``, after it was sent if the middleware called ``call_next``.
 
         Returns:
             A function that removes it.

@@ -260,6 +260,19 @@ async def test_retries_are_counted_and_reported(
     assert (metrics.attempts, metrics.retries) == (2, 1)
 
 
+async def test_the_commands_of_a_large_insert_are_not_retries(traced: bsonic.Client, items: bsonic.Collection) -> None:
+    retried: list[bsonic.Event] = []
+    traced.events.subscribe("operation.retried", retried.append)
+    with bsonic.collect() as usage:
+        # The driver sends at most 100,000 documents in a command.
+        await items.insert_many([{"_id": index} for index in range(100_001)])
+    (record,) = [record for record in usage.records if record.collection == "items"]
+    assert (record.attempts, record.retries, record.documents_written) == (2, 0, 100_001)
+    assert retried == []
+    metrics = traced.metrics().operations["insert_many"]
+    assert (metrics.attempts, metrics.retries) == (2, 0)
+
+
 async def test_an_operation_that_fails_after_its_retry_reports_both_attempts(
     traced: bsonic.Client, items: bsonic.Collection, fail_points: FailPoints, telemetry: Telemetry
 ) -> None:
@@ -379,6 +392,7 @@ async def test_a_transaction_started_by_hand_is_the_parent_of_its_operations(
         await session.start_transaction()
         await items.insert_one({"_id": 1}, session=session)
         await session.abort_transaction()
+        await items.find_one({"_id": 0}, session=session)  # after the transaction: not its child
     spans = {span.name: span for span in telemetry.spans()}
     transaction = spans["transaction"]
     assert dict(transaction.attributes or {})["bsonic.transaction.outcome"] == "aborted"
@@ -386,6 +400,7 @@ async def test_a_transaction_started_by_hand_is_the_parent_of_its_operations(
         parent = spans[name].parent
         assert parent is not None, name
         assert parent.span_id == span_id(transaction), name
+    assert spans["find items"].parent is None
 
 
 @pytest.mark.usefixtures("replicated")

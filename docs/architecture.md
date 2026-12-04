@@ -282,8 +282,9 @@ The core records events in a bounded buffer (`EventBus`), only of the kinds some
 wants (one atomic load for the others). The driver's connection pool and server monitoring
 events become `pool.*`, `server.*` and `topology.changed` events, and per-server pool counters;
 command monitoring is never enabled, since commands carry documents. A connection checkout starts
-each attempt of an operation, in its task: the core counts them, and reports an operation sent
-more than once as `operation.retried`. Python drains the buffer after every call and, inside `async with`,
+each attempt of an operation, in its task: the core counts them, and reports the attempts beyond
+the commands an operation sends without a retry (one, or each batch the driver splits a large
+`insert_many` into) as `operation.retried`. Python drains the buffer after every call and, inside `async with`,
 from a task woken by `wait_events`. Rust threads never call into Python.
 
 ## Invariants

@@ -117,10 +117,17 @@ impl PyCallStats {
         self.inner.duration().as_secs_f64()
     }
 
-    /// Commands sent: one, and one for each retry of the driver (zero when none was sent).
+    /// Commands sent: one (or one per batch of a large insert), and one for each retry of the
+    /// driver (zero when none was sent).
     #[getter]
     fn attempts(&self) -> u32 {
         self.inner.attempts()
+    }
+
+    /// Commands the driver sent again after a retryable error.
+    #[getter]
+    fn retries(&self) -> u32 {
+        self.inner.retries()
     }
 
     /// Documents the server returned.

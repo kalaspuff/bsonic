@@ -111,7 +111,7 @@ database semantic conventions for MongoDB:
 | `db.response.status_code`, `error.type` | the server's code and the exception's class, when it failed |
 | `bsonic.operation` | bsonic's name: `find_one`, `insert_many`, `get_more`, `commit_transaction`, ... |
 | `bsonic.model` | the model class, when a repository sent it |
-| `bsonic.attempts`, `bsonic.documents_written` | commands sent (retries included), documents written |
+| `bsonic.attempts`, `bsonic.documents_written` | commands sent (retries included; the driver sends an `insert_many` of over 100,000 documents or about 48 MB in several), documents written |
 
 A query is a `find` span for its first batch and a `getMore` span for each further batch, each
 the child of whatever span was current when the batch was read. A failed span's status and its
@@ -132,8 +132,8 @@ The commands of a repository name their model in `bsonic.model`.
 
 | Metric | Kind | What |
 | --- | --- | --- |
-| `db.client.operation.duration` | histogram (s) | every operation, with the span's attributes, `error.type` and `db.response.status_code` when it failed |
-| `db.client.response.returned_rows` | histogram | documents each read returned |
+| `db.client.operation.duration` | histogram (s) | every operation, with the span's attributes, `error.type` and `db.response.status_code` when it failed; the conventions' buckets with OpenTelemetry 1.30 and later |
+| `db.client.response.returned_rows` | histogram | documents each read returned (the conventions' buckets with OpenTelemetry 1.30 and later) |
 | `bsonic.client.documents_written` | counter | documents inserted, modified, replaced, upserted or deleted |
 | `bsonic.client.bytes` | counter (By) | BSON bytes read and sent to be written, by `bsonic.direction` (`read`, `write`) |
 | `bsonic.client.operation.retries` | counter | commands sent again after a retryable error |
@@ -212,7 +212,9 @@ operation, its command, database, collection, model and session, never the docum
 updates; `request.context` is a dict the middleware of one request share. Middleware can refuse a
 command before it is sent, time it, note what it did (`response.record`), or call `call_next`
 again to send it again (a `get_more` then fetches the next batch). It cannot change what is
-sent: `call_next` takes the request it was given, else it raises `ValueError`.
+sent: `call_next` takes the request it was given, else it raises `ValueError`. It returns a
+`Response`, usually the one `call_next` returned; anything else makes the operation raise
+`TypeError` that names the middleware (after the command was sent, if it called `call_next`).
 
 ## Metrics snapshot
 

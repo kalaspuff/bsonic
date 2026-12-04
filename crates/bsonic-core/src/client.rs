@@ -202,7 +202,6 @@ where
     result
 }
 
-/// The outcome of a session task: the runtime stopped it (it is shutting down), or it panicked.
 /// Runs `future` on a task of its own counting its attempts ([`metrics::counting_attempts`], which
 /// a spawned task does not inherit), so that they count for the caller's operation.
 async fn counting_attempts<F: Future>(future: F) -> (F::Output, u32) {
@@ -219,12 +218,56 @@ fn joined_counted<T>(outcome: std::result::Result<(Result<T>, u32), tokio::task:
     }))
 }
 
+/// The outcome of a session task: the runtime stopped it (it is shutting down), or it panicked.
 fn joined<T>(outcome: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
     match outcome {
         Ok(result) => result,
         Err(error) if error.is_cancelled() => Err(Error::shutdown()),
         Err(_) => Err(Error::new(ErrorKind::Other, "internal error: a session task panicked")),
     }
+}
+
+/// What an operation does besides its retries, for [`Client::call_as`].
+#[derive(Clone, Copy, Debug)]
+struct Expected {
+    /// How long it waits on the server on purpose (a change stream's batch): the client's
+    /// `timeout` counts the time beyond it.
+    wait: Duration,
+    /// The commands it sends without a retry: the attempts beyond them are retries.
+    commands: u32,
+}
+
+impl Default for Expected {
+    fn default() -> Self {
+        Self { wait: Duration::ZERO, commands: 1 }
+    }
+}
+
+/// The most documents the driver sends in one `insert` command: the servers'
+/// `maxWriteBatchSize` (100,000 on every supported version).
+const MAX_INSERT_DOCUMENTS: usize = 100_000;
+
+/// The most bytes of documents the driver sends in one `insert` command, or fewer: the servers'
+/// `maxMessageSizeBytes` (48,000,000), less the driver's allowance for the message (1,000) and
+/// more than the command's own fields take (the collection's name, `ordered`, a write concern).
+const MAX_INSERT_BYTES: usize = 48_000_000 - 1_000 - 2_048;
+
+/// The `insert` commands the driver splits an insert of documents of these sizes into, or more
+/// (never fewer): it fills each command in order up to [`MAX_INSERT_DOCUMENTS`] and its size
+/// limit, and each command is an operation of its own that checks out a connection, as a retry
+/// does. The byte limit errs low, so a retry of an insert at the edge of a split may go uncounted,
+/// but a split is never counted as a retry.
+fn insert_commands(sizes: impl IntoIterator<Item = usize>) -> u32 {
+    let (mut commands, mut documents, mut bytes) = (1_u32, 0_usize, 0_usize);
+    for size in sizes {
+        if documents == MAX_INSERT_DOCUMENTS || (documents > 0 && bytes.saturating_add(size) > MAX_INSERT_BYTES) {
+            commands = commands.saturating_add(1);
+            (documents, bytes) = (0, 0);
+        }
+        documents += 1;
+        bytes = bytes.saturating_add(size);
+    }
+    commands
 }
 
 impl Client {
@@ -499,18 +542,19 @@ impl Client {
         namespace: Option<&Namespace>,
         future: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        self.call_waiting(operation, namespace, Duration::ZERO, future).await
+        self.call_as(operation, namespace, Expected::default(), future).await
     }
 
-    /// [`Client::call`] for an operation that waits on the server for `wait` on purpose (a change
-    /// stream's batch): the client's `timeout` counts the time beyond it.
-    async fn call_waiting<T>(
+    /// [`Client::call`] for an operation that waits on purpose or sends several commands
+    /// ([`Expected`]).
+    async fn call_as<T>(
         &self,
         operation: Operation,
         namespace: Option<&Namespace>,
-        wait: Duration,
+        expected: Expected,
         future: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        let Expected { wait, commands } = expected;
         if self.is_closed() {
             return Err(Error::shutdown());
         }
@@ -538,8 +582,10 @@ impl Client {
         };
         let (result, attempts) = metrics::counting_attempts(limited).await;
         let elapsed = started.elapsed();
-        self.inner.metrics.record(operation, elapsed, result.is_err(), attempts);
-        metrics::finished(elapsed, attempts);
+        // The commands sent beyond those the operation sends without a retry.
+        let retries = attempts.saturating_sub(commands);
+        self.inner.metrics.record(operation, elapsed, result.is_err(), attempts, retries);
+        metrics::finished(elapsed, attempts, retries);
         let events = &self.inner.events;
         // A change stream's batch waits for changes on purpose: that is not slow.
         if let Some(threshold) = self.inner.slow_operation_threshold
@@ -557,7 +603,7 @@ impl Client {
                 with_namespace(event, namespace)
             });
         }
-        if attempts > 1 {
+        if retries > 0 {
             events.emit(EventKind::OperationRetried, || {
                 let outcome = match &result {
                     Ok(_) => "succeeded",
@@ -565,10 +611,11 @@ impl Client {
                 };
                 let event = Event::new(
                     EventKind::OperationRetried,
-                    format!("{} sent {attempts} commands ({outcome})", operation.as_str()),
+                    format!("{} sent {attempts} commands, {retries} of them again ({outcome})", operation.as_str()),
                 )
                 .field("operation", operation.as_str())
                 .field("attempts", attempts)
+                .field("retries", retries)
                 .field("outcome", outcome);
                 let event = with_namespace(event, namespace);
                 match &result {
@@ -682,11 +729,14 @@ impl Client {
             .into_iter()
             .unzip();
         metrics::sent(documents.iter().map(|document| document.as_bytes().len()).sum());
+        // The driver sends large inserts in several commands: they are not retries.
+        let commands = insert_commands(documents.iter().map(|document| document.as_bytes().len()));
         let inserting = async {
             let mut turn = self.lock_for_write(session).await?;
             self.backend.insert_many(namespace, documents, ordered, port(&mut turn)).await
         };
-        match self.call(Operation::InsertMany, Some(namespace), inserting).await {
+        let expected = Expected { commands, ..Expected::default() };
+        match self.call_as(Operation::InsertMany, Some(namespace), expected, inserting).await {
             Ok(()) => {
                 metrics::written(count as u64);
                 Ok(ids)
@@ -946,7 +996,8 @@ impl Client {
         max_await_time: Option<Duration>,
     ) -> Result<Option<ChangeBatch>> {
         let wait = max_await_time.unwrap_or(DEFAULT_MAX_AWAIT_TIME);
-        let batch = self.call_waiting(Operation::WatchGetMore, None, wait, stream.next_batch()).await?;
+        let expected = Expected { wait, ..Expected::default() };
+        let batch = self.call_as(Operation::WatchGetMore, None, expected, stream.next_batch()).await?;
         if let Some(batch) = &batch {
             read_batch(&batch.batch);
         }
@@ -1081,6 +1132,24 @@ mod tests {
         assert_eq!(inserted_positions(5, true, &[refused(2)]), [0, 1]);
         assert_eq!(inserted_positions(5, false, &[refused(2), refused(4)]), [0, 1, 3]);
         assert_eq!(inserted_positions(3, true, &[]), [0, 1, 2]);
+    }
+
+    #[test]
+    fn large_inserts_are_counted_in_the_commands_the_driver_splits_them_into() {
+        assert_eq!(insert_commands([]), 1);
+        assert_eq!(insert_commands([40; 3]), 1);
+        // At most 100,000 documents a command.
+        assert_eq!(insert_commands(std::iter::repeat_n(40, MAX_INSERT_DOCUMENTS)), 1);
+        assert_eq!(insert_commands(std::iter::repeat_n(40, MAX_INSERT_DOCUMENTS + 1)), 2);
+        assert_eq!(insert_commands(std::iter::repeat_n(40, 2 * MAX_INSERT_DOCUMENTS + 1)), 3);
+        // At most about 48 MB of documents a command, filled in order.
+        let large = 16 * 1024 * 1024 - 100;
+        assert_eq!(insert_commands([large; 2]), 1);
+        assert_eq!(insert_commands([large; 3]), 2);
+        assert_eq!(insert_commands([large, large, 40, large]), 2);
+        assert_eq!(insert_commands([large, large, large, 40, large]), 2);
+        assert_eq!(insert_commands([MAX_INSERT_BYTES, 1, MAX_INSERT_BYTES - 1]), 2);
+        assert_eq!(insert_commands([MAX_INSERT_BYTES, 1, MAX_INSERT_BYTES]), 3);
     }
 
     /// A backend whose shutdown takes `takes`, or never ends (`None`), as the driver's sometimes

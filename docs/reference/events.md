@@ -17,7 +17,7 @@ contents.
 | `server.changed` | `bsonic.server` | info | core | A server changed its role (a new primary was elected, a member became a secondary or unreachable). |
 | `server.heartbeat_failed` | `bsonic.server` | warning | core | A server did not answer the monitor's heartbeat: it is unreachable or not responding. |
 | `change_stream.resumed` | `bsonic.change_stream` | info | core | A change stream was opened again from its last resume token after a resumable error (a failover, a network error). |
-| `operation.retried` | `bsonic.operation` | info | core | The driver sent an operation again after a retryable error (a network error, a failover, a cleared pool): the event says how many commands it sent, and its outcome. |
+| `operation.retried` | `bsonic.operation` | info | core | The driver sent an operation again after a retryable error (a network error, a failover, a cleared pool): the event says how many commands it sent, how many of them again, and its outcome. |
 | `topology.changed` | `bsonic.topology` | info | core | The deployment's topology changed its type (a replica set lost or found its primary, servers were discovered). |
 | `client.close_timed_out` | `bsonic.client` | warning | core | close() waited 5 s for the MongoDB driver to stop and it had not (a race in the driver can deadlock its shutdown): the client is closed, and the driver's tasks are left behind with the connections they hold, until they stop or the process exits. |
 | `client.connected` | `bsonic.client` | info | Python | The client created its connection pool (servers are contacted in the background; operations wait for one). |

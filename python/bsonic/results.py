@@ -106,10 +106,10 @@ class OperationMetrics:
         errors: Calls that failed.
         duration: Seconds spent in calls, in total.
         latency_buckets: Calls per latency bucket (see ``MetricsSnapshot.latency_buckets_ms``).
-        attempts: Commands sent: one per call, and one more for each time the driver sent it
-            again after a retryable error (a call that sends none, such as a cached
-            ``server_version()``, counts none).
-        retries: Commands sent again: the attempts beyond the first of each call.
+        attempts: Commands sent: one per call (one per batch of an ``insert_many`` the driver
+            splits), and one more for each time the driver sent one again after a retryable
+            error (a call that sends none, such as a cached ``server_version()``, counts none).
+        retries: Commands the driver sent again after a retryable error.
     """
 
     calls: int
@@ -181,8 +181,10 @@ class OperationRecord:
         collection: The collection, when the operation has one.
         model: The model class's name, when a repository ran it.
         duration: Seconds it took (in the core; retries included).
-        attempts: Commands sent: one, and one more for each time the driver sent it again after
-            a retryable error (none for an operation that sends no command).
+        attempts: Commands sent: one (one per batch of an ``insert_many`` the driver splits, at
+            most 100,000 documents or about 48 MB each), and one more for each time the driver
+            sent one again after a retryable error (none for an operation that sends no command).
+        retries: Commands the driver sent again after a retryable error.
         documents_read: Documents the server returned.
         bytes_read: The BSON size of the documents the server returned.
         documents_written: Documents the server reported inserted, modified, replaced, upserted
@@ -201,6 +203,7 @@ class OperationRecord:
     model: str | None
     duration: float
     attempts: int
+    retries: int
     documents_read: int
     bytes_read: int
     documents_written: int
@@ -208,11 +211,6 @@ class OperationRecord:
     error: str | None
     code: int | None
     timestamp: float
-
-    @property
-    def retries(self) -> int:
-        """Commands sent again: the attempts beyond the first."""
-        return max(self.attempts - 1, 0)
 
     @property
     def failed(self) -> bool:
