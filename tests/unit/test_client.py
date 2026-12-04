@@ -342,3 +342,13 @@ def test_the_python_event_kinds_mirror_the_core() -> None:
 
     core = [name for name, _, _ in event_kinds()]
     assert [kind.value for kind in EventKind][: len(core)] == core
+
+
+def test_server_versions_compare_with_tuples() -> None:
+    version = bsonic.ServerVersion(8, 0, 4)
+    assert str(version) == "8.0.4"
+    assert version == (8, 0, 4)
+    assert version >= (8, 0)
+    assert bsonic.ServerVersion(7, 0, 48) < (7, 1)
+    assert bsonic.ServerVersion(7, 0, 48) < bsonic.ServerVersion(8, 0, 0)
+    assert (version.major, version.minor, version.patch) == (8, 0, 4)

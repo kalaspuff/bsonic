@@ -20,7 +20,7 @@ recorded in [docs/adr](adr/README.md).
 │  errors.py     the exception tree (native classes, pickling)                 │
 │  types.py      Int64, Binary, Timestamp, Regex, Code, MinKey, MaxKey         │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ Binding  crates/bsonic-py → bsonic._core (abi3, CPython ≥ 3.12)              │
+│ Binding  crates/bsonic-py → bsonic._core (built per CPython, 3.14t+ too)     │
 │  client.rs     CoreClient, CoreCursor: arguments in, results out             │
 │  codec.rs      Python ⇄ BSON, straight from and into raw bytes               │
 │  raw.rs        RawBatch: a batch of a cursor as the server sent it           │
@@ -63,6 +63,11 @@ are plain Rust types and raw BSON (`RawDocumentBuf`):
 * **Errors** keep MongoDB's codes and labels. A backend builds them with `Error::server` (the
   kind follows the code) and `Error::duplicate_key`, so callers see the same errors from every
   backend.
+* **The server's version** (`server_version`, a `ServerVersion` that compares in release order)
+  is what the layers above decide by where MongoDB versions differ. The driver backend asks
+  `buildInfo` (the primary, or another member during an election, or the `mongos`); a backend
+  that is not a server reports the version whose behaviour it follows. The core's `Client` asks
+  once and keeps the answer ([ADR 0007](adr/0007-mongodb-versions.md)).
 
 `DriverBackend` (`backend/driver/`) implements the port on the official `mongodb` crate
 ([ADR 0002](adr/0002-official-driver-transport.md)): its raw batch cursors, its sessions and
@@ -74,7 +79,7 @@ leave that module. An in-memory backend for tests implements the same port.
 `bsonic_core::mql` evaluates MongoDB's query language over BSON documents, owned (`Document`)
 or raw (`RawDocument`), without I/O: filters (`filter`), update operators, replacements and
 upserts (`update`), and the sorts, skips and limits of finds (`find`, `order`). The in-memory
-backend is built on it ([ADR 0006](adr/0006-query-engine-differential-tests.md)).
+backend is built on it ([ADR 0008](adr/0008-query-engine-differential-tests.md)).
 
 * It answers as the MongoDB release it follows (`mql::Version`, 7.0 or 8.0), errors included:
   the server's code and message (`mql::Error::Server`).
@@ -184,7 +189,13 @@ These are relied upon across layers; tests cover each of them.
 * Runtime threads never attach to Python. Results are built on the event loop's thread
   ([ADR 0004](adr/0004-asyncio-bridge.md)), for about 5 ms at a time.
 * A client is used from any number of tasks and event loops (one per thread, say): asyncio
-  primitives of the Python layer are per loop (`LoopLocal`).
+  primitives of the Python layer are per loop (`LoopLocal`), and what threads change together
+  (the native client, the event filter and routes) changes under a `threading.Lock`.
+* Free-threaded Python (3.14t, 3.15t) runs bsonic without the GIL
+  ([ADR 0006](adr/0006-version-specific-wheels.md)): the binding's classes are frozen and what
+  threads share is behind locks and atomics, so loops on several threads run in parallel. The
+  native module is built for each interpreter, not for the stable ABI, under which encoding took
+  2.3 times as long and decoding batches a quarter longer.
 * Cancelling an awaitable aborts its Tokio task; a cursor read by several tasks fetches one
   batch at a time and hands each document to one task.
 
@@ -206,5 +217,5 @@ These are relied upon across layers; tests cover each of them.
 | Error classification | `crates/bsonic-core/src/backend/driver/errors.rs` |
 | Request validation | `crates/bsonic-core/src/validate.rs`, `python/bsonic/collection.py` (arguments) |
 | BSON ⇄ Python | `crates/bsonic-py/src/codec.rs`, `python/bsonic/types.py` |
-| The test deployments | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
+| The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |

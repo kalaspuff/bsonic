@@ -1,4 +1,4 @@
-# 0006: An own query engine in the core, held to real servers by differential tests
+# 0008: An own query engine in the core, held to real servers by differential tests
 
 Status: Accepted
 

@@ -75,9 +75,9 @@ fn _shutdown(py: Python<'_>) {
     runtime::shutdown(py);
 }
 
-// The module declares that it needs the GIL: a free-threaded interpreter turns the GIL back on
-// when it imports bsonic, with a `RuntimeWarning`, until bsonic is tested without it.
-#[pymodule(gil_used = true)]
+// The module runs without the GIL on free-threaded Python (3.14t, 3.15t): its classes are frozen,
+// and what threads share is behind locks and atomics (docs/adr/0006-version-specific-wheels.md).
+#[pymodule(gil_used = false)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("CORE_VERSION", bsonic_core::VERSION)?;

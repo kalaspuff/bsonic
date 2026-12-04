@@ -59,6 +59,7 @@ from bsonic.results import (
     InsertOneResult,
     MetricsSnapshot,
     OperationMetrics,
+    ServerVersion,
     UpdateResult,
 )
 from bsonic.types import Binary, Code, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
@@ -106,6 +107,7 @@ __all__ = [
     "Regex",
     "ServerError",
     "ServerSelectionError",
+    "ServerVersion",
     "ShutdownError",
     "Sort",
     "Timestamp",

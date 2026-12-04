@@ -1,29 +1,24 @@
 name: PR title
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened]
 
-permissions:
-  pull-requests: read
+permissions: {}
 
 jobs:
   conventional:
     name: Conventional commit title
     runs-on: ubuntu-latest
     steps:
-      - uses: amannn/action-semantic-pull-request@v6
+      - name: Check the title
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          types: |
-            feat
-            fix
-            perf
-            refactor
-            docs
-            test
-            ci
-            build
-            chore
-            revert
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|perf|refactor|docs|test|ci|build|chore|revert)(\([^()[:space:]]+\))?!?: [^[:space:]].*$'
+          if [[ ! "$PR_TITLE" =~ $pattern ]]; then
+            echo "::error title=Pull request title::The title must be a conventional commit: <type>[(scope)][!]: <subject>, with a type of feat, fix, perf, refactor, docs, test, ci, build, chore or revert."
+            printf 'Title: %s\n' "$PR_TITLE"
+            exit 1
+          fi
+          printf 'Title is fine: %s\n' "$PR_TITLE"

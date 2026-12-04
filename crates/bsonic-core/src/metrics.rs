@@ -31,6 +31,7 @@ macro_rules! operations {
 
 operations! {
     Ping => "ping",
+    ServerVersion => "server_version",
     Command => "command",
     ListDatabaseNames => "list_database_names",
     DropDatabase => "drop_database",

@@ -9,25 +9,26 @@ ports with its data in a temporary directory:
 - ``replset``: a replica set of three members;
 - ``sharded``: a config server replica set, two shards (one-member replica sets) and a ``mongos``.
 
+Each supported series has one pinned release (:data:`RELEASES`); ``--server-version 8.0`` picks
+it, and the newest is the default.
+
 Usage::
 
-    python scripts/mongodb.py download
+    python scripts/mongodb.py download --server-version 7.0
     python scripts/mongodb.py run --topology replset -- uv run pytest tests/integration
+    python scripts/mongodb.py run --server-version 8.0 --topology replset -- uv run pytest tests/integration
     python scripts/mongodb.py serve --topology sharded      # prints the URI, Ctrl-C stops it
-    python scripts/mongodb.py run --version 7.0 -- cargo test -p bsonic-core --test mql_differential
 
-``--version`` picks one of the pinned releases (:data:`RELEASES`): the default, 9.0, and the 7.0
-and 8.0 releases whose answers the in-memory query engine gives.
+``run`` exports ``BSONIC_TEST_URI``, ``BSONIC_TEST_TOPOLOGY`` and ``BSONIC_TEST_SERVER_VERSION`` (what
+the deployment's ``buildInfo`` says) to the command. The pytest fixtures (``tests/conftest.py``)
+use the deployment ``BSONIC_TEST_URI`` names, or start a standalone with :func:`deployment` when
+it is unset.
 
-``run`` exports ``BSONIC_TEST_URI`` and ``BSONIC_TEST_TOPOLOGY`` to the command. The pytest fixtures
-(``tests/conftest.py``) use the deployment ``BSONIC_TEST_URI`` names, or start a standalone with
-:func:`deployment` when it is unset.
-
-Environment: ``BSONIC_MONGODB_CACHE`` (where binaries are kept, default
-``~/.cache/bsonic/mongodb``), ``BSONIC_MONGODB_BIN`` (a directory with ``mongod`` and ``mongos`` to use
-instead of downloading), ``BSONIC_MONGODB_VERSION`` (the release when ``--version`` is not given). Only
-the standard library is used, so the script runs before anything is installed (the Rust CI job uses
-it too).
+Environment: ``BSONIC_MONGODB_VERSION`` (the series to start when ``--server-version`` is not
+given, the pytest fixtures' standalone included), ``BSONIC_MONGODB_CACHE`` (where binaries are
+kept, default ``~/.cache/bsonic/mongodb``), ``BSONIC_MONGODB_BIN`` (a directory with ``mongod``
+and ``mongos`` to use instead of downloading). Only the standard library is used, so the script
+runs before anything is installed (the Rust CI job uses it too).
 """
 
 from __future__ import annotations
@@ -53,67 +54,33 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
-VERSION = "9.0.8"
-"""The release the tests run on unless told otherwise (``--version``, ``BSONIC_MONGODB_VERSION``)."""
+#: The pinned release of each supported series, newest first: the latest release of the series
+#: when it was pinned. bsonic supports MongoDB 7.0 and later.
+RELEASES = {"9.0": "9.0.8", "8.0": "8.0.38", "7.0": "7.0.48"}
+#: The series started when none is given: the newest.
+NEWEST = next(iter(RELEASES))
 
-
-def _archives(version: str, builds: Sequence[tuple[str, str, str, str]]) -> dict[tuple[str, str, str], tuple[str, str]]:
-    """The download of each (system, machine, os build, sha256) of a release."""
-    archives: dict[tuple[str, str, str], tuple[str, str]] = {}
-    for system, machine, build, sha256 in builds:
-        stem = f"osx/mongodb-macos-{machine}" if system == "darwin" else f"linux/mongodb-linux-{machine}-{build}"
-        archives[(system, machine, build)] = (f"https://fastdl.mongodb.org/{stem}-{version}.tgz", sha256)
-    return archives
-
-
-# version -> (system, machine, os build) -> (url, sha256), from https://downloads.mongodb.org/full.json.
-# 7.0 has no Ubuntu 24.04 build: its Ubuntu 22.04 build runs there (`target`).
-RELEASES: dict[str, dict[tuple[str, str, str], tuple[str, str]]] = {
-    "9.0.8": _archives(
-        "9.0.8",
-        [
-            ("linux", "x86_64", "ubuntu2404", "834da9b0eb7cd5dcd95f69a56f3a249505307e12026f7b0951d5e502dde4b26a"),
-            ("linux", "aarch64", "ubuntu2404", "7e3c23757d0cc13c44a8b8cd579956f9dfb36fbf279d774a1bae9f92ea479097"),
-            ("linux", "x86_64", "ubuntu2204", "fdc5b3cb7b8fa653b6199854eef4a987bc0f0b7a8c5d7dd38d41e3200a39748c"),
-            ("linux", "aarch64", "ubuntu2204", "345a1ee1312828d6f2c9af6138c608eade9d32e1443092d16dad31c428840cf5"),
-            ("darwin", "arm64", "macos", "8e057ec463a52cfdea4b1b8f5d5108a622d9116dfff76332854b3627db772833"),
-            ("darwin", "x86_64", "macos", "8e8d7d147ff5cca0ece5acd2097b2ac21cbe096df75a737f756cf4bf99a71d4c"),
-        ],
-    ),
-    "8.0.38": _archives(
-        "8.0.38",
-        [
-            ("linux", "x86_64", "ubuntu2404", "2885d4382bd47b96bfaf3edc7dec0ef44463e3e2a79479f584d20deb6182cda9"),
-            ("linux", "aarch64", "ubuntu2404", "178f6a9ef70637626f44f9edda779848bb8c72000cd5f8f46c9eb5b2aa1d26d7"),
-            ("linux", "x86_64", "ubuntu2204", "760c1e5d34e694392c3f94cf417204ba7c24a157d0617f356ba74f93d5f09cd2"),
-            ("linux", "aarch64", "ubuntu2204", "7748067ac32f03afd9b81297f0830f18b597d14a2212e180299f931d84a9fad7"),
-            ("darwin", "arm64", "macos", "5c372533187a7789b6b2f4d7856f0651557dfbed572dbe5f4c23f43578fc74df"),
-            ("darwin", "x86_64", "macos", "2ae70efb0aaa182477a96f5dc9062ec03d048cf98528d87c20328219020c14c1"),
-        ],
-    ),
-    "7.0.48": _archives(
-        "7.0.48",
-        [
-            ("linux", "x86_64", "ubuntu2204", "0412c4e1fad0ae2bb6503ba79c5bdcbd71b09c8a71e04f9173f28d40d101916b"),
-            ("linux", "aarch64", "ubuntu2204", "d29f05cc63488d0a646fb91b2745b4c20c9af63914a1fa4830434c21387bc23d"),
-            ("darwin", "arm64", "macos", "e276808c384259de99c39163147d8814f2b42e39ee1283cada29a8753fc3eb04"),
-            ("darwin", "x86_64", "macos", "990d743ac6c405e0a2713bd5ffc01966b3349a910dbf0ced05eb37484c40e54f"),
-        ],
-    ),
+#: The SHA-256 of each archive, by (release, system, machine, os build), from
+#: https://downloads.mongodb.org/full.json. 7.0 has no Ubuntu 24.04 build: its Ubuntu 22.04
+#: build runs there too (it needs glibc 2.35 and OpenSSL 3).
+CHECKSUMS: dict[tuple[str, str, str, str], str] = {
+    ("9.0.8", "linux", "x86_64", "ubuntu2404"): "834da9b0eb7cd5dcd95f69a56f3a249505307e12026f7b0951d5e502dde4b26a",
+    ("9.0.8", "linux", "aarch64", "ubuntu2404"): "7e3c23757d0cc13c44a8b8cd579956f9dfb36fbf279d774a1bae9f92ea479097",
+    ("9.0.8", "linux", "x86_64", "ubuntu2204"): "fdc5b3cb7b8fa653b6199854eef4a987bc0f0b7a8c5d7dd38d41e3200a39748c",
+    ("9.0.8", "linux", "aarch64", "ubuntu2204"): "345a1ee1312828d6f2c9af6138c608eade9d32e1443092d16dad31c428840cf5",
+    ("9.0.8", "darwin", "arm64", "macos"): "8e057ec463a52cfdea4b1b8f5d5108a622d9116dfff76332854b3627db772833",
+    ("9.0.8", "darwin", "x86_64", "macos"): "8e8d7d147ff5cca0ece5acd2097b2ac21cbe096df75a737f756cf4bf99a71d4c",
+    ("8.0.38", "linux", "x86_64", "ubuntu2404"): "2885d4382bd47b96bfaf3edc7dec0ef44463e3e2a79479f584d20deb6182cda9",
+    ("8.0.38", "linux", "aarch64", "ubuntu2404"): "178f6a9ef70637626f44f9edda779848bb8c72000cd5f8f46c9eb5b2aa1d26d7",
+    ("8.0.38", "linux", "x86_64", "ubuntu2204"): "760c1e5d34e694392c3f94cf417204ba7c24a157d0617f356ba74f93d5f09cd2",
+    ("8.0.38", "linux", "aarch64", "ubuntu2204"): "7748067ac32f03afd9b81297f0830f18b597d14a2212e180299f931d84a9fad7",
+    ("8.0.38", "darwin", "arm64", "macos"): "5c372533187a7789b6b2f4d7856f0651557dfbed572dbe5f4c23f43578fc74df",
+    ("8.0.38", "darwin", "x86_64", "macos"): "2ae70efb0aaa182477a96f5dc9062ec03d048cf98528d87c20328219020c14c1",
+    ("7.0.48", "linux", "x86_64", "ubuntu2204"): "0412c4e1fad0ae2bb6503ba79c5bdcbd71b09c8a71e04f9173f28d40d101916b",
+    ("7.0.48", "linux", "aarch64", "ubuntu2204"): "d29f05cc63488d0a646fb91b2745b4c20c9af63914a1fa4830434c21387bc23d",
+    ("7.0.48", "darwin", "arm64", "macos"): "e276808c384259de99c39163147d8814f2b42e39ee1283cada29a8753fc3eb04",
+    ("7.0.48", "darwin", "x86_64", "macos"): "990d743ac6c405e0a2713bd5ffc01966b3349a910dbf0ced05eb37484c40e54f",
 }
-ARCHIVES = RELEASES[VERSION]
-"""The archives of the default release."""
-
-
-def resolve_version(requested: str | None = None) -> str:
-    """The pinned release a version names: ``"8.0"`` and ``"8.0.38"`` are 8.0.38; none is the default
-    (``BSONIC_MONGODB_VERSION``, else :data:`VERSION`)."""
-    requested = requested or os.environ.get("BSONIC_MONGODB_VERSION") or VERSION
-    for version in RELEASES:
-        if requested in (version, version.rsplit(".", 1)[0]):
-            return version
-    raise MongoDBError(f"MongoDB {requested} is not pinned here: choose one of {', '.join(RELEASES)}")
-
 
 TOPOLOGIES = ("standalone", "replset", "sharded")
 BINARIES = ("mongod", "mongos")
@@ -153,8 +120,12 @@ class MongoDBError(RuntimeError):
 # Binaries
 
 
-def target(version: str = VERSION) -> tuple[str, str, str]:
-    """The (system, machine, os build) of this machine, as :data:`RELEASES` names them for ``version``."""
+def target() -> tuple[str, str, str]:
+    """The (system, machine, os build) of this machine, as :data:`CHECKSUMS` names them.
+
+    The os build is the one to prefer: :func:`archive` falls back on the Ubuntu 22.04 build for
+    a release that has none for 24.04.
+    """
     system = sys.platform
     machine = platform.machine().lower()
     machine = {"amd64": "x86_64", "arm64": "arm64" if system == "darwin" else "aarch64"}.get(machine, machine)
@@ -163,23 +134,50 @@ def target(version: str = VERSION) -> tuple[str, str, str]:
     if system.startswith("linux"):
         build = "ubuntu2404"
         with contextlib.suppress(OSError):
-            release = dict(
+            os_release = dict(
                 line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines() if "=" in line
             )
-            if release.get("ID") == "ubuntu" and release.get("VERSION_ID", "").strip('"') == "22.04":
+            if os_release.get("ID") == "ubuntu" and os_release.get("VERSION_ID", "").strip('"') == "22.04":
                 build = "ubuntu2204"
-        if ("linux", machine, build) not in RELEASES.get(version, {}):
-            build = "ubuntu2204"
         return "linux", machine, build
     return system, machine, ""
 
 
+def release(version: str | None = None) -> str:
+    """The pinned release of ``version``: a series (``"8.0"``) or a pinned release (``"8.0.38"``).
+
+    ``None`` is ``BSONIC_MONGODB_VERSION``, else the newest series. Raises :class:`MongoDBError`
+    for a version that is not pinned.
+    """
+    requested = version or os.environ.get("BSONIC_MONGODB_VERSION") or NEWEST
+    if requested in RELEASES:
+        return RELEASES[requested]
+    if requested in RELEASES.values():
+        return requested
+    raise MongoDBError(f"MongoDB {requested} is not pinned here: choose one of {', '.join(RELEASES)}")
+
+
+def archive(version: str | None = None) -> tuple[str, str, str] | None:
+    """The (os build, URL, SHA-256) of the archive of :func:`release` ``(version)`` for this
+    machine, or ``None`` when MongoDB has none."""
+    pinned = release(version)
+    system, machine, build = target()
+    for candidate in dict.fromkeys((build, "ubuntu2204") if system == "linux" else (build,)):
+        sha256 = CHECKSUMS.get((pinned, system, machine, candidate))
+        if sha256 is None:
+            continue
+        if system == "darwin":
+            url = f"https://fastdl.mongodb.org/osx/mongodb-macos-{machine}-{pinned}.tgz"
+        else:
+            url = f"https://fastdl.mongodb.org/linux/mongodb-linux-{machine}-{candidate}-{pinned}.tgz"
+        return candidate, url, sha256
+    return None
+
+
 def supported(version: str | None = None) -> bool:
-    """Whether this script can download MongoDB for this machine (or ``BSONIC_MONGODB_BIN`` is set)."""
-    if os.environ.get("BSONIC_MONGODB_BIN"):
-        return True
-    version = resolve_version(version)
-    return target(version) in RELEASES[version]
+    """Whether this script can download MongoDB ``version`` for this machine (or ``BSONIC_MONGODB_BIN``
+    is set)."""
+    return bool(os.environ.get("BSONIC_MONGODB_BIN")) or archive(version) is not None
 
 
 def cache_root() -> Path:
@@ -208,33 +206,33 @@ def _locked(path: Path) -> Generator[None]:
 
 
 def binaries(version: str | None = None) -> Path:
-    """The directory with ``mongod`` and ``mongos`` of a release (:func:`resolve_version`),
-    downloading them first if needed."""
+    """The directory with ``mongod`` and ``mongos`` of :func:`release` ``(version)``, downloading
+    them first if needed (``BSONIC_MONGODB_BIN`` when it is set, whatever their version)."""
     if configured := os.environ.get("BSONIC_MONGODB_BIN"):
         return Path(configured)
-    version = resolve_version(version)
-    key = target(version)
-    if key not in RELEASES[version]:
+    pinned = release(version)
+    found = archive(pinned)
+    if found is None:
         raise MongoDBError(
-            f"no MongoDB {version} download for {'/'.join(part for part in key if part)}: "
+            f"no MongoDB {pinned} download for {'/'.join(part for part in target() if part)}: "
             "set BSONIC_MONGODB_BIN to a directory with mongod and mongos, or BSONIC_TEST_URI to a deployment"
         )
-    url, sha256 = RELEASES[version][key]
-    directory = cache_root() / f"{version}-{key[2]}-{key[1]}"
+    build, url, sha256 = found
+    directory = cache_root() / f"{pinned}-{build}-{target()[1]}"
     if all((directory / name).exists() for name in BINARIES):
         return directory
     with _locked(cache_root() / ".lock"):
         if all((directory / name).exists() for name in BINARIES):
             return directory
-        print(f"downloading MongoDB {version} from {url}", file=sys.stderr)
+        print(f"downloading MongoDB {pinned} from {url}", file=sys.stderr)
         with urllib.request.urlopen(url, timeout=60) as response:
-            archive = response.read()
-        digest = hashlib.sha256(archive).hexdigest()
+            data = response.read()
+        digest = hashlib.sha256(data).hexdigest()
         if digest != sha256:
             raise MongoDBError(f"{url} has SHA-256 {digest}, expected {sha256}")
         staging = Path(tempfile.mkdtemp(prefix="bsonic-mongodb-", dir=cache_root()))
         try:
-            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
                 for member in tar.getmembers():
                     name = member.name.rsplit("/", 1)[-1]
                     if member.isfile() and name in BINARIES and member.name.endswith(f"/bin/{name}"):
@@ -469,6 +467,8 @@ class Deployment:
     bin: Path
     servers: list[Server] = field(default_factory=list)
     uri: str = ""
+    #: The version the deployment's ``buildInfo`` reports (``"8.0.38"``), once started.
+    version: str = ""
 
     def _start(self, name: str, binary: str, arguments: Sequence[str]) -> Server:
         last_error: MongoDBError | None = None
@@ -545,6 +545,9 @@ class Deployment:
             self.uri = f"mongodb://127.0.0.1:{router.port}/"
         else:
             raise MongoDBError(f"unknown topology {self.topology!r}: choose one of {', '.join(TOPOLOGIES)}")
+        # The last server started: the standalone, a member of the replica set, or the router.
+        with Connection(self.servers[-1].port) as connection:
+            self.version = str(connection.command("admin", {"buildInfo": 1})["version"])
 
     def stop(self) -> None:
         # The router first, the config servers last.
@@ -555,7 +558,7 @@ class Deployment:
 
 @contextlib.contextmanager
 def deployment(topology: str = "standalone", version: str | None = None) -> Generator[Deployment]:
-    """Starts a deployment of a release (:func:`resolve_version`) and stops it (and deletes its
+    """Starts a deployment of MongoDB :func:`release` ``(version)`` and stops it (and deletes its
     data) on exit."""
     bin_directory = binaries(version)
     root = Path(tempfile.mkdtemp(prefix=f"bsonic-{topology}-"))
@@ -591,13 +594,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     serve.add_argument("--topology", choices=TOPOLOGIES, default="standalone")
     for command in (download, path, run, serve):
         command.add_argument(
-            "--version",
-            help=f"the release: {', '.join(RELEASES)}, or its major.minor "
-            f"(default: BSONIC_MONGODB_VERSION, else {VERSION})",
+            "--server-version",
+            metavar="VERSION",
+            help=f"the MongoDB series ({', '.join(RELEASES)}; default: BSONIC_MONGODB_VERSION, else {NEWEST})",
         )
     options = parser.parse_args(argv)
     try:
-        version = resolve_version(options.version)
+        version = release(options.server_version)
     except MongoDBError as error:
         parser.error(str(error))
 
@@ -611,14 +614,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         started_at = time.monotonic()
         with deployment(options.topology, version) as running:
             print(
-                f"MongoDB {version} {options.topology} at {running.uri} "
+                f"MongoDB {running.version} {options.topology} at {running.uri} "
                 f"(started in {time.monotonic() - started_at:.1f} s)",
                 file=sys.stderr,
             )
-            environment = {**os.environ, "BSONIC_TEST_URI": running.uri, "BSONIC_TEST_TOPOLOGY": options.topology}
+            environment = {
+                **os.environ,
+                "BSONIC_TEST_URI": running.uri,
+                "BSONIC_TEST_TOPOLOGY": options.topology,
+                "BSONIC_TEST_SERVER_VERSION": running.version,
+            }
             return subprocess.call(arguments, env=environment)
     with deployment(options.topology, version) as running:
         print(running.uri, flush=True)
+        print(f"MongoDB {running.version} {options.topology}", file=sys.stderr)
         with contextlib.suppress(KeyboardInterrupt):
             while all(server.process.poll() is None for server in running.servers):
                 time.sleep(1)

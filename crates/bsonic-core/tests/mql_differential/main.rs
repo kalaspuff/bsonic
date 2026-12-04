@@ -8,11 +8,11 @@
 //! 8.0, and docs/parity records what those answered.
 //!
 //! ```bash
-//! python scripts/mongodb.py run --version 8.0 -- cargo test -p bsonic-core --test mql_differential
+//! python scripts/mongodb.py run --server-version 8.0 -- cargo test -p bsonic-core --test mql_differential
 //! # only the cases whose names contain a text:
-//! python scripts/mongodb.py run --version 7.0 -- cargo test -p bsonic-core --test mql_differential -- filter/null
+//! python scripts/mongodb.py run --server-version 7.0 -- cargo test -p bsonic-core --test mql_differential -- filter/null
 //! # also write what the server answered (docs/parity):
-//! BSONIC_PARITY_LOG=$PWD/docs/parity/mongod-8.0.log python scripts/mongodb.py run --version 8.0 -- cargo test ...
+//! BSONIC_PARITY_LOG=$PWD/docs/parity/mongod-8.0.log python scripts/mongodb.py run --server-version 8.0 -- cargo test ...
 //! ```
 //!
 //! `BSONIC_PROPTEST_CASES` sets how many cases each generated group runs (default 300) and

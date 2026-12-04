@@ -19,6 +19,12 @@ env:
   # Build tools, pinned to the versions used locally (update together).
   MATURIN_VERSION: "1.15.0"
   ZIG_VERSION: "0.17.0"
+  # The musllinux wheels' smoke test runs in Alpine, with the interpreters uv installs there.
+  UV_ALPINE_IMAGE: ghcr.io/astral-sh/uv:0.13.4-alpine
+  # The interpreters wheels are built for: version-specific, free-threaded ones included
+  # (docs/adr/0006-version-specific-wheels.md). scripts/check_consistency.py keeps this list,
+  # release.yml's, the Makefile's, the test matrices and the classifiers in pyproject.toml together.
+  PYTHONS: "3.12 3.13 3.14 3.15 3.14t 3.15t"
 
 jobs:
   lint:
@@ -69,10 +75,11 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/bsonic/mongodb
-          key: mongodb-${{ matrix.mongodb }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/mongodb.py') }}
+          key: mongodb-${{ runner.os }}-${{ runner.arch }}-${{ matrix.mongodb }}-${{ hashFiles('scripts/mongodb.py') }}
       - name: Differential tests (the engine answers as the server does)
-        run: python3 scripts/mongodb.py run --version ${{ matrix.mongodb }} -- cargo test -p bsonic-core --test mql_differential
+        run: python3 scripts/mongodb.py run --server-version "$MONGODB" -- cargo test -p bsonic-core --test mql_differential
         env:
+          MONGODB: ${{ matrix.mongodb }}
           BSONIC_TEST_MQL_REQUIRED: "1"
           BSONIC_PROPTEST_CASES: "1000"
 
@@ -83,7 +90,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
-        python: ["3.12", "3.13", "3.14", "3.15"]
+        # 3.14t and 3.15t: free-threaded, without the GIL.
+        python: ["3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t"]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -101,7 +109,7 @@ jobs:
       - name: Tests (integration tests on a standalone mongod)
         run: uv run pytest -n auto --dist worksteal --durations=15 --cov=bsonic --cov-report=term --cov-report=xml
       - name: The tests under uvloop
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.15'
+        if: matrix.os == 'ubuntu-latest' && (matrix.python == '3.15' || matrix.python == '3.15t')
         run: uv run pytest -n auto --dist worksteal
         env:
           BSONIC_TEST_EVENT_LOOP: uvloop
@@ -118,7 +126,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
-        python: ["3.12", "3.15"]
+        python: ["3.12", "3.15", "3.15t"]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -137,12 +145,26 @@ jobs:
         run: uv run pytest -n auto --dist worksteal --durations=15
 
   integration:
-    name: Integration on ${{ matrix.topology }}
+    name: Integration on MongoDB ${{ matrix.mongodb }} ${{ matrix.topology }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        topology: [standalone, replset, sharded]
+        # Every topology on the newest MongoDB, under asyncio's and uvloop's event loops;
+        # standalone servers and replica sets on the older series bsonic supports
+        # (docs/adr/0007-mongodb-versions.md). scripts/check_consistency.py keeps this list and
+        # the series scripts/mongodb.py pins together.
+        include:
+          - { mongodb: "9.0", topology: standalone, uvloop: true }
+          - { mongodb: "9.0", topology: replset, uvloop: true }
+          - { mongodb: "9.0", topology: sharded, uvloop: true }
+          - { mongodb: "8.0", topology: standalone }
+          - { mongodb: "8.0", topology: replset }
+          - { mongodb: "7.0", topology: standalone }
+          - { mongodb: "7.0", topology: replset }
+    env:
+      MONGODB: ${{ matrix.mongodb }}
+      TOPOLOGY: ${{ matrix.topology }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -155,19 +177,20 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/bsonic/mongodb
-          key: mongodb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/mongodb.py') }}
+          key: mongodb-${{ runner.os }}-${{ runner.arch }}-${{ matrix.mongodb }}-${{ hashFiles('scripts/mongodb.py') }}
       - run: uv sync
       - name: Python integration tests
-        run: uv run python scripts/mongodb.py run --topology ${{ matrix.topology }} -- uv run pytest tests/integration -n 4 --dist worksteal --durations=10
+        run: uv run python scripts/mongodb.py run --server-version "$MONGODB" --topology "$TOPOLOGY" -- uv run pytest tests/integration -n 4 --dist worksteal --durations=10
       - name: Python integration tests under uvloop
-        run: uv run python scripts/mongodb.py run --topology ${{ matrix.topology }} -- uv run pytest tests/integration -n 4 --dist worksteal
+        if: matrix.uvloop
+        run: uv run python scripts/mongodb.py run --server-version "$MONGODB" --topology "$TOPOLOGY" -- uv run pytest tests/integration -n 4 --dist worksteal
         env:
           BSONIC_TEST_EVENT_LOOP: uvloop
       - name: Rust driver tests
-        run: uv run python scripts/mongodb.py run --topology ${{ matrix.topology }} -- cargo test -p bsonic-core --test driver
+        run: uv run python scripts/mongodb.py run --server-version "$MONGODB" --topology "$TOPOLOGY" -- cargo test -p bsonic-core --test driver
 
   package:
-    name: Packaging (sdist + cross-built wheel)
+    name: Packaging (sdist, and cross-built wheels for every interpreter)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -187,11 +210,93 @@ jobs:
           uv tool install "maturin==$MATURIN_VERSION" --with "ziglang==$ZIG_VERSION"
           echo "$(uv tool dir)/maturin/bin" >> "$GITHUB_PATH"
       - run: maturin sdist --out dist
-      - name: Cross-build an optimized aarch64 musl wheel with zig (as the release does)
+      - name: Cross-build optimized aarch64 musl wheels with zig, one per interpreter (as the release does)
         # The release profile, not the release's fat-LTO dist profile (too slow for every run).
-        run: maturin build --release --locked --zig --target aarch64-unknown-linux-musl --compatibility musllinux_1_2 --out dist
+        # Interpreters that are not installed come from maturin's bundled sysconfig.
+        run: |
+          interpreters=()
+          for python in $PYTHONS; do interpreters+=("python$python"); done
+          maturin build --release --locked --zig --target aarch64-unknown-linux-musl --compatibility musllinux_1_2 --out dist -i "${interpreters[@]}"
       - name: Keep the cross-built crates in the Rust cache
         # rust-cache treats target/<triple>/ as a profile directory unless it holds a CACHEDIR.TAG,
         # and then deletes target/<triple>/release with every crate built for the target.
         run: touch target/aarch64-unknown-linux-musl/CACHEDIR.TAG
-      - run: ls -l dist
+      - name: A wheel for each interpreter
+        run: |
+          ls -l dist
+          for python in $PYTHONS; do
+            tag="cp${python//./}"; tag="${tag%t}-${tag}"
+            ls dist/bsonic-*-"$tag"-musllinux_1_2_aarch64.whl
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-aarch64-musl
+          path: dist/*.whl
+          retention-days: 3
+
+  musl-smoke-test:
+    name: Smoke test of the aarch64 musllinux wheels (Alpine)
+    # release.yml's smoke-test-musl, on the wheels the packaging job cross-built: each one is
+    # installed on its interpreter, in Alpine, and imported.
+    needs: package
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheels-aarch64-musl
+          path: dist
+      - name: Install each wheel and run the smoke test, in Alpine
+        run: |
+          docker run --rm -e PYTHONS -v "$PWD:/work:ro" -w /work "$UV_ALPINE_IMAGE" sh -euc '
+            for python in $PYTHONS; do
+              uv python install "$python"
+              case $python in *t) request=$python ;; *) request=$python+gil ;; esac
+              uv venv --python "$request" "/tmp/smoke-$python"
+              uv pip install --python "/tmp/smoke-$python" --no-index --find-links dist bsonic
+              "/tmp/smoke-$python/bin/python" -I scripts/smoke_test.py "$python"
+            done
+          '
+
+  release-wheels:
+    name: Release wheel build on ${{ matrix.runner }}
+    # The commands of release.yml's macOS and Windows jobs (with interpreters installed by uv),
+    # for two of the interpreters, and the smoke test of the wheels they build.
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, windows-latest]
+    env:
+      PYTHONS: "3.12 3.15t"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10.3.3
+      - name: Build a wheel for each interpreter
+        shell: bash
+        run: |
+          read -ra pythons <<< "$PYTHONS"
+          uv python install "${pythons[@]}"
+          interpreters=()
+          for python in "${pythons[@]}"; do
+            # +gil: `3.14` alone may find 3.14t. --system: not a virtual environment.
+            case $python in *t) request=$python ;; *) request=$python+gil ;; esac
+            interpreters+=("$(uv python find --system "$request")")
+          done
+          uvx --from "maturin==$MATURIN_VERSION" maturin build --release --locked --out dist -i "${interpreters[@]}"
+      - name: Install each wheel and run the smoke test
+        shell: bash
+        run: |
+          ls -l dist
+          for python in $PYTHONS; do
+            # Installed by the build step: +gil, because `3.14` alone may find 3.14t.
+            case $python in *t) request=$python ;; *) request=$python+gil ;; esac
+            uv venv --python "$request" "smoke-$python"
+            uv pip install --python "smoke-$python" --no-index --find-links dist bsonic
+            if [ -x "smoke-$python/bin/python" ]; then py="smoke-$python/bin/python"; else py="smoke-$python/Scripts/python.exe"; fi
+            "$py" -I scripts/smoke_test.py "$python"
+          done

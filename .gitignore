@@ -9,6 +9,7 @@ __pycache__/
 *.pyd
 *.egg-info/
 .venv/
+.venv-*/
 .pytest_cache/
 .ruff_cache/
 .pyrefly_cache/

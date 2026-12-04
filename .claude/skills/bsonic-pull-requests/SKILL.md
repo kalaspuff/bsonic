@@ -21,7 +21,8 @@ reviews. That takes no separate go-ahead to push the branch or open the pull req
   breaking change. The PR title is the changelog line, so write it for users of bsonic. What a
   title cannot say goes into `CHANGELOG.md` under `[Unreleased]`, in the same PR.
 - **Title check.** `.github/workflows/pr-title.yml` accepts `feat`, `fix`, `perf`, `refactor`,
-  `docs`, `test`, `ci`, `build`, `chore` and `revert`, with an optional scope and `!`. Editing the
+  `docs`, `test`, `ci`, `build`, `chore` and `revert`, with an optional scope and `!`, in a plain shell step (no third-party
+  action, no `pull_request_target`). Editing the
   title runs the check again.
 - **CI** (`ci.yml`) runs on every pull request, also on one based on another branch: lint, types
   and docs consistency; Rust tests; Python 3.12-3.15 on Linux x86_64 and arm64; macOS and Windows

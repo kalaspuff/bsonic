@@ -12,7 +12,8 @@ Thank you for helping! In short:
 
 The tests need no Docker and no server of your own: the first run downloads a pinned MongoDB
 into `~/.cache/bsonic/mongodb` and the tests start a standalone server on a free port. `make
-test-topologies` runs the integration tests on a replica set and a sharded cluster too, and
+test-topologies` runs the integration tests on a replica set and a sharded cluster too, `make
+test-versions` on MongoDB 7.0 and 8.0 (the tests run on the newest, 9.0, by default), and
 `python scripts/mongodb.py serve --topology replset` starts a deployment to try things on.
 
 Bug reports are most useful with a failing test or a small script that reproduces the problem.

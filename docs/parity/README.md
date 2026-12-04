@@ -1,6 +1,6 @@
 # Parity of the query engine with MongoDB
 
-bsonic's in-memory query engine (`bsonic_core::mql`, [ADR 0006](../adr/0006-query-engine-differential-tests.md))
+bsonic's in-memory query engine (`bsonic_core::mql`, [ADR 0008](../adr/0008-query-engine-differential-tests.md))
 answers as MongoDB 7.0 and 8.0 do. Its differential tests (`crates/bsonic-core/tests/mql_differential`)
 run each case on the engine and on a real `mongod` and compare the answers: documents byte for byte
 (field order included), errors by code and message, and the matched and modified counts and
@@ -58,11 +58,11 @@ The engine takes the release to follow (`mql::Version`) and gives that release's
 
 ```bash
 make test-parity    # against MongoDB 7.0 and 8.0
-python scripts/mongodb.py run --version 8.0 -- cargo test -p bsonic-core --test mql_differential
+python scripts/mongodb.py run --server-version 8.0 -- cargo test -p bsonic-core --test mql_differential
 # only the cases whose names contain a text:
-python scripts/mongodb.py run --version 7.0 -- cargo test -p bsonic-core --test mql_differential -- find/sort
+python scripts/mongodb.py run --server-version 7.0 -- cargo test -p bsonic-core --test mql_differential -- find/sort
 # more generated cases, with another seed:
-BSONIC_PROPTEST_CASES=5000 BSONIC_PROPTEST_SEED=7 python scripts/mongodb.py run --version 8.0 -- \
+BSONIC_PROPTEST_CASES=5000 BSONIC_PROPTEST_SEED=7 python scripts/mongodb.py run --server-version 8.0 -- \
     cargo test -p bsonic-core --test mql_differential -- generated
 ```
 
@@ -71,7 +71,7 @@ again:
 
 ```bash
 for version in 7.0 8.0; do
-    BSONIC_PARITY_LOG=$PWD/docs/parity/mongod-$version.log python scripts/mongodb.py run --version $version -- \
+    BSONIC_PARITY_LOG=$PWD/docs/parity/mongod-$version.log python scripts/mongodb.py run --server-version $version -- \
         cargo test -p bsonic-core --test mql_differential
 done
 ```

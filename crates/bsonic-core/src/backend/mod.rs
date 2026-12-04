@@ -19,10 +19,10 @@ use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bson::{RawArray, RawArrayBuf, RawBson, RawDocumentBuf};
+use bson::{RawArray, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf};
 
 use crate::config::WriteConcernConfig;
-use crate::error::Result;
+use crate::error::{Error, ErrorKind, Result};
 
 /// A collection: the name of its database and its own.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +43,58 @@ impl Namespace {
 impl fmt::Display for Namespace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.database, self.collection)
+    }
+}
+
+/// The version of a MongoDB server (`8.0.4`), as its `buildInfo` reports it. A pre-release
+/// suffix (`-rc1`) is left out. Versions compare in release order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServerVersion {
+    /// 8 in 8.0.4.
+    pub major: u32,
+    /// 0 in 8.0.4.
+    pub minor: u32,
+    /// 4 in 8.0.4.
+    pub patch: u32,
+}
+
+impl ServerVersion {
+    /// `major.minor.patch`.
+    pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
+        Self { major, minor, patch }
+    }
+
+    /// The version of a `buildInfo` reply: its `versionArray` (`[8, 0, 4, 0]`), else its
+    /// `version` (`"8.0.4"`).
+    pub fn from_build_info(reply: &RawDocument) -> Result<Self> {
+        let number = |part: RawBsonRef<'_>| match part {
+            RawBsonRef::Int32(number) => u32::try_from(number).ok(),
+            RawBsonRef::Int64(number) => u32::try_from(number).ok(),
+            _ => None,
+        };
+        let from_array = reply.get_array("versionArray").ok().and_then(|array| {
+            let mut parts = array.into_iter().map(|part| part.ok().and_then(number));
+            Some(Self::new(parts.next()??, parts.next()??, parts.next()??))
+        });
+        from_array.or_else(|| reply.get_str("version").ok().and_then(Self::parse)).ok_or_else(|| {
+            Error::new(ErrorKind::InvalidResponse, "the server's buildInfo reply has no version it can read")
+        })
+    }
+
+    /// Parses `"8.0.4"` (`"8.0"` is 8.0.0); a pre-release suffix (`"8.1.0-rc1"`) is left out.
+    pub fn parse(text: &str) -> Option<Self> {
+        let release = text.split(['-', '+']).next()?;
+        let mut parts = release.split('.').map(str::parse::<u32>);
+        let major = parts.next()?.ok()?;
+        let minor = parts.next()?.ok()?;
+        let patch = parts.next().map_or(Some(0), Result::ok)?;
+        Some(Self::new(major, minor, patch))
+    }
+}
+
+impl fmt::Display for ServerVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
     }
 }
 
@@ -321,6 +373,11 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
     /// A short name of the backend (`"mongodb"`).
     fn name(&self) -> &'static str;
 
+    /// The version of the deployment's servers: of the primary (or, during an election, of
+    /// another member), or of the router of a sharded cluster. A backend that is not a MongoDB
+    /// server reports the version whose behaviour it follows.
+    async fn server_version(&self) -> Result<ServerVersion>;
+
     /// Starts a session.
     async fn start_session(&self, options: SessionOptions) -> Result<Box<dyn SessionPort>>;
 
@@ -430,4 +487,42 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
 
     /// Closes the connections; calls in progress fail.
     async fn shutdown(&self);
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::rawdoc;
+
+    use super::*;
+
+    #[test]
+    fn versions_come_from_build_info() {
+        let reply = rawdoc! { "version": "8.0.4", "versionArray": [8, 0, 4, 0], "ok": 1.0 };
+        assert_eq!(ServerVersion::from_build_info(&reply).unwrap(), ServerVersion::new(8, 0, 4));
+        // A pre-release: the array's last part is negative.
+        let reply = rawdoc! { "version": "8.1.0-rc1", "versionArray": [8, 1, 0, -49] };
+        assert_eq!(ServerVersion::from_build_info(&reply).unwrap(), ServerVersion::new(8, 1, 0));
+        let reply = rawdoc! { "version": "7.0.12", "versionArray": [7_i64, 0_i64, 12_i64, 0_i64] };
+        assert_eq!(ServerVersion::from_build_info(&reply).unwrap(), ServerVersion::new(7, 0, 12));
+        // Without an array, from the text.
+        assert_eq!(
+            ServerVersion::from_build_info(&rawdoc! { "version": "9.0.8" }).unwrap(),
+            ServerVersion::new(9, 0, 8)
+        );
+        let error = ServerVersion::from_build_info(&rawdoc! { "version": "dev" }).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidResponse);
+        assert!(ServerVersion::from_build_info(&rawdoc! { "ok": 1.0 }).is_err());
+    }
+
+    #[test]
+    fn versions_parse_and_compare_in_release_order() {
+        assert_eq!(ServerVersion::parse("8.0.4"), Some(ServerVersion::new(8, 0, 4)));
+        assert_eq!(ServerVersion::parse("8.1.0-rc1"), Some(ServerVersion::new(8, 1, 0)));
+        assert_eq!(ServerVersion::parse("7.0"), Some(ServerVersion::new(7, 0, 0)));
+        assert_eq!(ServerVersion::parse("8"), None);
+        assert_eq!(ServerVersion::parse("8.x.1"), None);
+        assert!(ServerVersion::new(7, 0, 48) < ServerVersion::new(7, 1, 0));
+        assert!(ServerVersion::new(8, 0, 0) > ServerVersion::new(7, 3, 99));
+        assert_eq!(ServerVersion::new(8, 0, 38).to_string(), "8.0.38");
+    }
 }
