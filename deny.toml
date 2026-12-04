@@ -1,0 +1,39 @@
+# cargo-deny's checks of the Rust dependencies (.github/workflows/audit.yml runs them):
+# `cargo deny check advisories licenses bans sources`.
+
+[advisories]
+# RustSec's advisories: vulnerabilities, and yanked crates.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Licenses compatible with bsonic's MIT license. A crate offered under several (r-efi's
+# "MIT OR Apache-2.0 OR LGPL-2.1-or-later") passes on one of them. CDLA-Permissive-2.0 is the
+# license of the root certificates' data (webpki-roots); Unicode-3.0 that of ICU's data.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Several versions of a crate (getrandom, parking_lot, windows-sys) come from the driver's
+# dependencies and are not worth failing on.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# crates.io only: no git dependencies or other registries.
+unknown-registry = "deny"
+unknown-git = "deny"

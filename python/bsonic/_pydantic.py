@@ -1234,11 +1234,14 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
     def from_document(cls, document: Mapping[str, Any]) -> Self:
         """An instance of a stored document (the inverse of :meth:`to_document`), unbound.
 
+        Its keys are checked at every level as :meth:`bsonic.Model.from_document` checks them.
+
         Raises:
+            InvalidDocumentError: A key is empty, starts with ``$`` or contains ``.``.
             DocumentDecodeError: The document does not fit the model (``@bsonic.upgrade``
                 methods get a chance to upgrade it first).
         """
-        return _decode(cls, schema_of(cls), _core.encode(document))
+        return _decode(cls, schema_of(cls), _core.encode(document, strict=True))
 
     @override
     def __copy__(self) -> Self:

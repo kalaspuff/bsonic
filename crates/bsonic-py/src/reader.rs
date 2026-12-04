@@ -116,10 +116,18 @@ pub fn string_value(value: &[u8]) -> &[u8] {
     &value[4..value.len() - 1]
 }
 
-/// The subtype and data of a binary value.
+/// The subtype and data of a binary value. The old binary subtype (2) repeats the data's length
+/// inside the data, which MongoDB's drivers check and strip, as this does.
 #[inline(always)]
-pub fn binary_value(value: &[u8]) -> (u8, &[u8]) {
-    (value[4], &value[5..])
+pub fn binary_value(value: &[u8]) -> Read<(u8, &[u8])> {
+    let (subtype, data) = (value[4], &value[5..]);
+    if subtype != 2 {
+        return Ok((subtype, data));
+    }
+    match data.split_at_checked(4) {
+        Some((length, inner)) if i32_at(length, 0)? as usize == inner.len() => Ok((subtype, inner)),
+        _ => Err(Invalid("old binary data (subtype 2) whose inner length does not match its bytes")),
+    }
 }
 
 /// One element of a document: its type, its key and its value's bytes.

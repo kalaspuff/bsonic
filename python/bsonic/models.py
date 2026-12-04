@@ -1072,14 +1072,18 @@ class Document(metaclass=ModelMeta, abstract=True):
     def from_document(cls, document: Mapping[str, Any]) -> Self:
         """An instance of a stored document (the inverse of :meth:`to_document`), unbound.
 
-        Polymorphic models return an instance of the class the document's entity names.
+        Polymorphic models return an instance of the class the document's entity names. The
+        document may come from anywhere (a request, a cache), so its keys are checked at every level
+        as those of a ``dict`` field are; keys that a read finds are kept whatever they are.
 
         Raises:
+            InvalidDocumentError: A key is empty, starts with ``$`` or contains ``.``: MongoDB would
+                read it as an operator or a path once the instance is written.
             DocumentDecodeError: The document does not fit the model (``@bsonic.upgrade``
                 methods get a chance to upgrade it first).
         """
         schema = schema_of(cls)
-        data = _core.encode(document)
+        data = _core.encode(document, strict=True)
         return _decode(cls, schema, data)
 
     def validate(self) -> None:
