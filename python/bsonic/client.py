@@ -320,7 +320,13 @@ class Client:
             command: The command's name, for ``command()`` (default: the operation's command).
             session: The session it runs in, if any (its transaction's span is the span's parent).
         """
-        if not (self._middleware or _COLLECTORS.get() or self._recorder.active() or self.events.wants_operations()):
+        recorder = self._recorder
+        if not (
+            self._middleware
+            or _COLLECTORS.get()
+            or (not recorder.off and recorder.active())
+            or self.events.wants_operations()
+        ):
             try:
                 return await perform(None)
             finally:

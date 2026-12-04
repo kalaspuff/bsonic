@@ -314,7 +314,7 @@ def test_operations_without_a_collection_are_named_by_their_database_or_command(
     assert "server.address" not in (exporter.get_finished_spans()[0].attributes or {})
 
 
-def test_metrics_record_durations_attempts_documents_and_bytes() -> None:
+def test_metrics_record_durations_rows_documents_bytes_and_retries() -> None:
     provider, reader = metering()
     recorder = TelemetryRecorder(bsonic.Telemetry(meter_provider=provider, tracing=False), "mongodb://db")
     assert recorder.recording_metrics()
@@ -329,7 +329,16 @@ def test_metrics_record_durations_attempts_documents_and_bytes() -> None:
             bytes_written=40,
         )
     )
-    recorder.record_metrics(record(operation="insert_one", command="insert", error="DuplicateKeyError", code=11000))
+    recorder.record_metrics(
+        record(
+            operation="insert_one",
+            command="insert",
+            documents_read=0,
+            bytes_read=0,
+            error="DuplicateKeyError",
+            code=11000,
+        )
+    )
     found = points(reader)
     durations = found["db.client.operation.duration"]
     assert sorted(point.count for point in durations) == [1, 1, 1]
@@ -347,15 +356,19 @@ def test_metrics_record_durations_attempts_documents_and_bytes() -> None:
     assert list(durations[0].explicit_bounds) == [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0]
     (rows,) = found["db.client.response.returned_rows"]  # reads that succeeded
     assert (rows.count, rows.sum) == (1, 3)
-    assert sum(point.value for point in found["bsonic.client.operation.attempts"]) == 4
-    documents: dict[str, int] = {}
-    sizes: dict[str, int] = {}
-    for name, totals in (("bsonic.client.documents", documents), ("bsonic.client.bytes", sizes)):
-        for point in found[name]:
-            direction = point.attributes["bsonic.direction"]
-            totals[direction] = totals.get(direction, 0) + point.value
-    assert documents == {"read": 6, "write": 1}
-    assert sizes == {"read": 240, "write": 40}
+    assert dict(rows.attributes) == {
+        "db.system.name": "mongodb",
+        "db.operation.name": "find",
+        "db.namespace": "app",
+        "db.collection.name": "users",
+    }
+    (retries,) = found["bsonic.client.operation.retries"]  # only operations that were retried
+    assert retries.value == 1
+    assert retries.attributes["bsonic.operation"] == "find"
+    (written,) = found["bsonic.client.documents_written"]
+    assert written.value == 1
+    sizes = {point.attributes["bsonic.direction"]: point.value for point in found["bsonic.client.bytes"]}
+    assert sizes == {"read": 120, "write": 40}
 
 
 def test_clients_of_one_meter_provider_share_its_instruments() -> None:

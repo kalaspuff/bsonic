@@ -290,8 +290,11 @@ async def test_operation_metrics_follow_the_database_conventions(
     assert durations["find"].attributes["db.collection.name"] == "items"
     (rows,) = found["db.client.response.returned_rows"]
     assert rows.sum == 2
-    documents = {point.attributes["bsonic.direction"]: point.value for point in found["bsonic.client.documents"]}
-    assert documents == {"read": 2, "write": 2}
+    (written,) = found["bsonic.client.documents_written"]
+    assert written.value == 2
+    sizes = {point.attributes["bsonic.direction"]: point.value for point in found["bsonic.client.bytes"]}
+    assert sizes == {"read": 2 * size({"_id": 1}), "write": 2 * size({"_id": 1})}
+    assert "bsonic.client.operation.retries" not in found
 
 
 async def test_connection_pools_are_measured(

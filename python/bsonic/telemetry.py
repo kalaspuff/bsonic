@@ -5,10 +5,10 @@ default) every operation becomes a ``CLIENT`` span named like ``find users``, wi
 semantic conventions for MongoDB (``db.system.name``, ``db.namespace``, ``db.collection.name``,
 ``db.operation.name``, ``db.response.status_code``, ``error.type``, ``server.address``), and
 records the metrics ``db.client.operation.duration`` (histogram, seconds),
-``db.client.response.returned_rows`` (histogram), ``bsonic.client.operation.attempts`` (counter),
-``bsonic.client.documents`` and ``bsonic.client.bytes`` (counters, by ``bsonic.direction``), and
-the connection pools' ``db.client.connection.count``, ``.max``, ``.pending_requests`` and
-``.timeouts``. Spans and metrics go wherever the application's OpenTelemetry SDK sends them.
+``db.client.response.returned_rows`` (histogram, of reads), ``bsonic.client.documents_written``,
+``bsonic.client.bytes`` (by ``bsonic.direction``) and ``bsonic.client.operation.retries``
+(counters), and the connection pools' ``db.client.connection.count``, ``.max``,
+``.pending_requests`` and ``.timeouts``. Spans and metrics go wherever the application's OpenTelemetry SDK sends them.
 Without the ``opentelemetry-api`` package, or before an SDK is configured, nothing is recorded
 and nothing is built.
 
@@ -410,15 +410,15 @@ class _Instruments:
                 description="Documents a read returned.",
                 explicit_bucket_boundaries_advisory=ROW_BUCKETS,
             ),
-            "attempts": meter.create_counter(
-                "bsonic.client.operation.attempts",
+            "retries": meter.create_counter(
+                "bsonic.client.operation.retries",
                 unit="{attempt}",
-                description="Commands sent, the driver's retries included.",
+                description="Commands the driver sent again after a retryable error.",
             ),
-            "documents": meter.create_counter(
-                "bsonic.client.documents",
+            "written": meter.create_counter(
+                "bsonic.client.documents_written",
                 unit="{document}",
-                description="Documents read (returned) and written (inserted, changed or deleted).",
+                description="Documents inserted, modified, replaced, upserted or deleted.",
             ),
             "bytes": meter.create_counter(
                 "bsonic.client.bytes",
@@ -472,6 +472,8 @@ class TelemetryRecorder:
         # instruments record nothing, so the work around them is skipped until one is set.
         self._tracer_proxy: Any = None
         self._meter_proxy: Any = None
+        #: Nothing is ever recorded: telemetry is off, or OpenTelemetry is not installed.
+        self.off = True
         if settings is None or not (settings.tracing or settings.metrics):
             return
         try:
@@ -480,6 +482,7 @@ class TelemetryRecorder:
             return
         from bsonic import __version__
 
+        self.off = False
         self._otel = trace
         self._otel_metrics = metrics
         # Where the API keeps the global providers (`set_*_provider`); the proxies check the same.
@@ -535,7 +538,16 @@ class TelemetryRecorder:
         return True
 
     def active(self) -> bool:
-        """Whether an operation would be traced or measured."""
+        """Whether an operation would be traced or measured (asked before every operation)."""
+        if self.off:
+            return False
+        if (
+            self._tracer_proxy is not None
+            and self._meter_proxy is not None
+            and self._trace_globals.get("_TRACER_PROVIDER", _UNKNOWN) is None
+            and self._metrics_globals.get("_METER_PROVIDER", _UNKNOWN) is None
+        ):
+            return False  # the API's defaults, waiting for an SDK
         return self.recording_tracer() is not None or self.recording_metrics()
 
     def attributes(self, command: str, database: str | None, collection: str | None) -> dict[str, Any]:
@@ -630,30 +642,40 @@ class TelemetryRecorder:
             yield
 
     def record_metrics(self, record: OperationRecord) -> None:
-        """Records the metrics of one finished operation."""
+        """Records the metrics of one finished operation.
+
+        The SDK cleans and hashes the attributes of each measurement (about 5 µs with the
+        duration's): an operation records its duration, and the documents and bytes it moved
+        (usually two more measurements, with fewer attributes); retries only when there were some.
+        """
         instruments = self._instruments
         assert instruments is not None
-        attributes = self.attributes(record.command, record.database, record.collection)
+        attributes: dict[str, Any] = {"db.system.name": "mongodb", "db.operation.name": record.command}
+        if record.database is not None:
+            attributes["db.namespace"] = record.database
+        if record.collection is not None:
+            attributes["db.collection.name"] = record.collection
+        if record.error is None and record.operation in READS:
+            instruments["rows"].record(record.documents_read, attributes)
+        if record.documents_written:
+            instruments["written"].add(record.documents_written, attributes)
+        if record.bytes_read:
+            instruments["bytes"].add(record.bytes_read, {**attributes, "bsonic.direction": "read"})
+        if record.bytes_written:
+            instruments["bytes"].add(record.bytes_written, {**attributes, "bsonic.direction": "write"})
+        server = self._server
+        if server is not None:
+            attributes["server.address"] = server[0]
+            if server[1] is not None:
+                attributes["server.port"] = server[1]
         attributes["bsonic.operation"] = record.operation
         if record.error is not None:
             attributes["error.type"] = record.error
             if record.code is not None:
                 attributes["db.response.status_code"] = str(record.code)
         instruments["duration"].record(record.duration, attributes)
-        if record.attempts:
-            instruments["attempts"].add(record.attempts, attributes)
-        if record.error is None and record.operation in READS:
-            instruments["rows"].record(record.documents_read, attributes)
-        for direction, documents, size in (
-            ("read", record.documents_read, record.bytes_read),
-            ("write", record.documents_written, record.bytes_written),
-        ):
-            if documents or size:
-                directed = {**attributes, "bsonic.direction": direction}
-                if documents:
-                    instruments["documents"].add(documents, directed)
-                if size:
-                    instruments["bytes"].add(size, directed)
+        if record.attempts > 1:
+            instruments["retries"].add(record.attempts - 1, attributes)
 
 
 def operation_record(

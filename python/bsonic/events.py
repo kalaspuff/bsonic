@@ -216,6 +216,13 @@ class EventDispatcher:
         self._routes: dict[EventKind, _Route] = {}
         self._routes_logging: LoggingConfig | None = None
         self._routes_levels: dict[str, str] = {}
+        # The routes of operation.succeeded and operation.failed, which every operation asks
+        # for (`wants_operations`), with what they were built for: the hooks' generation, the
+        # logging configuration and its levels.
+        self._generation = 0
+        self._operation_routes: tuple[int, LoggingConfig, dict[str, str], bool, tuple[tuple[Any, int], ...]] | None = (
+            None
+        )
         # Routes are built and cleared under this lock, so that a route built from the hooks of
         # before a subscription on another thread is never cached after it.
         self._routes_lock = threading.Lock()
@@ -251,6 +258,8 @@ class EventDispatcher:
     def _changed(self) -> None:
         with self._routes_lock:
             self._routes.clear()
+            self._generation += 1
+            self._operation_routes = None
         if self._on_change is not None:
             self._on_change()
 
@@ -287,8 +296,31 @@ class EventDispatcher:
         return logger is not None and logger.isEnabledFor(route.level)
 
     def wants_operations(self) -> bool:
-        """Whether ``operation.succeeded`` or ``operation.failed`` would be logged or reach a hook."""
-        return self.wants(EventKind.OPERATION_SUCCEEDED) or self.wants(EventKind.OPERATION_FAILED)
+        """Whether ``operation.succeeded`` or ``operation.failed`` would be logged or reach a hook.
+
+        Asked before every operation, so its routes are kept at hand (the loggers' levels are
+        still checked each time: they can change at any time).
+        """
+        config = self.logging
+        cached = self._operation_routes
+        if cached is None or cached[0] != self._generation or cached[1] is not config or cached[2] != config.levels:
+            generation = self._generation  # before the routes: a later change makes them stale
+            routes = (self._route(EventKind.OPERATION_SUCCEEDED), self._route(EventKind.OPERATION_FAILED))
+            # A logger enabled at a level is enabled at every higher one: per logger, the
+            # highest level of its routes says whether either would be logged.
+            levels: dict[logging.Logger, int] = {}
+            for route in routes:
+                if route.logger is not None:
+                    levels[route.logger] = max(levels.get(route.logger, 0), route.level)
+            hooks = any(route.hooks for route in routes)
+            cached = (generation, config, dict(config.levels), hooks, tuple(levels.items()))
+            self._operation_routes = cached
+        if cached[3]:
+            return True
+        for logger, level in cached[4]:  # noqa: SIM110 - a loop: any() of a generator costs more here
+            if logger.isEnabledFor(level):
+                return True
+        return False
 
     def wanted(self) -> list[EventKind]:
         """The core kinds somebody listens to (only these are recorded by the core).
