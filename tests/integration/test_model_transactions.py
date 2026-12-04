@@ -237,11 +237,14 @@ async def test_a_delete_of_a_document_gone_is_no_error(ready: bsonic.Client) -> 
     account = await accounts.create(Account(owner="a"))
     gone = await accounts.create(Account(owner="gone"))
     await accounts.delete(gone.id)
+    gone.events = []
     async with ready.transaction() as tx:
         tx.delete(gone.id, model=Account)
         tx.delete(gone)
         tx.update(account, Account.balance.increment(1))
     assert account.balance == 1
+    assert gone.events == ["before_delete"]  # as delete() of a document gone: no after_delete
+    assert gone.is_loaded
 
 
 async def test_a_check_conflicts_with_a_writer_of_its_document(ready: bsonic.Client) -> None:

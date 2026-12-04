@@ -104,7 +104,7 @@ async def test_the_classmethods_and_instance_create_go_through_client_model(mode
     got = await User.get(models, built.id)
     assert got == built
     assert [user.name async for user in User.find(models, User.name == "Eve")] == ["Eve"]
-    with pytest.raises(TypeError, match=r"User\.get\(\) takes a bsonic\.Client first"):
+    with pytest.raises(TypeError, match=r"User\.get\(\) takes a bsonic\.Client \(or a bsonic\.Session\) first"):
         await User.get(models.model(User), built.id)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="keyword arguments"):
         await User.create(models, "positional")  # type: ignore[call-arg]

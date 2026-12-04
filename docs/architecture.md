@@ -20,6 +20,7 @@ recorded in [docs/adr](adr/README.md).
 │  _schema.py    each field's type and checks, and the class's plan            │
 │  repository.py Repository: a model's reads and writes, conditional by id     │
 │  batch.py      BatchWriter: many writes in one call, an outcome each         │
+│  transactions.py Transaction: writes of models, sent in one transaction      │
 │  query.py      Query, QueryCursor, Page: typed finds, read-ahead, pages      │
 │  indexes.py    ShardKey, the indexes a model declares, ensure_indexes()      │
 │  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
@@ -231,6 +232,21 @@ or `operation.failed` ([ADR 0016](adr/0016-observability.md)).
    `transaction.retry`. An exception, or cancellation, aborts the transaction.
 4. Leaving the session ends it in the core: the driver's server session goes back to its pool.
 
+### A transaction of models (`async with client.transaction() as tx:`)
+
+1. Python: each `tx.*` call checks its write (actions, conditions, the model) and registers it;
+   nothing is sent.
+2. When the block ends, `commit()` runs `client.run_transaction` with a function that prepares
+   the writes on its first run (hooks, validators, encodings, version tokens) and sends them on
+   each: one `bulk_write` per database, ordered, in the session. A write that matched nothing is
+   explained by a read in the transaction; one that MongoDB refused (which aborted the
+   transaction), by a read outside it. Either raises `TransactionCanceledError`, which aborts.
+   Then the updated instances are read in the transaction, one `find` per collection.
+3. The retries are `run_transaction`'s, and run the function again: it sends the same prepared
+   writes, so no hook runs twice. After the commit, each instance takes what its write left it,
+   then the `after_*` hooks run; when the commit's outcome is unknown, each instance remembers
+   its write for its next write to settle.
+
 ### A change stream (`collection.watch()`)
 
 1. `watch()` checks its arguments and returns a `ChangeStream` at once. Entering it (or its first
@@ -311,8 +327,11 @@ update adds to its filter.
 
 `client.model(User)` (`repository.py`) is the repository of a model on a client. It resolves the
 collection once and reads and writes through the `Collection`'s methods, so what applies to
-collections (concerns, events, metrics, and sessions later) applies to models too
-([ADR 0014](adr/0014-repositories.md)).
+collections (concerns, events, metrics, sessions) applies to models too
+([ADR 0014](adr/0014-repositories.md)). A repository of a session (`session.model(User)`) has a
+collection that runs every operation in the session, and binds what it reads and writes to
+itself until the session ends; instances bound to it then write through its clone without the
+session (`_outside()`).
 
 * **Reads** fetch raw BSON (`find_raw_batches()`, `find_one` of raw bytes) and decode it with the
   class's plan, which binds each instance to the repository and keeps the document's bytes in
@@ -328,6 +347,10 @@ collections (concerns, events, metrics, and sessions later) applies to models to
   collections' by `client.ensure_indexes()`. Writes turn duplicate key errors into
   `UniqueConstraintError`s that name the declared fields, and filter writes of an instance on its
   shard key ([ADR 0015](adr/0015-indexes-declared-on-models.md)).
+* **Batches and transactions** (`batch.py`, `transactions.py`) take the same prepared writes
+  (`_Prepared`: the request and what its answer means) and send many in one `bulk_write`: a
+  batch outside any session, each write with its outcome; a transaction in its session, where
+  a write that fails aborts the rest ([ADR 0023](adr/0023-model-transactions.md)).
 
 ### Events
 

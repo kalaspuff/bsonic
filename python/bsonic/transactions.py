@@ -38,7 +38,17 @@ from typing import TYPE_CHECKING, Any, Literal, Self, override
 
 from bsonic import _core
 from bsonic._utils import seconds
-from bsonic.batch import _DELETED, _FAILED, _INSERTED, _NOT_SENT, _UPDATED, _may_match_nothing, target_of
+from bsonic.batch import (
+    _DELETED,
+    _FAILED,
+    _INSERTED,
+    _NOT_SENT,
+    _UPDATED,
+    _database,
+    _matched_nothing,
+    _may_match_nothing,
+    target_of,
+)
 from bsonic.concerns import NONE
 from bsonic.errors import (
     BsonicError,
@@ -382,22 +392,22 @@ class Transaction:
             if not self._steps:
                 return
             models = {step.repository.model_class for step in self._steps}
-            with self.client._model_span(models.pop() if len(models) == 1 else None, "transaction"):
+            with self.client._model_span(models.pop() if len(models) == 1 else None, "transact"):
                 await self._commit()
         finally:
             self._state = "done"
 
     async def _commit(self) -> None:
         planned: list[_Planned] | None = None
-        documents: dict[int, bytes] = {}
+        written = _Written()
         sent = False  # every write of the attempt was sent, and the commit may have been
 
         async def attempt(session: Session) -> None:
-            nonlocal planned, documents, sent
+            nonlocal planned, written, sent
             sent = False
             if planned is None:
                 planned = await _prepare(self._steps)  # once: the writes are sent again as they are
-            documents = await _write(session, planned)
+            written = await _write(session, planned)
             sent = True
 
         try:
@@ -415,7 +425,7 @@ class Transaction:
                     _remember(write)
             raise
         assert planned is not None
-        await _settle(planned, documents)
+        await _settle(planned, written)
 
     async def __aenter__(self) -> Self:
         return self
@@ -445,8 +455,18 @@ async def _prepare(steps: Sequence[_Step]) -> list[_Planned]:
     return planned
 
 
-async def _write(session: Session, planned: Sequence[_Planned]) -> dict[int, bytes]:
-    """Sends the writes in the session's transaction: the documents of the updated instances after them.
+@dataclass(slots=True)
+class _Written:
+    """What the writes of a transaction did, which the instances take once it committed."""
+
+    #: The documents of the updated instances, by their place among the prepared writes.
+    documents: dict[int, bytes] = dataclasses.field(default_factory=dict)
+    #: The deletes whose document was gone already (as ``delete()`` returns ``None`` for).
+    gone: set[int] = dataclasses.field(default_factory=set)
+
+
+async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
+    """Sends the writes in the session's transaction: what they did, with the updated instances' documents.
 
     The writes to each database go in one request, in order. MongoDB stops at a write it
     refuses, and aborts the transaction; a write that matched nothing is no error to it, so bsonic
@@ -460,6 +480,7 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> dict[int, byt
     client = session.client
     outcomes: list[BulkWriteOutcome] = []
     errors: dict[int, tuple[str, BsonicError]] = {}
+    gone: set[int] = set()
     while len(outcomes) < len(planned) and not errors:
         start = len(outcomes)
         database = _database(planned[start][2])
@@ -497,24 +518,16 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> dict[int, byt
             elif _may_match_nothing(write) and _matched_nothing(outcomes[index]):
                 reading = write if aborted else dataclasses.replace(write, repository=write.repository._within(session))
                 reason = await _explained(reading.refusal(step.kind, refused=aborted), step)
-                if not (write.kind == "delete" and isinstance(reason, DocumentNotFoundError)):
-                    errors[index] = ("ConditionalCheckFailed", reason)  # a delete of a document gone is none
+                if write.kind == "delete" and isinstance(reason, DocumentNotFoundError):
+                    gone.add(index)  # a delete of a document gone already is no error
+                else:
+                    errors[index] = ("ConditionalCheckFailed", reason)
+            elif write.kind == "delete" and _matched_nothing(outcomes[index]):
+                gone.add(index)
     if errors:
         outcomes.extend((_NOT_SENT, None) for _ in range(len(outcomes), len(planned)))
         raise _canceled(planned, outcomes, errors)
-    return await _read_updated(session, planned)
-
-
-def _database(write: _Prepared) -> str:
-    return write.repository.collection.database.name
-
-
-def _matched_nothing(outcome: BulkWriteOutcome) -> bool:
-    code, payload = outcome
-    if code == _UPDATED:
-        matched, _, upserted = payload
-        return not matched and upserted is None
-    return code == _DELETED and not payload
+    return _Written(await _read_updated(session, planned), gone)
 
 
 def _code_name(error: Any) -> str:
@@ -602,7 +615,7 @@ async def _read_updated(session: Session, planned: Sequence[_Planned]) -> dict[i
     return documents
 
 
-async def _settle(planned: Sequence[_Planned], documents: dict[int, bytes]) -> None:
+async def _settle(planned: Sequence[_Planned], written: _Written) -> None:
     """Settles the instances of a committed transaction, then runs their ``after_*`` hooks.
 
     Raises:
@@ -614,17 +627,18 @@ async def _settle(planned: Sequence[_Planned], documents: dict[int, bytes]) -> N
         if instance is None:
             continue
         repository = write.repository
-        data = documents.get(index)
+        data = written.documents.get(index)
         if write.kind in ("create", "put", "delete") or write.expected is not _UNCHECKED or data is not None:
-            # It replaced, removed or created the document, matched the version read, or was read
-            # back: an earlier write of the instance whose outcome was unknown no longer matters.
+            # It replaced, removed or created the document (or found it gone), matched the version
+            # read, or was read back: an earlier write of the instance whose outcome was unknown
+            # no longer matters.
             _forget(instance)
         if step.kind == "check":
             repository._checked(write)
             continue
+        if index in written.gone:
+            continue  # as delete() of a document gone: the instance is left as it was
         if write.kind == "delete":
-            if _get(instance, "_bsonic_raw") is None:
-                continue
             object.__setattr__(instance, "_bsonic_raw", None)
         elif write.kind == "update":
             if data is not None:

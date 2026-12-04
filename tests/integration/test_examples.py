@@ -32,7 +32,7 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
         and "db.client.operation.duration" in result["metrics"]
         and "db.client.connection.count" in result["metrics"]
     ),
-    "transactions": lambda balances: balances == {"ada": 70, "grace": 50},
+    "transactions": lambda balances: balances == {"ada": 80, "bank": 0, "grace": 40},
     "models": lambda result: (
         result
         == {
