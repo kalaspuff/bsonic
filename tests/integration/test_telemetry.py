@@ -314,7 +314,7 @@ async def test_operation_metrics_follow_the_database_conventions(
     assert "bsonic.client.operation.retries" not in found
 
 
-async def checked_in(client: bsonic.Client) -> list[bsonic.PoolMetrics]:
+async def checked_in(client: bsonic.Client) -> tuple[bsonic.PoolMetrics, ...]:
     """The client's pools once its operations gave their connections back.
 
     An operation returns its connection as it ends, and the pool's own task checks it in (and
