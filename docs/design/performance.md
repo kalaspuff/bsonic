@@ -1,7 +1,9 @@
 # Decoding and encoding performance
 
-Status: proposal, from a spike (December 2026). Prototype, benchmarks and raw results:
-[spikes/decode](../../spikes/decode/README.md).
+Status: accepted (December 2026), from a spike. Exception: the `unsafe` module of decision 9
+still waits for the maintainer. [api.md](api.md) follows these decisions. Prototype, benchmarks
+and raw results: [spikes/decode](../../spikes/decode/README.md), and for typing,
+[spikes/typing](../../spikes/typing/README.md).
 
 The usual complaint about MongoDB ODMs for Python is that fetching a lot of data and building
 models from it is slow. This spike measured how bsonic should fetch documents, turn them into
@@ -12,7 +14,7 @@ a realistic shape of 15 fields, 529 bytes of BSON on average:
 * a nested document, a list of strings and a list of one to four small subdocuments;
 * an optional string.
 
-## Proposal
+## Decisions
 
 1. **Fetch raw batches with the official Rust driver.** `find(...).batch()` hands over each
    server reply as it arrived, without a copy per document. Runtime threads never touch Python.
@@ -27,11 +29,15 @@ a realistic shape of 15 fields, 529 bytes of BSON on average:
    naming the field.
 3. **Native models keep their values in `__slots__`, not in an instance dict behind Python
    descriptors.**
-   * A slot read costs 7 ns. A Python descriptor per field costs 72 ns, as dynamoxy's `Attr`
-     does and the model-layer design proposes ([api.md section 3.1](api.md#31-fields)).
-   * Installing a `__dict__` from Rust ([api.md section 15](api.md#15-performance)) was the
-     slowest way to build an instance, and it slows the class's later instances.
-   * This proposal would change those two sections of [api.md](api.md).
+   * A slot read costs 7 ns. A Python descriptor per field, as dynamoxy's `Attr` is, costs
+     72 ns.
+   * Installing a `__dict__` from Rust was the slowest way to build an instance, and it slows
+     the class's later instances.
+   * Typed class paths come from the metaclass, and validation on assignment from the model's
+     `__setattr__`, which decoding bypasses.
+   * Type checkers still see dynamoxy's API: `Attr[T]`, `field()`, `dataclass_transform`
+     ([Typing: slots behind `Attr[T]`](#typing-slots-behind-attrt)).
+   * [api.md](api.md) sections 3.1 and 15 describe this design.
 4. **Pydantic models are built from Rust the way `model_construct()` builds them, when that is
    exact.** Exact means no validators, `model_post_init`, private attributes, kept extras,
    constraints, or annotations the plan cannot check. Other pydantic models get Rust-decoded
@@ -46,16 +52,15 @@ a realistic shape of 15 fields, 529 bytes of BSON on average:
 8. **Wheels are version-specific, not abi3**: cp312 to cp315, plus cp314t and cp315t. The stable
    ABI made the recommended decoding paths 24 to 34% slower, and free-threaded Python has no abi3
    before 3.15's abi3t.
-9. **A narrow exception to `forbid(unsafe_code)` in the binding crate, for building
-   instances.**
-   * The exception covers the class's `tp_alloc`, and writing the fields of an instance no other
-     thread has seen yet.
+9. **Not yet: `unsafe` for building instances.** Both crates keep `forbid(unsafe_code)` for
+   now. Instance building sits behind one narrow interface in `bsonic-py`, where the contained
+   `unsafe` module would go if the maintainer approves it
+   ([`unsafe` in the binding](#unsafe-in-the-binding)).
    * With safe PyO3 calls only, decoding into slots models took 25% longer, and pydantic models
      21% longer.
    * Models with their own `__setattr__` took 61% longer: safe code can bypass a model's
      `__setattr__` only through a Python call per field.
-   * Even then, safe code was 2 to 4.4 times faster than PyMongo plus Python, so this is a trade
-     for the maintainer to decide.
+   * Even then, safe code was 2 to 4.4 times faster than PyMongo plus Python.
 
 With this design, fetching 100,000 documents took:
 
@@ -104,8 +109,8 @@ CPU that runtime threads spent attached.
 * **Building on a runtime thread cost the same here**, with `call_soon_threadsafe` as
   `pyo3-async-runtimes` does it, but only because nothing else wanted the GIL. [Awaits](#awaits)
   shows the cost when something does.
-* **The fetch rows use the fast paths of item 9.** With safe PyO3 calls only, building costs what
-  the decoding table shows.
+* **The fetch rows use the fast paths of decision 9**, which bsonic does not use yet. With safe
+  PyO3 calls only, building costs what the decoding table shows.
 
 ### Decoding
 
@@ -284,7 +289,7 @@ between its ticks show how long the event loop ran nothing else. GC collections 
 | PyMongo or Motor, models built in Python | The baseline, all of it holding the GIL: dicts 3.4 to 6.2 µs per document; dataclasses 5.2 to 11.4 µs; pydantic validation 7.2 to 20.6 µs | None in bsonic | PyMongo's. Models are as right as the Python that builds them |
 | Rust driver, raw batches, dicts built in Rust | Dicts 1.3 to 2.2x faster. The GIL is held only while building | A BSON reader and a dict builder, a few hundred lines | Must match PyMongo's types for every BSON type. The prototype covers the common ones |
 | Rust, straight to instances through a plan | 3.2 to 5x faster than PyMongo plus Python | The plan: made in Python from annotations, resolved in Rust. Type checks per kind, nested plans, defaults, undeclared keys | Values are checked against annotations, so instances hold what they declare. `__init__` and `__post_init__` don't run on reads |
-| Values in `__slots__` | The fastest to build and to read (7 ns). Fewer GC-tracked objects than instances with a `__dict__` set | Models created with slots (by the metaclass). The persistence state and raw bytes go in slots too | Instances take no attributes beyond their slots |
+| Values in `__slots__` | The fastest to build and to read (7 ns). Fewer GC-tracked objects than instances with a `__dict__` set | The metaclass makes the slots, and a metaclass per concrete model gives the typed paths. The persistence state and raw bytes go in slots too | Instances take no attributes beyond their slots. Two concrete models cannot be combined |
 | Values in an instance dict, filled by `setattr` | 10 to 14% slower to build than slots at offsets; reads about the same | None | Fast only while the class keeps CPython's shared keys: never replace `__dict__` |
 | A Python data descriptor per field (`Attr` as in dynamoxy) | Reads 10x a slot read (72 ns) | Typed paths on the class for free | Validation on assignment for free |
 | Fast paths with `unsafe` (`tp_alloc`, slot offsets, `PyObject_GenericSetAttr`) | Safe PyO3 calls took 21 to 61% longer to build instances, and up to 39% longer to encode | An exception to `forbid(unsafe_code)`: one module, each call with its invariant | Slots are written only into new, unshared instances, at offsets the class's member descriptors give when the plan is made. Slot reads at offsets are sound only when the object's real type is the plan's class or a subtype (checked first, not with `isinstance()`), and only with the GIL |
@@ -331,16 +336,10 @@ between its ticks show how long the event loop ran nothing else. GC collections 
 
 ### Where a model keeps its values
 
-The model-layer design, [api.md](api.md), takes dynamoxy's approach (dynamoxy's ADR 0006):
-
-* each field is an `Attr` data descriptor, which is the value on instances, a typed path on the
-  class, and validation on assignment ([section 3.1](api.md#31-fields));
-* decoding builds each instance's `__dict__` and installs it
-  ([section 15](api.md#15-performance)).
-
-If this proposal is accepted, those two sections of api.md change with it.
-
-The spike measured both choices, and both cost more than they need to:
+dynamoxy makes each field an `Attr` data descriptor: the value on instances, a typed path on the
+class, and validation on assignment (dynamoxy's ADR 0006). Decoding there builds each instance's
+`__dict__` and installs it. The spike measured both choices, and both cost more than they need
+to:
 
 * **Reads through a Python descriptor cost 72 ns**, against 7 to 8 ns for a slot or a plain
   instance attribute. That is ten times more for every field an application reads, on every
@@ -350,16 +349,60 @@ The spike measured both choices, and both cost more than they need to:
   It also makes CPython stop sharing the class's keys, which slows the class's later instances
   by 43% and its reads.
 
-Slots keep the values without those costs. They are C member descriptors: reads cost 7 ns, with
-no Python code, and decoding writes them directly. The other two jobs of `Attr` then need other
-homes, which the spike did not prototype:
+So bsonic keeps the values in `__slots__`, and gives `Attr`'s other two jobs other homes
+([api.md section 3.1](api.md#31-fields)):
 
-* **Typed paths.** `User.name` returns a typed path, which could come from the metaclass.
-* **Validation on assignment.** The model's `__setattr__` could validate assignments. Writes pay
-  for a Python call, but reads, decoding and encoding don't.
+* **Values.** Slots are C member descriptors: reads run no Python code, and decoding fills them
+  directly.
+* **Typed paths.** Each concrete model gets a metaclass of its own, whose properties return the
+  paths. A metaclass's data descriptors come before the class's own attributes in class attribute
+  lookups, and instance attribute lookups never see them.
+* **Validation on assignment.** The model's `__setattr__` validates assignments. Writes pay for a
+  Python call, but reads, decoding and encoding don't. Stored values were validated when they
+  were written, and they are checked against their annotations as they are decoded, so decoding
+  bypasses `__setattr__`.
+* **Abstract models** declare fields without slots, and the first concrete subclass makes them.
+  So a model can combine several abstract bases, which slots alone would refuse (CPython refuses
+  a class whose bases both have slots). Two concrete models still cannot be combined.
 
-Stored values were validated when they were written, and they are checked against their
-annotations as they are decoded, so decoding bypasses `__setattr__`.
+### Typing: slots behind `Attr[T]`
+
+A prototype ([spikes/typing](../../spikes/typing/README.md)) checked that this keeps dynamoxy's
+API for type checkers. To them, `Attr[T]` is a descriptor, with overloaded `__get__` and a
+`__set__` declared under `TYPE_CHECKING`, and `Model` carries `dataclass_transform` with
+`field()` as its field specifier.
+
+pyright 1.1.414, mypy 2.4.1 and pyrefly 1.5.2, targeting Python 3.12, agreed on everything the
+prototype checks:
+
+* `User.age` is `Attr[int]`, `ada.age` is `int`, and `User.age > 3` is a `Condition`;
+* fields inherited from abstract bases, and optional fields, are typed the same way;
+* refused: `User(name="Ada", age="3")`, `User.age > "3"`, `ada.age = "3"`, a missing required
+  field, a misspelt keyword, a positional argument, and a misspelt attribute on the class or an
+  instance.
+
+All three accept `User.age == "3"` and `User.age != "3"`. Comparing with `==` falls back to
+`object.__eq__`, which takes any object, so type checkers cannot refuse it. The prototype refuses
+it at runtime, when the condition is built, as it refuses every value of the wrong type. That
+matches what api.md promises, which is `>` and its siblings.
+
+At runtime (CPython 3.15, ns per operation, without the loop's own cost):
+
+| | slots dataclass | prototype model |
+| --- | ---: | ---: |
+| read a field (`ada.age`) | 2.7 | 2.7 |
+| look up a method on an instance (`ada.greeting`) | 18.1 | 22.8 |
+| look up an attribute on the class (`User.greeting`) | 2.6 | 2.9 |
+| the path (`User.age`) | | 94 |
+
+* **Field reads cost the same as in a slots dataclass.**
+* **Method lookups on instances cost 5 ns more**, because of the model's `__getattr__`. It runs
+  only for an empty slot, to name a field that a partial read left out.
+* **A metaclass `__getattribute__` was tried first.** It made every class attribute lookup cost
+  171 ns, `User.find` included, and the per-class metaclass removed that cost.
+
+The prototype ran on CPython 3.13 and 3.15, with annotations evaluated eagerly (`from __future__
+import annotations`, and 3.13) and deferred (3.14 and later).
 
 ### `unsafe` in the binding
 
@@ -379,19 +422,32 @@ The decoding table measures what that costs:
 | pydantic, built as `model_construct()` does | 3,792 ns | 4,577 ns (+21%) |
 | dicts | 2,197 ns | 2,099 ns (the same) |
 
-The proposal is one module of `bsonic-py` with `unsafe` allowed. It would hold the calls that
-build instances:
+**Decided for now: `forbid(unsafe_code)` stays.** Instance building sits behind one narrow
+interface in `bsonic-py`, which the decode and encode plans call and nothing else does:
+
+* **`new_instance(plan)`** returns an empty instance of the plan's class, without `__init__`.
+  For now it calls `object.__new__(cls)`.
+* **`set_field(instance, field, value)`** writes a field of an instance that `new_instance`
+  returned, bypassing the class's `__setattr__`. For now it calls `object.__setattr__`.
+* **`set_pydantic(instance, values, fields_set)`** sets `__dict__` and the three slots that
+  `model_construct()` sets. For now it calls `object.__setattr__` four times.
+* **`get_field(instance, field)`** reads a field for encoding. For now it uses `getattr`.
+
+These are the "safe PyO3 calls only" rows. Models with validation on assignment decoded in
+2.6 µs per document, against 8.8 µs for PyMongo plus Python.
+
+If the maintainer allows a contained `unsafe` module, it replaces these four functions and
+nothing else:
 
 * the class's `tp_alloc`;
 * slot writes at offsets, which come from the class's member descriptors when the plan is made.
   The plan refuses a field whose member descriptor is not an object slot.
-* `PyObject_GenericSetAttr`.
+* `PyObject_GenericSetAttr`;
+* slot reads at offsets.
 
-Each call would carry the invariant that makes it sound. The instance is new and no other thread
-has seen it, even on free-threaded Python.
-
-Dicts and lists cost nothing extra in safe code, so they stay safe. Encoding reads slots at
-offsets on two conditions:
+Each would carry the invariant that makes it sound. Writes go only into an instance that is new,
+and no other thread has seen it, even on free-threaded Python. Reads at offsets need two
+conditions:
 
 * **The object's real type is the plan's class or a subtype of it**, checked with
   `PyType_IsSubtype` before the first read. Subtypes keep their bases' slots at the same
@@ -399,12 +455,11 @@ offsets on two conditions:
   past a small int. `isinstance()` is not enough, since it also believes an object's
   `__class__`, which `Mock(spec=User)` fakes.
 * **The GIL is enabled.** On free-threaded Python, another thread may replace and free a slot's
-  value between a raw read and its reference count increment. There, encoding should read values
+  value between a raw read and its reference count increment. There, `get_field` keeps reading
   through the member descriptors (`getattr`): 9% slower than offsets on 3.15t (1,473 against
   1,350 ns), where it is needed, and 39% slower on 3.15.
 
-If the maintainer prefers to keep `forbid(unsafe_code)`, the safe design is still 2 to 4.4
-times faster than PyMongo plus Python.
+Dicts and lists cost nothing extra in safe code, so they stay safe either way.
 
 ### Pydantic
 
@@ -500,7 +555,7 @@ The prototype runs on 3.15t (`gil_used = false`), and every check passes there.
   873. It stayed faster than PyMongo's on 3.15t.
 * PyO3 does reference counting through function calls on free-threaded builds. Holding one
   critical section per container did not change the encoding numbers, since PyO3's iterators
-  otherwise take one per item. The rest of the cost is still to profile.
+  otherwise take one per item. The rest of the cost is an [open item](#open-items).
 
 **Without a GIL, conversion on other threads costs the loop nothing.**
 
@@ -541,6 +596,15 @@ vectorcall would win some of the cost back under abi3, but not the slots.
 
 Version-specific wheels, six per platform (cp312, cp313, cp314, cp314t, cp315, cp315t), are the
 price of the fast path, and are what this proposal recommends.
+
+## Open items
+
+* **Encoding on free-threaded Python** took 1.7 to 3.2 times longer than on 3.15. PyO3's
+  out-of-line reference counting explains part of it, and the rest is to profile in bsonic's own
+  encoder.
+* **The `unsafe` module** of decision 9 waits for the maintainer. Until then, the four functions
+  of the instance-building interface use safe PyO3 calls.
+* **The step budget** of about 5 ms is to measure again in bsonic's own bridge.
 
 ## Machine and how to reproduce
 
