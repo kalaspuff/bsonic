@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 import bsonic
-from tests.integration.conftest import FailPoints, cancel_once_answered
+from tests.integration.conftest import Connect, FailPoints, cancel_once_answered
 
 pytestmark = pytest.mark.server("change streams")
 
@@ -273,6 +273,48 @@ async def test_a_read_cancelled_once_its_changes_came_loses_none(items: bsonic.C
             while len(seen) < 3:
                 seen.extend(kinds((await anext(raw)).decode()))
         assert seen == [("insert", n) for n in range(6, 9)]
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_closing_a_stream_while_a_read_waits_ends_the_read(items: bsonic.Collection) -> None:
+    for stream in (items.watch(max_await_time=0.5), items.watch_raw_batches(max_await_time=0.5)):
+        await stream.start()
+        read = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0.05)  # the read waits for changes
+        await stream.close()
+        with pytest.raises(StopAsyncIteration):
+            await read
+
+
+def test_a_batch_lost_as_its_event_loop_stopped_is_reported(connect: Connect, topology: str) -> None:
+    if topology == "standalone":
+        pytest.skip("change streams need a replica set or a sharded cluster")
+    client = connect()
+    database = f"bsonic_lost_changes_{bsonic.ObjectId()}"
+    items = client[database]["items"]
+    reads: list[asyncio.Task[Any]] = []
+
+    async def leave() -> bsonic.ChangeStream:
+        await items.insert_one({"_id": 0})
+        stream = await items.watch(max_await_time=0.5).start()
+        reads.append(asyncio.create_task(anext(stream)))
+        await asyncio.sleep(0.05)  # the read waits for changes
+        return stream  # stopping the loop cancels the read and its fetch
+
+    stream = asyncio.run(leave())
+    assert reads[0].cancelled()
+
+    async def read_again() -> None:
+        try:
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="the change stream lost a batch"):
+                    await anext(stream)
+        finally:
+            await stream.close()
+            await client.drop_database(database)
+            await client.close()
+
+    asyncio.run(read_again())
 
 
 @pytest.mark.usefixtures("replicated")

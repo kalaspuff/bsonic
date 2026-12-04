@@ -94,9 +94,11 @@ class FetchLostError(RuntimeError):
 class InFlight[T]:
     """The fetch of a cursor's or a stream's next batch, which a cancelled read leaves to the next.
 
-    A read awaits the fetch through ``asyncio.shield()``. Cancelling the read (a timeout around
-    it) leaves the fetch running, and the next read takes its batch: awaiting the native call
-    directly would abort it, and its batch, which the server has moved past, would be lost.
+    A read waits for the fetch's task (``asyncio.wait()``, which leaves it alone when the read is
+    cancelled). Cancelling the read (a timeout around it) leaves the fetch running, and the next
+    read takes its batch, or its error: awaiting the native call directly would abort it, and its
+    batch, which the server has moved past, would be lost. (``asyncio.shield()`` would also log
+    the error of a fetch that fails after its read was cancelled, which the next read raises.)
     """
 
     __slots__ = ("_lost", "_task")
@@ -135,22 +137,12 @@ class InFlight[T]:
                 return task.result()
             self._lost = True
             raise FetchLostError("a read in another event loop was cancelled while it fetched")
-        try:
-            result = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if not task.cancelled():
-                raise  # this read was cancelled: the fetch goes on, for the next read
-            self._task = None
-            self._lost = True
-            current = asyncio.current_task()
-            if current is not None and current.cancelling():
-                raise
-            raise FetchLostError("the fetch was cancelled") from None
-        except BaseException:
-            self._task = None
-            raise
+        await asyncio.wait((task,))  # a cancelled read leaves the fetch running, for the next read
         self._task = None
-        return result
+        if task.cancelled():
+            self._lost = True
+            raise FetchLostError("the fetch was cancelled")
+        return task.result()
 
     def cancel(self) -> None:
         """Cancels the fetch in flight, if there is one (its answer is not wanted)."""
