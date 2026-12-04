@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import re
 import struct
 import uuid
@@ -13,7 +14,19 @@ from typing import Any
 
 import pytest
 
-from bsonic import Binary, Code, Int64, InvalidDocumentError, MaxKey, MinKey, ObjectId, Regex, Timestamp, _core
+from bsonic import (
+    Binary,
+    Code,
+    Int64,
+    InvalidDocumentError,
+    MaxKey,
+    MinKey,
+    ObjectId,
+    Regex,
+    ResumeToken,
+    Timestamp,
+    _core,
+)
 from bsonic.errors import InvalidResponseError, ValidationError
 
 
@@ -208,6 +221,42 @@ def test_nesting_is_limited() -> None:
         current = current["d"]
     with pytest.raises(InvalidDocumentError, match="nest more than 100 levels"):
         _core.encode(deep)
+
+
+def nested_arrays(levels: int) -> bytes:
+    """``{"a": [[[...]]]}`` with ``levels`` arrays, built in linear time (a server stores up to 180 levels)."""
+    lengths = [5]  # the innermost array, empty
+    for _ in range(levels - 1):
+        lengths.append(lengths[-1] + 8)  # its length, the element's type and key ("0"), its terminator
+    body = b"".join(struct.pack("<i", length) + b"\x04" + b"0\x00" for length in reversed(lengths[1:]))
+    array = body + b"\x05\x00\x00\x00\x00" + b"\x00" * (levels - 1)
+    return element(0x04, array, key=b"a")
+
+
+@pytest.mark.parametrize("levels", [199, 100_000])
+def test_arrays_nested_deeper_than_bson_allows_are_refused_when_read(levels: int) -> None:
+    # Each level of arrays took stack space without a bound: 100,000 overflowed the stack (a crash).
+    data = nested_arrays(levels)
+    decoders = [
+        _core.decode,
+        lambda data: _core.RawDocument(data).decode(),
+        lambda data: _core.RawBatch.from_documents([data]).decode()[0],
+    ]
+    for decode in decoders:
+        if levels < 200:
+            value = decode(data)["a"]
+            for _ in range(levels - 1):
+                (value,) = value
+            assert value == []
+        else:
+            with pytest.raises(InvalidResponseError, match="nest too deep"):
+                decode(data)
+
+
+def test_resume_tokens_from_text_nested_too_deep_are_refused() -> None:
+    text = base64.urlsafe_b64encode(nested_arrays(100_000)).decode().rstrip("=")
+    with pytest.raises(ValueError, match="not the text of a resume token"):
+        ResumeToken.from_text(text)
 
 
 def test_only_mappings_are_documents() -> None:
