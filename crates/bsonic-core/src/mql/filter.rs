@@ -50,7 +50,14 @@ impl Filter {
     /// Parses a filter that stands in a document [`depth::check`] has read: an array filter,
     /// the condition of a `$pull`.
     pub(crate) fn parse_checked(filter: Doc<'_>, options: &Options) -> Result<Self> {
-        let root = Parser { level: Level::Top, version: options.version }.document(filter)?;
+        let root = Parser { level: Level::Top, version: options.version, in_match: false }.document(filter)?;
+        Ok(Filter { root, collator: options.collator.clone(), version: options.version })
+    }
+
+    /// Parses the filter of a `$match` stage, in a pipeline [`depth::check`] has read: as a
+    /// find's, but `$where` is not allowed there.
+    pub(crate) fn parse_match(filter: Doc<'_>, options: &Options) -> Result<Self> {
+        let root = Parser { level: Level::Top, version: options.version, in_match: true }.document(filter)?;
         Ok(Filter { root, collator: options.collator.clone(), version: options.version })
     }
 
@@ -486,12 +493,14 @@ enum Level {
 struct Parser {
     level: Level,
     version: Version,
+    /// The filter of a `$match` stage, which may not run JavaScript (`$where`).
+    in_match: bool,
 }
 
 impl Parser {
     /// The parser of a filter inside `$elemMatch`.
     fn sub(&self) -> Parser {
-        Parser { level: Level::Sub, version: self.version }
+        Parser { level: Level::Sub, version: self.version, in_match: self.in_match }
     }
 
     fn null_matches(&self) -> NullMatches {
@@ -594,6 +603,7 @@ impl Parser {
             "expr" | "where" | "text" | "sampleRate" if self.level == Level::Sub => {
                 return Err(Error::bad_value(format!("${name} can only be applied to the top-level document")));
             }
+            "where" if self.in_match => return Err(Error::bad_value("$where is not allowed in this context")),
             "expr" | "where" | "text" | "jsonSchema" | "sampleRate" => {
                 return Err(Error::not_implemented(format!("the ${name} query operator")));
             }

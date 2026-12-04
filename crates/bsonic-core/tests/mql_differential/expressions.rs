@@ -1,7 +1,7 @@
 //! Aggregation expressions, computed by the projection of a find: each operator's values, the
 //! types it refuses, null and missing arguments, and what the server folds before it runs.
 
-use bson::{Bson, Document, doc};
+use bson::{Bson, DateTime, Document, Timestamp, doc};
 
 use crate::filters::{date, decimal};
 use crate::harness::{Case, find};
@@ -318,6 +318,36 @@ fn strings() -> Vec<Case> {
         computed("to-upper", &values, doc! {"$toUpper": "$s"}),
         computed("to-upper-of-other-types", &values, doc! {"$toUpper": "$b"}),
         computed("to-upper-of-an-array", &values, doc! {"$toUpper": ["$arr"]}),
+        // The server prints a timestamp as `ctime` prints its seconds, without the day of the
+        // week and the year, then its increment.
+        computed(
+            "to-upper-of-a-timestamp-prints-its-seconds-as-a-date",
+            &[
+                doc! {"_id": 1, "t": Timestamp { time: 5, increment: 1 }},
+                doc! {"_id": 2, "t": Timestamp { time: 1_700_000_000, increment: 7 }},
+                doc! {"_id": 3, "t": Timestamp { time: u32::MAX, increment: u32::MAX }},
+            ],
+            doc! {"$toUpper": "$t"},
+        ),
+        computed(
+            "to-lower-of-dates-of-years-0-to-9999",
+            &[
+                doc! {"_id": 1, "d": DateTime::from_millis(-62_167_219_200_000)},
+                doc! {"_id": 2, "d": DateTime::from_millis(253_402_300_799_999)},
+                doc! {"_id": 3, "d": DateTime::from_millis(-1)},
+            ],
+            doc! {"$toLower": "$d"},
+        ),
+        computed(
+            "to-lower-of-a-date-after-year-9999",
+            &[doc! {"_id": 1, "d": DateTime::from_millis(253_402_300_800_000)}],
+            doc! {"$toLower": "$d"},
+        ),
+        computed(
+            "to-upper-of-a-date-before-year-0",
+            &[doc! {"_id": 1, "d": DateTime::from_millis(-62_167_219_200_001)}],
+            doc! {"$toUpper": "$d"},
+        ),
         computed("str-len-bytes", &values, doc! {"$strLenBytes": "$s"}),
         computed("str-len-code-points", &values, doc! {"$strLenCP": "$s"}),
         computed("str-len-of-a-number", &values, doc! {"$strLenCP": "$a"}),

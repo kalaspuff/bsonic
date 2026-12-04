@@ -4,7 +4,8 @@ bsonic's in-memory query engine (`bsonic_core::mql`, [ADR 0008](../adr/0008-quer
 answers as MongoDB 7.0 and 8.0 do. Its differential tests (`crates/bsonic-core/tests/mql_differential`)
 run each case on the engine and on a real `mongod` and compare the answers: documents byte for byte
 (field order included), errors by code and message, and the matched and modified counts and
-upserted `_id` of updates. CI runs them against MongoDB 7.0.48 and 8.0.38.
+upserted `_id` of updates. The cases cover finds, updates and aggregation pipelines. CI runs them
+against MongoDB 7.0.48 and 8.0.38.
 
 The two logs record every hand-written case as the server answered it: the documents, the request
 and the answer. Where the logs differ, the releases differ.
@@ -24,8 +25,13 @@ each against each release.
 | `filter` | 471 | Comparison across types (numbers by value, arrays by element and as a whole, `null` and missing fields), `$in`/`$nin`, `$exists`, `$type`, `$size`, `$all`, `$elemMatch`, `$mod`, `$regex` (and the syntax of PCRE2 the engine translates), `$not`, `$and`/`$or`/`$nor`, paths through arrays and array positions, and the errors of malformed filters |
 | `find` | 104 | Sort order across types, arrays (least or greatest element), missing fields, positions, parallel arrays, directions, `$natural`, the order of equal keys, skips and limits (a limit changes which equal keys come first), the `_id` lookup that sorts nothing, the order in which a find reports its errors, and how deep a find may nest |
 | `projection` | 136 | Inclusion and exclusion (and how they may mix), `_id`, dotted paths and paths through arrays, path collisions, how long paths may grow across sub-projections, `$slice` (both forms), `$elemMatch`, computed fields and the order they come in, and the order in which a find reports the errors of its filter, sort and projection |
-| `expression` | 231 | The aggregation expressions a projection computes: arithmetic (the widest type, overflow, dates and decimals), comparison, logic, strings, arrays, variables (`$$CURRENT` rebound too), accumulators, what the server folds before it runs, and the errors of each |
+| `expression` | 235 | The aggregation expressions a projection computes: arithmetic (the widest type, overflow, dates and decimals), comparison, logic, strings (dates and timestamps as strings too), arrays, variables (`$$CURRENT` rebound too), accumulators, what the server folds before it runs, and the errors of each |
 | `update` | 372 | Every update operator (`$set`, `$unset`, `$inc`, `$mul`, `$min`, `$max`, `$rename`, `$currentDate`, `$setOnInsert`, `$push` with `$each`/`$slice`/`$sort`/`$position`, `$addToSet`, `$pull`, `$pullAll`, `$pop`), `$[]` and `$[<id>]` with array filters, replacements, upserts (the document built from the filter's equalities), `multi`, modified counts, how deep an update may nest and how long its paths may be, and the errors of each |
+| `pipeline` | 103 | How a pipeline is parsed (every stage an object of one known name, how deep it may nest), how the server optimizes it (a `$match` that moves ahead of the stages whose changes it does not read, a `$sort` that takes in the `$limit` after it, skips and limits that move ahead, sorts that merge), the query layer (the leading `$match`, `$sort`, `$skip` and `$limit`, the `_id` lookup that sorts nothing, the fields it fetches), and the order in which documents reach the stages and report their errors |
+| `stage` | 68 | Each stage's specification and its errors, and what it does: `$match`, `$sort`, `$skip`, `$limit`, `$project`, `$unset`, `$set`/`$addFields`, `$replaceRoot`/`$replaceWith`, `$unwind` (`includeArrayIndex`, `preserveNullAndEmptyArrays`, nested paths) and `$count` |
+| `group` | 36 | `$group`: its specification and errors, single and compound `_id`s (missing values, numbers of every type as one key), and the accumulators `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$mergeObjects` with their types and errors |
+| `lookup` | 29 | `$lookup` by `localField` and `foreignField`: arrays, `null`, missing values and regular expressions on either side, paths through arrays and positions in them, `as` paths, the `$unwind` it takes in, and the errors of its specification |
+| `slots` | 59 | Where MongoDB 8.0 runs `$group` and `$lookup` in its slot-based engine and what that engine answers differently (below): arithmetic, errors of its own, accumulators, and what keeps a pipeline in the classic engine |
 | `generated-filter` | 300 locally, 1,000 in CI | Random filters over random documents |
 | `generated-update` | 300 locally, 1,000 in CI | Random updates (a quarter of them upserts) over random documents |
 
@@ -46,7 +52,12 @@ the server does there is on record:
 - Sorts by `$meta`, positional (`$`) updates, pipeline-style updates and the `$bit` operator.
 - The positional (`$`) projection, `$meta`, and the expression operators the engine does not
   implement yet (the error names the operator).
-- Aggregation pipelines and collations other than the simple one: they come next.
+- Pipeline stages other than `$match`, `$sort`, `$skip`, `$limit`, `$project`, `$unset`, `$set`,
+  `$addFields`, `$replaceRoot`, `$replaceWith`, `$unwind`, `$group`, `$count` and `$lookup` (the
+  error names the stage); `$lookup` with a `pipeline` (and `let`), without `from` or from another
+  database; accumulators other than `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`,
+  `$addToSet` and `$mergeObjects`; and `$group`'s `$doingMerge`.
+- Collations other than the simple one, in finds, updates and pipelines.
 
 ## Where the releases differ
 
@@ -60,6 +71,60 @@ The engine takes the release to follow (`mql::Version`) and gives that release's
 - **Upserts.** The document an upsert inserts takes the equalities of the filter as the query
   optimizer leaves it: 8.0 reads `{$in: []}` as matching nothing and an `$or` of equalities to one
   value as that equality, 7.0 does neither.
+- **`$sum` of a constant.** 8.0's classic engine adds a literal (`{$sum: 1}`) as plain integers
+  that widen on overflow, not in the double-double arithmetic of other sums.
+- **The engine that runs a pipeline.** 7.0 runs every pipeline in its classic engine. 8.0 runs the
+  `$group` and `$lookup` stages at the front of a pipeline, with the query before them, in its
+  slot-based engine (SBE), when that engine compiles every expression the pipeline parsed up to
+  them; the engine decides as 8.0 does and answers as the engine that runs each stage would:
+  - Arithmetic works on two values at a time: `$add`, `$subtract` and `$multiply` widen an int
+    that overflows to a long, and a long to a double, at each step rather than over all the
+    arguments at once. A date minus a date that overflows is an error (the classic engine wraps
+    around), and `$add` and `$multiply` of 100 arguments or more check each as it comes and
+    combine them as a balanced tree.
+  - `$add`, `$multiply`, `$concat` and `$concatArrays` evaluate their arguments last first, so
+    the error of a later argument wins, and `null` wins over a wrong type.
+  - A comparison orders a missing value below every value but `undefined`, `MinKey` included.
+  - Errors have codes of their own: `7157723` (`$add` of a value that is not a number or a date),
+    `7157722` (two dates), `7157720` (`$subtract`), `7157721` (`$multiply`), `7157719` and
+    `4848401` (`$divide`), `7157718` and `4848403` (`$mod`), `7157700` and `7157701` (`$abs`),
+    `7157702` and `7157703` (`$ceil`, `$floor`), `7158303` (`$switch`), `7158201` (`$concat`),
+    `7158000` (`$concatArrays`), `5155800` (`$strLenBytes`), `7158002` (`$reverseArray`), `7158200`
+    (`$toUpper`, `$toLower`) and `5911200` (`$mergeObjects`).
+  - `$toUpper` and `$toLower` print a timestamp as `Timestamp(5, 1)` (the classic engine prints
+    its seconds as a date), and a date they cannot print as the text of the classic engine's
+    error.
+  - `$first` evaluates its argument for every document, `$min` and `$max` keep the last of equal
+    values, and `$sum` adds constants in double-double arithmetic too.
+  - A pipeline stays in the classic engine when the query reads one `_id` by its index, sorts by a
+    position in an array (`a.0`), or the stages before a `$group` compute what the slot-based
+    engine does not compile (`$arrayElemAt`, `$first` and `$last` of arrays, the accumulator
+    expressions, `$filter`, `$in`, `$map`, `$size`, `$slice`, `$strLenCP`, `$type` and the
+    conversion to a boolean the optimizer makes of `$and` and `$or`). A `$lookup` stays there when
+    it took in an `$unwind` or either of its fields has a position in an array.
+
+## Known differences
+
+What the engine does not reproduce, on purpose or not yet:
+
+- **The order of groups.** The server returns the groups of `$group` and the values of
+  `$addToSet` in the order of its hash tables, which differs between releases and engines; the
+  engine returns them in the order of their first documents. Tests sort them first.
+- **The order of the `_id` index.** A find or a `$match` whose filter the server answers from the
+  `_id` index (a range of `_id`s, an `$in` of them) returns the documents in the order of `_id`, and
+  a `$lookup` whose `foreignField` is `_id` finds them in that order; the engine returns them in
+  the collection's order.
+- **`$min` of `MinKey`.** 8.0's slot-based engine returns `{"": MinKey}` as the `$min` of a group
+  whose least value is `MinKey`; the engine returns `MinKey`.
+- **Optimizations that show only in errors.** The server moves a `$match` on a field that a
+  `$project` after a `$group` renamed from the group's `_id` ahead of the `$group`
+  (`pushDotRenamedMatch`), so that the groups it filters out never see their documents; and 7.0
+  works out the fields a `$replaceRoot` reads from its expression before it optimizes it, which
+  shows in the document its error (40228) prints. The engine does neither: a pipeline that fails
+  may report another error, or print other fields.
+- **Timestamps as strings.** The classic engine's `$toUpper` and `$toLower` print a timestamp as
+  the date of its seconds in the server's time zone; the engine prints it in UTC, the time zone
+  servers usually run in.
 
 ## Running the tests
 

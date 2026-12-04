@@ -1,5 +1,6 @@
 //! Runs each case on the engine and on mongod, compares the answers, and reports.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::Instant;
 
@@ -15,9 +16,8 @@ pub enum Request {
     Find(Find),
     /// An `update` command of one statement.
     Update(Update),
-    /// An `aggregate` command.
-    #[expect(dead_code, reason = "the aggregate cases come with the pipeline stages")]
-    Aggregate { pipeline: Vec<Document>, collation: Option<Document> },
+    /// An `aggregate` command (its stages are documents, but for cases of what else they may be).
+    Aggregate { pipeline: Vec<Bson>, collation: Option<Document> },
 }
 
 /// The options of a `find` command.
@@ -56,6 +56,9 @@ pub struct Case {
     /// Fields are compared without their order: an upsert copies several fields from its
     /// filter, which the server writes in the order of a hash table seeded at startup.
     pub unordered: bool,
+    /// Documents are compared in any order: the server returns the groups of `$group` in the
+    /// order of its hash table.
+    pub any_order: bool,
 }
 
 /// A `find` case.
@@ -67,6 +70,7 @@ pub fn find(name: impl Into<String>, documents: &[Document], filter: Document) -
         request: Request::Find(Find { filter, ..Find::default() }),
         refused: false,
         unordered: false,
+        any_order: false,
     }
 }
 
@@ -86,12 +90,17 @@ pub fn update(name: impl Into<String>, documents: &[Document], filter: Document,
         }),
         refused: false,
         unordered: false,
+        any_order: false,
     }
 }
 
 /// An `aggregate` case.
-#[expect(dead_code, reason = "the aggregate cases come with the pipeline stages")]
 pub fn aggregate(name: impl Into<String>, documents: &[Document], pipeline: Vec<Document>) -> Case {
+    aggregate_values(name, documents, pipeline.into_iter().map(Bson::Document).collect())
+}
+
+/// An `aggregate` case whose stages may be other values than documents.
+pub fn aggregate_values(name: impl Into<String>, documents: &[Document], pipeline: Vec<Bson>) -> Case {
     Case {
         name: name.into(),
         documents: documents.to_vec(),
@@ -99,6 +108,7 @@ pub fn aggregate(name: impl Into<String>, documents: &[Document], pipeline: Vec<
         request: Request::Aggregate { pipeline, collation: None },
         refused: false,
         unordered: false,
+        any_order: false,
     }
 }
 
@@ -177,6 +187,12 @@ impl Case {
     /// Compares documents without the order of their fields.
     pub fn unordered(mut self) -> Self {
         self.unordered = true;
+        self
+    }
+
+    /// Compares the documents in any order.
+    pub fn any_order(mut self) -> Self {
+        self.any_order = true;
         self
     }
 }
@@ -412,7 +428,7 @@ pub fn describe_request(request: &Request) -> String {
             out
         }
         Request::Aggregate { pipeline, collation } => {
-            let mut out = format!("aggregate: {}", shell_documents(pipeline));
+            let mut out = format!("aggregate: {}", shell(&Bson::Array(pipeline.clone())));
             if let Some(collation) = collation {
                 let _ = write!(out, ", collation: {}", shell_document(collation));
             }
@@ -669,14 +685,34 @@ pub fn run_on_server(database: &Database, case: &Case) -> Answer {
     }
 }
 
-/// Runs a case on the engine.
-pub fn run_on_engine(case: &Case, version: mql::Version) -> Answer {
+/// Runs a case on the engine, as on a collection `c` of `database`.
+pub fn run_on_engine(case: &Case, version: mql::Version, database: &str) -> Answer {
     let options = mql::Options::new(version);
     match &case.request {
         Request::Find(find) => engine_find(&case.documents, find, &options).unwrap_or_else(Answer::from),
         Request::Update(update) => engine_update(&case.documents, update, &options),
-        Request::Aggregate { .. } => Answer::NotImplemented("aggregation".to_owned()),
+        Request::Aggregate { pipeline, collation } => {
+            if collation.is_some() {
+                return Answer::NotImplemented("collations".to_owned());
+            }
+            engine_aggregate(case, pipeline, &options, database).unwrap_or_else(Answer::from)
+        }
     }
+}
+
+fn engine_aggregate(
+    case: &Case,
+    pipeline: &[Bson],
+    options: &mql::Options,
+    database: &str,
+) -> Result<Answer, mql::Error> {
+    let stages = pipeline.to_vec();
+    let parsed = mql::pipeline::Pipeline::parse(mql::value::Arr::Owned(&stages), database, options)?;
+    let mut catalog: HashMap<String, Vec<Document>> = case.collections.iter().cloned().collect();
+    catalog.insert("c".to_owned(), case.documents.clone());
+    let docs: Vec<mql::value::Doc<'_>> = case.documents.iter().map(Into::into).collect();
+    let context = mql::expression::Context::default();
+    Ok(Answer::Documents(parsed.run(&docs, &catalog, &context)?))
 }
 
 fn engine_find(documents: &[Document], find: &Find, options: &mql::Options) -> Result<Answer, mql::Error> {
@@ -808,8 +844,15 @@ pub struct Target {
 /// Runs a case on both and compares.
 pub fn check(target: &Target, case: &Case, previous_documents: Option<&[Document]>) -> Outcome {
     let started = Instant::now();
-    let server = normalize(run_on_server(&target.database, case), case.unordered);
-    let engine = normalize(run_on_engine(case, target.version), case.unordered);
+    let mut server = normalize(run_on_server(&target.database, case), case.unordered);
+    let mut engine = normalize(run_on_engine(case, target.version, target.database.name()), case.unordered);
+    if case.any_order {
+        for answer in [&mut server, &mut engine] {
+            if let Answer::Documents(documents) = answer {
+                documents.sort_by_key(bytes);
+            }
+        }
+    }
     let elapsed = started.elapsed();
     let mut log = format!("### {}\n", case.name);
     if previous_documents.is_some_and(|previous| same_documents(previous, &case.documents)) {

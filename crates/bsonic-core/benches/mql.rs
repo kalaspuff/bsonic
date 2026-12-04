@@ -1,11 +1,12 @@
-//! Benchmarks of the in-memory query engine: filters, sorts and projections over 100,000
-//! documents, and updates of one document.
+//! Benchmarks of the in-memory query engine: filters, sorts, projections and aggregation
+//! pipelines over 100,000 documents, and updates of one document.
 //!
 //! ```bash
 //! cargo bench -p bsonic-core --bench mql
 //! cargo bench -p bsonic-core --bench mql -- filter/   # only the filters
 //! ```
 
+use std::collections::HashMap;
 use std::hint::black_box;
 
 use bson::{Bson, DateTime, Document, RawDocumentBuf, doc};
@@ -13,9 +14,10 @@ use bsonic_core::mql::depth;
 use bsonic_core::mql::expression::Context;
 use bsonic_core::mql::filter::Filter;
 use bsonic_core::mql::find::{Find, FindSpec};
+use bsonic_core::mql::pipeline::Pipeline;
 use bsonic_core::mql::projection::{Policy, Projection};
 use bsonic_core::mql::update::{Clock, Update};
-use bsonic_core::mql::value::Doc;
+use bsonic_core::mql::value::{Arr, Doc};
 use bsonic_core::mql::{Options, Version};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
@@ -256,5 +258,94 @@ fn bench_updates(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_filters, bench_finds, bench_projections, bench_updates);
+fn pipelines() -> Vec<(&'static str, Vec<Bson>)> {
+    let stages = |stages: Vec<Document>| stages.into_iter().map(Bson::Document).collect();
+    vec![
+        (
+            "match-and-project",
+            stages(vec![doc! {"$match": {"active": true}}, doc! {"$project": {"name": 1, "email": 1}}]),
+        ),
+        ("sort-and-limit", stages(vec![doc! {"$sort": {"created": -1}}, doc! {"$limit": 10}])),
+        ("count", stages(vec![doc! {"$match": {"age": {"$gte": 30}}}, doc! {"$count": "n"}])),
+        ("group-and-count", stages(vec![doc! {"$group": {"_id": "$address.city", "n": {"$sum": 1}}}])),
+        (
+            "group-accumulators",
+            stages(vec![doc! {"$group": {
+                "_id": "$address.city",
+                "age": {"$avg": "$age"},
+                "oldest": {"$max": "$age"},
+                "first": {"$first": "$name"},
+                "emails": {"$push": "$email"},
+            }}]),
+        ),
+        (
+            "unwind-group-sort",
+            stages(vec![
+                doc! {"$unwind": "$orders"},
+                doc! {"$group": {
+                    "_id": "$orders.sku",
+                    "quantity": {"$sum": "$orders.quantity"},
+                    "revenue": {"$sum": {"$multiply": ["$orders.price", "$orders.quantity"]}},
+                }},
+                doc! {"$sort": {"revenue": -1}},
+                doc! {"$limit": 10},
+            ]),
+        ),
+        (
+            "set-and-unset",
+            stages(vec![
+                doc! {"$set": {"label": {"$concat": ["$name", " <", "$email", ">"]}}},
+                doc! {"$unset": ["orders", "tags"]},
+            ]),
+        ),
+        ("replace-root", stages(vec![doc! {"$replaceRoot": {"newRoot": "$address"}}])),
+        (
+            "lookup-of-1000",
+            stages(vec![
+                doc! {"$limit": 1000},
+                doc! {"$lookup": {"from": "skus", "localField": "orders.sku", "foreignField": "_id", "as": "products"}},
+            ]),
+        ),
+    ]
+}
+
+/// The products the orders of `user` name, for `$lookup`.
+fn skus() -> Vec<Document> {
+    (0..50).map(|sku| doc! {"_id": format!("sku-{sku}"), "title": format!("product {sku}"), "stock": sku * 3}).collect()
+}
+
+fn bench_pipelines(c: &mut Criterion) {
+    let documents = documents();
+    let raw = raw(&documents);
+    let docs: Vec<Doc<'_>> = raw.iter().map(|document| Doc::Raw(document.as_ref())).collect();
+    let catalog: HashMap<String, Vec<Document>> = HashMap::from([("skus".to_owned(), skus())]);
+    let context = Context::default();
+    // MongoDB 7.0 runs every stage in its classic engine, 8.0 the `$group` and `$lookup` stages
+    // at the front in its slot-based one: the engine answers as each does.
+    let versions = [("7.0", Version::V7_0), ("8.0", Version::V8_0)];
+    let mut group = c.benchmark_group("aggregate");
+    group.throughput(Throughput::Elements(DOCUMENTS as u64));
+    group.sample_size(20);
+    for (name, stages) in pipelines() {
+        for (label, version) in versions {
+            let pipeline =
+                Pipeline::parse(Arr::Owned(&stages), "db", &Options::new(version)).expect("a valid pipeline");
+            group.bench_function(BenchmarkId::new(name, label), |b| {
+                b.iter(|| pipeline.run(&docs, &catalog, &context).expect("a pipeline that runs").len());
+            });
+        }
+    }
+    group.finish();
+
+    let options = Options::new(Version::V8_0);
+    let mut group = c.benchmark_group("aggregate-parse");
+    for (name, stages) in pipelines() {
+        group.bench_function(name, |b| {
+            b.iter(|| Pipeline::parse(Arr::Owned(black_box(&stages)), "db", &options).expect("a valid pipeline"));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_filters, bench_finds, bench_projections, bench_updates, bench_pipelines);
 criterion_main!(benches);
