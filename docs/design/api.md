@@ -464,8 +464,8 @@ raise `VersionConflictError`.
 ### 3.10 Unique fields
 
 `field(unique=True)` declares a unique index on the field, and `bsonic.Index(..., unique=True)` a
-compound one. A write that the index refuses raises `UniqueConstraintError`, with `.field` (or
-`.fields`), `.index`, and `.value`, which is kept out of the message.
+compound one. A write that the index refuses raises `UniqueConstraintError`, with `.model`,
+`.field` (or `.fields`), `.index`, and `.value`, which is kept out of the message.
 
 ```python
 class Member(bsonic.Model, collection="members"):
@@ -482,7 +482,9 @@ class Member(bsonic.Model, collection="members"):
   [convert to unique][convert-to-unique]). bsonic named that index
   ([section 3.11](#311-indexes-declared-on-the-model)), so it knows its fields; for an index it
   adopted under another name, it uses the key pattern MongoDB reports with the error where it
-  does ([`bulkWrite` command][bulk-write-command]).
+  does ([`bulkWrite` command][bulk-write-command]). Inserts get no key pattern through the driver:
+  bsonic then reads the index's keys from the collection (one `listIndexes`, on that error only),
+  and takes the value from the document it sent.
 - **Optional unique fields.** A unique index stores a missing or null value as null, so only one
   document may lack a value ([unique indexes][unique-indexes]). For an optional field, bsonic
   adds a partial filter on the field's BSON types (`{handle: {$type: "string"}}`), so any number
@@ -497,7 +499,8 @@ class Member(bsonic.Model, collection="members"):
   Within one document, a repeated element is allowed ([unique indexes][unique-indexes]).
 - **Sharded collections.** MongoDB enforces a unique index across shards only when the index
   starts with the full shard key ([limits][limits]), and hashed indexes are never unique
-  ([unique indexes][unique-indexes]). A model whose shard key is not a prefix of a unique index
+  ([unique indexes][unique-indexes]). The prefix compares field names, so a collection sharded on
+  `hashed("org_id")` can have `Index("org_id", "email", unique=True)`. A model whose shard key is not a prefix of a unique index
   is refused when it is defined:
 
   ```text
@@ -537,12 +540,12 @@ class Place(bsonic.Model, collection="places"):
     reviews: Attr[list[Review]] = field(default_factory=list)
 
     by_kind_rating = bsonic.Index("kind", bsonic.desc("rating"))           # compound
-    open_only = bsonic.Index("rating", partial=bsonic.F("kind") == "open")  # partial
+    open_only = bsonic.Index("rating", partial_filter=bsonic.F("kind") == "open")  # partial
     by_author = bsonic.Index("reviews.author")                              # multikey
     forget_visits = bsonic.Index("visited_at", expire_after=timedelta(days=90))  # TTL
     search = bsonic.TextIndex("name", "description", weights={"name": 5})   # text
     nearby = bsonic.GeoIndex("location")                                    # 2dsphere
-    by_name = bsonic.Index("name", collation=bsonic.Collation("en", strength=2))
+    by_name = bsonic.Index("name", collation={"locale": "en", "strength": 2})
 ```
 
 - **Keys** are field names or dotted paths through embedded documents (`"reviews.author"`). They
@@ -1194,7 +1197,13 @@ user, created = await users.get_or_create(User.email == email, name="Ada")
   when a unique index covers exactly the filter's fields: MongoDB then turns the losing upsert into
   an update of the winner's document ([`update`][update-command]). Otherwise two callers could
   both create one, so bsonic refuses a filter that is not equality on the fields of a unique
-  index, with a `TypeError` before any request.
+  index, with a `TypeError` before any request. A filter that compares a field with `None` raises
+  `ValueError`, since a unique index tells documents apart by their values. When the filter is not
+  equalities alone (the entity scope of a subclass, or the `$type` of an optional unique field),
+  the server does not turn the losing insert into an update, so bsonic sends the upsert once more
+  when the index refuses it. It asks for the document as it was before the upsert, which is
+  `None` exactly when this call inserted it, and builds the instance from what it sent: the
+  filter's equalities and the `$setOnInsert` values.
 
 ### 6.4 Writes by filter
 

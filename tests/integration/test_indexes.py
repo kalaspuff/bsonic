@@ -182,7 +182,7 @@ async def test_every_write_raises_unique_constraint_error_naming_the_field(model
     await models.ensure_indexes(Member)
     members = models.model(Member)
     org = ObjectId()
-    ada = await members.create(Member(email="ada@example.com", org_id=org, number=1))
+    await members.create(Member(email="ada@example.com", org_id=org, number=1))
     bob = await members.create(Member(email="bob@example.com", org_id=org, number=2))
 
     with pytest.raises(bsonic.UniqueConstraintError) as raised:
@@ -235,6 +235,42 @@ async def test_an_optional_unique_field_is_unique_among_documents_with_a_value(m
     assert raised.value.field == "handle"
     assert raised.value.index is not None
     assert raised.value.index.startswith("handle_1_")
+
+
+def scanned(explained: Any) -> set[str]:
+    """The indexes that the plans of an ``explain`` reply scan."""
+    found: set[str] = set()
+    if isinstance(explained, dict):
+        if explained.get("stage") == "IXSCAN":
+            found.add(explained["indexName"])
+        for value in explained.values():
+            found |= scanned(value)
+    elif isinstance(explained, list):
+        for value in explained:
+            found |= scanned(value)
+    return found
+
+
+async def test_lookups_by_an_optional_unique_field_use_its_partial_index(models: bsonic.Client) -> None:
+    report = await models.ensure_indexes(Member)
+    (handle,) = [name for name in names(report.created) if name.startswith("handle_1_")]
+    members = models.model(Member)
+    org = ObjectId()
+    for number in range(3):
+        await members.create(Member(email=f"{number}@example.com", org_id=org, number=number, handle=f"h{number}"))
+    condition = Member.handle == "h1"
+    assert condition.to_filter() == {"handle": {"$eq": "h1", "$type": "string"}}
+    collection = members.collection
+    explained = await collection.database.command(
+        {"explain": {"find": collection.name, "filter": condition.to_filter()}, "verbosity": "queryPlanner"}
+    )
+    assert handle in scanned(explained["queryPlanner"])
+    assert [member.number for member in await members.find(condition).all()] == [1]
+
+    ada, created = await members.get_or_create(Member.handle == "ada", email="ada@example.com", org_id=org, number=9)
+    assert created is True
+    again, created = await members.get_or_create(Member.handle == "ada", email="x@example.com", org_id=org, number=9)
+    assert (created, again.id) == (False, ada.id)
 
 
 async def test_create_of_a_taken_id_is_still_document_already_exists(models: bsonic.Client) -> None:

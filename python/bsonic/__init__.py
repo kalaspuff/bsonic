@@ -41,6 +41,7 @@ from bsonic import database as database
 from bsonic import errors as errors
 from bsonic import events as events
 from bsonic import expressions as expressions
+from bsonic import indexes as indexes
 from bsonic import models as models
 from bsonic import query as query
 from bsonic import repository as repository

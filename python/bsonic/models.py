@@ -551,9 +551,7 @@ def _run_validators(instance: Any, schema: Schema) -> None:
 
 
 # Type checkers recognize `dataclass_transform` only when it decorates the class itself.
-@dataclass_transform(
-    kw_only_default=True, field_specifiers=(field, id_field, created_at, updated_at, version, ttl)
-)
+@dataclass_transform(kw_only_default=True, field_specifiers=(field, id_field, created_at, updated_at, version, ttl))
 class Document(metaclass=ModelMeta, abstract=True):
     """An embedded document: fields like a model's, stored inside another document.
 

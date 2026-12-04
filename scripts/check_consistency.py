@@ -34,6 +34,8 @@ CONFIGURATION: dict[str, Any] = {
     "`Collection.with_options(...)`": bsonic.Collection.with_options,
     "`LoggingConfig(...)`": bsonic.LoggingConfig,
     "`Index(...)`": bsonic.Index,
+    "`ShardKey(...)`": bsonic.ShardKey,
+    "`Client.ensure_indexes(...)`": bsonic.Client.ensure_indexes,
     "`Collection.find(...)`": bsonic.Collection.find,
     "`Collection.aggregate(...)`": bsonic.Collection.aggregate,
     "`Client.start_session(...)`": bsonic.Client.start_session,

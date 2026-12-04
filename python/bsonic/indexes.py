@@ -136,6 +136,8 @@ class DeclaredIndex:
         hidden: Hidden from the query planner.
         declared_by: Where it is declared (``"Member.number_per_org"``, ``"Member.email"``).
         model: The class whose documents it covers (a subclass's indexes cover its entities only).
+        types: For a unique index, the ``$type`` condition of each optional key field in its
+            partial filter (``{"handle": "string"}``), which equality conditions add.
     """
 
     name: str
@@ -148,6 +150,7 @@ class DeclaredIndex:
     hidden: bool = False
     declared_by: str = ""
     model: type | None = dc_field(default=None, compare=False, repr=False)
+    types: Mapping[str, Any] = dc_field(default_factory=dict, compare=False, repr=False)
     source: Index | None = dc_field(default=None, compare=False, repr=False)
 
     def to_index(self) -> Index:
@@ -362,6 +365,7 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
     keys: list[tuple[str, int | str]] = []
     fields: list[str] = []
     partial: dict[str, Any] = {}
+    types: dict[str, Any] = {}
     for field, kind in index.keys:
         stored, path = _stored(cls, field, where)
         keys.append((stored, kind))
@@ -372,9 +376,10 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
             kinds = sorted(spec.bson - {"null"})
             if kinds and "*" not in kinds:
                 partial[stored] = {"$type": kinds[0] if len(kinds) == 1 else kinds}
+                types[stored] = partial[stored]["$type"]
     given = index.partial_filter
     if isinstance(given, Condition):
-        given = compile_filter(given, cls)
+        given = _core.decode(_core.encode(compile_filter(given, cls)))  # plain values, as listIndexes returns them
     if given is not None:
         _check_partial(given, where)
     parts: list[dict[str, Any]] = [dict(part) for part in (given, partial, scope) if part]
@@ -402,6 +407,7 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
         hidden=bool(index.hidden),
         declared_by=where,
         model=cls,
+        types=types,
         source=index,
     )
 
@@ -493,6 +499,32 @@ def index_named(cls: type, name: str) -> DeclaredIndex | None:
     except TypeError:
         return None
     return next((index for index in indexes if index.name == name), None)
+
+
+def unique_types(cls: type) -> Mapping[str, Any]:
+    """The ``$type`` conditions that equality conditions on a model's optional unique fields add, by stored path.
+
+    A unique index on an optional field indexes only the documents with a value (its partial
+    filter is on the field's types), and the query planner uses it only for a filter that
+    implies that partial filter: ``{"handle": {"$eq": "ada", "$type": "string"}}`` does, while
+    ``{"handle": {"$eq": "ada"}}`` scans the collection. The condition changes no result for
+    documents that fit the model. Built once per class.
+    """
+    namespace = type.__getattribute__(cls, "__dict__")
+    found = namespace.get("__bsonic_unique_types__")
+    if found is None:
+        found = {}
+        options = namespace.get("__bsonic_options__")
+        if options is not None and options.is_model and not options.abstract:
+            try:
+                indexes = model_indexes(cls)
+            except (TypeError, NameError):
+                indexes = ()
+            for index in indexes:
+                if index.unique and index.types and (index.model is None or issubclass(cls, index.model)):
+                    found.update(index.types)
+        type.__setattr__(cls, "__bsonic_unique_types__", found)
+    return found
 
 
 def declared_index(cls: type, index: Index) -> DeclaredIndex | None:

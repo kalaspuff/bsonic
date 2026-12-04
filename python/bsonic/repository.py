@@ -1127,7 +1127,7 @@ class Repository[M: Model]:
                 inserts[spec.stored] = _token() if value is None else value
         given, partial = _equalities(document, kind)
         self._complete(update, model, kind, None, given | {"_id"} if "_id" in equal else given, partial)
-        query = self._scoped({key: {"$eq": value} for key, value in equal.items()})
+        query = self._scoped(document)
         await self._check_shard_key(query, "get_or_create")
         try:
             data = await self.collection._find_and_modify_raw(query, update=update, upsert=True)
@@ -1633,7 +1633,8 @@ def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], 
 def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str, Any] | None:
     """The values of a filter's equalities (``$eq``, at its top level or in a top-level ``$and``), by path.
 
-    With ``only``, ``None`` when the filter has anything else, or two equalities on one path.
+    With ``only``, ``None`` when the filter has anything else (but the ``$type`` that equalities
+    on an optional unique field have), or two equalities on one path.
     """
     found: dict[str, Any] = {}
     for key, value in document.items():
@@ -1646,7 +1647,8 @@ def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str
                     continue
                 found.update(inner)
         elif not key.startswith("$") and isinstance(value, Mapping) and "$eq" in value:
-            if only and (len(value) != 1 or key in found):
+            # The $type of an optional unique field joins its equalities (Path.__eq__).
+            if only and (not value.keys() <= {"$eq", "$type"} or key in found):
                 return None
             found[key] = value["$eq"]
         elif only:

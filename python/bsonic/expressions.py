@@ -197,7 +197,7 @@ class Path[T]:
     ``"_id"``). Paths are immutable; ``==`` builds a condition, so paths are hashed by identity.
     """
 
-    __slots__ = ("_array", "_field", "_model", "_python", "_root", "_spec", "_stored")
+    __slots__ = ("_array", "_field", "_model", "_python", "_root", "_spec", "_stored", "_unique")
 
     _model: type | None
     _python: str
@@ -227,6 +227,7 @@ class Path[T]:
         self._spec = _UNRESOLVED
         self._root = _RELATIVE if relative else _ABSOLUTE
         self._array = False
+        self._unique: Any = _UNRESOLVED
 
     @staticmethod
     def _make(
@@ -246,6 +247,7 @@ class Path[T]:
         path._spec = spec
         path._root = root
         path._array = array
+        path._unique = _UNRESOLVED
         return path
 
     # ---- what the path is -------------------------------------------------------------------
@@ -259,6 +261,19 @@ class Path[T]:
             self._spec = field.type
             self._field = field
         return field
+
+    def _unique_type(self) -> Any:
+        """The ``$type`` condition that equalities add for a partial unique index (``None``: none)."""
+        found = self._unique
+        if found is _UNRESOLVED:
+            found = None
+            model = self._model
+            if model is not None and self._root == _ABSOLUTE and not self._positional():
+                from bsonic.indexes import unique_types
+
+                found = unique_types(model).get(".".join(str(segment) for segment in self._stored))
+            self._unique = found
+        return found
 
     def _type(self) -> TypeSpec | None:
         """The type of the path's values (``None``: untyped, any value)."""
@@ -459,6 +474,9 @@ class Path[T]:
             if not unique:
                 return _Field(self, (("$size", 0),))
             return _Field(self, (("$size", len(unique)), ("$all", unique)))
+        typed = self._unique_type()
+        if typed is not None:  # so that the query planner can use the field's partial unique index
+            return _Field(self, (("$eq", self._encode(other)), ("$type", typed)))
         return _Field(self, (("$eq", self._encode(other)),))
 
     @overload  # type: ignore[override]

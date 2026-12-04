@@ -54,7 +54,7 @@ Annotate each field `Attr[T]`, and give it options with `field()`:
 | `pattern=` | A regular expression that strings must match as a whole. |
 | `ge=`, `gt=`, `le=`, `lt=` | Bounds of numbers, dates and other ordered values. |
 | `validators=` | Callables `value -> value` that check, and may normalize, a value; they raise `ValueError`. |
-| `unique=`, `index=` | Indexes on the field. |
+| `unique=`, `index=` | Indexes on the field (see [Indexes](#indexes)). |
 | `immutable=` | The value cannot change once stored. |
 | `secret=`, `repr=` | Keep the value out of `repr()`. |
 | `codec=` | How a type bsonic does not store itself is stored (see [Codecs](#codecs)). |
@@ -252,6 +252,108 @@ Payment.from_document(document)  # a Card or an Invoice, as the document's "kind
 
 A document whose entity no class declares reads as the base, keeping its type attribute with
 the undeclared keys; when the base is `abstract=True`, such a document cannot be read.
+
+## Indexes
+
+A model declares the indexes of its collection: `field(unique=True)`, `field(index=True)` and
+`bsonic.ttl()` on one field, and `bsonic.Index` class attributes for the others.
+
+```python
+from datetime import timedelta
+
+
+class Member(bsonic.Model, collection="members"):
+    email: Attr[str] = field(unique=True, validators=(str.lower,))
+    org_id: Attr[bsonic.ObjectId]
+    number: Attr[int]
+    handle: Attr[str | None] = field(default=None, unique=True)
+    name: Attr[str] = field(default="")
+    joined: Attr[datetime] = bsonic.created_at()
+    expires_at: Attr[datetime | None] = bsonic.ttl(default=None)
+
+    number_per_org = bsonic.Index("org_id", "number", unique=True)  # compound
+    newest_first = bsonic.Index("org_id", bsonic.desc("joined"))  # descending
+    numbered = bsonic.Index("number", partial_filter=bsonic.F("number") > 0)  # partial
+    forget = bsonic.Index("joined", expire_after=timedelta(days=365))  # TTL
+    by_name = bsonic.Index("name", collation={"locale": "en", "strength": 2})
+
+
+report = await client.ensure_indexes(Member)  # a deployment step: creates what is missing
+```
+
+- **Keys** are field names, or dotted paths through embedded documents (`"address.city"`), with
+  `bsonic.desc()` and `bsonic.hashed()` for the direction or kind. They are checked when the class
+  is created, with a suggestion for a typo, and translated to stored names. Strings are used
+  rather than the paths, which do not exist yet while the class body runs. Text and geospatial
+  indexes are created with `Collection.create_indexes()`.
+- **Names** are MongoDB's own (`org_id_1_number_1`), so that indexes created by hand or by other
+  tools are recognized. An index with a partial filter or a collation adds 8 hex digits of a hash
+  of them (`number_1_3f9a0c2e`), since indexes on the same keys with other options need other
+  names; `name=` is kept as given. The class attribute names the index in Python:
+  `query.hint(Member.number_per_org)`.
+- **Rules checked when the class is created**, from MongoDB's: at most 64 indexes per collection
+  (with the `_id` one) and 32 keys per index, at most one hashed key and never a unique hashed
+  index, TTL only on a single field other than the id with `expire_after` from 0 to 2147483647
+  seconds, and partial filters of equality, `$exists: true`, `$gt`, `$gte`, `$lt`, `$lte`,
+  `$type`, `$in`, `$or` and a top-level `$and`. Models take no `sparse=`: a partial filter does
+  more, and MongoDB refuses the two together.
+- **An optional unique field** (`handle` above) would let only one document lack a value, since a
+  unique index takes a missing value for null. Its index gets a partial filter on the field's
+  types (`{"handle": {"$type": "string"}}`), so that any number of documents can have none. The
+  query planner uses such an index only for a filter that implies its partial filter, so
+  `Member.handle == "ada"` compiles to `{"handle": {"$eq": "ada", "$type": "string"}}`, which
+  changes no result: without the `$type`, a lookup by handle scans the collection.
+- **The indexes of a subclass** of a [polymorphic model](#polymorphic-models) cover its entities:
+  their partial filter is on the type attribute (`{"kind": {"$in": ["card"]}}`), so a unique
+  field of `Card` is unique among cards.
+- **TTL.** `bsonic.ttl()` expires the document at the field's date (`expireAfterSeconds: 0`), and
+  `Index(field, expire_after=...)` that long after it. MongoDB deletes expired documents in a task
+  that runs every 60 seconds, so reads may still return them for a while, and never expires a
+  document without a date in the field.
+
+`client.ensure_indexes(*models)` creates the indexes its collections lack, and drops nothing. Run
+it as a deployment step rather than when an application starts, since building an index on a large
+collection takes a while. It compares by name, keys and options:
+
+| What it finds | What it does |
+| --- | --- |
+| The index, as declared | Nothing (`report.unchanged`) |
+| No index of that name | Creates it (`report.created`), unless another name has the same keys and options: that one is kept (`report.adopted`) |
+| An index of that name with other keys or options | Raises `IndexConflictError` before it changes anything; `modify=True` changes a TTL or `hidden` in place (`report.modified`) |
+| An index no model declares | Leaves it alone (`report.undeclared`) |
+
+`client.plan_indexes(*models)` reports what `ensure_indexes()` would do, without changing
+anything. The classes of a polymorphic model share a collection, so any of them stands for all.
+A write that a unique index refuses raises `UniqueConstraintError`, which names the fields
+([Reading and writing models](repositories.md#unique-fields)).
+
+## Shard keys
+
+```python
+class Order(bsonic.Model, collection="orders"):
+    customer_id: Attr[bsonic.ObjectId]
+    total: Attr[int] = field(default=0)
+
+    shard_key = bsonic.ShardKey("customer_id", "id")  # ranged; or ShardKey(bsonic.hashed("id"))
+
+
+order = await client.model(Order).get(order_id, customer_id=customer_id)  # read from one shard
+```
+
+- The class that declares the collection declares its shard key; its fields become
+  `immutable=True`, since a document whose shard key changes moves between shards.
+- Writes of an instance filter on its shard key as stored, so that they go to one shard. Calls by
+  id take the shard key's values as keywords: `get()`, `get_or_raise()`, `exists()`, `update()`,
+  `delete()` and `Order.get(client, ...)`. Without them, a read asks every shard.
+- **MongoDB 7.0** needs the whole shard key for `findAndModify` on a sharded collection, where the
+  id alone does not do: on servers before 7.1, `update()` (unless `returning=False`), `delete()`,
+  `find_one_and_update()`, `find_one_and_delete()` and `get_or_create()` without it raise
+  `ValueError` before any request.
+- A unique index must start with the shard key's fields, or MongoDB could not enforce it across
+  shards; the class is refused otherwise.
+- `ensure_indexes()` creates the index that supports the shard key, unless a declared index
+  starts with it. Sharding a collection is an operator's step; `client.shard_collection(Order)`
+  does it on development and test clusters.
 
 ## Codecs
 

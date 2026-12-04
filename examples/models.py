@@ -1,4 +1,4 @@
-"""Models: create, read, query, page, save with a version check, and update atomically.
+"""Models: indexes, create, read, query, page, save with a version check, and update atomically.
 
 Run against a local server: uv run python examples/models.py
 (``python scripts/mongodb.py run -- uv run python examples/models.py`` starts one for it).
@@ -21,7 +21,7 @@ class Address(bsonic.Document):
 
 
 class User(bsonic.Model, collection="users"):
-    email: Attr[str]
+    email: Attr[str] = field(unique=True, validators=(str.lower,))
     name: Attr[str] = field(min_length=1)
     age: Attr[int | None] = field(default=None, ge=0)
     visits: Attr[int] = field(default=0, ge=0, le=1000)
@@ -30,6 +30,8 @@ class User(bsonic.Model, collection="users"):
     created_at: Attr[datetime] = bsonic.created_at()
     updated_at: Attr[datetime] = bsonic.updated_at()
     version: Attr[str] = bsonic.version()
+
+    by_age_newest = bsonic.Index("age", bsonic.desc("created_at"))
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> dict[str, Any]:
@@ -41,9 +43,17 @@ async def main(client: bsonic.Client | None = None, database: str = "bsonic_exam
     uri = os.environ.get("BSONIC_TEST_URI", "mongodb://localhost:27017")
     async with client or bsonic.Client(uri, default_database=database) as app:
         users = app.model(User)  # the repository of User on this client: the same one on every call
+        # A deployment step in an application: creates the indexes the models declare and lack.
+        report = await app.ensure_indexes(User)
 
         ada = await User.create(app, email="ada@example.com", name="Ada", age=36)
-        await users.create(User(email="grace@example.com", name="Grace", age=85, tags=["navy"]))
+        try:
+            await User.create(app, email="ADA@example.com", name="Another Ada")
+        except bsonic.UniqueConstraintError as error:
+            print(f"{error.field} is taken")  # the value is in error.value, never in the message
+        grace, created = await users.get_or_create(User.email == "grace@example.com", name="Grace", age=85)
+        assert created
+        await grace.update(User.tags.append(["navy"]))
         for number in range(4):
             await users.create(User(email=f"user{number}@example.com", name=f"User {number}", age=20 + number))
 
@@ -99,6 +109,7 @@ async def main(client: bsonic.Client | None = None, database: str = "bsonic_exam
             "pages": pages,
             "removed": removed,
             "ada": (stored.name, stored.age, stored.visits, stored.tags),
+            "indexes": sorted(entry.name for entry in report.created),
         }
 
 
