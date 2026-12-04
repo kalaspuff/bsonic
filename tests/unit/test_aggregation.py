@@ -395,10 +395,17 @@ def test_a_value_that_can_be_none_needs_a_field_that_holds_none(client: bsonic.C
     users.project(Card, name=User.name, kind=User.address.city)  # kind has a default
 
 
+class Tagged(bsonic.Document):
+    tags: Attr[list[str]] = field(default_factory=list)
+    city: Attr[str] = field(default="")
+
+
 class Listed(bsonic.Model, collection="listed"):
     tags: Attr[list[str] | None] = field(default=None)
     maybe: Attr[list[str | None]] = field(default_factory=list)
     labels: Attr[dict[str, int]] = field(default_factory=dict)
+    scores: Attr[dict[str, int | None]] = field(default_factory=dict)
+    place: Attr[Tagged | None] = field(default=None)
 
 
 class Counted(bsonic.Document):
@@ -427,6 +434,14 @@ def test_unwound_arrays_and_dict_keys_can_make_a_value_none(client: bsonic.Clien
         listed.group(Listed.labels["de"]).into(Counted)
     with pytest.raises(TypeError, match=re.escape("is missing where Listed.labels has no key 'de'")):
         listed.project(Counted, key=Listed.labels["de"])
+    # A value of the dict that can be None is None, even into a field with a default.
+    with pytest.raises(TypeError, match=re.escape("Card.kind is str, which cannot hold None, and Listed.scores['de']")):
+        listed.project(Card, name=F("name"), kind=Listed.scores["de"])
+    # unwind() of an array inside an optional field drops the documents without that field.
+    listed.unwind(Listed.place.tags).group(Listed.place.tags).into(Named)
+    listed.unwind(Listed.place.tags).group(Listed.place.city).into(Named)
+    with pytest.raises(TypeError, match=re.escape("where Listed.place is None or missing")):
+        listed.unwind(Listed.place.tags, preserve_empty=True).group(Listed.place.city).into(Named)
 
 
 def test_unwind_takes_an_array(client: bsonic.Client) -> None:

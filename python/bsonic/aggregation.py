@@ -610,25 +610,33 @@ def _optional_on(path: Path[Any], context: _Shape, preserved: frozenset[str]) ->
     if joined > 0 and ".".join(parts[:joined]) in preserved:
         field = ".".join(parts[:joined])
         return f"the list {field!r} that lookup() added is empty (unwind() with preserve_empty=True)", False
+    # The arrays unwind() made one element without keeping documents that had none: the
+    # documents left have them, and so every field they are in.
+    present = context.unwound - preserved
+    found: list[tuple[str, bool]] = []
     for depth in range(1, len(stored) + 1):
         last = depth == len(stored)
         spec = _type_at(path, stored[:depth])
         key = ".".join(parts[: joined + depth])
         if key in context.unwound:
             if key in preserved:
-                return f"{name(depth)} is empty, None or missing (unwind() with preserve_empty=True)", False
+                found.append((f"{name(depth)} is empty, None or missing (unwind() with preserve_empty=True)", False))
+                continue
             base = _unwrap(spec)
             element = base.element if base is not None else None
             if element is not None and element.nullable:
-                return f"an element of {name(depth)} is None", last
+                found.append((f"an element of {name(depth)} is None", last))
+            continue
+        if any(unwound.startswith(f"{key}.") for unwound in present):
             continue
         if depth > 1:
             parent = _unwrap(_type_at(path, stored[: depth - 1]))
             if parent is not None and parent.form == "dict":
-                return f"{name(depth - 1)} has no key {stored[depth - 1]!r}", False
+                found.append((f"{name(depth - 1)} has no key {stored[depth - 1]!r}", False))
         if spec is not None and spec.nullable:
-            return f"{name(depth)} is None or missing", last
-    return None
+            found.append((f"{name(depth)} is None or missing", last))
+    # The value itself can be None (not only missing) where any reason says so.
+    return next((reason for reason in found if reason[1]), found[0] if found else None)
 
 
 _FORM_NAMES: Final = {"int": "int", "float": "float", "decimal": "Decimal", "timedelta": "timedelta"}
