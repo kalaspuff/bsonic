@@ -104,7 +104,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   chooses through an allowlist, and `raw_filter()`, `raw_update()` and `raw_pipeline()` mark raw
   MongoDB ([Queries and updates](docs/guides/queries.md)).
 - Repositories: `client.model(User)` reads and writes a model's documents, in the database its
-  class names or the connection string's, under `Client(collection_prefix=..., collection_names=...)`.
+  class names or the client's default (`Client(default_database=...)`, else the connection
+  string's), under `Client(collection_prefix=..., collection_names=...)`.
   `get()`, `get_or_raise()`, `exists()`, `refresh()` and `batch_get()` read by id; `find()` builds
   an immutable `Query` (`filter`, `sort`, `limit`, `skip`, `batch_size`, `prefetch`, `hint`,
   `comment`, `timeout`) that iterates with the next batch read ahead, closes its server cursor

@@ -36,6 +36,7 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `slow_operation_threshold` | `None` (off) | Operations slower than this emit `operation.slow` |
 | `logging` | `None` | `LoggingConfig`; default: every event to the `bsonic.*` loggers at its default level |
 | `event_buffer` | `10000` | Core events buffered for hooks and logging before new ones are dropped (`events.dropped`) |
+| `default_database` | `None` (the connection string's) | The database of models whose class names none, and of `client.collection(name)` |
 | `collection_prefix` | `""` | Put before the collection name of every model and of `client.collection(name)` (`"dev_"`), to keep environments that share a deployment apart |
 | `collection_names` | `None` | Collection names in place of the ones models declare (`{"users": "users_v2"}`); they take no prefix |
 

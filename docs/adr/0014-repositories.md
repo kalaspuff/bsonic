@@ -17,8 +17,9 @@ server, which the client never sees.
 ## Decision
 
 * **A repository per client and model.** `client.model(User)` builds it once, without I/O, and
-  resolves its collection then: the database the class names, else the connection string's, and
-  the client's `collection_prefix` and `collection_names`. Classmethods take the client first and
+  resolves its collection then: the database the class names, else the client's default
+  (`default_database=`, else the connection string's), and the client's `collection_prefix` and
+  `collection_names`. Classmethods take the client first and
   positional-only (`User.get(client, id)`), so there is no global client or registry, and a field
   can be named `client`. Repositories call the methods of their `Collection`, so a session can be
   threaded through them later.

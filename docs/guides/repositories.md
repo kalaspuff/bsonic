@@ -42,8 +42,9 @@ adults = await users.find(User.age >= 18).sort(User.name).limit(50).all()
 | `client.model(User).with_options(read_preference=..., ...)` | The repository with other settings for its collection |
 | `class UserRepository(bsonic.Repository[User])` | A repository of your own, for the queries of an aggregate: `UserRepository(client)` |
 
-A model's collection is in the database its class names (`database="..."`), else in the connection
-string's (`mongodb://host/app`). `Client(collection_prefix="dev_")` puts a prefix before every
+A model's collection is in the database its class names (`database="..."`), else in the client's
+default database: `Client(default_database="app")`, or the connection string's
+(`mongodb://host/app`). `Client(collection_prefix="dev_")` puts a prefix before every
 collection name, and `collection_names={"users": "users_v2"}` maps a name to another (which takes
 no prefix), to keep environments that share a deployment apart. `client.collection("audit")` is a
 collection of dicts under the same rules, for data without a model.
