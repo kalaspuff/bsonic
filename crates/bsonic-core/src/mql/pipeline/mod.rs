@@ -40,6 +40,9 @@ use super::projection::{self, Policy, Projection};
 use super::value::{Arr, Doc, Value};
 use super::{Options, Version};
 
+/// The most stages a pipeline may have (`internalPipelineLengthLimit`).
+const MAX_STAGES: usize = 1000;
+
 /// The collections of the database a pipeline runs in, which `$lookup` reads.
 pub trait Catalog {
     /// Calls `read` with the documents of a collection, in the collection's order; a collection
@@ -177,9 +180,23 @@ impl Pipeline {
                 named.push(stage::lite_parse(stage, database, options)?);
             }
         }
+        // 8.0 counts the stages before it parses them, both releases after (a `$count` is two).
+        if options.version >= Version::V8_0 && named.len() > MAX_STAGES {
+            return Err(Error::server(
+                7_749_501,
+                format!("Pipeline length must be no longer than {MAX_STAGES} stages."),
+            ));
+        }
         let mut stages = Vec::with_capacity(named.len());
         for (name, value) in named {
             stages.extend(stage::parse(name, value, database, options)?);
+        }
+        if stages.len() > MAX_STAGES {
+            let message = format!("Pipeline length must be no longer than {MAX_STAGES} stages");
+            return Err(match options.version {
+                Version::V7_0 => Error::failed_to_parse(message),
+                Version::V8_0 => Error::server(5_054_701, message),
+            });
         }
         mark_slots(&mut stages);
         optimize::optimize(&mut stages, options)?;

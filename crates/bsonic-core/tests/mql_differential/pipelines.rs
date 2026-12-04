@@ -74,6 +74,30 @@ pub fn cases() -> Vec<Case> {
         pipeline("parse/stages-parse-in-order", &docs, vec![doc! {"$limit": 0}, doc! {"$match": 1}]),
         pipeline("parse/too-deep", &docs, vec![deep_match(200)]),
         pipeline("parse/deep-enough", &docs, vec![deep_match(90)]),
+        // At most 1,000 stages: 8.0 counts them before it parses them and again after (a $count
+        // is two), 7.0 only after.
+        pipeline("parse/a-thousand-stages", &docs, vec![doc! {"$match": {}}; 1000]),
+        pipeline("parse/more-than-a-thousand-stages", &docs, vec![doc! {"$match": {}}; 1001]),
+        pipeline("parse/stage-names-are-checked-before-the-length", &docs, {
+            let mut stages = vec![doc! {"$match": {}}; 1000];
+            stages.push(doc! {"$nope": 1});
+            stages
+        }),
+        pipeline("parse/stages-parse-after-the-length-in-8.0", &docs, {
+            let mut stages = vec![doc! {"$match": {}}; 1000];
+            stages.push(doc! {"$match": {"$bad": 1}});
+            stages
+        }),
+        pipeline("parse/a-count-is-two-stages-of-the-length", &docs, {
+            let mut stages = vec![doc! {"$match": {}}; 999];
+            stages.push(doc! {"$count": "n"});
+            stages
+        }),
+        pipeline("parse/a-count-within-the-length", &docs, {
+            let mut stages = vec![doc! {"$match": {}}; 998];
+            stages.push(doc! {"$count": "n"});
+            stages
+        }),
         pipeline("parse/internal-stage", &docs, vec![doc! {"$_internalInhibitOptimization": {}}]).refused(),
         pipeline("parse/unimplemented-stage", &docs, vec![doc! {"$facet": {"a": []}}]).refused(),
         // $match.
@@ -212,6 +236,13 @@ pub fn cases() -> Vec<Case> {
             "optimize/limit-after-a-skip-after-a-projection",
             &docs,
             vec![doc! {"$set": {"x": {"$divide": [1, "$a"]}}}, doc! {"$skip": 2}, doc! {"$limit": 2}],
+        ),
+        // Consecutive $match stages join into one $and of their predicates, however many.
+        pipeline("optimize/a-thousand-matches-join", &docs, vec![doc! {"$match": {"a": {"$gte": 0}}}; 1000]),
+        pipeline(
+            "optimize/matches-of-several-fields-and-ands-join",
+            &docs,
+            vec![doc! {"$match": {"a": {"$gte": 0}, "$and": [{"_id": {"$gte": 0}}, {}]}}; 700],
         ),
         // A $sort takes in the $limit after it: equal keys land where a top-k sort puts them.
         pipeline("optimize/top-k-sort", &ties(12), vec![doc! {"$sort": {"k": 1}}, doc! {"$limit": 5}]),

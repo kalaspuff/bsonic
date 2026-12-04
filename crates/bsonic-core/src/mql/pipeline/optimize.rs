@@ -9,7 +9,7 @@
 //! projection that follows it (`pushDotRenamedMatch`); the engine does not, which shows only in
 //! errors of expressions of that projection on documents the `$match` would have dropped.
 
-use bson::doc;
+use bson::{Bson, Document, doc};
 
 use super::group;
 use super::split;
@@ -102,6 +102,30 @@ fn push_match_before(stages: &mut Vec<Stage>, at: usize, options: &Options) -> R
     Ok(true)
 }
 
+/// The filter of two `$match` stages joined (`DocumentSourceMatch::joinMatchWith`): one `$and` of
+/// the predicates of both, each top-level field a clause of its own and the clauses of an `$and`
+/// taken in, so that a run of stages joins into one level however long it is. An empty filter
+/// is a clause `{}`.
+fn join_matches(first: &Document, second: &Document) -> Document {
+    let mut clauses = Vec::new();
+    for spec in [first, second] {
+        if spec.is_empty() {
+            clauses.push(Bson::Document(Document::new()));
+        }
+        for (name, value) in spec {
+            match (name.as_str(), value) {
+                ("$and", Bson::Array(children)) => clauses.extend(children.iter().cloned()),
+                _ => {
+                    let mut clause = Document::new();
+                    clause.insert(name.clone(), value.clone());
+                    clauses.push(Bson::Document(clause));
+                }
+            }
+        }
+    }
+    doc! {"$and": clauses}
+}
+
 /// Each stage's `doOptimizeAt`.
 fn do_optimize_at(stages: &mut Vec<Stage>, at: usize, options: &Options) -> Result<usize> {
     let next = at + 1;
@@ -112,7 +136,7 @@ fn do_optimize_at(stages: &mut Vec<Stage>, at: usize, options: &Options) -> Resu
             {
                 let Stage::Match(second) = stages.remove(next) else { unreachable!() };
                 let Stage::Match(first) = &stages[at] else { unreachable!() };
-                let joined = doc! {"$and": [first.spec.clone(), second.spec]};
+                let joined = join_matches(&first.spec, &second.spec);
                 stages[at] = Stage::Match(Match::new(joined, options)?);
                 return Ok(back(at));
             }
