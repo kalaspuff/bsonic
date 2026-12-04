@@ -16,7 +16,11 @@ from bsonic._core import ObjectId
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ["Binary", "Code", "Int64", "MaxKey", "MinKey", "ObjectId", "Regex", "Timestamp"]
+__all__ = ["Binary", "Code", "Int64", "JsonValue", "MaxKey", "MinKey", "ObjectId", "Regex", "Timestamp"]
+
+#: A JSON value. A model field annotated ``Attr[bsonic.JsonValue]`` stores what it is given, as
+#: ``Any`` does: documents read back as ``dict``, arrays as ``list``.
+type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 
 
 class Int64(int):

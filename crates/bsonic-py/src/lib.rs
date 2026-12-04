@@ -6,8 +6,13 @@
 
 mod client;
 mod codec;
+mod decoder;
+mod encoder;
 mod errors;
+mod instance;
+mod plan;
 mod raw;
+mod reader;
 mod runtime;
 mod types;
 
@@ -87,6 +92,13 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<client::PyCoreCursor>()?;
     m.add_class::<client::PyCoreSession>()?;
     m.add_class::<raw::PyRawBatch>()?;
+    m.add_class::<plan::DocumentPlan>()?;
+    m.add_class::<encoder::PyRawDocument>()?;
+    m.add_function(wrap_pyfunction!(decoder::decode_model, m)?)?;
+    m.add_function(wrap_pyfunction!(decoder::decode_models, m)?)?;
+    m.add_function(wrap_pyfunction!(encoder::encode_model, m)?)?;
+    m.add_function(wrap_pyfunction!(encoder::encode_field_value, m)?)?;
+    m.add_function(wrap_pyfunction!(encoder::diff_documents, m)?)?;
     m.add_function(wrap_pyfunction!(event_kinds, m)?)?;
     m.add_function(wrap_pyfunction!(operation_names, m)?)?;
     m.add_function(wrap_pyfunction!(validate_config, m)?)?;

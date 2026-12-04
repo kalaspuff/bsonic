@@ -35,6 +35,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - Support for MongoDB 7.0 and later: CI runs the integration tests on every topology of 9.0 and
   on standalone servers and replica sets of 7.0 and 8.0. `await client.server_version()` returns
   the deployment's version as a `ServerVersion`, which compares with tuples (`>= (8, 0)`).
+- Typed models: `bsonic.Model` (a collection's documents) and `bsonic.Document` (embedded
+  documents), with fields annotated `Attr[T]` and declared with `field()`, `id_field()`,
+  `created_at()`, `updated_at()`, `version()` and `ttl()`. Type checkers (pyright, mypy, pyrefly)
+  know the constructor, the values and the paths (`User.age`). Values live in slots, are
+  validated on construction and assignment (`ValidationError.errors` lists each `FieldError`),
+  and are stored as their annotations say: `str`, `int`, `float`, `Decimal`, `bool`, `bytes`,
+  aware `datetime`, `date`, `timedelta`, `UUID`, `ObjectId`, enums, literals, lists, tuples,
+  sets, dicts, embedded documents, optional values, unions told apart by their BSON types, and
+  unions of documents told apart by a discriminator. Codecs (`bsonic.Codec`, `UUIDCodec`) store
+  other types.
+- `Model.from_document()` and `instance.to_document()`: a Rust plan per class reads documents
+  straight into instances, checking each value against its field (`DocumentDecodeError` names
+  each field that does not fit), and writes them back refusing keys that MongoDB would read as
+  operators or paths. Keys no field declares are kept and written back (`bsonic.undeclared()`),
+  or refused with `undeclared="forbid"`; renamed fields read their old keys (`read_names=`), and
+  `@bsonic.upgrade` classmethods fix documents that do not fit. Polymorphic models (`entity=`,
+  `type_attribute=`) read each document as the class its entity names.
+- `RawBatch.from_documents()`: a batch of BSON documents, as a cursor returns them.
 - Wheels for each interpreter, CPython 3.12 to 3.15 and the free-threaded 3.14t and 3.15t, on
   which bsonic runs without the GIL. Under the stable ABI (abi3), encoding took 2.3 times as long
   and decoding batches a quarter longer, and it has no free-threaded variant before 3.15.

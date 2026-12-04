@@ -1,0 +1,577 @@
+//! Plans: how the documents of one model class become instances and back, resolved once per class.
+//!
+//! Python builds a model's schema from its annotations (`python/bsonic/schema.py`) and compiles it
+//! into a [`DocumentPlan`] here. For each field, the plan holds its attribute name (interned), its
+//! stored key, its [`Kind`] (what BSON it accepts and what Python value it becomes) and what a
+//! missing key reads as. The decoder (`decoder.rs`) walks raw BSON with the plan and builds instances
+//! without running Python code per field; the encoder (`encoder.rs`) writes instances back.
+//!
+//! A plan is created first and defined afterwards ([`DocumentPlan::define`]), so that the plans of
+//! recursive documents (a tree whose nodes hold nodes) can refer to themselves.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use parking_lot::RwLock;
+
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyInt, PyString, PyTuple, PyType};
+
+use crate::reader;
+
+/// FxHash (rustc's): fast for the short keys of documents.
+#[derive(Default, Clone, Copy)]
+pub struct Fx(u64);
+
+impl Hasher for Fx {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        let mut hash = self.0;
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            hash = (hash.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(K);
+        }
+        self.0 = hash;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, byte: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// A hash map with [`Fx`] hashing.
+pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+
+/// A value an enum member, a literal or a discriminator is stored as.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Tag {
+    /// A string.
+    Str(Box<str>),
+    /// An integer (int32 or int64).
+    Int(i64),
+    /// A boolean.
+    Bool(bool),
+}
+
+impl Tag {
+    /// The tag of a Python value (`str`, `int` or `bool`), or `None` for another type.
+    pub fn of(value: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        if let Ok(flag) = value.cast::<PyBool>() {
+            return Ok(Some(Self::Bool(flag.is_true())));
+        }
+        if value.is_instance_of::<PyInt>() {
+            return Ok(value.extract::<i64>().ok().map(Self::Int));
+        }
+        if let Ok(text) = value.cast::<PyString>() {
+            return Ok(Some(Self::Str(text.to_str()?.into())));
+        }
+        Ok(None)
+    }
+
+    /// The tag of a stored value, or `None` for a BSON type no tag has.
+    pub fn read(tag: u8, value: &[u8]) -> Option<Self> {
+        match tag {
+            reader::STRING | reader::SYMBOL => {
+                std::str::from_utf8(reader::string_value(value)).ok().map(|text| Self::Str(text.into()))
+            }
+            reader::INT32 => Some(Self::Int(i64::from(reader::i32_le(value)))),
+            reader::INT64 => Some(Self::Int(reader::i64_le(value))),
+            reader::BOOLEAN => Some(Self::Bool(value[0] != 0)),
+            _ => None,
+        }
+    }
+
+    /// The BSON types a value of this tag may be stored as.
+    fn bson_types(&self) -> &'static [u8] {
+        match self {
+            Self::Str(_) => &[reader::STRING, reader::SYMBOL],
+            Self::Int(_) => &[reader::INT32, reader::INT64],
+            Self::Bool(_) => &[reader::BOOLEAN],
+        }
+    }
+}
+
+/// The values of an enum or a literal: each stored value and the Python value it reads as.
+pub struct Choices {
+    /// How messages name the type (`Status`, `Literal['a', 'b']`).
+    pub name: String,
+    /// The enum class, whose members are the values (`None` for a literal).
+    pub class: Option<Py<PyType>>,
+    /// Stored value to Python value.
+    pub by_tag: FxMap<Tag, Py<PyAny>>,
+}
+
+/// A union of kinds that BSON types tell apart (`int | str`, `float | None`, ...).
+pub struct Union {
+    /// The members.
+    pub members: Vec<Kind>,
+    /// For each BSON type, the member that reads it (its position plus one; 0: none).
+    pub by_type: [u8; 256],
+    /// How messages name the union.
+    pub name: String,
+}
+
+/// Documents of several classes in one field, told apart by a discriminator field.
+pub struct Tagged {
+    /// The discriminator's stored key.
+    pub key: Box<[u8]>,
+    /// Each discriminator value's plan.
+    pub plans: FxMap<Tag, Py<DocumentPlan>>,
+    /// How messages name the union.
+    pub name: String,
+}
+
+/// A field whose values a Python codec converts (`field(codec=...)`).
+pub struct Codec {
+    /// How the stored form is read and written.
+    pub inner: Kind,
+    /// The codec: `decode(stored) -> value`, `encode(value) -> stored`.
+    pub codec: Py<PyAny>,
+    /// How messages name the type.
+    pub name: String,
+}
+
+/// What a field accepts, and what Python value it becomes.
+pub enum Kind {
+    /// Any BSON value, decoded as bsonic decodes documents (dicts, lists, ...).
+    Any,
+    /// `str`: a string.
+    Str,
+    /// `int`: int32 or int64, and whole doubles and decimals.
+    Int,
+    /// `float`: a double, and integers that a double holds exactly.
+    Float,
+    /// `bool`: a boolean.
+    Bool,
+    /// `bytes`: binary data of subtype 0.
+    Bytes,
+    /// `datetime`: a date, read as an aware datetime in UTC.
+    DateTime,
+    /// `date`: a date at midnight UTC.
+    Date,
+    /// `timedelta`: int64 (or int32) milliseconds.
+    TimeDelta,
+    /// `uuid.UUID`: binary data of subtype 4.
+    Uuid,
+    /// `bsonic.ObjectId`.
+    ObjectId,
+    /// `decimal.Decimal`: a decimal128, and integers.
+    Decimal,
+    /// An enum, stored as its members' values.
+    Enum(Box<Choices>),
+    /// A `Literal[...]` of strings, integers or booleans.
+    Literal(Box<Choices>),
+    /// `list[X]`: an array.
+    List(Box<Kind>),
+    /// `tuple[X, ...]`: an array.
+    Tuple(Box<Kind>),
+    /// `set[X]`: an array without duplicates.
+    Set(Box<Kind>),
+    /// `frozenset[X]`: an array without duplicates.
+    FrozenSet(Box<Kind>),
+    /// `dict[str, X]`: an embedded document.
+    Dict(Box<Kind>),
+    /// A `bsonic.Document` class: an embedded document.
+    Document(Py<DocumentPlan>),
+    /// `X | None`: null, or `X`.
+    Optional(Box<Kind>),
+    /// A union of kinds stored as different BSON types.
+    Union(Box<Union>),
+    /// Documents of several classes, by a discriminator.
+    Tagged(Box<Tagged>),
+    /// A Python codec.
+    Codec(Box<Codec>),
+}
+
+impl Kind {
+    /// Parses a kind as `python/bsonic/schema.py` describes it: a name (`"str"`), or a tuple whose
+    /// first item says what it is (`("list", kind)`, `("document", plan)`, ...).
+    pub fn parse(spec: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(name) = spec.cast::<PyString>() {
+            return Ok(match name.to_str()? {
+                "any" => Self::Any,
+                "str" => Self::Str,
+                "int" => Self::Int,
+                "float" => Self::Float,
+                "bool" => Self::Bool,
+                "bytes" => Self::Bytes,
+                "datetime" => Self::DateTime,
+                "date" => Self::Date,
+                "timedelta" => Self::TimeDelta,
+                "uuid" => Self::Uuid,
+                "objectid" => Self::ObjectId,
+                "decimal" => Self::Decimal,
+                other => return Err(PyValueError::new_err(format!("unknown kind {other:?}"))),
+            });
+        }
+        let tuple = spec.cast::<PyTuple>().map_err(|_| PyTypeError::new_err("a kind is a name or a tuple"))?;
+        let tag: String = tuple.get_item(0)?.extract()?;
+        let item = |index: usize| tuple.get_item(index);
+        let inner = |index: usize| -> PyResult<Box<Kind>> { Ok(Box::new(Kind::parse(&item(index)?)?)) };
+        Ok(match tag.as_str() {
+            "list" => Self::List(inner(1)?),
+            "tuple" => Self::Tuple(inner(1)?),
+            "set" => Self::Set(inner(1)?),
+            "frozenset" => Self::FrozenSet(inner(1)?),
+            "dict" => Self::Dict(inner(1)?),
+            "optional" => {
+                let inner = inner(1)?;
+                if matches!(*inner, Kind::Optional(_)) {
+                    return Err(PyValueError::new_err("an optional kind of an optional kind"));
+                }
+                Self::Optional(inner)
+            }
+            "document" => Self::Document(item(1)?.cast::<DocumentPlan>()?.clone().unbind()),
+            "enum" | "literal" => {
+                let name: String = item(1)?.extract()?;
+                let class = item(2)?;
+                let values = item(3)?;
+                let values = values.cast::<PyDict>()?;
+                let mut by_tag = FxMap::default();
+                for (stored, value) in values.iter() {
+                    let tag = Tag::of(&stored)?
+                        .ok_or_else(|| PyTypeError::new_err(format!("{name}: values must be str, int or bool")))?;
+                    by_tag.insert(tag, value.unbind());
+                }
+                let choices = Box::new(Choices {
+                    name,
+                    class: if class.is_none() { None } else { Some(class.cast_into::<PyType>()?.unbind()) },
+                    by_tag,
+                });
+                if tag == "enum" { Self::Enum(choices) } else { Self::Literal(choices) }
+            }
+            "union" => {
+                let name: String = item(1)?.extract()?;
+                let members = item(2)?.try_iter()?.map(|member| Kind::parse(&member?)).collect::<PyResult<Vec<_>>>()?;
+                let mut by_type = [0u8; 256];
+                for (position, member) in members.iter().enumerate() {
+                    for &bson_type in &member.bson_types() {
+                        if by_type[bson_type as usize] != 0 {
+                            return Err(PyTypeError::new_err(format!(
+                                "{name}: two members are stored as BSON {}, so a stored value cannot tell them apart",
+                                reader::type_name(bson_type)
+                            )));
+                        }
+                        by_type[bson_type as usize] = position as u8 + 1;
+                    }
+                }
+                Self::Union(Box::new(Union { members, by_type, name }))
+            }
+            "tagged" => {
+                let name: String = item(1)?.extract()?;
+                let key: String = item(2)?.extract()?;
+                let mut plans = FxMap::default();
+                for (value, plan) in item(3)?.cast::<PyDict>()?.iter() {
+                    let tag = Tag::of(&value)?.ok_or_else(|| {
+                        PyTypeError::new_err(format!("{name}: discriminator values must be str, int or bool"))
+                    })?;
+                    plans.insert(tag, plan.cast::<DocumentPlan>()?.clone().unbind());
+                }
+                Self::Tagged(Box::new(Tagged { key: key.into_bytes().into_boxed_slice(), plans, name }))
+            }
+            "codec" => {
+                let name: String = item(1)?.extract()?;
+                Self::Codec(Box::new(Codec { inner: Kind::parse(&item(2)?)?, codec: item(3)?.unbind(), name }))
+            }
+            other => return Err(PyValueError::new_err(format!("unknown kind {other:?}"))),
+        })
+    }
+
+    /// The BSON types this kind reads as its own (in a union, each must belong to one member).
+    pub fn bson_types(&self) -> Vec<u8> {
+        use reader::*;
+        match self {
+            Self::Any => (0u8..=255).collect(),
+            Self::Str => vec![STRING, SYMBOL],
+            Self::Int | Self::TimeDelta => vec![INT32, INT64],
+            Self::Float => vec![DOUBLE],
+            Self::Decimal => vec![DECIMAL128],
+            Self::Bool => vec![BOOLEAN],
+            Self::Bytes | Self::Uuid => vec![BINARY],
+            Self::DateTime | Self::Date => vec![DATETIME],
+            Self::ObjectId => vec![OBJECT_ID],
+            Self::Enum(choices) | Self::Literal(choices) => {
+                let mut types: Vec<u8> =
+                    choices.by_tag.keys().flat_map(|tag| tag.bson_types().iter().copied()).collect();
+                types.sort_unstable();
+                types.dedup();
+                types
+            }
+            Self::List(_) | Self::Tuple(_) | Self::Set(_) | Self::FrozenSet(_) => vec![ARRAY],
+            Self::Dict(_) | Self::Document(_) | Self::Tagged(_) => vec![DOCUMENT],
+            Self::Optional(inner) => {
+                let mut types = inner.bson_types();
+                types.push(NULL);
+                types
+            }
+            Self::Union(union) => union.members.iter().flat_map(Kind::bson_types).collect(),
+            Self::Codec(codec) => codec.inner.bson_types(),
+        }
+    }
+
+    /// How messages name the kind (`int`, `list[str]`, `Address | None`).
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Any => "any value".to_owned(),
+            Self::Str => "str".to_owned(),
+            Self::Int => "int".to_owned(),
+            Self::Float => "float".to_owned(),
+            Self::Bool => "bool".to_owned(),
+            Self::Bytes => "bytes".to_owned(),
+            Self::DateTime => "datetime".to_owned(),
+            Self::Date => "date".to_owned(),
+            Self::TimeDelta => "timedelta".to_owned(),
+            Self::Uuid => "UUID".to_owned(),
+            Self::ObjectId => "ObjectId".to_owned(),
+            Self::Decimal => "Decimal".to_owned(),
+            Self::Enum(choices) | Self::Literal(choices) => choices.name.clone(),
+            Self::List(inner) => format!("list[{}]", inner.describe()),
+            Self::Tuple(inner) => format!("tuple[{}, ...]", inner.describe()),
+            Self::Set(inner) => format!("set[{}]", inner.describe()),
+            Self::FrozenSet(inner) => format!("frozenset[{}]", inner.describe()),
+            Self::Dict(inner) => format!("dict[str, {}]", inner.describe()),
+            Self::Document(plan) => plan.get().name.clone(),
+            Self::Optional(inner) => format!("{} | None", inner.describe()),
+            Self::Union(union) => union.name.clone(),
+            Self::Tagged(tagged) => tagged.name.clone(),
+            Self::Codec(codec) => codec.name.clone(),
+        }
+    }
+}
+
+/// What a missing key reads as.
+pub enum Missing {
+    /// Nothing: the document cannot be read.
+    Required,
+    /// Nothing, and the slot stays empty (automatic fields of documents that bsonic did not
+    /// write: reading one raises `FieldNotLoadedError`).
+    Empty,
+    /// This value, shared by every instance (an immutable default, or `None`).
+    Value(Py<PyAny>),
+    /// The result of calling this (`default_factory=`, or a copy of a mutable default).
+    Factory(Py<PyAny>),
+}
+
+/// One field of a plan.
+pub struct Field {
+    /// The attribute name, interned.
+    pub name: Py<PyString>,
+    /// The attribute name, for messages.
+    pub label: String,
+    /// The stored key.
+    pub key: Box<[u8]>,
+    /// The stored key, as a Python string.
+    pub key_str: Py<PyString>,
+    /// What the field accepts.
+    pub kind: Kind,
+    /// What a missing key reads as.
+    pub missing: Missing,
+    /// Stored keys the field had before a rename, read when its key is missing.
+    pub read_names: Vec<Box<[u8]>>,
+}
+
+/// Whether documents may hold keys that no field declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undeclared {
+    /// Kept: read into the plan's extra slot, and written back.
+    Keep,
+    /// Refused: such a document cannot be read.
+    Forbid,
+}
+
+/// The entity of a polymorphic model: the stored type attribute and the class of each value.
+pub struct Entities {
+    /// The type attribute's stored key.
+    pub key: Box<[u8]>,
+    /// The plan of each entity name, the subclasses' included (subclasses defined later join it,
+    /// [`DocumentPlan::register_entity`]).
+    pub plans: RwLock<FxMap<Tag, Py<DocumentPlan>>>,
+    /// Whether an entity is registered: until one is, documents are not searched for the key.
+    pub active: AtomicBool,
+    /// Whether a document whose entity no class declares (or that has none) is read with this plan
+    /// (`false` when the class is abstract: such documents cannot be read).
+    pub fallback: bool,
+}
+
+/// The defined part of a plan.
+pub struct Body {
+    /// The fields, in declaration order (the id first).
+    pub fields: Vec<Field>,
+    /// Stored key to field position, and whether the key is one of the field's `read_names`.
+    pub by_key: FxMap<Box<[u8]>, (usize, bool)>,
+    /// Whether undeclared keys are kept or refused.
+    pub undeclared: Undeclared,
+    /// The slot that holds undeclared keys (a dict, set only when there are any).
+    pub extra_slot: Option<Py<PyString>>,
+    /// The slot that holds a top-level document's bytes as read (models only).
+    pub raw_slot: Option<Py<PyString>>,
+    /// The entities of a polymorphic model, to read documents as their classes.
+    pub entities: Option<Entities>,
+    /// The type attribute and the entity this class writes (`("kind", "card")`).
+    pub entity: Option<(Box<[u8]>, Py<PyAny>)>,
+}
+
+/// How the documents of one class are read and written.
+#[pyclass(frozen, module = "bsonic._core", name = "DocumentPlan")]
+pub struct DocumentPlan {
+    /// The class whose instances the plan builds.
+    pub cls: Py<PyType>,
+    /// The class's name, for messages.
+    pub name: String,
+    body: OnceLock<Body>,
+}
+
+impl DocumentPlan {
+    /// The fields and options, once [`DocumentPlan::define`] gave them.
+    pub fn body(&self) -> PyResult<&Body> {
+        self.body.get().ok_or_else(|| {
+            PyRuntimeError::new_err(format!("internal error: the plan of {} is used before it is defined", self.name))
+        })
+    }
+}
+
+fn interned<'py>(py: Python<'py>, text: &str) -> Py<PyString> {
+    PyString::intern(py, text).unbind()
+}
+
+fn parse_missing(spec: &Bound<'_, PyAny>) -> PyResult<Missing> {
+    let tuple = spec.cast::<PyTuple>()?;
+    let tag: String = tuple.get_item(0)?.extract()?;
+    Ok(match tag.as_str() {
+        "required" => Missing::Required,
+        "empty" => Missing::Empty,
+        "value" => Missing::Value(tuple.get_item(1)?.unbind()),
+        "factory" => Missing::Factory(tuple.get_item(1)?.unbind()),
+        other => return Err(PyValueError::new_err(format!("unknown default {other:?}"))),
+    })
+}
+
+#[pymethods]
+impl DocumentPlan {
+    /// A plan of the class `model`, defined later with [`DocumentPlan::define`].
+    #[new]
+    fn new(model: Bound<'_, PyType>, name: String) -> Self {
+        Self { cls: model.unbind(), name, body: OnceLock::new() }
+    }
+
+    /// Defines the plan, once.
+    ///
+    /// `fields`: `(attribute, stored key, kind, missing, read_names)` tuples, in declaration
+    /// order; `missing` is `("required",)`, `("value", value)` or `("factory", callable)`.
+    /// `entities`: `(type attribute, {entity: plan}, fallback)` for a polymorphic model;
+    /// `entity`: `(type attribute, value)` that the class writes.
+    #[pyo3(signature = (fields, *, undeclared = "keep", extra_slot = None, raw_slot = None, entities = None, entity = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn define(
+        &self,
+        py: Python<'_>,
+        fields: Vec<Bound<'_, PyTuple>>,
+        undeclared: &str,
+        extra_slot: Option<&str>,
+        raw_slot: Option<&str>,
+        entities: Option<Bound<'_, PyTuple>>,
+        entity: Option<(String, Bound<'_, PyAny>)>,
+    ) -> PyResult<()> {
+        let undeclared = match undeclared {
+            "keep" => Undeclared::Keep,
+            "forbid" => Undeclared::Forbid,
+            other => {
+                return Err(PyValueError::new_err(format!("undeclared must be \"keep\" or \"forbid\", got {other:?}")));
+            }
+        };
+        let mut parsed = Vec::with_capacity(fields.len());
+        let mut by_key = FxMap::default();
+        for (position, spec) in fields.iter().enumerate() {
+            let name: String = spec.get_item(0)?.extract()?;
+            let key: String = spec.get_item(1)?.extract()?;
+            let kind = Kind::parse(&spec.get_item(2)?)?;
+            let missing = parse_missing(&spec.get_item(3)?)?;
+            let read_names: Vec<String> = spec.get_item(4)?.extract()?;
+            if by_key.insert(key.clone().into_bytes().into_boxed_slice(), (position, false)).is_some() {
+                return Err(PyValueError::new_err(format!("{}: two fields are stored as {key:?}", self.name)));
+            }
+            parsed.push(Field {
+                name: interned(py, &name),
+                label: name,
+                key_str: interned(py, &key),
+                key: key.into_bytes().into_boxed_slice(),
+                kind,
+                missing,
+                read_names: read_names.iter().map(|old| old.as_bytes().into()).collect(),
+            });
+        }
+        for (position, field) in parsed.iter().enumerate() {
+            for old in &field.read_names {
+                by_key.entry(old.clone()).or_insert((position, true));
+            }
+        }
+        let entities = match entities {
+            None => None,
+            Some(spec) => {
+                let key: String = spec.get_item(0)?.extract()?;
+                let mut plans = FxMap::default();
+                for (value, plan) in spec.get_item(1)?.cast::<PyDict>()?.iter() {
+                    let tag = Tag::of(&value)?
+                        .ok_or_else(|| PyTypeError::new_err(format!("{}: entity names must be str", self.name)))?;
+                    plans.insert(tag, plan.cast::<DocumentPlan>()?.clone().unbind());
+                }
+                Some(Entities {
+                    key: key.into_bytes().into_boxed_slice(),
+                    active: AtomicBool::new(!plans.is_empty()),
+                    plans: RwLock::new(plans),
+                    fallback: spec.get_item(2)?.extract()?,
+                })
+            }
+        };
+        let body = Body {
+            fields: parsed,
+            by_key,
+            undeclared,
+            extra_slot: extra_slot.map(|slot| interned(py, slot)),
+            raw_slot: raw_slot.map(|slot| interned(py, slot)),
+            entities,
+            entity: entity.map(|(key, value)| (key.into_bytes().into_boxed_slice(), value.unbind())),
+        };
+        self.body
+            .set(body)
+            .map_err(|_| PyRuntimeError::new_err(format!("the plan of {} is defined already", self.name)))
+    }
+
+    /// Reads documents whose entity is `name` with `plan` (a subclass's, defined after this plan).
+    fn register_entity(&self, name: &str, plan: Bound<'_, DocumentPlan>) -> PyResult<()> {
+        let Some(entities) = &self.body()?.entities else {
+            return Err(PyRuntimeError::new_err(format!("{} is not polymorphic", self.name)));
+        };
+        entities.plans.write().insert(Tag::Str(name.into()), plan.unbind());
+        entities.active.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Whether [`DocumentPlan::define`] has run.
+    #[getter]
+    fn defined(&self) -> bool {
+        self.body.get().is_some()
+    }
+
+    /// The class whose instances the plan builds.
+    #[getter(cls)]
+    fn class<'py>(&self, py: Python<'py>) -> Bound<'py, PyType> {
+        self.cls.bind(py).clone()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<bsonic.DocumentPlan of {}>", self.name)
+    }
+}

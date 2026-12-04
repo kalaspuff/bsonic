@@ -11,6 +11,11 @@ recorded in [docs/adr](adr/README.md).
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Python API  python/bsonic                                                    │
+│  models.py     Model, Document, ModelMeta: slots, paths, validation, hooks   │
+│  attributes.py field(), id_field(), created_at(), ...: field specifiers       │
+│  expressions.py Attr, Path: typed paths to fields                            │
+│  _schema.py    each field's type and checks, and the class's plan            │
+│  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
 │  client.py     Client: settings, lazy connection, event pump, metrics        │
 │  database.py   Database: collections, commands                               │
 │  collection.py Collection: reads, writes, indexes; Index                     │
@@ -25,6 +30,11 @@ recorded in [docs/adr](adr/README.md).
 │  client.rs     CoreClient, CoreCursor, CoreSession: calls in, results out    │
 │  codec.rs      Python ⇄ BSON, straight from and into raw bytes               │
 │  raw.rs        RawBatch: a batch of a cursor as the server sent it           │
+│  plan.rs       DocumentPlan: how one model class is stored, field by field   │
+│  decoder.rs    raw BSON → model instances, checked against the plan          │
+│  encoder.rs    model instances → BSON (keys checked); diffs of documents     │
+│  instance.rs   the four calls that build and read instances                  │
+│  reader.rs     reads BSON elements in place                                  │
 │  types.rs      ObjectId                                                      │
 │  errors.rs     the exception classes and their attributes                    │
 │  runtime.rs    the Tokio runtime and the asyncio bridge                      │
@@ -135,10 +145,27 @@ whatever the client's read preference. An in-memory backend for tests implements
 
 The binding converts between Python and BSON through `codec.rs`'s interface only: `encode`,
 `decode_document`, `decode_value`, and batches with `BatchDecoder` (in steps) or `decode_batch`
-(at once). The client and the bridge do not know how documents become Python objects, so that
-can change behind it: the model layer will decode raw batches straight into model instances
-through a plan per class. `RawBatch` (`raw.rs`) keeps a batch as the server sent it, for Python
-code that wants the bytes.
+(at once). The client and the bridge do not know how documents become Python objects. `RawBatch`
+(`raw.rs`) keeps a batch as the server sent it, for Python code that wants the bytes.
+
+### Models
+
+A model class's schema (`_schema.py`) resolves each field's annotation once, when the class is
+created: the check that assignments run, and the *kind* that Rust stores the values as. It
+defines the class's `DocumentPlan` (`plan.rs`) with the fields' stored names, kinds and
+defaults, and the plans of the documents it embeds ([ADR 0010](adr/0010-models-in-slots-built-by-rust-plans.md)):
+
+* **Decoding** (`decoder.rs`) reads a document's bytes in place and builds the instance: each
+  value is checked against its field's kind as it is converted, defaults fill missing fields,
+  undeclared keys go to a slot of their own, and the entity of a polymorphic model picks the
+  class. Neither `__init__` nor validation runs. A document that does not fit raises
+  `DocumentDecodeError` naming every field that does not, without values.
+* **Encoding** (`encoder.rs`) writes an instance's fields in declaration order, the id first,
+  checking each value against its kind (lists appended to after validation, say) and refusing
+  keys that MongoDB would read as operators or paths.
+* **Instances** are built and read through `instance.rs` only: `object.__new__`,
+  `object.__setattr__` and `object.__delattr__` on the instance's slots, and attribute reads. No
+  `unsafe` code touches objects.
 
 ### Events
 
@@ -157,7 +184,8 @@ These are relied upon across layers; tests cover each of them.
    `$` keys, so that data is never read as an update and an update never replaces a document.
    Filters, updates and pipelines are MongoDB's syntax, sent as given: values from user input
    go in `{"$eq": value}` (filters) or `{"$literal": value}` (expressions), as the guides and
-   examples show. The model layer will build these itself.
+   examples show. Models refuse keys that start with `$` or contain `.` in every value they
+   write, and the model layer builds its filters and updates itself.
 2. **Fail fast before I/O.** Arguments (types, ranges, names of databases and collections),
    documents (BSON types, NUL characters, nesting, 64-bit integers) and settings are checked
    locally, with messages that say what to change.
@@ -174,7 +202,8 @@ These are relied upon across layers; tests cover each of them.
    never document values (`.key_value` carries the key).
 7. **Documents read back as stored.** Every BSON type maps to one Python type and back
    ([ADR 0005](adr/0005-bson-type-mapping.md)); key order is kept; datetimes are aware and in
-   UTC.
+   UTC. A model instance holds what its annotations declare: values are checked when they are
+   assigned and when they are read, and keys no field declares are kept and written back.
 8. **Events are cheap when unused.** A disabled kind costs one atomic load in Rust; Python
    builds an event only when logging or a hook wants it (`EventDispatcher.wants`).
 9. **Fork safety.** One Tokio runtime per process; a forked child gets a fresh runtime and new
@@ -212,6 +241,9 @@ These are relied upon across layers; tests cover each of them.
   create a client with `Client::with_backend`. The in-memory backend comes this way.
 * **Events:** add a kind to `event_kinds!` in `crates/bsonic-core/src/events.rs` and to
   `EventKind` in `python/bsonic/events.py`, then run `scripts/generate_reference.py`.
+* **Field types:** a `Kind` in `crates/bsonic-py/src/plan.rs` (parsed from what `_schema.py`
+  builds), its decoding and encoding, and its check and spec in `_schema.py` (AGENTS.md has the
+  checklist). Types that need no Rust go through a codec (`bsonic.Codec`).
 * **Operations:** add a `Backend` method, a `Client` method (with its `Operation` for metrics),
   the binding method, the stub, the Python wrapper, tests and docs (AGENTS.md has the
   checklist).
@@ -224,4 +256,6 @@ These are relied upon across layers; tests cover each of them.
 | Error classification | `crates/bsonic-core/src/backend/driver/errors.rs` |
 | Request validation | `crates/bsonic-core/src/validate.rs`, `python/bsonic/collection.py` (arguments) |
 | BSON ⇄ Python | `crates/bsonic-py/src/codec.rs`, `python/bsonic/types.py` |
+| Model classes, fields and validation | `python/bsonic/models.py`, `python/bsonic/attributes.py`, `python/bsonic/_schema.py` |
+| Model documents ⇄ instances | `crates/bsonic-py/src/{plan,decoder,encoder,instance}.rs` |
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
