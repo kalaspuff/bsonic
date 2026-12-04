@@ -12,10 +12,10 @@ use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 
 use crate::backend::driver::DriverBackend;
 use crate::backend::{
-    AggregateRequest, Backend, Batch, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
-    DeleteRequest, FindAndModifyRequest, FindRequest, IndexSpec, Modification, Namespace, ReplaceRequest,
+    AggregateRequest, Backend, Batch, BulkWriteOutput, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage,
+    CursorPort, DeleteRequest, FindAndModifyRequest, FindRequest, IndexSpec, Modification, Namespace, ReplaceRequest,
     ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest,
-    WatchTarget,
+    WatchTarget, Write, WriteModel, WriteOutcome, bulk,
 };
 use crate::config::{ClientConfig, Concerns};
 use crate::error::{Error, ErrorKind, Result, UNKNOWN_TRANSACTION_COMMIT_RESULT};
@@ -625,6 +625,73 @@ impl Client {
                 Err(error)
             }
         }
+    }
+
+    /// Runs writes on any collections, each with an outcome of its own, in order when `ordered`
+    /// (stopping at the first that fails; otherwise MongoDB may apply them in any order). On
+    /// MongoDB 8.0 and later it is one `bulkWrite` command, which the driver splits at the
+    /// server's limits; before, the inserts into each collection go as one `insert_many`, and
+    /// every other write as a request of its own, so that each still gets its own answer
+    /// ([`bulk::write_each`]). Documents to insert without an `_id` get one.
+    ///
+    /// # Errors
+    ///
+    /// An invalid write (an update without operators, a replacement with them) before anything is
+    /// sent, and a failure that left every write unsent. A refused write is its outcome
+    /// ([`WriteOutcome::Failed`]), and a failure after writes were sent is
+    /// [`BulkWriteOutput::error`].
+    pub async fn bulk_write(
+        &self,
+        writes: Vec<Write>,
+        ordered: bool,
+        session: Option<&Session>,
+    ) -> Result<BulkWriteOutput> {
+        const OPERATION: &str = "bulk_write";
+        if writes.is_empty() {
+            return Err(Error::invalid_argument("a bulk write needs at least one write").with_operation(OPERATION));
+        }
+        let writes = writes
+            .into_iter()
+            .map(|Write { namespace, model }| {
+                let model = match model {
+                    WriteModel::Insert(document) => WriteModel::Insert(with_id(document)?.0),
+                    WriteModel::Update(request) => {
+                        match &request.update {
+                            Update::Document(update) => validate::update(update),
+                            Update::Pipeline(stages) => validate::pipeline(stages.iter().map(AsRef::as_ref)),
+                        }?;
+                        WriteModel::Update(request)
+                    }
+                    WriteModel::Replace(request) => {
+                        validate::replacement(&request.replacement)?;
+                        WriteModel::Replace(request)
+                    }
+                    model @ WriteModel::Delete(_) => model,
+                };
+                Ok(Write { namespace, model })
+            })
+            .collect::<Result<Vec<_>>>()
+            .map_err(|error| error.with_operation(OPERATION))?;
+        let native = self.server_version().await? >= ServerVersion::new(8, 0, 0);
+        let mut output = self
+            .call(Operation::BulkWrite, None, async {
+                let mut turn = self.lock_for_write(session).await?;
+                if native {
+                    self.backend.bulk_write(writes, ordered, port(&mut turn)).await
+                } else {
+                    bulk::write_each(&*self.backend, writes, ordered, port(&mut turn)).await
+                }
+            })
+            .await?;
+        for outcome in &mut output.outcomes {
+            if let WriteOutcome::Failed(error) = outcome {
+                error.operation.get_or_insert(OPERATION);
+            }
+        }
+        for error in output.write_concern_error.iter_mut().chain(output.error.iter_mut()) {
+            error.operation.get_or_insert(OPERATION);
+        }
+        Ok(output)
     }
 
     /// Finds documents: the first batch, and the cursor when the server has more. A cursor of a

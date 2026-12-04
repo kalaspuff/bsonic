@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use futures_util::stream;
 
 use super::{Backend, BulkWriteOutput, Namespace, SessionPort, Write, WriteModel, WriteOutcome};
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorInfo, ErrorKind, Result};
 
 /// The requests of an unordered bulk write in flight at once: enough to hide round trips,
 /// few enough to leave connections of the pool to other operations.
@@ -68,7 +68,7 @@ pub async fn write_each<B: Backend + ?Sized>(
     let mut output =
         BulkWriteOutput { outcomes: vec![WriteOutcome::NotSent; count], write_concern_error: None, error: None };
     if ordered || session.is_some() {
-        for request in requests(writes, true) {
+        for request in requests(writes, ordered) {
             let positions = request.positions();
             let answered = run(backend, request, ordered, session.as_deref_mut()).await;
             let stop = record(&mut output, &positions, answered, ordered);
@@ -88,7 +88,9 @@ pub async fn write_each<B: Backend + ?Sized>(
         }
     }
     match output.error.take() {
-        Some(error) if never_sent(&error) && output.outcomes.iter().all(|outcome| *outcome == WriteOutcome::NotSent) => {
+        Some(error)
+            if never_sent(&error) && output.outcomes.iter().all(|outcome| *outcome == WriteOutcome::NotSent) =>
+        {
             Err(error)
         }
         error => {
@@ -107,16 +109,24 @@ fn requests(writes: Vec<Write>, in_order: bool) -> Vec<Request> {
         match model {
             WriteModel::Insert(document) => {
                 let found = if in_order {
-                    requests.last_mut().filter(|last| matches!(last, Request::Inserts { namespace: ns, .. } if *ns == namespace))
+                    requests
+                        .last_mut()
+                        .filter(|last| matches!(last, Request::Inserts { namespace: ns, .. } if *ns == namespace))
                 } else {
-                    requests.iter_mut().find(|request| matches!(request, Request::Inserts { namespace: ns, .. } if *ns == namespace))
+                    requests
+                        .iter_mut()
+                        .find(|request| matches!(request, Request::Inserts { namespace: ns, .. } if *ns == namespace))
                 };
                 match found {
                     Some(Request::Inserts { positions, documents, .. }) => {
                         positions.push(position);
                         documents.push(document);
                     }
-                    _ => requests.push(Request::Inserts { namespace, positions: vec![position], documents: vec![document] }),
+                    _ => requests.push(Request::Inserts {
+                        namespace,
+                        positions: vec![position],
+                        documents: vec![document],
+                    }),
                 }
             }
             model => requests.push(Request::One { position, write: Write { namespace, model } }),
@@ -146,12 +156,18 @@ async fn run<B: Backend + ?Sized>(
         Request::One { write, .. } => {
             let Write { namespace, model } = write;
             let answer = match model {
-                WriteModel::Insert(document) => backend.insert_one(&namespace, document, session).await.map(|()| WriteOutcome::Inserted),
-                WriteModel::Update(request) => backend.update(&namespace, request, session).await.map(WriteOutcome::Updated),
+                WriteModel::Insert(document) => {
+                    backend.insert_one(&namespace, document, session).await.map(|()| WriteOutcome::Inserted)
+                }
+                WriteModel::Update(request) => {
+                    backend.update(&namespace, request, session).await.map(WriteOutcome::Updated)
+                }
                 WriteModel::Replace(request) => {
                     backend.replace_one(&namespace, request, session).await.map(WriteOutcome::Updated)
                 }
-                WriteModel::Delete(request) => backend.delete(&namespace, request, session).await.map(WriteOutcome::Deleted),
+                WriteModel::Delete(request) => {
+                    backend.delete(&namespace, request, session).await.map(WriteOutcome::Deleted)
+                }
             };
             match answer {
                 Ok(outcome) => Ok(vec![outcome]),
@@ -172,15 +188,11 @@ fn refuses_the_write(error: &Error) -> bool {
 /// others, inserted (or, in order, not sent after the first refused one). A failure of the
 /// whole request leaves them without an answer.
 fn inserts_refused(error: Error, count: usize, ordered: bool) -> Answered {
-    let info = error.into_info();
-    let ErrorKind::BulkWrite { write_errors, write_concern_error, .. } = info.kind else {
-        let mut error = Error::new(info.kind, info.message);
-        let ErrorInfoParts { code, code_name, labels, details } = ErrorInfoParts { code: info.code, code_name: info.code_name, labels: info.labels, details: info.details };
-        error.code = code;
-        error.code_name = code_name;
-        error.labels = labels;
-        error.details = details;
-        return Err(error);
+    let (write_errors, write_concern_error) = match error.into_info() {
+        ErrorInfo { kind: ErrorKind::BulkWrite { write_errors, write_concern_error, .. }, .. } => {
+            (write_errors, write_concern_error)
+        }
+        info => return Err(Error::from(info)),
     };
     let first_refused = write_errors.iter().filter_map(position).min();
     let mut outcomes: Vec<WriteOutcome> = (0..count)
@@ -195,7 +207,7 @@ fn inserts_refused(error: Error, count: usize, ordered: bool) -> Answered {
         }
     }
     if let Some(concern) = write_concern_error {
-        // Applied, not acknowledged as asked: the inserted documents carry the error.
+        // Applied, but not acknowledged as asked: the inserted documents carry the error.
         for outcome in &mut outcomes {
             if *outcome == WriteOutcome::Inserted {
                 *outcome = WriteOutcome::Failed((*concern).clone());
@@ -203,13 +215,6 @@ fn inserts_refused(error: Error, count: usize, ordered: bool) -> Answered {
         }
     }
     Ok(outcomes)
-}
-
-struct ErrorInfoParts {
-    code: Option<i32>,
-    code_name: Option<String>,
-    labels: Vec<String>,
-    details: Option<bson::RawDocumentBuf>,
 }
 
 /// The position of a refused document in its `insert_many`.
@@ -225,12 +230,18 @@ fn record(output: &mut BulkWriteOutput, positions: &[usize], answered: Answered,
     match answered {
         Ok(outcomes) => {
             let mut failed = false;
-            for (&position, outcome) in positions.iter().zip(outcomes) {
-                if let WriteOutcome::Failed(error) = &outcome {
-                    if matches!(error.kind, ErrorKind::WriteConcern) {
-                        output.write_concern_error.get_or_insert_with(|| error.clone());
-                    } else {
-                        failed = true;
+            for (&position, mut outcome) in positions.iter().zip(outcomes) {
+                if let WriteOutcome::Failed(error) = &mut outcome {
+                    match &mut error.kind {
+                        // The position in the bulk write, not in the request that carried it.
+                        ErrorKind::Write { index } | ErrorKind::DuplicateKey { index, .. } => {
+                            *index = Some(position);
+                            failed = true;
+                        }
+                        ErrorKind::WriteConcern => {
+                            output.write_concern_error.get_or_insert_with(|| error.clone());
+                        }
+                        _ => failed = true,
                     }
                 }
                 output.outcomes[position] = outcome;
@@ -245,5 +256,334 @@ fn record(output: &mut BulkWriteOutput, positions: &[usize], answered: Answered,
             output.error.get_or_insert(error);
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use bson::{RawBsonRef, RawDocumentBuf, rawdoc};
+
+    use super::*;
+    use crate::backend::{
+        AggregateRequest, CountRequest, CursorPage, DeleteRequest, FindRequest, IndexSpec, ReplaceRequest,
+        ServerVersion, SessionOptions, Update, UpdateOutput, UpdateRequest,
+    };
+
+    /// A backend that records its requests and answers by the `_id`s they name: `taken` ids are
+    /// duplicate keys, `lost` ids lose their answer, `unreachable` ids find no server.
+    #[derive(Debug, Default)]
+    struct Scripted {
+        requests: Mutex<Vec<String>>,
+    }
+
+    fn id_of(document: &RawDocumentBuf) -> i32 {
+        match document.get("_id").unwrap() {
+            Some(RawBsonRef::Int32(id)) => id,
+            _ => panic!("the scripted backend takes int32 ids"),
+        }
+    }
+
+    fn answer(id: i32) -> Result<()> {
+        match id {
+            100..200 => Err(Error::duplicate_key(None, Some("_id_".to_owned()), None, None)),
+            200..300 => Err(Error::new(ErrorKind::Network, "the connection broke")),
+            300..400 => Err(Error::new(ErrorKind::ServerSelection, "no server")),
+            _ => Ok(()),
+        }
+    }
+
+    impl Scripted {
+        fn record(&self, request: String) {
+            self.requests.lock().unwrap().push(request);
+        }
+
+        fn requests(&self) -> Vec<String> {
+            let mut requests = self.requests.lock().unwrap().clone();
+            requests.sort();
+            requests
+        }
+    }
+
+    #[async_trait]
+    impl Backend for Scripted {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+
+        async fn server_version(&self) -> Result<ServerVersion> {
+            Ok(ServerVersion::new(7, 0, 0))
+        }
+
+        async fn start_session(&self, _: SessionOptions) -> Result<Box<dyn SessionPort>> {
+            unreachable!()
+        }
+
+        async fn command(&self, _: &str, _: RawDocumentBuf, _: Option<&mut dyn SessionPort>) -> Result<RawDocumentBuf> {
+            unreachable!()
+        }
+
+        async fn list_database_names(&self) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn drop_database(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn list_collection_names(&self, _: &str) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn insert_one(&self, _: &Namespace, _: RawDocumentBuf, _: Option<&mut dyn SessionPort>) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn insert_many(
+            &self,
+            namespace: &Namespace,
+            documents: Vec<RawDocumentBuf>,
+            ordered: bool,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<()> {
+            let ids: Vec<i32> = documents.iter().map(id_of).collect();
+            self.record(format!("insert_many {} {ids:?}", namespace.collection));
+            let mut write_errors = Vec::new();
+            for (position, id) in ids.into_iter().enumerate() {
+                match answer(id) {
+                    Ok(()) => {}
+                    Err(error) if matches!(error.kind, ErrorKind::DuplicateKey { .. }) => {
+                        write_errors.push(Error::duplicate_key(Some(position), Some("_id_".to_owned()), None, None));
+                        if ordered {
+                            break;
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if write_errors.is_empty() {
+                return Ok(());
+            }
+            let kind = ErrorKind::BulkWrite { write_errors, write_concern_error: None, inserted: Vec::new() };
+            Err(Error::new(kind, "refused"))
+        }
+
+        async fn find(&self, _: &Namespace, _: FindRequest, _: Option<&mut dyn SessionPort>) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn find_one(
+            &self,
+            _: &Namespace,
+            _: FindRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<Option<RawDocumentBuf>> {
+            unreachable!()
+        }
+
+        async fn update(
+            &self,
+            namespace: &Namespace,
+            request: UpdateRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<UpdateOutput> {
+            let id = id_of(&request.filter);
+            self.record(format!("update {} {id}", namespace.collection));
+            answer(id)?;
+            Ok(UpdateOutput {
+                matched_count: u64::from(id % 2 == 0),
+                modified_count: u64::from(id % 2 == 0),
+                upserted_id: None,
+            })
+        }
+
+        async fn replace_one(
+            &self,
+            namespace: &Namespace,
+            request: ReplaceRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<UpdateOutput> {
+            let id = id_of(&request.filter);
+            self.record(format!("replace {} {id}", namespace.collection));
+            answer(id)?;
+            Ok(UpdateOutput { matched_count: 1, modified_count: 1, upserted_id: None })
+        }
+
+        async fn delete(
+            &self,
+            namespace: &Namespace,
+            request: DeleteRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<u64> {
+            let id = id_of(&request.filter);
+            self.record(format!("delete {} {id}", namespace.collection));
+            answer(id)?;
+            Ok(1)
+        }
+
+        async fn count_documents(
+            &self,
+            _: &Namespace,
+            _: CountRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<u64> {
+            unreachable!()
+        }
+
+        async fn aggregate(
+            &self,
+            _: &Namespace,
+            _: AggregateRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn create_indexes(&self, _: &Namespace, _: Vec<IndexSpec>) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn list_indexes(&self, _: &Namespace) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn drop_index(&self, _: &Namespace, _: &str) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn drop_collection(&self, _: &Namespace) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    fn ns(collection: &str) -> Namespace {
+        Namespace::new("db", collection)
+    }
+
+    fn insert(collection: &str, id: i32) -> Write {
+        Write::new(ns(collection), WriteModel::Insert(rawdoc! { "_id": id }))
+    }
+
+    fn update(collection: &str, id: i32) -> Write {
+        Write::new(
+            ns(collection),
+            WriteModel::Update(UpdateRequest {
+                filter: rawdoc! { "_id": id },
+                update: Update::Document(rawdoc! { "$set": { "x": 1 } }),
+                many: false,
+                upsert: false,
+                array_filters: None,
+                options: Default::default(),
+            }),
+        )
+    }
+
+    fn replace(collection: &str, id: i32) -> Write {
+        Write::new(
+            ns(collection),
+            WriteModel::Replace(ReplaceRequest {
+                filter: rawdoc! { "_id": id },
+                replacement: rawdoc! { "x": 1 },
+                upsert: true,
+                options: Default::default(),
+            }),
+        )
+    }
+
+    fn delete(collection: &str, id: i32) -> Write {
+        Write::new(
+            ns(collection),
+            WriteModel::Delete(DeleteRequest {
+                filter: rawdoc! { "_id": id },
+                many: false,
+                options: Default::default(),
+            }),
+        )
+    }
+
+    fn kinds(output: &BulkWriteOutput) -> Vec<String> {
+        output
+            .outcomes
+            .iter()
+            .map(|outcome| match outcome {
+                WriteOutcome::Inserted => "inserted".to_owned(),
+                WriteOutcome::Updated(update) => format!("updated {}", update.matched_count),
+                WriteOutcome::Deleted(count) => format!("deleted {count}"),
+                WriteOutcome::Failed(error) => match &error.kind {
+                    ErrorKind::DuplicateKey { index, .. } | ErrorKind::Write { index } => {
+                        format!("failed at {}", index.unwrap())
+                    }
+                    kind => format!("failed {}", kind.name()),
+                },
+                WriteOutcome::NotSent => "not sent".to_owned(),
+                WriteOutcome::Unknown => "unknown".to_owned(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn unordered_writes_send_the_inserts_into_each_collection_together_and_answer_each_write() {
+        let backend = Scripted::default();
+        let writes = vec![
+            insert("a", 1),
+            update("a", 2),
+            insert("b", 3),
+            insert("a", 101),
+            delete("b", 4),
+            insert("a", 5),
+            update("a", 3),
+            replace("b", 6),
+        ];
+        let output = write_each(&backend, writes, false, None).await.unwrap();
+        assert_eq!(
+            kinds(&output),
+            ["inserted", "updated 1", "inserted", "failed at 3", "deleted 1", "inserted", "updated 0", "updated 1"]
+        );
+        assert_eq!(
+            backend.requests(),
+            ["delete b 4", "insert_many a [1, 101, 5]", "insert_many b [3]", "replace b 6", "update a 2", "update a 3"]
+        );
+        assert_eq!(output.error, None);
+    }
+
+    #[tokio::test]
+    async fn ordered_writes_stop_at_the_first_refused_one() {
+        let backend = Scripted::default();
+        let writes =
+            vec![insert("a", 1), insert("a", 2), update("a", 2), insert("a", 102), insert("a", 3), delete("a", 1)];
+        let output = write_each(&backend, writes, true, None).await.unwrap();
+        assert_eq!(kinds(&output), ["inserted", "inserted", "updated 1", "failed at 3", "not sent", "not sent"]);
+        // Consecutive inserts into one collection go together, in order.
+        assert_eq!(backend.requests(), ["insert_many a [1, 2]", "insert_many a [102, 3]", "update a 2"]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_leaves_its_writes_unknown_and_the_others_go_on() {
+        let backend = Scripted::default();
+        let writes = vec![update("a", 2), update("a", 202), insert("b", 7), delete("a", 8)];
+        let output = write_each(&backend, writes, false, None).await.unwrap();
+        assert_eq!(kinds(&output), ["updated 1", "unknown", "inserted", "deleted 1"]);
+        assert_eq!(output.error.as_ref().map(|error| &error.kind), Some(&ErrorKind::Network));
+
+        // In order, the writes after it are not sent.
+        let writes = vec![update("a", 2), update("a", 202), delete("a", 8)];
+        let output = write_each(&backend, writes, true, None).await.unwrap();
+        assert_eq!(kinds(&output), ["updated 1", "unknown", "not sent"]);
+    }
+
+    #[tokio::test]
+    async fn writes_that_were_never_sent_fail_the_bulk_write() {
+        let backend = Scripted::default();
+        let error = write_each(&backend, vec![update("a", 302), delete("a", 304)], false, None).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ServerSelection);
+
+        // Once a write has an answer, the others' failure is the output's.
+        let output = write_each(&backend, vec![update("a", 2), delete("a", 304)], false, None).await.unwrap();
+        assert_eq!(kinds(&output), ["updated 1", "not sent"]);
+        assert_eq!(output.error.as_ref().map(|error| &error.kind), Some(&ErrorKind::ServerSelection));
     }
 }

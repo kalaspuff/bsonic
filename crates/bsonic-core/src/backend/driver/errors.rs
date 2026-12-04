@@ -189,6 +189,21 @@ fn write_concern(concern: WriteConcernError) -> Error {
     error
 }
 
+/// A write of a bulk write that the server refused, with its position in the bulk write. The
+/// driver keeps no key pattern or key of a duplicate key, only the index's name in the message.
+pub fn bulk_write_error(index: usize, write: mongodb::error::WriteError) -> Error {
+    let details = write.details.as_ref().and_then(|details| RawDocumentBuf::try_from(details).ok());
+    let write_kind = Some(ErrorKind::Write { index: Some(index) });
+    let mut error = from_code(write.code, write.code_name, write.message, write_kind, None);
+    error.details = details;
+    error
+}
+
+/// A write concern error of a bulk write.
+pub fn bulk_write_concern_error(concern: WriteConcernError) -> Error {
+    write_concern(concern)
+}
+
 fn indexed_write_error(write: IndexedWriteError) -> Error {
     let details = write.details.as_ref().and_then(|details| RawDocumentBuf::try_from(details).ok());
     let write_kind = Some(ErrorKind::Write { index: Some(write.index) });
