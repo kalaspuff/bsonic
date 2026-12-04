@@ -32,6 +32,7 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
             "pages": [["Ada Lovelace", "Grace", "User 0", "User 1"], ["User 2", "User 3"]],
             "removed": 2,
             "ada": ("Ada Lovelace", 37, 1, []),
+            "indexes": ["age_1_created_at_-1", "email_1"],
         }
     ),
     "change_streams": lambda reported: reported == ["insert 1 new", "update 1 shipped", "insert 2 resumed"],

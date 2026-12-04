@@ -1,0 +1,772 @@
+"""Indexes and shard keys declared on models: their stored keys, names and checks.
+
+A model declares indexes with :class:`~bsonic.Index` class attributes and the ``index=``,
+``unique=`` and ``ttl()`` field options, and its shard key with :class:`ShardKey`.
+:func:`model_indexes` resolves them, for the collection of a model and every class that shares
+it, into :class:`DeclaredIndex` es: stored keys, names, partial filters and options, which
+``client.ensure_indexes()`` compares with the collection's.
+"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from dataclasses import field as dc_field
+from typing import TYPE_CHECKING, Any, Final, Literal
+
+from bsonic import _core
+from bsonic.collection import Index, _index_keys
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from bsonic._core import IndexDict
+    from bsonic.client import Client
+    from bsonic.collection import Collection
+
+__all__ = ["IndexEntry", "IndexReport", "ShardKey", "desc", "hashed"]
+
+#: MongoDB's limits: indexes per collection (``_id_`` included) and keys per compound index.
+MAX_INDEXES: Final = 64
+MAX_KEYS: Final = 32
+#: The longest TTL MongoDB takes, in seconds.
+MAX_EXPIRE_AFTER: Final = 2_147_483_647
+#: What a partial filter may use (MongoDB's partial indexes).
+_PARTIAL_OPERATORS: Final = frozenset({"$eq", "$exists", "$gt", "$gte", "$lt", "$lte", "$type", "$in"})
+#: The kinds of keys that model indexes take (text and geospatial indexes are not supported yet).
+_MODEL_KINDS: Final = (1, -1, "hashed")
+
+
+def desc(field: str) -> tuple[str, Literal[-1]]:
+    """A descending index key: ``bsonic.Index("kind", bsonic.desc("rating"))``."""
+    if not isinstance(field, str) or not field:
+        raise TypeError(f"desc() takes a field name, got {field!r}")
+    return (field, -1)
+
+
+def hashed(field: str) -> tuple[str, Literal["hashed"]]:
+    """A hashed key of an index or a shard key: ``bsonic.ShardKey(bsonic.hashed("id"))``."""
+    if not isinstance(field, str) or not field:
+        raise TypeError(f"hashed() takes a field name, got {field!r}")
+    return (field, "hashed")
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class ShardKey:
+    """The shard key of a sharded model, a class attribute of the class that declares the collection.
+
+    Every write of an instance filters on the shard key's fields as read, so that it goes to one
+    shard, and the fields cannot change once stored (MongoDB moves a document whose shard key
+    changes between shards). ``client.ensure_indexes()`` creates the index that supports it, and
+    ``client.shard_collection(Model)`` shards the collection on a development or test cluster.
+
+    Example::
+
+        class Order(bsonic.Model, collection="orders"):
+            customer_id: Attr[ObjectId]
+
+            shard_key = bsonic.ShardKey("customer_id", "id")  # ranged; or ShardKey(bsonic.hashed("id"))
+
+    Attributes:
+        keys: The fields (names, or dotted paths through embedded documents) and their kind:
+            ``1`` (ranged) or ``"hashed"``.
+    """
+
+    keys: tuple[tuple[str, int | str], ...]
+
+    def __init__(self, *keys: str | tuple[str, Literal[1, "hashed"]]) -> None:
+        pairs = _index_keys(keys)
+        for name, kind in pairs:
+            if kind not in (1, "hashed"):
+                raise ValueError(f"shard key {name!r} must be ranged (1) or hashed, got {kind!r}")
+        if sum(kind == "hashed" for _, kind in pairs) > 1:
+            raise ValueError("a shard key has at most one hashed field")
+        object.__setattr__(self, "keys", pairs)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexEntry:
+    """One index in an :class:`IndexReport`.
+
+    Attributes:
+        collection: The collection's full name (``"app.users"``).
+        name: The index's name.
+        keys: Its stored keys and their kinds, in order.
+    """
+
+    collection: str
+    name: str
+    keys: Mapping[str, int | str]
+
+
+@dataclass(frozen=True, slots=True)
+class IndexReport:
+    """What ``client.ensure_indexes()`` did, or ``client.plan_indexes()`` would do.
+
+    Attributes:
+        created: Indexes built (or to build).
+        adopted: Indexes that exist under another name with the declared keys and options, kept
+            under their name.
+        modified: Indexes whose TTL or ``hidden`` changed in place (``modify=True``).
+        unchanged: Declared indexes that exist as declared.
+        undeclared: Indexes of the collections that no model declares: left alone.
+    """
+
+    created: tuple[IndexEntry, ...] = ()
+    adopted: tuple[IndexEntry, ...] = ()
+    modified: tuple[IndexEntry, ...] = ()
+    unchanged: tuple[IndexEntry, ...] = ()
+    undeclared: tuple[IndexEntry, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DeclaredIndex:
+    """An index of a model's collection as bsonic creates it.
+
+    Attributes:
+        name: The index's name.
+        keys: Stored paths and their kinds, in order.
+        fields: The Python paths of the keys, as declared (``"address.city"``).
+        unique: A unique index.
+        expire_after: The TTL in seconds (``None``: none).
+        partial_filter: The partial filter, with stored names.
+        collation: The collation.
+        hidden: Hidden from the query planner.
+        declared_by: Where it is declared (``"Member.number_per_org"``, ``"Member.email"``).
+        model: The class whose documents it covers (a subclass's indexes cover its entities only).
+        types: For a unique index, the ``$type`` condition of each optional key field in its
+            partial filter (``{"handle": "string"}``), which equality conditions add.
+    """
+
+    name: str
+    keys: tuple[tuple[str, int | str], ...]
+    fields: tuple[str, ...]
+    unique: bool = False
+    expire_after: int | None = None
+    partial_filter: Mapping[str, Any] | None = None
+    collation: Mapping[str, Any] | None = None
+    hidden: bool = False
+    declared_by: str = ""
+    model: type | None = dc_field(default=None, compare=False, repr=False)
+    types: Mapping[str, Any] = dc_field(default_factory=dict, compare=False, repr=False)
+    source: Index | None = dc_field(default=None, compare=False, repr=False)
+
+    def to_index(self) -> Index:
+        """The :class:`~bsonic.Index` that creates it on the collection."""
+        return Index(
+            list(self.keys),
+            name=self.name,
+            unique=self.unique or None,
+            expire_after=self.expire_after,
+            partial_filter=self.partial_filter,
+            hidden=self.hidden or None,
+            collation=self.collation,
+        )
+
+    def to_core(self) -> IndexDict:
+        """The native index specification (``Collection.create_indexes``)."""
+        return {
+            "keys": dict(self.keys),
+            "name": self.name,
+            "unique": self.unique or None,
+            "sparse": None,
+            "expire_after": None if self.expire_after is None else float(self.expire_after),
+            "partial_filter": self.partial_filter,
+            "hidden": self.hidden or None,
+            "collation": self.collation,
+        }
+
+
+# ---- declarations ---------------------------------------------------------------------------
+
+
+def check_declarations(cls: type, namespace: Mapping[str, Any], *, is_model: bool, declares_collection: bool) -> None:
+    """Checks a class body's indexes and shard key, which need no field types, when the class is created.
+
+    Raises:
+        TypeError: An index or a shard key that MongoDB would refuse, or out of place.
+    """
+    name = cls.__name__
+    for attr, value in namespace.items():
+        if isinstance(value, ShardKey):
+            where = f"{name}.{attr}"
+            if not is_model:
+                raise TypeError(f"{where}: shard keys are declared on models")
+            if not declares_collection:
+                raise TypeError(f"{where}: the shard key is declared on the class that declares the collection")
+            if sum(isinstance(other, ShardKey) for other in namespace.values()) > 1:
+                raise TypeError(f"{name}: a model has one shard key")
+        elif isinstance(value, Index):
+            where = f"{name}.{attr}"
+            if not is_model:
+                raise TypeError(f"{where}: indexes are declared on models, not on embedded documents")
+            _check_index(value, where)
+
+
+def _check_index(index: Index, where: str) -> None:
+    keys = index.keys
+    for field, kind in keys:
+        if kind not in _MODEL_KINDS:
+            raise TypeError(
+                f"{where}: model indexes take ascending, descending and hashed keys, got {kind!r} for {field!r} "
+                "(create text and geospatial indexes with Collection.create_indexes())"
+            )
+    if len(keys) > MAX_KEYS:
+        raise TypeError(f"{where}: an index has at most {MAX_KEYS} keys, got {len(keys)}")
+    if sum(kind == "hashed" for _, kind in keys) > 1:
+        raise TypeError(f"{where}: an index has at most one hashed key")
+    if index.unique and any(kind == "hashed" for _, kind in keys):
+        raise TypeError(f"{where}: hashed indexes cannot be unique")
+    if index.sparse is not None:
+        raise TypeError(f"{where}: model indexes have no sparse=; a partial_filter= does more")
+    if index.expire_after is not None:
+        if len(keys) != 1:
+            raise TypeError(f"{where}: a TTL index (expire_after=) has one key")
+        if keys[0][0] in ("id", "_id"):
+            raise TypeError(f"{where}: a TTL index cannot be on the id")
+        if index.expire_after > MAX_EXPIRE_AFTER:
+            raise TypeError(f"{where}: expire_after is at most {MAX_EXPIRE_AFTER} seconds, got {index.expire_after:g}")
+
+
+def _own(cls: type, kind: type) -> list[tuple[str, Any]]:
+    return [(attr, value) for attr, value in vars(cls).items() if isinstance(value, kind)]
+
+
+def _subclasses(cls: type) -> list[type]:
+    found: list[type] = []
+    pending = list(type.__subclasses__(cls))
+    while pending:
+        klass = pending.pop()
+        if klass not in found:
+            found.append(klass)
+            pending.extend(type.__subclasses__(klass))
+    return found
+
+
+def collection_root(cls: type) -> type:
+    """The class that declares the collection of ``cls`` (its own, or a base's)."""
+    root = cls
+    for klass in cls.__mro__[1:]:
+        options = type.__getattribute__(klass, "__dict__").get("__bsonic_options__")
+        if options is not None and options.is_model and options.collection is not None:
+            root = klass
+    return root
+
+
+def shard_key_of(cls: type) -> ShardKey | None:
+    """The shard key of a model's collection, if it declares one."""
+    root = collection_root(cls)
+    for klass in root.__mro__:
+        for _, value in _own(klass, ShardKey):
+            return value
+    return None
+
+
+def shard_key_fields(cls: type) -> tuple[tuple[str, str, Any], ...]:
+    """The shard key of a model as (Python name, stored path, path) triples; empty when it has none.
+
+    Raises:
+        TypeError: A shard key field that the model does not have.
+    """
+    key = shard_key_of(cls)
+    if key is None:
+        return ()
+    where = f"{collection_root(cls).__name__}.shard_key"
+    return tuple((field, *_stored(cls, field, where)) for field, _ in key.keys)
+
+
+def model_indexes(cls: type) -> tuple[DeclaredIndex, ...]:
+    """The indexes of a model's collection: of the class that declares it and of every subclass.
+
+    Raises:
+        TypeError: A key that names no field, a partial filter that MongoDB refuses, two indexes
+            with one name, more indexes than MongoDB allows, or a unique index that a sharded
+            collection cannot enforce.
+    """
+    from bsonic.models import schema_of
+
+    root = collection_root(cls)
+    classes = [root, *(klass for klass in _subclasses(root) if not _abstract(klass))]
+    declared: list[DeclaredIndex] = []
+    for klass in classes:
+        scope = _entity_filter(klass, root)
+        schema = schema_of(klass)
+        for spec in schema.fields.values():
+            if spec.info.role == "ttl" or spec.info.unique or spec.info.index:
+                owner = _owner(klass, spec.name)
+                if owner is not klass and not (klass is root and _abstract(owner)):
+                    continue  # declared by a base: that class lists it
+                index = Index(
+                    spec.name,
+                    unique=spec.info.unique or None,
+                    expire_after=0 if spec.info.role == "ttl" else None,
+                )
+                declared.append(_resolve(klass, index, f"{klass.__name__}.{spec.name}", scope))
+        bases = [klass] if klass is not root else [klass, *(base for base in klass.__mro__[1:] if _abstract(base))]
+        for owner in bases:
+            for attr, index in _own(owner, Index):
+                declared.append(_resolve(klass, index, f"{owner.__name__}.{attr}", scope))
+    key = shard_key_of(root)
+    if key is not None:
+        declared.extend(_shard_key_index(root, key, declared))
+    _check_collection(root, declared)
+    return tuple(declared)
+
+
+def _abstract(cls: type) -> bool:
+    options = type.__getattribute__(cls, "__dict__").get("__bsonic_options__")
+    return options is not None and options.abstract
+
+
+def _owner(cls: type, field: str) -> type:
+    """The class whose body declares ``field``."""
+    infos = type.__getattribute__(cls, "__bsonic_infos__")
+    owner = infos[field].owner
+    return owner if isinstance(owner, type) else cls
+
+
+def _entity_filter(klass: type, root: type) -> dict[str, Any] | None:
+    """The partial filter that limits a subclass's indexes to its documents (``None`` for the root)."""
+    if klass is root:
+        return None
+    hierarchy = [klass, *_subclasses(klass)]
+    entities = sorted(
+        {entity for item in hierarchy if (entity := type.__getattribute__(item, "__bsonic_options__").entity)}
+    )
+    if not entities:
+        return None
+    attribute = type.__getattribute__(root, "__bsonic_options__").type_attribute or "_type"
+    return {attribute: {"$in": entities}}
+
+
+def _stored(cls: type, dotted: str, where: str) -> tuple[str, Any]:
+    """The stored path of a field name or a dotted path of ``cls``, and the path itself."""
+    names = dotted.split(".")
+    paths: Mapping[str, Any] = type.__getattribute__(cls, "__bsonic_paths__")
+    if names[0] not in paths:
+        close = difflib.get_close_matches(names[0], list(paths), n=1)
+        hint = f"; did you mean {close[0]!r}?" if close else ""
+        raise TypeError(f"{where}: {cls.__name__} has no field {names[0]!r}{hint}")
+    path = paths[names[0]]
+    for name in names[1:]:
+        try:
+            path = getattr(path, name)
+        except (AttributeError, TypeError) as error:
+            raise TypeError(f"{where}: {error}") from None
+    return str(path), path
+
+
+#: The forms of types stored as BSON arrays (``TypeSpec.form``).
+_ARRAY_FORMS: Final = frozenset({"list", "tuple", "set", "frozenset"})
+
+
+def _types_when_absent(cls: type, dotted: str) -> list[str] | None:
+    """The BSON types of a unique key's values, when a document of the model can have none at its path.
+
+    A unique index takes a document without a value at the path (the field missing or null, or
+    an empty array on the way) for null, and allows that once. A document can have none when
+    the field is optional or an array (which can be empty), or under an optional embedded
+    document, an array, or a union of document classes (whose other members lack the field).
+    The partial filter ``{path: {"$type": types}}`` leaves those documents out of the index;
+    for an array, the types are its elements', which the index holds.
+
+    Returns:
+        The types, or ``None`` when every document has a value, or the types are not known
+        (``Any``).
+    """
+    names = dotted.split(".")
+    path: Any = type.__getattribute__(cls, "__bsonic_paths__")[names[0]]
+    absent = False
+    for name in names[1:]:
+        parent = path._type()
+        absent = absent or parent is None or parent.nullable or _base(parent).form != "document"
+        path = getattr(path, name)
+    spec = path._type()
+    if spec is None:
+        return None
+    absent = absent or spec.nullable
+    base = _base(spec)
+    if base.form in _ARRAY_FORMS:
+        absent = True
+        spec = base.element
+        if spec is None:
+            return None
+    if not absent:
+        return None
+    kinds = sorted(spec.bson - {"null"})
+    return kinds if kinds and "*" not in kinds else None
+
+
+def _base(spec: Any) -> Any:
+    """The type of the values of ``X | None`` other than ``None``, or ``spec``."""
+    while spec.form == "optional" and spec.inner is not None:
+        spec = spec.inner
+    return spec
+
+
+def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | None) -> DeclaredIndex:
+    from bsonic.expressions import Condition, compile_filter
+
+    _check_index(index, where)
+    keys: list[tuple[str, int | str]] = []
+    fields: list[str] = []
+    partial: dict[str, Any] = {}
+    types: dict[str, Any] = {}
+    for field, kind in index.keys:
+        stored, _ = _stored(cls, field, where)
+        keys.append((stored, kind))
+        fields.append(field)
+        kinds = _types_when_absent(cls, field) if index.unique else None
+        if kinds:
+            # A unique index takes a document without a value for null, once: index those with one.
+            partial[stored] = {"$type": kinds[0] if len(kinds) == 1 else kinds}
+            types[stored] = partial[stored]["$type"]
+    given = index.partial_filter
+    if isinstance(given, Condition):
+        given = _core.decode(_core.encode(compile_filter(given, cls)))  # plain values, as listIndexes returns them
+    if given is not None:
+        _check_partial(given, where)
+    parts: list[dict[str, Any]] = [dict(part) for part in (given, partial, scope) if part]
+    merged: dict[str, Any] | None = None
+    if len(parts) == 1:
+        merged = parts[0]
+    elif parts:
+        merged = {}
+        for part in parts:
+            if merged.keys() & part.keys():
+                merged = {"$and": parts}
+                break
+            merged.update(part)
+    collation = dict(index.collation) if index.collation is not None else None
+    name = index.name or _name(keys, merged, collation)
+    expire = None if index.expire_after is None else int(index.expire_after)
+    return DeclaredIndex(
+        name=name,
+        keys=tuple(keys),
+        fields=tuple(fields),
+        unique=bool(index.unique),
+        expire_after=expire,
+        partial_filter=merged,
+        collation=collation,
+        hidden=bool(index.hidden),
+        declared_by=where,
+        model=cls,
+        types=types,
+        source=index,
+    )
+
+
+def _name(
+    keys: list[tuple[str, int | str]], partial: Mapping[str, Any] | None, collation: Mapping[str, Any] | None
+) -> str:
+    """MongoDB's name of the keys, and 8 hex digits of a hash of the partial filter and collation, if any."""
+    base = "_".join(f"{field}_{kind}" for field, kind in keys)
+    if partial is None and collation is None:
+        return base
+    options = _core.encode({"partialFilterExpression": partial, "collation": collation})
+    return f"{base}_{hashlib.blake2b(options, digest_size=4).hexdigest()}"
+
+
+def _check_partial(filter: Mapping[str, Any], where: str, depth: int = 0) -> None:
+    for key, value in filter.items():
+        if key in ("$and", "$or"):
+            if depth > 0 and key == "$and":
+                raise TypeError(f"{where}: a partial filter takes $and at its top level only")
+            if not isinstance(value, list):
+                raise TypeError(f"{where}: {key} takes a list of filters")
+            for part in value:
+                _check_partial(part, where, depth + 1)
+        elif key.startswith("$"):
+            raise TypeError(f"{where}: partial filters cannot use {key}")
+        elif isinstance(value, Mapping) and any(str(operator).startswith("$") for operator in value):
+            for operator, operand in value.items():
+                if operator not in _PARTIAL_OPERATORS:
+                    raise TypeError(
+                        f"{where}: partial filters take equality, $exists: true, $gt, $gte, $lt, $lte, $type, $in, "
+                        f"$and and $or, not {operator}"
+                    )
+                if operator == "$exists" and operand is not True:
+                    raise TypeError(f"{where}: partial filters take $exists: true only")
+
+
+def _shard_key_index(root: type, key: ShardKey, declared: list[DeclaredIndex]) -> list[DeclaredIndex]:
+    """The index that supports the shard key, unless the id or a declared index does."""
+    where = f"{root.__name__}.shard_key"
+    stored = tuple((_stored(root, field, where)[0], kind) for field, kind in key.keys)
+    if stored == (("_id", 1),):
+        return []
+    for index in declared:
+        if index.partial_filter is None and index.collation is None and index.keys[: len(stored)] == stored:
+            return []
+    fields = tuple(field for field, _ in key.keys)
+    name = _name(list(stored), None, None)
+    return [DeclaredIndex(name=name, keys=stored, fields=fields, declared_by=where, model=root)]
+
+
+def _check_collection(root: type, declared: list[DeclaredIndex]) -> None:
+    names: dict[str, DeclaredIndex] = {}
+    for index in declared:
+        other = names.get(index.name)
+        if other is not None:
+            raise TypeError(
+                f"{index.declared_by}: the index {index.name} is declared twice (also by {other.declared_by}); "
+                "remove one, or give one another name="
+            )
+        names[index.name] = index
+    if len(declared) + 1 > MAX_INDEXES:
+        raise TypeError(
+            f"{root.__name__}: {len(declared)} indexes are declared on its collection; MongoDB allows {MAX_INDEXES} "
+            "with the _id index"
+        )
+    key = shard_key_of(root)
+    if key is None:
+        return
+    shard = [_stored(root, field, f"{root.__name__}.shard_key")[0] for field, _ in key.keys]
+    for index in declared:
+        if not index.unique:
+            continue
+        # A unique index whose fields start with the shard key's (hashed or not) keeps each key on one shard.
+        prefix = [field for field, _ in index.keys[: len(shard)]]
+        if prefix != shard:
+            fields = ", ".join(field for field, _ in key.keys)
+            raise TypeError(
+                f"{index.declared_by}: MongoDB cannot enforce the unique index {index.name} across shards; a unique "
+                f"index must start with the shard key ({fields}). Declare the index with the shard key's fields "
+                "first, or drop unique=True and enforce it elsewhere"
+            )
+
+
+def index_named(cls: type, name: str) -> DeclaredIndex | None:
+    """The declared index of a model's collection with this name, if there is one."""
+    try:
+        indexes = model_indexes(cls)
+    except TypeError:
+        return None
+    return next((index for index in indexes if index.name == name), None)
+
+
+def unique_types(cls: type) -> Mapping[str, Any] | None:
+    """The ``$type`` conditions that equality conditions on a model's unique keys add, by stored path.
+
+    A unique index on a key that a document can lack (an optional field, say) indexes only the
+    documents with a value (its partial filter is on the value's types), and the query planner
+    uses it only for a filter that implies that partial filter:
+    ``{"handle": {"$eq": "ada", "$type": "string"}}`` does, while ``{"handle": {"$eq": "ada"}}``
+    scans the collection. The condition changes no result for documents that fit the model.
+    Built once per class.
+
+    Returns:
+        ``None`` while the collection's indexes cannot be resolved because a class that an
+        annotation of one of its models names is not defined yet: ask again later.
+    """
+    namespace = type.__getattribute__(cls, "__dict__")
+    found = namespace.get("__bsonic_unique_types__")
+    if found is None:
+        found = {}
+        options = namespace.get("__bsonic_options__")
+        if options is not None and options.is_model and not options.abstract:
+            try:
+                indexes = model_indexes(cls)
+            except NameError:
+                return None
+            except TypeError:
+                indexes = ()
+            for index in indexes:
+                if index.unique and index.types and (index.model is None or issubclass(cls, index.model)):
+                    found.update(index.types)
+        type.__setattr__(cls, "__bsonic_unique_types__", found)
+    return found
+
+
+def declared_index(cls: type, index: Index) -> DeclaredIndex | None:
+    """How an :class:`~bsonic.Index` declared on a model (``Place.by_kind_rating``) is created, if it is one."""
+    try:
+        indexes = model_indexes(cls)
+    except TypeError:
+        return None
+    return next((declared for declared in indexes if declared.source is index), None)
+
+
+# ---- comparing with the collections ---------------------------------------------------------
+
+#: The options MongoDB changes in place (``collMod``), which ``ensure_indexes(modify=True)`` applies.
+_MODIFIABLE: Final = frozenset({"expireAfterSeconds", "hidden"})
+
+
+def _same_keys(declared: Sequence[tuple[str, int | str]], existing: Mapping[str, Any]) -> bool:
+    items = list(existing.items())
+    if len(items) != len(declared):
+        return False
+    for (name, kind), (other, value) in zip(declared, items, strict=True):
+        if name != other:
+            return False
+        if isinstance(kind, str) or isinstance(value, (str, bool)):
+            if value != kind:
+                return False
+        elif float(value) != kind:
+            return False
+    return True
+
+
+def _same_document(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
+    if declared is None or existing is None:
+        return declared is None and existing is None
+    return _core.encode(declared) == _core.encode(existing)
+
+
+def _same_collation(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
+    if declared is None or existing is None:
+        return declared is None and (existing is None or existing.get("locale") == "simple")
+    return all(existing.get(key) == value for key, value in declared.items())  # the server adds the defaults
+
+
+def differences(declared: DeclaredIndex, existing: Mapping[str, Any]) -> list[str]:
+    """What differs between a declared index and one that exists: ``"key"`` and option names."""
+    found: list[str] = []
+    if not _same_keys(declared.keys, existing.get("key") or {}):
+        found.append("key")
+    if declared.unique != bool(existing.get("unique", False)):
+        found.append("unique")
+    expire = existing.get("expireAfterSeconds")
+    if (declared.expire_after is None) != (expire is None) or (
+        expire is not None and float(expire) != float(declared.expire_after or 0)
+    ):
+        found.append("expireAfterSeconds")
+    if not _same_document(declared.partial_filter, existing.get("partialFilterExpression")):
+        found.append("partialFilterExpression")
+    if not _same_collation(declared.collation, existing.get("collation")):
+        found.append("collation")
+    if declared.hidden != bool(existing.get("hidden", False)):
+        found.append("hidden")
+    if existing.get("sparse"):
+        found.append("sparse")
+    return found
+
+
+@dataclass(slots=True)
+class _CollectionPlan:
+    collection: Collection
+    create: list[DeclaredIndex]
+    modify: list[tuple[DeclaredIndex, list[str]]]
+    adopted: list[IndexEntry]
+    unchanged: list[IndexEntry]
+    undeclared: list[IndexEntry]
+
+
+def _entry(collection: Collection, name: str, keys: Any) -> IndexEntry:
+    return IndexEntry(collection.full_name, name, dict(keys))
+
+
+async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> list[_CollectionPlan]:
+    """What ``ensure_indexes`` does for each collection of ``models``.
+
+    Raises:
+        IndexConflictError: An index exists with other keys or options than declared, before
+            anything is changed.
+    """
+    from bsonic.errors import IndexConflictError
+
+    seen: set[str] = set()
+    plans: list[_CollectionPlan] = []
+    for model in models:
+        collection = client.model(model).collection
+        if collection.full_name in seen:
+            continue
+        seen.add(collection.full_name)
+        declared = model_indexes(model)
+        existing = {index["name"]: index for index in await collection.list_indexes()}
+        plan = _CollectionPlan(collection, [], [], [], [], [])
+        claimed: set[str] = {"_id_"}
+        for index in declared:
+            found = existing.get(index.name)
+            if found is not None:
+                claimed.add(index.name)
+                differ = differences(index, found)
+                if not differ:
+                    plan.unchanged.append(_entry(collection, index.name, index.keys))
+                    continue
+                fixed = [option for option in differ if option not in _MODIFIABLE]
+                if fixed or not modify:
+                    how = (
+                        "declare it under another name, build it, then drop the old one"
+                        if fixed
+                        else "ensure_indexes(modify=True) changes it in place"
+                    )
+                    raise IndexConflictError(
+                        f"{collection.full_name}: the index {index.name} ({index.declared_by}) exists with other "
+                        f"{', '.join(differ)}; {how}",
+                        collection=collection.full_name,
+                        index=index.name,
+                    )
+                plan.modify.append((index, differ))
+                continue
+            names = {item.name for item in declared}
+            same = next(
+                (
+                    name
+                    for name, other in existing.items()
+                    if name not in claimed and name not in names and not differences(index, other)
+                ),
+                None,
+            )
+            if same is not None:
+                claimed.add(same)
+                plan.adopted.append(_entry(collection, same, index.keys))
+            else:
+                plan.create.append(index)
+        for name, other in existing.items():
+            if name not in claimed:
+                plan.undeclared.append(_entry(collection, name, other.get("key") or {}))
+        plans.append(plan)
+    return plans
+
+
+def _report(plans: Sequence[_CollectionPlan]) -> IndexReport:
+    return IndexReport(
+        created=tuple(_entry(plan.collection, index.name, index.keys) for plan in plans for index in plan.create),
+        adopted=tuple(entry for plan in plans for entry in plan.adopted),
+        modified=tuple(_entry(plan.collection, index.name, index.keys) for plan in plans for index, _ in plan.modify),
+        unchanged=tuple(entry for plan in plans for entry in plan.unchanged),
+        undeclared=tuple(entry for plan in plans for entry in plan.undeclared),
+    )
+
+
+async def plan_indexes(client: Client, models: Sequence[type]) -> IndexReport:
+    """What :func:`ensure_indexes` would do, without changing anything."""
+    return _report(await _plans(client, models, modify=True))
+
+
+async def ensure_indexes(client: Client, models: Sequence[type], *, modify: bool = False) -> IndexReport:
+    """Creates the indexes that ``models`` declare and their collections lack (it drops nothing).
+
+    Raises:
+        IndexConflictError: An index exists with other keys or options than declared (before
+            anything is changed), or MongoDB refuses one beside an existing index.
+    """
+    from bsonic.errors import CommandError, IndexConflictError
+
+    plans = await _plans(client, models, modify=modify)
+    for plan in plans:
+        collection = plan.collection
+        if plan.create:
+            try:
+                await collection.create_indexes([index.to_index() for index in plan.create])
+            except CommandError as error:
+                if error.code not in (85, 86):  # IndexOptionsConflict, IndexKeySpecsConflict
+                    raise
+                conflict = IndexConflictError(
+                    f"{collection.full_name}: MongoDB refused an index beside one that exists: {error.message}",
+                    collection=collection.full_name,
+                )
+                conflict.code, conflict.code_name, conflict.labels = error.code, error.code_name, error.labels
+                raise conflict from error
+        for index, differ in plan.modify:
+            change: dict[str, Any] = {"name": index.name}
+            if "expireAfterSeconds" in differ:
+                change["expireAfterSeconds"] = index.expire_after
+            if "hidden" in differ:
+                change["hidden"] = index.hidden
+            await collection.database.command({"collMod": collection.name, "index": change})
+    return _report(plans)

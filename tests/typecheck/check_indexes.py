@@ -1,0 +1,92 @@
+"""What type checkers infer for indexes, shard keys and unique errors (``scripts/check_typing.py``)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timedelta
+from typing import Any, Literal, assert_type
+
+import bsonic
+from bsonic import Attr, IndexEntry, IndexReport, Query, field
+
+
+class Member(bsonic.Model, collection="members"):
+    email: Attr[str] = field(unique=True)
+    org_id: Attr[bsonic.ObjectId]
+    number: Attr[int]
+    handle: Attr[str | None] = field(default=None, unique=True)
+    joined: Attr[datetime] = bsonic.created_at()
+    expires_at: Attr[datetime | None] = bsonic.ttl(default=None)
+
+    # Class attributes, not fields: no annotation, and the constructor does not take them.
+    number_per_org = bsonic.Index("org_id", "number", unique=True)
+    newest_first = bsonic.Index("org_id", bsonic.desc("joined"))
+    numbered = bsonic.Index("number", partial_filter=bsonic.F("number") > 0, name="numbered")
+    forget = bsonic.Index("joined", expire_after=timedelta(days=365), collation={"locale": "en"})
+
+
+class Order(bsonic.Model, collection="orders"):
+    customer_id: Attr[bsonic.ObjectId]
+    total: Attr[int] = field(default=0)
+
+    shard_key = bsonic.ShardKey("customer_id", "id")
+
+
+def declarations() -> None:
+    assert_type(bsonic.desc("joined"), tuple[str, Literal[-1]])
+    assert_type(bsonic.hashed("id"), tuple[str, Literal["hashed"]])
+    assert_type(Member.number_per_org, bsonic.Index)
+    assert_type(Order.shard_key, bsonic.ShardKey)
+    assert_type(Member.number_per_org.keys, tuple[tuple[str, int | str], ...])
+    Member(email="a@example.com", org_id=bsonic.ObjectId(), number=1)
+    bsonic.Index({"org_id": 1, "number": -1})
+    bsonic.Index([("org_id", 1), ("number", -1)])
+    bsonic.ShardKey(bsonic.hashed("customer_id"))
+
+    bsonic.ShardKey(bsonic.desc("customer_id"))  # type: ignore[arg-type]
+    bsonic.Index("email", unique="yes")  # type: ignore[arg-type]
+    bsonic.Index("email", expire_after="1d")  # type: ignore[arg-type]
+    Member(email="a@example.com", org_id=bsonic.ObjectId(), number=1, number_per_org=None)  # type: ignore[call-arg]
+
+
+async def deployment(client: bsonic.Client) -> None:
+    report = await client.ensure_indexes(Member, Order)
+    assert_type(report, IndexReport)
+    assert_type(report.created, tuple[IndexEntry, ...])
+    entry = report.created[0]
+    assert_type(entry.name, str)
+    assert_type(entry.collection, str)
+    assert_type(entry.keys, Mapping[str, int | str])
+    assert_type(await client.ensure_indexes(Member, modify=True), IndexReport)
+    assert_type(await client.plan_indexes(Member), IndexReport)
+    assert_type(await client.shard_collection(Order), None)
+
+    await client.ensure_indexes(3)  # type: ignore[arg-type]
+    await client.ensure_indexes(Member, modify="yes")  # type: ignore[arg-type]
+
+
+async def repositories(client: bsonic.Client, order_id: bsonic.ObjectId, customer: bsonic.ObjectId) -> None:
+    members = client.model(Member)
+    created = await members.get_or_create(Member.email == "a@example.com", org_id=customer, number=1)
+    assert_type(created, tuple[Member, bool])
+    assert_type(members.find().hint(Member.number_per_org), Query[Member])
+    orders = client.model(Order)
+    assert_type(await orders.get(order_id, customer_id=customer), Order | None)
+    assert_type(await orders.get_or_raise(order_id, customer_id=customer), Order)
+    assert_type(await orders.exists(order_id, customer_id=customer), bool)
+    assert_type(await Order.get(client, order_id, customer_id=customer), Order | None)
+    assert_type(await orders.update(order_id, Order.total.increment(), customer_id=customer), Order)
+    assert_type(await orders.delete(order_id, customer_id=customer), Order | None)
+
+    await members.get_or_create("email")  # type: ignore[arg-type]
+    members.find().hint(3)  # type: ignore[arg-type]
+
+
+def errors(error: bsonic.UniqueConstraintError, conflict: bsonic.IndexConflictError) -> None:
+    assert_type(error.fields, tuple[str, ...])
+    assert_type(error.field, str | None)
+    assert_type(error.index, str | None)
+    assert_type(error.value, Any)
+    assert_type(error.model, type | None)
+    assert_type(conflict.index, str | None)
+    assert_type(conflict.collection, str | None)

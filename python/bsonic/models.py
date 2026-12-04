@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import copy as _copy
+import difflib
 import re
 import sys
 import types
@@ -34,6 +35,7 @@ from bsonic._schema import (
 from bsonic.attributes import MISSING, FieldInfo, created_at, field, id_field, ttl, updated_at, version
 from bsonic.errors import DocumentDecodeError, FieldError, FieldNotLoadedError
 from bsonic.expressions import Attr, Path, _unwrap
+from bsonic.indexes import ShardKey, check_declarations, model_indexes
 from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
@@ -302,6 +304,35 @@ def _check_name(value: object, what: str, where: str) -> str:
     return value
 
 
+def _refuse_indexes_of_embedded(name: str, infos: Mapping[str, Declared]) -> None:
+    """Refuses index options on the fields of an embedded document class, which declares no indexes.
+
+    An abstract document class may declare them: a model that inherits its fields indexes them.
+    """
+    for attr, declared in infos.items():
+        info = declared.info
+        if not (info.unique or info.index or info.role == "ttl"):
+            continue
+        if info.role == "ttl":
+            option, keywords = "bsonic.ttl()", ", expire_after=0"
+        elif info.unique:
+            option, keywords = "field(unique=True)", ", unique=True"
+        else:
+            option, keywords = "field(index=True)", ""
+        index = f'bsonic.Index("<field>.{attr}"{keywords})'
+        owner = declared.owner
+        if owner is None:
+            raise TypeError(
+                f"{name}.{attr}: {option} declares an index, and {name} is an embedded document: declare {index} on "
+                f"the models that embed {name}"
+            )
+        raise TypeError(
+            f"{name}.{attr}: {option}, which {name} inherits from {owner.__name__}, declares an index, and {name} is "
+            f"an embedded document: redeclare {attr} in {name} without it, and declare {index} on the models that "
+            f"embed {name}"
+        )
+
+
 class ModelMeta(type):
     """The metaclass of models and embedded documents.
 
@@ -415,6 +446,8 @@ class ModelMeta(type):
             declared = Declared(info, None)
             infos[attr] = declared
             own.append(declared)
+        if not is_model and not abstract:
+            _refuse_indexes_of_embedded(where, infos)
         for attr, value in namespace.items():
             if isinstance(value, FieldInfo):
                 raise TypeError(f"{where}.{attr}: a field needs an annotation ({attr}: Attr[...] = field(...))")
@@ -482,10 +515,28 @@ class ModelMeta(type):
             for attr, path in paths_of_class.items():
                 if attr not in slotted:
                     type.__setattr__(cls, attr, path)
+        check_declarations(cls, namespace, is_model=is_model, declares_collection=collection is not None)
+        for value in namespace.values():
+            if isinstance(value, ShardKey):
+                # MongoDB moves a document whose shard key changes between shards: the fields stay.
+                for key, _ in value.keys:
+                    top = key.split(".", 1)[0]
+                    declared_field = infos.get(top)
+                    if declared_field is None:
+                        close = difflib.get_close_matches(top, list(infos), n=1)
+                        hint = f"; did you mean {close[0]!r}?" if close else ""
+                        raise TypeError(f"{where}: the shard key names {key!r}, which is not a field{hint}")
+                    if not declared_field.info.immutable:
+                        # A copy: a base's field stays as it is for its other subclasses.
+                        info = _copy.copy(declared_field.info)
+                        info.immutable = True
+                        infos[top] = Declared(info, declared_field.owner)
         if not library:
             # An annotation that names a class defined later: the schema is built on first use.
             with contextlib.suppress(NameError):
                 schema_of(cls)
+                if is_model and not abstract:
+                    model_indexes(cls)  # refuses indexes that MongoDB would, now rather than at ensure_indexes()
         return cls  # pyrefly: ignore[bad-return]
 
 
@@ -531,9 +582,7 @@ def _run_validators(instance: Any, schema: Schema) -> None:
 
 
 # Type checkers recognize `dataclass_transform` only when it decorates the class itself.
-@dataclass_transform(
-    kw_only_default=True, field_specifiers=(field, id_field, created_at, updated_at, version, ttl, FieldInfo)
-)
+@dataclass_transform(kw_only_default=True, field_specifiers=(field, id_field, created_at, updated_at, version, ttl))
 class Document(metaclass=ModelMeta, abstract=True):
     """An embedded document: fields like a model's, stored inside another document.
 
@@ -1037,15 +1086,18 @@ class Model(Document, abstract=True):
         create = _CreateMethod()
 
     @classmethod
-    async def get(cls, client: Client, id: Any, /) -> Self | None:
+    async def get(cls, client: Client, id: Any, /, **shard_key: Any) -> Self | None:
         """The document with this id, or ``None`` (``client.model(Model).get(id)``).
 
-        The instance returned is bound to ``client.model(Model)``.
+        The instance returned is bound to ``client.model(Model)``. A sharded model takes the
+        values of its shard key fields as keywords, so that the read goes to one shard
+        (``Order.get(client, order_id, customer_id=...)``).
 
         Raises:
-            TypeError: ``client`` is not a ``bsonic.Client``.
+            TypeError: ``client`` is not a ``bsonic.Client``, or a keyword is not a field of the
+                shard key.
         """
-        return await _model_on(cls, client, "get").get(id)
+        return await _model_on(cls, client, "get").get(id, **shard_key)
 
     @classmethod
     def find(cls, client: Client, /, *conditions: Condition | bool) -> Query[Self]:
