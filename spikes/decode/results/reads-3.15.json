@@ -1,0 +1,14 @@
+{
+ "machine": {
+  "python": "3.15.0",
+  "platform": "Linux-6.18.35-aarch64-with-glibc2.41",
+  "machine": "aarch64",
+  "cpus": "4"
+ },
+ "reads": {
+  "dataclass, values in the instance dict": 0.0026845839997804433,
+  "slots dataclass": 0.0010653750002802553,
+  "pydantic model": 0.004300833000343118,
+  "a Python data descriptor per field": 0.010750937499778956
+ }
+}
