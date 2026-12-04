@@ -418,7 +418,8 @@ class QueryCursor[M: _Persistence]:
     """The instances of a query, read batch by batch with the next batch in flight.
 
     ``async for`` over a :class:`Query` uses one; ``async with query.cursor()`` closes its server
-    cursor when the block ends. A cancelled read closes it too, and drops the batch read ahead.
+    cursor when the block ends. A cancelled read (a timeout around it) loses nothing: the cursor
+    stays open, and the next read goes on with the batch that was on its way.
     """
 
     __slots__ = ("_ahead", "_buffer", "_closed", "_query", "_raw")
@@ -446,23 +447,19 @@ class QueryCursor[M: _Persistence]:
     async def _next_batch(self) -> RawBatch | None:
         if self._closed:
             return None
-        try:
-            raw = self._raw
-            if raw is None:
-                raw = self._raw = self._query._raw_cursor()
-            # A session runs one operation at a time: a batch read ahead would hold it while the
-            # caller reads or writes in it, so a session's queries read each batch when it is needed.
-            depth = self._query._prefetch if self._query._repository.session is None else 0
-            if depth:
-                ahead = self._ahead
-                if ahead is None:
-                    ahead = self._ahead = _ReadAhead(raw, depth)
-                batch = await ahead.next()
-            else:
-                batch = await anext(raw, None)
-        except asyncio.CancelledError:
-            await self.close()
-            raise
+        raw = self._raw
+        if raw is None:
+            raw = self._raw = self._query._raw_cursor()
+        # A session runs one operation at a time: a batch read ahead would hold it while the
+        # caller reads or writes in it, so a session's queries read each batch when it is needed.
+        depth = self._query._prefetch if self._query._repository.session is None else 0
+        if depth:
+            ahead = self._ahead
+            if ahead is None:
+                ahead = self._ahead = _ReadAhead(raw, depth)
+            batch = await ahead.next()
+        else:
+            batch = await anext(raw, None)
         if batch is None:
             await self.close()
         return batch

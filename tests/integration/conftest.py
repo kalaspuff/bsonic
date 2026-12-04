@@ -8,14 +8,16 @@ and those that need what it does not implement are marked ``server``.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import os
 import re
 import sys
 import tempfile
+import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -155,6 +157,20 @@ async def models(connect: Connect, app_name: str, database: bsonic.Database) -> 
     """A client whose default database is the test's ``database``: the models' collections are there."""
     async with connect(app_name=app_name, default_database=database.name) as client:
         yield client
+
+
+async def cancel_once_answered(read: Awaitable[Any]) -> None:
+    """Cancels ``read`` after its answer came, before the event loop handed it over.
+
+    The loop is blocked while the server answers, so the cancellation, not the answer, reaches the
+    read first: what a timeout around a read does when the answer is on its way.
+    """
+    task = asyncio.ensure_future(read)
+    await asyncio.sleep(0)  # the read sends its request
+    time.sleep(0.3)  # noqa: ASYNC251 - blocks the loop on purpose while the answer comes
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
 
 
 class FailPoints:

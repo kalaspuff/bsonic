@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -15,6 +16,7 @@ from pydantic import BaseModel
 
 import bsonic
 from bsonic import Attr, F, ObjectId, field
+from tests.integration.conftest import cancel_once_answered
 
 
 class Address(bsonic.Document):
@@ -228,6 +230,26 @@ async def test_cursors_read_batches_with_the_next_in_flight(models: bsonic.Clien
         async for _ in cursor:
             break
     assert [card.name async for card in ordered.limit(3)] == ["User 000", "User 001", "User 002"]
+
+
+async def test_a_cancelled_read_leaves_the_cursor_open_and_loses_nothing(models: bsonic.Client) -> None:
+    users = models.model(User)
+    await users.collection.insert_many({"name": f"User {number:03}", "age": number} for number in range(30))
+    everyone = [f"User {number:03}" for number in range(30)]
+    ordered = User.aggregate(models).sort(User.age).project(Card).batch_size(4)
+    for prefetch in (0, 1):
+        waiting = ordered.prefetch(prefetch).cursor()
+        task = asyncio.create_task(anext(waiting))
+        await asyncio.sleep(0)  # the read waits for its first batch
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not waiting._closed
+        assert [card.name async for card in waiting] == everyone
+        reading = ordered.prefetch(prefetch).cursor()
+        first = [await anext(reading) for _ in range(4)]
+        await cancel_once_answered(anext(reading))
+        assert [card.name for card in first] + [card.name async for card in reading] == everyone
 
 
 async def test_projections_send_constants_as_literals(models: bsonic.Client) -> None:
