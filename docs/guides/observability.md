@@ -126,9 +126,7 @@ around its attempts. A change stream's opening is an `aggregate` span; its batch
 changes, are traced only inside a span of the application, so that a stream does not start a trace
 every second.
 
-Model operations name their model in `bsonic.model`. The model layer wraps an operation that
-sends several commands in `client._model_span(Model, "save")`, an `INTERNAL` span named
-`Model.save` that is the parent of their spans.
+The commands of a repository name their model in `bsonic.model`.
 
 ### Metrics
 
