@@ -21,15 +21,23 @@
 // Errors of the server are answers, compared like documents: no need to box them.
 #![allow(clippy::result_large_err)]
 
+mod expressions;
 mod filters;
 mod finds;
 mod generated;
 mod harness;
+mod projections;
 mod updates;
 
 fn main() {
     harness::main(
-        &[("filter", filters::cases), ("find", finds::cases), ("update", updates::cases)],
+        &[
+            ("filter", filters::cases),
+            ("find", finds::cases),
+            ("projection", projections::cases),
+            ("expression", expressions::cases),
+            ("update", updates::cases),
+        ],
         &[("generated-filter", generated::filters), ("generated-update", generated::updates)],
     );
 }

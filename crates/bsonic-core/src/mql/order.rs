@@ -310,6 +310,7 @@ fn same_array(a: Arr<'_>, b: Arr<'_>) -> bool {
     match (a, b) {
         (Arr::Owned(a), Arr::Owned(b)) => std::ptr::eq(a, b),
         (Arr::Raw(a), Arr::Raw(b)) => std::ptr::eq(a, b),
+        (Arr::Vals(a), Arr::Vals(b)) => std::ptr::eq(a, b),
         _ => false,
     }
 }

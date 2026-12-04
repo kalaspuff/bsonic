@@ -120,16 +120,22 @@ hands over one event at a time ([ADR 0011](adr/0011-change-streams.md)). An in-m
 
 `bsonic_core::mql` evaluates MongoDB's query language over BSON documents, owned (`Document`)
 or raw (`RawDocument`), without I/O: filters (`filter`), update operators, replacements and
-upserts (`update`), and the sorts, skips and limits of finds (`find`, `order`). The in-memory
-backend is built on it ([ADR 0008](adr/0008-query-engine-differential-tests.md)).
+upserts (`update`), the sorts, skips and limits of finds (`find`, `order`), projections
+(`projection`), and aggregation expressions (`expression`) with their accumulators
+(`accumulator`). The in-memory backend is built on it
+([ADR 0008](adr/0008-query-engine-differential-tests.md)).
 
 * It answers as the MongoDB release it follows (`mql::Version`, 7.0 or 8.0), errors included:
   the server's code and message (`mql::Error::Server`).
 * What it does not implement it refuses with `mql::Error::NotImplemented`, naming the operator.
 * Values compare in the server's order of types (`compare`), with the server's numeric
-  comparisons (`decimal`) and through a `Collator`. Where the server's algorithms show in its
-  answers (the order of equal sort keys, the modified count of an update), the engine runs the
-  same algorithms (`sort`).
+  comparisons and decimal arithmetic (`decimal`) and through a `Collator`. Where the server's
+  algorithms show in its answers (the order of equal sort keys, the modified count of an
+  update), the engine runs the same algorithms (`sort`), and it optimizes expressions before
+  they run as the server does, so that errors in their constant parts are errors of the request.
+* Documents a projection or a stage changed keep the places of the fields it removed
+  (`document`), as the server's documents do until they are written out: a later stage that
+  sets such a field puts it back in its place.
 * Differential tests (`tests/mql_differential`) hold it to real 7.0 and 8.0 servers, and
   [docs/parity](parity/README.md) records their answers.
 

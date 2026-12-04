@@ -130,9 +130,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ([Reading and writing models](docs/guides/repositories.md),
   [ADR 0014](docs/adr/0014-repositories.md)).
 - An in-memory query engine in the Rust core (`bsonic_core::mql`), for the in-memory backend to
-  come: filters, update operators, replacements and upserts, and the sorts, skips and limits of
-  finds, answering as MongoDB 7.0 or 8.0 does (errors included) and refusing what it does not
-  implement. Differential tests hold it to real servers of both releases
+  come: filters, update operators, replacements and upserts, the sorts, skips and limits of
+  finds, and find projections with the aggregation expressions they compute, answering as
+  MongoDB 7.0 or 8.0 does (errors included) and refusing what it does not implement.
+  Differential tests hold it to real servers of both releases
   ([docs/parity](docs/parity/README.md)).
 
 ## [0.1.0] - Unreleased

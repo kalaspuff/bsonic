@@ -5,7 +5,7 @@ use super::Version;
 use super::error::{Error, Result, codes};
 
 /// The most parts a field path may have (`BSONDepth::getMaxAllowableDepth`).
-const MAX_PARTS: usize = 200;
+pub(crate) const MAX_PARTS: usize = 200;
 
 /// `$`-prefixed names that field paths may still use: the fields of a DBRef.
 const ALLOWED_DOLLAR_NAMES: [&str; 4] = ["$id", "$ref", "$db", "$sortKey"];
@@ -39,7 +39,10 @@ pub fn validate_name(name: &str, version: Version) -> Result<()> {
     } else if name.contains('\0') {
         (16411, "FieldPath field names may not contain '\\0'.".to_owned())
     } else if name.contains('.') {
-        (16412, "FieldPath field names may not contain '.'.".to_owned())
+        match version {
+            Version::V7_0 => (16412, "FieldPath field names may not contain '.'.".to_owned()),
+            Version::V8_0 => (16412, format!("FieldPath field names may not contain '.', given '{name}'.")),
+        }
     } else {
         return Ok(());
     };

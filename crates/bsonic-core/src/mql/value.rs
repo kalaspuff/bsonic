@@ -6,6 +6,8 @@ use bson::raw::{RawArray, RawBsonRef, RawDocument};
 use bson::spec::ElementType;
 use bson::{Bson, Decimal128, Document, Timestamp};
 
+use super::document::{Fields, Val};
+
 /// A borrowed BSON value.
 #[derive(Clone, Copy, Debug)]
 pub enum Value<'a> {
@@ -84,6 +86,8 @@ pub enum Doc<'a> {
     Owned(&'a Document),
     /// A raw document.
     Raw(&'a RawDocument),
+    /// A document an aggregation stage changed (its removed fields are not read).
+    Fields(&'a Fields),
 }
 
 /// A borrowed array.
@@ -94,6 +98,8 @@ pub enum Arr<'a> {
     Owned(&'a Vec<Bson>),
     /// A raw array.
     Raw(&'a RawArray),
+    /// An array of an aggregation stage's values (the `Vec`, as for owned arrays).
+    Vals(&'a Vec<Val>),
 }
 
 impl<'a> From<&'a Bson> for Value<'a> {
@@ -296,6 +302,7 @@ impl<'a> Doc<'a> {
                 .find(|element| element.key().as_str() == key)
                 .and_then(|element| element.value().ok())
                 .map(Value::from),
+            Doc::Fields(fields) => fields.get(key).map(Value::from),
         }
     }
 
@@ -304,6 +311,7 @@ impl<'a> Doc<'a> {
         match self {
             Doc::Owned(document) => DocIter::Owned(document.iter()),
             Doc::Raw(document) => DocIter::Raw(document.iter_elements()),
+            Doc::Fields(fields) => DocIter::Fields(fields.entries().iter()),
         }
     }
 
@@ -312,6 +320,7 @@ impl<'a> Doc<'a> {
         match self {
             Doc::Owned(document) => document.is_empty(),
             Doc::Raw(document) => document.is_empty(),
+            Doc::Fields(fields) => fields.is_empty(),
         }
     }
 
@@ -320,6 +329,7 @@ impl<'a> Doc<'a> {
         match self {
             Doc::Owned(document) => document.len(),
             Doc::Raw(_) => self.iter().count(),
+            Doc::Fields(fields) => fields.len(),
         }
     }
 
@@ -333,6 +343,7 @@ impl<'a> Doc<'a> {
         match self {
             Doc::Owned(document) => document.clone(),
             Doc::Raw(_) => self.iter().map(|(key, value)| (key.to_owned(), value.to_bson())).collect(),
+            Doc::Fields(fields) => fields.to_document(),
         }
     }
 }
@@ -343,6 +354,8 @@ pub enum DocIter<'a> {
     Owned(bson::document::Iter<'a>),
     /// Of a raw document.
     Raw(bson::raw::RawIter<'a>),
+    /// Of a document a stage changed.
+    Fields(std::slice::Iter<'a, (String, Option<Val>)>),
 }
 
 impl<'a> Iterator for DocIter<'a> {
@@ -357,6 +370,9 @@ impl<'a> Iterator for DocIter<'a> {
                 // they are written.
                 Err(_) => None,
             },
+            DocIter::Fields(iter) => {
+                iter.find_map(|(key, value)| value.as_ref().map(|value| (key.as_str(), Value::from(value))))
+            }
         }
     }
 }
@@ -367,6 +383,7 @@ impl<'a> Arr<'a> {
         match self {
             Arr::Owned(array) => ArrIter::Owned(array.iter()),
             Arr::Raw(array) => ArrIter::Raw(array.into_iter()),
+            Arr::Vals(items) => ArrIter::Vals(items.iter()),
         }
     }
 
@@ -375,6 +392,7 @@ impl<'a> Arr<'a> {
         match self {
             Arr::Owned(array) => array.get(index).map(Value::from),
             Arr::Raw(array) => array.get(index).ok().flatten().map(Value::from),
+            Arr::Vals(items) => items.get(index).map(Value::from),
         }
     }
 
@@ -383,6 +401,7 @@ impl<'a> Arr<'a> {
         match self {
             Arr::Owned(array) => array.len(),
             Arr::Raw(_) => self.iter().count(),
+            Arr::Vals(items) => items.len(),
         }
     }
 
@@ -391,6 +410,7 @@ impl<'a> Arr<'a> {
         match self {
             Arr::Owned(array) => array.is_empty(),
             Arr::Raw(array) => array.is_empty(),
+            Arr::Vals(items) => items.is_empty(),
         }
     }
 }
@@ -401,6 +421,8 @@ pub enum ArrIter<'a> {
     Owned(std::slice::Iter<'a, Bson>),
     /// Of a raw array.
     Raw(bson::raw::RawArrayIter<'a>),
+    /// Of an array of a stage's values.
+    Vals(std::slice::Iter<'a, Val>),
 }
 
 impl<'a> Iterator for ArrIter<'a> {
@@ -413,6 +435,7 @@ impl<'a> Iterator for ArrIter<'a> {
                 Ok(value) => Some(Value::from(value)),
                 Err(_) => None,
             },
+            ArrIter::Vals(iter) => iter.next().map(Value::from),
         }
     }
 }
