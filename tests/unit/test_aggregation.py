@@ -274,12 +274,21 @@ def test_names_never_become_operators_or_paths(client: bsonic.Client, name: str)
         users.group(bsonic.path(User, name, allow=(User.email, User.age)))
 
 
-def test_accumulators_take_paths_not_values(client: bsonic.Client) -> None:
-    users = client.model(User).aggregate()
-    for accumulator in (bsonic.sum, bsonic.avg, bsonic.min, bsonic.max, bsonic.push, bsonic.add_to_set):
+def test_accumulators_take_paths_not_values() -> None:
+    accumulators = (
+        bsonic.sum,
+        bsonic.avg,
+        bsonic.min,
+        bsonic.max,
+        bsonic.first,
+        bsonic.last,
+        bsonic.push,
+        bsonic.add_to_set,
+    )
+    for accumulator in accumulators:
         for value in ("$email", {"$function": {"body": "x"}}):
             with pytest.raises(TypeError, match="takes a path"):
-                users.group(None, found=accumulator(value))  # type: ignore[arg-type]
+                accumulator(value)  # type: ignore[arg-type]
 
 
 def test_let_takes_the_names_mongodb_takes(client: bsonic.Client) -> None:
