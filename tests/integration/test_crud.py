@@ -60,6 +60,11 @@ async def test_find_one_with_sort_skip_and_projection(collection: bsonic.Collect
     named = await collection.find_one({"n": 1}, projection=["name"])
     assert named is not None
     assert set(named) == {"_id", "name"}
+    # No fields listed: only `_id` (not the whole documents, as an empty mapping would mean).
+    assert [set(document) for document in await collection.find({"n": {"$lt": 2}}, projection=[]).to_list()] == [
+        {"_id"},
+        {"_id"},
+    ]
 
 
 async def test_update_one_and_update_many(collection: bsonic.Collection) -> None:

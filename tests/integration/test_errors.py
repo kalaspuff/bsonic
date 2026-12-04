@@ -6,6 +6,8 @@ conftest.py), limited to the test client's ``appName``.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 import bsonic
@@ -95,6 +97,35 @@ async def test_errors_of_cursors_name_get_more(collection: bsonic.Collection, fa
         with pytest.raises(bsonic.CommandError) as caught:
             await cursor.to_list()
     assert caught.value.operation == "get_more"
+
+
+async def test_a_cursor_whose_query_failed_runs_it_again(
+    collection: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    await collection.insert_many([{"n": n} for n in range(5)])
+    cursor = collection.find({}, sort={"n": 1}, batch_size=2)
+    raw = collection.find_raw_batches({}, sort={"n": 1}, batch_size=2)
+    async with fail_points.fail(["find"], times=2, errorCode=2):
+        with pytest.raises(bsonic.CommandError):
+            await cursor.to_list()
+        with pytest.raises(bsonic.CommandError):
+            await raw.to_list()
+    assert cursor.alive
+    assert raw.alive
+    # Nothing was read: the next read runs the query again.
+    assert [document["n"] for document in await cursor.to_list()] == [0, 1, 2, 3, 4]
+    assert [len(batch) for batch in await raw.to_list()] == [2, 2, 1]
+
+
+async def test_a_cursor_whose_first_read_was_cancelled_runs_the_query_again(
+    collection: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    await collection.insert_many([{"n": n} for n in range(3)])
+    cursor = collection.find({}, sort={"n": 1})
+    async with fail_points.fail(["find"], blockConnection=True, blockTimeMS=300):
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(cursor.to_list(), timeout=0.05)
+    assert [document["n"] for document in await cursor.to_list()] == [0, 1, 2]
 
 
 async def test_values_bson_cannot_store_are_refused_before_sending(collection: bsonic.Collection) -> None:

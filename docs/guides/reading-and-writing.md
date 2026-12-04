@@ -54,7 +54,8 @@ async for batch in events.find_raw_batches({"day": {"$eq": day}}, batch_size=10_
 ```
 
 `sort` takes a mapping (`{"age": -1, "name": 1}`) or `(field, direction)` pairs, in order of
-priority; `projection` a mapping (`{"_id": 0, "name": 1}`) or the names of the fields to include.
+priority; `projection` a mapping (`{"_id": 0, "name": 1}`) or the names of the fields to include
+(`_id` comes too, and alone for an empty list).
 `hint`, `collation`, `max_time`, `allow_disk_use` and `comment` are MongoDB's options of the same
 names: see the [configuration reference](../reference/configuration.md#collectionfind).
 

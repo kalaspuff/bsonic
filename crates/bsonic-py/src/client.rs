@@ -306,7 +306,14 @@ impl PyCoreClient {
     }
 
     /// Closes the client (awaitable): calls in progress are interrupted, connections closed.
+    ///
+    /// In a child forked after the client was created, it only resolves: the connections and
+    /// the tasks that serve them belong to the parent, whose runtime has no threads in the child,
+    /// so waiting for those tasks would never end.
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if std::process::id() != self.pid {
+            return future_into_py(py, async { Deferred::new(|py| Ok(py.None())) });
+        }
         let client = self.client.clone();
         future_into_py(py, async move {
             client.shutdown().await;

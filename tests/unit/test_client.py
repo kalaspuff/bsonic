@@ -29,6 +29,45 @@ def test_repr_hides_the_password() -> None:
     assert repr(client) == "<bsonic.Client mongodb://ada:***@db.example.com:27017/app?authSource=admin>"
 
 
+def test_repr_hides_secret_options() -> None:
+    secrets = "tlsCertificateKeyFilePassword=s3cret&authMechanismProperties=AWS_SESSION_TOKEN:t0ken"
+    client = bsonic.Client(f"{UNREACHABLE}?tls=false&{secrets}&proxyPassword=pr0xy")
+    assert repr(client) == (
+        "<bsonic.Client mongodb://127.0.0.1:1/?tls=false&tlsCertificateKeyFilePassword=***"
+        "&authMechanismProperties=***&proxyPassword=***>"
+    )
+
+
+async def test_events_hide_secret_options() -> None:
+    client = bsonic.Client(f"{UNREACHABLE}?authMechanismProperties=SERVICE_NAME:s3cret")
+    connected: list[bsonic.Event] = []
+    client.on("client.connected", connected.append)
+    await client.connect()
+    await client.close()
+    assert connected[0].fields["uri"] == "mongodb://127.0.0.1:1/?authMechanismProperties=***"
+
+
+async def test_closing_while_connecting_leaves_no_connection_pool() -> None:
+    client = bsonic.Client(UNREACHABLE)
+    kinds: list[EventKind] = []
+    client.on("client.*", lambda event: kinds.append(event.kind))
+    connecting = asyncio.ensure_future(client.connect())
+    await asyncio.sleep(0)  # connect() now waits for the native client
+    await client.close()
+    with pytest.raises(bsonic.ShutdownError, match="closed"):
+        await connecting
+    assert client._core_client is None
+    assert kinds == [EventKind.CLIENT_CLOSED]
+
+
+def test_disabled_kinds_are_a_tuple_not_a_string() -> None:
+    with pytest.raises(TypeError, match=r"write \('pool\.\*',\)"):
+        LoggingConfig(disabled="pool.*")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="got int"):
+        LoggingConfig(disabled=(1,))  # type: ignore[arg-type]
+    assert LoggingConfig(disabled=("pool.*",)).level_for(EventKind.SERVER_CHANGED, "info") == "info"
+
+
 def test_a_connection_string_without_its_scheme_is_refused_without_its_password() -> None:
     with pytest.raises(bsonic.ConfigurationError, match="must start with mongodb://") as caught:
         bsonic.Client("ada:s3cret@db.example.com:27017")

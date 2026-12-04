@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, override
 
 from bsonic._core import RawBatch
 from bsonic._utils import count
@@ -55,6 +55,7 @@ class Cursor:
         # read once).
         self._lock = asyncio.Lock()
 
+    @override
     def __repr__(self) -> str:
         if self._closed:
             state = "closed"
@@ -80,8 +81,10 @@ class Cursor:
                     return False
                 start = self._start
                 if start is not None:
-                    self._start = None
+                    # Kept until the query answers: when it fails or is cancelled, nothing was
+                    # read, and the next read runs it again.
                     documents, first = await start()
+                    self._start = None
                     if self._closed:  # closed while the query ran
                         if first is not None:
                             first.close()
@@ -183,6 +186,7 @@ class RawBatchCursor:
         self._closed = False
         self._lock = asyncio.Lock()
 
+    @override
     def __repr__(self) -> str:
         if self._closed:
             state = "closed"
@@ -207,8 +211,10 @@ class RawBatchCursor:
             while not self._closed:
                 start = self._start
                 if start is not None:
-                    self._start = None
+                    # Kept until the query answers: when it fails or is cancelled, nothing was
+                    # read, and the next read runs it again.
                     batch, first = await start()
+                    self._start = None
                     if self._closed:  # closed while the query ran
                         if first is not None:
                             first.close()
