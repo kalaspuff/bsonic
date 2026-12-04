@@ -6,7 +6,7 @@ queries take. Its results are dicts, or instances of a result model (:meth:`Aggr
 that the model's Rust plan decodes from the server's batches::
 
     class CityStats(bsonic.Document):
-        city: Attr[str] = field(stored_name="_id")
+        city: Attr[str | None] = field(stored_name="_id")
         users: Attr[int]
         average_age: Attr[float | None]
 
@@ -31,6 +31,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, LiteralString, Self, cast, overload, override
 
 from bsonic import _core
@@ -468,6 +469,8 @@ def _variable(name: str) -> str:
 
 # ---- what the documents are ---------------------------------------------------------------------
 
+_NO_NULLS: Final[Mapping[str, str]] = MappingProxyType({})
+
 
 @dataclass(frozen=True, slots=True)
 class _Fields:
@@ -478,11 +481,14 @@ class _Fields:
             (not judged).
         made_by: The stage that made them (``"group()"``, ``"project()"``, ...) for messages.
         exact: The documents have these fields and no others (after a group or a projection).
+        nulls: Stored name → why its value can be ``None`` where its type says it cannot (the
+            ``_id`` of a group by a path through an optional field), for messages.
     """
 
     names: Mapping[str, Accumulator[Any] | TypeSpec | None]
     made_by: str
     exact: bool
+    nulls: Mapping[str, str] = _NO_NULLS
 
 
 def _class_fields(cls: type, made_by: str, *, exact: bool) -> _Fields:
@@ -552,6 +558,12 @@ def _check_fit(cls: type, fields: _Fields | None, given: Mapping[str, Any], what
                 f"{what}: {name}.{spec.name} is {spec.type.name}, which cannot hold the value of {found!r}: "
                 f"declare it as {_holds_name(found)}"
             )
+        null = next((fields.nulls[key] for key in stored if key in fields.nulls), None)
+        if null is not None and not _holds_none(spec.type):
+            raise TypeError(
+                f"{what}: {name}.{spec.name} is {spec.type.name}, which cannot hold None, and {null}: declare it "
+                f"as {spec.type.name} | None"
+            )
     if keeps and fields.exact and _undeclared(cls) == "forbid":
         known = {key for spec in schema.fields.values() for key in (spec.stored, *spec.info.read_names)}
         extra = [key for key in fields.names if key not in known]
@@ -560,6 +572,27 @@ def _check_fit(cls: type, fields: _Fields | None, given: Mapping[str, Any], what
                 f"{what}: the documents of {fields.made_by} have {', '.join(map(repr, extra))}, which {name} does "
                 'not declare (undeclared="forbid")'
             )
+
+
+def _holds_none(spec: TypeSpec) -> bool:
+    """Whether a field of type ``spec`` can hold ``None``."""
+    return spec.nullable or spec.form in _UNJUDGED
+
+
+def _optional_on(path: Path[Any]) -> str | None:
+    """The optional field that ``path`` is or goes through (``"User.address"``), whose ``None`` makes its value null.
+
+    An expression reads a path through a field that is ``None`` or missing as null.
+    """
+    stored = path._stored
+    names = path._python.split(".")
+    for depth in range(1, len(stored) + 1):
+        spec = _type_at(path, stored[:depth])
+        if spec is not None and spec.nullable:
+            if path._model is None or len(names) != len(stored):
+                return repr(path)
+            return f"{path._model.__name__}.{'.'.join(names[:depth])}"
+    return None
 
 
 _FORM_NAMES: Final = {"int": "int", "float": "float", "decimal": "Decimal", "timedelta": "timedelta"}
@@ -748,12 +781,17 @@ class Aggregation[R]:
         context = self._context()
         what = "group()"
         names: dict[str, Accumulator[Any] | TypeSpec | None] = {}
+        nulls: dict[str, str] = {}
         if by is None:
             key: Any = None
             names["_id"] = None
+            nulls["_id"] = "group(None) makes one group, whose _id is None"
         elif isinstance(by, Path):
             key = _expression_path(by, context, what)
             names["_id"] = by._type()
+            optional = _optional_on(by)
+            if optional is not None:
+                nulls["_id"] = f"the _id of group() is None for the documents whose {optional} is None or missing"
         elif isinstance(by, Mapping):
             if not by:
                 raise TypeError("group(): a mapping of names to paths groups by their combination; it is empty")
@@ -783,7 +821,7 @@ class Aggregation[R]:
             _shape=None,
             _joined=(),
             _unwound=frozenset(),
-            _fields=_Fields(names, "group()", exact=True),
+            _fields=_Fields(names, "group()", exact=True, nulls=nulls),
             _result=None,
         )
 
@@ -869,7 +907,11 @@ class Aggregation[R]:
             unwound = _overwritten(unwound, index)
             if names is not None:
                 names[index] = None
-        made = None if fields is None or names is None else _Fields(names, f"unwind({path!r})", exact=fields.exact)
+        made = (
+            None
+            if fields is None or names is None
+            else _Fields(names, f"unwind({path!r})", exact=fields.exact, nulls=fields.nulls)
+        )
         return self._then({"$unwind": stage}, _fields=made, _result=None, _unwound=frozenset(unwound))
 
     def lookup(
@@ -918,7 +960,7 @@ class Aggregation[R]:
         fields = self._fields
         if fields is not None:
             names = {**fields.names, name: None}
-            fields = _Fields(names, f"lookup({model.__name__})", exact=fields.exact)
+            fields = _Fields(names, f"lookup({model.__name__})", exact=fields.exact, nulls=fields.nulls)
         # A model looked up twice: its paths are ambiguous.
         twice = any(issubclass(known, model) or issubclass(model, known) for known, _ in self._joined)
         joined = (*self._joined, (model, None if twice else name))
@@ -951,7 +993,9 @@ class Aggregation[R]:
         decodes each document from the server's batches; the instances are not bound to a
         repository (they are results, not stored documents). After :meth:`group` or
         :meth:`project`, bsonic checks before sending that the documents fill every required
-        field, and that accumulators fill fields that can hold their values.
+        field, that accumulators fill fields that can hold their values, and that a group's
+        ``_id`` that can be ``None`` (grouped by a path through an optional field, or by
+        ``None``) goes into a field that can hold ``None``.
 
         Example::
 
@@ -1172,7 +1216,24 @@ def _projected(spec: FieldSpec, value: Any, context: _Shape, cls: type) -> Any:
     """What ``$project`` computes for a field of the result model: a path's value, or a constant."""
     what = f"project({cls.__name__}, {spec.name}=...)"
     if isinstance(value, Path):
-        return _expression_path(value, context, what)
+        operand = _expression_path(value, context, what)
+        optional = _optional_on(value)
+        if optional is not None and not _holds_none(spec.type):
+            leaf = value._type()
+            # $project leaves the field out when a field the path goes through is missing or None
+            # (the model's default then applies), and keeps a None the path itself holds.
+            if leaf is not None and leaf.nullable:
+                raise TypeError(
+                    f"{what}: {cls.__name__}.{spec.name} is {spec.type.name}, which cannot hold None, and {value!r} "
+                    f"can be None: declare it as {spec.type.name} | None"
+                )
+            if spec.missing == ("required",):
+                raise TypeError(
+                    f"{what}: {cls.__name__}.{spec.name} is required, and {value!r} is missing for the documents "
+                    f"whose {optional} is None or missing: declare it as {spec.type.name} | None, or give it a "
+                    "default"
+                )
+        return operand
     if isinstance(value, (Condition, SortKey, Accumulator)):
         raise TypeError(f"{what} takes a path or a value, got a {type(value).__name__}")
     try:

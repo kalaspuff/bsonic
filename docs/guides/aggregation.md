@@ -23,7 +23,7 @@ class User(bsonic.Model, collection="users"):
 
 
 class CityStats(bsonic.Document):
-    city: Attr[str] = field(stored_name="_id")
+    city: Attr[str | None] = field(stored_name="_id")  # None: the users without an address
     users: Attr[int]
     average_age: Attr[float | None]
 
@@ -154,6 +154,24 @@ users.aggregate().group(User.address.city, users=bsonic.avg(User.age)).into(City
 # bsonic.avg(User.age): declare it as float
 ```
 
+A group's `_id` is `None` for the documents whose path to it holds `None` or nothing: the users
+without an address group under `None` when grouped by `User.address.city`, and `group(None)`
+makes one group whose `_id` is `None`. A field that takes such an `_id` must hold `None`:
+
+```python
+class City(bsonic.Document):
+    name: Attr[str] = field(stored_name="_id")
+
+
+users.aggregate().group(User.address.city).into(City)
+# TypeError: into(City): City.name is str, which cannot hold None, and the _id of group() is None
+# for the documents whose User.address is None or missing: declare it as str | None
+```
+
+`project()` checks the paths it is given the same way: a path that can be `None` needs a field
+that holds `None`, and a path through an optional field (missing where that field is `None`) a
+field that holds `None` or has a default.
+
 `project(Model, **fields)` keeps the fields of `Model` (each by its stored name, and the names
 it reads), and decodes into it. A keyword gives a field a value: a path of the documents, or a
 constant that the field checks and that is sent as a `$literal`:
@@ -228,11 +246,17 @@ input go in `let()` variables, which bsonic sends as `$literal`s, and the stages
 ```python
 named = await (
     users.aggregate()
-    .let(name=body["name"])   # a value, whatever it holds
+    .let(name=body["name"])   # "$age" stays the string "$age"
     .stage(bsonic.raw_pipeline([{"$match": {"$expr": {"$eq": ["$name", "$$name"]}}}]))
     .all()
 )
 ```
+
+A `$literal` keeps strings, numbers, lists and documents as values. A document whose keys start
+with `$` or contain `.`, at any depth (`{"$ne": None}`), is refused instead: `let()` raises
+`InvalidDocumentError` (`let(name=...): keys must not start with '$' (MongoDB reads them as
+operators)`), before anything is sent. Check the type of a request's value before passing it on
+if a document there is not what you expect.
 
 Everything else the builder emits keeps values as values too: conditions compile as queries'
 do, `project()` constants are `$literal`s, and the names of groups, accumulators, lookups and
