@@ -117,6 +117,11 @@ async def test_a_write_refused_before_it_was_sent_keeps_its_error(
             await collection.insert_one({"_id": 1})
     with pytest.raises(bsonic.InvalidDocumentError):  # refused before it was sent
         await collection.insert_one({"tags": {"a"}})
+    # The driver refuses a document over the server's 16 MiB once it has a connection to send it on.
+    with pytest.raises(bsonic.ValidationError, match="16777216 bytes") as caught:
+        await collection.insert_one({"blob": b"x" * (16 * 1024 * 1024)})
+    assert caught.value.__cause__ is None
+    assert await collection.count_documents() == 0
 
 
 async def test_write_concern_errors_say_the_write_was_applied(
