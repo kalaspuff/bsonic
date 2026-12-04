@@ -48,6 +48,8 @@ keep the server's reply for them). Messages never quote the key: it may be perso
 `WriteConcernError` means that the server applied the write but could not get the
 acknowledgments the write concern asks for in time. The write stays applied: do not insert it
 again blindly. bsonic refuses `w=0` (unacknowledged writes), so every write's outcome is known.
+The write concern is set on the client, a database, a collection or a call
+([read preference and concerns](read-preference-and-concerns.md#write-concern)).
 
 ## Transactions
 

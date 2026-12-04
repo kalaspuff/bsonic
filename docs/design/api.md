@@ -1518,7 +1518,7 @@ client = bsonic.Client(
 )
 
 
-class AuditEntry(bsonic.Model, collection="audit", write_concern=bsonic.WriteConcern(w="majority", j=True)):
+class AuditEntry(bsonic.Model, collection="audit", write_concern=bsonic.WriteConcern.majority(journal=True)):
     ...
 
 
@@ -1537,12 +1537,20 @@ await users.update(user, User.visits.increment(), write_concern=bsonic.WriteConc
   `"snapshot"` ([read concern][read-concern]). Causally consistent sessions support only
   `"local"`, `"majority"` and `"snapshot"`, and bsonic refuses the others in them before
   sending anything.
-- `bsonic.WriteConcern(w=..., j=..., timeout=...)`. Without one, MongoDB's default applies:
+- `bsonic.WriteConcern(w=..., journal=..., timeout=...)`. Without one, MongoDB's default applies:
   `w: "majority"`, or `w: 1` in some deployments with arbiters
   ([write concern][write-concern]). bsonic does not override it.
 - A write that missed its write concern raises `WriteConcernError`. The write may have been
   applied: MongoDB does not undo it when `wtimeout` expires ([write concern][write-concern]).
-- In a transaction, only the transaction's settings apply ([section 7](#7-transactions-and-sessions)).
+- In a transaction, only the transaction's settings apply ([section 7](#7-transactions-and-sessions)):
+  a model's or repository's give way, and a call's raise `ValueError`.
+- The low-level API has the same levels below the model's: a database's and a collection's
+  settings (`client.database(name, ...)`, `database.collection(name, ...)`, `with_options()`)
+  and a call's, the narrowest one applying, each of the three on its own. A model's defaults
+  become its collection's settings, and a query's a call's. Snapshot sessions read with
+  `"snapshot"` (the levels around them give way, and a call's other level raises `ValueError`),
+  and causally consistent sessions refuse `"available"` and `"linearizable"`
+  ([ADR 0013](../adr/0013-read-preference-and-concerns.md)).
 
 ## 11. Errors
 

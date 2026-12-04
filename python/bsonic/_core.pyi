@@ -97,6 +97,16 @@ class WriteConcernDict(TypedDict):
     journal: bool | None
     timeout: float | None
 
+class ReadPreferenceDict(TypedDict):
+    mode: str
+    tags: list[dict[str, str]]
+    max_staleness: float | None
+
+class ConcernsDict(TypedDict):
+    read_preference: ReadPreferenceDict | None
+    read_concern: str | None
+    write_concern: WriteConcernDict | None
+
 class IndexDict(TypedDict):
     keys: Mapping[str, Any]
     name: str | None
@@ -111,6 +121,7 @@ class IndexDict(TypedDict):
 class CoreClient:
     @staticmethod
     def connect(config: Mapping[str, Any], events: Sequence[str] = ()) -> Awaitable[CoreClient]: ...
+    def with_concerns(self, concerns: ConcernsDict) -> CoreClient: ...
     @property
     def backend(self) -> str: ...
     @property

@@ -17,6 +17,8 @@ models through the client comes next. See the [README](../README.md) for what ex
 - [Transactions and sessions](guides/transactions-and-sessions.md): transactions and their
   retries, causally consistent sessions, snapshot reads.
 - [Change streams](guides/change-streams.md): changes as they happen, resume tokens, raw batches.
+- [Read preference and concerns](guides/read-preference-and-concerns.md): which members serve
+  reads, what data they see, how writes are acknowledged, per database, collection and call.
 - [Errors and retries](guides/errors-and-retries.md): what fails, and what to do about it.
 - [Observability](guides/observability.md): events, logging and metrics.
 
