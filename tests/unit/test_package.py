@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import sysconfig
 import tomllib
 from pathlib import Path
+
+import pytest
 
 import bsonic
 from bsonic import _core
@@ -31,3 +34,21 @@ def test_the_module_runs_as_a_command() -> None:
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.startswith("bsonic ")
+
+
+def test_the_native_module_is_built_for_this_interpreter() -> None:
+    # Version-specific, not the stable ABI (docs/adr/0006-version-specific-wheels.md).
+    suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    assert Path(_core.__file__ or "").name == f"_core{suffix}"
+
+
+@pytest.mark.skipif(not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="needs a free-threaded interpreter")
+def test_free_threaded_python_keeps_the_gil_off() -> None:
+    # In a new interpreter (-I ignores PYTHON_GIL): importing a module that needs the GIL turns it
+    # on, with a RuntimeWarning that -W error makes fatal.
+    code = "import sys, bsonic, bsonic._core; print(sys._is_gil_enabled())"
+    completed = subprocess.run(
+        [sys.executable, "-I", "-W", "error", "-c", code], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "False"

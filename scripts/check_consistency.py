@@ -265,6 +265,55 @@ def versions_agree() -> Iterator[str]:
         yield f"CHANGELOG.md has no section for the current version {version}"
 
 
+def listed_pythons(path: str, pattern: str) -> list[str] | None:
+    """The interpreters a ``PYTHONS`` list names (``None`` without one)."""
+    match = re.search(pattern, read(path), re.MULTILINE)
+    return match.group(1).split() if match else None
+
+
+@check
+def wheel_interpreters_agree() -> Iterator[str]:
+    """One wheel per interpreter (ADR 0006): the same list everywhere, tested and classified."""
+    lists = {
+        ".github/workflows/release.yml": listed_pythons(".github/workflows/release.yml", r'^  PYTHONS: "([^"]+)"$'),
+        ".github/workflows/ci.yml": listed_pythons(".github/workflows/ci.yml", r'^  PYTHONS: "([^"]+)"$'),
+        "Makefile": listed_pythons("Makefile", r"^PYTHONS \?= (.+)$"),
+    }
+    pythons = lists[".github/workflows/release.yml"] or []
+    for path, found in lists.items():
+        if found is None:
+            yield f"{path} has no PYTHONS list (the interpreters wheels are built for)"
+        elif found != pythons:
+            yield f"{path} builds wheels for {' '.join(found)}, release.yml for {' '.join(pythons)}"
+    tested = re.search(r"^ +python: \[([^\]]+)\]$", read(".github/workflows/ci.yml"), re.MULTILINE)
+    tested_pythons = re.findall(r'"([^"]+)"', tested.group(1)) if tested else []
+    for python in pythons:
+        if python not in tested_pythons:
+            yield f".github/workflows/ci.yml: the python job does not test {python}, which has wheels"
+    project = tomllib.loads(read("pyproject.toml"))["project"]
+    classifiers = project["classifiers"]
+    gil_pythons = [python for python in pythons if not python.endswith("t")]
+    for python in gil_pythons:
+        if f"Programming Language :: Python :: {python}" not in classifiers:
+            yield f"pyproject.toml lacks the classifier 'Programming Language :: Python :: {python}'"
+    free_threading = any(name.startswith("Programming Language :: Python :: Free Threading") for name in classifiers)
+    if free_threading != any(python.endswith("t") for python in pythons):
+        yield "pyproject.toml: a Free Threading classifier goes with free-threaded wheels (3.14t, ...), only with them"
+    if gil_pythons and project["requires-python"] != f">={gil_pythons[0]}":
+        yield f"pyproject.toml: requires-python must be '>={gil_pythons[0]}', the oldest interpreter with wheels"
+
+
+@check
+def pinned_tools_agree() -> Iterator[str]:
+    """CI builds and smoke-tests wheels with the tools the release uses."""
+    workflows = (".github/workflows/ci.yml", ".github/workflows/release.yml")
+    for name in ("MATURIN_VERSION", "ZIG_VERSION", "UV_ALPINE_IMAGE"):
+        values = {path: re.findall(rf"^  {name}: (.+)$", read(path), re.MULTILINE) for path in workflows}
+        if any(len(found) != 1 for found in values.values()) or len({found[0] for found in values.values()}) != 1:
+            pinned = "; ".join(f"{path}: {', '.join(found) or 'none'}" for path, found in values.items())
+            yield f"{name} must be pinned once in each workflow, to the same value ({pinned})"
+
+
 @check
 def skills_have_frontmatter() -> Iterator[str]:
     for path in sorted((ROOT / ".claude" / "skills").glob("*/SKILL.md")):
@@ -284,7 +333,8 @@ def no_mongodb_binaries_in_the_repository() -> Iterator[str]:
     # The test harness caches MongoDB releases outside the repository (scripts/mongodb.py).
     for name in ("mongod", "mongos", "mongod.exe", "mongos.exe"):
         for path in ROOT.rglob(name):
-            if not any(part in {"target", ".venv", ".mongodb", ".git"} for part in path.relative_to(ROOT).parts):
+            parts = path.relative_to(ROOT).parts
+            if not any(part in {"target", ".mongodb", ".git"} or part.startswith(".venv") for part in parts):
                 yield f"{path.relative_to(ROOT)}: MongoDB binaries must not be in the repository"
 
 

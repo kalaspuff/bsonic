@@ -6,6 +6,7 @@ import datetime
 import importlib.util
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 from types import ModuleType
 
@@ -134,9 +135,27 @@ def test_release_notes_of_an_unknown_version_fail() -> None:
     assert "no '## [99.0.0]' section" in result.stderr
 
 
+def _running_python() -> str:
+    free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    return f"{sys.version_info.major}.{sys.version_info.minor}{'t' if free_threaded else ''}"
+
+
 def test_smoke_test_passes() -> None:
+    for arguments in ([], [_running_python()]):
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPTS / "smoke_test.py"), *arguments],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "OK on" in result.stdout
+
+
+def test_smoke_test_refuses_another_interpreter() -> None:
+    # The test of the 3.11 wheel (there is none) must not pass on whatever interpreter runs it.
     result = subprocess.run(
-        [sys.executable, "-I", str(SCRIPTS / "smoke_test.py")], capture_output=True, text=True, check=False
+        [sys.executable, "-I", str(SCRIPTS / "smoke_test.py"), "3.11"], capture_output=True, text=True, check=False
     )
-    assert result.returncode == 0, result.stderr
-    assert "OK on" in result.stdout
+    assert result.returncode == 1
+    assert f"the smoke test of the Python 3.11 wheel runs on Python {_running_python()}" in result.stderr

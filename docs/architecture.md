@@ -20,7 +20,7 @@ recorded in [docs/adr](adr/README.md).
 │  errors.py     the exception tree (native classes, pickling)                 │
 │  types.py      Int64, Binary, Timestamp, Regex, Code, MinKey, MaxKey         │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ Binding  crates/bsonic-py → bsonic._core (abi3, CPython ≥ 3.12)              │
+│ Binding  crates/bsonic-py → bsonic._core (built per CPython, 3.14t+ too)     │
 │  client.rs     CoreClient, CoreCursor: arguments in, results out             │
 │  codec.rs      Python ⇄ BSON, straight from and into raw bytes               │
 │  raw.rs        RawBatch: a batch of a cursor as the server sent it           │
@@ -166,7 +166,13 @@ These are relied upon across layers; tests cover each of them.
 * Runtime threads never attach to Python. Results are built on the event loop's thread
   ([ADR 0004](adr/0004-asyncio-bridge.md)), for about 5 ms at a time.
 * A client is used from any number of tasks and event loops (one per thread, say): asyncio
-  primitives of the Python layer are per loop (`LoopLocal`).
+  primitives of the Python layer are per loop (`LoopLocal`), and what threads change together
+  (the native client, the event filter and routes) changes under a `threading.Lock`.
+* Free-threaded Python (3.14t, 3.15t) runs bsonic without the GIL
+  ([ADR 0006](adr/0006-version-specific-wheels.md)): the binding's classes are frozen and what
+  threads share is behind locks and atomics, so loops on several threads run in parallel. The
+  native module is built for each interpreter, not for the stable ABI, under which encoding took
+  2.3 times as long and decoding batches a quarter longer.
 * Cancelling an awaitable aborts its Tokio task; a cursor read by several tasks fetches one
   batch at a time and hands each document to one task.
 
