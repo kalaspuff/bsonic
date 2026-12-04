@@ -72,7 +72,7 @@ command: a read or a write the client retries meets the fault again while it has
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `target` | | A client of an in-memory MongoDB, or its `MemoryStore` (a fault applies to every client of the store) |
-| `commands` | `None` (every command) | The commands it applies to: `"insert"`, `"find"`, `"getMore"`, `"update"`, `"delete"`, `"findAndModify"`, `"aggregate"`, `"count"`, `"createIndexes"`, `"commitTransaction"`, ... |
+| `commands` | `None` (every command) | The commands it applies to: `"insert"`, `"find"`, `"getMore"`, `"update"`, `"delete"`, `"findAndModify"`, `"aggregate"`, `"bulkWrite"` (a batch, as MongoDB 8.0), `"count"`, `"createIndexes"`, `"commitTransaction"`, ... |
 | `database` | `None` | Only commands on this database |
 | `collection` | `None` | Only commands on this collection |
 | `app_name` | `None` | Only commands of clients with this `app_name` |

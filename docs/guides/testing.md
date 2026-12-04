@@ -74,10 +74,15 @@ What bsonic sends, the way a server answers it:
 - **Models**: everything repositories and instances do (`create`, `get`, `find` and its
   queries and keyset pages, `save` of what changed, `update`, `put`, `delete`,
   `get_or_create`, version checks), since they send the commands above.
+- **Batches**: `batch_create()`, `batch_put()`, `batch_delete()` and `client.batch_writer()`,
+  as one `bulkWrite` command as MongoDB 8.0 (an outcome for each write, ordered or not), and as
+  a request per write as 7.0, which has no `bulkWrite`.
 - **Indexes**: `ensure_indexes()` and `create_indexes()` with unique, compound, partial,
   sparse, hashed, hidden and TTL indexes; the duplicate key errors of unique indexes
-  (`DuplicateKeyError`, `UniqueConstraintError`, with the server's index name, key pattern and
-  value); the server's refusals of conflicting indexes (codes 85 and 86); `collMod` of an index.
+  (`DuplicateKeyError`, `UniqueConstraintError`) as the driver reports a server's, with the
+  index's name, and its key pattern and the key for updates, replacements and
+  `find_one_and_*()`; the server's refusals of conflicting indexes (codes 85 and 86); `collMod`
+  of an index.
 - **Sessions and transactions**: snapshot isolation, write conflicts (`WriteConflict`, labelled
   `TransientTransactionError`, which `run_transaction` retries), writes outside a transaction
   that wait for the transaction holding their document, as MongoDB's do, and transactions that
@@ -161,7 +166,8 @@ the client's retry is answered with the outcome of the write, which is not appli
 to test how your code handles [writes whose outcome is unknown](errors-and-retries.md).
 
 Faults match `commands`, `database`, `collection` and `app_name` (of the client), and apply to
-every client of the store. MongoDB's `failCommand` fail point works too, through the `admin`
+every client of the store. A batch of writes is one `bulkWrite` command as MongoDB 8.0, which a
+fault's `database` and `collection` match when every write of the batch goes to them. MongoDB's `failCommand` fail point works too, through the `admin`
 database, as tests against a server set it:
 
 ```python
@@ -205,9 +211,10 @@ bsonic), the medians of 2,000 calls of each, in four runs (a range where the run
 | `find` of 10 of 2,001 documents, by a field without an index | 218-219 µs | 288-303 µs |
 
 Most of the in-memory time is the trip between asyncio and the Rust runtime that every call
-makes, as it does to a server. The 136 of bsonic's integration tests that run on both take 1.6 s
-on the in-memory MongoDB, and 3.7 s on that replica set (2.9 s on a standalone `mongod`, which
-skips the 11 of them that need transactions), with `pytest -n 4`, the servers started beforehand.
+makes, as it does to a server. The 159 of bsonic's integration tests that run on both take 1.6 s
+on the in-memory MongoDB, 3.7 to 3.9 s on a replica set of three `mongod` 8.0 members, and 3.4 s on
+a standalone `mongod` 8.0, which skips the 11 of them that need transactions (`pytest -n 4`, the
+servers started beforehand by `scripts/mongodb.py`).
 
 ## Testing models without I/O
 

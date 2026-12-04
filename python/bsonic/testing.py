@@ -147,8 +147,8 @@ def inject_fault(
     Args:
         target: A client of an in-memory MongoDB, or its store.
         commands: The commands (``"insert"``, ``"find"``, ``"getMore"``, ``"update"``,
-            ``"delete"``, ``"findAndModify"``, ``"aggregate"``, ``"commitTransaction"``, ...);
-            every command when omitted.
+            ``"delete"``, ``"findAndModify"``, ``"aggregate"``, ``"bulkWrite"`` (a batch, as
+            MongoDB 8.0), ``"commitTransaction"``, ...); every command when omitted.
         database: Only commands on this database.
         collection: Only commands on this collection.
         app_name: Only commands of clients with this ``app_name``.

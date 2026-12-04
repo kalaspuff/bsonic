@@ -42,9 +42,10 @@ use self::index::Index;
 use self::session::MemorySession;
 use self::state::{Aborted, Collection, Failure, Reader, State, Stored, Writer, as_write_error, write_conflict};
 use super::{
-    AggregateRequest, Backend, Batch, ChangeStreamPort, CountRequest, CursorPage, DeleteRequest, FindAndModifyRequest,
-    FindRequest, Hint, IndexSpec, Modification, Namespace, ReplaceRequest, ServerVersion, SessionOptions, SessionPort,
-    Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget,
+    AggregateRequest, Backend, Batch, BulkWriteOutput, ChangeStreamPort, CountRequest, CursorPage, DeleteRequest,
+    FindAndModifyRequest, FindRequest, Hint, IndexSpec, Modification, Namespace, ReplaceRequest, ServerVersion,
+    SessionOptions, SessionPort, Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget, Write, WriteModel,
+    WriteOutcome,
 };
 use crate::config::{Acknowledgment, ClientConfig, Concerns, WriteConcernConfig};
 use crate::error::{
@@ -1170,6 +1171,126 @@ impl MemoryBackend {
     }
 }
 
+impl MemoryBackend {
+    /// A `delete` statement: the first matching document (every one when `many`) deleted.
+    /// `deleted` counts what it deleted so far, across waits for transactions.
+    #[allow(clippy::too_many_arguments)]
+    fn delete_documents(
+        &self,
+        state: &mut State,
+        session: Option<&mut MemorySession>,
+        namespace: &Namespace,
+        find: &Find,
+        filter: &RawDocument,
+        many: bool,
+        hint: Option<&Hint>,
+        deleted: &mut u64,
+    ) -> Step<u64> {
+        let writer = match writer_of(state, session) {
+            Ok(writer) => writer,
+            Err(error) => return Step::Done(Err(error)),
+        };
+        if !many && *deleted > 0 {
+            return Step::Done(Ok(*deleted));
+        }
+        let found = match self.select(state, namespace, find, filter, hint, writer.reader(), Query::Other) {
+            Ok(found) => found,
+            Err(error) => return Step::Done(Err(as_write_error(error, None))),
+        };
+        for (record, _) in found {
+            if let Err(failure) = state.write(namespace, Some(record), None, writer) {
+                return refused(failure, None);
+            }
+            *deleted += 1;
+            if !many {
+                break;
+            }
+        }
+        Step::Done(Ok(*deleted))
+    }
+
+    /// A write of a `bulkWrite`, parsed as the `insert`, `update` and `delete` commands parse it.
+    fn plan(&self, model: &WriteModel) -> Result<Planned> {
+        let engine = self.engine();
+        match model {
+            WriteModel::Insert(document) => Ok(Planned::Insert(Arc::new(id_first(document.clone())))),
+            WriteModel::Update(request) => {
+                check_collation(request.options.collation.as_ref())?;
+                // The server parses the update before the query.
+                let update = parse_update(&request.update, request.array_filters.as_deref(), request.many, engine)
+                    .map_err(|error| as_write_error(error, None))?;
+                let find = parse_write_find(&request.filter, None, None, request.many, engine)
+                    .and_then(|find| check_upsert_filter(&request.filter, request.upsert, engine).map(|()| find))
+                    .map_err(|error| as_write_error(error, None))?;
+                Ok(Planned::Update { find, update })
+            }
+            WriteModel::Replace(request) => {
+                check_collation(request.options.collation.as_ref())?;
+                let update = mql::update::Update::replacement(Doc::Raw(&request.replacement), engine)
+                    .map_err(|error| as_write_error(engine_error(error), None))?;
+                let find = parse_write_find(&request.filter, None, None, false, engine)
+                    .and_then(|find| check_upsert_filter(&request.filter, request.upsert, engine).map(|()| find))
+                    .map_err(|error| as_write_error(error, None))?;
+                Ok(Planned::Update { find, update })
+            }
+            WriteModel::Delete(request) => {
+                check_collation(request.options.collation.as_ref())?;
+                let find = parse_write_find(&request.filter, None, None, request.many, engine)
+                    .map_err(|error| as_write_error(error, None))?;
+                Ok(Planned::Delete(find))
+            }
+        }
+    }
+}
+
+/// A write of a `bulkWrite`, parsed.
+enum Planned {
+    /// The document to insert.
+    Insert(Stored),
+    /// An update or a replacement: the documents it changes, and how.
+    Update { find: Find, update: mql::update::Update },
+    /// A deletion: the documents it deletes.
+    Delete(Find),
+}
+
+/// A duplicate key error as the driver reports it for an insert and for a write of a
+/// `bulkWrite`: with the name of the index, but not its key pattern and the key, since the driver
+/// does not keep the server's reply for them.
+fn named_only(error: Error) -> Error {
+    let ErrorKind::DuplicateKey { index, index_name, .. } = &error.kind else { return error };
+    let mut named = Error::duplicate_key(*index, index_name.clone(), None, None);
+    named.code = error.code;
+    named.code_name = error.code_name.clone();
+    named.labels = error.labels.clone();
+    named.details = error.details.clone();
+    named.operation = error.operation;
+    named
+}
+
+/// Whether an error refuses a write rather than the command it is in.
+fn is_write_error(error: &Error) -> bool {
+    matches!(error.kind, ErrorKind::Write { .. } | ErrorKind::DuplicateKey { .. })
+}
+
+/// A write error at `position` in a bulk write.
+fn at_position(mut error: Error, position: usize) -> Error {
+    match &mut error.kind {
+        ErrorKind::Write { index } | ErrorKind::DuplicateKey { index, .. } => *index = Some(position),
+        _ => {}
+    }
+    error
+}
+
+/// An error of an update or a delete of a `bulkWrite` as it ran (not as it was parsed), which
+/// MongoDB 8.0 reports as its plan executor's: "Plan executor error during update :: caused by
+/// :: ...". Duplicate keys keep bsonic's message, which names no value.
+fn ran(statement: &str, mut error: Error) -> Error {
+    if matches!(error.kind, ErrorKind::Write { .. }) {
+        error.message = format!("Plan executor error during {statement} :: caused by :: {}", error.message);
+    }
+    error
+}
+
 #[async_trait]
 impl Backend for MemoryBackend {
     fn name(&self) -> &'static str {
@@ -1261,6 +1382,9 @@ impl Backend for MemoryBackend {
             };
             match state.write(namespace, None, Some(Arc::clone(&document)), writer) {
                 Ok(_) => Step::Done(Ok(())),
+                Err(Failure::Refused(error)) if error.code != Some(251) => {
+                    Step::Done(Err(as_write_error(named_only(error), None)))
+                }
                 Err(failure) => refused(failure, None),
             }
         })
@@ -1290,7 +1414,7 @@ impl Backend for MemoryBackend {
                 match state.write(namespace, None, Some(Arc::clone(&documents[next])), writer) {
                     Ok(_) => {}
                     Err(Failure::Refused(error)) if error.code != Some(251) => {
-                        write_errors.push(as_write_error(error, Some(next)));
+                        write_errors.push(as_write_error(named_only(error), Some(next)));
                         // In a transaction, the first error aborts it.
                         if ordered || writer != Writer::Direct {
                             next = documents.len();
@@ -1497,31 +1621,172 @@ impl Backend for MemoryBackend {
                 Ok(find) => find,
                 Err(error) => return Step::Done(Err(error.clone())),
             };
-            let writer = match writer_of(state, session) {
-                Ok(writer) => writer,
-                Err(error) => return Step::Done(Err(error)),
-            };
-            if !request.many && deleted > 0 {
-                return Step::Done(Ok(deleted));
-            }
             let hint = request.options.hint.as_ref();
-            let found = match self.select(state, namespace, find, &request.filter, hint, writer.reader(), Query::Other)
-            {
-                Ok(found) => found,
-                Err(error) => return Step::Done(Err(as_write_error(error, None))),
-            };
-            for (record, _) in found {
-                if let Err(failure) = state.write(namespace, Some(record), None, writer) {
-                    return refused(failure, None);
-                }
-                deleted += 1;
-                if !request.many {
-                    break;
-                }
-            }
-            Step::Done(Ok(deleted))
+            self.delete_documents(state, session, namespace, find, &request.filter, request.many, hint, &mut deleted)
         })
         .await
+    }
+
+    async fn bulk_write(
+        &self,
+        writes: Vec<Write>,
+        ordered: bool,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<BulkWriteOutput> {
+        let session = self.session(session)?;
+        let count = writes.len();
+        // Each write is parsed as the server parses it when its turn comes: an error of one is its
+        // outcome. What the in-memory MongoDB does not implement refuses the whole bulk write
+        // before any write is applied.
+        let planned: Vec<Result<Planned>> = writes.iter().map(|write| self.plan(&write.model)).collect();
+        if let Some(Err(error)) = planned.iter().find(|plan| plan.as_ref().is_err_and(|error| !is_write_error(error))) {
+            return Err(error.clone());
+        }
+        // Writes of several documents make the command one that the client does not retry.
+        let multi = writes.iter().any(|write| match &write.model {
+            WriteModel::Update(request) => request.many,
+            WriteModel::Delete(request) => request.many,
+            WriteModel::Insert(_) | WriteModel::Replace(_) => false,
+        });
+        // Faults that name a database or a collection apply when every write goes to it.
+        let shared = writes
+            .first()
+            .map(|write| &write.namespace)
+            .filter(|first| writes.iter().all(|write| write.namespace == **first));
+        let command = self.write_command("bulkWrite", shared, if multi { Retry::Never } else { Retry::Write });
+        let mut outcomes = vec![WriteOutcome::NotSent; count];
+        // Where the bulk write is, across waits for transactions: the next write, and what the
+        // current one did so far.
+        let mut next = 0;
+        let mut progress = Progress::default();
+        let mut deleted: u64 = 0;
+        let answered = self
+            .run(command, session, |state, mut session| {
+                while next < count {
+                    let Write { namespace, model } = &writes[next];
+                    let writer = match writer_of(state, session.as_deref_mut()) {
+                        Ok(writer) => writer,
+                        Err(error) => return Step::Done(Err(error)),
+                    };
+                    let outcome = match (&planned[next], model) {
+                        (Err(error), _) => Err(error.clone()),
+                        (Ok(Planned::Insert(document)), _) => {
+                            match state.write(namespace, None, Some(Arc::clone(document)), writer) {
+                                Ok(_) => Ok(WriteOutcome::Inserted),
+                                Err(Failure::Refused(error)) if error.code != Some(251) => {
+                                    Err(as_write_error(error, None))
+                                }
+                                Err(failure) => return refused(failure, Some(next)),
+                            }
+                        }
+                        (Ok(Planned::Update { find, update }), WriteModel::Update(request)) => {
+                            let hint = request.options.hint.as_ref();
+                            let (upsert, many) = (request.upsert, request.many);
+                            match self.update_documents(
+                                state,
+                                session.as_deref_mut(),
+                                namespace,
+                                find,
+                                &request.filter,
+                                update,
+                                upsert,
+                                many,
+                                hint,
+                                &mut progress,
+                            ) {
+                                Step::Done(done) => {
+                                    done.map(WriteOutcome::Updated).map_err(|error| ran("update", error))
+                                }
+                                Step::Blocked(owner) => return Step::Blocked(owner),
+                            }
+                        }
+                        (Ok(Planned::Update { find, update }), WriteModel::Replace(request)) => {
+                            let hint = request.options.hint.as_ref();
+                            match self.update_documents(
+                                state,
+                                session.as_deref_mut(),
+                                namespace,
+                                find,
+                                &request.filter,
+                                update,
+                                request.upsert,
+                                false,
+                                hint,
+                                &mut progress,
+                            ) {
+                                Step::Done(done) => {
+                                    done.map(WriteOutcome::Updated).map_err(|error| ran("update", error))
+                                }
+                                Step::Blocked(owner) => return Step::Blocked(owner),
+                            }
+                        }
+                        (Ok(Planned::Delete(find)), WriteModel::Delete(request)) => {
+                            let hint = request.options.hint.as_ref();
+                            let filter = &request.filter;
+                            let many = request.many;
+                            let session = session.as_deref_mut();
+                            match self.delete_documents(
+                                state,
+                                session,
+                                namespace,
+                                find,
+                                filter,
+                                many,
+                                hint,
+                                &mut deleted,
+                            ) {
+                                Step::Done(done) => {
+                                    done.map(WriteOutcome::Deleted).map_err(|error| ran("delete", error))
+                                }
+                                Step::Blocked(owner) => return Step::Blocked(owner),
+                            }
+                        }
+                        (Ok(_), _) => unreachable!("a write is planned as what it is"),
+                    };
+                    progress = Progress::default();
+                    deleted = 0;
+                    match outcome {
+                        Ok(outcome) => outcomes[next] = outcome,
+                        Err(error) if is_write_error(&error) => {
+                            outcomes[next] = WriteOutcome::Failed(at_position(named_only(error), next));
+                            // An ordered bulk write stops at the first write that fails, and so does
+                            // one in a transaction, which the failure aborts.
+                            if writer != Writer::Direct {
+                                if let Some(session) = session.as_deref_mut() {
+                                    session.failed(state);
+                                }
+                                next = count;
+                                break;
+                            }
+                            if ordered {
+                                next = count;
+                                break;
+                            }
+                        }
+                        // A write conflict, an aborted transaction: the command fails.
+                        Err(error) => return Step::Done(Err(error)),
+                    }
+                    next += 1;
+                }
+                Step::Done(Ok(()))
+            })
+            .await;
+        match answered {
+            Ok(()) => Ok(BulkWriteOutput { outcomes, write_concern_error: None, error: None }),
+            // Applied, without the acknowledgement the write concern asks for.
+            Err(error) if error.kind == ErrorKind::WriteConcern => {
+                Ok(BulkWriteOutput { outcomes, write_concern_error: Some(error), error: None })
+            }
+            // Refused before it ran (a write concern a standalone server refuses, a fault), a
+            // connection closed or an answer lost, or a failure of the command: as the driver
+            // reports a bulk write that failed without an answer for its writes.
+            Err(error) if super::bulk::never_sent(&error) => Err(error),
+            Err(error) => Ok(BulkWriteOutput {
+                outcomes: vec![WriteOutcome::Unknown; count],
+                write_concern_error: None,
+                error: Some(error),
+            }),
+        }
     }
 
     async fn find_and_modify(

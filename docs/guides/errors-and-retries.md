@@ -31,8 +31,8 @@ except bsonic.BsonicError as error:
 ## Duplicate keys
 
 `DuplicateKeyError` names the unique index (`.index_name`, `.key_pattern`) and carries the key
-(`.key_value`) for updates and replacements; inserts only name the index (the driver does not
-keep the server's reply for them). Messages never quote the key: it may be personal data.
+(`.key_value`) for updates, replacements and `find_one_and_*()`; inserts and the writes of a batch
+only name the index (the driver does not keep the server's reply for them). Messages never quote the key: it may be personal data.
 
 ## Time limits
 

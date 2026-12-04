@@ -60,7 +60,7 @@ BsonicError
 | `ServerError` | Base class of the server's refusals | Check `.code` and `.code_name` |
 | `CommandError` | A command failed (an unknown index name in a hint, a conflicting index, a bad operator, `shard_collection()` off a sharded cluster) | Fix the command; `.code` says why |
 | `WriteError` | A write was refused (document validation, say); `.index` is the position in an `insert_many` | Check `.code` and `.details` |
-| `DuplicateKeyError` | A write would store a second document with the same key in a unique index (`_id` included) | `.index_name` names the index; `.key_value` has the key for updates and replacements (inserts only name the index) |
+| `DuplicateKeyError` | A write would store a second document with the same key in a unique index (`_id` included) | `.index_name` names the index; `.key_value` has the key for updates and replacements (inserts and batches only name the index) |
 | `BulkWriteError` | Some documents of an `insert_many` were refused | `.write_errors` says which (`.index`) and why; `.inserted` lists the positions inserted |
 | `WriteConcernError` | The write was applied but not acknowledged by enough members in time | The write stays applied: check before writing again |
 | `ConditionalCheckFailedError` | `condition=` of `save()`, `update()` or `delete()` did not hold, so nothing was written; its subclasses are the version and the id | `.document` is the document as stored then: decide again from it |

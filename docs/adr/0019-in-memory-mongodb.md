@@ -1,4 +1,4 @@
-# 0017: An in-memory MongoDB behind the backend port, answering what bsonic sends and refusing the rest by name
+# 0019: An in-memory MongoDB behind the backend port, answering what bsonic sends and refusing the rest by name
 
 Status: Accepted
 
@@ -27,7 +27,9 @@ indexes, cursors, sessions and transactions) and say so wherever it does not.
 * A store follows a MongoDB release (7.0 or 8.0) and a topology (a replica set of one member, or a
   standalone server), and answers as they do: the query engine's answers, the server's codes,
   messages and labels, and the driver's kinds of errors and its retries of reads, writes and
-  commits, so that callers see the errors a server and the driver give.
+  commits, so that callers see the errors a server and the driver give (a duplicate key of an
+  insert names only its index, as the driver reports it). As 8.0, a batch is one `bulkWrite`
+  command, as on a server.
 * Documents are kept as raw BSON. Each one is a record of its versions, which gives transactions
   snapshot isolation; a transaction's write holds its record until the transaction ends, another
   transaction's write of it conflicts (`WriteConflict`, labelled `TransientTransactionError`),
@@ -53,8 +55,8 @@ indexes, cursors, sessions and transactions) and say so wherever it does not.
 ## Consequences
 
 * Tests need no server. On the sandbox VM, an insert takes about 66 µs in memory against 315 µs on
-  a local `mongod` 8.0, and the 136 integration tests that run on both take 1.6 s against 3.7 s
-  ([Testing](../guides/testing.md) has the measurements).
+  a local `mongod` 8.0, and the 159 integration tests that run on both take 1.6 s against 3.7 s
+  on a replica set ([Testing](../guides/testing.md) has the measurements).
 * A change that makes bsonic send something new implements it in the in-memory MongoDB too, or
   refuses it there by name: the integration tests on memory fail otherwise.
 * Some differences remain, listed in the [testing guide](../guides/testing.md): the deployment has

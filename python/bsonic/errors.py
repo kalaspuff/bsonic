@@ -46,7 +46,7 @@ path, such as ``"address.city"`` or ``"tags[2]"``, and what is wrong). Messages 
 values or ids: errors carry them as attributes (``.id``, ``.document``). :class:`DuplicateKeyError`
 names the index and its fields;
 the duplicated key is in ``.key_value`` (when the server's reply reaches bsonic: updates and
-replacements; for inserts the driver keeps only the index name).
+replacements; for inserts and the writes of a batch the driver keeps only the index name).
 """
 
 from __future__ import annotations

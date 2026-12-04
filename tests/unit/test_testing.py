@@ -9,7 +9,12 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 import bsonic
+from bsonic import Attr, field
 from bsonic.testing import MemoryStore, capture_events, clear_faults, inject_fault, memory_client, purge_expired
+
+
+class Counter(bsonic.Model, collection="counters"):
+    n: Attr[int] = field(default=0)
 
 
 async def test_a_memory_client_answers_as_the_release_and_topology_it_follows() -> None:
@@ -251,3 +256,40 @@ async def test_a_transaction_that_runs_past_its_lifetime_is_aborted() -> None:
                 await holder.commit_transaction()
             assert raised.value.code == 251
         assert await items.find_one({"_id": 1}) == {"_id": 1, "n": 10}
+
+
+async def test_a_batch_is_one_bulk_write_command_as_on_mongodb_8() -> None:
+    async with memory_client() as client:
+        counters = client.model(Counter)
+        first = await counters.create(Counter())
+        second = Counter()
+        # A failover in the middle of it: the client sends it again, once, as the driver does.
+        inject_fault(client, commands="bulkWrite", error="not_primary")
+        with bsonic.collect() as usage:
+            async with client.batch_writer() as batch:
+                batch.create(second)
+                batch.update(first, Counter.n.increment(1))
+        (record,) = usage.records
+        assert (record.attempts, record.retries, record.documents_written) == (2, 1, 2)
+        # Its answer lost: the retry is answered with what it did, which is applied once.
+        inject_fault(client, commands="bulkWrite", lose_response=True)
+        async with client.batch_writer() as batch:
+            batch.update(first, Counter.n.increment(1))
+            batch.delete(second)
+        assert (await counters.get_or_raise(first.id)).n == 2
+        assert await counters.get(second.id) is None
+        # A fault of a collection applies to a bulk write whose writes all go to it.
+        inject_fault(client, commands="bulkWrite", collection="others", error="internal")
+        async with client.batch_writer() as batch:
+            batch.update(first, Counter.n.increment(1))
+        assert client.store is not None
+        assert client.store.pending_faults == 1
+    # MongoDB 7.0 has no bulkWrite command: an update is a request of its own.
+    async with memory_client(server_version="7.0") as client:
+        counters = client.model(Counter)
+        first = await counters.create(Counter())
+        inject_fault(client, commands="bulkWrite", error="internal", times=None)
+        async with client.batch_writer() as batch:
+            batch.update(first, Counter.n.increment(1))
+            batch.create(Counter())
+        assert await counters.find().count() == 2
