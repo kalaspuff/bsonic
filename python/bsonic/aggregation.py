@@ -295,13 +295,20 @@ class _Shape(_Context):
     Attributes:
         joined: The models that lookups added, and the fields they added them in (``None``: in
             several, so that their paths are ambiguous).
+        unwound: The keys of the arrays that :meth:`~Aggregation.unwind` made one element each.
     """
 
-    __slots__ = ("joined",)
+    __slots__ = ("joined", "unwound")
 
-    def __init__(self, model: type | None, joined: tuple[tuple[type, str | None], ...] = ()) -> None:
+    def __init__(
+        self,
+        model: type | None,
+        joined: tuple[tuple[type, str | None], ...] = (),
+        unwound: frozenset[str] = frozenset(),
+    ) -> None:
         super().__init__(model)
         self.joined = joined
+        self.unwound = unwound
 
     def _matches(self, owner: type) -> bool:
         shape = self.model
@@ -356,36 +363,71 @@ class _Shape(_Context):
 def _expression_path(path: Path[Any], context: _Shape, what: str) -> str:
     """``"$stored.path"``: a field path in an aggregation expression.
 
+    An expression reads a path through an array as the array of its elements' values, which
+    neither the path's type nor an accumulator expects: such a path is refused until
+    :meth:`Aggregation.unwind` made the array one element.
+
     Raises:
         TypeError: The path names elements by position (``User.tags[0]``), which expressions read
-            as a field name, or is a path of the elements of ``elem_match()``.
+            as a field name, goes through an array that is not unwound, or is a path of the
+            elements of ``elem_match()``.
     """
     if path._root == _ELEMENT:
         raise TypeError(f"{what}: {path!r} is the element of an elem_match() function, not a field")
     key = context.key(path)
     stored = path._stored
+    parts = key.split(".")
+    # A path of a looked-up model starts with the field the lookup added its documents in: a list.
+    joined = len(parts) - len(stored)
+    if joined > 0:
+        field = ".".join(parts[:joined])
+        if field not in context.unwound:
+            owner = path._model
+            assert owner is not None
+            raise TypeError(
+                f"{what}: {path!r} is in the list of {owner.__name__} documents that lookup() added in {field!r}, "
+                f'which expressions read as the list of their values: unwind(bsonic.F("{field}")) first'
+            )
     for depth in range(1, len(stored)):
+        parent = _unwrap(_type_at(path, stored[:depth]))
+        if parent is None or parent.form not in _ARRAY_FORMS:
+            continue
         segment = stored[depth]
-        if isinstance(segment, str) and segment.isdigit():
-            parent = _unwrap(_type_at(path, stored[:depth]))
-            if parent is not None and parent.form in ("list", "tuple"):
-                raise TypeError(
-                    f"{what}: {path!r} names an element by its position, which aggregation expressions read as a "
-                    "field name: unwind() the array, or use a raw stage with $arrayElemAt"
-                )
+        if isinstance(segment, str) and segment.isdigit() and parent.form in ("list", "tuple"):
+            raise TypeError(
+                f"{what}: {path!r} names an element by its position, which aggregation expressions read as a "
+                "field name: unwind() the array, or use a raw stage with $arrayElemAt"
+            )
+        array = ".".join(parts[: joined + depth])
+        if array not in context.unwound:
+            raise TypeError(
+                f"{what}: {path!r} goes through the array {array!r}, which expressions read as the list of its "
+                f"elements' values: unwind() it first"
+            )
     return f"${key}"
 
 
 def _document_operand(cls: type, context: _Shape, what: str) -> str:
-    """The whole document of a class, in an expression: ``$$ROOT``, or the field a lookup added it in."""
+    """The whole document of a class, in an expression: ``$$ROOT``, or the unwound field a lookup added it in."""
     if context._matches(cls):
         return "$$ROOT"
     joined = context._joined(cls)
     if joined is not None and joined[1] is not None:
-        return f"${joined[1]}"
+        field = joined[1]
+        if field not in context.unwound:
+            raise TypeError(
+                f"{what}: lookup() added a list of {cls.__name__} documents in {field!r}, not one: "
+                f'unwind(bsonic.F("{field}")) first'
+            )
+        return f"${field}"
     shape = context.model
     here = "the groups of group()" if shape is None else f"{shape.__name__} documents"
     raise TypeError(f"{what}: the documents here are {here}, not {cls.__name__} documents")
+
+
+def _overwritten(unwound: frozenset[str] | set[str], field: str) -> set[str]:
+    """The unwound arrays that remain once a stage replaced ``field``: those outside it."""
+    return {key for key in unwound if key != field and not key.startswith(f"{field}.")}
 
 
 def _name(value: object, what: str) -> str:
@@ -579,6 +621,7 @@ class Aggregation[R]:
         "_result",
         "_shape",
         "_stages",
+        "_unwound",
     )
 
     def __init__(self, repository: Repository[Any]) -> None:
@@ -588,6 +631,8 @@ class Aggregation[R]:
         self._shape: type | None = model
         # The models that lookups added to the documents, and the fields they are in.
         self._joined: tuple[tuple[type, str | None], ...] = ()
+        # The keys of the arrays that unwind() made one element each.
+        self._unwound: frozenset[str] = frozenset()
         self._fields: _Fields | None = _class_fields(model, f"{model.__name__}'s collection", exact=False)
         self._result: type | None = None
         self._batch_size: int | None = None
@@ -612,7 +657,7 @@ class Aggregation[R]:
         return self._replace(_stages=(*self._stages, stage), **changes)
 
     def _context(self) -> _Shape:
-        return _Shape(self._shape, self._joined)
+        return _Shape(self._shape, self._joined, self._unwound)
 
     @override
     def __repr__(self) -> str:
@@ -720,7 +765,12 @@ class Aggregation[R]:
             document[_name(name, what)] = accumulator._compile(context, f"group(): {name}=")
             names[name] = accumulator
         return self._then(
-            {"$group": document}, _shape=None, _joined=(), _fields=_Fields(names, "group()", exact=True), _result=None
+            {"$group": document},
+            _shape=None,
+            _joined=(),
+            _unwound=frozenset(),
+            _fields=_Fields(names, "group()", exact=True),
+            _result=None,
         )
 
     def project[P](self, model: type[P], /, **fields: Any) -> Aggregation[P]:
@@ -759,7 +809,9 @@ class Aggregation[R]:
         if entity is not None and entity not in document:
             document[entity] = 1
         made = _class_fields(cls, "project()", exact=True)
-        return self._then({"$project": document}, _shape=cls, _joined=(), _fields=made, _result=cls)
+        return self._then(
+            {"$project": document}, _shape=cls, _joined=(), _unwound=frozenset(), _fields=made, _result=cls
+        )
 
     def unwind(
         self, path: Path[Any], /, *, preserve_empty: bool = False, include_index: LiteralString | None = None
@@ -786,21 +838,25 @@ class Aggregation[R]:
             raise TypeError(f"unwind(): {path!r} is {spec.name}, not a list or a set")
         if not isinstance(preserve_empty, bool):
             raise TypeError(f"unwind(): preserve_empty takes a bool, got {type(preserve_empty).__name__}")
-        stage: dict[str, Any] = {"path": _expression_path(path, self._context(), what)}
+        field = _expression_path(path, self._context(), what)
+        stage: dict[str, Any] = {"path": field}
         if preserve_empty:
             stage["preserveNullAndEmptyArrays"] = True
+        key = field[1:]
+        unwound = {*self._unwound, key}
         fields = self._fields
         names = dict(fields.names) if fields is not None else None
         if names is not None:
-            top = str(path._stored[0])
+            top = key.split(".", 1)[0]
             if top in names:
                 names[top] = None  # an element now: not what the field's type says
         if include_index is not None:
-            stage["includeArrayIndex"] = _name(include_index, "unwind(include_index=...)")
+            index = stage["includeArrayIndex"] = _name(include_index, "unwind(include_index=...)")
+            unwound = _overwritten(unwound, index)
             if names is not None:
-                names[include_index] = None
+                names[index] = None
         made = None if fields is None or names is None else _Fields(names, f"unwind({path!r})", exact=fields.exact)
-        return self._then({"$unwind": stage}, _fields=made, _result=None)
+        return self._then({"$unwind": stage}, _fields=made, _result=None, _unwound=frozenset(unwound))
 
     def lookup(
         self, model: type[_Persistence], /, *, local: Path[Any], foreign: Path[Any], into: LiteralString
@@ -852,7 +908,11 @@ class Aggregation[R]:
         # A model looked up twice: its paths are ambiguous.
         twice = any(issubclass(known, model) or issubclass(model, known) for known, _ in self._joined)
         joined = (*self._joined, (model, None if twice else name))
-        return cast("Aggregation[dict[str, Any]]", aggregation._replace(_fields=fields, _joined=joined, _result=None))
+        unwound = frozenset(_overwritten(self._unwound, name))
+        return cast(
+            "Aggregation[dict[str, Any]]",
+            aggregation._replace(_fields=fields, _joined=joined, _unwound=unwound, _result=None),
+        )
 
     def stage(self, pipeline: RawPipeline, /) -> Aggregation[dict[str, Any]]:
         """Appends stages in MongoDB's own language, sent as given: ``stage(bsonic.raw_pipeline([...]))``.
@@ -889,7 +949,11 @@ class Aggregation[R]:
         cls = _result_class(model, "into()")
         _check_fit(cls, self._fields, {}, f"into({cls.__name__})", keeps=True)
         return self._replace(
-            _shape=cls, _joined=(), _fields=_class_fields(cls, f"into({cls.__name__})", exact=False), _result=cls
+            _shape=cls,
+            _joined=(),
+            _unwound=frozenset(),
+            _fields=_class_fields(cls, f"into({cls.__name__})", exact=False),
+            _result=cls,
         )
 
     # ---- options ---------------------------------------------------------------------------------

@@ -36,9 +36,15 @@ class User(bsonic.Model, collection="users"):
     by_age = bsonic.Index("age")
 
 
+class Line(bsonic.Document):
+    sku: Attr[str]
+    qty: Attr[int] = field(default=1)
+
+
 class Order(bsonic.Model, collection="orders"):
     customer_id: Attr[bsonic.ObjectId]
     total: Attr[float]
+    lines: Attr[list[Line]] = field(default_factory=list)
 
 
 class Elsewhere(bsonic.Model, collection="notes", database="other"):
@@ -335,20 +341,54 @@ def test_unwind_takes_an_array(client: bsonic.Client) -> None:
         users.unwind(User.tags, preserve_empty=1)  # type: ignore[arg-type]
 
 
+def test_expressions_take_paths_through_arrays_once_they_are_unwound(client: bsonic.Client) -> None:
+    orders = client.model(Order).aggregate()
+    # "$lines.qty" is the list of the lines' quantities, which $sum would take for no number.
+    with pytest.raises(TypeError, match=re.escape("Order.lines.qty goes through the array 'lines'")):
+        orders.group(Order.customer_id, items=bsonic.sum(Order.lines.qty))
+    with pytest.raises(TypeError, match="goes through the array 'lines'"):
+        orders.group(Order.lines.sku)
+    with pytest.raises(TypeError, match="goes through the array 'lines'"):
+        orders.project(Line, sku=Order.lines.sku)
+    unwound = orders.unwind(Order.lines)
+    assert unwound.group(Order.lines.sku, items=bsonic.sum(Order.lines.qty)).to_pipeline()[-1] == {
+        "$group": {"_id": "$lines.sku", "items": {"$sum": "$lines.qty"}}
+    }
+    # Conditions and sorts take them as queries do: any element.
+    assert orders.match(Order.lines.sku == "x").sort(Order.lines.qty).to_pipeline() == [
+        {"$match": {"lines.sku": {"$eq": "x"}}},
+        {"$sort": {"lines.qty": 1}},
+    ]
+    # A group starts again from its own documents.
+    assert unwound.group(Order.customer_id).match(F("_id") != None).to_pipeline()[-2] == {  # noqa: E711
+        "$group": {"_id": "$customer_id"}
+    }
+    with pytest.raises(TypeError, match="after group"):
+        unwound.group(Order.customer_id).group(Order.lines.sku)
+
+
 def test_lookups_join_models_of_the_same_database(client: bsonic.Client) -> None:
     users = client.model(User).aggregate()
     joined = users.lookup(Order, local=User.id, foreign=Order.customer_id, into="orders")
     assert joined.to_pipeline() == [
         {"$lookup": {"from": "orders", "localField": "_id", "foreignField": "customer_id", "as": "orders"}}
     ]
-    # The paths of the model looked up name the documents it added.
-    assert joined.unwind(F("orders")).group(User.id, spent=bsonic.sum(Order.total)).to_pipeline()[-1] == {
-        "$group": {"_id": "$_id", "spent": {"$sum": "$orders.total"}}
-    }
+    # The paths of the model looked up name the documents it added: a list, until it is unwound.
     assert joined.match(Order.total > 10).to_pipeline()[-1] == {"$match": {"orders.total": {"$gt": 10}}}
-    assert joined.group(User.id, orders=bsonic.first(Order)).to_pipeline()[-1] == {
-        "$group": {"_id": "$_id", "orders": {"$first": "$orders"}}
+    with pytest.raises(TypeError, match=re.escape("in 'orders', which expressions read as the list of their")):
+        joined.group(User.id, spent=bsonic.sum(Order.total))
+    with pytest.raises(TypeError, match=re.escape("a list of Order documents in 'orders', not one: unwind(")):
+        joined.group(User.id, latest=bsonic.last(Order))
+    each = joined.unwind(F("orders"))
+    assert each.group(User.id, spent=bsonic.sum(Order.total), latest=bsonic.last(Order)).to_pipeline()[-1] == {
+        "$group": {"_id": "$_id", "spent": {"$sum": "$orders.total"}, "latest": {"$last": "$orders"}}
     }
+    with pytest.raises(TypeError, match=re.escape("goes through the array 'orders.lines'")):
+        each.group(Order.lines.sku)
+    assert each.unwind(Order.lines).group(Order.lines.sku).to_pipeline()[-2:] == [
+        {"$unwind": {"path": "$orders.lines"}},
+        {"$group": {"_id": "$orders.lines.sku"}},
+    ]
     twice = joined.lookup(Order, local=User.id, foreign=Order.customer_id, into="again")
     with pytest.raises(TypeError, match="looked up into several fields"):
         twice.match(Order.total > 10)
