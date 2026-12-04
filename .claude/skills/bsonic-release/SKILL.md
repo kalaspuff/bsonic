@@ -62,9 +62,11 @@ they ask.
 ## Dry runs, retries and local checks
 
 - **Dry run** of any branch or tag: `gh workflow run release.yml --ref <branch> -f dry_run=true`
-  (`-f tag=vX.Y.Z` builds that tag instead). Nothing is tagged, released or published, whatever
-  `PUBLISH_TO_PYPI` says; the wheels are the run's artifacts. Run one after changing the
-  release pipeline, the build or the package's metadata.
+  (`-f tag=vX.Y.Z` builds that tag instead). Only a tag without `dry_run` is released: a dry run
+  tags, releases and publishes nothing, whatever `PUBLISH_TO_PYPI` says, and its wheels are the
+  run's artifacts. Pull requests that change `release.yml`, `scripts/check_dist.py` or
+  `scripts/smoke_test.py`, and their merges into main, run one by themselves (agents' tokens
+  cannot dispatch workflows); dispatch one after changing the build or the package's metadata.
 - **Retry** a failed release: Actions → Release → Run workflow → the existing tag, or
   `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z`.
 - **Locally**: `make wheels sdist check-dist` builds the Linux wheels and the sdist into

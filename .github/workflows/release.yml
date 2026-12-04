@@ -5,20 +5,30 @@ name: Release
 # not trigger workflows; dispatches do). This must stay a top-level workflow: PyPI trusted
 # publishing does not support reusable workflows.
 #
-# A dry run (`gh workflow run release.yml --ref main -f dry_run=true`) builds, checks and
-# smoke-tests every wheel and the sdist of the branch it runs on (or of `tag`), as a release does,
-# and stops there: no tag, no GitHub release, nothing published.
+# Only a tag is released. Every other run is a dry run, which builds, checks and smoke-tests every
+# wheel and the sdist as a release does, and stops there: no tag, no GitHub release, nothing
+# published. Dry runs run on pull requests and pushes to main that change the release pipeline,
+# and when dispatched: `gh workflow run release.yml --ref main` (a branch), or with `-f tag=v0.2.0
+# -f dry_run=true` (a tag).
 on:
   push:
     tags: ["v*.*.*"]
+    # Path filters do not apply to tags: every tag pushed is released.
+    branches: [main]
+    paths: &pipeline
+      - .github/workflows/release.yml
+      - scripts/check_dist.py
+      - scripts/smoke_test.py
+  pull_request:
+    paths: *pipeline
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to (re)build and release (e.g. v0.2.0); empty in a dry run of the branch
+        description: Existing tag to (re)build and release (e.g. v0.2.0); empty for a dry run of the branch
         required: false
         type: string
       dry_run:
-        description: "Dry run: build, check and smoke-test everything, release nothing"
+        description: "Dry run of the tag: build, check and smoke-test everything, release nothing"
         required: false
         type: boolean
         default: false
@@ -27,8 +37,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.dry_run && 'dry-run-' || '' }}${{ inputs.tag || github.ref_name }}
-  cancel-in-progress: false
+  group: release-${{ github.event_name == 'pull_request' && github.head_ref || inputs.tag || github.ref_name }}
+  # A pull request's new commits replace its dry run; releases wait for each other.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -43,11 +54,12 @@ env:
   # (docs/adr/0006-version-specific-wheels.md). The same list as ci.yml's
   # (scripts/check_consistency.py).
   PYTHONS: "3.12 3.13 3.14 3.15 3.14t 3.15t"
-  # The tag released: empty in a dry run of a branch.
+  # The tag built: pushed, or given to a dispatch. Empty when a branch is built.
   TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name || '') }}
   # What is built: the tag, else the commit the workflow runs on.
   REF: ${{ inputs.tag || github.sha }}
-  DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+  # A release builds a tag without dry_run; everything else is a dry run.
+  DRY_RUN: ${{ (inputs.tag || github.ref_type == 'tag') && !inputs.dry_run && 'false' || 'true' }}
 
 jobs:
   verify:
@@ -55,6 +67,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      # "true" when this run releases (the GitHub release and PyPI jobs run), "false" in a dry run.
+      release: ${{ steps.version.outputs.release }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -65,17 +79,17 @@ jobs:
           if [ -n "$TAG" ] && [ "v$version" != "$TAG" ]; then
             echo "::error::tag $TAG does not match Cargo.toml version $version"; exit 1
           fi
-          if [ -z "$TAG" ] && [ "$DRY_RUN" != true ]; then
-            echo "::error::a release builds a tag: run on v$version (tag=v$version), or set dry_run to build $GITHUB_REF_NAME"; exit 1
-          fi
           python3 scripts/release_notes.py "$version" > RELEASE_NOTES.md
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$DRY_RUN" = true ]; then echo "release=false"; else echo "release=true"; fi >> "$GITHUB_OUTPUT"
       - name: Summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           if [ "$DRY_RUN" = true ]; then
-            echo "## Dry run of bsonic ${{ steps.version.outputs.version }} ($GITHUB_REF_NAME, $REF): nothing is released" >> "$GITHUB_STEP_SUMMARY"
+            echo "## Dry run of bsonic $VERSION (${TAG:-$GITHUB_REF_NAME} at $GITHUB_SHA): nothing is released" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "## Release of bsonic ${{ steps.version.outputs.version }} ($TAG)" >> "$GITHUB_STEP_SUMMARY"
+            echo "## Release of bsonic $VERSION ($TAG)" >> "$GITHUB_STEP_SUMMARY"
           fi
           { echo; echo "### Release notes"; echo; cat RELEASE_NOTES.md; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -366,7 +380,7 @@ jobs:
     # windows-arm may fail (best effort); everything else must have succeeded. A dry run stops
     # before this job.
     if: >-
-      ${{ !cancelled() && !inputs.dry_run && needs.verify.result == 'success' && needs.linux.result == 'success'
+      ${{ !cancelled() && needs.verify.outputs.release == 'true' && needs.verify.result == 'success' && needs.linux.result == 'success'
       && needs.macos.result == 'success' && needs.windows.result == 'success' && needs.sdist.result == 'success'
       && needs.smoke-test.result == 'success' && needs.smoke-test-musl.result == 'success'
       && needs.check-dist.result == 'success' }}
