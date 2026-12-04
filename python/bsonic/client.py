@@ -104,9 +104,9 @@ class Client:
     The connection string (``mongodb://`` or ``mongodb+srv://``) can say what MongoDB's connection
     string format defines: hosts, TLS, credentials, the replica set, read and write concerns, ...,
     but for the options of features bsonic is built without (``authMechanism=MONGODB-AWS`` and
-    ``GSSAPI``, SOCKS5 proxies, ``tlsCertificateKeyFilePassword``, ``zstd`` compression), which
-    raise ``ConfigurationError``. The keyword arguments override it when given; ``None`` keeps what
-    it says, else the default.
+    ``GSSAPI``, ``MONGODB-OIDC`` in Azure and GCP environments, SOCKS5 proxies,
+    ``tlsCertificateKeyFilePassword``, ``zstd`` compression), which raise ``ConfigurationError``.
+    The keyword arguments override it when given; ``None`` keeps what it says, else the default.
 
     Args:
         uri: The connection string.

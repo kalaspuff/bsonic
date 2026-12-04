@@ -46,8 +46,10 @@ keyword argument given overrides it, `None` keeps what it says (else the default
 The connection string takes the options of MongoDB's connection string specification, as the
 official Rust driver reads them, except those of features bsonic is built without, which raise
 `ConfigurationError` on first use: `authMechanism=MONGODB-AWS` and `authMechanism=GSSAPI`
-(Kerberos), SOCKS5 proxies (`proxyHost`, `proxyPort`, `proxyUsername`, `proxyPassword`),
-encrypted client keys (`tlsCertificateKeyFilePassword`) and `zstd` compression. TLS is on with
+(Kerberos), `authMechanism=MONGODB-OIDC` in Azure and GCP environments
+(`authMechanismProperties=ENVIRONMENT:azure` or `gcp`; `ENVIRONMENT:k8s` works), SOCKS5 proxies
+(`proxyHost`, `proxyPort`, `proxyUsername`, `proxyPassword`), encrypted client keys
+(`tlsCertificateKeyFilePassword`) and `zstd` compression. TLS is on with
 `tls=true`, and with `mongodb+srv://` unless the string says `tls=false`; `tlsInsecure=true` and
 `tlsAllowInvalidCertificates=true` turn the check of the server's certificate off, which only a
 test deployment should do.

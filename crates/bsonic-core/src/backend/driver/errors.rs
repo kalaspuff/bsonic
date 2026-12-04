@@ -8,6 +8,7 @@ use mongodb::error::{
     Error as DriverError, ErrorKind as DriverErrorKind, IndexedWriteError, InsertManyError, WriteConcernError,
     WriteFailure,
 };
+use mongodb::options::{AuthMechanism, Credential};
 
 use crate::error::{
     CHANGE_STREAMS_NEED_A_REPLICA_SET, DUPLICATE_KEY_CODES, Error, ErrorKind, ILLEGAL_OPERATION, NOT_A_REPLICA_SET,
@@ -132,6 +133,28 @@ fn unsupported(message: &str) -> Option<&'static str> {
     ];
     let (_, text) = UNSUPPORTED.into_iter().find(|(needle, _)| message.contains(needle))?;
     message.contains("feature").then_some(text)
+}
+
+/// Refuses what a parsed connection string asks for that bsonic is built without where the
+/// driver would refuse it only as it authenticates, with a message that names a Cargo feature:
+/// `MONGODB-OIDC` in Azure and GCP environments.
+pub fn check_credential(credential: Option<&Credential>) -> Result<(), Error> {
+    let Some(credential) = credential else {
+        return Ok(());
+    };
+    if credential.mechanism != Some(AuthMechanism::MongoDbOidc) {
+        return Ok(());
+    }
+    let environment =
+        credential.mechanism_properties.as_ref().and_then(|properties| properties.get_str("ENVIRONMENT").ok());
+    match environment {
+        Some(environment @ ("azure" | "gcp")) => Err(Error::config(format!(
+            "invalid connection string: authMechanism=MONGODB-OIDC with ENVIRONMENT:{environment} is not supported \
+             (bsonic is built without Azure and GCP OIDC): use SCRAM-SHA-256 or MONGODB-X509, or ENVIRONMENT:k8s on \
+             Kubernetes"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// The password in the user information of a connection string.
@@ -283,6 +306,31 @@ mod tests {
         }
         // Other messages that name a mechanism keep the driver's words.
         assert_eq!(unsupported("GSSAPI requires a username"), None);
+    }
+
+    #[tokio::test]
+    async fn oidc_in_environments_bsonic_is_built_without_is_refused() {
+        let parse = |uri: &'static str| async move { mongodb::options::ClientOptions::parse(uri).await.unwrap() };
+        for environment in ["azure", "gcp"] {
+            let uri = if environment == "azure" {
+                "mongodb://127.0.0.1/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:azure,TOKEN_RESOURCE:x"
+            } else {
+                "mongodb://127.0.0.1/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:gcp,TOKEN_RESOURCE:x"
+            };
+            let options = parse(uri).await;
+            let error = check_credential(options.credential.as_ref()).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Configuration);
+            let message = error.to_string();
+            assert!(message.contains(&format!("ENVIRONMENT:{environment} is not supported")), "{message}");
+            assert!(!message.contains("feature"), "{message}");
+        }
+        for uri in [
+            "mongodb://127.0.0.1/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:k8s",
+            "mongodb://user:pass@127.0.0.1/?authMechanism=SCRAM-SHA-256",
+            "mongodb://127.0.0.1/",
+        ] {
+            check_credential(parse(uri).await.credential.as_ref()).unwrap();
+        }
     }
 
     #[test]

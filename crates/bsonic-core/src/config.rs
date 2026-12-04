@@ -3,9 +3,9 @@
 //!
 //! The connection string (`uri`) carries what MongoDB's connection string format defines
 //! (hosts, SRV, TLS, authentication, the replica set, read and write concerns, ...), but for the
-//! options of features bsonic is built without (`authMechanism=MONGODB-AWS` and `GSSAPI`, SOCKS5
-//! proxies, `tlsCertificateKeyFilePassword`, `zstd` compression), which fail with a configuration
-//! error; the other fields override what it says when they are given.
+//! options of features bsonic is built without (`authMechanism=MONGODB-AWS` and `GSSAPI`,
+//! `MONGODB-OIDC` in Azure and GCP environments, SOCKS5 proxies, `tlsCertificateKeyFilePassword`,
+//! `zstd` compression), which fail with a configuration error; the other fields override what it says when they are given.
 
 use std::collections::BTreeMap;
 use std::fmt;
