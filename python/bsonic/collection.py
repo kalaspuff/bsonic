@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, override
+from typing import TYPE_CHECKING, Any, Final, Literal, override
 
 from bsonic._utils import count, seconds
 from bsonic.change_stream import (
@@ -16,6 +16,7 @@ from bsonic.change_stream import (
 )
 from bsonic.concerns import call_concerns, scoped_core
 from bsonic.cursor import Cursor, RawBatchCursor
+from bsonic.expressions import Condition
 from bsonic.results import DeleteResult, InsertManyResult, InsertOneResult, UpdateResult
 from bsonic.session import Session
 
@@ -165,12 +166,6 @@ async def _native(client: Client, session: Session | None) -> CoreSession | None
     return await checked._core_session(client)
 
 
-def _keys(keys: IndexKeys) -> Mapping[str, Any]:
-    if isinstance(keys, str):
-        return {keys: 1}
-    return _pairs(keys, "index keys")
-
-
 def _update(update: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | list[Mapping[str, Any]]:
     if isinstance(update, Mapping):
         return update
@@ -179,49 +174,136 @@ def _update(update: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> Mapping[
     return list(update)
 
 
-@dataclass(frozen=True, slots=True)
+#: The kinds of index keys: ``1`` ascending, ``-1`` descending, and the special indexes.
+_INDEX_KINDS: Final = (1, -1, "hashed", "text", "2dsphere", "2d")
+
+#: One key of an index: a field (ascending), or a field and its kind (``bsonic.desc("rating")``).
+type IndexKey = str | tuple[str, int | str]
+
+
+def _index_keys(keys: tuple[Any, ...]) -> tuple[tuple[str, int | str], ...]:
+    """The keys of an index as (field, kind) pairs, in order: ``Index("a", desc("b"))``, ``Index({"a": 1})``."""
+    if len(keys) == 1 and not isinstance(keys[0], (str, tuple)):
+        given: Any = keys[0]
+        if isinstance(given, Mapping):
+            pairs = list(given.items())
+        elif isinstance(given, Sequence) and not isinstance(given, (str, bytes)):
+            pairs = list(given)
+        else:
+            raise TypeError(f"index keys are field names or (field, kind) pairs, got {type(given).__name__}")
+    else:
+        pairs = [(key, 1) if isinstance(key, str) else key for key in keys]
+    if not pairs:
+        raise ValueError("an index needs at least one key")
+    checked: list[tuple[str, int | str]] = []
+    for pair in pairs:
+        if not (isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[0], str)):
+            raise TypeError(f"index keys are field names or (field, kind) pairs, got {pair!r}")
+        name, kind = pair
+        if not name:
+            raise ValueError("an index key needs a field name")
+        if isinstance(kind, bool) or kind not in _INDEX_KINDS:
+            raise ValueError(
+                f"the kind of index key {name!r} must be 1, -1, 'hashed', 'text', '2dsphere' or '2d', got {kind!r}"
+            )
+        if any(name == seen for seen, _ in checked):
+            raise ValueError(f"index key {name!r} is given twice")
+        checked.append((name, kind))
+    return tuple(checked)
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class Index:
-    """An index to create with :meth:`Collection.create_indexes`.
+    """An index: of a collection (:meth:`Collection.create_indexes`), or declared on a model.
+
+    Example::
+
+        await users.create_indexes([bsonic.Index("email", unique=True), bsonic.Index("org", bsonic.desc("joined"))])
+
+
+        class Member(bsonic.Model, collection="members"):
+            org_id: Attr[ObjectId]
+            number: Attr[int]
+
+            number_per_org = bsonic.Index("org_id", "number", unique=True)  # client.ensure_indexes() creates it
+
+    On a collection, keys are stored names. On a model, they are the names of its fields or dotted
+    paths through embedded documents (``"address.city"``), which bsonic checks and translates to
+    stored names, and the class attribute names the index (``query.hint(Member.number_per_org)``).
 
     Attributes:
-        keys: The indexed fields (see :data:`IndexKeys`).
-        name: The index's name (default: made of its keys, such as ``email_1``).
+        keys: The indexed fields and their kind, in order: ``1`` ascending, ``-1`` descending
+            (:func:`bsonic.desc`), ``"hashed"`` (:func:`bsonic.hashed`), and on collections
+            ``"text"``, ``"2dsphere"`` and ``"2d"``. Given as field names, ``(field, kind)``
+            pairs, a mapping, or a list of pairs.
+        name: The index's name (default: MongoDB's, made of its keys, such as ``email_1``; on a
+            model, an index with a partial filter or a collation adds 8 hex digits of their hash).
         unique: Refuse a second document with the same key (a write that would store one raises
-            :class:`~bsonic.errors.DuplicateKeyError`).
-        sparse: Leave out documents that lack the indexed fields.
+            :class:`~bsonic.errors.DuplicateKeyError`, or for a model
+            :class:`~bsonic.errors.UniqueConstraintError`).
+        sparse: Leave out documents that lack the indexed fields (not on models, whose partial
+            filters do more).
         expire_after: A TTL index: delete documents this long (whole seconds or a
             ``timedelta``) after the date in the indexed field. Stored as float seconds.
-        partial_filter: Index only the documents this filter matches.
+        partial_filter: Index only the documents this filter matches: a filter, or on a model a
+            condition of its fields (``bsonic.Index("rating", partial_filter=Place.kind == "open")``).
         hidden: Hide the index from the query planner (it is still maintained).
         collation: The index's collation (language-aware string comparison).
     """
 
-    keys: IndexKeys
-    name: str | None = None
-    unique: bool | None = None
-    sparse: bool | None = None
-    expire_after: float | timedelta | None = None
-    partial_filter: Mapping[str, Any] | None = None
-    hidden: bool | None = None
-    collation: Mapping[str, Any] | None = None
+    keys: tuple[tuple[str, int | str], ...]
+    name: str | None
+    unique: bool | None
+    sparse: bool | None
+    expire_after: float | None
+    partial_filter: Mapping[str, Any] | Condition | None
+    hidden: bool | None
+    collation: Mapping[str, Any] | None
 
-    def __post_init__(self) -> None:
-        expire_after = seconds(self.expire_after, "expire_after", allow_zero=True)
-        if expire_after is not None and not expire_after.is_integer():
-            raise ValueError(f"expire_after must be whole seconds, got {self.expire_after!r}")
-        object.__setattr__(self, "expire_after", expire_after)
-        if self.name is not None and (not isinstance(self.name, str) or not self.name or self.name == "*"):
-            raise ValueError(f"an index name must be a non-empty str other than '*', got {self.name!r}")
+    def __init__(
+        self,
+        *keys: IndexKey | Mapping[str, int | str] | Sequence[tuple[str, int | str]],
+        name: str | None = None,
+        unique: bool | None = None,
+        sparse: bool | None = None,
+        expire_after: float | timedelta | None = None,
+        partial_filter: Mapping[str, Any] | Condition | None = None,
+        hidden: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+    ) -> None:
+        expire = seconds(expire_after, "expire_after", allow_zero=True)
+        if expire is not None and not expire.is_integer():
+            raise ValueError(f"expire_after must be whole seconds, got {expire_after!r}")
+        if name is not None and (not isinstance(name, str) or not name or name == "*"):
+            raise ValueError(f"an index name must be a non-empty str other than '*', got {name!r}")
+        for option, value in (("unique", unique), ("sparse", sparse), ("hidden", hidden)):
+            if value is not None and not isinstance(value, bool):
+                raise TypeError(f"{option} must be a bool, got {type(value).__name__}")
+        if partial_filter is not None and not isinstance(partial_filter, (Mapping, Condition)):
+            raise TypeError(f"partial_filter must be a filter or a condition, got {type(partial_filter).__name__}")
+        if collation is not None and not isinstance(collation, Mapping):
+            raise TypeError(f"collation must be a mapping, got {type(collation).__name__}")
+        object.__setattr__(self, "keys", _index_keys(keys))
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "unique", unique)
+        object.__setattr__(self, "sparse", sparse)
+        object.__setattr__(self, "expire_after", expire)
+        object.__setattr__(self, "partial_filter", partial_filter)
+        object.__setattr__(self, "hidden", hidden)
+        object.__setattr__(self, "collation", collation)
 
     def to_core(self) -> IndexDict:
         """The native index specification (``IndexArg`` in ``crates/bsonic-py/src/client.rs``)."""
+        partial = self.partial_filter
+        if partial is not None and not isinstance(partial, Mapping):
+            partial = partial.to_filter()
         return {
-            "keys": _keys(self.keys),
+            "keys": dict(self.keys),
             "name": self.name,
             "unique": self.unique,
             "sparse": self.sparse,
-            "expire_after": seconds(self.expire_after, "expire_after", allow_zero=True),
-            "partial_filter": self.partial_filter,
+            "expire_after": self.expire_after,
+            "partial_filter": partial,
             "hidden": self.hidden,
             "collation": self.collation,
         }

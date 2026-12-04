@@ -91,6 +91,12 @@ def size(document: dict[str, Any]) -> int:
     return len(_core.encode(document))
 
 
+def span_id(span: ReadableSpan) -> int:
+    context = span.context
+    assert context is not None
+    return context.span_id
+
+
 # ---- spans --------------------------------------------------------------------------------------
 
 
@@ -154,10 +160,8 @@ async def test_each_operation_is_a_client_span_with_the_database_conventions(
     find, first, second = [span for span in telemetry.spans() if span.name.split()[0] in {"find", "getMore"}][1:]
     rows = [dict(span.attributes or {})["db.response.returned_rows"] for span in (find, first, second)]
     assert rows == [2, 2, 1]
-    written = {
-        span.attributes["bsonic.operation"]: span.attributes.get("bsonic.documents_written")
-        for span in telemetry.spans()
-    }  # type: ignore[index, union-attr]
+    attributes = [dict(span.attributes or {}) for span in telemetry.spans()]
+    written = {each["bsonic.operation"]: each.get("bsonic.documents_written") for each in attributes}
     assert written["insert_many"] == 4
     assert written["update_many"] == 5
     assert written["delete_many"] == 4
@@ -356,13 +360,13 @@ async def test_a_transaction_is_a_span_around_its_operations_and_commit(
     outer, transaction = spans["run_transaction"], spans["transaction"]
     assert outer.kind is transaction.kind is SpanKind.INTERNAL
     assert transaction.parent is not None
-    assert transaction.parent.span_id == outer.context.span_id
+    assert transaction.parent.span_id == span_id(outer)
     assert dict(transaction.attributes or {})["bsonic.transaction.outcome"] == "committed"
     assert dict(outer.attributes or {})["bsonic.transaction.attempts"] == 1
     for name in ("insert items", "update items", "commitTransaction"):
         parent = spans[name].parent
         assert parent is not None, name
-        assert parent.span_id == transaction.context.span_id, name
+        assert parent.span_id == span_id(transaction), name
 
 
 @pytest.mark.usefixtures("replicated")
@@ -381,7 +385,7 @@ async def test_a_transaction_started_by_hand_is_the_parent_of_its_operations(
     for name in ("insert items", "abortTransaction"):
         parent = spans[name].parent
         assert parent is not None, name
-        assert parent.span_id == transaction.context.span_id, name
+        assert parent.span_id == span_id(transaction), name
 
 
 @pytest.mark.usefixtures("replicated")

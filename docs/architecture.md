@@ -18,6 +18,7 @@ recorded in [docs/adr](adr/README.md).
 │  _schema.py    each field's type and checks, and the class's plan            │
 │  repository.py Repository: a model's reads and writes, conditional by id     │
 │  query.py      Query, QueryCursor, Page: typed finds, read-ahead, pages      │
+│  indexes.py    ShardKey, the indexes a model declares, ensure_indexes()      │
 │  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
 │  client.py     Client: settings, lazy connection, event pump, metrics        │
 │  database.py   Database: collections, commands                               │
@@ -257,6 +258,11 @@ collections (concerns, events, metrics, and sessions later) applies to models to
   condition and the guards. `save()` sends the difference that `diff_documents()` (`encoder.rs`)
   computes between the new encoding and the stored bytes. When a filter matches nothing, one
   read by id from the primary tells which error to raise.
+* **Indexes and shard keys** (`indexes.py`) are resolved from the model's declarations into
+  stored keys, names and partial filters, checked when the class is created and compared with the
+  collections' by `client.ensure_indexes()`. Writes turn duplicate key errors into
+  `UniqueConstraintError`s that name the declared fields, and filter writes of an instance on its
+  shard key ([ADR 0015](adr/0015-indexes-declared-on-models.md)).
 
 ### Events
 
@@ -353,5 +359,6 @@ These are relied upon across layers; tests cover each of them.
 | Model documents ⇄ instances | `crates/bsonic-py/src/{plan,decoder,encoder,instance}.rs` |
 | Typed paths, conditions, sort keys and update actions | `python/bsonic/expressions.py` |
 | Repositories, queries and pages | `python/bsonic/repository.py`, `python/bsonic/query.py` |
+| Indexes and shard keys of models | `python/bsonic/indexes.py` |
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |

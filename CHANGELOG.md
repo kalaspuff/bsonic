@@ -129,6 +129,27 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   class. `bsonic.Repository[User]` subclasses hold the queries of an aggregate
   ([Reading and writing models](docs/guides/repositories.md),
   [ADR 0014](docs/adr/0014-repositories.md)).
+- Indexes and shard keys declared on models: `field(unique=True)`, `field(index=True)`,
+  `bsonic.ttl()` and `bsonic.Index(...)` class attributes (keys by field name or dotted path,
+  `bsonic.desc()`, `bsonic.hashed()`, `partial_filter=` as a condition, `collation=`,
+  `expire_after=`), checked against MongoDB's rules when the class is created and named as MongoDB
+  names them (with a hash of the partial filter and collation where there is one).
+  `client.ensure_indexes(*models)` creates what is missing, adopts an index with the declared keys
+  and options under another name, leaves undeclared ones alone, and raises `IndexConflictError`
+  before any change when an index differs (`modify=True` changes a TTL or `hidden` in place);
+  `client.plan_indexes()` reports what it would do. Optional unique fields, and unique keys under
+  optional embedded documents or arrays, are unique among the documents that have a value (a partial
+  filter on their types, which their equality conditions carry too, so that lookups use the index),
+  and a subclass's indexes cover its entities. Writes that a unique index refuses raise
+  `UniqueConstraintError`, which names the fields and the index and holds the value in `.value`.
+  `get_or_create(filter, **values)` finds or creates a document in one upsert, for filters of
+  equality on a unique index's fields. `bsonic.ShardKey(...)` makes its fields immutable and filters
+  every write of an instance on them, calls by id take its values as keywords (`get(order_id,
+  customer_id=...)`), `findAndModify` without the whole shard key is refused on MongoDB 7.0 before
+  any request, unique indexes must start with it, and `client.shard_collection(Model)` shards a
+  collection on test clusters. `query.hint()` takes a declared index
+  ([Indexes](docs/guides/modeling.md#indexes), [ADR
+  0015](docs/adr/0015-indexes-declared-on-models.md)).
 - An in-memory query engine in the Rust core (`bsonic_core::mql`), for the in-memory backend to
   come: filters, update operators, replacements and upserts, the sorts, skips and limits of
   finds, and find projections with the aggregation expressions they compute, answering as

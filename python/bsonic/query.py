@@ -32,6 +32,7 @@ from bsonic.expressions import (
     compile_filter,
     compile_sort,
 )
+from bsonic.indexes import Index, declared_index
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -187,10 +188,23 @@ class Query[M: Model]:
         """Batches to read ahead while iterating (default 1; ``0`` reads each when it is needed)."""
         return self._replace(_prefetch=count(batches, "prefetch", minimum=0))
 
-    def hint(self, index: str | dict[str, Any]) -> Self:
-        """The index to use: its name or its keys."""
+    def hint(self, index: Index | str | dict[str, Any]) -> Self:
+        """The index to use: one declared on the model (``hint(Place.by_kind_rating)``), its name or its keys.
+
+        Raises:
+            TypeError: An :class:`~bsonic.Index` that the model's collection does not declare.
+        """
+        if isinstance(index, Index):
+            declared = declared_index(self._repository.model_class, index)
+            if declared is None:
+                raise TypeError(
+                    f"hint() takes an index declared on {self._repository.model_class.__name__} (or a base), its "
+                    "name, or its keys"
+                )
+            return self._replace(_hint=declared.name)
         if not isinstance(index, (str, dict)):
-            raise TypeError(f"hint() takes an index name or its keys, got {type(index).__name__}")
+            got = type(index).__name__
+            raise TypeError(f"hint() takes an index declared on the model, its name or its keys, got {got}")
         return self._replace(_hint=index)
 
     def comment(self, comment: str) -> Self:

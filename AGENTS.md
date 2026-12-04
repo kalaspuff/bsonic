@@ -93,6 +93,14 @@ combinations that make no sense when the class is created), the plan if Rust nee
 `tests/unit/test_models.py`, the typing suite (`tests/typecheck/check_models.py`) and the table
 in `docs/guides/modeling.md`.
 
+**New index option** (of `bsonic.Index`, or a field option that declares an index): the parameter
+in `python/bsonic/collection.py` (`Index`), its resolution and the refusals of what MongoDB would
+refuse in `python/bsonic/indexes.py` (`_resolve`, `_check_index`, and `differences()`, which
+`ensure_indexes()` compares with), tests in `tests/unit/test_indexes.py` and
+`tests/integration/test_indexes.py` (on every topology), the typing suite
+(`tests/typecheck/check_indexes.py`), and the Indexes section of `docs/guides/modeling.md` and
+`docs/reference/configuration.md`.
+
 **New condition or update action** (a method of `Path`): the method in
 `python/bsonic/expressions.py` (check values with the path's field, and refuse misuse when the
 condition or action is built, never when it is sent), its compiled form and refusals in

@@ -41,6 +41,7 @@ from bsonic import database as database
 from bsonic import errors as errors
 from bsonic import events as events
 from bsonic import expressions as expressions
+from bsonic import indexes as indexes
 from bsonic import middleware as middleware
 from bsonic import models as models
 from bsonic import query as query
@@ -78,6 +79,7 @@ from bsonic.errors import (
     DuplicateKeyError,
     FieldError,
     FieldNotLoadedError,
+    IndexConflictError,
     InvalidDocumentError,
     InvalidResponseError,
     NetworkError,
@@ -86,6 +88,7 @@ from bsonic.errors import (
     ServerSelectionError,
     ShutdownError,
     TransactionConflictError,
+    UniqueConstraintError,
     UnsupportedTopologyError,
     ValidationError,
     VersionConflictError,
@@ -110,6 +113,7 @@ from bsonic.expressions import (
     raw_pipeline,
     raw_update,
 )
+from bsonic.indexes import IndexEntry, IndexReport, ShardKey, desc, hashed
 from bsonic.middleware import CallNext, Middleware, Request, Response
 from bsonic.models import (
     Document,
@@ -180,7 +184,10 @@ __all__ = [
     "FullDocument",
     "FullDocumentBeforeChange",
     "Index",
+    "IndexConflictError",
+    "IndexEntry",
     "IndexKeys",
+    "IndexReport",
     "InsertManyResult",
     "InsertOneResult",
     "Int64",
@@ -220,6 +227,7 @@ __all__ = [
     "ServerSelectionError",
     "ServerVersion",
     "Session",
+    "ShardKey",
     "ShutdownError",
     "Sort",
     "SortKey",
@@ -228,6 +236,7 @@ __all__ = [
     "TransactionConflictError",
     "TransactionReadConcern",
     "UUIDCodec",
+    "UniqueConstraintError",
     "UnsupportedTopologyError",
     "UpdateAction",
     "UpdateResult",
@@ -248,7 +257,9 @@ __all__ = [
     "before_update",
     "collect",
     "created_at",
+    "desc",
     "field",
+    "hashed",
     "id_field",
     "not_",
     "or_",

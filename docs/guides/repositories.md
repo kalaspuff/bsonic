@@ -60,7 +60,9 @@ many = await users.batch_get([id1, id2, id3])  # in the order given; missing one
 ```
 
 An id is checked by the id field's type, and sent as `{"_id": {"$eq": id}}`. `batch_get()` sends
-`$in` for every thousand ids.
+`$in` for every thousand ids. A sharded model takes the values of its shard key as keywords, so
+that the read goes to one shard: `orders.get(order_id, customer_id=customer_id)`
+([Shard keys](modeling.md#shard-keys)).
 
 ## Queries
 
@@ -74,7 +76,7 @@ awaited. Queries are immutable, so they can be kept and extended; each builder r
 | `limit(n)`, `skip(n)` | At most `n` documents; skip the first `n` (the server walks them all: use pages) |
 | `batch_size(n)` | Documents per batch from the server |
 | `prefetch(n)` | Batches read ahead while iterating (default 1; `0` reads each when it is needed) |
-| `hint(index)`, `comment(text)`, `timeout(seconds)` | MongoDB's `hint`, `comment` and `maxTimeMS` |
+| `hint(index)`, `comment(text)`, `timeout(seconds)` | MongoDB's `hint` (an index declared on the model, `hint(User.by_email)`, its name or its keys), `comment` and `maxTimeMS` |
 | `on_decode_error(policy)` | What to do with a document that does not fit the model ([below](#documents-that-do-not-fit)) |
 | `page_size(n)`, `after(cursor)` | [Pages](#pages) |
 
@@ -154,14 +156,15 @@ saves each document migrates a collection.
 
 | Call | MongoDB | Refused with |
 | --- | --- | --- |
-| `create(user)` | `insertOne` | `DocumentAlreadyExistsError` when a document has the id |
-| `put(user)` | `replaceOne` with `upsert`, by id; a loaded instance writes back its undeclared keys and keeps its `created_at` | |
+| `create(user)` | `insertOne` | `DocumentAlreadyExistsError` when a document has the id, `UniqueConstraintError` for another unique index |
+| `put(user)` | `replaceOne` with `upsert`, by id; a loaded instance writes back its undeclared keys and keeps its `created_at` | `UniqueConstraintError` |
 | `save(user)`, new instance | `create()`: a new instance never overwrites a document | as `create()` |
 | `save(user)`, loaded instance | `updateOne` of what changed, filtered on the id and the version read | `DocumentNotFoundError` (gone), `VersionConflictError` (written by another writer since) |
 | `update(user or id, *actions)` | `findOneAndUpdate`, returning the document after the update | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard) |
 | `delete(user or id)` | `findOneAndDelete`, returning the deleted document, or `None` when it was gone | `VersionConflictError` |
 
-`save()`, `update()` and `delete()` take `condition=`, a condition the document must meet; when
+Every write of a model raises `UniqueConstraintError` when a unique index refuses a value
+([Unique fields](#unique-fields)). `save()`, `update()` and `delete()` take `condition=`, a condition the document must meet; when
 it does not hold, the write raises `ConditionalCheckFailedError`, with the stored document in
 `.document`. When a write's filter matches nothing, one read by id tells which error to raise:
 the extra read happens only on failure.
@@ -211,6 +214,39 @@ would create the field with that part only; both raise `ValueError` before any I
 the inserted document of the filter's equalities, so an equality on part of a field
 (`User.address.city == ...`, or `User.tags.contains(...)`, which MongoDB would store as the whole
 array) is refused in the same way, unless an action sets the field whole.
+
+## Unique fields
+
+A write that a unique index of the model's collection refuses raises `UniqueConstraintError`
+([Indexes](modeling.md#indexes)). It names the model's fields and the index, and keeps the value
+out of the message, in `.value`:
+
+```python
+try:
+    await members.create(Member(email=email, org_id=org, number=7))
+except bsonic.UniqueConstraintError as error:
+    error.field  # "email" (None for a compound index; .fields has every field)
+    error.index  # "email_1"
+    error.value  # the email (a dict by field for a compound index)
+```
+
+bsonic knows the fields of the indexes it named; for an index it adopted under another name, it
+takes them from the key pattern the server reports. The error is a `ConditionalCheckFailedError`
+and keeps the server's code (11000). `create()` of an id that is taken stays
+`DocumentAlreadyExistsError`.
+
+`get_or_create(filter, **values)` returns the document that meets the filter, or creates it from
+the filter's equalities, `values` and the defaults, in one `findOneAndUpdate` with `upsert`:
+
+```python
+member, created = await members.get_or_create(Member.email == email, org_id=org, number=7)
+```
+
+Callers that race create one document only when a unique index covers exactly the filter's fields:
+the index refuses the second insert, and the losing call reads the winner's document instead.
+So the filter must be equality on the fields of a unique index of the model (or on its id), or
+`get_or_create()` raises `TypeError` before any request. Like other upserts, it runs no hooks and
+no model validators, and the values are checked as `set_on_insert()` checks them.
 
 ## Writes by filter
 
