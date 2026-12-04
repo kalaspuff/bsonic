@@ -27,7 +27,7 @@ description: Default workflow for any change to the bsonic library (Rust core, P
    cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings
    uv run ruff format --check python tests examples scripts && uv run ruff check python tests examples scripts
    uvx --from actionlint-py actionlint && uv run pyrefly check && uv run python scripts/check_typing.py
-   uv run python scripts/check_consistency.py
+   uv run python scripts/check_consistency.py && uv run python scripts/check_guides.py
    cargo test --workspace && uv run pytest -n auto --dist worksteal
    make test-memory    # the integration tests on the in-memory MongoDB
    ```

@@ -11,6 +11,7 @@ needs pydantic 2.11 or later:
 uv add 'bsonic[pydantic]'
 ```
 
+<!-- check -->
 ```python
 from datetime import datetime
 from typing import Annotated
@@ -41,8 +42,12 @@ ada = await Customer.create(client, email="ada@example.com", name="Ada")
 ada.address = Address(street="St James's Square", city="London")  # validated by pydantic
 await ada.save()  # sends what changed, if the document's version is still ada.version
 await ada.increment(bsonic.attr(Customer.visits))
-londoners = await Customer.find(client, Customer.address.city == "London").all()
+londoners = await Customer.find(client, bsonic.attr(Customer.address).city == "London").all()
 ```
+
+`bsonic.attr()` gives type checkers the path of a field ([Typed paths](#typed-paths)); a path
+into an optional embedded document (`address: Address | None`) starts with it, since they see
+`Customer.address.city` as an attribute of a value that can be `None`.
 
 bsonic imports pydantic only when a program uses `bsonic.PydanticModel`; without pydantic
 installed, using it raises an `ImportError` that names the extra. [examples/pydantic_models.py](../../examples/pydantic_models.py)
@@ -190,10 +195,17 @@ builds a condition, `Customer.address.city` a path into the embedded document, a
 instead, the fields' values (`str`); `bsonic.attr()` types a path for them, and returns it at
 runtime:
 
+<!-- check -->
 ```python
-ada = await Customer.find(client, bsonic.attr(Customer.email) == "ada@example.com").first()  # Customer | None
+ada = await Customer.find(client, bsonic.attr(Customer.email) == "ada@example.com").one()  # Customer
 await ada.update(bsonic.attr(Customer.visits).increment(2))
-bsonic.attr(Customer.visits) >= "1"  # refused by pyright, mypy and pyrefly
+first = await Customer.find(client).sort(bsonic.attr(Customer.name)).first()  # Customer | None
+if first is not None:
+    await first.update(bsonic.attr(Customer.visits).increment())
+```
+
+```python
+bsonic.attr(Customer.visits) >= "1"  # refused by pyright, mypy and pyrefly (and by bsonic: ValidationError)
 ```
 
 A path into a union of models whose members declare a field differently (each its own `Literal`

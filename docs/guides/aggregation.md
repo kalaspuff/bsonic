@@ -5,6 +5,12 @@ A model's aggregation is a pipeline built with the typed paths that queries take
 documents, accumulators that sum and collect them, and a result model that bsonic's Rust core
 decodes the results into. Raw stages cover what the builder does not.
 
+<!-- check-setup
+await User.create(client, name="Ada", age=36, address=Address(city="London"))
+await User.create(client, name="Alan", address=Address(city="London"))
+await User.create(client, name="Grace", age=85)  # no address: grouped under None
+-->
+<!-- check -->
 ```python
 import bsonic
 from bsonic import Attr, field
