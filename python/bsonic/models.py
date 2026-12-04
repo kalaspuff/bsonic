@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import copy as _copy
+import difflib
 import re
 import sys
 import types
@@ -34,6 +35,7 @@ from bsonic._schema import (
 from bsonic.attributes import MISSING, FieldInfo, created_at, field, id_field, ttl, updated_at, version
 from bsonic.errors import DocumentDecodeError, FieldError, FieldNotLoadedError
 from bsonic.expressions import Attr, Path, _unwrap
+from bsonic.indexes import ShardKey, check_declarations, model_indexes
 from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
@@ -482,10 +484,23 @@ class ModelMeta(type):
             for attr, path in paths_of_class.items():
                 if attr not in slotted:
                     type.__setattr__(cls, attr, path)
+        check_declarations(cls, namespace, is_model=is_model, declares_collection=collection is not None)
+        for value in namespace.values():
+            if isinstance(value, ShardKey):
+                # MongoDB moves a document whose shard key changes between shards: the fields stay.
+                for key, _ in value.keys:
+                    declared_field = infos.get(key.split(".", 1)[0])
+                    if declared_field is None:
+                        close = difflib.get_close_matches(key.split(".", 1)[0], list(infos), n=1)
+                        hint = f"; did you mean {close[0]!r}?" if close else ""
+                        raise TypeError(f"{where}: the shard key names {key!r}, which is not a field{hint}")
+                    declared_field.info.immutable = True
         if not library:
             # An annotation that names a class defined later: the schema is built on first use.
             with contextlib.suppress(NameError):
                 schema_of(cls)
+                if is_model and not abstract:
+                    model_indexes(cls)  # refuses indexes that MongoDB would, now rather than at ensure_indexes()
         return cls  # pyrefly: ignore[bad-return]
 
 
