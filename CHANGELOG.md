@@ -39,7 +39,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   documents), with fields annotated `Attr[T]` and declared with `field()`, `id_field()`,
   `created_at()`, `updated_at()`, `version()` and `ttl()`. Type checkers (pyright, mypy, pyrefly)
   know the constructor, the values and the paths (`User.age`). Values live in slots, are
-  validated on construction and assignment (`ValidationError.errors` lists each `FieldError`),
+  validated on construction and assignment (`ValidationError.errors` lists each `FieldError`;
+  each class compiles a constructor for its fields, which takes them as keyword arguments),
   and are stored as their annotations say: `str`, `int`, `float`, `Decimal`, `bool`, `bytes`,
   aware `datetime`, `date`, `timedelta`, `UUID`, `ObjectId`, enums, literals, lists, tuples,
   sets, dicts, embedded documents, optional values, unions told apart by their BSON types, and

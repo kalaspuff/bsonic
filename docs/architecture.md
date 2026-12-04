@@ -263,6 +263,11 @@ defaults, and the plans of the documents it embeds ([ADR 0010](adr/0010-models-i
 * **Encoding** (`encoder.rs`) writes an instance's fields in declaration order, the id first,
   checking each value against its kind (lists appended to after validation, say) and refusing
   keys that MongoDB would read as operators or paths.
+* **Constructors** (`models.py`): a concrete class compiles an `__init__` of its own as its
+  first instance is built, written out for its fields (keyword parameters, as `dataclasses`
+  writes them): the same steps and checks as the generic one, except that a value its field's
+  check would return as it is (`_schema.exact_test`: an exact `str` for a `str` field, say) is
+  set without calling the check. A class that defines `__init__` keeps it.
 * **Instances** are built and read through `instance.rs` only: `object.__new__`,
   `object.__setattr__` and `object.__delattr__` on the instance's slots, and attribute reads. No
   `unsafe` code touches objects: both crates forbid it ([ADR 0018](adr/0018-no-unsafe-code.md)).

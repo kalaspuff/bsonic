@@ -320,6 +320,41 @@ def _check_object_id(value: Any) -> ObjectId:
     raise ValueError(f"expected ObjectId, got {_got(value)}")
 
 
+def exact_test(spec: TypeSpec, value: str, bind: Callable[[Any], str]) -> str | None:
+    """A Python expression of the variable ``value``, true only of values that ``spec.check`` returns as they are.
+
+    Generated code (a model's ``__init__``) sets such values without calling the check, and calls
+    it for the others, which it normalizes or refuses: the expression must never be true of a
+    value that the check would change or refuse. ``None`` when the type has none. ``bind`` gives
+    the name under which the code sees an object it needs (``type``, a class): the expression uses
+    no other, since a variable of the code (a field's) may have the name of a builtin.
+    """
+    check = spec.check
+    of = f"{bind(type)}({value})"
+    if check is _check_str:
+        return f"{of} is {bind(str)}"
+    if check is _check_int:
+        return f"({of} is {bind(int)} and {_INT64_MIN} <= {value} <= {_INT64_MAX})"
+    if check is _check_float:
+        return f"{of} is {bind(float)}"
+    if check is _check_bool:
+        return f"({value} is True or {value} is False)"
+    if check is _check_bytes:
+        return f"{of} is {bind(bytes)}"
+    if check is _check_object_id:
+        return f"{of} is {bind(ObjectId)}"
+    if check is _check_datetime:
+        return f"({of} is {bind(_dt.datetime)} and {value}.tzinfo is {bind(UTC)} and not {value}.microsecond % 1000)"
+    if check is _check_any:
+        return "True"
+    if spec.form == "document" and len(spec.documents) == 1:  # the check of _document_spec: isinstance
+        return f"{of} is {bind(spec.documents[0])}"
+    if spec.form == "optional" and spec.inner is not None:  # the check of _optional_spec: None, or the inner one
+        inner = exact_test(spec.inner, value, bind)
+        return None if inner is None else f"({value} is None or {inner})"
+    return None
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 

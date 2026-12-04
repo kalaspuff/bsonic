@@ -35,7 +35,11 @@ User.age                                 # the field's path, for queries and ind
 Type checkers know the constructor (which fields are required, and their types), the values on
 instances (`ada.age` is `int | None`) and the paths on the class (`User.age` is
 `Attr[int | None]`), which build conditions and updates ([Queries and updates](queries.md)).
-Reading a value runs no Python code: values live in the instance's `__slots__`.
+Reading a value runs no Python code: values live in the instance's `__slots__`. The constructor
+takes the fields as keyword arguments (`help(User)` names them): each class compiles its own as its
+first instance is built, which checks every value as assignment does, and sets a value that its
+check would keep as it is (a `str` for a `str` field, an `int` that fits in 64 bits) without running
+the check. A class may define an `__init__` of its own that calls `super().__init__(**values)`.
 
 A client's repositories read and write them ([Reading and writing models](repositories.md));
 `to_document()` and `from_document()` convert to and from the documents that collections of
