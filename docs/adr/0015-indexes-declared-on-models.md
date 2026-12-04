@@ -22,9 +22,10 @@ starts with the shard key, and before MongoDB 7.1 `findAndModify` needs the whol
   `bsonic.ShardKey(...)` on the class that declares the collection. Keys are field names or dotted
   paths, translated to stored names; what MongoDB would refuse (limits, TTL rules, partial filter
   operators, hashed unique indexes, unique indexes that a sharded collection cannot enforce) raises
-  `TypeError` then, not at deployment, and so do index options on fields of embedded documents,
-  which the models that embed them declare with paths. Models take no `sparse=`. Text and geospatial
-  indexes stay on `Collection.create_indexes()` until text search and geo queries exist.
+  `TypeError` then, not at deployment, and so do index options on fields of embedded document
+  classes (not abstract ones, whose fields models inherit), which the models that embed them
+  declare with paths. Models take no `sparse=`. Text and geospatial indexes stay on
+  `Collection.create_indexes()` until text search and geo queries exist.
 * **MongoDB's names**, so that indexes created by hand or by other tools are recognized: an index
   with a partial filter or a collation (bsonic's own included) adds 8 hex digits of a BLAKE2b hash
   of their BSON, since indexes on the same keys with other options need other names. A `name=` is

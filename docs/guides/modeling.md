@@ -285,9 +285,10 @@ report = await client.ensure_indexes(Member)  # a deployment step: creates what 
   `bsonic.desc()` and `bsonic.hashed()` for the direction or kind. They are checked when the class
   is created, with a suggestion for a typo, and translated to stored names. Strings are used rather
   than the paths, which do not exist yet while the class body runs. Indexes are declared on models:
-  a field of an embedded document takes no `unique=`, `index=` or `bsonic.ttl()`, and the models
-  that embed it declare `bsonic.Index("address.city", ...)`. Text and geospatial indexes are created
-  with `Collection.create_indexes()`.
+  a field of an embedded document class takes no `unique=`, `index=` or `bsonic.ttl()`, and the
+  models that embed it declare `bsonic.Index("address.city", ...)`; an abstract class's fields may,
+  for the models that inherit them. Text and geospatial indexes are created with
+  `Collection.create_indexes()`.
 - **Names** are MongoDB's own (`org_id_1_number_1`), so that indexes created by hand or by other
   tools are recognized. An index with a partial filter or a collation adds 8 hex digits of a hash
   of them (`number_1_3f9a0c2e`), since indexes on the same keys with other options need other

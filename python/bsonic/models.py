@@ -304,6 +304,35 @@ def _check_name(value: object, what: str, where: str) -> str:
     return value
 
 
+def _refuse_indexes_of_embedded(name: str, infos: Mapping[str, Declared]) -> None:
+    """Refuses index options on the fields of an embedded document class, which declares no indexes.
+
+    An abstract document class may declare them: a model that inherits its fields indexes them.
+    """
+    for attr, declared in infos.items():
+        info = declared.info
+        if not (info.unique or info.index or info.role == "ttl"):
+            continue
+        if info.role == "ttl":
+            option, keywords = "bsonic.ttl()", ", expire_after=0"
+        elif info.unique:
+            option, keywords = "field(unique=True)", ", unique=True"
+        else:
+            option, keywords = "field(index=True)", ""
+        index = f'bsonic.Index("<field>.{attr}"{keywords})'
+        owner = declared.owner
+        if owner is None:
+            raise TypeError(
+                f"{name}.{attr}: {option} declares an index, and {name} is an embedded document: declare {index} on "
+                f"the models that embed {name}"
+            )
+        raise TypeError(
+            f"{name}.{attr}: {option}, which {name} inherits from {owner.__name__}, declares an index, and {name} is "
+            f"an embedded document: redeclare {attr} in {name} without it, and declare {index} on the models that "
+            f"embed {name}"
+        )
+
+
 class ModelMeta(type):
     """The metaclass of models and embedded documents.
 
@@ -414,20 +443,11 @@ class ModelMeta(type):
                 )
             value = namespace.pop(attr, MISSING)
             info = value if isinstance(value, FieldInfo) else FieldInfo(default=value)
-            if not is_model and (info.unique or info.index or info.role == "ttl"):
-                if info.role == "ttl":
-                    option, keywords = "bsonic.ttl()", ", expire_after=0"
-                elif info.unique:
-                    option, keywords = "field(unique=True)", ", unique=True"
-                else:
-                    option, keywords = "field(index=True)", ""
-                raise TypeError(
-                    f"{where}.{attr}: {option} declares an index, and indexes are declared on models: declare "
-                    f'bsonic.Index("<field>.{attr}"{keywords}) on the models that embed {name}'
-                )
             declared = Declared(info, None)
             infos[attr] = declared
             own.append(declared)
+        if not is_model and not abstract:
+            _refuse_indexes_of_embedded(where, infos)
         for attr, value in namespace.items():
             if isinstance(value, FieldInfo):
                 raise TypeError(f"{where}.{attr}: a field needs an annotation ({attr}: Attr[...] = field(...))")
