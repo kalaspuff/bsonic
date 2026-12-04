@@ -1,0 +1,741 @@
+//! The backend on the official MongoDB driver (the `mongodb` crate): connection strings, SRV,
+//! TLS, authentication, server selection, connection pools, retryable reads and writes.
+//!
+//! Requests reach the driver as raw BSON where its API takes it (documents to insert and
+//! replacements), and cursors hand over the server's replies without copying
+//! (`RawBatchCursor`, `SessionRawBatchCursor`). Filters, updates and pipelines go through the
+//! driver's `Document`. Sessions are the driver's `ClientSession`s.
+
+mod errors;
+
+use std::any::Any;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bson::{Document, RawArray, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf};
+use futures_util::StreamExt;
+use mongodb::event::EventHandler;
+use mongodb::event::cmap::{CmapEvent, ConnectionCheckoutFailedReason};
+use mongodb::event::sdam::SdamEvent;
+use mongodb::options::{
+    Acknowledgment as DriverAcknowledgment, AggregateOptions, ClientOptions, Collation, Compressor, CountOptions,
+    DeleteOptions, FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions, ReadConcern, ReadPreference,
+    ReplaceOptions, SelectionCriteria, SessionOptions as DriverSessionOptions,
+    TransactionOptions as DriverTransactionOptions, UpdateModifications, UpdateOptions, WriteConcern,
+};
+use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor, SessionRawBatchCursor};
+use mongodb::{ClientSession, Collection, IndexModel};
+
+use super::{
+    AggregateRequest, Backend, Batch, BatchSource, CountRequest, CursorPage, CursorPort, DeleteRequest, FindRequest,
+    Hint, IndexSpec, Namespace, QueryOptions, ReplaceRequest, SessionOptions, SessionPort, TransactionOptions, Update,
+    UpdateOutput, UpdateRequest,
+};
+use crate::config::{Acknowledgment, ClientConfig, WriteConcernConfig, duration};
+use crate::error::{Error, ErrorKind, Result};
+use crate::events::{Event, EventBus, EventKind};
+pub use errors::classify;
+
+/// The server's code for a database or collection that does not exist.
+const NAMESPACE_NOT_FOUND: i32 = 26;
+
+/// Connections per server when neither the connection string (`maxPoolSize`) nor the
+/// configuration says.
+pub const DEFAULT_MAX_POOL_SIZE: u32 = 100;
+
+/// A deployment reached through the official driver.
+#[derive(Debug)]
+pub struct DriverBackend {
+    client: mongodb::Client,
+}
+
+impl DriverBackend {
+    /// A backend for the deployment `config` names. Parses the connection string (looking up
+    /// SRV and TXT records for `mongodb+srv://`) but does not wait for a server: the first
+    /// operation does, for up to `server_selection_timeout`.
+    ///
+    /// Must run on the Tokio runtime that runs the operations (the driver starts its monitors
+    /// on it).
+    pub async fn connect(config: &ClientConfig, events: Arc<EventBus>) -> Result<Self> {
+        let options = client_options(config, events).await?;
+        let client =
+            mongodb::Client::with_options(options).map_err(|error| errors::configuration(error, &config.uri))?;
+        Ok(Self { client })
+    }
+
+    fn collection(&self, namespace: &Namespace) -> Collection<RawDocumentBuf> {
+        self.client.database(&namespace.database).collection(&namespace.collection)
+    }
+}
+
+async fn client_options(config: &ClientConfig, events: Arc<EventBus>) -> Result<ClientOptions> {
+    let mut options =
+        ClientOptions::parse(&config.uri).await.map_err(|error| errors::configuration(error, &config.uri))?;
+    if let Some(name) = &config.app_name {
+        options.app_name = Some(name.clone());
+    }
+    if let Some(username) = &config.username {
+        let mut credential = options.credential.take().unwrap_or_default();
+        credential.username = Some(username.clone());
+        credential.password.clone_from(&config.password);
+        options.credential = Some(credential);
+    }
+    if let Some(source) = &config.auth_source {
+        match options.credential.as_mut() {
+            Some(credential) => credential.source = Some(source.clone()),
+            None => return Err(Error::config("auth_source requires a username (or a user in the connection string)")),
+        }
+    }
+    let seconds = |value: Option<f64>| value.map(duration);
+    if config.connect_timeout.is_some() {
+        options.connect_timeout = seconds(config.connect_timeout);
+    }
+    if config.server_selection_timeout.is_some() {
+        options.server_selection_timeout = seconds(config.server_selection_timeout);
+    }
+    if config.max_idle_time.is_some() {
+        options.max_idle_time = seconds(config.max_idle_time);
+    }
+    if config.max_pool_size.is_some() {
+        options.max_pool_size = config.max_pool_size;
+    }
+    // The driver's own default is 10 connections; the connection pool specification, and the
+    // other official drivers, use 100, which suits an application of many concurrent tasks.
+    if options.max_pool_size.is_none() {
+        options.max_pool_size = Some(DEFAULT_MAX_POOL_SIZE);
+    }
+    if config.min_pool_size.is_some() {
+        options.min_pool_size = config.min_pool_size;
+    }
+    if config.retry_reads.is_some() {
+        options.retry_reads = config.retry_reads;
+    }
+    if config.retry_writes.is_some() {
+        options.retry_writes = config.retry_writes;
+    }
+    if config.direct_connection.is_some() {
+        options.direct_connection = config.direct_connection;
+    }
+    if let Some(mode) = &config.read_preference {
+        let preference = match mode.as_str() {
+            "primary" => ReadPreference::Primary,
+            "primaryPreferred" => ReadPreference::PrimaryPreferred { options: None },
+            "secondary" => ReadPreference::Secondary { options: None },
+            "secondaryPreferred" => ReadPreference::SecondaryPreferred { options: None },
+            "nearest" => ReadPreference::Nearest { options: None },
+            other => return Err(Error::config(format!("unknown read_preference {other:?}"))),
+        };
+        options.selection_criteria = Some(SelectionCriteria::ReadPreference(preference));
+    }
+    if let Some(level) = &config.read_concern {
+        options.read_concern = Some(read_concern(level).map_err(Error::config)?);
+    }
+    if let Some(concern) = &config.write_concern {
+        options.write_concern = Some(write_concern(options.write_concern.take().unwrap_or_default(), concern));
+    }
+    if matches!(options.write_concern, Some(WriteConcern { w: Some(DriverAcknowledgment::Nodes(0)), .. })) {
+        return Err(Error::config(
+            "w=0 (unacknowledged writes) is not supported: bsonic reports the outcome of every write",
+        ));
+    }
+    if let Some(names) = &config.compressors {
+        let compressors = names
+            .iter()
+            .map(|name| match name.as_str() {
+                "snappy" => Ok(Compressor::Snappy),
+                "zlib" => Ok(Compressor::Zlib { level: None }),
+                other => Err(Error::config(format!("unknown compressor {other:?}"))),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        options.compressors = Some(compressors);
+    }
+    let pool_events = events.clone();
+    options.cmap_event_handler = Some(EventHandler::callback(move |event| pool_event(&pool_events, event)));
+    options.sdam_event_handler = Some(EventHandler::callback(move |event| server_event(&events, event)));
+    Ok(options)
+}
+
+fn read_concern(level: &str) -> std::result::Result<ReadConcern, String> {
+    Ok(match level {
+        "local" => ReadConcern::local(),
+        "majority" => ReadConcern::majority(),
+        "linearizable" => ReadConcern::linearizable(),
+        "available" => ReadConcern::available(),
+        "snapshot" => ReadConcern::snapshot(),
+        other => return Err(format!("unknown read_concern {other:?}")),
+    })
+}
+
+/// `write_concern` (of the connection string, or a default) with what `config` sets.
+fn write_concern(mut write_concern: WriteConcern, config: &WriteConcernConfig) -> WriteConcern {
+    match &config.w {
+        Some(Acknowledgment::Nodes(nodes)) => write_concern.w = Some(DriverAcknowledgment::Nodes(*nodes)),
+        Some(Acknowledgment::Name(name)) if name == "majority" => {
+            write_concern.w = Some(DriverAcknowledgment::Majority);
+        }
+        Some(Acknowledgment::Name(name)) => write_concern.w = Some(DriverAcknowledgment::Custom(name.clone())),
+        None => {}
+    }
+    if config.journal.is_some() {
+        write_concern.journal = config.journal;
+    }
+    if let Some(timeout) = config.timeout {
+        write_concern.w_timeout = Some(duration(timeout));
+    }
+    write_concern
+}
+
+fn transaction_options(options: &TransactionOptions) -> Result<DriverTransactionOptions> {
+    let mut driver = DriverTransactionOptions::default();
+    if let Some(level) = &options.read_concern {
+        driver.read_concern = Some(read_concern(level).map_err(Error::invalid_argument)?);
+    }
+    if let Some(concern) = &options.write_concern {
+        let concern = write_concern(WriteConcern::default(), concern);
+        if matches!(concern.w, Some(DriverAcknowledgment::Nodes(0))) {
+            return Err(Error::invalid_argument(
+                "w=0 (unacknowledged writes) is not supported: bsonic reports the outcome of every write",
+            ));
+        }
+        driver.write_concern = Some(concern);
+    }
+    driver.max_commit_time = options.max_commit_time;
+    Ok(driver)
+}
+
+/// A session of the driver.
+#[derive(Debug)]
+struct DriverSession {
+    session: ClientSession,
+    in_transaction: bool,
+}
+
+#[async_trait]
+impl SessionPort for DriverSession {
+    fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
+    async fn start_transaction(&mut self, options: TransactionOptions) -> Result<()> {
+        let options = transaction_options(&options)?;
+        self.session.start_transaction().with_options(options).await.map_err(classify)?;
+        self.in_transaction = true;
+        Ok(())
+    }
+
+    async fn commit_transaction(&mut self) -> Result<()> {
+        self.session.commit_transaction().await.map_err(classify)?;
+        self.in_transaction = false;
+        Ok(())
+    }
+
+    async fn abort_transaction(&mut self) -> Result<()> {
+        let result = self.session.abort_transaction().await;
+        self.in_transaction = false;
+        result.map_err(classify)
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// The driver's session of `session`, which must be one this backend started.
+fn driver_session(session: Option<&mut dyn SessionPort>) -> Result<Option<&mut ClientSession>> {
+    match session {
+        None => Ok(None),
+        Some(session) => match session.as_any_mut().downcast_mut::<DriverSession>() {
+            Some(session) => Ok(Some(&mut session.session)),
+            None => Err(Error::invalid_argument("the session was started by another backend")),
+        },
+    }
+}
+
+/// Runs a driver action, in `session` when there is one (the action is written once and built in
+/// the arm that runs).
+macro_rules! run {
+    ($action:expr, $session:expr) => {
+        match $session {
+            Some(session) => $action.session(session).await,
+            None => $action.await,
+        }
+    };
+}
+
+fn pool_event(events: &EventBus, event: CmapEvent) {
+    match event {
+        CmapEvent::PoolCleared(cleared) => events.emit(EventKind::PoolCleared, || {
+            Event::new(EventKind::PoolCleared, format!("the connection pool of {} was cleared", cleared.address))
+                .field("address", &cleared.address)
+        }),
+        CmapEvent::ConnectionCheckoutFailed(failed) => events.emit(EventKind::PoolCheckoutFailed, || {
+            let reason = match failed.reason {
+                ConnectionCheckoutFailedReason::Timeout => "timeout",
+                ConnectionCheckoutFailedReason::ConnectionError => "connection_error",
+                _ => "other",
+            };
+            Event::new(
+                EventKind::PoolCheckoutFailed,
+                format!("no connection to {} could be checked out", failed.address),
+            )
+            .field("address", &failed.address)
+            .field("reason", reason)
+        }),
+        _ => {}
+    }
+}
+
+fn server_event(events: &EventBus, event: SdamEvent) {
+    match event {
+        SdamEvent::ServerDescriptionChanged(changed) => {
+            let previous = changed.previous_description.server_type();
+            let new = changed.new_description.server_type();
+            if previous != new {
+                events.emit(EventKind::ServerChanged, || {
+                    Event::new(
+                        EventKind::ServerChanged,
+                        format!("{} is now {new:?} (was {previous:?})", changed.address),
+                    )
+                    .field("address", &changed.address)
+                    .field("previous", format!("{previous:?}"))
+                    .field("new", format!("{new:?}"))
+                });
+            }
+        }
+        SdamEvent::ServerHeartbeatFailed(failed) => events.emit(EventKind::ServerHeartbeatFailed, || {
+            let error = classify(failed.failure.clone());
+            Event::new(
+                EventKind::ServerHeartbeatFailed,
+                format!("{} did not answer its heartbeat", failed.server_address),
+            )
+            .field("address", &failed.server_address)
+            .field("error", error.kind.name())
+            .field("duration", failed.duration.as_secs_f64())
+        }),
+        _ => {}
+    }
+}
+
+/// The driver's `Document` of raw BSON (filters, updates and pipelines; the driver's API takes
+/// no raw BSON for them).
+fn document(raw: &RawDocument) -> Result<Document> {
+    Document::try_from(raw).map_err(|error| Error::invalid_argument(format!("invalid BSON document: {error}")))
+}
+
+fn optional_document(raw: Option<&RawDocumentBuf>) -> Result<Option<Document>> {
+    raw.map(|raw| document(raw)).transpose()
+}
+
+fn hint(hint: Option<&Hint>) -> Result<Option<DriverHint>> {
+    Ok(match hint {
+        None => None,
+        Some(Hint::Name(name)) => Some(DriverHint::Name(name.clone())),
+        Some(Hint::Keys(keys)) => Some(DriverHint::Keys(document(keys)?)),
+    })
+}
+
+fn collation(raw: Option<&RawDocumentBuf>) -> Result<Option<Collation>> {
+    raw.map(|raw| {
+        bson::deserialize_from_document(document(raw)?).map_err(|error| {
+            Error::invalid_argument(format!(
+                "invalid collation (a document such as {{\"locale\": \"en\", \"strength\": 2}}): {error}"
+            ))
+        })
+    })
+    .transpose()
+}
+
+fn comment(options: &QueryOptions) -> Option<bson::Bson> {
+    options.comment.clone().map(bson::Bson::String)
+}
+
+fn find_options(request: &FindRequest) -> Result<FindOptions> {
+    let mut options = FindOptions::default();
+    options.projection = optional_document(request.projection.as_ref())?;
+    options.sort = optional_document(request.sort.as_ref())?;
+    options.skip = request.skip;
+    options.limit = request.limit;
+    options.batch_size = request.batch_size;
+    options.max_time = request.max_time;
+    options.allow_disk_use = request.allow_disk_use;
+    options.hint = hint(request.options.hint.as_ref())?;
+    options.collation = collation(request.options.collation.as_ref())?;
+    options.comment = comment(&request.options);
+    Ok(options)
+}
+
+fn update_options(
+    upsert: bool,
+    array_filters: Option<&[RawDocumentBuf]>,
+    query: &QueryOptions,
+) -> Result<UpdateOptions> {
+    let mut options = UpdateOptions::default();
+    options.upsert = Some(upsert);
+    options.array_filters =
+        array_filters.map(|filters| filters.iter().map(|filter| document(filter)).collect()).transpose()?;
+    options.hint = hint(query.hint.as_ref())?;
+    options.collation = collation(query.collation.as_ref())?;
+    options.comment = comment(query);
+    Ok(options)
+}
+
+fn update_output(result: mongodb::results::UpdateResult) -> Result<UpdateOutput> {
+    let upserted_id = result
+        .upserted_id
+        .map(|id| RawBson::try_from(id).map_err(|error| Error::new(ErrorKind::InvalidResponse, error.to_string())))
+        .transpose()?;
+    Ok(UpdateOutput { matched_count: result.matched_count, modified_count: result.modified_count, upserted_id })
+}
+
+/// A batch of the driver: the server's reply, decoded in place.
+struct DriverBatch(RawBatch);
+
+impl BatchSource for DriverBatch {
+    fn documents(&self) -> Result<&RawArray> {
+        self.0.doc_slices().map_err(classify)
+    }
+}
+
+/// Whether the reply of a batch closed the cursor (its id is 0).
+fn closes_cursor(batch: &RawBatch) -> bool {
+    let id = batch.as_raw_document().get_document("cursor").ok().and_then(|cursor| cursor.get("id").ok().flatten());
+    !matches!(id, Some(RawBsonRef::Int64(id)) if id != 0)
+}
+
+#[derive(Debug)]
+struct DriverCursor {
+    cursor: RawBatchCursor,
+    exhausted: bool,
+}
+
+/// The batch the driver read, or `None` (the cursor is exhausted then).
+fn next(exhausted: &mut bool, next: Option<mongodb::error::Result<RawBatch>>) -> Result<Option<Batch>> {
+    match next {
+        None => {
+            *exhausted = true;
+            Ok(None)
+        }
+        Some(Ok(batch)) => {
+            *exhausted = closes_cursor(&batch);
+            Ok(Some(Batch::new(DriverBatch(batch))))
+        }
+        Some(Err(error)) => Err(classify(error)),
+    }
+}
+
+#[async_trait]
+impl CursorPort for DriverCursor {
+    async fn next_batch(&mut self, _session: Option<&mut dyn SessionPort>) -> Result<Option<Batch>> {
+        if self.exhausted {
+            return Ok(None);
+        }
+        let batch = self.cursor.next().await;
+        next(&mut self.exhausted, batch)
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+}
+
+/// A cursor opened in a session: it reads its batches in that session.
+#[derive(Debug)]
+struct DriverSessionCursor {
+    cursor: SessionRawBatchCursor,
+    exhausted: bool,
+}
+
+#[async_trait]
+impl CursorPort for DriverSessionCursor {
+    async fn next_batch(&mut self, session: Option<&mut dyn SessionPort>) -> Result<Option<Batch>> {
+        if self.exhausted {
+            return Ok(None);
+        }
+        let Some(session) = driver_session(session)? else {
+            return Err(Error::invalid_argument("a cursor of a session reads its batches in that session"));
+        };
+        let batch = self.cursor.stream(session).next().await;
+        next(&mut self.exhausted, batch)
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+}
+
+/// The first batch of a new cursor, and the cursor if the server has more.
+async fn first_page(mut cursor: RawBatchCursor) -> Result<CursorPage> {
+    let batch = cursor.next().await;
+    page(batch, |exhausted| Box::new(DriverCursor { cursor, exhausted }))
+}
+
+/// The first batch of a new cursor of `session`, and the cursor if the server has more.
+async fn first_session_page(mut cursor: SessionRawBatchCursor, session: &mut ClientSession) -> Result<CursorPage> {
+    let batch = cursor.stream(session).next().await;
+    page(batch, |exhausted| Box::new(DriverSessionCursor { cursor, exhausted }))
+}
+
+fn page(
+    first: Option<mongodb::error::Result<RawBatch>>,
+    cursor: impl FnOnce(bool) -> Box<dyn CursorPort>,
+) -> Result<CursorPage> {
+    let batch = match first {
+        Some(Ok(batch)) => batch,
+        Some(Err(error)) => return Err(classify(error)),
+        None => return Err(Error::new(ErrorKind::InvalidResponse, "the server's reply had no first batch")),
+    };
+    let more = !closes_cursor(&batch);
+    Ok(CursorPage { batch: Batch::new(DriverBatch(batch)), cursor: more.then(|| cursor(false)) })
+}
+
+#[async_trait]
+impl Backend for DriverBackend {
+    fn name(&self) -> &'static str {
+        "mongodb"
+    }
+
+    async fn start_session(&self, options: SessionOptions) -> Result<Box<dyn SessionPort>> {
+        let mut driver = DriverSessionOptions::default();
+        driver.causal_consistency = options.causal_consistency;
+        driver.default_transaction_options =
+            options.default_transaction.as_ref().map(transaction_options).transpose()?;
+        let session = self.client.start_session().with_options(driver).await.map_err(classify)?;
+        Ok(Box::new(DriverSession { session, in_transaction: false }))
+    }
+
+    async fn command(
+        &self,
+        database: &str,
+        command: RawDocumentBuf,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<RawDocumentBuf> {
+        let session = driver_session(session)?;
+        let reply = run!(self.client.database(database).run_raw_command(command), session).map_err(classify)?;
+        RawDocumentBuf::try_from(&reply).map_err(|error| Error::new(ErrorKind::InvalidResponse, error.to_string()))
+    }
+
+    async fn list_database_names(&self) -> Result<Vec<String>> {
+        self.client.list_database_names().await.map_err(classify)
+    }
+
+    async fn drop_database(&self, database: &str) -> Result<()> {
+        self.client.database(database).drop().await.map_err(classify)
+    }
+
+    async fn list_collection_names(&self, database: &str) -> Result<Vec<String>> {
+        self.client.database(database).list_collection_names().await.map_err(classify)
+    }
+
+    async fn insert_one(
+        &self,
+        namespace: &Namespace,
+        document: RawDocumentBuf,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<()> {
+        let session = driver_session(session)?;
+        run!(self.collection(namespace).insert_one(document), session).map(drop).map_err(classify)
+    }
+
+    async fn insert_many(
+        &self,
+        namespace: &Namespace,
+        documents: Vec<RawDocumentBuf>,
+        ordered: bool,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<()> {
+        let session = driver_session(session)?;
+        run!(self.collection(namespace).insert_many(documents).ordered(ordered), session).map(drop).map_err(classify)
+    }
+
+    async fn find(
+        &self,
+        namespace: &Namespace,
+        request: FindRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<CursorPage> {
+        let options = find_options(&request)?;
+        let filter = document(&request.filter)?;
+        let collection = self.collection(namespace);
+        let find = collection.find(filter).with_options(options);
+        match driver_session(session)? {
+            Some(session) => {
+                let cursor = find.session(&mut *session).batch().await.map_err(classify)?;
+                first_session_page(cursor, session).await
+            }
+            None => first_page(find.batch().await.map_err(classify)?).await,
+        }
+    }
+
+    async fn find_one(
+        &self,
+        namespace: &Namespace,
+        request: FindRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<Option<RawDocumentBuf>> {
+        let mut options = FindOneOptions::default();
+        options.projection = optional_document(request.projection.as_ref())?;
+        options.sort = optional_document(request.sort.as_ref())?;
+        options.skip = request.skip;
+        options.max_time = request.max_time;
+        options.hint = hint(request.options.hint.as_ref())?;
+        options.collation = collation(request.options.collation.as_ref())?;
+        options.comment = comment(&request.options);
+        let filter = document(&request.filter)?;
+        let session = driver_session(session)?;
+        run!(self.collection(namespace).find_one(filter).with_options(options), session).map_err(classify)
+    }
+
+    async fn update(
+        &self,
+        namespace: &Namespace,
+        request: UpdateRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<UpdateOutput> {
+        let options = update_options(request.upsert, request.array_filters.as_deref(), &request.options)?;
+        let filter = document(&request.filter)?;
+        let update = match &request.update {
+            Update::Document(update) => UpdateModifications::Document(document(update)?),
+            Update::Pipeline(stages) => {
+                UpdateModifications::Pipeline(stages.iter().map(|stage| document(stage)).collect::<Result<_>>()?)
+            }
+        };
+        let collection = self.collection(namespace);
+        let session = driver_session(session)?;
+        let result = if request.many {
+            run!(collection.update_many(filter, update).with_options(options), session)
+        } else {
+            run!(collection.update_one(filter, update).with_options(options), session)
+        };
+        update_output(result.map_err(classify)?)
+    }
+
+    async fn replace_one(
+        &self,
+        namespace: &Namespace,
+        request: ReplaceRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<UpdateOutput> {
+        let mut options = ReplaceOptions::default();
+        options.upsert = Some(request.upsert);
+        options.hint = hint(request.options.hint.as_ref())?;
+        options.collation = collation(request.options.collation.as_ref())?;
+        options.comment = comment(&request.options);
+        let filter = document(&request.filter)?;
+        let session = driver_session(session)?;
+        let collection = self.collection(namespace);
+        update_output(
+            run!(collection.replace_one(filter, request.replacement).with_options(options), session)
+                .map_err(classify)?,
+        )
+    }
+
+    async fn delete(
+        &self,
+        namespace: &Namespace,
+        request: DeleteRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<u64> {
+        let mut options = DeleteOptions::default();
+        options.hint = hint(request.options.hint.as_ref())?;
+        options.collation = collation(request.options.collation.as_ref())?;
+        options.comment = comment(&request.options);
+        let filter = document(&request.filter)?;
+        let collection = self.collection(namespace);
+        let session = driver_session(session)?;
+        let result = if request.many {
+            run!(collection.delete_many(filter).with_options(options), session)
+        } else {
+            run!(collection.delete_one(filter).with_options(options), session)
+        };
+        Ok(result.map_err(classify)?.deleted_count)
+    }
+
+    async fn count_documents(
+        &self,
+        namespace: &Namespace,
+        request: CountRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<u64> {
+        let mut options = CountOptions::default();
+        options.skip = request.skip;
+        options.limit = request.limit;
+        options.max_time = request.max_time;
+        options.hint = hint(request.options.hint.as_ref())?;
+        options.collation = collation(request.options.collation.as_ref())?;
+        options.comment = comment(&request.options);
+        let filter = document(&request.filter)?;
+        let session = driver_session(session)?;
+        run!(self.collection(namespace).count_documents(filter).with_options(options), session).map_err(classify)
+    }
+
+    async fn aggregate(
+        &self,
+        namespace: &Namespace,
+        request: AggregateRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<CursorPage> {
+        let mut options = AggregateOptions::default();
+        options.batch_size = request.batch_size;
+        options.max_time = request.max_time;
+        options.allow_disk_use = request.allow_disk_use;
+        options.let_vars = optional_document(request.let_vars.as_ref())?;
+        options.hint = hint(request.options.hint.as_ref())?;
+        options.collation = collation(request.options.collation.as_ref())?;
+        options.comment = comment(&request.options);
+        let pipeline: Vec<Document> = request.pipeline.iter().map(|stage| document(stage)).collect::<Result<_>>()?;
+        let collection = self.collection(namespace);
+        let aggregate = collection.aggregate(pipeline).with_options(options);
+        match driver_session(session)? {
+            Some(session) => {
+                let cursor = aggregate.session(&mut *session).batch().await.map_err(classify)?;
+                first_session_page(cursor, session).await
+            }
+            None => first_page(aggregate.batch().await.map_err(classify)?).await,
+        }
+    }
+
+    async fn create_indexes(&self, namespace: &Namespace, indexes: Vec<IndexSpec>) -> Result<Vec<String>> {
+        let models = indexes
+            .into_iter()
+            .map(|index| {
+                let mut options = IndexOptions::default();
+                options.name = index.name;
+                options.unique = index.unique;
+                options.sparse = index.sparse;
+                options.expire_after = index.expire_after;
+                options.partial_filter_expression = optional_document(index.partial_filter.as_ref())?;
+                options.hidden = index.hidden;
+                options.collation = collation(index.collation.as_ref())?;
+                let mut model = IndexModel::default();
+                model.keys = document(&index.keys)?;
+                model.options = Some(options);
+                Ok(model)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let result = self.collection(namespace).create_indexes(models).await.map_err(classify)?;
+        Ok(result.index_names)
+    }
+
+    async fn list_indexes(&self, namespace: &Namespace) -> Result<CursorPage> {
+        match self.collection(namespace).list_indexes().batch().await.map_err(classify) {
+            Ok(cursor) => first_page(cursor).await,
+            // A collection that does not exist has no indexes.
+            Err(error) if error.code == Some(NAMESPACE_NOT_FOUND) => {
+                Ok(CursorPage { batch: Batch::new(RawArrayBuf::new()), cursor: None })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn drop_index(&self, namespace: &Namespace, name: &str) -> Result<()> {
+        self.collection(namespace).drop_index(name).await.map_err(classify)
+    }
+
+    async fn drop_collection(&self, namespace: &Namespace) -> Result<()> {
+        self.collection(namespace).drop().await.map_err(classify)
+    }
+
+    async fn shutdown(&self) {
+        self.client.clone().shutdown().immediate(true).await;
+    }
+}

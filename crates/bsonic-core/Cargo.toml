@@ -12,16 +12,23 @@ keywords = ["mongodb", "bson", "orm", "database"]
 categories = ["database", "asynchronous"]
 
 [dependencies]
+async-trait.workspace = true
 bson.workspace = true
 fancy-regex.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+mongodb.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
-# The differential tests of the query engine ask a real mongod (tests/mql_differential).
-mongodb = { version = "3.10", default-features = false, features = ["compat-3-3-0", "bson-3", "rustls-tls", "sync"] }
+# The differential tests of the query engine (tests/mql_differential) ask a real mongod through
+# the driver's blocking API.
+mongodb = { workspace = true, features = ["sync"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
-# The driver's sync API runs on a multi-threaded Tokio runtime.
-tokio = { version = "1.53", features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 name = "mql"

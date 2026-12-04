@@ -1,7 +1,7 @@
 # Development tasks. All Python commands run through uv, which rebuilds the native
 # extension when Rust sources change.
 
-.PHONY: help sync check lint fmt typecheck test test-rust docs-check wheels sdist clean
+.PHONY: help sync check lint fmt typecheck test test-rust test-topologies docs-check wheels sdist clean
 
 help:  ## List targets
 	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -30,8 +30,14 @@ typecheck:  ## Python type checking (pyrefly; the typing suite and examples with
 test:  ## Python tests, one worker per CPU
 	uv run pytest -n auto --dist worksteal
 
-test-rust:  ## Rust unit tests
-	cargo test --workspace
+test-rust:  ## Rust tests (the driver tests on a standalone mongod started for them)
+	uv run python scripts/mongodb.py run --topology standalone -- cargo test --workspace
+
+test-topologies:  ## Rust driver tests on a standalone server, a replica set and a sharded cluster
+	@for topology in standalone replset sharded; do \
+		echo "==> $$topology"; \
+		uv run python scripts/mongodb.py run --topology $$topology -- cargo test -p bsonic-core --test driver || exit 1; \
+	done
 
 docs-check:  ## Code/docs consistency checks
 	uv run python scripts/check_consistency.py

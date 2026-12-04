@@ -2,8 +2,37 @@
 //!
 //! The Rust core of bsonic: everything that is protocol, timing, I/O or CPU heavy. It has no
 //! Python dependency, so it can be used and tested from Rust alone.
+//!
+//! - [`Client`]: every operation, with the checks that keep values from becoming operators,
+//!   `_id`s for new documents, the client-side time limit, metrics and events; [`Session`]s and
+//!   their transactions.
+//! - [`backend`]: the port to a deployment ([`backend::Backend`]) and its implementation on the
+//!   official MongoDB driver.
+//! - [`error`]: the small, typed set of errors that the Python layer maps to exceptions.
+//! - [`mql`]: the in-memory query engine (filters, updates, projections, sorts, pipelines) that
+//!   answers like a real mongod.
+//! - [`config`], [`datetime`], [`events`], [`metrics`], [`oid`] (fork-safe ObjectIds) and [`validate`].
+//!
+//! Documents are raw BSON ([`bson::RawDocumentBuf`]) from end to end: the Python binding encodes
+//! them and decodes the server's replies in place.
 
+pub mod backend;
+pub mod client;
+pub mod config;
+pub mod datetime;
+pub mod error;
+pub mod events;
+pub mod metrics;
 pub mod mql;
+pub mod oid;
+pub mod validate;
+
+pub use bson;
+
+pub use crate::backend::{Batch, CursorPage, CursorPort, Namespace, SessionOptions, TransactionOptions};
+pub use crate::client::{Client, Session};
+pub use crate::config::ClientConfig;
+pub use crate::error::{Error, ErrorKind, Result};
 
 /// Version of the core crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
