@@ -34,6 +34,8 @@ CONFIGURATION: dict[str, Any] = {
     "`Index(...)`": bsonic.Index,
     "`Collection.find(...)`": bsonic.Collection.find,
     "`Collection.aggregate(...)`": bsonic.Collection.aggregate,
+    "`Client.start_session(...)`": bsonic.Client.start_session,
+    "`Client.run_transaction(...)`": bsonic.Client.run_transaction,
 }
 
 Check = Callable[[], Iterator[str]]

@@ -3,7 +3,7 @@
 //! ```text
 //! BsonicError                     .retryable .message .operation .code .code_name .labels .details
 //! ├── ConfigurationError          invalid client configuration or connection string
-//! │   └── UnsupportedTopologyError transactions or change streams on a standalone server
+//! │   └── UnsupportedTopologyError transactions or snapshot reads on a standalone server
 //! ├── ValidationError             an invalid request, refused before it is sent
 //! │   └── InvalidDocumentError    a value that cannot be stored as BSON
 //! ├── ServerError                 MongoDB refused the operation
@@ -40,7 +40,7 @@ create_exception!(
     bsonic.errors,
     UnsupportedTopologyError,
     ConfigurationError,
-    "The deployment cannot do what was asked: transactions and change streams need a replica set or a sharded cluster."
+    "The deployment cannot do what was asked: transactions and snapshot reads need a replica set or a sharded cluster."
 );
 create_exception!(bsonic.errors, ValidationError, BsonicError, "An invalid request, refused before it is sent.");
 create_exception!(

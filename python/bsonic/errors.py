@@ -13,7 +13,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
 
     BsonicError
     ├── ConfigurationError          invalid client configuration or connection string
-    │   └── UnsupportedTopologyError transactions or change streams on a standalone server
+    │   └── UnsupportedTopologyError transactions or snapshot reads on a standalone server
     ├── ValidationError             an invalid request, refused before it is sent
     │   └── InvalidDocumentError    a value that cannot be stored as BSON
     ├── ServerError                 MongoDB refused the operation

@@ -107,7 +107,7 @@ pub enum ErrorKind {
     Authentication,
     /// The client is closed, or the interpreter is exiting.
     Shutdown,
-    /// The deployment cannot do what was asked: transactions or change streams on a standalone
+    /// The deployment cannot do what was asked: transactions or snapshot reads on a standalone
     /// server, which only replica sets and sharded clusters support.
     UnsupportedTopology,
     /// Anything else (an incompatible server, an internal error of the driver).
@@ -209,7 +209,7 @@ impl Error {
         Self::new(ErrorKind::Shutdown, "this bsonic client is closed; create a new Client")
     }
 
-    /// `feature` (`"transactions"`, `"change streams"`) on a standalone server, which has none:
+    /// `feature` (`"transactions"`, `"snapshot reads"`) on a standalone server, which has none:
     /// MongoDB's `IllegalOperation` (code 20), with what to do instead.
     pub fn standalone(feature: &str) -> Self {
         Self::new(
