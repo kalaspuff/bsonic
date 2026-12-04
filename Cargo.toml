@@ -14,6 +14,9 @@ authors = ["Carl Oscar Aaro <hello@carloscar.com>"]
 [workspace.dependencies]
 bsonic-core = { path = "crates/bsonic-core", version = "0.1.0" }
 pyo3 = { version = "0.30", features = ["abi3-py312"] }
+# The BSON crate of the official driver (mongodb 3.10 with its bson-3 feature).
+bson = "3.1"
+fancy-regex = "0.16"
 
 # Local/editable builds: optimized but quick to compile.
 [profile.release]

@@ -1,0 +1,31 @@
+//! Differential tests of the in-memory query engine (`bsonic_core::mql`): every case runs on the
+//! engine and on a real mongod, and the answers must be the same, documents byte for byte and
+//! errors by code and message.
+//!
+//! The server comes from `BSONIC_TEST_MONGODB_URI` (a replica set, for transactions to come); the
+//! tests are skipped when it is not set. CI and docs/parity run them against MongoDB 7.0 and 8.0.
+//!
+//! ```bash
+//! BSONIC_TEST_MONGODB_URI=mongodb://127.0.0.1:27080/?directConnection=true \
+//!     cargo test -p bsonic-core --test mql_differential
+//! # only the cases whose names contain a text:
+//! BSONIC_TEST_MONGODB_URI=... cargo test -p bsonic-core --test mql_differential -- filter/null
+//! # also write what the server answered (docs/parity):
+//! BSONIC_PARITY_LOG=docs/parity/mongod-8.0.38.log BSONIC_TEST_MONGODB_URI=... cargo test ...
+//! ```
+//!
+//! `BSONIC_PROPTEST_CASES` sets how many cases each generated group runs (default 300) and
+//! `BSONIC_PROPTEST_SEED` (a number) changes their seed; without it, the seed is fixed.
+
+// Errors of the server are answers, compared like documents: no need to box them.
+#![allow(clippy::result_large_err)]
+// Updates and pipelines come with their engine modules.
+#![allow(dead_code)]
+
+mod filters;
+mod generated;
+mod harness;
+
+fn main() {
+    harness::main(&[("filter", filters::cases)], &[("generated-filter", generated::filters)]);
+}

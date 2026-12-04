@@ -3,6 +3,8 @@
 //! The Rust core of bsonic: everything that is protocol, timing, I/O or CPU heavy. It has no
 //! Python dependency, so it can be used and tested from Rust alone.
 
+pub mod mql;
+
 /// Version of the core crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
