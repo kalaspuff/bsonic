@@ -41,6 +41,7 @@ from bsonic import events as events
 from bsonic import expressions as expressions
 from bsonic import models as models
 from bsonic import results as results
+from bsonic import session as session
 from bsonic import types as types
 from bsonic._core import __version__ as __version__
 from bsonic.attributes import created_at, field, id_field, ttl, updated_at, version
@@ -67,9 +68,12 @@ from bsonic.errors import (
     ServerError,
     ServerSelectionError,
     ShutdownError,
+    TransactionConflictError,
+    UnsupportedTopologyError,
     ValidationError,
     WriteConcernError,
     WriteError,
+    WriteOutcomeUnknownError,
 )
 from bsonic.events import Event, EventHook, EventKind, LoggingConfig
 from bsonic.expressions import Attr, Path
@@ -96,6 +100,7 @@ from bsonic.results import (
     ServerVersion,
     UpdateResult,
 )
+from bsonic.session import Session, TransactionReadConcern
 from bsonic.types import Binary, Code, Int64, JsonValue, MaxKey, MinKey, ObjectId, Regex, Timestamp
 
 __all__ = [
@@ -151,15 +156,20 @@ __all__ = [
     "ServerError",
     "ServerSelectionError",
     "ServerVersion",
+    "Session",
     "ShutdownError",
     "Sort",
     "Timestamp",
+    "TransactionConflictError",
+    "TransactionReadConcern",
     "UUIDCodec",
+    "UnsupportedTopologyError",
     "UpdateResult",
     "ValidationError",
     "WriteConcern",
     "WriteConcernError",
     "WriteError",
+    "WriteOutcomeUnknownError",
     "__version__",
     "after_delete",
     "after_load",

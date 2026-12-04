@@ -20,3 +20,4 @@ contents.
 | `client.closed` | `bsonic.client` | info | Python | The client was closed. |
 | `hook.failed` | `bsonic.hook` | error | Python | An event hook raised an exception (the operation was not affected). |
 | `events.dropped` | `bsonic.events` | warning | Python | Core events were dropped because the event buffer was full. |
+| `transaction.retry` | `bsonic.transaction` | info | Python | run_transaction() runs a transaction again after MongoDB aborted it, or sends its commit again after an unknown outcome. |

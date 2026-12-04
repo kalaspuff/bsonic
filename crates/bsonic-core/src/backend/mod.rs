@@ -320,11 +320,16 @@ pub trait CursorPort: Send + fmt::Debug {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionOptions {
     /// Whether the session's reads see its earlier writes, in order, whichever member they read
-    /// from (causal consistency; on unless this says otherwise).
+    /// from (causal consistency; on unless this says otherwise, or the session is a snapshot
+    /// session).
     pub causal_consistency: Option<bool>,
     /// The options of the session's transactions, where a transaction's own options leave a
     /// value out.
     pub default_transaction: Option<TransactionOptions>,
+    /// Whether the session's reads all see the data as of one point in time, the time of its
+    /// first read (snapshot reads: read concern `"snapshot"` at one cluster time). A snapshot
+    /// session reads only: it runs no writes and no transactions, and is not causally consistent.
+    pub snapshot: Option<bool>,
 }
 
 /// Options of a transaction.
@@ -345,15 +350,18 @@ pub struct TransactionOptions {
 /// session aborts its transaction, if one is in progress, and ends the session.
 #[async_trait]
 pub trait SessionPort: Send + fmt::Debug + 'static {
-    /// Whether a transaction is in progress: started, and neither committed nor aborted.
+    /// Whether a transaction is in progress: started, and neither committed nor aborted. A
+    /// transaction whose commit was sent is no longer in progress, whatever the commit's outcome.
     fn in_transaction(&self) -> bool;
 
     /// Starts a transaction: the operations given the session until the commit (or the abort)
-    /// are applied together, or not at all.
+    /// are applied together, or not at all. A standalone server has no transactions: a backend
+    /// that knows it talks to one refuses with [`Error::standalone`].
     async fn start_transaction(&mut self, options: TransactionOptions) -> Result<()>;
 
     /// Commits the transaction. An error labelled `UnknownTransactionCommitResult` leaves the
-    /// outcome open: committing again is safe.
+    /// outcome open: committing again is safe, and applies the transaction at most once. An
+    /// error labelled `TransientTransactionError` means the transaction was aborted.
     async fn commit_transaction(&mut self) -> Result<()>;
 
     /// Aborts the transaction: its writes are discarded.

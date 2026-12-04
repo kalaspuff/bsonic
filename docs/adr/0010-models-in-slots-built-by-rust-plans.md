@@ -1,4 +1,4 @@
-# 0009: Model values in slots, read and written by a Rust plan per class
+# 0010: Model values in slots, read and written by a Rust plan per class
 
 Status: Accepted
 

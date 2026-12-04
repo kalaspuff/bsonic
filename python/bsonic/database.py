@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, override
 
-from bsonic.collection import Collection
+from bsonic.collection import Collection, _native
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from bsonic.client import Client
+    from bsonic.session import Session
 
 __all__ = ["Database"]
 
@@ -79,7 +80,7 @@ class Database:
     def __getitem__(self, name: str) -> Collection:
         return Collection(self, name)
 
-    async def command(self, command: Mapping[str, Any]) -> dict[str, Any]:
+    async def command(self, command: Mapping[str, Any], *, session: Session | None = None) -> dict[str, Any]:
         """Runs a database command and returns the server's reply.
 
         The command document is sent as given: its first key names the command
@@ -89,13 +90,15 @@ class Database:
         Args:
             command: The command document. Values from user input must be checked first, as in
                 any filter (see the guide on untrusted values).
+            session: Run it in this session (and its transaction, if one is in progress).
 
         Returns:
             The server's reply.
         """
         client = self._client
         core = client._core_client or await client._core()
-        return await client._run(core.command(self._name, command))
+        native = await _native(client, session)
+        return await client._run(core.command(self._name, command, session=native))
 
     async def list_collection_names(self) -> list[str]:
         """The names of the database's collections and views."""

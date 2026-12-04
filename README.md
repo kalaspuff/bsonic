@@ -42,6 +42,9 @@ asyncio.run(main())
   `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `count_documents`,
   `aggregate`, indexes and commands. Every topology, authentication mechanism, TLS and retryable reads and writes come
   from the [official Rust driver](https://www.mongodb.com/docs/drivers/rust/).
+- **Transactions and sessions:** `client.run_transaction(function)` retries as MongoDB's drivers
+  do and never runs the function again after a commit whose outcome is unknown; causally
+  consistent sessions and snapshot reads.
 - **MongoDB 7.0 and later**, tested on 7.0, 8.0 and 9.0 (every topology on the newest, standalone
   servers and replica sets on the others); `await client.server_version()` says which one a client
   talks to.
@@ -69,7 +72,7 @@ asyncio.run(main())
 | | |
 | --- | --- |
 | [Getting started](docs/guides/getting-started.md) | Connecting, the first documents |
-| [Guides](docs/index.md) | Modeling, reading and writing, errors and retries, observability |
+| [Guides](docs/index.md) | Modeling, reading and writing, transactions and sessions, errors and retries, observability |
 | [Examples](examples/README.md) | Runnable programs |
 | [Reference](docs/reference/configuration.md) | Configuration, [errors](docs/reference/errors.md), [events](docs/reference/events.md), [BSON types](docs/reference/bson-types.md) |
 | [Architecture](docs/architecture.md) | How it works, invariants, [decisions](docs/adr/README.md) |

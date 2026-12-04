@@ -13,6 +13,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
 
     BsonicError
     ├── ConfigurationError          invalid client configuration or connection string
+    │   └── UnsupportedTopologyError transactions or snapshot reads on a standalone server
     ├── ValidationError             an invalid request or value, refused before it is sent (.errors)
     │   ├── InvalidDocumentError    a value that cannot be stored as BSON
     │   └── DocumentDecodeError     a stored document that does not fit its model (.model, .id)
@@ -21,10 +22,12 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     │   ├── WriteError              a write was refused (.index in an insert_many)
     │   │   ├── DuplicateKeyError   (.index_name, .key_pattern, .key_value)
     │   │   └── BulkWriteError      (.write_errors, .write_concern_error, .inserted)
-    │   └── WriteConcernError       applied, but not acknowledged as the write concern asks
+    │   ├── WriteConcernError       applied, but not acknowledged as the write concern asks
+    │   └── TransactionConflictError MongoDB aborted a transaction on every attempt (retryable)
     ├── NetworkError                the connection failed
     │   └── ServerSelectionError    no suitable server within server_selection_timeout
     ├── OperationTimeoutError       the server's time limit or the client's timeout
+    ├── WriteOutcomeUnknownError    a commit whose outcome is unknown (not retryable)
     ├── AuthenticationError         the server refused the credentials
     ├── InvalidResponseError        a reply bsonic cannot read
     ├── ShutdownError               the client is closed or the interpreter is exiting
@@ -58,9 +61,12 @@ from bsonic._core import (
     ServerError,
     ServerSelectionError,
     ShutdownError,
+    TransactionConflictError,
+    UnsupportedTopologyError,
     ValidationError,
     WriteConcernError,
     WriteError,
+    WriteOutcomeUnknownError,
 )
 
 if TYPE_CHECKING:
@@ -83,9 +89,12 @@ __all__ = [
     "ServerError",
     "ServerSelectionError",
     "ShutdownError",
+    "TransactionConflictError",
+    "UnsupportedTopologyError",
     "ValidationError",
     "WriteConcernError",
     "WriteError",
+    "WriteOutcomeUnknownError",
 ]
 
 

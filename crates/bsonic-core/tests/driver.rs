@@ -336,16 +336,30 @@ async fn sessions_run_transactions() {
 
     let session = client.start_session(SessionOptions::default()).await.unwrap();
     assert!(!session.in_transaction());
-    session.start_transaction(TransactionOptions::default()).await.unwrap();
-    assert!(session.in_transaction());
-    let inserted = client.insert_one(&namespace, rawdoc! { "_id": 1 }, Some(&session)).await;
+    let started = session.start_transaction(TransactionOptions::default()).await;
     if topology().as_deref() == Some("standalone") {
-        let error = inserted.unwrap_err();
-        assert_eq!(error.code, Some(20), "a standalone server has no transactions: {error:?}");
+        // The client knows what it talks to since the insert: refused before anything is sent.
+        let error = started.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::UnsupportedTopology, "{error:?}");
+        assert_eq!(error.code, Some(20));
+        assert!(error.message.starts_with("transactions need a replica set"), "{}", error.message);
+        assert!(!session.in_transaction());
+        // A client that has not found out yet: refused as it starts, or as the server refuses.
+        let fresh = self::client(ClientConfig { uri, ..Default::default() }).await;
+        let session = fresh.start_session(SessionOptions::default()).await.unwrap();
+        let refused = async {
+            session.start_transaction(TransactionOptions::default()).await?;
+            fresh.insert_one(&namespace, rawdoc! { "_id": 1 }, Some(&session)).await
+        };
+        let error = refused.await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::UnsupportedTopology, "{error:?}");
+        assert_eq!(error.code, Some(20));
         client.drop_database(&namespace.database).await.unwrap();
         return;
     }
-    inserted.unwrap();
+    started.unwrap();
+    assert!(session.in_transaction());
+    client.insert_one(&namespace, rawdoc! { "_id": 1 }, Some(&session)).await.unwrap();
 
     // The transaction sees its writes; nothing else does until the commit.
     assert_eq!(client.count_documents(&namespace, count_all(), Some(&session)).await.unwrap(), 2);
@@ -409,5 +423,69 @@ async fn sessions_run_transactions() {
     let request = FindRequest { filter: rawdoc! { "_id": 0 }, ..Default::default() };
     let found = client.find_one(&namespace, request, None).await.unwrap();
     assert_eq!(found, Some(rawdoc! { "_id": 0, "committed": true }));
+    client.drop_database(&namespace.database).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_runs_one_operation_at_a_time_and_ends() {
+    let Some(uri) = uri() else { return };
+    let client = client(ClientConfig { uri, ..Default::default() }).await;
+    let namespace = namespace("one_at_a_time");
+    client.insert_one(&namespace, rawdoc! { "_id": 0 }, None).await.unwrap();
+    let session = client.start_session(SessionOptions::default()).await.unwrap();
+
+    // Two operations at once in one session: the second is refused at once, the first runs.
+    let (first, second) = tokio::join!(
+        client.count_documents(&namespace, count_all(), Some(&session)),
+        client.count_documents(&namespace, count_all(), Some(&session)),
+    );
+    assert_eq!(first.unwrap(), 1);
+    let error = second.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidArgument, "{error:?}");
+    assert!(error.message.starts_with("the session is in use by another operation"), "{}", error.message);
+    // The turn is given back: the next operation runs.
+    assert_eq!(client.count_documents(&namespace, count_all(), Some(&session)).await.unwrap(), 1);
+
+    // A dropped operation gives its turn back too.
+    let pending = client.count_documents(&namespace, count_all(), Some(&session));
+    drop(pending);
+    assert_eq!(client.count_documents(&namespace, count_all(), Some(&session)).await.unwrap(), 1);
+
+    // Ended: later operations are refused; ending again does nothing.
+    let clone = session.clone();
+    client.end_session(&session).await.unwrap();
+    assert!(clone.has_ended());
+    let error = client.count_documents(&namespace, count_all(), Some(&clone)).await.unwrap_err();
+    assert!(error.message.starts_with("the session has ended"), "{}", error.message);
+    let error = clone.start_transaction(TransactionOptions::default()).await.unwrap_err();
+    assert!(error.message.contains("the session has ended"), "{}", error.message);
+    client.end_session(&clone).await.unwrap();
+
+    // A snapshot session is not causally consistent.
+    let options = SessionOptions { snapshot: Some(true), causal_consistency: Some(true), ..Default::default() };
+    let error = client.start_session(options).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidArgument);
+    assert_eq!(error.operation, Some("start_session"));
+
+    // A snapshot session reads at one point in time and refuses writes; a standalone server has
+    // no snapshot reads.
+    let options = SessionOptions { snapshot: Some(true), ..Default::default() };
+    let snapshot = client.start_session(options).await;
+    if topology().as_deref() == Some("standalone") {
+        let error = match snapshot {
+            Ok(session) => client.count_documents(&namespace, count_all(), Some(&session)).await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, ErrorKind::UnsupportedTopology, "{error:?}");
+        assert!(error.message.starts_with("snapshot reads need a replica set"), "{}", error.message);
+        assert_eq!(error.code, Some(123));
+    } else {
+        let snapshot = snapshot.unwrap();
+        assert_eq!(client.count_documents(&namespace, count_all(), Some(&snapshot)).await.unwrap(), 1);
+        let error = client.insert_one(&namespace, rawdoc! { "_id": 1 }, Some(&snapshot)).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidArgument, "{error:?}");
+        assert!(error.message.starts_with("a snapshot session only reads"), "{}", error.message);
+        client.end_session(&snapshot).await.unwrap();
+    }
     client.drop_database(&namespace.database).await.unwrap();
 }

@@ -23,6 +23,7 @@ class BsonicError(Exception):
     details: dict[str, Any] | None
 
 class ConfigurationError(BsonicError): ...
+class UnsupportedTopologyError(ConfigurationError): ...
 
 class ValidationError(BsonicError):
     errors: tuple[FieldError, ...]
@@ -45,9 +46,11 @@ class BulkWriteError(WriteError):
     inserted: tuple[int, ...]
 
 class WriteConcernError(ServerError): ...
+class TransactionConflictError(ServerError): ...
 class NetworkError(BsonicError): ...
 class ServerSelectionError(NetworkError): ...
 class OperationTimeoutError(BsonicError): ...
+class WriteOutcomeUnknownError(BsonicError): ...
 class AuthenticationError(BsonicError): ...
 class InvalidResponseError(BsonicError): ...
 class ShutdownError(BsonicError): ...
@@ -89,6 +92,11 @@ class MetricsDict(TypedDict):
     in_flight: int
     latency_buckets_ms: list[float]
 
+class WriteConcernDict(TypedDict):
+    w: int | str | None
+    journal: bool | None
+    timeout: float | None
+
 class IndexDict(TypedDict):
     keys: Mapping[str, Any]
     name: str | None
@@ -110,13 +118,23 @@ class CoreClient:
     def close(self) -> Awaitable[None]: ...
     def ping(self) -> Awaitable[None]: ...
     def server_version(self) -> Awaitable[tuple[int, int, int]]: ...
-    def command(self, database: str, command: Mapping[str, Any]) -> Awaitable[Document]: ...
+    def command(
+        self, database: str, command: Mapping[str, Any], *, session: CoreSession | None = None
+    ) -> Awaitable[Document]: ...
     def list_database_names(self) -> Awaitable[list[str]]: ...
     def drop_database(self, database: str) -> Awaitable[None]: ...
     def list_collection_names(self, database: str) -> Awaitable[list[str]]: ...
-    def insert_one(self, database: str, collection: str, document: Mapping[str, Any]) -> Awaitable[Any]: ...
+    def insert_one(
+        self, database: str, collection: str, document: Mapping[str, Any], *, session: CoreSession | None = None
+    ) -> Awaitable[Any]: ...
     def insert_many(
-        self, database: str, collection: str, documents: Iterable[Mapping[str, Any]], *, ordered: bool = True
+        self,
+        database: str,
+        collection: str,
+        documents: Iterable[Mapping[str, Any]],
+        *,
+        ordered: bool = True,
+        session: CoreSession | None = None,
     ) -> Awaitable[list[Any]]: ...
     @overload
     def find(
@@ -136,6 +154,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         raw: Literal[False] = False,
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
     @overload
     def find(
@@ -155,6 +174,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         raw: Literal[True],
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[RawBatch, CoreCursor[RawBatch] | None]]: ...
     def find_one(
         self,
@@ -169,6 +189,7 @@ class CoreClient:
         max_time: float | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: CoreSession | None = None,
     ) -> Awaitable[Document | None]: ...
     def update(
         self,
@@ -183,6 +204,7 @@ class CoreClient:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[int, int, Any]]: ...
     def replace_one(
         self,
@@ -195,6 +217,7 @@ class CoreClient:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[int, int, Any]]: ...
     def delete(
         self,
@@ -206,6 +229,7 @@ class CoreClient:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: CoreSession | None = None,
     ) -> Awaitable[int]: ...
     def count_documents(
         self,
@@ -219,6 +243,7 @@ class CoreClient:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: CoreSession | None = None,
     ) -> Awaitable[int]: ...
     @overload
     def aggregate(
@@ -235,6 +260,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         raw: Literal[False] = False,
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
     @overload
     def aggregate(
@@ -251,6 +277,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         raw: Literal[True],
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[RawBatch, CoreCursor[RawBatch] | None]]: ...
     def create_indexes(self, database: str, collection: str, indexes: Sequence[IndexDict]) -> Awaitable[list[str]]: ...
     def list_indexes(
@@ -258,6 +285,9 @@ class CoreClient:
     ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
     def drop_index(self, database: str, collection: str, name: str) -> Awaitable[None]: ...
     def drop_collection(self, database: str, collection: str) -> Awaitable[None]: ...
+    def start_session(
+        self, *, causal_consistency: bool | None = None, snapshot: bool | None = None
+    ) -> Awaitable[CoreSession]: ...
     def metrics(self) -> MetricsDict: ...
     def reset_metrics(self) -> None: ...
     def enable_events(self, kinds: Sequence[str]) -> None: ...
@@ -271,6 +301,23 @@ class CoreCursor[T]:
     def exhausted(self) -> bool: ...
     def next_batch(self) -> Awaitable[T]: ...
     def close(self) -> None: ...
+
+@final
+class CoreSession:
+    @property
+    def in_transaction(self) -> bool: ...
+    @property
+    def ended(self) -> bool: ...
+    def start_transaction(
+        self,
+        *,
+        read_concern: str | None = None,
+        write_concern: WriteConcernDict | Mapping[str, Any] | None = None,
+        max_commit_time: float | None = None,
+    ) -> Awaitable[None]: ...
+    def commit_transaction(self) -> Awaitable[None]: ...
+    def abort_transaction(self) -> Awaitable[None]: ...
+    def end(self) -> Awaitable[None]: ...
 
 @final
 class RawBatch:

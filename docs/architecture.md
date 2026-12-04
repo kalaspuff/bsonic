@@ -20,13 +20,14 @@ recorded in [docs/adr](adr/README.md).
 │  database.py   Database: collections, commands                               │
 │  collection.py Collection: reads, writes, indexes; Index                     │
 │  cursor.py     Cursor, RawBatchCursor: batches read on demand                │
+│  session.py    Session: transactions and their retries                       │
 │  results.py    InsertOneResult, UpdateResult, ..., MetricsSnapshot           │
 │  events.py     EventKind, Event, LoggingConfig, EventDispatcher              │
 │  errors.py     the exception tree (native classes, pickling)                 │
 │  types.py      Int64, Binary, Timestamp, Regex, Code, MinKey, MaxKey         │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Binding  crates/bsonic-py → bsonic._core (built per CPython, 3.14t+ too)     │
-│  client.rs     CoreClient, CoreCursor: arguments in, results out             │
+│  client.rs     CoreClient, CoreCursor, CoreSession: calls in, results out    │
 │  codec.rs      Python ⇄ BSON, straight from and into raw bytes               │
 │  raw.rs        RawBatch: a batch of a cursor as the server sent it           │
 │  plan.rs       DocumentPlan: how one model class is stored, field by field   │
@@ -67,8 +68,14 @@ are plain Rust types and raw BSON (`RawDocumentBuf`):
   sent it, so that the binding decodes a batch in place (into dicts, and later into models).
 * **Sessions** are `SessionPort`s. Operations on documents, commands and the batches of their
   cursors take an optional session, and a session runs one transaction at a time
-  (`start_transaction`, `commit_transaction`, `abort_transaction`). The core's `Session` hands a
-  session to one operation at a time and refuses a session of another client.
+  (`start_transaction`, `commit_transaction`, `abort_transaction`). The core's `Session` gives
+  the session to one operation at a time: an operation that finds it in use is refused at once
+  (`InvalidArgument`) rather than queued, so that two tasks sharing a session fail instead of
+  waiting on each other. An operation dropped or cancelled midway gives the session back when
+  its Tokio task stops; `abort_transaction` and `end_session` wait for that, and
+  `commit_transaction` runs on a task of its own, so that a commit once sent always finishes. It
+  refuses a session of another client, and writes in a snapshot session
+  ([ADR 0009](adr/0009-sessions-and-transactions.md)).
 * **Errors** keep MongoDB's codes and labels. A backend builds them with `Error::server` (the
   kind follows the code) and `Error::duplicate_key`, so callers see the same errors from every
   backend.
@@ -81,7 +88,11 @@ are plain Rust types and raw BSON (`RawDocumentBuf`):
 `DriverBackend` (`backend/driver/`) implements the port on the official `mongodb` crate
 ([ADR 0002](adr/0002-official-driver-transport.md)): its raw batch cursors, its sessions and
 transactions, and its error types, which `backend/driver/errors.rs` classifies and which never
-leave that module. An in-memory backend for tests implements the same port.
+leave that module. It follows the driver's server monitoring to know whether it is connected to
+a standalone server, and refuses transactions and snapshot sessions there
+(`ErrorKind::UnsupportedTopology`, with MongoDB's code); before monitoring has said so, it
+classifies the server's refusal the same way. Transactions always read from the primary,
+whatever the client's read preference. An in-memory backend for tests implements the same port.
 
 ## Pipelines
 
@@ -116,6 +127,20 @@ leave that module. An in-memory backend for tests implements the same port.
    on the server already; a cursor closed early (`close()`, `async with`, garbage collection)
    is killed on the server in the background.
 
+### A transaction (`client.run_transaction(function)`)
+
+1. Python: `run_transaction` starts a `Session` (nothing is sent yet), checks its options, and
+   starts the native session (`CoreClient.start_session`) and a transaction on it
+   (`CoreSession.start_transaction`): the driver backend refuses it on a standalone server.
+2. `function(session)` runs; each operation given `session=` takes the session's turn in the
+   core and passes its `SessionPort` to the backend, which sends it with the transaction's
+   number (the first one with `startTransaction`).
+3. The commit runs on a Tokio task of its own. Python applies MongoDB's retry rules
+   (`python/bsonic/session.py`): the function again after `TransientTransactionError`, only the
+   commit again after `UnknownTransactionCommitResult`, until `timeout`; each retry emits
+   `transaction.retry`. An exception, or cancellation, aborts the transaction.
+4. Leaving the session ends it in the core: the driver's server session goes back to its pool.
+
 ### Conversion
 
 The binding converts between Python and BSON through `codec.rs`'s interface only: `encode`,
@@ -128,7 +153,7 @@ The binding converts between Python and BSON through `codec.rs`'s interface only
 A model class's schema (`_schema.py`) resolves each field's annotation once, when the class is
 created: the check that assignments run, and the *kind* that Rust stores the values as. It
 defines the class's `DocumentPlan` (`plan.rs`) with the fields' stored names, kinds and
-defaults, and the plans of the documents it embeds ([ADR 0009](adr/0009-models-in-slots-built-by-rust-plans.md)):
+defaults, and the plans of the documents it embeds ([ADR 0010](adr/0010-models-in-slots-built-by-rust-plans.md)):
 
 * **Decoding** (`decoder.rs`) reads a document's bytes in place and builds the instance: each
   value is checked against its field's kind as it is converted, defaults fill missing fields,
