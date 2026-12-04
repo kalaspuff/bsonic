@@ -52,8 +52,8 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
   created by `client.ensure_indexes()` (`plan_indexes()` reports what it would do); a taken value
   raises `UniqueConstraintError` naming the field.
 - **Batches**: `batch_create()`, `batch_put()`, `batch_delete()` and `client.batch_writer()`,
-  sent as one `bulkWrite` on MongoDB 8.0 and later, with an outcome for each write
-  (`BatchWriteResult`, `BatchWriteError`).
+  sent as one `bulkWrite` on MongoDB 8.0 and later (inserts alone as `insert` commands), with an
+  outcome for each write (`BatchWriteResult`, `BatchWriteError`).
 - **Sessions and transactions**: causally consistent sessions and snapshot reads,
   `run_transaction()` with MongoDB's retry rules, transactions of models (`client.transaction()`)
   whose `TransactionCanceledError` says what each write did, and sessions accepted wherever a
