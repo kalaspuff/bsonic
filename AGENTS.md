@@ -21,7 +21,8 @@ examples/                        Runnable examples
 docs/                            Architecture, ADRs, guides, reference
 .claude/skills/                  Skills for agents developing bsonic (this repository)
 scripts/                         benchmark.py (against PyMongo), benchmark_telemetry.py, check_consistency.py,
-                                 check_typing.py, generate_reference.py, mongodb.py (test deployments), release.py,
+                                 check_dist.py (what wheels and the sdist hold), check_typing.py,
+                                 generate_reference.py, mongodb.py (test deployments), release.py,
                                  release_notes.py, smoke_test.py
 .github/workflows/               ci.yml, audit.yml (dependencies; deny.toml), pr-title.yml, prepare-release.yml,
                                  tag-release.yml, release.yml
@@ -52,8 +53,9 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Typing suite and examples with pyright, mypy and pyrefly | `uv run python scripts/check_typing.py` |
 | Lint/format Rust | `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings` |
 | Docs drift checks | `uv run python scripts/check_consistency.py` |
-| Release wheels for all Linux targets | `make wheels` |
+| Release wheels for all Linux targets | `make wheels` (`make sdist check-dist` adds the sdist and checks what they hold, as the release does) |
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
+| Dry run of the release workflow (every wheel and the sdist, nothing released) | `gh workflow run release.yml --ref <branch> -f dry_run=true` |
 | Benchmark against PyMongo (the numbers of the README and [docs/guides/performance.md](docs/guides/performance.md)) | `python scripts/mongodb.py run -- uv run --with pymongo --with pydantic python scripts/benchmark.py` (the published numbers come from the wheel built with `--profile dist`; see the script's docstring) |
 | Lint GitHub workflows | `uvx --from actionlint-py actionlint` (part of `make lint`) |
 | Audit the dependencies (advisories; licenses of the Rust ones, `deny.toml`) | `cargo deny --locked check advisories licenses bans sources` (`cargo install --locked cargo-deny`) and `uv export --format requirements-txt --all-extras --all-groups --no-emit-project -q > /tmp/requirements.txt && uvx pip-audit -r /tmp/requirements.txt --disable-pip` |
@@ -218,9 +220,10 @@ what exists, and links to the docs.
   requests, stacks, and fixing failed checks.
 * One version for the workspace (`Cargo.toml` `[workspace.package]`); the Python package takes it
   from the binding crate. While 0.x, breaking changes bump the minor version.
-* Release: run the "Prepare release" workflow, polish the generated CHANGELOG.md section in the PR
-  and squash-merge it. The tag is created and `release.yml` builds, tests and publishes (to PyPI
-  through trusted publishing only). See `.claude/skills/bsonic-release`.
+* Release: run a dry run of `release.yml` on main, then the "Prepare release" workflow, polish
+  the generated CHANGELOG.md section in the PR and squash-merge it. The tag is created and
+  `release.yml` builds, tests and publishes (to PyPI through trusted publishing only). See
+  `.claude/skills/bsonic-release` (its RELEASING section) and CONTRIBUTING.md.
 
 ## Things to avoid
 
