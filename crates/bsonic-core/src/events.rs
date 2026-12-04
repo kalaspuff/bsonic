@@ -84,6 +84,7 @@ event_kinds! {
     PoolCheckoutFailed => ("pool.checkout_failed", Warning, "No connection to a server could be checked out of its pool (the server could not be reached, or the pool was cleared or closed)."),
     ServerChanged => ("server.changed", Info, "A server changed its role (a new primary was elected, a member became a secondary or unreachable)."),
     ServerHeartbeatFailed => ("server.heartbeat_failed", Warning, "A server did not answer the monitor's heartbeat: it is unreachable or not responding."),
+    ChangeStreamResumed => ("change_stream.resumed", Info, "A change stream was opened again from its last resume token after a resumable error (a failover, a network error)."),
 }
 
 /// One event. Fields carry addresses, names, codes and durations - never document contents (they may hold

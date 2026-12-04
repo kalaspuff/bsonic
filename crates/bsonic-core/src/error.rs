@@ -54,6 +54,10 @@ pub const ILLEGAL_OPERATION: i32 = 20;
 /// standalone server's answer to a snapshot read.
 pub const NOT_A_REPLICA_SET: i32 = 123;
 
+/// A standalone server's answer to `$changeStream` ("The $changeStream stage is only supported on
+/// replica sets").
+pub const CHANGE_STREAMS_NEED_A_REPLICA_SET: i32 = 40573;
+
 /// What went wrong, in the small typed set the Python layer maps to exception classes.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -107,7 +111,7 @@ pub enum ErrorKind {
     Authentication,
     /// The client is closed, or the interpreter is exiting.
     Shutdown,
-    /// The deployment cannot do what was asked: transactions or snapshot reads on a standalone
+    /// The deployment cannot do what was asked: transactions, snapshot reads or change streams on a standalone
     /// server, which only replica sets and sharded clusters support.
     UnsupportedTopology,
     /// Anything else (an incompatible server, an internal error of the driver).
@@ -226,6 +230,13 @@ impl Error {
     /// code a standalone server answers them with (123, `NotAReplicaSet`).
     pub fn standalone_snapshot() -> Self {
         Self::standalone("snapshot reads").with_code(NOT_A_REPLICA_SET, Some("NotAReplicaSet".to_owned()))
+    }
+
+    /// Change streams refused because the client is connected to a standalone server, with the
+    /// code a standalone server answers them with (40573).
+    pub fn standalone_change_streams() -> Self {
+        Self::standalone("change streams")
+            .with_code(CHANGE_STREAMS_NEED_A_REPLICA_SET, Some("Location40573".to_owned()))
     }
 
     /// `feature` is not something `backend` (a [`Backend`](crate::backend::Backend)'s name) can do.

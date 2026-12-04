@@ -12,9 +12,9 @@ use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 
 use crate::backend::driver::DriverBackend;
 use crate::backend::{
-    AggregateRequest, Backend, Batch, CountRequest, CursorPage, CursorPort, DeleteRequest, FindRequest, IndexSpec,
-    Namespace, ReplaceRequest, ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput,
-    UpdateRequest,
+    AggregateRequest, Backend, Batch, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
+    DeleteRequest, FindRequest, IndexSpec, Namespace, ReplaceRequest, ServerVersion, SessionOptions, SessionPort,
+    TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget,
 };
 use crate::config::ClientConfig;
 use crate::error::{Error, ErrorKind, Result, UNKNOWN_TRANSACTION_COMMIT_RESULT};
@@ -394,8 +394,10 @@ impl Client {
         };
         let elapsed = started.elapsed();
         self.inner.metrics.record(operation, elapsed, result.is_err());
+        // A change stream's batch waits for changes on purpose: that is not slow.
         if let Some(threshold) = self.inner.slow_operation_threshold
             && elapsed >= threshold
+            && operation != Operation::WatchGetMore
         {
             self.inner.events.emit(EventKind::OperationSlow, || {
                 let mut event = Event::new(
@@ -682,6 +684,46 @@ impl Client {
     /// Drops a collection with its indexes (no error when it does not exist).
     pub async fn drop_collection(&self, namespace: &Namespace) -> Result<()> {
         self.call(Operation::Drop, Some(namespace), self.inner.backend.drop_collection(namespace)).await
+    }
+
+    /// Opens a change stream on a collection, a database or the deployment: the events after
+    /// now, or after `request.start`. Its first batch is read with [`Client::next_changes`].
+    /// Change streams need a replica set or a sharded cluster.
+    pub async fn watch(&self, target: WatchTarget, request: WatchRequest) -> Result<Box<dyn ChangeStreamPort>> {
+        validate::pipeline(request.pipeline.iter().map(AsRef::as_ref))
+            .map_err(|error| error.with_operation("watch"))?;
+        if request.batch_size == Some(0) {
+            return Err(Error::invalid_argument("batch_size must be at least 1").with_operation("watch"));
+        }
+        let namespace = match &target {
+            WatchTarget::Collection(namespace) => Some(namespace.clone()),
+            _ => None,
+        };
+        self.call(Operation::Watch, namespace.as_ref(), self.inner.backend.watch(target, request)).await
+    }
+
+    /// The next batch of a change stream (possibly empty: nothing changed within the server's
+    /// wait), or `None` once it has ended. Emits [`EventKind::ChangeStreamResumed`] for each
+    /// error the stream resumed after.
+    pub async fn next_changes(&self, stream: &mut dyn ChangeStreamPort) -> Result<Option<ChangeBatch>> {
+        let batch = self.call(Operation::WatchGetMore, None, stream.next_batch()).await?;
+        for error in batch.iter().flat_map(|batch| &batch.resumed_after) {
+            self.inner.events.emit(EventKind::ChangeStreamResumed, || {
+                let mut event = Event::new(
+                    EventKind::ChangeStreamResumed,
+                    format!("change stream resumed after {}", error.code_name.as_deref().unwrap_or(error.kind.name())),
+                )
+                .field("error", error.kind.name());
+                if let Some(code) = error.code {
+                    event = event.field("code", code);
+                }
+                if let Some(code_name) = &error.code_name {
+                    event = event.field("code_name", code_name);
+                }
+                event
+            });
+        }
+        Ok(batch)
     }
 }
 

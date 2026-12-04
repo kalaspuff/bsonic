@@ -6,6 +6,7 @@
 //! (`RawBatchCursor`, `SessionRawBatchCursor`). Filters, updates and pipelines go through the
 //! driver's `Document`. Sessions are the driver's `ClientSession`s.
 
+mod change_stream;
 mod errors;
 
 use std::any::Any;
@@ -29,9 +30,9 @@ use mongodb::{ClientSession, Collection, IndexModel};
 use mongodb::{ServerInfo, ServerType};
 
 use super::{
-    AggregateRequest, Backend, Batch, BatchSource, CountRequest, CursorPage, CursorPort, DeleteRequest, FindRequest,
-    Hint, IndexSpec, Namespace, QueryOptions, ReplaceRequest, ServerVersion, SessionOptions, SessionPort,
-    TransactionOptions, Update, UpdateOutput, UpdateRequest,
+    AggregateRequest, Backend, Batch, BatchSource, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
+    DeleteRequest, FindRequest, Hint, IndexSpec, Namespace, QueryOptions, ReplaceRequest, ServerVersion,
+    SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget,
 };
 use crate::config::{Acknowledgment, ClientConfig, WriteConcernConfig, duration};
 use crate::error::{Error, ErrorKind, Result};
@@ -823,6 +824,11 @@ impl Backend for DriverBackend {
 
     async fn drop_collection(&self, namespace: &Namespace) -> Result<()> {
         self.collection(namespace).drop().await.map_err(classify)
+    }
+
+    async fn watch(&self, target: WatchTarget, request: WatchRequest) -> Result<Box<dyn ChangeStreamPort>> {
+        let stream = change_stream::DriverChangeStream::open(self.client.clone(), &self.deployment, target, request);
+        Ok(Box::new(stream.await?))
     }
 
     async fn shutdown(&self) {
