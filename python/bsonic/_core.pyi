@@ -185,7 +185,7 @@ class MemoryStore:
         error_labels: Sequence[str] | None = None,
         close_connection: bool = False,
         lose_response: bool = False,
-        write_concern_error: Mapping[str, Any] | None = None,
+        write_concern_error: dict[str, Any] | None = None,
         latency: float | None = None,
     ) -> None: ...
     def clear_faults(self) -> None: ...

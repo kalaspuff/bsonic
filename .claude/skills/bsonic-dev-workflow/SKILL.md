@@ -12,7 +12,8 @@ description: Default workflow for any change to the bsonic library (Rust core, P
 2. **Write the failing test first.**
    - Core logic: unit test next to the code; timing with `#[tokio::test(start_paused = true)]`.
    - Python behaviour: `tests/unit/` for pure logic, `tests/integration/` for behaviour against
-     a MongoDB server.
+     a MongoDB server and the in-memory MongoDB (`BSONIC_TEST_BACKEND=memory`; mark a test
+     `@pytest.mark.server("reason")` only when it needs what the in-memory MongoDB refuses).
 3. **Implement** following the surrounding style: small functions, docstrings with examples,
    precise types, actionable error messages.
 4. **Wire through every layer** the change crosses:
@@ -28,6 +29,7 @@ description: Default workflow for any change to the bsonic library (Rust core, P
    uvx --from actionlint-py actionlint && uv run pyrefly check && uv run python scripts/check_typing.py
    uv run python scripts/check_consistency.py
    cargo test --workspace && uv run pytest -n auto --dist worksteal
+   make test-memory    # the integration tests on the in-memory MongoDB
    ```
 7. **Commit** with a conventional commit message (`feat(collection): ...`, `fix(core): ...`);
    breaking changes use `feat!:` and explain the migration - they feed the changelog. Push the

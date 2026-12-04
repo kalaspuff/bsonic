@@ -39,6 +39,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Python tests | `uv run pytest -n auto --dist worksteal` (`make test`; without `-n` they run one at a time, easier for debugging one test) |
 | Python tests without the GIL (free-threaded 3.15t, in an environment of its own) | `UV_PROJECT_ENVIRONMENT=.venv-3.15t uv run -p 3.15t pytest -n auto --dist worksteal` |
 | Rust tests | `cargo test --workspace` (the driver tests in `crates/bsonic-core/tests/driver.rs` skip without `BSONIC_TEST_URI`; `make test-rust` runs them on a standalone mongod) |
+| Integration tests on the in-memory MongoDB | `BSONIC_TEST_BACKEND=memory uv run pytest tests/integration -n 4` (`BSONIC_TEST_MEMORY_VERSION=7.0`, `BSONIC_TEST_MEMORY_TOPOLOGY=standalone`; `make test-memory` runs both releases and both topologies, as CI does) |
 | Tests against a replica set or a sharded cluster | `python scripts/mongodb.py run --topology replset -- uv run pytest tests/integration -n 4` (`standalone`, `replset`, `sharded`; also `-- cargo test -p bsonic-core --test driver`; `make test-topologies` runs both on all three) |
 | Tests against an older MongoDB (7.0 and later are supported) | `python scripts/mongodb.py run --server-version 7.0 --topology replset -- uv run pytest tests/integration -n 4` (`make test-versions` runs standalone and replica set on every older series, as CI does; `make test-topologies SERVER_VERSION=7.0` every topology on one) |
 | Query engine against MongoDB 7.0 and 8.0 | `make test-parity` (or `python scripts/mongodb.py run --server-version 8.0 -- cargo test -p bsonic-core --test mql_differential`; [docs/parity](docs/parity/README.md)) |
@@ -80,10 +81,11 @@ volume.
 ## Change checklists
 
 **New native API**: Rust binding in `crates/bsonic-py`, `python/bsonic/_core.pyi` (CI compares
-names and methods), Python wrapper, tests. An operation that sends a command takes `stats=None`,
-its core method reports what it moves (`metrics::read`, `sent`, `written`), and its wrapper calls
-it through `Client._call` with its command in `telemetry.COMMANDS`, so that middleware, spans,
-metrics and `collect()` see it ([ADR 0016](docs/adr/0016-observability.md)).
+names and methods), Python wrapper, tests, and the operation in the in-memory MongoDB
+(`crates/bsonic-core/src/backend/memory`), or its refusal there. An operation that sends a command
+takes `stats=None`, its core method reports what it moves (`metrics::read`, `sent`, `written`),
+and its wrapper calls it through `Client._call` with its command in `telemetry.COMMANDS`, so that
+middleware, spans, metrics and `collect()` see it ([ADR 0016](docs/adr/0016-observability.md)).
 
 **New public name**: `python/bsonic/__init__.py` `__all__` (sorted), docs, tests.
 
@@ -165,6 +167,11 @@ round trips and refusals in `tests/unit/test_model_types.py`, and the tables in
 * Errors such as `ShutdownInProgress` (91) make the driver mark the server unknown, and the next
   operation waits for a heartbeat (seconds): prefer codes that are not state changes in fail
   points.
+* The integration tests run on the in-memory MongoDB too (`BSONIC_TEST_BACKEND=memory`,
+  [ADR 0017](docs/adr/0017-in-memory-mongodb.md)): what bsonic sends works there, or is refused
+  there by name (`ErrorKind::Unsupported`). A test that needs what it refuses is marked
+  `@pytest.mark.server("reason")`, and one that needs a server's connection string takes the
+  `mongodb_uri` fixture; check what differs between the two with the `backend` fixture.
 * The query engine (`crates/bsonic-core/src/mql`) changes with differential cases
   (`tests/mql_differential`), each named for the rule it shows, that pass against 7.0 and 8.0;
   write the logs in `docs/parity` again when the cases change.

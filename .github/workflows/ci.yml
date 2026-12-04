@@ -189,6 +189,32 @@ jobs:
       - name: Rust driver tests
         run: uv run python scripts/mongodb.py run --server-version "$MONGODB" --topology "$TOPOLOGY" -- cargo test -p bsonic-core --test driver
 
+  memory:
+    name: Integration on the in-memory MongoDB (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.15t: free-threaded, so that clients on several threads share a store without the GIL.
+        python: ["3.14", "3.15t"]
+    env:
+      BSONIC_TEST_BACKEND: memory
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - run: uv sync
+      - name: Python integration tests, as MongoDB 8.0 and 7.0, a replica set and a standalone server
+        run: make test-memory
+      - name: Python integration tests under uvloop
+        run: uv run pytest tests/integration -n 4 --dist worksteal
+        env:
+          BSONIC_TEST_EVENT_LOOP: uvloop
+
   package:
     name: Packaging (sdist, and cross-built wheels for every interpreter)
     runs-on: ubuntu-latest
