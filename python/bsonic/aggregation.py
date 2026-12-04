@@ -1,0 +1,1290 @@
+"""Aggregations of a model's documents, built with typed paths (docs/design/api.md section 9).
+
+``client.model(User).aggregate()``, or ``User.aggregate(client)``, returns an :class:`Aggregation`:
+an immutable builder of a pipeline whose stages take the paths, conditions and sort keys that
+queries take. Its results are dicts, or instances of a result model (:meth:`Aggregation.into`)
+that the model's Rust plan decodes from the server's batches::
+
+    class CityStats(bsonic.Document):
+        city: Attr[str] = field(stored_name="_id")
+        users: Attr[int]
+        average_age: Attr[float | None]
+
+
+    top = await (
+        User.aggregate(client)
+        .match(User.active == True)
+        .group(User.address.city, users=bsonic.count(), average_age=bsonic.avg(User.age))
+        .into(CityStats)
+        .sort(CityStats.users.desc())
+        .limit(10)
+        .all()
+    )  # list[CityStats]
+
+Values stay values: conditions compile as queries' do, and every constant the builder puts in an
+expression (a :meth:`~Aggregation.project` value, a :meth:`~Aggregation.let` variable) is a
+``$literal``. :func:`~bsonic.raw_pipeline` stages are MongoDB's own language, sent as given.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, LiteralString, Self, cast, overload, override
+
+from bsonic import _core
+from bsonic._schema import Invalid, check_key, field_errors, is_pydantic, mask_keys, plan_of, raise_invalid, schema_of
+from bsonic._utils import count as _count
+from bsonic._utils import seconds
+from bsonic.concerns import read_concern_argument, read_preference_argument
+from bsonic.errors import DocumentDecodeError, DocumentNotFoundError
+from bsonic.events import EventKind
+from bsonic.expressions import (
+    _ABSOLUTE,
+    _ANY,
+    _ELEMENT,
+    _FREE,
+    _RELATIVE,
+    Condition,
+    Path,
+    RawPipeline,
+    SortKey,
+    _compile,
+    _condition,
+    _Context,
+    _plain,
+    _type_at,
+    _unwrap,
+    _Value,
+    and_,
+)
+from bsonic.indexes import Index, declared_index
+from bsonic.query import DecodeErrorPolicy, _check_policy, _ReadAhead
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from datetime import timedelta
+    from decimal import Decimal
+    from types import TracebackType
+
+    from bsonic._core import RawBatch
+    from bsonic._schema import FieldSpec, Schema, TypeSpec
+    from bsonic.concerns import ReadConcern, ReadPreference, ReadPreferenceMode
+    from bsonic.cursor import RawBatchCursor
+    from bsonic.models import _Persistence
+    from bsonic.repository import Repository
+
+__all__ = [
+    "Accumulator",
+    "Aggregation",
+    "AggregationCursor",
+    "add_to_set",
+    "avg",
+    "count",
+    "first",
+    "last",
+    "max",
+    "min",
+    "push",
+    "sum",
+]
+
+#: Forms of a field's type (``TypeSpec.form``, unwrapped) that no check of what fills it can judge.
+_UNJUDGED: Final = frozenset({"any", "union", "tagged", "codec", "python"})
+_ARRAY_FORMS: Final = frozenset({"list", "tuple", "set", "frozenset"})
+_DOCUMENT_FORMS: Final = frozenset({"document", "dict"})
+_NUMBER_FORMS: Final = frozenset({"int", "float", "decimal"})
+
+
+# ---- accumulators ------------------------------------------------------------------------------
+
+
+class Accumulator[T]:
+    """An output field of :meth:`Aggregation.group`: what MongoDB accumulates over a group's documents.
+
+    Build them with :func:`count`, :func:`sum`, :func:`avg`, :func:`min`, :func:`max`,
+    :func:`first`, :func:`last`, :func:`push` and :func:`add_to_set`. ``T`` is the type of the
+    value it produces, which :meth:`Aggregation.into` checks the result model's field against.
+    """
+
+    __slots__ = ("_holds", "_operand", "_operator")
+
+    def __init__(self, operator: str, operand: Path[Any] | type | None, holds: frozenset[str] | None) -> None:
+        self._operator = operator
+        self._operand = operand
+        # The forms of the fields that can hold the value (None: not judged).
+        self._holds = holds
+
+    def _compile(self, context: _Shape, what: str) -> dict[str, Any]:
+        operand = self._operand
+        if operand is None:  # count()
+            return {"$sum": 1}
+        if isinstance(operand, Path):
+            return {self._operator: _expression_path(operand, context, what)}
+        return {self._operator: _document_operand(operand, context, what)}
+
+    @override
+    def __repr__(self) -> str:
+        operand = self._operand
+        if operand is None:
+            return "bsonic.count()"
+        name = _NAMES[self._operator]
+        shown = operand.__name__ if isinstance(operand, type) else repr(operand)
+        return f"bsonic.{name}({shown})"
+
+
+_NAMES: Final = {
+    "$sum": "sum",
+    "$avg": "avg",
+    "$min": "min",
+    "$max": "max",
+    "$first": "first",
+    "$last": "last",
+    "$push": "push",
+    "$addToSet": "add_to_set",
+}
+
+
+def _operand_path(value: object, what: str) -> Path[Any]:
+    if not isinstance(value, Path):
+        raise TypeError(f'bsonic.{what}() takes a path (User.age, or bsonic.F("name")), got {type(value).__name__}')
+    return value
+
+
+def _number_form(path: Path[Any], what: str) -> str | None:
+    """The number form of a path's values (``"int"``, ``"float"``, ...; ``None``: untyped).
+
+    Raises:
+        TypeError: The path's values are not numbers (``$sum`` and ``$avg`` would skip them all).
+    """
+    spec = _unwrap(path._type())
+    if spec is None or spec.form == "any":
+        return None
+    if spec.form in _NUMBER_FORMS or (spec.form == "timedelta" and what == "sum"):
+        return spec.form
+    allowed = "numbers or durations" if what == "sum" else "numbers"
+    raise TypeError(f"bsonic.{what}() takes a path of {allowed}; {path!r} is {spec.name}")
+
+
+def count() -> Accumulator[int]:
+    """The number of documents in the group (``{"$sum": 1}``)."""
+    return Accumulator("$sum", None, _NUMBER_FORMS)
+
+
+@overload
+def sum(path: _Value[int], /) -> Accumulator[int]: ...
+@overload
+def sum(path: _Value[float], /) -> Accumulator[float]: ...
+@overload
+def sum(path: _Value[Decimal], /) -> Accumulator[Decimal]: ...
+@overload
+def sum(path: _Value[timedelta], /) -> Accumulator[timedelta]: ...
+def sum(path: Any, /) -> Accumulator[Any]:
+    """The sum of the path's numbers in the group (``$sum``): missing and null values add nothing.
+
+    The sum of ints is an int (a double once it outgrows 64 bits), of floats a float (``0`` when
+    no document has a number), of ``Decimal`` values a ``Decimal``, and of durations a duration.
+
+    Raises:
+        TypeError: The path is not a path of numbers or durations.
+    """
+    checked = _operand_path(path, "sum")
+    form = _number_form(checked, "sum")
+    holds = {
+        None: None,
+        "int": _NUMBER_FORMS,
+        "float": frozenset({"float"}),
+        "decimal": frozenset({"decimal"}),
+        "timedelta": frozenset({"timedelta", *_NUMBER_FORMS}),
+    }[form]
+    return Accumulator("$sum", checked, holds)
+
+
+@overload
+def avg(path: _Value[Decimal], /) -> Accumulator[Decimal | None]: ...
+@overload
+def avg(path: _Value[float], /) -> Accumulator[float | None]: ...
+def avg(path: Any, /) -> Accumulator[Any]:
+    """The average of the path's numbers in the group (``$avg``), ``None`` when it has none.
+
+    The average of ints or floats is a float, of ``Decimal`` values a ``Decimal``.
+
+    Raises:
+        TypeError: The path is not a path of numbers.
+    """
+    checked = _operand_path(path, "avg")
+    form = _number_form(checked, "avg")
+    holds = None if form is None else frozenset({"decimal"}) if form == "decimal" else frozenset({"float"})
+    return Accumulator("$avg", checked, holds)
+
+
+def min[V](path: Path[V], /) -> Accumulator[V | None]:
+    """The smallest of the path's values in the group, in MongoDB's order (``$min``); ``None`` when it has none."""
+    return Accumulator("$min", _operand_path(path, "min"), None)
+
+
+def max[V](path: Path[V], /) -> Accumulator[V | None]:
+    """The largest of the path's values in the group, in MongoDB's order (``$max``); ``None`` when it has none."""
+    return Accumulator("$max", _operand_path(path, "max"), None)
+
+
+def _value_or_document(value: object, what: str) -> Path[Any] | type:
+    if isinstance(value, type):
+        return value
+    return _operand_path(value, what)
+
+
+@overload
+def first[V](path: Path[V], /) -> Accumulator[V | None]: ...
+@overload
+def first[D](document: type[D], /) -> Accumulator[D]: ...
+def first(value: Any, /) -> Accumulator[Any]:
+    """The path's value in the group's first document (``$first``), or the whole document: ``first(Order)``.
+
+    The order is the documents' as they reach the group: :meth:`Aggregation.sort` them first.
+    A document without the path gives ``None``.
+    """
+    operand = _value_or_document(value, "first")
+    return Accumulator("$first", operand, _DOCUMENT_FORMS if isinstance(operand, type) else None)
+
+
+@overload
+def last[V](path: Path[V], /) -> Accumulator[V | None]: ...
+@overload
+def last[D](document: type[D], /) -> Accumulator[D]: ...
+def last(value: Any, /) -> Accumulator[Any]:
+    """The path's value in the group's last document (``$last``), or the whole document: ``last(Order)``.
+
+    The order is the documents' as they reach the group: :meth:`Aggregation.sort` them first.
+    """
+    operand = _value_or_document(value, "last")
+    return Accumulator("$last", operand, _DOCUMENT_FORMS if isinstance(operand, type) else None)
+
+
+@overload
+def push[V](path: Path[V], /) -> Accumulator[list[V]]: ...
+@overload
+def push[D](document: type[D], /) -> Accumulator[list[D]]: ...
+def push(value: Any, /) -> Accumulator[Any]:
+    """The path's values in the group, in the documents' order (``$push``), or the whole documents: ``push(Order)``.
+
+    Documents without the path add nothing. MongoDB keeps the list within 100 MB of memory.
+    """
+    return Accumulator("$push", _value_or_document(value, "push"), _ARRAY_FORMS)
+
+
+def add_to_set[V](path: Path[V], /) -> Accumulator[list[V]]:
+    """The path's distinct values in the group, in no particular order (``$addToSet``)."""
+    return Accumulator("$addToSet", _operand_path(path, "add_to_set"), _ARRAY_FORMS)
+
+
+# ---- where paths may be used ---------------------------------------------------------------------
+
+
+class _Shape(_Context):
+    """The context of a stage: the class whose paths name the fields of the documents there.
+
+    At the start, the aggregation's model; after :meth:`Aggregation.into` or
+    :meth:`~Aggregation.project`, the result model (an embedded document class's own paths are
+    the documents' top-level fields there); after a group, none, so that only ``F()`` paths name
+    its fields. The paths of a model that :meth:`~Aggregation.lookup` added name the fields of
+    the documents it added (``Order.total`` is ``orders.total`` after a lookup into ``orders``).
+
+    Attributes:
+        joined: The models that lookups added, and the fields they added them in (``None``: in
+            several, so that their paths are ambiguous).
+    """
+
+    __slots__ = ("joined",)
+
+    def __init__(self, model: type | None, joined: tuple[tuple[type, str | None], ...] = ()) -> None:
+        super().__init__(model)
+        self.joined = joined
+
+    def _matches(self, owner: type) -> bool:
+        shape = self.model
+        return shape is not None and (issubclass(owner, shape) or issubclass(shape, owner))
+
+    def _joined(self, owner: type) -> tuple[type, str | None] | None:
+        for model, field in reversed(self.joined):
+            if issubclass(owner, model) or issubclass(model, owner):
+                return model, field
+        return None
+
+    @override
+    def key(self, path: Path[Any]) -> str:
+        owner = path._model
+        if self.documents is None and path._root == _ABSOLUTE and owner is not None and not self._matches(owner):
+            joined = self._joined(owner)
+            if joined is not None:
+                model, field = joined
+                if field is None:
+                    raise TypeError(
+                        f"{path!r}: {model.__name__} documents were looked up into several fields; name the field "
+                        'with bsonic.F("field.name")'
+                    )
+                return f"{field}.{_Shape(model).key(path)}"
+        return super().key(path)
+
+    @override
+    def _check(self, path: Path[Any]) -> None:
+        root = path._root
+        if self.documents is not None or root in (_FREE, _ELEMENT) or path._positional():
+            super()._check(path)
+            return
+        owner = path._model
+        assert owner is not None
+        shape = self.model
+        if shape is None:
+            raise TypeError(
+                f"{path!r}: after group(), the documents are the groups, not {owner.__name__} documents: declare them "
+                'with into(Model) and use its paths (into(CityStats).sort(CityStats.users)), or bsonic.F("name")'
+            )
+        if self._matches(owner):
+            return
+        if root == _RELATIVE:
+            super()._check(path)  # an embedded document's path: the hint to elem_match()
+        raise TypeError(
+            f"{path!r} is a path of {owner.__name__}, and the documents here are {shape.__name__} documents: "
+            f"use paths of {shape.__name__} (or of a model a lookup() added), declare the documents with "
+            'into(Model), or name fields with bsonic.F("name")'
+        )
+
+
+def _expression_path(path: Path[Any], context: _Shape, what: str) -> str:
+    """``"$stored.path"``: a field path in an aggregation expression.
+
+    Raises:
+        TypeError: The path names elements by position (``User.tags[0]``), which expressions read
+            as a field name, or is a path of the elements of ``elem_match()``.
+    """
+    if path._root == _ELEMENT:
+        raise TypeError(f"{what}: {path!r} is the element of an elem_match() function, not a field")
+    key = context.key(path)
+    stored = path._stored
+    for depth in range(1, len(stored)):
+        segment = stored[depth]
+        if isinstance(segment, str) and segment.isdigit():
+            parent = _unwrap(_type_at(path, stored[:depth]))
+            if parent is not None and parent.form in ("list", "tuple"):
+                raise TypeError(
+                    f"{what}: {path!r} names an element by its position, which aggregation expressions read as a "
+                    "field name: unwind() the array, or use a raw stage with $arrayElemAt"
+                )
+    return f"${key}"
+
+
+def _document_operand(cls: type, context: _Shape, what: str) -> str:
+    """The whole document of a class, in an expression: ``$$ROOT``, or the field a lookup added it in."""
+    if context._matches(cls):
+        return "$$ROOT"
+    joined = context._joined(cls)
+    if joined is not None and joined[1] is not None:
+        return f"${joined[1]}"
+    shape = context.model
+    here = "the groups of group()" if shape is None else f"{shape.__name__} documents"
+    raise TypeError(f"{what}: the documents here are {here}, not {cls.__name__} documents")
+
+
+def _name(value: object, what: str) -> str:
+    """A name of a field the builder adds (``as``, an accumulator, ``includeArrayIndex``), checked."""
+    problem = check_key(value)
+    if problem is not None:
+        raise ValueError(f"{what}: {value!r} is refused: {problem}")
+    assert isinstance(value, str)
+    return value
+
+
+def _variable(name: str) -> str:
+    """A variable of ``let``: MongoDB's rule for names users define (``validateNameForUserWrite``)."""
+    first = name[:1]
+    valid = bool(first) and (("a" <= first <= "z") or ord(first) > 127)
+    valid = valid and all((char.isascii() and (char.isalnum() or char == "_")) or ord(char) > 127 for char in name)
+    if not valid:
+        raise ValueError(
+            f"let(): {name!r} is not a variable name MongoDB takes: start with a lowercase letter, then letters, "
+            "digits and _"
+        )
+    return name
+
+
+# ---- what the documents are ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Fields:
+    """The top-level fields the documents at a stage are known to have, and what gives each.
+
+    Attributes:
+        names: Stored name → what produces it: an :class:`Accumulator`, a ``TypeSpec`` or ``None``
+            (not judged).
+        made_by: The stage that made them (``"group()"``, ``"project()"``, ...) for messages.
+        exact: The documents have these fields and no others (after a group or a projection).
+    """
+
+    names: Mapping[str, Accumulator[Any] | TypeSpec | None]
+    made_by: str
+    exact: bool
+
+
+def _class_fields(cls: type, made_by: str, *, exact: bool) -> _Fields:
+    schema = schema_of(cls)
+    names: dict[str, Accumulator[Any] | TypeSpec | None] = {}
+    for spec in schema.fields.values():
+        names[spec.stored] = spec.type
+        for old in spec.info.read_names:
+            names.setdefault(old, spec.type)
+    return _Fields(names, made_by, exact)
+
+
+def _result_class(cls: object, what: str) -> type:
+    """A class results decode into: a model, an embedded document class or a pydantic model.
+
+    Raises:
+        TypeError: Another class, or an abstract one.
+    """
+    from bsonic.models import Document
+
+    if not isinstance(cls, type) or not (issubclass(cls, Document) or is_pydantic(cls)):
+        got = cls.__name__ if isinstance(cls, type) else type(cls).__name__
+        raise TypeError(
+            f"{what} takes a bsonic.Model, bsonic.Document or pydantic model class, got {got}: results without "
+            "into() are dicts"
+        )
+    schema = schema_of(cls)
+    if schema.abstract:
+        raise TypeError(f"{what}: {cls.__name__} is abstract; use a class with instances")
+    return cls
+
+
+def _holds(spec: TypeSpec, forms: frozenset[str]) -> bool:
+    """Whether a field of type ``spec`` can hold a value of the given forms."""
+    base = _unwrap(spec)
+    return base is None or base.form in _UNJUDGED or base.form in forms
+
+
+def _check_fit(cls: type, fields: _Fields | None, given: Mapping[str, Any], what: str, *, keeps: bool) -> None:
+    """Refuses a result model whose required fields the documents lack, or that they do not fit.
+
+    ``keeps``: the documents keep their other fields (``into()``; a projection drops them).
+
+    Raises:
+        TypeError: A required field the documents lack (``given`` fills fields by name), a field
+            an accumulator cannot fill, or a field the documents have that the model forbids.
+    """
+    if fields is None:  # a raw stage made them: only reading tells
+        return
+    schema = schema_of(cls)
+    name = cls.__name__
+    for spec in schema.fields.values():
+        if spec.name in given:
+            continue
+        stored = (spec.stored, *spec.info.read_names)
+        found = next((fields.names[key] for key in stored if key in fields.names), _MISSING)
+        if found is _MISSING:
+            if spec.missing == ("required",):
+                raise TypeError(
+                    f"{what}: {name}.{spec.name} is required, and the documents of {fields.made_by} have no "
+                    f"{spec.stored!r} field ({', '.join(fields.names) or 'none'}): name it so, give it a default, "
+                    f"or fill it with project({name}, {spec.name}=...)"
+                )
+            continue
+        if isinstance(found, Accumulator) and found._holds is not None and not _holds(spec.type, found._holds):
+            raise TypeError(
+                f"{what}: {name}.{spec.name} is {spec.type.name}, which cannot hold the value of {found!r}: "
+                f"declare it as {_holds_name(found)}"
+            )
+    if keeps and fields.exact and _undeclared(cls) == "forbid":
+        known = {key for spec in schema.fields.values() for key in (spec.stored, *spec.info.read_names)}
+        extra = [key for key in fields.names if key not in known]
+        if extra:
+            raise TypeError(
+                f"{what}: the documents of {fields.made_by} have {', '.join(map(repr, extra))}, which {name} does "
+                'not declare (undeclared="forbid")'
+            )
+
+
+_FORM_NAMES: Final = {"int": "int", "float": "float", "decimal": "Decimal", "timedelta": "timedelta"}
+
+
+def _holds_name(accumulator: Accumulator[Any]) -> str:
+    forms = accumulator._holds or frozenset()
+    if forms == _ARRAY_FORMS:
+        return "a list"
+    if forms == _DOCUMENT_FORMS:
+        return "an embedded document or a dict"
+    return " | ".join(_FORM_NAMES.get(form, form) for form in sorted(forms))
+
+
+def _options_of(cls: type) -> Any:
+    """A class's bsonic options (``ModelOptions``), or ``None``."""
+    try:
+        return type.__getattribute__(cls, "__bsonic_options__")
+    except AttributeError:
+        return None
+
+
+def _undeclared(cls: type) -> str:
+    return getattr(_options_of(cls), "undeclared", "keep")
+
+
+_MISSING: Final[Any] = object()
+
+
+# ---- the builder --------------------------------------------------------------------------------
+
+
+class Aggregation[R]:
+    """An aggregation pipeline over a model's documents, built with typed paths; immutable, read on demand.
+
+    Build it with the repository's :meth:`~bsonic.Repository.aggregate` (or
+    ``Model.aggregate(client)``), add stages, each method returning a new aggregation, and read
+    it as a query is read: ``async for``, :meth:`first`, :meth:`one`, :meth:`all`, or a
+    :meth:`cursor`. ``R`` is what it returns: dicts, or the instances of :meth:`into`'s model.
+
+    Paths name the fields of the documents at each stage: those of the aggregation's model at
+    first, of the result model after :meth:`into` or :meth:`project`, and after :meth:`group`
+    only ``bsonic.F("name")`` until :meth:`into` declares the groups.
+
+    Example::
+
+        top = await (
+            users.aggregate()
+            .match(User.active == True)
+            .group(User.address.city, users=bsonic.count(), average_age=bsonic.avg(User.age))
+            .into(CityStats)
+            .sort(CityStats.users.desc())
+            .limit(10)
+            .all()
+        )
+    """
+
+    __slots__ = (
+        "_allow_disk_use",
+        "_batch_size",
+        "_collation",
+        "_comment",
+        "_fields",
+        "_hint",
+        "_joined",
+        "_let",
+        "_max_time",
+        "_on_decode_error",
+        "_prefetch",
+        "_read_concern",
+        "_read_preference",
+        "_repository",
+        "_result",
+        "_shape",
+        "_stages",
+    )
+
+    def __init__(self, repository: Repository[Any]) -> None:
+        model = repository.model_class
+        self._repository = repository
+        self._stages: tuple[dict[str, Any], ...] = ()
+        self._shape: type | None = model
+        # The models that lookups added to the documents, and the fields they are in.
+        self._joined: tuple[tuple[type, str | None], ...] = ()
+        self._fields: _Fields | None = _class_fields(model, f"{model.__name__}'s collection", exact=False)
+        self._result: type | None = None
+        self._batch_size: int | None = None
+        self._prefetch = 1
+        self._hint: str | dict[str, Any] | None = None
+        self._collation: dict[str, Any] | None = None
+        self._max_time: float | None = None
+        self._comment: str | None = None
+        self._allow_disk_use: bool | None = None
+        self._let: dict[str, Any] | None = None
+        self._read_preference: ReadPreference | None = None
+        self._read_concern: ReadConcern | None = None
+        self._on_decode_error: DecodeErrorPolicy | None = None
+
+    def _replace(self, **changes: Any) -> Any:
+        aggregation = object.__new__(Aggregation)
+        for name in Aggregation.__slots__:
+            object.__setattr__(aggregation, name, changes.get(name, getattr(self, name)))
+        return aggregation
+
+    def _then(self, stage: dict[str, Any], **changes: Any) -> Any:
+        return self._replace(_stages=(*self._stages, stage), **changes)
+
+    def _context(self) -> _Shape:
+        return _Shape(self._shape, self._joined)
+
+    @override
+    def __repr__(self) -> str:
+        model = self._repository.model_class.__name__
+        stages = ", ".join(next(iter(stage)) for stage in self._stages) or "no stages"
+        result = self._result.__name__ if self._result is not None else "dict"
+        return f"<bsonic.Aggregation {model}: {stages} → {result}>"
+
+    # ---- stages ---------------------------------------------------------------------------------
+
+    def match(self, *conditions: Condition | bool) -> Self:
+        """Keeps the documents that meet every condition (``$match``).
+
+        Example::
+
+            users.aggregate().match(User.active == True, User.age >= 18)
+
+        Raises:
+            TypeError: No condition, a condition that is not one, or a path that does not name a
+                field of the documents here (see :class:`Aggregation`).
+        """
+        if not conditions:
+            raise TypeError("match() takes at least one condition (User.active == True)")
+        compiled = _compile(_condition(and_(*conditions)), self._context())
+        return cast("Self", self._then({"$match": compiled}))
+
+    def sort(self, *keys: SortKey | Path[Any]) -> Self:
+        """Sorts the documents (``$sort``): ``sort(User.age.desc(), User.name)``; a bare path sorts ascending.
+
+        Raises:
+            TypeError: No key, or a path that does not name a field of the documents here.
+            ValueError: A path is given twice.
+        """
+        if not keys:
+            raise TypeError("sort() takes at least one path or sort key (User.name, User.age.desc())")
+        context = self._context()
+        document: dict[str, int] = {}
+        for key in keys:
+            if not isinstance(key, (SortKey, Path)):
+                raise TypeError(f"sort() takes paths and sort keys (User.age.desc()), got {type(key).__name__}")
+            sort_key = key if isinstance(key, SortKey) else SortKey(key, 1)
+            name = context.key(sort_key.path)
+            if name in document:
+                raise ValueError(f"sort(): {sort_key.path!r} is given twice")
+            document[name] = sort_key.direction
+        return cast("Self", self._then({"$sort": document}))
+
+    def skip(self, skip: int) -> Self:
+        """Skips the first ``skip`` documents (``$skip``)."""
+        return cast("Self", self._then({"$skip": _count(skip, "skip", minimum=0, maximum=2**63 - 1)}))
+
+    def limit(self, limit: int) -> Self:
+        """Passes on at most ``limit`` documents (``$limit``)."""
+        return cast("Self", self._then({"$limit": _count(limit, "limit", minimum=1, maximum=2**63 - 1)}))
+
+    def group(
+        self, by: Path[Any] | Mapping[str, Path[Any]] | None, /, **accumulators: Accumulator[Any]
+    ) -> Aggregation[dict[str, Any]]:
+        """Groups the documents by a path (``$group``): one document per value, with the accumulators' fields.
+
+        The value grouped by is the group's ``_id``: a result model names it with
+        ``field(stored_name="_id")``. Several paths group by their combination (``_id`` is then
+        a document of those names), and ``None`` makes one group of every document.
+
+        Example::
+
+            users.aggregate().group(User.address.city, users=bsonic.count(), oldest=bsonic.max(User.age))
+
+        Raises:
+            TypeError: ``by`` is not a path, a mapping of names to paths or ``None``; an
+                accumulator is not one.
+            ValueError: A name that MongoDB would read as an operator or a path, or ``_id``.
+        """
+        context = self._context()
+        what = "group()"
+        names: dict[str, Accumulator[Any] | TypeSpec | None] = {}
+        if by is None:
+            key: Any = None
+            names["_id"] = None
+        elif isinstance(by, Path):
+            key = _expression_path(by, context, what)
+            names["_id"] = by._type()
+        elif isinstance(by, Mapping):
+            if not by:
+                raise TypeError("group(): a mapping of names to paths groups by their combination; it is empty")
+            key = {}
+            for name, path in by.items():
+                if not isinstance(path, Path):
+                    raise TypeError(f"group(): the mapping takes paths, got {type(path).__name__} for {name!r}")
+                key[_name(name, what)] = _expression_path(path, context, what)
+            names["_id"] = None
+        else:
+            raise TypeError(
+                f"group() takes a path, a mapping of names to paths, or None (one group), got {type(by).__name__}"
+            )
+        document: dict[str, Any] = {"_id": key}
+        for name, accumulator in accumulators.items():
+            if name == "_id":
+                raise ValueError("group(): _id is the value grouped by; name the accumulator otherwise")
+            if not isinstance(accumulator, Accumulator):
+                raise TypeError(
+                    f"group(): {name}= takes an accumulator (bsonic.count(), bsonic.sum(User.visits), ...), got "
+                    f"{type(accumulator).__name__}"
+                )
+            document[_name(name, what)] = accumulator._compile(context, f"group(): {name}=")
+            names[name] = accumulator
+        return self._then(
+            {"$group": document}, _shape=None, _joined=(), _fields=_Fields(names, "group()", exact=True), _result=None
+        )
+
+    def project[P](self, model: type[P], /, **fields: Any) -> Aggregation[P]:
+        """Keeps the fields of a result model (``$project``), and decodes the results into it.
+
+        Each field of ``model`` keeps the documents' field of its stored name, unless a keyword
+        gives it a value: a path of the documents (``customer=bsonic.F("customer.name")``) or a
+        constant, checked by the field and sent as a ``$literal``.
+
+        Example::
+
+            cards = await users.aggregate().match(User.active == True).project(UserCard).all()
+
+        Raises:
+            TypeError: ``model`` is no result model, a keyword names no field of it, or a required
+                field has no field of its stored name in the documents.
+            ValidationError: A constant that its field refuses.
+        """
+        cls = _result_class(model, "project()")
+        schema = schema_of(cls)
+        context = self._context()
+        document: dict[str, Any] = {}
+        for name in fields:
+            if name not in schema.fields:
+                raise TypeError(f"project(): {cls.__name__} has no field {name!r}")
+        _check_fit(cls, self._fields, fields, f"project({cls.__name__})", keeps=False)
+        for spec in schema.fields.values():
+            if spec.name in fields:
+                document[spec.stored] = _projected(spec, fields[spec.name], context, cls)
+            else:
+                for key in (spec.stored, *spec.info.read_names):
+                    document[key] = 1
+        if "_id" not in document:
+            document = {"_id": 0, **document}
+        entity = _entity_key(cls)
+        if entity is not None and entity not in document:
+            document[entity] = 1
+        made = _class_fields(cls, "project()", exact=True)
+        return self._then({"$project": document}, _shape=cls, _joined=(), _fields=made, _result=cls)
+
+    def unwind(
+        self, path: Path[Any], /, *, preserve_empty: bool = False, include_index: LiteralString | None = None
+    ) -> Aggregation[dict[str, Any]]:
+        """One document per element of an array (``$unwind``), the element in the array's place.
+
+        The array's path then names one element: compare it with ``contains()`` and its
+        elements' paths (``Order.lines.sku == "x"``), group by it, or declare the documents with
+        :meth:`into`.
+
+        Args:
+            path: The array.
+            preserve_empty: Keep documents whose array is missing, null or empty (without the field).
+            include_index: A field to hold the element's position in its array.
+
+        Raises:
+            TypeError: The path is not of an array, or does not name a field of the documents here.
+        """
+        what = "unwind()"
+        if not isinstance(path, Path):
+            raise TypeError(f"unwind() takes the path of an array, got {type(path).__name__}")
+        spec = _unwrap(path._type())
+        if spec is not None and spec.form not in _ARRAY_FORMS and spec.form != "any":
+            raise TypeError(f"unwind(): {path!r} is {spec.name}, not a list or a set")
+        if not isinstance(preserve_empty, bool):
+            raise TypeError(f"unwind(): preserve_empty takes a bool, got {type(preserve_empty).__name__}")
+        stage: dict[str, Any] = {"path": _expression_path(path, self._context(), what)}
+        if preserve_empty:
+            stage["preserveNullAndEmptyArrays"] = True
+        fields = self._fields
+        names = dict(fields.names) if fields is not None else None
+        if names is not None:
+            top = str(path._stored[0])
+            if top in names:
+                names[top] = None  # an element now: not what the field's type says
+        if include_index is not None:
+            stage["includeArrayIndex"] = _name(include_index, "unwind(include_index=...)")
+            if names is not None:
+                names[include_index] = None
+        made = None if fields is None or names is None else _Fields(names, f"unwind({path!r})", exact=fields.exact)
+        return self._then({"$unwind": stage}, _fields=made, _result=None)
+
+    def lookup(
+        self, model: type[_Persistence], /, *, local: Path[Any], foreign: Path[Any], into: LiteralString
+    ) -> Aggregation[dict[str, Any]]:
+        """Adds the documents of another model whose ``foreign`` path equals the ``local`` one (``$lookup``).
+
+        Each document gets the list of those documents in the field ``into``, empty when none
+        matches. The other model's collection must be in the same database; a subclass of a
+        polymorphic model finds its own documents only.
+
+        Example::
+
+            users.aggregate().lookup(Order, local=User.id, foreign=Order.customer_id, into="orders")
+
+        Raises:
+            TypeError: ``model`` is not a model, its collection is in another database, or a path
+                does not name a field of its documents.
+            ValueError: ``into`` is a name MongoDB would read as an operator or a path.
+        """
+        repository = self._repository
+        other = repository.client.model(model)
+        if other.collection.database.name != repository.collection.database.name:
+            raise TypeError(
+                f"lookup(): {model.__name__} is stored in the database {other.collection.database.name!r}, and "
+                f"$lookup reads collections of {repository.collection.database.name!r} only"
+            )
+        for name, path in (("local", local), ("foreign", foreign)):
+            if not isinstance(path, Path):
+                raise TypeError(f"lookup(): {name}= takes a path, got {type(path).__name__}")
+        name = _name(into, "lookup(into=...)")
+        stage = {
+            "from": other.collection.name,
+            "localField": self._context().key(local),
+            "foreignField": _Shape(model).key(foreign),
+            "as": name,
+        }
+        aggregation = self._then({"$lookup": stage})
+        scope = other._scope
+        if scope is not None:  # a subclass of a polymorphic model: its own entities
+            ((attribute, condition),) = scope.items()
+            entities = condition["$in"]
+            matching = {"$in": [f"$$found.{attribute}", {"$literal": list(entities)}]}
+            only = {"$filter": {"input": f"${name}", "as": "found", "cond": matching}}
+            aggregation = aggregation._then({"$set": {name: only}})
+        fields = self._fields
+        if fields is not None:
+            names = {**fields.names, name: None}
+            fields = _Fields(names, f"lookup({model.__name__})", exact=fields.exact)
+        joined = tuple(
+            (known, None if issubclass(known, model) or issubclass(model, known) else field)
+            for known, field in self._joined
+        )
+        if any(field is None for known, field in joined if issubclass(known, model) or issubclass(model, known)):
+            joined = (*joined, (model, None))  # looked up twice: its paths are ambiguous
+        else:
+            joined = (*joined, (model, name))
+        return cast("Aggregation[dict[str, Any]]", aggregation._replace(_fields=fields, _joined=joined, _result=None))
+
+    def stage(self, pipeline: RawPipeline, /) -> Aggregation[dict[str, Any]]:
+        """Appends stages in MongoDB's own language, sent as given: ``stage(bsonic.raw_pipeline([...]))``.
+
+        None of bsonic's checks apply to them: in their expressions, a string that starts with
+        ``$`` is a field path. Pass values from user input as :meth:`let` variables
+        (``"$$name"``), or wrap them in ``{"$literal": value}``. The paths of the documents
+        before them still compile, as bsonic cannot know what the stages changed.
+
+        Raises:
+            TypeError: ``pipeline`` is not a :func:`~bsonic.raw_pipeline`.
+        """
+        if not isinstance(pipeline, RawPipeline):
+            raise TypeError(f"stage() takes a bsonic.raw_pipeline([...]), got {type(pipeline).__name__}")
+        stages = tuple(dict(stage) for stage in pipeline.stages)
+        return self._replace(_stages=(*self._stages, *stages), _fields=None, _result=None)
+
+    def into[P](self, model: type[P], /) -> Aggregation[P]:
+        """Decodes the results into a result model, whose paths then name the documents' fields.
+
+        ``model`` is a ``bsonic.Model``, a ``bsonic.Document`` or a pydantic model. Its plan
+        decodes each document from the server's batches; the instances are not bound to a
+        repository (they are results, not stored documents). After :meth:`group` or
+        :meth:`project`, bsonic checks before sending that the documents fill every required
+        field, and that accumulators fill fields that can hold their values.
+
+        Example::
+
+            users.aggregate().group(User.address.city, users=bsonic.count()).into(CityStats)
+
+        Raises:
+            TypeError: ``model`` is no result model, or the documents here do not fit it.
+        """
+        cls = _result_class(model, "into()")
+        _check_fit(cls, self._fields, {}, f"into({cls.__name__})", keeps=True)
+        return self._replace(
+            _shape=cls, _joined=(), _fields=_class_fields(cls, f"into({cls.__name__})", exact=False), _result=cls
+        )
+
+    # ---- options ---------------------------------------------------------------------------------
+
+    def allow_disk_use(self, allow: bool = True) -> Self:
+        """Lets stages that outgrow their memory limit (100 MB) write temporary files on the server."""
+        if not isinstance(allow, bool):
+            raise TypeError(f"allow_disk_use() takes a bool, got {type(allow).__name__}")
+        return cast("Self", self._replace(_allow_disk_use=allow))
+
+    def batch_size(self, size: int | None) -> Self:
+        """Documents per batch from the server (default: the server's, 101 in the first and up to 16 MiB)."""
+        return cast("Self", self._replace(_batch_size=None if size is None else _count(size, "batch_size")))
+
+    def prefetch(self, batches: int = 1) -> Self:
+        """Batches to read ahead while iterating (default 1; ``0`` reads each when it is needed)."""
+        return cast("Self", self._replace(_prefetch=_count(batches, "prefetch", minimum=0)))
+
+    def hint(self, index: Index | str | dict[str, Any]) -> Self:
+        """The index of the model's collection to use: one declared on the model, its name or its keys.
+
+        Raises:
+            TypeError: An :class:`~bsonic.Index` that the model's collection does not declare.
+        """
+        model = self._repository.model_class
+        if isinstance(index, Index):
+            declared = declared_index(model, index)
+            if declared is None:
+                raise TypeError(
+                    f"hint() takes an index declared on {model.__name__} (or a base), its name, or its keys"
+                )
+            return cast("Self", self._replace(_hint=declared.name))
+        if not isinstance(index, (str, dict)):
+            raise TypeError(f"hint() takes an index declared on the model, its name or its keys, got {index!r}")
+        return cast("Self", self._replace(_hint=index))
+
+    def collation(self, collation: Mapping[str, Any]) -> Self:
+        """Language-aware string comparison for the pipeline's matches, sorts and groups (``{"locale": "sv"}``)."""
+        if not isinstance(collation, Mapping):
+            raise TypeError(f"collation() takes a mapping, got {type(collation).__name__}")
+        return cast("Self", self._replace(_collation=dict(collation)))
+
+    def timeout(self, timeout: float | timedelta) -> Self:
+        """The server's time limit for each of the aggregation's requests (seconds or ``timedelta``)."""
+        return cast("Self", self._replace(_max_time=seconds(timeout, "timeout")))
+
+    def comment(self, comment: str) -> Self:
+        """A comment shown with the aggregation in the server's logs and profiler."""
+        if not isinstance(comment, str):
+            raise TypeError(f"comment() takes a str, got {type(comment).__name__}")
+        return cast("Self", self._replace(_comment=comment))
+
+    def let(self, **variables: Any) -> Self:
+        """Variables for raw stages (``"$$name"``), each value sent as a ``$literal``: the way to pass user input.
+
+        Example::
+
+            recent = (
+                users.aggregate()
+                .let(since=cutoff)
+                .stage(bsonic.raw_pipeline([{"$match": {"$expr": {"$gte": ["$created_at", "$$since"]}}}]))
+            )
+
+        Raises:
+            ValueError: A name MongoDB does not take for a variable.
+            InvalidDocumentError: A value with keys MongoDB would read as operators or paths.
+        """
+        defined = dict(self._let or {})
+        for name, value in variables.items():
+            defined[_variable(name)] = {"$literal": _ANY.encode(value, f"let({name}=...)")}
+        return cast("Self", self._replace(_let=defined))
+
+    def read_preference(self, preference: ReadPreference | ReadPreferenceMode) -> Self:
+        """Which members serve the aggregation (default: the repository's)."""
+        return cast("Self", self._replace(_read_preference=read_preference_argument(preference)))
+
+    def read_concern(self, level: ReadConcern) -> Self:
+        """The read concern level of the aggregation (default: the repository's)."""
+        return cast("Self", self._replace(_read_concern=read_concern_argument(level)))
+
+    def on_decode_error(self, policy: DecodeErrorPolicy) -> Self:
+        """What to do with a result that does not fit :meth:`into`'s model (default: the model's, else ``"raise"``).
+
+        ``"skip"`` leaves it out and emits ``document.skipped``; a function receives the
+        :class:`~bsonic.errors.DocumentDecodeError` and returns an instance in its place, or
+        ``None`` to leave it out.
+        """
+        _check_policy(policy)
+        return cast("Self", self._replace(_on_decode_error=policy))
+
+    # ---- what is sent ---------------------------------------------------------------------------
+
+    def _pipeline(self) -> list[dict[str, Any]]:
+        stages = list(self._stages)
+        repository = self._repository
+        if repository._scope is not None:  # a subclass of a polymorphic model: its own entities
+            if stages and "$match" in stages[0]:
+                stages[0] = {"$match": repository._scoped(stages[0]["$match"])}
+            else:
+                stages.insert(0, {"$match": dict(repository._scope)})
+        return stages
+
+    def to_pipeline(self) -> list[dict[str, Any]]:
+        """The pipeline as it is sent, with values as bsonic reads them back (for logs and tests)."""
+        return cast("list[dict[str, Any]]", _plain(self._pipeline()))
+
+    def _raw_cursor(self, *, limit: int | None = None) -> RawBatchCursor:
+        pipeline = self._pipeline()
+        batch_size = self._batch_size
+        if limit is not None:
+            pipeline.append({"$limit": limit})
+            batch_size = limit
+        return self._repository.collection.aggregate_raw_batches(
+            pipeline,
+            batch_size=batch_size,
+            max_time=self._max_time,
+            allow_disk_use=self._allow_disk_use,
+            let=self._let,
+            hint=self._hint,
+            collation=self._collation,
+            comment=self._comment,
+            read_preference=self._read_preference,
+            read_concern=self._read_concern,
+        )
+
+    def _policy(self) -> DecodeErrorPolicy:
+        if self._on_decode_error is not None:
+            return self._on_decode_error
+        result = self._result
+        declared = getattr(_options_of(result), "on_decode_error", None) if result is not None else None
+        return cast("DecodeErrorPolicy", declared) if declared is not None else "raise"
+
+    def _decode(self, batch: RawBatch) -> list[R]:
+        """A batch of results, as dicts or instances of the result model (unbound)."""
+        result = self._result
+        if result is None:
+            return cast("list[R]", batch.decode())
+        return cast("list[R]", _decode_batch(self._repository, result, batch, self._policy()))
+
+    # ---- reading ----------------------------------------------------------------------------
+
+    def cursor(self) -> AggregationCursor[R]:
+        """A cursor over the results, which closes the server cursor when its block ends.
+
+        Example::
+
+            async with users.aggregate().match(User.active == True).into(UserCard).cursor() as cursor:
+                async for card in cursor:
+                    ...
+        """
+        return AggregationCursor(self)
+
+    def __aiter__(self) -> AggregationCursor[R]:
+        return AggregationCursor(self)
+
+    async def first(self) -> R | None:
+        """The first result, or ``None`` (the pipeline with ``{"$limit": 1}``)."""
+        found = await self._read(1)
+        return found[0] if found else None
+
+    async def one(self) -> R:
+        """The only result.
+
+        Raises:
+            DocumentNotFoundError: There is none.
+            ValueError: There are several.
+        """
+        found = await self._read(2)
+        model = self._repository.model_class
+        if not found:
+            raise DocumentNotFoundError(f"the aggregation of {model.__name__} has no result", model=model)
+        if len(found) > 1:
+            raise ValueError(f"the aggregation of {model.__name__} has several results, which one() expects one of")
+        return found[0]
+
+    async def all(self) -> list[R]:
+        """Every result, in the pipeline's order."""
+        repository = self._repository
+        with repository.client._model_span(repository.model_class, "aggregate"):
+            async with self.cursor() as cursor:
+                return [result async for result in cursor]
+
+    async def _read(self, limit: int) -> list[R]:
+        documents: list[bytes] = []
+        async with self._raw_cursor(limit=limit) as raw:
+            async for batch in raw:
+                documents.extend(batch.documents())
+                if len(documents) >= limit:
+                    break
+        if not documents:
+            return []
+        return self._decode(_core.RawBatch.from_documents(documents[:limit]))
+
+
+def _projected(spec: FieldSpec, value: Any, context: _Shape, cls: type) -> Any:
+    """What ``$project`` computes for a field of the result model: a path's value, or a constant."""
+    what = f"project({cls.__name__}, {spec.name}=...)"
+    if isinstance(value, Path):
+        return _expression_path(value, context, what)
+    if isinstance(value, (Condition, SortKey, Accumulator)):
+        raise TypeError(f"{what} takes a path or a value, got a {type(value).__name__}")
+    try:
+        checked = spec.check(value)
+    except (ValueError, Invalid) as error:
+        raise_invalid(cls, field_errors(spec.name, error, value))
+    return {"$literal": spec.type.encode(checked, what)}
+
+
+def _entity_key(cls: type) -> str | None:
+    """The type attribute of a polymorphic model's documents, which decoding picks the class by."""
+    options = _options_of(cls)
+    if options is None or not getattr(options, "is_model", False):
+        return None
+    if options.entity is None and not type.__subclasses__(cls):
+        return None
+    return options.type_attribute or "_type"
+
+
+def _decode_batch(repository: Repository[Any], cls: type, batch: RawBatch, policy: DecodeErrorPolicy) -> list[Any]:
+    """The documents of a batch as unbound instances of ``cls``, those that do not fit handled by ``policy``."""
+    schema = schema_of(cls)
+    plan = plan_of(cls)
+    if policy == "raise" and not schema.upgrades:
+        instances: list[Any] = _core.decode_models(plan, batch, keep_raw=False)
+    else:
+        failures: list[tuple[int, BaseException]] = []
+        instances = _core.decode_models(plan, batch, keep_raw=False, errors=failures)
+        if failures:
+            instances = _recover(repository, cls, schema, batch, instances, dict(failures), policy)
+    hooks = schema.hooks.get("after_load")
+    if hooks:
+        from bsonic.repository import _after_load
+
+        for instance in instances:
+            _after_load(instance)
+    return instances
+
+
+def _recover(
+    repository: Repository[Any],
+    cls: type,
+    schema: Schema,
+    batch: RawBatch,
+    decoded: list[Any],
+    failures: dict[int, BaseException],
+    policy: DecodeErrorPolicy,
+) -> list[Any]:
+    documents = batch.documents()
+    instances: list[Any] = []
+    ready = iter(decoded)
+    for position, data in enumerate(documents):
+        failure = failures.get(position)
+        if failure is None:
+            instances.append(next(ready))
+            continue
+        assert isinstance(failure, DocumentDecodeError)
+        upgraded = _upgraded(cls, schema, data)
+        if upgraded is not None:
+            instances.append(upgraded)
+            continue
+        if policy == "raise":
+            raise failure
+        replacement = None if policy == "skip" else policy(failure)
+        if replacement is None:
+            _skipped(repository, cls, failure)
+        elif isinstance(replacement, cls):
+            instances.append(replacement)
+        else:
+            raise TypeError(
+                f"on_decode_error: the function returned a {type(replacement).__name__}; it returns a {cls.__name__} "
+                "or None"
+            )
+    return instances
+
+
+def _upgraded(cls: type, schema: Schema, data: bytes) -> Any:
+    """The document upgraded by the class's ``@bsonic.upgrade`` methods and decoded, or ``None``."""
+    if not schema.upgrades:
+        return None
+    document = _core.decode(data)
+    try:
+        for step in schema.upgrades:
+            document = step(document)
+        upgraded = _core.encode(document)
+        return _core.decode_model(plan_of(cls), upgraded, keep_raw=False)
+    except (ValueError, TypeError, KeyError, DocumentDecodeError):
+        return None
+
+
+def _skipped(repository: Repository[Any], cls: type, error: DocumentDecodeError) -> None:
+    events = repository.client.events
+    if not events.wants(EventKind.DOCUMENT_SKIPPED):
+        return
+    model = error.model.__name__ if isinstance(error.model, type) else cls.__name__
+    paths = [mask_keys(problem.path) for problem in error.errors]
+    collection = repository.collection.full_name
+    events.emit(
+        EventKind.DOCUMENT_SKIPPED,
+        f"a {model} result of an aggregation of {collection} was skipped: {', '.join(paths) or 'it'} does not fit",
+        {"model": model, "collection": collection, "fields": paths},
+    )
+
+
+# ---- cursors ------------------------------------------------------------------------------------
+
+
+class AggregationCursor[R]:
+    """The results of an aggregation, read batch by batch with the next batch in flight.
+
+    ``async for`` over an :class:`Aggregation` uses one; ``async with aggregation.cursor()``
+    closes its server cursor when the block ends, and :meth:`batches` hands out each server batch
+    whole. A cancelled read closes it too, and drops the batch read ahead.
+    """
+
+    __slots__ = ("_aggregation", "_ahead", "_buffer", "_closed", "_raw")
+
+    def __init__(self, aggregation: Aggregation[R]) -> None:
+        self._aggregation = aggregation
+        self._raw: RawBatchCursor | None = None
+        self._ahead: _ReadAhead | None = None
+        self._buffer: deque[R] = deque()
+        self._closed = False
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> R:
+        buffer = self._buffer
+        while not buffer:
+            batch = await self._next_batch()
+            if batch is None:
+                raise StopAsyncIteration
+            buffer.extend(self._aggregation._decode(batch))
+        return buffer.popleft()
+
+    async def batches(self) -> AsyncIterator[list[R]]:
+        """The results batch by batch, as the server sends them (what iteration left buffered first).
+
+        Example::
+
+            async with aggregation.cursor() as cursor:
+                async for batch in cursor.batches():
+                    await export(batch)
+        """
+        if self._buffer:
+            buffered = list(self._buffer)
+            self._buffer.clear()
+            yield buffered
+        while True:
+            batch = await self._next_batch()
+            if batch is None:
+                return
+            yield self._aggregation._decode(batch)
+
+    async def _next_batch(self) -> RawBatch | None:
+        if self._closed:
+            return None
+        try:
+            raw = self._raw
+            if raw is None:
+                raw = self._raw = self._aggregation._raw_cursor()
+            depth = self._aggregation._prefetch
+            if depth:
+                ahead = self._ahead
+                if ahead is None:
+                    ahead = self._ahead = _ReadAhead(raw, depth)
+                batch = await ahead.next()
+            else:
+                batch = await anext(raw, None)
+        except asyncio.CancelledError:
+            await self.close()
+            raise
+        if batch is None:
+            await self.close()
+        return batch
+
+    async def close(self) -> None:
+        """Closes the server cursor and drops what was read ahead. Safe to repeat."""
+        self._closed = True
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None:
+            ahead.cancel()
+        raw = self._raw
+        if raw is not None:
+            await raw.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        await self.close()

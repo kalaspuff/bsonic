@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from decimal import Decimal
 
     from bsonic._core import DocumentPlan
+    from bsonic.aggregation import Aggregation
     from bsonic.client import Client
     from bsonic.expressions import Condition, RawPipeline, UpdateAction, _Sequence, _Set, _Value
     from bsonic.query import DecodeErrorPolicy, Query
@@ -346,6 +347,7 @@ _MODEL_API: Final = _DOCUMENT_API | frozenset(
         "create",
         "get",
         "find",
+        "aggregate",
         "save",
         "delete",
         "update",
@@ -1047,6 +1049,7 @@ _USAGE: Final = {
     "create": "`await {name}.create(client, field=value, ...)`; to write an instance, `await instance.create(client)`",
     "get": "`await {name}.get(client, id)`",
     "find": "`{name}.find(client, {name}.field == value, ...)`",
+    "aggregate": "`{name}.aggregate(client).match({name}.field == value)...`",
 }
 
 
@@ -1196,6 +1199,25 @@ class _Persistence:
                 model.
         """
         return _model_on(cls, client, "find").find(*conditions)
+
+    @classmethod
+    def aggregate(cls, client: Client, /, pipeline: RawPipeline | None = None) -> Aggregation[dict[str, Any]]:
+        """An aggregation of the model's documents (``client.model(Model).aggregate(...)``); nothing is read yet.
+
+        Example::
+
+            top = await (
+                User.aggregate(client)
+                .group(User.address.city, users=bsonic.count())
+                .into(CityStats)
+                .sort(CityStats.users.desc())
+                .all()
+            )
+
+        Raises:
+            TypeError: ``client`` is not a ``bsonic.Client``.
+        """
+        return _model_on(cls, client, "aggregate").aggregate(pipeline)
 
     @property
     def is_loaded(self) -> bool:
