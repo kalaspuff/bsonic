@@ -19,14 +19,14 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyBytes, PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyFrozenSet, PyList, PySet, PyString, PyTuple,
-    PyTzInfo,
+    PyBool, PyBytes, PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString,
+    PyTuple, PyTzInfo,
 };
 
 use crate::codec::{Types, types};
 use crate::errors::InvalidResponseError;
 use crate::instance::Builder;
-use crate::plan::{DocumentPlan, Kind, Missing, Tag, Undeclared};
+use crate::plan::{Body, DocumentPlan, Kind, Missing, Pydantic, Tag, Undeclared};
 use crate::reader::{self, Element, Elements, Invalid};
 use crate::types::PyObjectId;
 
@@ -128,6 +128,30 @@ fn at<T>(result: Decoded<T>, segment: impl Fn() -> Segment) -> Decoded<T> {
     })
 }
 
+/// The problems that a Python check found, as `(path, message)` pairs whose path lists field
+/// names, positions and keys of dicts (`bsonic._schema.Key`, a subclass of `str`), outermost
+/// first (as pydantic's `loc` does).
+fn problems_of(found: &Bound<'_, PyAny>) -> PyResult<Vec<FieldProblem>> {
+    let mut problems = Vec::new();
+    for item in found.try_iter()? {
+        let (path, message): (Bound<'_, PyAny>, String) = item?.extract()?;
+        let mut segments = Vec::new();
+        for segment in path.try_iter()? {
+            let segment = segment?;
+            if segment.is_instance_of::<PyInt>() {
+                segments.push(Segment::Index(segment.extract()?));
+            } else if segment.is_instance_of::<PyString>() && !segment.is_exact_instance_of::<PyString>() {
+                segments.push(Segment::Key(segment.str()?.to_str()?.to_owned()));
+            } else {
+                segments.push(Segment::Field(segment.str()?.to_str()?.to_owned()));
+            }
+        }
+        segments.reverse();
+        problems.push(FieldProblem { path: segments, message });
+    }
+    Ok(problems)
+}
+
 /// `bsonic.errors.DocumentDecodeError` and `bsonic.errors.FieldError`.
 static ERRORS: PyOnceLock<(Py<PyAny>, Py<PyAny>)> = PyOnceLock::new();
 
@@ -190,6 +214,9 @@ pub struct Decoder<'py> {
     keys: crate::plan::FxMap<Box<[u8]>, Py<PyString>>,
     /// Field values of the documents being decoded (a stack shared by nested documents).
     values: Vec<Option<Bound<'py, PyAny>>>,
+    /// Whether the document being read validates what it builds (its model's
+    /// `validate_reads=True`): pydantic validates the exact pydantic models it embeds too.
+    validating: bool,
 }
 
 impl<'py> Decoder<'py> {
@@ -202,6 +229,7 @@ impl<'py> Decoder<'py> {
             builder: Builder::new(py)?,
             keys: crate::plan::FxMap::default(),
             values: Vec::with_capacity(64),
+            validating: false,
         })
     }
 
@@ -630,6 +658,9 @@ impl<'py> Decoder<'py> {
         let py = self.py;
         let plan_ref = plan.get();
         let body = plan_ref.body()?;
+        if top.is_some() {
+            self.validating = body.validate_reads;
+        }
         let fields = &body.fields;
         let count = fields.len();
         let base = self.values.len();
@@ -641,6 +672,9 @@ impl<'py> Decoder<'py> {
         // The type attribute of a class that has an entity: the encoder writes it back. (A class
         // without one keeps the key with the undeclared ones, so that `put()` keeps it.)
         let entity_key = body.entity.as_ref().map(|(key, _)| key);
+        let pydantic = body.pydantic.as_ref();
+        // Which fields the document holds (an exact pydantic model's fields set).
+        let mut present: Vec<bool> = Vec::new();
         let result = (|| -> Decoded<()> {
             let mut elements = Elements::new(doc);
             let mut expected = 0usize;
@@ -689,6 +723,12 @@ impl<'py> Decoder<'py> {
                     Err(fatal) => return Err(fatal),
                 }
             }
+            if let Some(pydantic) = pydantic {
+                if !pydantic.exact || self.validating {
+                    return Ok(()); // pydantic gives defaults, and reports the fields it needs
+                }
+                present = (base..base + count).map(|slot| self.values[slot].is_some()).collect();
+            }
             let partial = top.is_some_and(|top| top.partial);
             for (position, field) in fields.iter().enumerate() {
                 let slot = base + position;
@@ -723,6 +763,15 @@ impl<'py> Decoder<'py> {
             self.values.truncate(base);
             return Err(Problem::Fields(problems));
         }
+        if let Some(pydantic) = pydantic {
+            let built = if pydantic.exact && !self.validating {
+                self.construct(plan_ref, body, base, &present, extras.as_ref(), top, doc).map_err(Problem::from)
+            } else {
+                self.validated(body, pydantic, base, extras, top, doc)
+            };
+            self.values.truncate(base);
+            return built;
+        }
         let built = (|| -> PyResult<Bound<'py, PyAny>> {
             let instance = match top.and_then(|top| top.target) {
                 Some(target) => target.clone(),
@@ -736,31 +785,166 @@ impl<'py> Decoder<'py> {
                     None => {}
                 }
             }
-            if let Some(slot) = &body.extra_slot {
-                // Left empty when there are none: one call less for each instance read (the
-                // encoder reads an empty slot as no undeclared keys).
-                match &extras {
-                    Some(extras) => self.builder.set_field(&instance, slot.bind(py), extras.as_any())?,
-                    None if refill => self.builder.set_field(&instance, slot.bind(py), &py.None().into_bound(py))?,
-                    None => {}
-                }
-            }
-            if let Some(top) = top {
-                if let Some(slot) = &body.raw_slot {
-                    if top.keep_raw {
-                        self.builder.set_field(&instance, slot.bind(py), PyBytes::new(py, doc).as_any())?;
-                    } else if refill {
-                        self.builder.clear_field(&instance, slot.bind(py))?;
-                    }
-                }
-                for (name, value) in top.bind {
-                    self.builder.set_field(&instance, name, value)?;
-                }
-            }
+            self.state(&instance, body, extras.as_ref(), top, doc)?;
             Ok(instance)
         })();
         self.values.truncate(base);
-        Ok(built?)
+        let instance = built?;
+        if let (Some(check), Some(_)) = (&body.check, top) {
+            let found = check.bind(py).call1((&instance,))?;
+            if !found.is_none() {
+                return Err(Problem::Fields(problems_of(&found)?));
+            }
+        }
+        Ok(instance)
+    }
+
+    /// An instance of an exact pydantic model, built as `model_construct()` builds one: its
+    /// `__dict__` holds the field values, and its fields set the fields that the document holds.
+    #[allow(clippy::too_many_arguments)]
+    fn construct(
+        &self,
+        plan: &DocumentPlan,
+        body: &Body,
+        base: usize,
+        present: &[bool],
+        extras: Option<&Bound<'py, PyDict>>,
+        top: Option<&Top<'_, 'py>>,
+        doc: &[u8],
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = self.py;
+        let dict = PyDict::new(py);
+        let fields_set = PySet::empty(py)?;
+        for (position, field) in body.fields.iter().enumerate() {
+            if let Some(value) = &self.values[base + position] {
+                let name = field.name.bind(py);
+                dict.set_item(name, value)?;
+                if present.get(position).copied().unwrap_or(true) {
+                    fields_set.add(name)?;
+                }
+            }
+        }
+        let instance = match top.and_then(|top| top.target) {
+            Some(target) => target.clone(),
+            None => self.builder.new_instance(plan.cls.bind(py))?,
+        };
+        let none = py.None().into_bound(py);
+        self.builder.set_pydantic(&instance, dict.as_any(), fields_set.as_any(), &none, &none)?;
+        self.state(&instance, body, extras, top, doc)?;
+        Ok(instance)
+    }
+
+    /// An instance of a pydantic model that pydantic validates: from a dict of the values the
+    /// document holds, under the keys pydantic reads them from.
+    fn validated(
+        &self,
+        body: &Body,
+        pydantic: &Pydantic,
+        base: usize,
+        extras: Option<Bound<'py, PyDict>>,
+        top: Option<&Top<'_, 'py>>,
+        doc: &[u8],
+    ) -> Decoded<Bound<'py, PyAny>> {
+        let py = self.py;
+        let input = PyDict::new(py);
+        for (position, key) in pydantic.inputs.iter().enumerate() {
+            if let Some(value) = &self.values[base + position] {
+                input.set_item(key.bind(py), value)?;
+            }
+        }
+        let mut kept = extras;
+        if pydantic.extra_allow
+            && let Some(found) = kept.take()
+        {
+            // To pydantic, which keeps them in `__pydantic_extra__`: but a key that pydantic would
+            // read as a field's (another field's alias) stays bsonic's.
+            for (key, value) in found.iter() {
+                if input.contains(&key)? {
+                    kept.get_or_insert_with(|| PyDict::new(py)).set_item(key, value)?;
+                } else {
+                    input.set_item(key, value)?;
+                }
+            }
+        }
+        let validate = pydantic.validate.bind(py);
+        let validated = if pydantic.exact {
+            // An exact model that a read validates (`validate_reads=True`): its inputs are its
+            // fields' names, which pydantic reads whatever its aliases.
+            let by_name = PyDict::new(py);
+            by_name.set_item(intern!(py, "by_alias"), false)?;
+            by_name.set_item(intern!(py, "by_name"), true)?;
+            validate.call((input,), Some(&by_name))
+        } else {
+            validate.call1((input,))
+        };
+        let validated = match validated {
+            Ok(instance) => instance,
+            Err(error) if error.is_instance(py, pydantic.error.bind(py)) => {
+                let found = pydantic.problems.bind(py).call1((error.value(py),))?;
+                return Err(Problem::Fields(problems_of(&found)?));
+            }
+            Err(error) => return Err(Problem::Fatal(error)),
+        };
+        let instance = match top.and_then(|top| top.target) {
+            Some(target) => {
+                let state = |name: &Bound<'py, PyString>| -> PyResult<Bound<'py, PyAny>> {
+                    Ok(self.builder.get_slot(&validated, name)?.unwrap_or_else(|| py.None().into_bound(py)))
+                };
+                self.builder.set_pydantic(
+                    target,
+                    &state(intern!(py, "__dict__"))?,
+                    &state(intern!(py, "__pydantic_fields_set__"))?,
+                    &state(intern!(py, "__pydantic_extra__"))?,
+                    &state(intern!(py, "__pydantic_private__"))?,
+                )?;
+                target.clone()
+            }
+            None => validated,
+        };
+        self.state(&instance, body, kept.as_ref(), top, doc)?;
+        Ok(instance)
+    }
+
+    /// Sets bsonic's own state of an instance built (or refilled): its undeclared keys, and for a
+    /// top-level instance its stored document and its repository. Slots of native models and of
+    /// `bsonic.PydanticModel`; a plain pydantic model (embedded) keeps its undeclared keys in its
+    /// `__dict__`, whose keys pydantic leaves out of `model_dump()` and comparisons, or with its
+    /// private attributes when it is `extra="allow"` ([`Body::private_extra`]).
+    fn state(
+        &self,
+        instance: &Bound<'py, PyAny>,
+        body: &Body,
+        extras: Option<&Bound<'py, PyDict>>,
+        top: Option<&Top<'_, 'py>>,
+        doc: &[u8],
+    ) -> PyResult<()> {
+        let py = self.py;
+        let refill = top.is_some_and(|top| top.target.is_some());
+        if let Some(slot) = &body.extra_slot {
+            // Left empty when there are none: one call less for each instance read (the encoder
+            // reads an empty slot as no undeclared keys).
+            match extras {
+                Some(extras) if body.private_extra() => {
+                    self.builder.set_private(instance, slot.bind(py), extras.as_any())?
+                }
+                Some(extras) => self.builder.set_field(instance, slot.bind(py), extras.as_any())?,
+                None if refill => self.builder.set_field(instance, slot.bind(py), &py.None().into_bound(py))?,
+                None => {}
+            }
+        }
+        if let Some(top) = top {
+            if let Some(slot) = &body.raw_slot {
+                if top.keep_raw {
+                    self.builder.set_field(instance, slot.bind(py), PyBytes::new(py, doc).as_any())?;
+                } else if refill {
+                    self.builder.clear_field(instance, slot.bind(py))?;
+                }
+            }
+            for (name, value) in top.bind {
+                self.builder.set_field(instance, name, value)?;
+            }
+        }
+        Ok(())
     }
 }
 

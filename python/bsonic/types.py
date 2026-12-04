@@ -23,6 +23,29 @@ __all__ = ["Binary", "Code", "Int64", "JsonValue", "MaxKey", "MinKey", "ObjectId
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 
 
+def _object_id_schema(source: Any, handler: Any) -> Any:
+    """The pydantic core schema of :class:`ObjectId` (its ``__get_pydantic_core_schema__``).
+
+    Values are ObjectIds, or their 24 hexadecimal digits (a path parameter, a JSON body); JSON
+    (``model_dump(mode="json")``, FastAPI responses) and JSON schemas have the digits as text.
+    """
+    from pydantic_core import core_schema
+
+    from_text = core_schema.chain_schema(
+        [
+            core_schema.str_schema(pattern=r"^[0-9a-fA-F]{24}$"),
+            core_schema.no_info_plain_validator_function(ObjectId),
+        ]
+    )
+    return core_schema.json_or_python_schema(
+        json_schema=from_text,
+        python_schema=core_schema.union_schema([core_schema.is_instance_schema(ObjectId), from_text]),
+        serialization=core_schema.plain_serializer_function_ser_schema(
+            str, return_schema=core_schema.str_schema(), when_used="json"
+        ),
+    )
+
+
 class Int64(int):
     """An integer stored as a 64-bit BSON integer whatever its size.
 

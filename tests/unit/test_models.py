@@ -438,3 +438,33 @@ def test_an_annotation_that_names_nothing_fails_on_first_use() -> None:
 
     with pytest.raises(NameError, match="Cart: an annotation names 'Item', which is not defined"):
         Cart(items=[])
+
+
+class Zip(bsonic.Document):
+    code: Attr[str] = field(min_length=4)
+
+
+class Checked(bsonic.Model, collection="checked", validate_reads=True):
+    email: Attr[str] = field(validators=(str.lower,))
+    age: Attr[int] = field(default=0, ge=0)
+    zips: Attr[list[Zip]] = field(default_factory=list)
+
+    @bsonic.validator
+    def plausible(self) -> None:
+        if self.age > 150:
+            raise ValueError("too old")
+
+
+def test_validate_reads_checks_documents_as_constructing_them_would() -> None:
+    read = Checked.from_document({"_id": ObjectId(), "email": "ADA@EXAMPLE.COM", "zips": [{"code": "0150"}]})
+    assert read.email == "ada@example.com"  # normalized as construction normalizes it
+    with pytest.raises(bsonic.DocumentDecodeError) as caught:
+        Checked.from_document({"_id": ObjectId(), "email": "a", "age": -1, "zips": [{"code": "01"}]})
+    assert [(problem.path, problem.message) for problem in caught.value.errors] == [
+        ("age", "must be >= 0"),
+        ("zips[0].code", "must have a length of at least 4"),
+    ]
+    with pytest.raises(bsonic.DocumentDecodeError, match="__model__: too old"):
+        Checked.from_document({"_id": ObjectId(), "email": "a", "age": 200})
+    # Without it, reads check types only: constraints hold for what the application sets.
+    assert User.from_document({"_id": ObjectId(), "email": "A", "name": "", "age": -1}).age == -1

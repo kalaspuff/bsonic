@@ -138,7 +138,9 @@ next_page = await recent.after(page.cursor).page()
 ## Documents that do not fit
 
 Decoding is exact ([Modeling](modeling.md#changing-shapes)): a document whose value does not fit
-its field raises `DocumentDecodeError`. `@bsonic.upgrade` methods get a chance first. What a query
+its field raises `DocumentDecodeError`, and so does one that fails validation in a model that
+validates its reads (`validate_reads=True`, or a [pydantic model](pydantic.md#reads-exact-or-validated)
+with validators). `@bsonic.upgrade` methods get a chance first. What a query
 does with the documents they cannot fix is its `on_decode_error`, or the model's class keyword
 (`class User(bsonic.Model, collection="users", on_decode_error="skip")`):
 

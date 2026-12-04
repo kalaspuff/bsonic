@@ -129,4 +129,16 @@ impl PyObjectId {
     fn __deepcopy__<'py>(slf: Bound<'py, Self>, _memo: &Bound<'py, PyAny>) -> Bound<'py, Self> {
         slf
     }
+
+    /// The pydantic schema of the type (`bsonic.types._object_id_schema`): an ObjectId, or its 24
+    /// hexadecimal digits; text in JSON and in JSON schemas.
+    #[classmethod]
+    fn __get_pydantic_core_schema__<'py>(
+        cls: &Bound<'py, PyType>,
+        source: &Bound<'py, PyAny>,
+        handler: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = cls.py();
+        py.import(intern!(py, "bsonic.types"))?.getattr(intern!(py, "_object_id_schema"))?.call1((source, handler))
+    }
 }

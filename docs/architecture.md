@@ -12,6 +12,8 @@ recorded in [docs/adr](adr/README.md).
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Python API  python/bsonic                                                    │
 │  models.py     Model, Document, ModelMeta: slots, paths, validation, hooks   │
+│  _pydantic.py  PydanticModel: pydantic models with the same persistence;     │
+│                imported only when bsonic.PydanticModel is first used         │
 │  attributes.py field(), id_field(), created_at(), ...: field specifiers      │
 │  expressions.py Path, Attr, Condition, UpdateAction: typed paths, filters,   │
 │                sort keys and updates, compiled against the model's schema    │
@@ -264,6 +266,13 @@ defaults, and the plans of the documents it embeds ([ADR 0010](adr/0010-models-i
 * **Instances** are built and read through `instance.rs` only: `object.__new__`,
   `object.__setattr__` and `object.__delattr__` on the instance's slots, and attribute reads. No
   `unsafe` code touches objects: both crates forbid it ([ADR 0018](adr/0018-no-unsafe-code.md)).
+* **Pydantic models** (`_pydantic.py`) have the same plans, built from pydantic's fields and
+  their `Annotated` markers ([ADR 0020](adr/0020-pydantic-models.md)). The decoder builds an
+  *exact* model as `model_construct()` does (its `__dict__`, fields set, extra values and
+  private attributes); for the others it hands pydantic's validator a dict of the values it
+  decoded, one document at a time. Their values live in `__dict__`, and bsonic's own state in
+  slots of `PydanticModel`. Types that bsonic does not store itself are codecs that store
+  pydantic's JSON form of the value.
 
 ### Queries and updates
 
@@ -340,7 +349,7 @@ These are relied upon across layers; tests cover each of them.
 5. **Writes are acknowledged.** `w=0` is refused: every write's outcome is reported. A write
    that was sent and got no answer (a broken connection, the client's `timeout`, a retry that
    failed too) raises `WriteOutcomeUnknownError`, and bsonic never sends it again by itself
-   ([ADR 0020](adr/0020-unknown-write-outcomes.md)).
+   ([ADR 0021](adr/0021-unknown-write-outcomes.md)).
 6. **Errors are actionable and keep the server's code.** Errors carry `.code`, `.code_name`,
    `.labels` and `.retryable`; messages name the operation and the index of a duplicate key,
    never document values (`.key_value` carries the key).
@@ -383,7 +392,7 @@ These are relied upon across layers; tests cover each of them.
   2.3 times as long and decoding batches a quarter longer.
 * Cancelling an awaitable aborts its Tokio task, except a write that may have been sent: that one
   finishes on a task of its own, within the client's `timeout`, and reports its outcome as an
-  `operation.cancelled` event ([ADR 0020](adr/0020-unknown-write-outcomes.md)). A cursor read by
+  `operation.cancelled` event ([ADR 0021](adr/0021-unknown-write-outcomes.md)). A cursor read by
   several tasks fetches one batch at a time and hands each document to one task.
 
 ## Extension points
@@ -412,6 +421,7 @@ These are relied upon across layers; tests cover each of them.
 | Request validation | `crates/bsonic-core/src/validate.rs`, `python/bsonic/collection.py` (arguments) |
 | BSON ⇄ Python | `crates/bsonic-py/src/codec.rs`, `python/bsonic/types.py` |
 | Model classes, fields and validation | `python/bsonic/models.py`, `python/bsonic/attributes.py`, `python/bsonic/_schema.py` |
+| Pydantic models | `python/bsonic/_pydantic.py` (and the `pydantic` parts of the plan, decoder and encoder) |
 | Model documents ⇄ instances | `crates/bsonic-py/src/{plan,decoder,encoder,instance}.rs` |
 | Typed paths, conditions, sort keys and update actions | `python/bsonic/expressions.py` |
 | Repositories, queries and pages | `python/bsonic/repository.py`, `python/bsonic/query.py` |

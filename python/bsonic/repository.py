@@ -65,7 +65,7 @@ from bsonic.expressions import (
     raw_filter,
 )
 from bsonic.indexes import index_named, model_indexes, shard_key_fields
-from bsonic.models import Model, _get, _run_validators, _schema
+from bsonic.models import _get, _Persistence, _run_validators, _schema
 from bsonic.query import DecodeErrorPolicy, Query
 
 if TYPE_CHECKING:
@@ -377,7 +377,7 @@ def _applied(unresolved: _Unresolved, info: _Kind, data: bytes | None) -> bool |
     return False  # the version read (not applied), or another writer's: the call goes on, and refuses it
 
 
-class Repository[M: Model]:
+class Repository[M: _Persistence]:
     """The typed operations of a model on a client: reads, queries and writes of its documents.
 
     ``client.model(User)`` returns the client's repository of ``User``, built on first use; or
@@ -423,8 +423,10 @@ class Repository[M: Model]:
                 f"{type(self).__name__} does not know its model: pass it (Repository(client, User)) or subclass "
                 "Repository[User]"
             )
-        if not isinstance(resolved, type) or not issubclass(resolved, Model):
-            raise TypeError(f"a repository is of a model class (bsonic.Model), got {resolved!r}")
+        if not isinstance(resolved, type) or not issubclass(resolved, _Persistence):
+            raise TypeError(
+                f"a repository is of a model class (bsonic.Model or bsonic.PydanticModel), got {resolved!r}"
+            )
         options = _options(resolved)
         if options.collection is None:
             raise TypeError(f"{resolved.__name__} is abstract and has no collection; use a model that declares one")
@@ -552,7 +554,9 @@ class Repository[M: Model]:
         for name, path, typed in self._shard:
             value = instance
             for attribute in name.split("."):
-                value = _get(value, attribute) if isinstance(value, Model) else getattr(value, attribute, MISSING)
+                value = (
+                    _get(value, attribute) if isinstance(value, _Persistence) else getattr(value, attribute, MISSING)
+                )
                 if value is MISSING or value is None:
                     break
             if value is not MISSING:
@@ -1110,6 +1114,10 @@ class Repository[M: Model]:
             set_slot(instance, name, value)
         set_slot(instance, "_bsonic_raw", bytes(document))
         set_slot(instance, "_bsonic_repo", self)
+        extra = _schema(instance).pydantic
+        if extra is not None:
+            # A pydantic model holds its datetimes as validated: now as stored, as a read returns them.
+            extra.written(instance, stamps)
 
     # ---- unresolved writes (section 6.7) ---------------------------------------------------------
 
@@ -1380,7 +1388,7 @@ class Repository[M: Model]:
         cls: type = type(instance) if instance is not None else model
         if instance is not None and shard_key:
             raise TypeError(f"{method}() of a {cls.__name__} instance takes its shard key from the instance")
-        if instance is None and isinstance(target, Model):
+        if instance is None and isinstance(target, _Persistence):
             raise TypeError(f"{method}() of {model.__name__} got a {type(target).__name__}: use client.model() of it")
         kind = self._kind(cls)
         update, array_filters, guards = self._compile_update(actions, cls, kind)
@@ -1721,7 +1729,7 @@ class Repository[M: Model]:
         cls: type = type(instance) if instance is not None else model
         if instance is not None and shard_key:
             raise TypeError(f"{method}() of a {cls.__name__} instance takes its shard key from the instance")
-        if instance is None and isinstance(target, Model):
+        if instance is None and isinstance(target, _Persistence):
             raise TypeError(f"{method}() of {model.__name__} got a {type(target).__name__}: use client.model() of it")
         kind = self._kind(cls)
         write = _Prepared("delete", self, cls, kind, instance, conditions=_compiled(condition, model))
@@ -1939,7 +1947,7 @@ class Repository[M: Model]:
         with self.client._model_span(self.model_class, method):
             from bsonic.batch import Queued, prepare, requests, write_batch
 
-            if isinstance(targets, (str, bytes, Mapping, Model)) or not isinstance(targets, Iterable):
+            if isinstance(targets, (str, bytes, Mapping, _Persistence)) or not isinstance(targets, Iterable):
                 raise TypeError(f"{method}() takes an iterable of instances, got {type(targets).__name__}")
             if not isinstance(ordered, bool):
                 raise TypeError(f"ordered must be a bool, got {type(ordered).__name__}")
@@ -1951,7 +1959,7 @@ class Repository[M: Model]:
                 else:
                     self._own(target, method)
                     queued.append(Queued(kind, self, target))
-                if isinstance(target, Model):
+                if isinstance(target, _Persistence):
                     if id(target) in seen:
                         raise ValueError(
                             f"{method}(): a {type(target).__name__} instance is given twice; a batch writes each "

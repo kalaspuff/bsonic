@@ -39,7 +39,7 @@ Reading a value runs no Python code: values live in the instance's `__slots__`.
 
 A client's repositories read and write them ([Reading and writing models](repositories.md));
 `to_document()` and `from_document()` convert to and from the documents that collections of
-dicts take.
+dicts take. Pydantic models can be stored the same way: [Pydantic models](pydantic.md).
 
 ## Fields
 
@@ -139,6 +139,20 @@ class Booking(bsonic.Model, collection="bookings"):
 Assigning checks the assigned field only; `validate()` checks every field again (a list appended
 to after validation, say) and the model validators.
 
+Reads do not validate again: what bsonic wrote was validated, and decoding checks every type
+exactly ([Changing shapes](#changing-shapes)), so a read keeps values as they were stored. For a
+collection that other programs write too, the class keyword `validate_reads=True` validates each
+document read as constructing the instance would (constraints, `validators=`, embedded documents
+and `@bsonic.validator` methods), and keeps the values its validators return. A document that
+fails to validate is a `DocumentDecodeError`, which queries raise, skip or replace as
+`on_decode_error=` says ([Documents that do not fit](repositories.md#documents-that-do-not-fit)):
+
+```python
+class Signup(bsonic.Model, collection="signups", validate_reads=True):
+    email: Attr[str] = field(validators=(str.lower,))
+    age: Attr[int] = field(ge=13)
+```
+
 ## The id
 
 Every model has the field `id`, stored as `_id`: a new `ObjectId` for each new instance. A model
@@ -200,7 +214,8 @@ or with `| None`.
 
 An `Enum` field stores its members' values (`str`, `int` or `bool`), and reads them back as
 members; a stored value that the enum does not declare makes the read fail. `Literal[...]`
-fields work the same way with plain values.
+fields work the same way with plain values, and with enum members (`Literal[Shade.DARK]`),
+which are stored as their values.
 
 ## Changing shapes
 

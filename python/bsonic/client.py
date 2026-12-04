@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from bsonic.concerns import Concerns
     from bsonic.indexes import IndexReport
     from bsonic.middleware import Middleware
-    from bsonic.models import Model
+    from bsonic.models import _Persistence
     from bsonic.repository import Repository
     from bsonic.results import OperationRecord
     from bsonic.types import Timestamp
@@ -770,7 +770,7 @@ class Client:
         """
         return self._database_of(None, f"client.collection({name!r})").collection(self._physical_name(name))
 
-    def model[M: Model](self, model: type[M], /) -> Repository[M]:
+    def model[M: _Persistence](self, model: type[M], /) -> Repository[M]:
         """The typed operations of a model on this client: a :class:`~bsonic.Repository`.
 
         ``client.model(User)`` reads, finds and writes ``User`` documents. The client builds it on
@@ -799,7 +799,7 @@ class Client:
         with self._lock:
             return self._repositories.setdefault(model, built)
 
-    async def ensure_indexes(self, *models: type[Model], modify: bool = False) -> IndexReport:
+    async def ensure_indexes(self, *models: type[_Persistence], modify: bool = False) -> IndexReport:
         """Creates the indexes that ``models`` declare and their collections lack; it drops nothing.
 
         Run it as a deployment step rather than when an application starts: building an index
@@ -825,7 +825,7 @@ class Client:
 
         return await ensure_indexes(self, models, modify=modify)
 
-    async def plan_indexes(self, *models: type[Model]) -> IndexReport:
+    async def plan_indexes(self, *models: type[_Persistence]) -> IndexReport:
         """What :meth:`ensure_indexes` would do, without changing anything.
 
         Indexes whose TTL or ``hidden`` differ are listed in ``modified`` (``modify=True`` changes
@@ -838,7 +838,7 @@ class Client:
 
         return await plan_indexes(self, models)
 
-    async def shard_collection(self, model: type[Model]) -> None:
+    async def shard_collection(self, model: type[_Persistence]) -> None:
         """Shards the collection of ``model`` on its :class:`~bsonic.ShardKey`, on a sharded cluster.
 
         For development and test clusters: in production, sharding a collection is an operator's

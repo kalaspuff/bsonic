@@ -26,7 +26,7 @@ import typing
 import uuid
 from collections.abc import Callable, Mapping
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from bsonic._core import DocumentPlan, EncodedValue, ObjectId, ValueKind
 from bsonic.attributes import MISSING, FieldInfo, Role
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
     from bsonic.codecs import Codec
 
-__all__ = ["FieldSpec", "Invalid", "Schema", "TypeSpec", "schema_of"]
+__all__ = ["FieldSpec", "Invalid", "Schema", "TypeSpec", "UnsupportedType", "schema_of"]
 
 UTC: Final = _dt.UTC
 _INT64_MIN: Final = -(2**63)
@@ -385,7 +385,7 @@ def _enum_spec(cls: type[enum.Enum], where: str) -> TypeSpec:
     for member in cls:
         value = member.value
         if type(value) not in _TAG_TYPES:
-            raise TypeError(
+            raise UnsupportedType(
                 f"{where}: bsonic stores enums by their members' values, which must be str, int or bool; "
                 f"{cls.__name__}.{member.name} is a {type(value).__name__} (use codec= for other enums)"
             )
@@ -544,7 +544,7 @@ def _document_spec(cls: type) -> TypeSpec:
             return value
         raise ValueError(f"expected {name}, got {_got(value)}")
 
-    plan = type.__getattribute__(cls, "__bsonic_plan__")
+    plan = plan_of(cls)
     return TypeSpec(
         name,
         ("document", plan),
@@ -577,21 +577,23 @@ def _optional_spec(inner: TypeSpec) -> TypeSpec:
     )
 
 
-def _union_spec(members: list[TypeSpec], where: str) -> TypeSpec:
+def _union_spec(members: list[TypeSpec], where: str, *, pydantic: bool = False) -> TypeSpec:
     name = " | ".join(member.name for member in members)
+    codec = "bsonic.UseCodec(...)" if pydantic else "codec="
     seen: dict[str, str] = {}
     for member in members:
         if member.bson == _ALL_BSON:
             raise TypeError(
                 f"{where}: {name}: {member.name} takes any stored value, so a stored value cannot tell the members "
-                "apart; declare the field Any, or use codec="
+                f"apart; declare the field Any, or use {codec}"
             )
         for bson in member.bson:
             if bson in seen:
+                discriminator = "Field(discriminator=...)" if pydantic else "field(discriminator=...)"
                 raise TypeError(
                     f"{where}: {name}: {seen[bson]} and {member.name} are both stored as BSON {bson}, so a stored "
-                    "value cannot tell them apart. Give documents a discriminator (field(discriminator=...)), or "
-                    "store one of them differently (codec=)"
+                    f"value cannot tell them apart. Give documents a discriminator ({discriminator}), or store one "
+                    f"of them differently ({codec})"
                 )
             seen[bson] = member.name
 
@@ -623,10 +625,15 @@ def _tagged_spec(classes: list[type], discriminator: str, where: str) -> TypeSpe
     for cls in classes:
         found = _discriminator_of(cls, discriminator, where)
         if found is None:
+            tag = cls.__name__.lower()
+            example = (
+                f'{discriminator}: Literal["{tag}"] = "{tag}"'
+                if is_pydantic(cls)
+                else f'{discriminator}: Attr[Literal["{tag}"]] = field(default="{tag}")'
+            )
             raise TypeError(
                 f"{where}: {cls.__name__} has no field {discriminator!r} declared as a Literal of one value, which "
-                f'the discriminator needs (kind: Attr[Literal["{cls.__name__.lower()}"]] = '
-                f'field(default="{cls.__name__.lower()}"))'
+                f"the discriminator needs ({example})"
             )
         key, value = found
         if stored_key is not None and key != stored_key:
@@ -634,7 +641,7 @@ def _tagged_spec(classes: list[type], discriminator: str, where: str) -> TypeSpe
         stored_key = key
         if value in plans:
             raise TypeError(f"{where}: two members of {name} have the discriminator value {value!r}")
-        plans[value] = type.__getattribute__(cls, "__bsonic_plan__")
+        plans[value] = plan_of(cls)
     accepted = tuple(classes)
 
     def check(value: Any) -> Any:
@@ -654,6 +661,10 @@ def _tagged_spec(classes: list[type], discriminator: str, where: str) -> TypeSpe
 
 def _discriminator_of(cls: type, name: str, where: str) -> tuple[str, Any] | None:
     """The stored name and the ``Literal`` value of the field ``name`` of the document class ``cls``."""
+    if is_pydantic(cls):
+        from bsonic._pydantic import discriminator_of
+
+        return discriminator_of(cls, name, where)
     infos: dict[str, Declared] = type.__getattribute__(cls, "__bsonic_infos__")
     declared = infos.get(name)
     if declared is None:
@@ -693,26 +704,59 @@ def _unwrap_attr(annotation: Any) -> Any:
     return annotation
 
 
+class UnsupportedType(TypeError):  # noqa: N818 - a TypeError, as models raise when they are defined
+    """bsonic cannot store a type: native models refuse it, pydantic models store it as pydantic dumps it."""
+
+
+class Fallback(Protocol):
+    """What a pydantic model stores a type that bsonic does not know as (``bsonic._pydantic``)."""
+
+    #: The model's ``use_enum_values=True``: its enum fields hold their members' values.
+    enum_values: bool
+
+    def __call__(self, annotation: Any, where: str, /) -> TypeSpec:
+        """The spec of ``annotation`` (with its ``Annotated`` metadata), in the field ``where``."""
+        ...
+
+
 def resolve_type(
-    annotation: Any, where: str, info: FieldInfo | None = None, *, discriminator: str | None = None
+    annotation: Any,
+    where: str,
+    info: FieldInfo | None = None,
+    *,
+    discriminator: str | None = None,
+    fallback: Fallback | None = None,
 ) -> TypeSpec:
     """The :class:`TypeSpec` of a field's annotation (the ``X`` of ``Attr[X]``).
 
     A field's ``discriminator=`` applies to the union of documents in it, at any depth of lists,
-    sets, dicts and ``| None`` (``Attr[list[Card | Invoice]]``).
+    sets, dicts and ``| None`` (``Attr[list[Card | Invoice]]``). ``fallback`` gives the spec of a
+    type that bsonic does not know (a pydantic model's: ``EmailStr``, ``HttpUrl``), at any depth.
 
     Raises:
-        TypeError: bsonic cannot store the type, or a union's members are stored alike.
+        TypeError: bsonic cannot store the type (:class:`UnsupportedType` without a
+            ``fallback``), or a union's members are stored alike.
     """
     codec = info.codec if info is not None else None
     if info is not None and discriminator is None:
         discriminator = info.discriminator
+    original = annotation  # what the fallback stores (with its Annotated metadata)
     while True:
         if isinstance(annotation, typing.TypeAliasType):
             if annotation.__name__ == "JsonValue" and annotation.__module__ == "bsonic.types":
                 return ANY
             annotation = annotation.__value__
         elif typing.get_origin(annotation) is typing.Annotated:
+            if fallback is not None and discriminator is None:
+                # pydantic: `Annotated[Card | Invoice, Field(discriminator="kind")]` in a list
+                discriminator = next(
+                    (
+                        found
+                        for item in typing.get_args(annotation)[1:]
+                        if isinstance(found := getattr(item, "discriminator", None), str)
+                    ),
+                    None,
+                )
             annotation = typing.get_args(annotation)[0]
         elif isinstance(annotation, typing.NewType):
             annotation = annotation.__supertype__
@@ -725,22 +769,26 @@ def resolve_type(
         members = [member for member in members if member is not type(None)]
         if codec is not None:
             if len(members) != 1:
-                raise TypeError(f"{where}: a field with codec= is one type, or one type | None")
+                spelled = "bsonic.UseCodec(...)" if fallback is not None else "codec="
+                raise TypeError(f"{where}: a field with {spelled} is one type, or one type | None")
             inner = _codec_spec(codec, where)
         elif discriminator is not None:
             classes = [_document_class(member, where) for member in members]
             inner = _tagged_spec(classes, discriminator, where)
         elif len(members) == 1:
-            inner = resolve_type(members[0], where, discriminator=discriminator)
+            inner = resolve_type(members[0], where, discriminator=discriminator, fallback=fallback)
         else:
-            inner = _union_spec([resolve_type(member, where) for member in members], where)
+            inner = _union_spec(
+                [resolve_type(member, where, fallback=fallback) for member in members],
+                where,
+                pydantic=fallback is not None,
+            )
         return _optional_spec(inner) if nullable else inner
     if codec is not None:
         return _codec_spec(codec, where)
     if discriminator is not None and origin not in (list, set, frozenset, tuple, dict):
-        raise TypeError(
-            f"{where}: discriminator= is for a union of documents (Attr[Card | Invoice], or in a list or dict)"
-        )
+        example = "Card | Invoice" if fallback is not None else "Attr[Card | Invoice]"
+        raise TypeError(f"{where}: discriminator= is for a union of documents ({example}, or in a list or dict)")
     if annotation is Any or annotation is object:
         return ANY
     primitive = _PRIMITIVES.get(annotation)
@@ -751,28 +799,50 @@ def resolve_type(
     if origin is Literal:
         return _literal_spec(typing.get_args(annotation), where)
     if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
-        return _enum_spec(annotation, where)
+        if fallback is not None and fallback.enum_values:
+            # The field holds the members' values, stored as they are.
+            values = tuple(member.value for member in annotation)
+            odd = next((value for value in values if type(value) not in _TAG_TYPES), MISSING)
+            if odd is not MISSING:
+                raise TypeError(
+                    f"{where}: with use_enum_values=True the field holds its members' values, which bsonic stores "
+                    f"when they are str, int or bool; {annotation.__name__} has a {type(odd).__name__} value (drop "
+                    "use_enum_values, or store the field with bsonic.UseCodec(...))"
+                )
+            return _literal_spec(values, where)
+        try:
+            return _enum_spec(annotation, where)
+        except UnsupportedType:
+            if fallback is None:
+                raise
+            return fallback(original, where)  # members of other values: stored as pydantic dumps them
     if origin in (list, set, frozenset):
         (element,) = typing.get_args(annotation) or (Any,)
-        spec = resolve_type(element, where, discriminator=discriminator)
+        spec = resolve_type(element, where, discriminator=discriminator, fallback=fallback)
         if origin is not list:
             _require_hashable(spec, where)
         return _sequence_spec(origin, spec)
     if origin is tuple:
         arguments = typing.get_args(annotation)
         if len(arguments) != 2 or arguments[1] is not Ellipsis:
-            raise TypeError(f"{where}: bsonic stores tuple[X, ...]; for fixed fields, declare a bsonic.Document")
-        return _sequence_spec(tuple, resolve_type(arguments[0], where, discriminator=discriminator))
+            if fallback is not None:
+                return fallback(original, where)
+            raise UnsupportedType(f"{where}: bsonic stores tuple[X, ...]; for fixed fields, declare a bsonic.Document")
+        return _sequence_spec(tuple, resolve_type(arguments[0], where, discriminator=discriminator, fallback=fallback))
     if origin is dict or annotation is dict:
         key, value = typing.get_args(annotation) or (str, Any)
         if key is not str:
-            raise TypeError(f"{where}: dict keys must be str (MongoDB's keys are strings), got {key!r}")
-        return _dict_spec(resolve_type(value, where, discriminator=discriminator))
+            if fallback is not None:
+                return fallback(original, where)
+            raise UnsupportedType(f"{where}: dict keys must be str (MongoDB's keys are strings), got {key!r}")
+        return _dict_spec(resolve_type(value, where, discriminator=discriminator, fallback=fallback))
     if annotation in (list, set, frozenset):
         return _sequence_spec(annotation, ANY)
     if _is_document_class(annotation):
         return _document_spec(annotation)
-    raise TypeError(
+    if fallback is not None:
+        return fallback(original, where)
+    raise UnsupportedType(
         f"{where}: bsonic does not store {getattr(annotation, '__name__', annotation)!r}; use a type of the BSON "
         "types reference, a bsonic.Document, or field(codec=...)"
     )
@@ -781,13 +851,46 @@ def resolve_type(
 def _is_document_class(value: Any) -> bool:
     from bsonic.models import Document, Model
 
-    return isinstance(value, type) and issubclass(value, Document) and not issubclass(value, Model)
+    if not isinstance(value, type):
+        return False
+    if issubclass(value, Document):
+        return not issubclass(value, Model)
+    if is_pydantic(value):
+        if getattr(value, "__pydantic_root_model__", False):
+            return False  # a RootModel is its root value, which pydantic models store as it dumps it
+        # A pydantic model with a collection is a model of its own, not an embedded document.
+        options = type.__getattribute__(value, "__dict__").get("__bsonic_options__")
+        return options is None or not options.is_model
+    return False
 
 
 def _document_class(annotation: Any, where: str) -> type:
     if not _is_document_class(annotation):
-        raise TypeError(f"{where}: discriminator= is for a union of bsonic.Document classes, got {annotation!r}")
+        raise TypeError(
+            f"{where}: discriminator= is for a union of embedded documents (bsonic.Document or pydantic "
+            f"BaseModel classes), got {annotation!r}"
+        )
     return annotation
+
+
+def is_pydantic(cls: Any) -> bool:
+    """Whether ``cls`` is a pydantic model class (without importing pydantic: none is, until it is imported)."""
+    pydantic = sys.modules.get("pydantic")
+    if pydantic is None or not isinstance(cls, type):
+        return False
+    return issubclass(cls, pydantic.BaseModel)
+
+
+def plan_of(cls: type) -> DocumentPlan:
+    """The plan of a model or embedded document class: its own (a plain pydantic model gets one now)."""
+    plan = type.__getattribute__(cls, "__dict__").get("__bsonic_plan__")
+    if plan is None:
+        if is_pydantic(cls):
+            from bsonic._pydantic import prepare
+
+            return prepare(cls)
+        plan = type.__getattribute__(cls, "__bsonic_plan__")
+    return plan
 
 
 def _require_hashable(spec: TypeSpec, where: str) -> None:
@@ -1021,6 +1124,7 @@ class Schema:
         validators: The model validators (``@bsonic.validator`` methods), in definition order.
         upgrades: The ``@bsonic.upgrade`` classmethods, in definition order.
         hooks: Lifecycle hooks by kind (``"before_save"``, ...).
+        pydantic: What bsonic knows of a pydantic model (``None`` for other classes).
     """
 
     __slots__ = (
@@ -1033,6 +1137,7 @@ class Schema:
         "init_fields",
         "init_steps",
         "plan",
+        "pydantic",
         "upgrades",
         "validators",
     )
@@ -1057,6 +1162,8 @@ class Schema:
         self.validators = tuple(validators)
         self.upgrades = tuple(upgrades)
         self.hooks = hooks
+        #: What bsonic knows of a pydantic model (``bsonic._pydantic.PydanticSchema``), or ``None``.
+        self.pydantic: Any = None
 
     def __repr__(self) -> str:
         return f"<Schema of {self.cls.__name__}: {', '.join(self.fields)}>"
@@ -1080,7 +1187,11 @@ def schema_of(cls: type) -> Schema:
     if schema is not None:
         return schema
     if not isinstance(type.__getattribute__(cls, "__dict__").get("__bsonic_infos__"), dict):
-        raise TypeError(f"{cls.__name__} is not a bsonic model or document")
+        if not is_pydantic(cls):
+            raise TypeError(f"{cls.__name__} is not a bsonic model or document")
+        from bsonic._pydantic import prepare
+
+        prepare(cls)  # a plain pydantic model, embedded in a model
     with _BUILD_LOCK:
         schema = type.__getattribute__(cls, "__dict__").get("__bsonic_schema__")
         if schema is not None:  # another thread built it meanwhile
@@ -1124,6 +1235,10 @@ def _build(cls: type) -> Schema:
         raise TypeError(f"{cls.__name__}: its schema is used while it is being built")
     _BUILDING.add(cls)
     try:
+        if is_pydantic(cls):
+            from bsonic._pydantic import build_schema
+
+            return build_schema(cls)
         return _build_fields(cls, models)
     finally:
         _BUILDING.discard(cls)
@@ -1227,18 +1342,26 @@ def _build_fields(cls: type, models: Any) -> Schema:
             raw_slot="_bsonic_raw" if is_model else None,
             entities=(entity_key, {}, not options.abstract) if is_model else None,
             entity=(entity_key, options.entity) if is_model and options.entity is not None else None,
+            check=models.read_problems if is_model and options.validate_reads else None,
+            validate_reads=is_model and options.validate_reads,
         )
     validators, upgrades, hooks = models.collect_methods(cls)
     schema = Schema(cls, specs, plan, validators, upgrades, hooks)
     type.__setattr__(cls, "__bsonic_schema__", schema)
+    finish(cls, schema, nested)
+    return schema
+
+
+def finish(cls: type, schema: Schema, nested: Iterable[type]) -> None:
+    """Builds the schemas of the documents a schema embeds, and registers a subclass's entity with its bases."""
     for document in nested:
         if document not in _BUILDING:
             schema_of(document)
-    if is_model and options.entity is not None:
+    options = type.__getattribute__(cls, "__bsonic_options__")
+    if options.is_model and options.entity is not None:
         for klass in cls.__mro__:
             klass_options = type.__getattribute__(klass, "__dict__").get("__bsonic_options__")
             if klass_options is None or not klass_options.is_model or klass_options.collection is None:
                 continue
             ancestor = schema_of(klass) if klass is not cls else schema
-            ancestor.plan.register_entity(options.entity, plan)
-    return schema
+            ancestor.plan.register_entity(options.entity, schema.plan)

@@ -6,8 +6,12 @@
 //! * [`Builder::new_instance`]: an empty instance of a class, without `__init__`;
 //! * [`Builder::set_field`]: writes a field (or another slot) of an instance, bypassing the class's
 //!   `__setattr__` (which validates assignments: the decoder has checked the value already);
+//! * [`Builder::set_pydantic`]: sets a pydantic model instance's state (`__dict__`, where its
+//!   field values are, and pydantic's three slots), as pydantic's `model_construct()` does;
 //! * [`get_field`]: reads a field for encoding, and [`Builder::get_slot`] one of bsonic's own
-//!   slots (without the class's `__getattr__`, which runs for empty slots).
+//!   slots (without the class's `__getattr__`, which runs for empty slots);
+//! * [`Builder::get_private`] and [`Builder::set_private`]: bsonic's state among a pydantic
+//!   model's private attributes (that of a plain model with `extra="allow"`).
 //!
 //! The crate forbids `unsafe` code, so they are safe PyO3 calls: `object.__new__`,
 //! `object.__setattr__` and `getattr`. A contained `unsafe` module that would replace them (the
@@ -18,7 +22,7 @@ use pyo3::exceptions::PyAttributeError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyString, PyType};
+use pyo3::types::{PyDict, PyString, PyType};
 
 /// `object.__new__`, `__setattr__`, `__delattr__` and `__getattribute__`, looked up once.
 static OBJECT: PyOnceLock<[Py<PyAny>; 4]> = PyOnceLock::new();
@@ -84,6 +88,61 @@ impl<'py> Builder<'py> {
             Ok(value) => Ok(Some(value)),
             Err(error) if error.is_instance_of::<PyAttributeError>(instance.py()) => Ok(None),
             Err(error) => Err(error),
+        }
+    }
+
+    /// Sets the state of a pydantic model instance, as `model_construct()` does: its `__dict__`
+    /// (the field values), the fields set, the extra values (`None` unless the model is
+    /// `extra="allow"`) and the private attributes (`None` when it has none).
+    pub fn set_pydantic(
+        &self,
+        instance: &Bound<'py, PyAny>,
+        dict: &Bound<'py, PyAny>,
+        fields_set: &Bound<'py, PyAny>,
+        extra: &Bound<'py, PyAny>,
+        private: &Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        let py = instance.py();
+        self.setattr.call1((instance, intern!(py, "__dict__"), dict))?;
+        self.setattr.call1((instance, intern!(py, "__pydantic_fields_set__"), fields_set))?;
+        self.setattr.call1((instance, intern!(py, "__pydantic_extra__"), extra))?;
+        self.setattr.call1((instance, intern!(py, "__pydantic_private__"), private))?;
+        Ok(())
+    }
+
+    /// Reads `name` from the private attributes of a pydantic model instance
+    /// (`__pydantic_private__`): `None` when it has none, or not that one.
+    pub fn get_private(
+        &self,
+        instance: &Bound<'py, PyAny>,
+        name: &Bound<'py, PyString>,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match self.get_slot(instance, intern!(instance.py(), "__pydantic_private__"))? {
+            Some(private) => match private.cast_into::<PyDict>() {
+                Ok(private) => private.get_item(name),
+                Err(_) => Ok(None), // `None`: no private attributes
+            },
+            None => Ok(None),
+        }
+    }
+
+    /// Writes `name` among the private attributes of a pydantic model instance, which pydantic's
+    /// validated assignments, copies and pickles keep, and its dumps leave out.
+    pub fn set_private(
+        &self,
+        instance: &Bound<'py, PyAny>,
+        name: &Bound<'py, PyString>,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        let py = instance.py();
+        let found = self.get_slot(instance, intern!(py, "__pydantic_private__"))?;
+        match found.and_then(|private| private.cast_into::<PyDict>().ok()) {
+            Some(private) => private.set_item(name, value),
+            None => {
+                let private = PyDict::new(py);
+                private.set_item(name, value)?;
+                self.setattr.call1((instance, intern!(py, "__pydantic_private__"), private)).map(drop)
+            }
         }
     }
 
