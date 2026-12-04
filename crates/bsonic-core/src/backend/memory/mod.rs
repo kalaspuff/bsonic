@@ -931,7 +931,6 @@ fn raw(document: &bson::Document) -> Result<RawDocumentBuf> {
     })
 }
 
-/// `document` with `_id` first, as MongoDB stores it.
 /// The largest document a server stores (`maxBsonObjectSize`), which the driver checks each
 /// document it inserts against.
 const MAX_BSON_OBJECT_SIZE: usize = 16 * 1024 * 1024;
@@ -946,6 +945,7 @@ fn too_large(sizes: impl IntoIterator<Item = usize>) -> Option<Error> {
     )))
 }
 
+/// `document` with `_id` first, as MongoDB stores it.
 fn id_first(document: RawDocumentBuf) -> RawDocumentBuf {
     let first_is_id = document.iter().next().is_none_or(|element| element.is_ok_and(|(key, _)| key.as_str() == "_id"));
     let Ok(Some(id)) = document.get("_id") else { return document };
