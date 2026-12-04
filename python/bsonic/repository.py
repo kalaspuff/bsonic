@@ -1613,7 +1613,9 @@ class Repository[M: Model]:
                 seen.add(id(target))
         prepared = await prepare(queued)
         collection = self.collection
-        return await write_batch(prepared, lambda requests: collection._bulk_write(requests, ordered=ordered))
+        return await write_batch(
+            prepared, lambda requests: collection._bulk_write(requests, ordered=ordered), ordered=ordered
+        )
 
     # ---- why a write was refused ------------------------------------------------------------------
 

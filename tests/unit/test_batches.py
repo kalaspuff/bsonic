@@ -11,6 +11,7 @@ import bsonic
 from bsonic import Attr, field
 from bsonic._core import decode, encode
 from bsonic.batch import Queued, prepare, write_batch
+from bsonic.repository import _Prepared
 
 URI = "mongodb://127.0.0.1:9/app"  # nothing listens: every test here fails if it sends a request
 
@@ -267,6 +268,120 @@ async def test_a_delete_of_a_document_that_is_gone_is_no_error(client: bsonic.Cl
 
     assert await write_batch(prepared, deleted) == bsonic.BatchWriteResult(deleted=1)
     assert not gone.is_loaded
+
+
+async def test_an_ordered_batch_goes_in_parts_that_end_at_writes_that_may_match_nothing(
+    client: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    members = client.model(Member)
+
+    def batch() -> list[Queued]:
+        changed = loaded(client, email="b@example.com")
+        changed.email = "b2@example.com"
+        return [
+            Queued("create", members, Member(email="a@example.com")),
+            Queued("save", members, changed),  # an update of the version read: it may match nothing
+            Queued("create", members, Member(email="c@example.com")),
+        ]
+
+    parts: list[list[str]] = []
+
+    async def matched(requests: list[Any]) -> tuple[list[Any], Any, Any]:
+        parts.append([request[0] for request in requests])
+        return [(0, None) if request[0] == "insert" else (1, (1, 1, None)) for request in requests], None, None
+
+    done = await write_batch(await prepare(batch()), matched, ordered=True)
+    assert done == bsonic.BatchWriteResult(created=2, updated=1)
+    assert parts == [["insert", "update"], ["insert"]]
+    parts.clear()
+    assert await write_batch(await prepare(batch()), matched) == done  # unordered: one request
+    assert parts == [["insert", "update", "insert"]]
+
+    # The save matched nothing: the batch stops there, and its error is read once.
+    reads: list[str] = []
+
+    async def refusal(self: _Prepared, what: str) -> bsonic.BsonicError:
+        reads.append(what)
+        return bsonic.VersionConflictError("the version read is stale")
+
+    monkeypatch.setattr(_Prepared, "refusal", refusal)
+    queued = batch()
+
+    async def stale(requests: list[Any]) -> tuple[list[Any], Any, Any]:
+        parts.append([request[0] for request in requests])
+        return [(0, None), (1, (0, 0, None))], None, None
+
+    parts.clear()
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await write_batch(await prepare(queued), stale, ordered=True)
+    error = caught.value
+    assert parts == [["insert", "update"]]
+    assert reads == ["save"]
+    assert [(failed.kind, type(failed.error)) for failed in error.failed] == [("save", bsonic.VersionConflictError)]
+    assert [(unsent.kind, unsent.target) for unsent in error.unsent] == [("create", queued[2].target)]
+    assert error.result == bsonic.BatchWriteResult(created=1)
+    assert queued[0].target.is_loaded
+    assert not queued[2].target.is_loaded
+
+
+async def test_an_ordered_batch_goes_on_after_a_delete_of_a_document_that_is_gone(
+    client: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    members = client.model(Member)
+    gone = loaded(client, email="gone@example.com")  # its delete checks the version read
+
+    async def refusal(self: _Prepared, what: str) -> bsonic.BsonicError:
+        return bsonic.DocumentNotFoundError("no document has this id", model=Member, id=gone.id)
+
+    monkeypatch.setattr(_Prepared, "refusal", refusal)
+    queued = [
+        Queued("delete", members, gone, plan=members._plan_delete(gone, None, {}, "delete")),
+        Queued("create", members, Member(email="new@example.com")),
+    ]
+    parts: list[list[str]] = []
+
+    async def send(requests: list[Any]) -> tuple[list[Any], Any, Any]:
+        parts.append([request[0] for request in requests])
+        return [(2, 0) if request[0] == "delete" else (0, None) for request in requests], None, None
+
+    assert await write_batch(await prepare(queued), send, ordered=True) == bsonic.BatchWriteResult(created=1)
+    assert parts == [["delete"], ["insert"]]
+
+
+async def test_an_ordered_batch_writer_keeps_no_write_queued_once_a_part_was_sent(
+    client: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    async def bulk_write(self: bsonic.Client, requests: list[Any], **options: Any) -> tuple[list[Any], Any, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise bsonic.ServerSelectionError("no server")
+        return [(0, None) if request[0] == "insert" else (1, (1, 1, None)) for request in requests], None, None
+
+    monkeypatch.setattr(bsonic.Client, "_bulk_write", bulk_write)
+    changed = loaded(client, email="b@example.com")
+    changed.email = "b2@example.com"
+    last = Member(email="c@example.com")
+    batch = client.batch_writer(ordered=True)
+    batch.create(Member(email="a@example.com"))
+    batch.save(changed)
+    batch.create(last)
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await batch.flush()
+    error = caught.value
+    assert isinstance(error.__cause__, bsonic.ServerSelectionError)
+    assert [unsent.target for unsent in error.unsent] == [last]
+    assert error.result == bsonic.BatchWriteResult(created=1, updated=1)
+    assert batch.result == error.result
+    assert len(batch) == 0  # the first part was written: nothing is sent again
+    # When the first part is not sent, nothing is, and every write stays queued.
+    calls = 1
+    batch.create(Member(email="d@example.com"))
+    with pytest.raises(bsonic.ServerSelectionError):
+        await batch.flush()
+    assert len(batch) == 1
 
 
 # ---- results and errors ------------------------------------------------------------------------------

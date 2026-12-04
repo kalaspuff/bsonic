@@ -156,7 +156,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   Each write is prepared and explained as the repository's method of the same name does it, and
   the batch goes in one call: one `bulkWrite` command on MongoDB 8.0 and later; before 8.0, an
   `insert_many` per collection and a request for each other write, so that every write still gets
-  its own outcome. Inserts alone go as an `insert_many` per collection on every version. Batches are unordered unless `ordered=True`, and not atomic: they return a
+  its own outcome. Inserts alone go as an `insert_many` per collection on every version. Batches
+  are unordered unless `ordered=True`, which stops at the first write that fails, one that matched
+  nothing too. They are not atomic: they return a
   `BatchWriteResult` (`.created`, `.replaced`, `.updated`, `.deleted`), or raise `BatchWriteError`
   with each failed write and its error (`.failed`), the writes not sent (`.unsent`), what was
   written (`.result`) and a `.write_concern_error`. A write whose request lost its answer (or that

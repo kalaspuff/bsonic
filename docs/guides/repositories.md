@@ -292,8 +292,12 @@ refused document too, for a quarter of the client's CPU.
 
 - **Unordered by default.** MongoDB may apply the writes in any order, and goes on after one fails.
   With `ordered=True` (`client.batch_writer(ordered=True)`, `users.batch_create(..., ordered=True)`)
-  it applies them in order and stops at the first that fails. A batch writes each instance once:
-  an instance queued twice raises `ValueError`.
+  it applies them in order and stops at the first that fails, a write that matched nothing too (a
+  stale version, a condition that does not hold). MongoDB itself goes on after those, so in an
+  ordered batch each write that may match nothing (a `save()`, an `update()` without `upsert=True`,
+  a `delete()` that checks a version or a condition) ends a request, and the next request goes only
+  if that write did not fail: a round trip each. A batch writes each instance once: an instance
+  queued twice raises `ValueError`.
 - **Not atomic.** A write that fails leaves the others written. `BatchWriteError` lists each failed
   write with the error its method raises (`.failed`, in the batch's order: `UniqueConstraintError`,
   `VersionConflictError`, `DocumentNotFoundError`, ...), the writes an ordered batch did not send

@@ -18,7 +18,9 @@ alone go as an ``insert_many`` per collection on every version.
 
 Batches are unordered by default: MongoDB may apply their writes in any order, and goes on after
 a write fails. With ``ordered=True`` they are applied in order, and the first that fails stops
-the batch. They are not atomic: a write that failed leaves the others written. Each written
+the batch, a write that matched nothing too (a stale version, a condition that does not hold),
+which MongoDB itself would go on after: each write that may match nothing ends a request, and the
+next request goes only if it did not fail. They are not atomic: a write that failed leaves the others written. Each written
 instance is bound, gets its automatic fields and runs its ``after_*`` hooks, as with the
 repository's method; and when writes failed, :class:`~bsonic.errors.BatchWriteError` lists each
 with its error (``.failed``), the writes that were not sent (``.unsent``) and what was written
@@ -133,8 +135,13 @@ def note(error: BaseException, position: int, entry: Queued) -> None:
     error.add_note(f"(write {position} of the batch: {entry.kind}() of a {entry.model.__name__})")
 
 
-async def write_batch(prepared: Sequence[tuple[Queued, _Prepared]], send: Send) -> BatchWriteResult:
+async def write_batch(
+    prepared: Sequence[tuple[Queued, _Prepared]], send: Send, *, ordered: bool = False
+) -> BatchWriteResult:
     """Sends prepared writes with ``send``, settles each with its outcome, and runs ``after_*`` hooks.
+
+    ``send`` applies the batch's order; ``ordered`` says whether it does, so that the batch
+    stops at a write that matched nothing too (:func:`_send`).
 
     Raises:
         BatchWriteError: Writes failed, were not sent, or were not acknowledged as the write
@@ -143,12 +150,12 @@ async def write_batch(prepared: Sequence[tuple[Queued, _Prepared]], send: Send) 
     """
     if not prepared:
         return BatchWriteResult()
-    outcomes, concern, error = await send([write.request() for _, write in prepared])
+    outcomes, concern, error, explained = await _send(prepared, send, ordered)
     counts = {"created": 0, "replaced": 0, "updated": 0, "deleted": 0}
     done: list[_Prepared] = []
     failed: dict[int, BsonicError] = {}
     unsent: list[BatchWrite] = []
-    explain: list[tuple[int, Awaitable[BsonicError]]] = []
+    explain: list[int] = []  # writes whose error a read says (or the index's declaration)
     for index, ((entry, write), (code, payload)) in enumerate(zip(prepared, outcomes, strict=True)):
         if code == _INSERTED:
             counts["created"] += 1
@@ -165,33 +172,35 @@ async def write_batch(prepared: Sequence[tuple[Queued, _Prepared]], send: Send) 
                 counts["updated"] += 1
                 done.append(write)
             else:
-                explain.append((index, write.refusal(entry.kind)))
+                explain.append(index)
         elif code == _DELETED:
             if payload:
                 counts["deleted"] += 1
                 done.append(write)
             elif write.conditional:
-                explain.append((index, write.refusal(entry.kind)))
+                explain.append(index)
             # Otherwise the document was gone already, as delete() returns None for.
         elif code == _FAILED:
             if isinstance(payload, DuplicateKeyError):
-                explain.append((index, write.duplicate(payload, entry.kind)))
+                explain.append(index)
             else:
                 failed[index] = payload
         elif code == _NOT_SENT:
             unsent.append(entry.described())
         else:
             failed[index] = _unknown(entry, error)
-    if explain:
-        answers = await asyncio.gather(*(_explained(reason) for _, reason in explain))
-        for (index, _), (reason, problem) in zip(explain, answers, strict=True):
-            entry, write = prepared[index]
-            if problem is not None:
-                failed[index] = _unexplained(entry, problem)
-            elif isinstance(reason, DocumentNotFoundError) and write.kind == "delete":
-                continue  # gone already
-            elif reason is not None:
-                failed[index] = reason
+    reads = [index for index in explain if index not in explained]
+    answers = await asyncio.gather(*(_explained(_reason(*prepared[index], outcomes[index])) for index in reads))
+    explained.update(zip(reads, answers, strict=True))
+    for index in explain:
+        entry, write = prepared[index]
+        reason, problem = explained[index]
+        if problem is not None:
+            failed[index] = _unexplained(entry, problem)
+        elif _gone(write, reason):
+            continue
+        elif reason is not None:
+            failed[index] = reason
     for write in done:
         instance = write.instance
         if instance is None or write.kind == "update":  # an update leaves the instance as it was
@@ -225,13 +234,96 @@ async def write_batch(prepared: Sequence[tuple[Queued, _Prepared]], send: Send) 
         raised.operation = "bulk_write"
         if hook_errors:
             raise raised from hook_errors[0]
+        if isinstance(error, Exception):
+            raise raised from error  # why writes were not sent, or got no answer
         raise raised
     if hook_errors:
         raise hook_errors[0]
     return result
 
 
-async def _explained(reason: Awaitable[BsonicError]) -> tuple[BsonicError | None, Exception | None]:
+type Explained = tuple[BsonicError | None, Exception | None]
+
+
+def _may_match_nothing(write: _Prepared) -> bool:
+    """Whether MongoDB may answer the write by matching nothing, which is no error to it."""
+    if write.kind in ("save", "update"):
+        return not write.upsert
+    return write.kind == "delete" and write.conditional
+
+
+async def _send(
+    prepared: Sequence[tuple[Queued, _Prepared]], send: Send, ordered: bool
+) -> tuple[list[BulkWriteOutcome], Any, Any, dict[int, Explained]]:
+    """Sends the batch: an outcome for each write, and what else the answers said.
+
+    It returns the outcomes, the write concern error, the failure that left writes without an
+    answer, and the errors of the writes that matched nothing that it read already.
+
+    MongoDB stops an ordered bulk write only at a write it refuses: a write that matched nothing
+    (a stale version, a condition that does not hold) is an answer like any other, and the writes
+    after it are applied. So an ordered batch goes in parts that each end at a write that may
+    match nothing, and the next part goes only if that write did not fail.
+
+    Raises:
+        BsonicError: The first part was not sent (nothing was written).
+    """
+    if not ordered:
+        outcomes, concern, error = await send([write.request() for _, write in prepared])
+        return outcomes, concern, error, {}
+    outcomes: list[BulkWriteOutcome] = []
+    concern: Any = None
+    error: Any = None
+    explained: dict[int, Explained] = {}
+    while len(outcomes) < len(prepared):
+        start = len(outcomes)
+        end = next(
+            (index + 1 for index in range(start, len(prepared)) if _may_match_nothing(prepared[index][1])),
+            len(prepared),
+        )
+        try:
+            answered, part_concern, part_error = await send([write.request() for _, write in prepared[start:end]])
+        except Exception as problem:
+            if not outcomes:
+                raise
+            error = problem  # this part was not sent, as the core raises only then
+            break
+        outcomes.extend(answered)
+        concern = part_concern if concern is None else concern
+        error = part_error if error is None else error
+        if any(code not in (_INSERTED, _UPDATED, _DELETED) for code, _ in answered):
+            break  # MongoDB stopped at a write it refused, or the answer was lost
+        last = end - 1
+        if _may_match_nothing(prepared[last][1]) and _matched_nothing(answered[-1]):
+            explained[last] = answer = await _explained(_reason(*prepared[last], answered[-1]))
+            if not (answer[1] is None and _gone(prepared[last][1], answer[0])):
+                break
+    outcomes.extend((_NOT_SENT, None) for _ in range(len(outcomes), len(prepared)))
+    return outcomes, concern, error, explained
+
+
+def _matched_nothing(outcome: BulkWriteOutcome) -> bool:
+    code, payload = outcome
+    if code == _UPDATED:
+        matched, _, upserted = payload
+        return not matched and upserted is None
+    return code == _DELETED and not payload
+
+
+def _reason(entry: Queued, write: _Prepared, outcome: BulkWriteOutcome) -> Awaitable[BsonicError]:
+    """The error of a write that matched nothing, or that a unique index refused."""
+    code, payload = outcome
+    if code == _FAILED:
+        return write.duplicate(payload, entry.kind)
+    return write.refusal(entry.kind)
+
+
+def _gone(write: _Prepared, reason: BsonicError | None) -> bool:
+    """Whether the write is a delete of a document that was gone already, which is no error."""
+    return write.kind == "delete" and isinstance(reason, DocumentNotFoundError)
+
+
+async def _explained(reason: Awaitable[BsonicError]) -> Explained:
     """The error that says why a write was refused, or what failed as bsonic read why."""
     try:
         return await reason, None
@@ -434,17 +526,22 @@ class BatchWriter:
             if write is not None:
                 prepared.append((entry, write))
 
+        answered = False
+
         async def send(requests: list[BulkWriteSpec]) -> tuple[list[BulkWriteOutcome], Any, Any]:
-            try:
-                return await self.client._bulk_write(requests, ordered=self.ordered, concerns=self._concerns)
-            except Exception:
-                self._requeue(pending)  # the core raises only when nothing was sent
-                raise
+            nonlocal answered
+            outcomes = await self.client._bulk_write(requests, ordered=self.ordered, concerns=self._concerns)
+            answered = True
+            return outcomes
 
         try:
-            result = await write_batch(prepared, send)
+            result = await write_batch(prepared, send, ordered=self.ordered)
         except BatchWriteError as error:
             self.result += error.result
+            raise
+        except Exception:
+            if not answered:
+                self._requeue(pending)  # the core raises only when nothing was sent
             raise
         self.result += result
         return result

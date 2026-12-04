@@ -42,7 +42,10 @@ write's answer can also be lost after the server applied it.
 * **Prepared before sending.** Every write of a batch is prepared before the first is sent: a
   hook or validator that raises stops the batch with its error, and nothing is sent.
 * **Unordered by default**, as MongoDB's bulk writes are; `ordered=True` stops at the first
-  failure. A batch writes each instance once.
+  failure. MongoDB stops an ordered bulk write only at a write it refuses, and a write that matched
+  nothing (a stale version, a condition that does not hold) is no error to it, so in an ordered
+  batch each write that may match nothing ends a request, and the next request goes only if that
+  write did not fail. A batch writes each instance once.
 
 ## Consequences
 

@@ -321,6 +321,54 @@ async def test_an_ordered_batch_writer_applies_its_writes_in_order(models: bsoni
     assert cart2.is_loaded
 
 
+async def test_an_ordered_batch_stops_at_a_write_that_matched_nothing(models: bsonic.Client) -> None:
+    # MongoDB goes on after a write that matched nothing, which is no error to it: the batch sends
+    # the writes after one only once it knows that it did not fail.
+    accounts, carts = models.model(Account), models.model(Cart)
+    account = await accounts.create(Account(owner="ada", balance=5))
+    transfer = Cart(items=["transfer"])
+    batch = models.batch_writer(ordered=True)
+    batch.update(account, Account.balance.decrement(1), condition=Account.owner == "bob")
+    batch.create(transfer)
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await batch.flush()
+    error = caught.value
+    assert [(failed.kind, failed.target) for failed in error.failed] == [("update", account)]
+    assert type(error.failed[0].error) is bsonic.ConditionalCheckFailedError
+    assert [(unsent.kind, unsent.target) for unsent in error.unsent] == [("create", transfer)]
+    assert error.result == bsonic.BatchWriteResult()
+    assert await carts.get(transfer.id) is None
+    assert (await accounts.get_or_raise(account.id)).balance == 5
+
+
+async def test_an_ordered_batch_goes_on_after_a_delete_of_a_document_that_is_gone(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    gone = await members.create(Member(email="gone@example.com"))
+    await members.collection.delete_one({"_id": gone.id})
+    stale = await members.create(Member(email="stale@example.com"))
+    other = await members.get_or_raise(stale.id)
+    other.name = "Other"
+    await other.save()
+    stale.name = "Stale"
+    later = Member(email="later@example.com")
+    before = calls(models, "bulk_write")
+    batch = models.batch_writer(ordered=True)
+    batch.delete(gone)  # checks the version read: its document is gone, which is no error
+    batch.save(stale)  # the version read is stale: the batch stops here
+    batch.create(later)
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await batch.flush()
+    error = caught.value
+    assert calls(models, "bulk_write") - before == 2  # a part ends at each write that may match nothing
+    assert [(failed.kind, failed.target) for failed in error.failed] == [("save", stale)]
+    assert isinstance(error.failed[0].error, bsonic.VersionConflictError)
+    assert [unsent.target for unsent in error.unsent] == [later]
+    assert error.result == bsonic.BatchWriteResult()
+    assert await members.get(later.id) is None
+    assert (await members.get_or_raise(stale.id)).name == "Other"
+
+
 # ---- failures of the request ----------------------------------------------------------------------
 
 

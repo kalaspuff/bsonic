@@ -1271,7 +1271,9 @@ async with client.batch_writer() as batch:  # several kinds of write, several co
   is sent. A batch writes each instance once.
 - Batches are unordered by default: MongoDB may run their writes in any order, and goes on
   after an error ([`bulkWrite` command][bulk-write-command]). `ordered=True` stops at the first
-  error.
+  error, a write that matched nothing too: MongoDB goes on after those, so each write that may
+  match nothing ends a request of an ordered batch, and the next request goes only if it did not
+  fail.
 - The driver splits a batch at MongoDB's limit of 100,000 writes per request ([limits][limits])
   and at the message size.
 - On 8.0, a batch sends one `bulkWrite` command across collections, which reports the result of
