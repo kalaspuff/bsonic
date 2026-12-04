@@ -96,6 +96,19 @@ mod tests {
     }
 
     #[test]
+    fn the_counter_wraps_at_24_bits() {
+        let _serial = SERIAL.lock();
+        generate(); // the process value and the counter are drawn
+        for top in [0xFF_FFFF, u32::MAX] {
+            COUNTER.store(top, Ordering::Relaxed);
+            let (last, wrapped) = (generate(), generate());
+            assert_eq!(last[9..], [0xFF; 3]);
+            assert_eq!(wrapped[9..], [0; 3]);
+            assert_eq!(last[4..9], wrapped[4..9], "same process value");
+        }
+    }
+
+    #[test]
     fn reset_draws_a_new_process_value() {
         let _serial = SERIAL.lock();
         let before = generate();

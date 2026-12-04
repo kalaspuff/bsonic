@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import pickle
 from datetime import UTC, datetime, timedelta, timezone
 
@@ -11,10 +12,15 @@ import pytest
 from bsonic import Binary, Code, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
 
 
-def test_new_object_ids_are_unique_and_increase() -> None:
+def test_new_object_ids_are_unique_and_count_up() -> None:
     ids = [ObjectId() for _ in range(1000)]
     assert len(set(ids)) == 1000
-    assert ids == sorted(ids)
+    # The time, then a value of the process, then a counter that starts at a random value and wraps
+    # at 2**24 (#24): ids made in the same second increase until the counter wraps.
+    assert [oid.binary[:4] for oid in ids] == sorted(oid.binary[:4] for oid in ids)
+    assert len({oid.binary[4:9] for oid in ids}) == 1
+    counters = [int.from_bytes(oid.binary[9:]) for oid in ids]
+    assert all(after == (before + 1) % 2**24 for before, after in itertools.pairwise(counters))
 
 
 def test_object_ids_parse_hex_bytes_and_copies() -> None:
