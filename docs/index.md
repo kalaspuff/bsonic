@@ -48,9 +48,10 @@ bsonic is alpha: the API may change in 0.x minor versions, and the
   at first use with `ConfigurationError`.
 - No client-side field level encryption, queryable encryption or GridFS.
 - The in-memory MongoDB refuses by name what it does not implement: change streams, collations
-  other than the simple one, `let` variables, pipeline-style updates, text, geospatial and
-  wildcard indexes, and many aggregation stages and expression operators
-  ([Testing](guides/testing.md), [issue #44](https://github.com/kalaspuff/bsonic/issues/44)).
+  other than the simple one and `let` variables
+  ([issue #44](https://github.com/kalaspuff/bsonic/issues/44) tracks them in pipelines),
+  pipeline-style updates, text, geospatial and wildcard indexes, and many aggregation stages and
+  expression operators ([Testing](guides/testing.md) lists them).
 - Free-threaded Python (3.14t, 3.15t) is beta: the test suite passes without the GIL, but it has
   seen less use.
 
