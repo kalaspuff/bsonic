@@ -70,6 +70,8 @@ pub(crate) struct Types {
     pub(crate) binary: Py<PyType>,
     pub(crate) timestamp: Py<PyType>,
     pub(crate) regex: Py<PyType>,
+    /// `Regex._stored`: a regular expression with the flags a server stored, unchecked.
+    pub(crate) stored_regex: Py<PyAny>,
     pub(crate) code: Py<PyType>,
     pub(crate) min_key: Py<PyType>,
     pub(crate) max_key: Py<PyType>,
@@ -99,6 +101,7 @@ pub(crate) fn types(py: Python<'_>) -> PyResult<&'static Types> {
             binary: class("Binary")?,
             timestamp: class("Timestamp")?,
             regex: class("Regex")?,
+            stored_regex: bson_types.getattr("Regex")?.getattr("_stored")?.unbind(),
             code: class("Code")?,
             min_key: class("MinKey")?,
             max_key: class("MaxKey")?,
@@ -741,7 +744,7 @@ impl<'py> Decoder<'py, '_> {
             },
             RawBsonRef::Decimal128(decimal) => types.decimal.bind(py).call1((decimal.to_string(),))?,
             RawBsonRef::RegularExpression(regex) => {
-                types.regex.bind(py).call1((regex.pattern.as_str(), regex.options.as_str()))?
+                types.stored_regex.bind(py).call1((regex.pattern.as_str(), regex.options.as_str()))?
             }
             RawBsonRef::Timestamp(timestamp) => {
                 types.timestamp.bind(py).call1((timestamp.time, timestamp.increment))?

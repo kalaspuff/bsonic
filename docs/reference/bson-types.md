@@ -11,12 +11,12 @@ Decoding gives the type in the second column; encoding accepts the third.
 | array | `list` | `list`, `tuple` |
 | binary, subtype 0 | `bytes` | `bytes`, `bytearray`, `memoryview` |
 | binary, subtype 4 (UUID) | `uuid.UUID` | `uuid.UUID` |
-| binary, other subtypes | `bsonic.Binary(data, subtype)` | `bsonic.Binary` |
+| binary, other subtypes | `bsonic.Binary(data, subtype)` (subtype 2's data without the length it repeats) | `bsonic.Binary` |
 | ObjectId | `bsonic.ObjectId` | `bsonic.ObjectId` |
 | boolean | `bool` | `bool` |
 | UTC datetime | `datetime` in UTC (`tzinfo=UTC`), millisecond precision | aware `datetime` (any time zone; converted to UTC) |
 | null, undefined | `None` | `None` |
-| regular expression | `bsonic.Regex(pattern, flags)` | `bsonic.Regex`, `re.Pattern` (flags `i`, `m`, `s`, `x`) |
+| regular expression | `bsonic.Regex(pattern, flags)` (the flags as stored, any letters) | `bsonic.Regex`, `re.Pattern` (flags `i`, `m`, `s`, `x`) |
 | JavaScript code (with scope) | `bsonic.Code(code, scope)` | `bsonic.Code` |
 | 32-bit integer | `int` | `int` from -2**31 to 2**31 - 1 |
 | 64-bit integer | `int` | other `int`s up to 64 bits, `bsonic.Int64` |
