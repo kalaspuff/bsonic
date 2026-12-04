@@ -78,9 +78,9 @@ that the commands not sent yet are never sent.
 A known limitation of 0.1.0 ([issue #52](https://github.com/kalaspuff/bsonic/issues/52)): a
 cancellation that arrives after the call finished in the Rust core, but before its task resumed,
 comes too late for the core to see. The caller gets `CancelledError`, and no `operation.cancelled`
-event says what happened (the only event is `operation.failed`): a write is applied all the same,
-and a cursor or a change stream loses the batch that its read brought. A model instance remembers
-the write, as after any cancellation.
+event says what happened (the only event is `operation.failed`), although the write was applied. A
+model instance remembers the write, as after any cancellation. (Reads lose nothing this way: a
+cursor or a change stream keeps the batch for its next read.)
 
 ## Batches
 

@@ -553,6 +553,31 @@ def test_extra_allow_keeps_undeclared_keys_in_model_extra() -> None:
         stored(profile)
 
 
+def test_secret_str_values_stay_out_of_reprs_cursors_and_allowed_paths() -> None:
+    class Credentials(BaseModel):
+        login: str = ""
+        key: SecretStr = SecretStr("")
+
+    class Account(bsonic.PydanticModel, collection="accounts"):
+        token: SecretStr = SecretStr("")
+        credentials: Credentials | None = None
+
+    secret = SecretStr("S3NTINEL")
+    for shown in (
+        repr(Account.token == secret),  # pyright: ignore[reportAttributeAccessIssue]
+        repr(Account.credentials.key == secret),  # pyright: ignore[reportAttributeAccessIssue]
+        repr(Account.credentials == Credentials(login="a", key=secret)),  # pyright: ignore[reportAttributeAccessIssue]
+        repr(Account.token.set(secret)),  # pyright: ignore[reportAttributeAccessIssue]
+    ):
+        assert "S3NTINEL" not in shown
+        assert "<secret>" in shown
+    with pytest.raises(ValueError, match=r"holds a secret field \(Credentials.key\)"):
+        bsonic.path(Account, "credentials", allow=(Account.credentials,))  # pyright: ignore[reportAttributeAccessIssue]
+    users = bsonic.Client("mongodb://127.0.0.1:1/app").model(Account)
+    with pytest.raises(TypeError, match=r"Credentials\.key, a secret field"):
+        users.find().sort(Account.credentials)._keyset()  # pyright: ignore[reportAttributeAccessIssue]
+
+
 def test_documents_given_to_from_document_cannot_hold_operators_or_paths() -> None:
     class Profile(bsonic.PydanticModel, collection="profiles"):
         model_config = ConfigDict(extra="allow")

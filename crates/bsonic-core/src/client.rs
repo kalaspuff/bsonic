@@ -515,8 +515,8 @@ impl Client {
         self.inner.closed.load(Ordering::Acquire)
     }
 
-    /// Closes the client: new calls fail with a shutdown error, calls in progress are
-    /// interrupted, and the connections are closed. Waits for the backend up to
+    /// Closes the client: new calls fail with a shutdown error, calls in progress are left to the
+    /// backend (see [`Backend::shutdown`]), and the connections are closed. Waits for the backend up to
     /// [`SHUTDOWN_WAIT`]: the client is closed even when the backend has not stopped by then, and
     /// the backend goes on stopping in the background.
     ///

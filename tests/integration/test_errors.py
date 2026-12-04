@@ -7,6 +7,7 @@ conftest.py), limited to the test client's ``appName``.
 from __future__ import annotations
 
 import asyncio
+import re
 
 import pytest
 
@@ -134,6 +135,38 @@ async def test_a_document_too_large_for_the_server_keeps_the_drivers_error(colle
     with pytest.raises(bsonic.ValidationError, match="16777216 bytes"):
         await collection.insert_many([{"_id": 2}, {"_id": 3, "blob": b"x" * MAX_DOCUMENT}, {"_id": 4}], ordered=False)
     assert await collection.count_documents() == 0
+
+
+async def test_inserts_refuse_ids_that_are_not_valid_for_storage(collection: bsonic.Collection) -> None:
+    # An _id is stored as given: no operators at any depth (but a DBRef's fields), no arrays or regexes.
+    refused = [
+        ({"$gt": 1}, 52, "$gt is not valid for storage"),
+        ({"a": [[{"$b": 1}]]}, 52, "$b is not valid for storage"),
+        ({"$ref": "c", "$id": 1, "$where": 1}, 52, "$where is not valid for storage"),
+        ({"$id": 1, "$ref": "c"}, 52, "$id is not valid for storage"),
+        ({"a": 1, "$ref": "c", "$id": 1}, 52, "$ref is not valid for storage"),
+        ({"$ref": "c", "$id": 1, "$db": 1}, 52, "$db is not valid for storage"),
+        ([1], 53, "The '_id' value cannot be of type array"),
+        (bsonic.Regex("x"), 53, "The '_id' value cannot be of type regex"),
+    ]
+    for value, code, message in refused:
+        with pytest.raises(bsonic.WriteError, match=re.escape(message)) as caught:
+            await collection.insert_one({"_id": value})
+        assert caught.value.code == code
+        with pytest.raises(bsonic.BulkWriteError) as many:
+            await collection.insert_many([{"_id": "before"}, {"_id": value}, {"_id": "after"}], ordered=False)
+        (error,) = many.value.write_errors
+        assert (error.index, error.code) == (1, code)
+        await collection.delete_many({})
+    # A DBRef is a valid _id, and so is a document whose fields hold one; the server does not look into $id.
+    for value in (
+        {"$ref": "c", "$id": 1},
+        {"$ref": "c", "$id": 1, "$db": "d"},
+        {"a": {"$ref": "c", "$id": 1}},
+        {"$ref": "c", "$id": {"$x": 1}},
+    ):
+        await collection.insert_one({"_id": value})
+    assert await collection.count_documents() == 4
 
 
 async def test_updates_whose_document_would_be_too_large_are_refused_by_the_server(

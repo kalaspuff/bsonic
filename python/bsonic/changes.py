@@ -44,7 +44,7 @@ from bsonic.change_stream import (
 )
 from bsonic.concerns import NONE
 from bsonic.errors import ChangeDecodeError, ChangeStreamInvalidatedError, DocumentDecodeError, FieldError
-from bsonic.expressions import Path, _Value
+from bsonic.expressions import _SECRET, Path, _secret_inside, _Value
 from bsonic.types import Timestamp
 
 if TYPE_CHECKING:
@@ -88,7 +88,7 @@ _IMAGES_FULL: Final = ("when_available", "required")
 _KINDS_KEPT: Final = 4096
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class UpdateDescription:
     """What an update changed: the fields it set, those it removed, the arrays it truncated.
 
@@ -107,6 +107,19 @@ class UpdateDescription:
     updated: Mapping[str, Any]
     removed: tuple[str, ...] = ()
     truncated: Mapping[str, int] = field(default_factory=dict)
+    #: The model class of the documents: ``repr()`` hides the values of its secret fields.
+    _model: type | None = field(default=None, compare=False)
+
+    @override
+    def __repr__(self) -> str:
+        model = self._model
+        updated: Mapping[str, Any] = self.updated
+        if model is not None:
+            try:
+                updated = {path: _SECRET if _hidden(model, path) else value for path, value in updated.items()}
+            except Exception:  # noqa: BLE001 - a repr never raises, and then shows no value
+                updated = dict.fromkeys(updated, _SECRET)
+        return f"UpdateDescription(updated={updated!r}, removed={self.removed!r}, truncated={self.truncated!r})"
 
     def touches(self, path: Path[Any] | str) -> bool:
         """Whether the update changed ``path``, something inside it, or a document that holds it.
@@ -208,6 +221,36 @@ class _Route:
         kind = None if spec is None else _value_kind(spec)
         kinds[key] = kind
         return kind
+
+
+def _hidden(cls: type, path: str) -> bool:
+    """Whether the value at the stored path ``path`` of ``cls``'s documents is a secret field's.
+
+    That is: of a ``secret=True`` field, inside one, or of documents that hold one at any depth.
+    Where the documents at a path may be of several classes, a secret field of any of them counts.
+    """
+    first, _, rest = path.partition(".")
+    found = schema_of(cls).by_stored.get(first)
+    if found is None:
+        return False
+    if found.info.secret:
+        return True
+    current: TypeSpec = found.type
+    for segment in rest.split(".") if rest else ():
+        while current.form == "optional" and current.inner is not None:
+            current = current.inner
+        form = current.form
+        if form in ("list", "tuple", "set", "frozenset", "dict") and current.element is not None:
+            current = current.element
+            continue
+        fields = [schema_of(document).by_stored.get(segment) for document in current.documents]
+        fields = [item for item in fields if item is not None]
+        if any(item.info.secret for item in fields):
+            return True
+        if len(fields) != 1:
+            return any(_secret_inside(item.type) is not None for item in fields)
+        current = fields[0].type
+    return _secret_inside(current) is not None
 
 
 def _type_at(cls: type, path: str) -> TypeSpec | None:
@@ -507,6 +550,7 @@ class ModelChangeStream[M](_Stream[RawBatch]):
                     for item in truncated
                     if isinstance(item, Mapping) and isinstance(item.get("field"), str)
                 },
+                cls,
             )
         if errors:
             problems = [FieldError(path, message) for path, message in errors]

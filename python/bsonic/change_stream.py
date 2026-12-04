@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, final, override
 
 from bsonic import _core
 from bsonic._core import BsonicError, RawBatch
-from bsonic._utils import count, seconds
+from bsonic._utils import FetchLostError, InFlight, count, seconds
 from bsonic.concerns import NONE, Concerns, scoped_core
 from bsonic.types import Timestamp
 
@@ -210,7 +210,7 @@ def _token(value: Any) -> ResumeToken | None:
 class _Stream[T]:
     """What both kinds of change streams share: opening, batches, the resume token, closing."""
 
-    __slots__ = ("_client", "_closed", "_core", "_lock", "_open", "_resume_token", "_target")
+    __slots__ = ("_client", "_closed", "_core", "_in_flight", "_lock", "_open", "_resume_token", "_target")
 
     def __init__(self, client: Client, open_stream: Open[T], target: Database | Collection | None = None) -> None:
         self._client = client
@@ -222,6 +222,8 @@ class _Stream[T]:
         self._closed = False
         # Fetches one batch at a time when several tasks read the stream.
         self._lock = asyncio.Lock()
+        # The batch being fetched: a read cancelled while it comes leaves it to the next read.
+        self._in_flight: InFlight[tuple[T, Any]] = InFlight()
 
     def _state(self) -> str:
         if self._closed:
@@ -261,9 +263,17 @@ class _Stream[T]:
         if core is None or self._closed:
             return None
         try:
-            batch, token = await self._client._call(
-                "watch_get_more", self._target, lambda stats: core.next_batch(stats=stats)
+            batch, token = await self._in_flight.run(
+                lambda: self._client._call("watch_get_more", self._target, lambda stats: core.next_batch(stats=stats))
             )
+        except FetchLostError:
+            if self._closed:
+                return None
+            raise RuntimeError(
+                "the change stream lost a batch: the fetch a cancelled read left for the next read was cancelled too "
+                "(as its event loop closed, say); open the stream again with resume_after=stream.resume_token, "
+                "which has not moved past it"
+            ) from None
         finally:
             if core.exhausted:  # ended: an invalidation, or an error it cannot go on after
                 self._core = None
@@ -292,6 +302,7 @@ class _Stream[T]:
         """Closes the stream: the server forgets it, and nothing more is read. Safe to repeat."""
         self._closed = True
         self._open = None
+        self._in_flight.cancel()
         core, self._core = self._core, None
         if core is not None:
             core.close()

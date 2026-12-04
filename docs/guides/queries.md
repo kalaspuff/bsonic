@@ -139,7 +139,8 @@ collations, so a case-insensitive index does not help a case-insensitive pattern
   field inside the class body that declares it); its name is a `LiteralString` and may not start
   with `$`. A path that an API client chooses goes through an allowlist:
   `bsonic.path(User, params["sort"], allow=(User.email, User.age))` returns the allowed path of
-  that name, or raises `ValueError`. Fields declared `secret=True` cannot be allowed.
+  that name, or raises `ValueError`. Fields declared `secret=True` cannot be allowed, nor
+  embedded documents that hold one at any depth.
 * **Raw MongoDB is marked as such.** `bsonic.raw_filter({...})` is a filter in MongoDB's
   language, which combines with conditions; `bsonic.raw_update({...})` and
   `bsonic.raw_pipeline([...])` are the same for updates. Their contents are sent as given, none

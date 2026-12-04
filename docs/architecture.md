@@ -397,8 +397,9 @@ These are relied upon across layers; tests cover each of them.
    module; a `Client` checks its settings and creates its connection pool on first use.
 4. **Everything is bounded.** The event buffer (`event_buffer`), the connection pool
    (`max_pool_size`), each operation (`timeout`, `server_selection_timeout`), closing a client
-   (5 s for the backend to stop, `SHUTDOWN_WAIT`), nesting (100 levels) and the key cache of a
-   batch (4096 keys) have limits; overflow is reported (`events.dropped`, and
+   (5 s for async event hooks, and 5 s for the backend to stop, `SHUTDOWN_WAIT`), nesting (100
+   levels) and the key cache of a batch (4096 keys) have limits; overflow is reported
+   (`events.dropped`, `client.hooks_timed_out` for hooks still running, and
    `client.close_timed_out` for a backend still stopping), never silent.
 5. **Writes are acknowledged.** `w=0` is refused: every write's outcome is reported. A write
    that was sent and got no answer (a broken connection, the client's `timeout`, a retry that
@@ -447,7 +448,11 @@ These are relied upon across layers; tests cover each of them.
 * Cancelling an awaitable aborts its Tokio task, except a write that may have been sent: that one
   finishes on a task of its own, within the client's `timeout`, and reports its outcome as an
   `operation.cancelled` event ([ADR 0021](adr/0021-unknown-write-outcomes.md)). A cursor read by
-  several tasks fetches one batch at a time and hands each document to one task.
+  several tasks fetches one batch at a time and hands each document to one task. Cursors and
+  change streams fetch each batch in a task of their own, which a read waits for with
+  `asyncio.wait()`: a cancelled read leaves it to the next read (the server has moved past the
+  batch, which aborting it would lose), and the next operation in the cursor's session waits
+  for it.
 
 ## Extension points
 

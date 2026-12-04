@@ -28,7 +28,6 @@ expression (a :meth:`~Aggregation.project` value, a :meth:`~Aggregation.let` var
 
 from __future__ import annotations
 
-import asyncio
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -1286,7 +1285,8 @@ class AggregationCursor[R]:
 
     ``async for`` over an :class:`Aggregation` uses one; ``async with aggregation.cursor()``
     closes its server cursor when the block ends, and :meth:`batches` hands out each server batch
-    whole. A cancelled read closes it too, and drops the batch read ahead.
+    whole. A cancelled read (a timeout around it) loses nothing: the cursor stays open, and the
+    next read goes on with the batch that was on its way.
     """
 
     __slots__ = ("_aggregation", "_ahead", "_buffer", "_closed", "_raw")
@@ -1332,24 +1332,20 @@ class AggregationCursor[R]:
     async def _next_batch(self) -> RawBatch | None:
         if self._closed:
             return None
-        try:
-            raw = self._raw
-            if raw is None:
-                raw = self._raw = self._aggregation._raw_cursor()
-            # A session runs one operation at a time: a batch read ahead would hold it while the
-            # caller reads or writes in it, so a session's aggregations read each batch when it is needed.
-            aggregation = self._aggregation
-            depth = aggregation._prefetch if aggregation._repository.session is None else 0
-            if depth:
-                ahead = self._ahead
-                if ahead is None:
-                    ahead = self._ahead = _ReadAhead(raw, depth)
-                batch = await ahead.next()
-            else:
-                batch = await anext(raw, None)
-        except asyncio.CancelledError:
-            await self.close()
-            raise
+        raw = self._raw
+        if raw is None:
+            raw = self._raw = self._aggregation._raw_cursor()
+        # A session runs one operation at a time: a batch read ahead would hold it while the
+        # caller reads or writes in it, so a session's aggregations read each batch when it is needed.
+        aggregation = self._aggregation
+        depth = aggregation._prefetch if aggregation._repository.session is None else 0
+        if depth:
+            ahead = self._ahead
+            if ahead is None:
+                ahead = self._ahead = _ReadAhead(raw, depth)
+            batch = await ahead.next()
+        else:
+            batch = await anext(raw, None)
         if batch is None:
             await self.close()
         return batch

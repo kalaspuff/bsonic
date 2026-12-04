@@ -174,6 +174,67 @@ fn validate_dollar_prefixed(parent: &Document, field: &str, name: &Name<'_>) -> 
     ))
 }
 
+/// `fixDocumentForInsert`'s checks of an inserted document's `_id`: not an array, a regular
+/// expression or undefined, and, when it is a document, valid for storage at every depth
+/// (`storageValidEmbedded`).
+pub(crate) fn check_insert_id(id: &Bson) -> Result<()> {
+    match id {
+        Bson::Array(_) | Bson::RegularExpression(_) | Bson::Undefined => Err(Error::server(
+            codes::INVALID_ID_FIELD,
+            format!("The '_id' value cannot be of type {}", type_name(Value::from(id).element_type())),
+        )),
+        Bson::Document(document) => storage_valid_embedded(document).map_err(|field| {
+            Error::server(
+                codes::DOLLAR_PREFIXED_FIELD_NAME,
+                format!("_id fields may not contain '$'-prefixed fields: {field} is not valid for storage."),
+            )
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// `BSONObj::storageValidEmbedded`: the first `$`-prefixed field of `document`, or of a document
+/// or array in it, but those of a DBRef (`$ref` (a string) and `$id` first, then an optional
+/// `$db` string). As the server's, it does not look into the value of `$id`.
+fn storage_valid_embedded(document: &Document) -> std::result::Result<(), &str> {
+    let mut elements = document.iter();
+    let mut first = true;
+    while let Some((name, mut value)) = elements.next() {
+        if name.starts_with('$') {
+            let dbref = first
+                && name == "$ref"
+                && matches!(value, Bson::String(_))
+                && elements.next().is_some_and(|(next, _)| next == "$id");
+            if !dbref {
+                return Err(name);
+            }
+            // The element after `$id` (whose value is not looked into): an optional `$db`.
+            let Some((after, after_value)) = elements.next() else { break };
+            if after == "$db" && matches!(after_value, Bson::String(_)) {
+                first = false;
+                continue;
+            }
+            if after.starts_with('$') {
+                return Err(after);
+            }
+            value = after_value;
+        }
+        storage_valid_value(value)?;
+        first = false;
+    }
+    Ok(())
+}
+
+/// [`storage_valid_embedded`] of the documents and arrays in `value`.
+fn storage_valid_value(value: &Bson) -> std::result::Result<(), &str> {
+    match value {
+        Bson::Document(document) => storage_valid_embedded(document),
+        Bson::Array(items) => items.iter().try_for_each(storage_valid_value),
+        Bson::JavaScriptCodeWithScope(code) => storage_valid_embedded(&code.scope),
+        _ => Ok(()),
+    }
+}
+
 /// `name: value`, as the server writes an element into messages.
 pub(crate) fn element_string(name: &str, value: &Bson) -> String {
     display::element(name, Value::from(value), Length::Short)

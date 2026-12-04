@@ -529,12 +529,26 @@ async fn sessions_run_transactions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_runs_one_operation_at_a_time_and_ends() {
     let Some(uri) = uri() else { return };
-    let client = client(ClientConfig { uri, ..Default::default() }).await;
+    let _turn = FAIL_POINT.lock().await;
+    let (client, app_name) = fail_point_client(uri, "one-at-a-time", None).await;
     let namespace = namespace("one_at_a_time");
     client.insert_one(&namespace, rawdoc! { "_id": 0 }, None).await.unwrap();
     let session = client.start_session(SessionOptions::default()).await.unwrap();
 
-    // Two operations at once in one session: the second is refused at once, the first runs.
+    // Two operations at once in one session: the second is refused at once, the first runs. The
+    // server holds the first one's command briefly: a server that answers before the first poll
+    // of the operation ends would let it finish, and give its turn back, before the second starts.
+    let command = rawdoc! {
+        "configureFailPoint": "failCommand",
+        "mode": { "times": 1 },
+        "data": {
+            "failCommands": ["aggregate"],
+            "blockConnection": true,
+            "blockTimeMS": 200,
+            "appName": app_name.as_str(),
+        },
+    };
+    client.command("admin", command, None).await.unwrap();
     let (first, second) = tokio::join!(
         client.count_documents(&namespace, count_all(), Some(&session)),
         client.count_documents(&namespace, count_all(), Some(&session)),

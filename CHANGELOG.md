@@ -24,7 +24,7 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
   writes, `server_version()`, and settings checked before anything is sent.
 - **Documents**: databases, collections (`insert_*`, `find*`, `update_*`, `replace_one`,
   `delete_*`, `find_one_and_*`, `count_documents`, `aggregate`, indexes, commands), cursors read
-  in batches, the server's batches as raw BSON (`find_raw_batches()`), and BSON conversion in Rust
+  in batches (a cancelled read leaves its batch to the next), the server's batches as raw BSON (`find_raw_batches()`), and BSON conversion in Rust
   for every BSON type. Updates without operators, replacements with them and malformed stages are
   refused before they are sent.
 - **Models**: `bsonic.Model` and `bsonic.Document` with `Attr[T]` fields that pyright, mypy and
@@ -34,6 +34,8 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
   types; constraints, validators, hooks, `created_at()`, `updated_at()`, `version()` and `ttl()`
   fields, undeclared keys kept or refused, renamed fields, upgrades of old documents, polymorphic
   models and `validate_reads=True`. A plan in Rust reads documents straight into instances.
+  Values of `secret=True` fields stay out of the reprs of instances, conditions, updates and
+  queries, and out of page cursors and the paths API clients choose.
 - **Pydantic models** (`bsonic[pydantic]`): `bsonic.PydanticModel` is a pydantic model that is
   also a bsonic model, with `Annotated` markers (`bsonic.Id()`, `Unique()`, `Indexed()`, ...),
   plain `BaseModel`s as embedded documents, and reads built in Rust as `model_construct()` does
@@ -58,8 +60,8 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
   `run_transaction()` with MongoDB's retry rules, transactions of models (`client.transaction()`)
   whose `TransactionCanceledError` says what each write did, and sessions accepted wherever a
   client is.
-- **Change streams** of collections, databases and clients, which resume after failovers, and of
-  models (`client.model(Order).watch()`) with typed changes and pre- and post-images.
+- **Change streams** of collections, databases and clients, which resume after failovers and lose
+  no change when a read is cancelled, and of models (`client.model(Order).watch()`) with typed changes and pre- and post-images.
 - **Aggregations of models**: a pipeline builder with typed paths and accumulators, `$lookup` of
   models, paths checked through each stage, and results as dicts or result models decoded in Rust.
 - **Read preference, read concern and write concern** on a database, a collection or a call,
@@ -70,7 +72,8 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
   succeed, and pickle.
 - **Observability**: structured events and logs, hooks, OpenTelemetry spans and metrics in the
   database conventions (`bsonic[otel]`), usage records (`bsonic.collect()`), middleware
-  (`client.use()`) and `client.metrics()`. Document contents are never logged.
+  (`client.use()`) and `client.metrics()`. Document contents are never logged. `close()` waits up
+  to 5 seconds for async hooks still running (`client.hooks_timed_out`).
 - **In-memory MongoDB for tests**: `bsonic.testing.memory_client()`, on a query engine in Rust
   that differential tests hold to MongoDB 7.0 and 8.0, with indexes, transactions, fault
   injection (`inject_fault()`), TTL purges and event capture. What it does not implement it
@@ -88,8 +91,8 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
   update repeated through a batch can apply twice; a cancelled batch, or a cancelled
   `insert_many()` the driver split into several commands, is dropped where it is, and its
   instances don't remember it ([#38](https://github.com/kalaspuff/bsonic/issues/38)).
-- A task cancelled after its native call finished, but before the task resumed, drops the call's
-  outcome without an `operation.cancelled` event
+- A write whose task is cancelled after its native call finished, but before the task resumed, is
+  applied without an `operation.cancelled` event (its model instance still remembers it)
   ([#52](https://github.com/kalaspuff/bsonic/issues/52)).
 - The driver is built without MONGODB-AWS and GSSAPI (Kerberos) authentication, SOCKS5 proxies,
   password-protected client keys and zstd compression: connection strings that ask for them fail

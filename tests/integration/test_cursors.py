@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import pytest
 
 import bsonic
+from tests.integration.conftest import Connect, cancel_once_answered
 
 
 @pytest.fixture
@@ -87,6 +89,71 @@ async def test_tasks_reading_one_cursor_get_each_document_once(hundred: bsonic.C
 
     parts = await asyncio.gather(*(drain() for _ in range(4)))
     assert sorted(n for part in parts for n in part) == list(range(100))
+
+
+async def test_a_read_cancelled_once_its_batch_came_loses_nothing(hundred: bsonic.Collection) -> None:
+    cursor = hundred.find({}, sort={"n": 1}, batch_size=10)
+    assert len(await cursor.to_list(10)) == 10  # the first batch: the next read fetches one
+    await cancel_once_answered(anext(cursor))
+    assert [document["n"] async for document in cursor] == list(range(10, 100))
+    raw = hundred.find_raw_batches({}, sort={"n": 1}, batch_size=10)
+    first = await anext(raw)
+    await cancel_once_answered(anext(raw))
+    rest = [document["n"] for batch in await raw.to_list() for document in batch.decode()]
+    assert [document["n"] for document in first.decode()] + rest == list(range(100))
+
+
+async def test_a_cancelled_read_leaves_its_batch_to_the_next_read(hundred: bsonic.Collection) -> None:
+    cursor = hundred.find({}, sort={"n": 1}, batch_size=10)
+    assert len(await cursor.to_list(10)) == 10
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0):
+            await anext(cursor)
+    assert [document["n"] async for document in cursor] == list(range(10, 100))
+
+
+async def test_closing_a_cursor_while_a_read_waits_ends_the_read(hundred: bsonic.Collection) -> None:
+    cursor = hundred.find({}, sort={"n": 1}, batch_size=10)
+    raw = hundred.find_raw_batches({}, sort={"n": 1}, batch_size=10)
+    assert len(await cursor.to_list(10)) == 10
+    assert len((await anext(raw)).decode()) == 10
+    reads = [asyncio.create_task(anext(cursor)), asyncio.create_task(anext(raw))]
+    await asyncio.sleep(0)  # the reads wait for their batches
+    await cursor.close()
+    await raw.close()
+    for read in reads:
+        with pytest.raises(StopAsyncIteration):
+            await read
+
+
+def test_a_batch_lost_as_its_event_loop_stopped_is_reported(connect: Connect) -> None:
+    client = connect()
+    database = f"bsonic_lost_batch_{bsonic.ObjectId()}"
+    items = client[database]["items"]
+    reads: list[asyncio.Task[Any]] = []
+
+    async def leave() -> bsonic.Cursor:
+        await items.insert_many([{"_id": n} for n in range(30)])
+        cursor = items.find({}, sort={"_id": 1}, batch_size=10)
+        assert len(await cursor.to_list(10)) == 10
+        reads.append(asyncio.create_task(anext(cursor)))
+        await asyncio.sleep(0)  # the read starts the fetch of its batch
+        return cursor  # stopping the loop cancels the read and its fetch
+
+    cursor = asyncio.run(leave())
+    assert reads[0].cancelled()
+
+    async def read_again() -> None:
+        try:
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="the cursor lost a batch"):
+                    await anext(cursor)
+        finally:
+            await cursor.close()
+            await client.drop_database(database)
+            await client.close()
+
+    asyncio.run(read_again())
 
 
 @pytest.mark.server("$currentOp, which lists the open cursors")

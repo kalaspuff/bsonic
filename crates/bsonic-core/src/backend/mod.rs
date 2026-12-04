@@ -807,7 +807,9 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
         Err(Error::unsupported_by_backend("change streams", self.name()))
     }
 
-    /// Closes the connections; calls in progress fail.
+    /// Closes the connections. Calls in progress are not interrupted: the driver lets them finish
+    /// (its pools wait for the connections they hold), the in-memory backend fails them with a
+    /// shutdown error as they answer.
     async fn shutdown(&self);
 }
 
