@@ -52,6 +52,10 @@ asyncio.run(main())
 * `async with` closes the client at the end (`await client.close()` does too). A client can
   also be used without it, and from several event loops (one per thread, say).
 
+The snippets from here on, and in the other guides, show the body of such an async function: put
+them in `main()` above, or paste them into `python -m asyncio`, whose prompt takes `await` (at
+the top of a script, `await` is a `SyntaxError`).
+
 ## The server's version
 
 bsonic supports MongoDB 7.0 and later. `await client.server_version()` says which version a

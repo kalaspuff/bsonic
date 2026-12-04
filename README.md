@@ -4,6 +4,7 @@
 pydantic) and get validated, atomic MongoDB access on the official driver, plus an in-memory
 MongoDB for your tests.
 
+<!-- check: script -->
 ```python
 import asyncio
 from datetime import datetime
@@ -93,8 +94,11 @@ preference and concerns, and collections of plain dicts.
 
 Inherit from `bsonic.PydanticModel` instead of `BaseModel` and mark what bsonic needs. Pydantic
 keeps validating, and the class stays a pydantic model, so the same `Customer` can be a FastAPI
-request or response model and a MongoDB collection (`uv add 'bsonic[pydantic]'`):
+request or response model and a MongoDB collection (`uv add 'bsonic[pydantic]'`). Like the
+snippets of the guides, the code below is the body of an async function such as `main()` above,
+with its `client`; `python -m asyncio` is a prompt that takes `await` too:
 
+<!-- check -->
 ```python
 from typing import Annotated
 

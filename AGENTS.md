@@ -21,7 +21,8 @@ examples/                        Runnable examples
 docs/                            Architecture, ADRs, guides, reference
 .claude/skills/                  Skills for agents developing bsonic (this repository)
 scripts/                         benchmark.py (against PyMongo), benchmark_telemetry.py, check_consistency.py,
-                                 check_dist.py (what wheels and the sdist hold), check_typing.py,
+                                 check_dist.py (what wheels and the sdist hold), check_guides.py (the
+                                 guides' code), check_typing.py,
                                  generate_reference.py, mongodb.py (test deployments), release.py,
                                  release_notes.py, smoke_test.py
 .github/workflows/               ci.yml, audit.yml (dependencies; deny.toml), pr-title.yml, prepare-release.yml,
@@ -53,6 +54,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Typing suite and examples with pyright, mypy and pyrefly | `uv run python scripts/check_typing.py` |
 | Lint/format Rust | `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings` |
 | Docs drift checks | `uv run python scripts/check_consistency.py` |
+| The guides' code: run on the in-memory MongoDB, and type-checked with pyright and mypy | `uv run python scripts/check_guides.py` (`--keep DIR` keeps the programs it builds) |
 | Release wheels for all Linux targets | `make wheels` (`make sdist check-dist` adds the sdist and checks what they hold, as the release does) |
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
 | Dry run of the release workflow (every wheel and the sdist, nothing released) | `gh workflow run release.yml --ref <branch> -f dry_run=true` |
@@ -198,7 +200,10 @@ request.
 
 Update in the same change: the guide in `docs/guides/`, `docs/reference/*`, `docs/architecture.md`
 for structural changes, a new ADR for decisions, docstrings everywhere, and `CHANGELOG.md` notes
-under `[Unreleased]` when the commit message is not enough. The README stays short, honest about
+under `[Unreleased]` when the commit message is not enough. A guide's example that a reader may
+run gets a `<!-- check -->` line right before its block, and what it needs that the reader does
+not (data, variables) a `<!-- check-setup ... -->` comment: `scripts/check_guides.py` runs the
+marked blocks of each page, in order, on the in-memory MongoDB and type-checks them. The README stays short, honest about
 what exists, and links to the docs.
 
 ## Commits, PRs and releases

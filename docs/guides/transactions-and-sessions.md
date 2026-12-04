@@ -17,6 +17,33 @@ bsonic has two forms of transactions, and both retry as MongoDB recommends:
 
 ## Transactions of models
 
+<!-- check-setup
+from bsonic import Attr, field
+
+
+class Account(bsonic.Model, collection="accounts"):
+    balance: Attr[int] = field(ge=0)
+    status: Attr[str] = field(default="active")
+    version: Attr[str] = bsonic.version()
+
+
+class Transfer(bsonic.Model, collection="transfers"):
+    source: Attr[bsonic.ObjectId]
+    target: Attr[bsonic.ObjectId]
+    amount: Attr[int]
+
+
+class InsufficientFunds(Exception):
+    pass
+
+
+source = await Account.create(client, balance=100)
+target = await Account.create(client, balance=0)
+fees = await Account.create(client, balance=0)
+amount = 10
+source_id, target_id = source.id, target.id
+-->
+<!-- check -->
 ```python
 import bsonic
 
@@ -126,6 +153,7 @@ transaction, and nothing is applied.
 
 `client.transaction()` takes the options of `run_transaction`:
 
+<!-- check -->
 ```python
 async with client.transaction(timeout=30, read_concern="majority", max_commit_time=5) as tx:
     ...
@@ -140,6 +168,7 @@ Transactions need a replica set or a sharded cluster: on a standalone server the
 commits it, and returns what the function returned. The session goes wherever a client goes, so
 models read and write in the transaction:
 
+<!-- check -->
 ```python
 async def transfer(session: bsonic.Session) -> Account:
     source = await Account.get(session, source_id)  # read in the transaction
