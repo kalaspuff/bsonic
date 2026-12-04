@@ -1766,7 +1766,7 @@ fn modulo(a: &Option<Bson>, b: &Option<Bson>, version: Version) -> Result<Option
     if nullish(a) || nullish(b) {
         return Ok(Some(Bson::Null));
     }
-    Err(Error::type_mismatch(format!("$mod only supports numeric types, not {} and {}", type_of(a), type_of(b))))
+    Err(Error::server(16611, format!("$mod only supports numeric types, not {} and {}", type_of(a), type_of(b))))
 }
 
 fn abs(a: &Option<Bson>) -> Result<Option<Bson>> {

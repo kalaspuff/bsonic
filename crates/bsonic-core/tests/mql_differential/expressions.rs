@@ -83,6 +83,8 @@ fn arithmetic() -> Vec<Case> {
         computed("mod-numbers", &numbers, doc! {"$mod": ["$a", "$b"]}),
         computed("mod-by-zero", &numbers, doc! {"$mod": ["$a", 0]}),
         computed("mod-by-a-double-zero", &[doc! {"_id": 1, "a": 2.5}], doc! {"$mod": ["$a", 0.0]}),
+        computed("mod-of-a-string", &values, doc! {"$mod": ["$s", 2]}),
+        computed("mod-of-constants-that-are-not-numbers", &values, doc! {"$mod": [[1], 2]}),
         computed("abs", &numbers, doc! {"$abs": "$a"}),
         computed("abs-of-the-least-long", &[doc! {"_id": 1, "a": i64::MIN}], doc! {"$abs": "$a"}),
         computed("abs-of-a-string", &values, doc! {"$abs": "$s"}),

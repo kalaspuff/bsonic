@@ -2370,7 +2370,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 5, a: 2.5 }, { _id: 7, a: null }, { _id: 8 }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 39, a: [ MinKey, 5 ] } ]
+answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 17, a: undefined }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
 the engine refuses this on purpose
 
 ## find
@@ -3621,6 +3621,16 @@ answer: error 16610: Executor error during find command :: caused by :: can't $m
 documents: [ { _id: 1, a: 2.5 } ]
 find: { filter: {}, projection: { r: { $mod: [ "$a", 0.0 ] } } }
 answer: error 16610: Executor error during find command :: caused by :: can't $mod by zero
+
+### expression/mod-of-a-string
+documents: [ { _id: 1, a: 1, b: 2.5, s: "Hello", arr: [ 1, 2, 3 ], o: { x: 1 } }, { _id: 2, a: Long(5), b: Decimal128('1.5'), s: "ÄÖ ü", arr: [], o: {} }, { _id: 3, a: null, b: -0.0, s: "", arr: [ [ 1 ], { x: 2 }, null ], o: null }, { _id: 4 }, { _id: 5, a: 2147483647, b: NaN, s: "x", arr: [ "b", "a" ], o: { x: { y: [ 1, 2 ] } } } ]
+find: { filter: {}, projection: { r: { $mod: [ "$s", 2 ] } } }
+answer: error 16611: Executor error during find command :: caused by :: $mod only supports numeric types, not string and int
+
+### expression/mod-of-constants-that-are-not-numbers
+documents: as above
+find: { filter: {}, projection: { r: { $mod: [ [ 1 ], 2 ] } } }
+answer: error 16611: $mod only supports numeric types, not array and int
 
 ### expression/abs
 documents: [ { _id: 1, a: 7, b: 2 }, { _id: 2, a: Long(-7), b: 3.5 }, { _id: 3, a: 2147483647, b: 2147483647 }, { _id: 4, a: Long(9223372036854775807), b: Long(2) }, { _id: 5, a: Decimal128('10.5'), b: 4 }, { _id: 6, a: -0.0, b: Infinity }, { _id: 7, a: NaN, b: 1 }, { _id: 8, a: null, b: 1 }, { _id: 9, b: 1 }, { _id: 10, a: -2147483648, b: -1 } ]
