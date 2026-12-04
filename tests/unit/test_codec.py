@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import re
 import struct
 import uuid
@@ -13,7 +14,19 @@ from typing import Any
 
 import pytest
 
-from bsonic import Binary, Code, Int64, InvalidDocumentError, MaxKey, MinKey, ObjectId, Regex, Timestamp, _core
+from bsonic import (
+    Binary,
+    Code,
+    Int64,
+    InvalidDocumentError,
+    MaxKey,
+    MinKey,
+    ObjectId,
+    Regex,
+    ResumeToken,
+    Timestamp,
+    _core,
+)
 from bsonic.errors import InvalidResponseError, ValidationError
 
 
@@ -55,6 +68,13 @@ def element(tag: int, payload: bytes, key: bytes = b"v") -> bytes:
         Decimal("-0"),
         Decimal("NaN"),
         Decimal("1E+6111"),
+        # The limits of what decimal128 holds exactly: 34 digits, exponents -6176 to 6111.
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        Decimal("9" * 34),
+        Decimal("1." + "0" * 33),
+        Decimal("1E-6176"),
+        Decimal("-" + "9" * 34 + "E+6111"),
         ObjectId("0123456789abcdef01234567"),
         Binary(b"\x01\x02", 5),
         Binary(b"old", 2),
@@ -176,6 +196,19 @@ def test_uuids_in_other_representations_stay_binary() -> None:
         (-(2**63) - 1, "64 bits"),
         (Int64(2**63), "64 bits"),
         (Decimal("1E+7000"), "decimal128"),
+        # Values decimal128 would change: a NaN that is signaling, negative or has a payload, more
+        # than 34 digits (if only zeros), an exponent beyond its range (if only clamped).
+        (Decimal("sNaN"), "decimal128"),
+        (Decimal("-NaN"), "decimal128"),
+        (Decimal("NaN12"), "decimal128"),
+        (Decimal("1." + "0" * 34), "decimal128"),
+        (Decimal("9" * 35), "decimal128"),
+        (Decimal("1E-6177"), "decimal128"),
+        (Decimal("1E+6144"), "decimal128"),
+        (Decimal("0E+9999"), "decimal128"),
+        # Instants Python's datetime cannot hold in UTC, which bsonic could not read back.
+        (datetime.max.replace(tzinfo=timezone(timedelta(hours=-1))), "years 1 to 9999"),
+        (datetime(1, 1, 1, 1, tzinfo=timezone(timedelta(hours=5))), "years 1 to 9999"),
         (object(), "cannot store a value of type object"),
         (re.compile(b"bytes"), "str pattern"),
         ({"bad\0key": 1}, "NUL"),
@@ -186,6 +219,13 @@ def test_uuids_in_other_representations_stay_binary() -> None:
 def test_values_bson_cannot_store_are_refused(value: Any, message: str) -> None:
     with pytest.raises(InvalidDocumentError, match=message):
         _core.encode({"v": value})
+
+
+def test_the_first_and_last_instants_python_holds_are_stored() -> None:
+    first, last = datetime.min.replace(tzinfo=UTC), datetime.max.replace(tzinfo=UTC)
+    assert round_trip(first) == first
+    assert round_trip(last) == last.replace(microsecond=999000)
+    assert round_trip(datetime(1, 1, 1, 1, tzinfo=timezone(timedelta(hours=1)))) == first
 
 
 def test_refusals_name_the_path_of_the_value() -> None:
@@ -208,6 +248,42 @@ def test_nesting_is_limited() -> None:
         current = current["d"]
     with pytest.raises(InvalidDocumentError, match="nest more than 100 levels"):
         _core.encode(deep)
+
+
+def nested_arrays(levels: int) -> bytes:
+    """``{"a": [[[...]]]}`` with ``levels`` arrays, built in linear time (a server stores up to 180 levels)."""
+    lengths = [5]  # the innermost array, empty
+    for _ in range(levels - 1):
+        lengths.append(lengths[-1] + 8)  # its length, the element's type and key ("0"), its terminator
+    body = b"".join(struct.pack("<i", length) + b"\x04" + b"0\x00" for length in reversed(lengths[1:]))
+    array = body + b"\x05\x00\x00\x00\x00" + b"\x00" * (levels - 1)
+    return element(0x04, array, key=b"a")
+
+
+@pytest.mark.parametrize("levels", [199, 100_000])
+def test_arrays_nested_deeper_than_bson_allows_are_refused_when_read(levels: int) -> None:
+    # Each level of arrays took stack space without a bound: 100,000 overflowed the stack (a crash).
+    data = nested_arrays(levels)
+    decoders = [
+        _core.decode,
+        lambda data: _core.RawDocument(data).decode(),
+        lambda data: _core.RawBatch.from_documents([data]).decode()[0],
+    ]
+    for decode in decoders:
+        if levels < 200:
+            value = decode(data)["a"]
+            for _ in range(levels - 1):
+                (value,) = value
+            assert value == []
+        else:
+            with pytest.raises(InvalidResponseError, match="nest too deep"):
+                decode(data)
+
+
+def test_resume_tokens_from_text_nested_too_deep_are_refused() -> None:
+    text = base64.urlsafe_b64encode(nested_arrays(100_000)).decode().rstrip("=")
+    with pytest.raises(ValueError, match="not the text of a resume token"):
+        ResumeToken.from_text(text)
 
 
 def test_only_mappings_are_documents() -> None:

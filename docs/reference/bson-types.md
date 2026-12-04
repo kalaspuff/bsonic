@@ -11,12 +11,12 @@ Decoding gives the type in the second column; encoding accepts the third.
 | array | `list` | `list`, `tuple` |
 | binary, subtype 0 | `bytes` | `bytes`, `bytearray`, `memoryview` |
 | binary, subtype 4 (UUID) | `uuid.UUID` | `uuid.UUID` |
-| binary, other subtypes | `bsonic.Binary(data, subtype)` | `bsonic.Binary` |
+| binary, other subtypes | `bsonic.Binary(data, subtype)` (subtype 2's data without the length it repeats) | `bsonic.Binary` |
 | ObjectId | `bsonic.ObjectId` | `bsonic.ObjectId` |
 | boolean | `bool` | `bool` |
 | UTC datetime | `datetime` in UTC (`tzinfo=UTC`), millisecond precision | aware `datetime` (any time zone; converted to UTC) |
 | null, undefined | `None` | `None` |
-| regular expression | `bsonic.Regex(pattern, flags)` | `bsonic.Regex`, `re.Pattern` (flags `i`, `m`, `s`, `x`) |
+| regular expression | `bsonic.Regex(pattern, flags)` (the flags as stored, any letters) | `bsonic.Regex`, `re.Pattern` (flags `i`, `m`, `s`, `x`) |
 | JavaScript code (with scope) | `bsonic.Code(code, scope)` | `bsonic.Code` |
 | 32-bit integer | `int` | `int` from -2**31 to 2**31 - 1 |
 | 64-bit integer | `int` | other `int`s up to 64 bits, `bsonic.Int64` |
@@ -26,10 +26,12 @@ Decoding gives the type in the second column; encoding accepts the third.
 | symbol (deprecated) | `str` | - |
 | DBPointer (deprecated) | refused (`InvalidResponseError`) | - |
 
-Refused when storing (`InvalidDocumentError`, with the value's path): naive datetimes, `date`,
-`set` and `frozenset`, integers beyond 64 bits, decimals beyond decimal128, `str` keys or
-patterns with NUL characters, non-`str` keys, documents nested more than 100 levels, and every
-other type.
+Refused when storing (`InvalidDocumentError`, with the value's path): naive datetimes, datetimes
+outside the years 1 to 9999 in UTC (which a read could not return), `date`, `set` and
+`frozenset`, integers beyond 64 bits, decimals that decimal128 would change (more than 34 digits,
+zeros included, an exponent outside -6176 to 6111, or a NaN that is signaling, negative or has a
+payload), `str` keys or patterns with NUL characters, non-`str` keys, documents nested more than
+100 levels, and every other type.
 
 `ObjectId(oid=None)` creates a new id, or parses 24 hexadecimal digits, 12 bytes or another
 ObjectId; it has `.binary`, `.generation_time` (aware, UTC), `ObjectId.from_datetime(dt)` (the

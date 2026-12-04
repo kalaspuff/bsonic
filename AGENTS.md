@@ -24,7 +24,8 @@ scripts/                         benchmark.py (against PyMongo), benchmark_telem
                                  check_dist.py (what wheels and the sdist hold), check_typing.py,
                                  generate_reference.py, mongodb.py (test deployments), release.py,
                                  release_notes.py, smoke_test.py
-.github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml
+.github/workflows/               ci.yml, audit.yml (dependencies; deny.toml), pr-title.yml, prepare-release.yml,
+                                 tag-release.yml, release.yml
 ```
 
 `docs/design/` and `spikes/` belong to design work of their own: `spikes/` holds prototypes that
@@ -57,6 +58,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Dry run of the release workflow (every wheel and the sdist, nothing released) | `gh workflow run release.yml --ref <branch> -f dry_run=true` |
 | Benchmark against PyMongo (the numbers of the README and [docs/guides/performance.md](docs/guides/performance.md)) | `python scripts/mongodb.py run -- uv run --with pymongo --with pydantic python scripts/benchmark.py` (the published numbers come from the wheel built with `--profile dist`; see the script's docstring) |
 | Lint GitHub workflows | `uvx --from actionlint-py actionlint` (part of `make lint`) |
+| Audit the dependencies (advisories; licenses of the Rust ones, `deny.toml`) | `cargo deny --locked check advisories licenses bans sources` (`cargo install --locked cargo-deny`) and `uv export --format requirements-txt --all-extras --all-groups --no-emit-project -q > /tmp/requirements.txt && uvx pip-audit -r /tmp/requirements.txt --disable-pip` |
 
 `uv run ...` rebuilds the native extension automatically when Rust sources change (`[tool.uv]
 cache-keys`). Set `CARGO_TARGET_DIR` outside the repository if the workspace is a slow mounted

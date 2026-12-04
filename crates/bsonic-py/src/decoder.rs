@@ -335,7 +335,7 @@ impl<'py> Decoder<'py> {
                 list.into_any()
             }
             reader::BINARY => {
-                let (subtype, data) = reader::binary_value(value);
+                let (subtype, data) = reader::binary_value(value)?;
                 match subtype {
                     0 => PyBytes::new(py, data).into_any(),
                     4 if data.len() == 16 => self.uuid(data)?,
@@ -362,7 +362,7 @@ impl<'py> Decoder<'py> {
                     std::str::from_utf8(&value[..first]).map_err(|_| Invalid("a regex is not valid UTF-8"))?;
                 let options = std::str::from_utf8(&value[first + 1..value.len() - 1])
                     .map_err(|_| Invalid("regex options are not valid UTF-8"))?;
-                types.regex.bind(py).call1((pattern, options))?
+                types.stored_regex.bind(py).call1((pattern, options))?
             }
             reader::JAVASCRIPT => types.code.bind(py).call1((self.text(reader::string_value(value))?,))?,
             reader::CODE_WITH_SCOPE => {
@@ -496,7 +496,7 @@ impl<'py> Decoder<'py> {
                 _ => mismatch(kind, tag),
             },
             Kind::Bytes => match tag {
-                reader::BINARY => match reader::binary_value(value) {
+                reader::BINARY => match reader::binary_value(value)? {
                     (0, data) => Ok(PyBytes::new(py, data).into_any()),
                     (subtype, _) => problem(format!("expected bytes (binary subtype 0), got binary subtype {subtype}")),
                 },
@@ -516,7 +516,7 @@ impl<'py> Decoder<'py> {
                 _ => mismatch(kind, tag),
             },
             Kind::Uuid => match tag {
-                reader::BINARY => match reader::binary_value(value) {
+                reader::BINARY => match reader::binary_value(value)? {
                     (4, data) if data.len() == 16 => self.uuid(data),
                     (subtype, _) => problem(format!("expected UUID (binary subtype 4), got binary subtype {subtype}")),
                 },

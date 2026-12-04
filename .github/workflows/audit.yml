@@ -1,0 +1,53 @@
+name: Dependency audit
+
+# Known vulnerabilities in the locked Rust and Python dependencies, and the licenses of the Rust
+# ones (deny.toml). It runs when the dependencies change, and weekly for advisories published
+# since, so that a new advisory does not fail pull requests or pushes that change nothing of them.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - crates/*/Cargo.toml
+      - deny.toml
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/audit.yml
+  pull_request:
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - crates/*/Cargo.toml
+      - deny.toml
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/audit.yml
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust dependencies (advisories, licenses, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --locked check advisories licenses bans sources
+
+  python:
+    name: Python dependencies (advisories)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+      - name: pip-audit of every locked package (extras and development groups too)
+        run: |
+          uv export --locked --format requirements-txt --all-extras --all-groups --no-emit-project -q > "$RUNNER_TEMP/requirements.txt"
+          uvx pip-audit==2.10.1 --requirement "$RUNNER_TEMP/requirements.txt" --disable-pip --progress-spinner off

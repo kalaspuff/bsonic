@@ -329,15 +329,26 @@ struct Command<'a> {
     max_time: Option<Duration>,
     /// The write concern it is sent with (outside a transaction, or as its commit).
     write_concern: Option<&'a WriteConcernConfig>,
+    /// What the driver refuses to send once it has a connection (a document too large to insert).
+    refused: Option<&'a Error>,
 }
 
 impl<'a> Command<'a> {
     fn read(name: &'a str, namespace: Option<&'a Namespace>, retry: Retry) -> Self {
-        Command { name, namespace, retry, write: false, bulk: false, max_time: None, write_concern: None }
+        Command {
+            name,
+            namespace,
+            retry,
+            write: false,
+            bulk: false,
+            max_time: None,
+            write_concern: None,
+            refused: None,
+        }
     }
 
     fn write(name: &'a str, namespace: Option<&'a Namespace>, retry: Retry) -> Self {
-        Command { name, namespace, retry, write: true, bulk: false, max_time: None, write_concern: None }
+        Command { name, namespace, retry, write: true, bulk: false, max_time: None, write_concern: None, refused: None }
     }
 }
 
@@ -419,6 +430,10 @@ impl MemoryBackend {
         loop {
             attempts_left -= 1;
             metrics::attempt_started();
+            if let Some(refused) = command.refused {
+                // Refused with a connection, before anything was sent: a transaction goes on.
+                return Err(refused.clone());
+            }
             // From here, as once a driver has its connection, a write may be applied (a fault's
             // latency and lost answer included) whatever becomes of its caller.
             metrics::sending();
@@ -705,13 +720,7 @@ impl MemoryBackend {
         let positions = find
             .select_with(&docs, &|error| match query {
                 Query::Find => mql::find::executor_error(error, &name, version),
-                Query::FindAndModify => match error {
-                    mql::Error::Server { code, message } => mql::Error::Server {
-                        code,
-                        message: format!("Plan executor error during findAndModify :: caused by :: {message}"),
-                    },
-                    other => other,
-                },
+                Query::FindAndModify => find_and_modify_error(error),
                 Query::Other => error,
             })
             .map_err(engine_error)?;
@@ -732,6 +741,18 @@ impl MemoryBackend {
                 Ok(Arc::new(raw(&projected)?))
             })
             .collect()
+    }
+}
+
+/// An error of a `findAndModify` as it ran (its query, or its update of the document found or
+/// upserted): "Plan executor error during findAndModify :: caused by :: ...".
+fn find_and_modify_error(error: mql::Error) -> mql::Error {
+    match error {
+        mql::Error::Server { code, message } => mql::Error::Server {
+            code,
+            message: format!("Plan executor error during findAndModify :: caused by :: {message}"),
+        },
+        other => other,
     }
 }
 
@@ -908,6 +929,20 @@ fn raw(document: &bson::Document) -> Result<RawDocumentBuf> {
     RawDocumentBuf::try_from(document).map_err(|error| {
         Error::new(ErrorKind::Other, format!("internal error: a document could not be encoded: {error}"))
     })
+}
+
+/// The largest document a server stores (`maxBsonObjectSize`), which the driver checks each
+/// document it inserts against.
+const MAX_BSON_OBJECT_SIZE: usize = 16 * 1024 * 1024;
+
+/// The driver's refusal of an insert command whose documents, of these sizes, include one larger
+/// than a server stores: it sends none of them. (A server refuses the larger documents of a
+/// `bulkWrite`, replacements and updated documents itself.)
+fn too_large(sizes: impl IntoIterator<Item = usize>) -> Option<Error> {
+    let size = sizes.into_iter().find(|size| *size > MAX_BSON_OBJECT_SIZE)?;
+    Some(Error::invalid_argument(format!(
+        "insert document must be within {MAX_BSON_OBJECT_SIZE} bytes, but document provided is {size} bytes"
+    )))
 }
 
 /// `document` with `_id` first, as MongoDB stores it.
@@ -1403,7 +1438,9 @@ impl Backend for MemoryBackend {
     ) -> Result<()> {
         let session = self.session(session)?;
         let document: Stored = Arc::new(id_first(document));
-        let command = self.write_command("insert", Some(namespace), Retry::Write);
+        let oversized = too_large([document.as_bytes().len()]);
+        let mut command = self.write_command("insert", Some(namespace), Retry::Write);
+        command.refused = oversized.as_ref();
         self.run(command, session, |state, session| {
             let writer = match writer_of(state, session) {
                 Ok(writer) => writer,
@@ -1429,8 +1466,10 @@ impl Backend for MemoryBackend {
     ) -> Result<()> {
         let session = self.session(session)?;
         let documents: Vec<Stored> = documents.into_iter().map(|document| Arc::new(id_first(document))).collect();
+        let oversized = too_large(documents.iter().map(|document| document.as_bytes().len()));
         let mut command = self.write_command("insert", Some(namespace), Retry::Write);
         command.bulk = true;
+        command.refused = oversized.as_ref();
         // Where the insert is, across waits for transactions, and the documents refused so far.
         let mut next = 0;
         let mut write_errors: Vec<Error> = Vec::new();
@@ -1704,6 +1743,22 @@ impl Backend for MemoryBackend {
                     };
                     let outcome = match (&planned[next], model) {
                         (Err(error), _) => Err(error.clone()),
+                        // The driver sends a document to insert in a bulkWrite whatever its size
+                        // (it checks those of insert commands), and the server refuses it.
+                        (Ok(Planned::Insert(document)), _) if document.as_bytes().len() > MAX_BSON_OBJECT_SIZE => {
+                            let size = document.as_bytes().len();
+                            Err(as_write_error(
+                                Error::server(
+                                    mql::error::codes::BSON_OBJECT_TOO_LARGE,
+                                    Some("BSONObjectTooLarge".to_owned()),
+                                    format!(
+                                        "object to insert too large. size in bytes: {size}, max size: \
+                                         {MAX_BSON_OBJECT_SIZE}"
+                                    ),
+                                ),
+                                None,
+                            ))
+                        }
                         (Ok(Planned::Insert(document)), _) => {
                             match state.write(namespace, None, Some(Arc::clone(document)), writer) {
                                 Ok(_) => Ok(WriteOutcome::Inserted),
@@ -1901,7 +1956,7 @@ impl Backend for MemoryBackend {
                     Some((record, document)) => {
                         let updated = match update.apply(&Doc::Raw(&document).to_document(), &mut state.update_clock) {
                             Ok(updated) => updated,
-                            Err(error) => return Step::Done(Err(engine_error(error))),
+                            Err(error) => return Step::Done(Err(engine_error(find_and_modify_error(error)))),
                         };
                         let after = match updated {
                             Some(updated) => {
@@ -1923,7 +1978,7 @@ impl Backend for MemoryBackend {
                     None if request.upsert => {
                         let inserted = match update.upsert(find.filter(), &mut state.update_clock, new_id) {
                             Ok(inserted) => inserted,
-                            Err(error) => return Step::Done(Err(engine_error(error))),
+                            Err(error) => return Step::Done(Err(engine_error(find_and_modify_error(error)))),
                         };
                         let inserted = match raw(&inserted) {
                             Ok(inserted) => Arc::new(inserted),
@@ -2093,5 +2148,21 @@ impl Backend for MemoryBackend {
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
         self.store.changed.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn documents_of_up_to_16_mib_are_inserted() {
+        assert!(too_large([1, MAX_BSON_OBJECT_SIZE]).is_none());
+        let refused = too_large([1, MAX_BSON_OBJECT_SIZE + 1, MAX_BSON_OBJECT_SIZE + 2]).expect("refused");
+        assert_eq!(refused.kind, ErrorKind::InvalidArgument);
+        assert_eq!(
+            refused.message,
+            "insert document must be within 16777216 bytes, but document provided is 16777217 bytes"
+        );
     }
 }
