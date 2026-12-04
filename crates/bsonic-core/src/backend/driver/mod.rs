@@ -120,16 +120,20 @@ impl DeploymentState {
         self.1.lock().servers = servers;
     }
 
-    /// Notes the replica set a server named (`None`: none), when it is not the one the
-    /// connection string names.
-    fn named_set(&self, address: &ServerAddress, name: Option<&str>) {
+    /// Notes the replica set a server named (`Ok(None)`: none), when it is not the one the
+    /// connection string names; `Err`: a member of a set that is not initialized yet, which the
+    /// topology keeps (as `RsGhost`).
+    fn named_set(&self, address: &ServerAddress, name: std::result::Result<Option<&str>, ()>) {
         let mut seen = self.1.lock();
         let Some(expected) = seen.set_name.as_deref() else { return };
-        let other = name != Some(expected);
+        let other = match name {
+            Ok(name) if name != Some(expected) => Some(name.map(str::to_owned)),
+            _ => None,
+        };
         let address = address.to_string();
         seen.other_sets.retain(|(known, _)| *known != address);
-        if other {
-            seen.other_sets.push((address, name.map(str::to_owned)));
+        if let Some(name) = other {
+            seen.other_sets.push((address, name));
         }
     }
 
@@ -159,10 +163,19 @@ impl DeploymentState {
                 (ServerType::Unknown, Some(error)) => reasons.push(format!("{address} could not be reached ({error})")),
                 (ServerType::Unknown, None) => reasons.push(format!("{address} has not answered yet")),
                 (ServerType::RsGhost, _) => {
-                    reasons.push(format!("{address} is a replica set member that is not initialized yet"));
+                    reasons.push(format!(
+                        "{address} is a replica set member that is not initialized yet (run rs.initiate())"
+                    ));
                 }
                 (kind, _) => available.push(format!("{address} ({kind:?})")),
             }
+        }
+        if seen.servers.iter().any(|(_, kind, error)| *kind == ServerType::Unknown && error.is_some()) {
+            reasons.push(
+                "is each server running and reachable from here, and are the connection string's hosts and ports \
+                 right?"
+                    .to_owned(),
+            );
         }
         if !available.is_empty() {
             reasons.push(format!(
@@ -573,7 +586,11 @@ fn server_event(events: &EventBus, deployment: &DeploymentState, event: SdamEven
         // A member of another replica set is left out of the topology without a change of its
         // description: its answer is where its set's name shows.
         SdamEvent::ServerHeartbeatSucceeded(succeeded) => {
-            deployment.named_set(&succeeded.server_address, succeeded.reply.get_str("setName").ok());
+            let reply = &succeeded.reply;
+            // A member whose set is not initialized yet names none, and says it is one.
+            let member = reply.get_bool("isreplicaset").unwrap_or(false);
+            let name = reply.get_str("setName").ok();
+            deployment.named_set(&succeeded.server_address, if member { Err(()) } else { Ok(name) });
         }
         SdamEvent::ServerDescriptionChanged(changed) => {
             let previous = changed.previous_description.server_type();
@@ -1368,7 +1385,8 @@ mod tests {
         let refused = state(None, vec![("a:1", ServerType::Unknown, Some("network error: Connection refused"))]);
         assert_eq!(
             refused.selection_failure().unwrap(),
-            "a:1 could not be reached (network error: Connection refused)"
+            "a:1 could not be reached (network error: Connection refused); is each server running and reachable from \
+             here, and are the connection string's hosts and ports right?"
         );
         let secondaries =
             state(Some("rs0"), vec![("a:1", ServerType::RsSecondary, None), ("b:2", ServerType::Unknown, None)]);
@@ -1379,9 +1397,9 @@ mod tests {
         );
         let other = state(Some("wrong"), vec![]);
         let address = ServerAddress::Tcp { host: "a".into(), port: Some(1) };
-        other.named_set(&address, Some("rs0"));
+        other.named_set(&address, Ok(Some("rs0")));
         let other_address = ServerAddress::Tcp { host: "b".into(), port: Some(2) };
-        other.named_set(&other_address, None);
+        other.named_set(&other_address, Ok(None));
         assert_eq!(
             other.selection_failure().unwrap(),
             "a:1 is a member of the replica set \"rs0\", not of \"wrong\" that the connection string names \
@@ -1389,7 +1407,14 @@ mod tests {
              connection string names one (replicaSet=wrong): remove replicaSet"
         );
         // A server that names the right set again is no longer reported.
-        other.named_set(&address, Some("wrong"));
+        other.named_set(&address, Ok(Some("wrong")));
         assert!(!other.selection_failure().unwrap().contains("a:1"));
+        // A member of a set that is not initialized yet names none: the topology keeps it as a ghost.
+        let ghost = state(Some("rs0"), vec![("c:3", ServerType::RsGhost, None)]);
+        ghost.named_set(&ServerAddress::Tcp { host: "c".into(), port: Some(3) }, Err(()));
+        assert_eq!(
+            ghost.selection_failure().unwrap(),
+            "c:3 is a replica set member that is not initialized yet (run rs.initiate())"
+        );
     }
 }
