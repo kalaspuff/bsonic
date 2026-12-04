@@ -34,7 +34,7 @@ recorded in [docs/adr](adr/README.md).
 │  raw.rs        RawBatch: a batch of a cursor as the server sent it           │
 │  plan.rs       DocumentPlan: how one model class is stored, field by field   │
 │  decoder.rs    raw BSON → model instances, checked against the plan          │
-│  encoder.rs    model instances and values of a kind → BSON (keys checked)    │
+│  encoder.rs    instances, and values of a kind → BSON (keys checked); diffs  │
 │  instance.rs   the four calls that build and read instances                  │
 │  reader.rs     reads BSON elements in place                                  │
 │  types.rs      ObjectId                                                      │
