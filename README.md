@@ -1,4 +1,10 @@
-# bsonic
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kalaspuff/bsonic/main/docs/assets/logo/bsonic-dark.svg">
+    <img src="https://raw.githubusercontent.com/kalaspuff/bsonic/main/docs/assets/logo/bsonic.svg" alt="" width="44" height="44" align="absmiddle">
+  </picture>
+  bsonic
+</h1>
 
 **A typed, async MongoDB ORM for Python, with a Rust core.** Declare models with type hints (or
 pydantic) and get validated, atomic MongoDB access on the official driver, plus an in-memory
