@@ -1220,7 +1220,7 @@ def _of_result(error: BaseException) -> BaseException:
     """The decoder's error of a result that does not fit, which it words for a stored document."""
     if not isinstance(error, DocumentDecodeError) or type(error) is not DocumentDecodeError:
         return error
-    message = error.message.replace(
+    message = str(error).replace(
         ": a stored document does not fit the model: ", ": a result of the aggregation does not fit the model: ", 1
     )
     return DocumentDecodeError(message, model=error.model, id=error.id, errors=error.errors)
