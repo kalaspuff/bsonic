@@ -153,7 +153,9 @@ These make a model *validated*:
 
 A validated model's reads decode each value in Rust as well, and then pydantic validates the
 document, in lax mode, from those values (so its validators run on every read, and bounds are
-checked). A document that does not validate fails to read with `DocumentDecodeError`, whose
+checked). With `validate_reads=True`, the plain pydantic models that the document embeds are
+validated too, exact ones included, and so are those embedded in a native model that takes the
+keyword. A document that does not validate fails to read with `DocumentDecodeError`, whose
 messages give the fields and pydantic's message, never the values. Queries skip such documents,
 or replace them, when `on_decode_error=` says so ([repositories](repositories.md)).
 

@@ -74,6 +74,38 @@ class Order(bsonic.PydanticModel, collection="orders"):
     history: list[Annotated[Card | Invoice, Field(discriminator="kind")]] = Field(default_factory=list)
 
 
+class Extras(BaseModel):
+    """An embedded document that takes extra values, and whose assignments pydantic validates."""
+
+    model_config = ConfigDict(extra="allow", validate_assignment=True)
+    size: int = 0
+    label: str = Field(default="", alias="Label")
+
+
+class Holder(bsonic.PydanticModel, collection="holders"):
+    model_config = ConfigDict(extra="allow")
+    name: str = ""
+    extras: Extras = Field(default_factory=Extras)
+
+
+class Street(BaseModel):  # exact: built as model_construct() builds it, unless a read validates
+    name: str = Field(min_length=2)
+    zip_code: str = Field(default="0000", alias="zipCode", min_length=4)
+
+
+class CheckedStreets(bsonic.PydanticModel, collection="checked_streets", validate_reads=True):
+    street: Street
+    streets: list[Street] = Field(default_factory=list)
+
+
+class NativeStreets(bsonic.Model, collection="native_streets", validate_reads=True):
+    street: bsonic.Attr[Street]
+
+
+class Streets(bsonic.PydanticModel, collection="streets"):
+    street: Street
+
+
 def stored(instance: bsonic.PydanticModel) -> dict[str, Any]:
     return instance.to_document()
 
@@ -433,6 +465,28 @@ def test_validate_reads_checks_constraints_on_reads() -> None:
     )
 
 
+def test_validate_reads_validates_the_pydantic_models_a_document_embeds() -> None:
+    too_short = "String should have at least 2 characters"
+    cases: list[tuple[type[Any], dict[str, Any], str]] = [
+        (CheckedStreets, {"street": {"name": "x"}}, rf"street\.name: {too_short}"),
+        (CheckedStreets, {"street": {"name": "ok"}, "streets": [{"name": "x"}]}, rf"streets\[0\]\.name: {too_short}"),
+        (
+            CheckedStreets,
+            {"street": {"name": "ok", "zip_code": "1"}},
+            r"street\.zip_code: String should have at least 4",
+        ),
+        (NativeStreets, {"street": {"name": "x"}}, rf"street\.name: {too_short}"),
+    ]
+    for model, document, message in cases:
+        with pytest.raises(DocumentDecodeError, match=message):
+            model.from_document({"_id": ObjectId(), **document})
+    read = CheckedStreets.from_document({"_id": ObjectId(), "street": {"name": "ok", "zip_code": "1234", "x": 1}})
+    assert read.street == Street(name="ok", zipCode="1234")
+    assert bsonic.undeclared(read.street) == {"x": 1}
+    # Without validate_reads=True, an exact embedded model is read as stored.
+    assert Streets.from_document({"_id": ObjectId(), "street": {"name": "x"}}).street.name == "x"
+
+
 def test_what_makes_a_model_validated_on_reads() -> None:
     class Plain(bsonic.PydanticModel, collection="plain"):
         name: str = Field(min_length=1, pattern="^[a-z]+$")
@@ -482,6 +536,33 @@ def test_extra_allow_keeps_undeclared_keys_in_model_extra() -> None:
     profile.__pydantic_extra__["customer_name"] = "Eve"  # pyright: ignore[reportOptionalSubscript]
     with pytest.raises(InvalidDocumentError, match='the undeclared key "customer_name" is a field\'s stored name'):
         stored(profile)
+
+
+def test_an_extra_value_cannot_pass_for_the_undeclared_keys_bsonic_keeps() -> None:
+    # An extra value of a request named as bsonic's own state is an extra value like the others.
+    forged = {"$set": {"x": 1}, "a.b": 2, "": 3}
+    for body in ({"name": "n", "_bsonic_extra": forged}, {"extras": {"_bsonic_extra": forged}}):
+        with pytest.raises(InvalidDocumentError, match=r"keys must not start with '\$'"):
+            stored(Holder.model_validate(body))
+    holder = Holder.model_validate({"_bsonic_extra": {"x": 1}, "extras": {"_bsonic_extra": {"y": 2}}})
+    assert stored(holder) == {
+        "_id": holder.id,
+        "name": "",
+        "extras": {"size": 0, "label": "", "_bsonic_extra": {"y": 2}},
+        "_bsonic_extra": {"x": 1},
+    }
+    assert (bsonic.undeclared(holder), bsonic.undeclared(holder.extras)) == ({}, {})
+    # What bsonic keeps of an extra="allow" model (a stored key that is also a field's alias, which
+    # pydantic would read as the field's) survives validated assignments, and stays out of dumps.
+    document = {"_id": ObjectId(), "name": "n", "extras": {"size": 1, "label": "l", "Label": "kept", "other": 3}}
+    holder = Holder.from_document(document)
+    assert bsonic.undeclared(holder.extras) == {"Label": "kept"}
+    holder.extras.size = 2
+    assert holder.extras.model_extra == {"other": 3}
+    assert holder.extras.model_dump() == {"size": 2, "label": "l", "other": 3}
+    assert bsonic.undeclared(holder.extras) == {"Label": "kept"}
+    assert stored(holder)["extras"] == {"size": 2, "label": "l", "Label": "kept", "other": 3}
+    assert bsonic.undeclared(copy.deepcopy(holder).extras) == {"Label": "kept"}
 
 
 def test_undeclared_keys_are_kept_and_written_back() -> None:

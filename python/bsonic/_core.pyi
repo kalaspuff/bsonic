@@ -623,6 +623,7 @@ class DocumentPlan:
         entity: tuple[str, Any] | None = None,
         pydantic: PydanticPlan | None = None,
         check: Callable[[Any], Sequence[Problem] | None] | None = None,
+        validate_reads: bool = False,
     ) -> None: ...
     def register_entity(self, name: str, plan: DocumentPlan) -> None: ...
     @property

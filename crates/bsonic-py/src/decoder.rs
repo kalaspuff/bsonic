@@ -214,6 +214,9 @@ pub struct Decoder<'py> {
     keys: crate::plan::FxMap<Box<[u8]>, Py<PyString>>,
     /// Field values of the documents being decoded (a stack shared by nested documents).
     values: Vec<Option<Bound<'py, PyAny>>>,
+    /// Whether the document being read validates what it builds (its model's
+    /// `validate_reads=True`): pydantic validates the exact pydantic models it embeds too.
+    validating: bool,
 }
 
 impl<'py> Decoder<'py> {
@@ -226,6 +229,7 @@ impl<'py> Decoder<'py> {
             builder: Builder::new(py)?,
             keys: crate::plan::FxMap::default(),
             values: Vec::with_capacity(64),
+            validating: false,
         })
     }
 
@@ -654,6 +658,9 @@ impl<'py> Decoder<'py> {
         let py = self.py;
         let plan_ref = plan.get();
         let body = plan_ref.body()?;
+        if top.is_some() {
+            self.validating = body.validate_reads;
+        }
         let fields = &body.fields;
         let count = fields.len();
         let base = self.values.len();
@@ -717,7 +724,7 @@ impl<'py> Decoder<'py> {
                 }
             }
             if let Some(pydantic) = pydantic {
-                if !pydantic.exact {
+                if !pydantic.exact || self.validating {
                     return Ok(()); // pydantic gives defaults, and reports the fields it needs
                 }
                 present = (base..base + count).map(|slot| self.values[slot].is_some()).collect();
@@ -757,7 +764,7 @@ impl<'py> Decoder<'py> {
             return Err(Problem::Fields(problems));
         }
         if let Some(pydantic) = pydantic {
-            let built = if pydantic.exact {
+            let built = if pydantic.exact && !self.validating {
                 self.construct(plan_ref, body, base, &present, extras.as_ref(), top, doc).map_err(Problem::from)
             } else {
                 self.validated(body, pydantic, base, extras, top, doc)
@@ -859,7 +866,18 @@ impl<'py> Decoder<'py> {
                 }
             }
         }
-        let validated = match pydantic.validate.bind(py).call1((input,)) {
+        let validate = pydantic.validate.bind(py);
+        let validated = if pydantic.exact {
+            // An exact model that a read validates (`validate_reads=True`): its inputs are its
+            // fields' names, which pydantic reads whatever its aliases.
+            let by_name = PyDict::new(py);
+            by_name.set_item(intern!(py, "by_alias"), false)?;
+            by_name.set_item(intern!(py, "by_name"), true)?;
+            validate.call((input,), Some(&by_name))
+        } else {
+            validate.call1((input,))
+        };
+        let validated = match validated {
             Ok(instance) => instance,
             Err(error) if error.is_instance(py, pydantic.error.bind(py)) => {
                 let found = pydantic.problems.bind(py).call1((error.value(py),))?;
@@ -890,7 +908,8 @@ impl<'py> Decoder<'py> {
     /// Sets bsonic's own state of an instance built (or refilled): its undeclared keys, and for a
     /// top-level instance its stored document and its repository. Slots of native models and of
     /// `bsonic.PydanticModel`; a plain pydantic model (embedded) keeps its undeclared keys in its
-    /// `__dict__`, whose keys pydantic leaves out of `model_dump()` and comparisons.
+    /// `__dict__`, whose keys pydantic leaves out of `model_dump()` and comparisons, or with its
+    /// private attributes when it is `extra="allow"` ([`Body::private_extra`]).
     fn state(
         &self,
         instance: &Bound<'py, PyAny>,
@@ -905,6 +924,9 @@ impl<'py> Decoder<'py> {
             // Left empty when there are none: one call less for each instance read (the encoder
             // reads an empty slot as no undeclared keys).
             match extras {
+                Some(extras) if body.private_extra() => {
+                    self.builder.set_private(instance, slot.bind(py), extras.as_any())?
+                }
                 Some(extras) => self.builder.set_field(instance, slot.bind(py), extras.as_any())?,
                 None if refill => self.builder.set_field(instance, slot.bind(py), &py.None().into_bound(py))?,
                 None => {}

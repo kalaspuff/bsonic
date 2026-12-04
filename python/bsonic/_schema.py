@@ -1343,6 +1343,7 @@ def _build_fields(cls: type, models: Any) -> Schema:
             entities=(entity_key, {}, not options.abstract) if is_model else None,
             entity=(entity_key, options.entity) if is_model and options.entity is not None else None,
             check=models.read_problems if is_model and options.validate_reads else None,
+            validate_reads=is_model and options.validate_reads,
         )
     validators, upgrades, hooks = models.collect_methods(cls)
     schema = Schema(cls, specs, plan, validators, upgrades, hooks)

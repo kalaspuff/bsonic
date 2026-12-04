@@ -413,7 +413,8 @@ pub struct Body {
     pub by_key: FxMap<Box<[u8]>, (usize, bool)>,
     /// Whether undeclared keys are kept or refused.
     pub undeclared: Undeclared,
-    /// The slot that holds undeclared keys (a dict, set only when there are any).
+    /// The slot that holds undeclared keys (a dict, set only when there are any); see
+    /// [`Body::private_extra`] for the pydantic models that keep them elsewhere.
     pub extra_slot: Option<Py<PyString>>,
     /// The slot that holds a top-level document's bytes as read (models only).
     pub raw_slot: Option<Py<PyString>>,
@@ -427,6 +428,20 @@ pub struct Body {
     /// it returns `None`, or the problems as `(path, message)` pairs, the path a list of field
     /// names and positions.
     pub check: Option<Py<PyAny>>,
+    /// The model's `validate_reads=True`: a read of one of its documents validates what it
+    /// builds, the exact pydantic models it embeds too.
+    pub validate_reads: bool,
+}
+
+impl Body {
+    /// Whether instances keep their undeclared keys among their private attributes
+    /// (`__pydantic_private__`), under the name of [`Body::extra_slot`], rather than in it: those
+    /// of a plain pydantic model with `extra="allow"`. Such a model has the slot in its
+    /// `__dict__`, whose other keys pydantic's validated assignments move to its extra values,
+    /// which a request sets: bsonic's own state must never be read from there.
+    pub fn private_extra(&self) -> bool {
+        self.raw_slot.is_none() && self.pydantic.as_ref().is_some_and(|pydantic| pydantic.extra_allow)
+    }
 }
 
 /// How the instances of a pydantic model are built (`python/bsonic/_pydantic.py`).
@@ -501,10 +516,11 @@ impl DocumentPlan {
     /// `entities`: `(type attribute, {entity: plan}, fallback)` for a polymorphic model;
     /// `entity`: `(type attribute, value)` that the class writes. `pydantic`: `(exact, validate,
     /// inputs, extra_allow, error, problems)` for a pydantic model ([`Pydantic`]); `check`: a
-    /// check of each top-level instance read ([`Body::check`]).
+    /// check of each top-level instance read ([`Body::check`]); `validate_reads`: the model's
+    /// keyword ([`Body::validate_reads`]).
     #[pyo3(signature = (
         fields, *, undeclared = "keep", extra_slot = None, raw_slot = None, entities = None, entity = None,
-        pydantic = None, check = None
+        pydantic = None, check = None, validate_reads = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn define(
@@ -518,6 +534,7 @@ impl DocumentPlan {
         entity: Option<(String, Bound<'_, PyAny>)>,
         pydantic: Option<Bound<'_, PyTuple>>,
         check: Option<Bound<'_, PyAny>>,
+        validate_reads: bool,
     ) -> PyResult<()> {
         let undeclared = match undeclared {
             "keep" => Undeclared::Keep,
@@ -597,6 +614,7 @@ impl DocumentPlan {
             entity: entity.map(|(key, value)| (key.into_bytes().into_boxed_slice(), value.unbind())),
             pydantic,
             check: check.map(Bound::unbind),
+            validate_reads,
         };
         self.body
             .set(body)

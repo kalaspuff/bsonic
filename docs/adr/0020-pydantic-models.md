@@ -33,8 +33,9 @@ code stays forbidden ([ADR 0018](0018-no-unsafe-code.md)).
   stored document's bytes and the repository): pydantic's validated assignment of an
   `extra="allow"` model moves every other key of `__dict__` into its extra values. A plain
   pydantic model that a document embeds keeps its undeclared keys in `__dict__`, which
-  comparisons and `model_dump()` leave out (and where the validated assignment of an
-  `extra="allow"` model moves them, bsonic finds them among its extra values).
+  comparisons and `model_dump()` leave out; an `extra="allow"` one keeps them among its private
+  attributes instead, since its validated assignments move the rest of `__dict__` to its extra
+  values. bsonic never reads its own state from the extra values, which a request sets.
 * **Exact models are built in Rust**, by the class's `DocumentPlan`: each value is decoded
   exactly, and the instance's `__dict__`, fields set, extra values and private attributes are
   set as `model_construct()` sets them. A model is exact when validating a document that bsonic
@@ -53,7 +54,8 @@ code stays forbidden ([ADR 0018](0018-no-unsafe-code.md)).
   decodes are exact already. One `validate_python()` per document rather than a
   `TypeAdapter(list[Model])` per batch: a batch call fails as a whole, where each document must
   fail alone (`on_decode_error="skip"`), and called from Rust it saves nothing (see
-  Consequences).
+  Consequences). With `validate_reads=True`, the exact pydantic models that a document embeds are
+  validated too, each from its fields' names (`by_alias=False, by_name=True`).
 * **Types bsonic does not know are stored as pydantic dumps them to JSON**
   (`TypeAdapter(T).dump_python(value, mode="json")`), and read back through the same adapter's
   validation: `HttpUrl`, `EmailStr`, IP addresses, fixed tuples, dicts with keys other than

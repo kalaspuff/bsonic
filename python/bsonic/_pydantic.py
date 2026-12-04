@@ -27,7 +27,7 @@
 A :class:`PydanticModel` is a pydantic model and a bsonic model: pydantic validates its values,
 and bsonic stores them with the Rust plans of native models. Reads build the instances of *exact*
 models in Rust, as ``model_construct()`` builds them, and have pydantic validate the others
-(docs/adr/0019-pydantic-models.md). Field options are ``Annotated`` markers
+(docs/adr/0020-pydantic-models.md). Field options are ``Annotated`` markers
 (:class:`bsonic.Unique`, :class:`bsonic.StoredName`, ...); class attributes are paths at runtime
 (``Customer.name == "Ada"``), and :func:`bsonic.attr` types them for type checkers.
 """
@@ -1053,6 +1053,7 @@ def build_schema(cls: type) -> Schema:
                 PydanticValidationError,
                 functools.partial(_problems_of, names=names),
             ),
+            validate_reads=is_model and options.validate_reads,
         )
     validators, upgrades, hooks = collect_methods(cls)
     if revalidates:

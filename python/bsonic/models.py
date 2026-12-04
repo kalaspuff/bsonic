@@ -1015,10 +1015,13 @@ def undeclared(instance: Document | _Persistence | Any) -> dict[str, Any]:
     if not isinstance(instance, (Document, _Persistence)) and not is_pydantic(type(instance)):
         raise TypeError(f"undeclared() takes a model or document instance, got {type(instance).__name__}")
     extra = _get(instance, "_bsonic_extra")
-    if extra is MISSING and is_pydantic(type(instance)):
-        # A plain pydantic model keeps them in its `__dict__`, which a validated assignment of an
-        # `extra="allow"` one moves to its extra values.
-        extra = (getattr(instance, "__pydantic_extra__", None) or {}).get("_bsonic_extra", MISSING)
+    if extra is MISSING and is_pydantic(type(instance)) and not isinstance(instance, _Persistence):
+        # A plain pydantic model with `extra="allow"` keeps them among its private attributes:
+        # its validated assignments move the rest of its `__dict__` to its extra values, which a
+        # request sets, and where bsonic's own state therefore never is.
+        private = _get(instance, "__pydantic_private__")
+        if isinstance(private, dict):
+            extra = private.get("_bsonic_extra", MISSING)
     return {} if extra is MISSING or extra is None else dict(extra)
 
 

@@ -392,7 +392,8 @@ by pydantic, since only validation builds them as `model_validate()` would: thei
 `model_post_init()` run on every read. For collections that other writers produce,
 `validate_reads=True` validates the rest too: native models with one Python call per document
 (constraints, `validators=`, embedded documents and `@bsonic.validator` methods, as constructing
-the instance would), and exact pydantic models as the others are. Pydantic validates in lax mode,
+the instance would), exact pydantic models as the others are, and the pydantic models that a
+document embeds, each from its values. Pydantic validates in lax mode,
 from the values that Rust decoded exactly: a stored `"3"` in an `int` field stays an error, since
 the decoder refuses it before pydantic sees it, while the JSON forms of the types that bsonic does
 not know (an `IPv4Address` stored as `"10.0.0.1"`) validate. Every model also has `after_load`
@@ -743,7 +744,10 @@ async def read_customer(customer_id: bsonic.ObjectId) -> Customer:  # malformed 
 - **bsonic's state is in slots:** pydantic keeps the field values in the instance's `__dict__`,
   and `PydanticModel`'s slots hold the undeclared keys, the stored document's bytes and the
   repository, since pydantic's validated assignment of an `extra="allow"` model moves every other
-  key of `__dict__` into its extra values. Copies keep them; pickles leave out the repository.
+  key of `__dict__` into its extra values. Copies keep them; pickles leave out the repository. A
+  plain pydantic model that a document embeds keeps its undeclared keys in `__dict__`, or among
+  its private attributes when it is `extra="allow"`: bsonic never takes its own state from the
+  extra values, which a request sets.
 - **Automatic fields** default to `None`, and bsonic sets them on every write, whatever the
   instance holds. A request body therefore cannot set `created_at` or `version`. It can set
   `id`, but `save()` and `create()` of a new instance never overwrite a document: a taken id
