@@ -20,8 +20,8 @@ tests/typecheck/                 Typing suite: what pyright, mypy and pyrefly in
 examples/                        Runnable examples
 docs/                            Architecture, ADRs, guides, reference
 .claude/skills/                  Skills for agents developing bsonic (this repository)
-scripts/                         check_consistency.py, check_typing.py, generate_reference.py, mongodb.py (test deployments),
-                                 release.py, release_notes.py, smoke_test.py
+scripts/                         benchmark_telemetry.py, check_consistency.py, check_typing.py, generate_reference.py,
+                                 mongodb.py (test deployments), release.py, release_notes.py, smoke_test.py
 .github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml
 ```
 
@@ -80,7 +80,10 @@ volume.
 ## Change checklists
 
 **New native API**: Rust binding in `crates/bsonic-py`, `python/bsonic/_core.pyi` (CI compares
-names and methods), Python wrapper, tests.
+names and methods), Python wrapper, tests. An operation that sends a command takes `stats=None`,
+its core method reports what it moves (`metrics::read`, `sent`, `written`), and its wrapper calls
+it through `Client._call` with its command in `telemetry.COMMANDS`, so that middleware, spans,
+metrics and `collect()` see it ([ADR 0016](docs/adr/0016-observability.md)).
 
 **New public name**: `python/bsonic/__init__.py` `__all__` (sorted), docs, tests.
 
@@ -115,7 +118,8 @@ polymorphic subclass (`_scoped`) and refusing misuse before any I/O; the instanc
 `python/bsonic/models.py` if instances get one (it raises `RuntimeError` when unbound); refusals in
 `tests/unit/test_repositories.py`, what it does on a real server in
 `tests/integration/test_repositories.py`, the typing suite (`tests/typecheck/check_repositories.py`),
-and `docs/guides/repositories.md`.
+and `docs/guides/repositories.md`. An operation that sends several commands runs them in
+`with self.client._model_span(Model, "name"):`, their parent span.
 
 **New field type**: a `Kind` in `crates/bsonic-py/src/plan.rs` (`Kind::parse`, `describe`,
 `bson_types`), its decoding in `decoder.rs` (exact: refuse what does not convert losslessly)

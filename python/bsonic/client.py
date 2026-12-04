@@ -628,6 +628,36 @@ class Client:
         return remove
 
     @contextlib.contextmanager
+    def _model_span(self, model: type, operation: str) -> Generator[None]:
+        """A span around a model-level operation, for the model layer: ``with client._model_span(User, "save"):``.
+
+        An ``INTERNAL`` span named ``User.save`` (attributes ``bsonic.model``,
+        ``bsonic.operation``), current in the block, so that the spans of the commands the block
+        sends are its children; it fails with the block's exception (its class, never its
+        message). Without tracing it costs one check. Commands of a repository's collection name
+        their model already (``Collection._model``), with or without this span.
+        """
+        recorder = self._recorder
+        span = (
+            None
+            if recorder.off
+            else recorder.start_internal(
+                f"{model.__name__}.{operation}", {"bsonic.model": model.__name__, "bsonic.operation": operation}
+            )
+        )
+        if span is None:
+            yield
+            return
+        try:
+            with recorder.use(span):
+                yield
+        except BaseException as error:
+            recorder.fail(span, operation, error)
+            raise
+        finally:
+            span.end()
+
+    @contextlib.contextmanager
     def collect(self) -> Generator[Collector]:
         """Collects every operation made in the block (see :func:`bsonic.collect`)."""
         with collect() as collector:

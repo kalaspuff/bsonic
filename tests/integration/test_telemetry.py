@@ -465,3 +465,41 @@ async def test_no_document_value_or_credential_reaches_logs_events_spans_metrics
     assert len(telemetry.spans()) >= 12
     leaks = [text for text in texts if SENTINEL in text]
     assert leaks == []
+
+
+# ---- the model layer's hook ----------------------------------------------------------------------
+
+
+async def test_a_model_operation_span_is_the_parent_of_its_commands(
+    mongodb_uri: str, app_name: str, database: bsonic.Database, telemetry: Telemetry
+) -> None:
+    async with bsonic.Client(
+        mongodb_uri, app_name=app_name, default_database=database.name, telemetry=telemetry.settings
+    ) as client:
+        gadgets = client.model(Gadget)
+        with client._model_span(Gadget, "save"):
+            await gadgets.create(Gadget(name="lamp"))
+        await gadgets.collection.insert_one({"_id": "a", "name": "secret"})
+        with pytest.raises(bsonic.DuplicateKeyError), client._model_span(Gadget, "import"):
+            await gadgets.collection.insert_one({"_id": "a", "name": "secret"})
+    spans = {span.name: span for span in telemetry.spans()}
+    save = spans["Gadget.save"]
+    assert save.kind is SpanKind.INTERNAL
+    assert dict(save.attributes or {}) == {
+        "db.system.name": "mongodb",
+        "bsonic.model": "Gadget",
+        "bsonic.operation": "save",
+    }
+    inserts = [span for span in telemetry.spans() if span.name == "insert gadgets"]
+    assert inserts[0].parent is not None
+    assert inserts[0].parent.span_id == span_id(save)
+    failed = spans["Gadget.import"]
+    assert failed.status.status_code is StatusCode.ERROR
+    assert dict(failed.attributes or {})["error.type"] == "DuplicateKeyError"
+    assert "secret" not in failed.to_json()
+
+
+async def test_a_model_operation_span_costs_nothing_without_tracing(client: bsonic.Client) -> None:
+    with client._model_span(Gadget, "save"):
+        pass
+    assert client._recorder.start_internal("x") is None
