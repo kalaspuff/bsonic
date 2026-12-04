@@ -125,6 +125,18 @@ class Regex:
         if "\0" in self.pattern:
             raise ValueError("Regex patterns must not contain NUL characters")
 
+    @classmethod
+    def _stored(cls, pattern: str, flags: str) -> Regex:
+        """A regular expression as a server returned it, its flags unchecked.
+
+        MongoDB stores any flags, so a read never fails on them; writing the value back refuses
+        flags that bsonic does not know.
+        """
+        regex = object.__new__(cls)
+        object.__setattr__(regex, "pattern", pattern)
+        object.__setattr__(regex, "flags", flags)
+        return regex
+
 
 @dataclass(frozen=True, slots=True)
 class Code:
