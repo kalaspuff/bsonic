@@ -1,0 +1,80 @@
+{
+ "machine": {
+  "python": "3.15.0",
+  "platform": "Linux-6.18.35-aarch64-with-glibc2.41",
+  "machine": "aarch64",
+  "cpus": "4"
+ },
+ "bridge": {
+  "asyncio.sleep(0)": {
+   "wall": 1.450975e-06,
+   "cpu": 1.45211875e-06,
+   "gil": 1.45162295e-06
+  },
+  "asyncio future resolved by call_soon": {
+   "wall": 2.4603771e-06,
+   "cpu": 2.461175e-06,
+   "gil": 2.4609603999999997e-06
+  },
+  "asyncio run_in_executor (a thread and back)": {
+   "wall": 5.4241349999999995e-05,
+   "cpu": 4.3702257100000004e-05,
+   "gil": 4.369981755e-05
+  },
+  "Rust no-op, port (one after another)": {
+   "wall": 4.59231854e-05,
+   "cpu": 3.4509673000000006e-05,
+   "gil": 1.899236605e-05
+  },
+  "Rust no-op, port (100 at a time)": {
+   "wall": 1.4804875e-06,
+   "cpu": 1.7901267e-06,
+   "gil": 1.47510625e-06
+  },
+  "Rust no-op, threadsafe (one after another)": {
+   "wall": 7.464345e-05,
+   "cpu": 6.797133805000001e-05,
+   "gil": 3.447558275e-05
+  },
+  "Rust no-op, threadsafe (100 at a time)": {
+   "wall": 4.1146537499999996e-05,
+   "cpu": 7.422812235e-05,
+   "gil": 2.46639126e-05
+  },
+  "ping: Rust driver, port": {
+   "wall": 0.00012094734733333334,
+   "cpu": 7.292758233333334e-05,
+   "gil": 2.1085924333333333e-05
+  },
+  "ping: Rust driver, threadsafe": {
+   "wall": 0.00014906925,
+   "cpu": 0.00010672431266666666,
+   "gil": 3.5234886666666665e-05
+  },
+  "ping: PyMongo async": {
+   "wall": 0.00015382573633333332,
+   "cpu": 0.00011916693833333333,
+   "gil": 0.000119159966
+  },
+  "ping: Motor": {
+   "wall": 0.00017924091666666667,
+   "cpu": 0.00013227226366666666,
+   "gil": 0.00013225145800000002
+  },
+  "ping: Rust driver, port (100 at a time)": {
+   "wall": 1.3189763999999998e-05,
+   "cpu": 2.4502010666666664e-05,
+   "gil": 4.989262666666666e-06
+  },
+  "ping: PyMongo async (100 at a time)": {
+   "wall": 7.184191666666668e-05,
+   "cpu": 7.185413933333334e-05,
+   "gil": 7.185125033333333e-05
+  },
+  "ping: Motor (100 at a time)": {
+   "wall": 0.000186409889,
+   "cpu": 0.00025023395133333333,
+   "gil": 0.000250224368
+  }
+ }
+}

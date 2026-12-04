@@ -1,0 +1,37 @@
+{
+ "machine": {
+  "python": "3.15.0",
+  "platform": "Linux-6.18.35-aarch64-with-glibc2.41",
+  "machine": "aarch64",
+  "cpus": "4"
+ },
+ "where": {
+  "this thread, attached (one call)": 0.018181750000167085,
+  "another thread, attached once": 0.0184487710000667,
+  "another thread, attached per document": 0.02566333350023342,
+  "another thread, detached between documents": 0.019700209000347968
+ },
+ "spins_per_ms_alone": 87544.5622773191,
+ "contended": {
+  "10,000 docs, attached once": {
+   "wall": 0.025329374999728316,
+   "spins_per_ms": 23664.22385101998,
+   "docs": 10000
+  },
+  "200 docs, attached per document": {
+   "wall": 0.08195454199994856,
+   "spins_per_ms": 88612.53839969673,
+   "docs": 200
+  },
+  "200 docs, detached between documents": {
+   "wall": 0.018577792000087356,
+   "spins_per_ms": 86145.86706495985,
+   "docs": 200
+  }
+ },
+ "parallel": {
+  "1": 0.4094143330003135,
+  "2": 0.41700445900005434,
+  "4": 0.4122670840001774
+ }
+}
