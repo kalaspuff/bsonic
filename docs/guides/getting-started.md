@@ -16,7 +16,8 @@ MongoDB 7.0 and later: bsonic is tested on 7.0, 8.0 and 9.0.
 
 There are wheels for CPython 3.12 to 3.15 on Linux (glibc and musl, x86_64 and aarch64), macOS and
 Windows, and for the free-threaded 3.14t and 3.15t, on which bsonic runs without the GIL. Treat
-free-threaded Python as beta: the test suite passes on it, but it has seen less use. bsonic is
+free-threaded Python as beta: the test suite passes on it, but it has seen less use, and
+uvloop's event loop crashed once on 3.15t as it closed ([issue #65](https://github.com/kalaspuff/bsonic/issues/65)). bsonic is
 alpha (0.x): minor versions may change the API, and the [changelog](../../CHANGELOG.md) says how.
 What this release does not do yet is listed in the [documentation's index](../index.md#what-010-does-not-do).
 

@@ -177,6 +177,13 @@ answers with a guess.
   16 KiB): a server refuses the whole command (`CommandError`, code 10334), where the in-memory
   MongoDB refuses the update as one whose document would be too large (`WriteError`, 17419).
 
+It also accepts a few things a server refuses
+([issue #66](https://github.com/kalaspuff/bsonic/issues/66)): collection names that start with
+`system.` or `.` (a server refuses them on insert), the read concerns `linearizable` and `snapshot`
+on a standalone topology (a server refuses them, code 123), and results nested deeper than a server
+can return (a server fails the command with code 15; bsonic refuses the result with
+`InvalidResponseError`).
+
 A test suite that runs against both catches what these differences hide: bsonic's own
 integration tests run on a server and on the in-memory MongoDB (`BSONIC_TEST_BACKEND=memory`),
 and mark the few that need a server.

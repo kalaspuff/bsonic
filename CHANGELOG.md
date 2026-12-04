@@ -20,7 +20,7 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
 ### Features
 
 - **Client**: `bsonic.Client` on the official Rust driver: connection strings and SRV, TLS,
-  authentication, server selection, a lazy connection pool, retryable reads and
+  authentication (SCRAM, X.509, PLAIN, OIDC on Kubernetes), server selection, a lazy connection pool, retryable reads and
   writes, `server_version()`, and settings checked before anything is sent.
 - **Documents**: databases, collections (`insert_*`, `find*`, `update_*`, `replace_one`,
   `delete_*`, `find_one_and_*`, `count_documents`, `aggregate`, indexes, commands), cursors read
@@ -86,7 +86,8 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
 
 - bsonic is alpha: the API may change in 0.x minor versions.
 - Free-threaded Python (3.14t, 3.15t) is beta: the test suite passes without the GIL, but it has
-  seen less use.
+  seen less use, and uvloop's event loop crashed once on 3.15t as it closed
+  ([#65](https://github.com/kalaspuff/bsonic/issues/65)).
 - Batches don't settle an instance's earlier write whose outcome was unknown (they refuse an
   update that could then apply twice, until `refresh()`); a cancelled batch, or a cancelled
   `insert_many()` the driver split into several commands, is dropped where it is, and its
@@ -94,13 +95,16 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
 - A write whose task is cancelled after its native call finished, but before the task resumed, is
   applied without an `operation.cancelled` event (its model instance still remembers it)
   ([#52](https://github.com/kalaspuff/bsonic/issues/52)).
-- The driver is built without MONGODB-AWS and GSSAPI (Kerberos) authentication, SOCKS5 proxies,
-  password-protected client keys and zstd compression: connection strings that ask for them fail
-  at first use with `ConfigurationError`. rustls refuses `tlsAllowInvalidHostnames` and
-  `tlsDisableOCSPEndpointCheck`.
+- The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and Azure or GCP OIDC
+  authentication, SOCKS5 proxies, password-protected client keys and zstd compression: connection
+  strings that ask for them fail at first use with `ConfigurationError`, which says what to use
+  instead. rustls refuses `tlsAllowInvalidHostnames` and `tlsDisableOCSPEndpointCheck`.
 - No client-side field level encryption, queryable encryption or GridFS.
 - The in-memory MongoDB refuses change streams, collations other than the simple one and `let`
   variables ([#44](https://github.com/kalaspuff/bsonic/issues/44) tracks them in pipelines),
   pipeline-style updates, `$lookup` with a pipeline, text, geospatial and wildcard indexes, and
   many aggregation stages and expression operators (the [testing
   guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/testing.md) lists them).
+  It accepts a few things a server refuses: `system.*` collection names and names that start with
+  `.`, the read concerns `linearizable` and `snapshot` on a standalone topology, and results
+  nested deeper than a server can return ([#66](https://github.com/kalaspuff/bsonic/issues/66)).
