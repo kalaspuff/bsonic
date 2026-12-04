@@ -11,6 +11,14 @@
 //! commands it sent without command monitoring (whose events carry the documents). The attempts
 //! beyond the commands an operation sends without a retry (one, or each batch of a large insert)
 //! are its retries.
+//!
+//! # Sends
+//!
+//! A write that failed may have been applied only if its request may have reached the server.
+//! The driver backend reports each connection an operation checks out, from which a command is
+//! sent at once ([`sending`]), and [`watching_sends`] counts those of a future in a counter that
+//! outlives it, so that a write knows whether it may have been sent: when it failed without the
+//! server's answer, and when its caller stopped waiting for it.
 
 use std::cell::Cell;
 use std::future::Future;
@@ -85,6 +93,22 @@ tokio::task_local! {
     static ATTEMPTS: Cell<u32>;
     /// The statistics of the call the current task runs, when its caller observes them.
     static CALL: Arc<CallStats>;
+    /// The connections the write the current task runs checked out ([`watching_sends`]).
+    static SENDS: Arc<AtomicU32>;
+}
+
+/// Reports that the operation the current task runs holds a connection to send a command on: a
+/// backend calls it as each command may start to reach the server (the driver backend, for each
+/// connection the operation checks out). Does nothing outside [`watching_sends`].
+pub fn sending() {
+    let _ = SENDS.try_with(|sends| sends.fetch_add(1, Ordering::Relaxed));
+}
+
+/// Runs `future`, counting in `sends` the connections it checks out to send commands on
+/// ([`sending`]). The count stays readable once `future` has ended or was dropped: none means
+/// that nothing was sent.
+pub async fn watching_sends<F: Future>(sends: Arc<AtomicU32>, future: F) -> F::Output {
+    SENDS.scope(sends, future).await
 }
 
 /// Reports that the operation the current task runs started an attempt: a backend calls it for

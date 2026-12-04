@@ -16,7 +16,7 @@
 //! ├── NetworkError                the connection failed (retryable)
 //! │   └── ServerSelectionError    no suitable server within server_selection_timeout
 //! ├── OperationTimeoutError       the server's time limit or the client's timeout
-//! ├── WriteOutcomeUnknownError    a write (a commit) whose outcome is unknown; not retryable
+//! ├── WriteOutcomeUnknownError    a write sent without an answer (a commit's outcome unknown); not retryable
 //! ├── AuthenticationError         the server refused the credentials
 //! ├── InvalidResponseError        a reply bsonic cannot read
 //! ├── ShutdownError               the client is closed or the interpreter is exiting
@@ -70,7 +70,7 @@ create_exception!(
     bsonic.errors,
     WriteConcernError,
     ServerError,
-    "The write was applied, but not acknowledged by as many members as the write concern asks for (or not in time)."
+    "The write was applied, but not acknowledged by as many members as the write concern asks for (or not in time). Not retryable, whatever its code and labels say: sent again, the write would be applied twice."
 );
 create_exception!(
     bsonic.errors,
@@ -89,13 +89,13 @@ create_exception!(
     bsonic.errors,
     OperationTimeoutError,
     BsonicError,
-    "The operation ran out of time (the server's time limit or the client's timeout); a write may have been applied."
+    "The operation ran out of time (the server's time limit or the client's timeout). A write whose time ran out after it was sent raises WriteOutcomeUnknownError instead."
 );
 create_exception!(
     bsonic.errors,
     WriteOutcomeUnknownError,
     BsonicError,
-    "A write whose outcome is unknown (a transaction's commit that got no answer in time): it may have been applied, so it is not retried."
+    "A write whose outcome is unknown: its request was sent and got no answer (the connection failed, the client's timeout expired, a retry failed too; the failure is its __cause__), or a transaction's commit got none in time. It may have been applied, so it is not retried."
 );
 create_exception!(bsonic.errors, AuthenticationError, BsonicError, "The server refused the credentials.");
 create_exception!(bsonic.errors, InvalidResponseError, BsonicError, "A reply from the server that bsonic cannot read.");
@@ -138,6 +138,7 @@ fn class(kind: &ErrorKind) -> fn(String) -> PyErr {
         ErrorKind::Authentication => AuthenticationError::new_err,
         ErrorKind::Shutdown => ShutdownError::new_err,
         ErrorKind::UnsupportedTopology => UnsupportedTopologyError::new_err,
+        ErrorKind::OutcomeUnknown { .. } => WriteOutcomeUnknownError::new_err,
         _ => BsonicError::new_err,
     }
 }
@@ -185,6 +186,9 @@ fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
                 value.setattr(intern!(py, "write_concern_error"), error_in(py, *concern).into_value(py))?;
             }
             value.setattr(intern!(py, "inserted"), PyTuple::new(py, inserted)?)?;
+        }
+        ErrorKind::OutcomeUnknown { cause } => {
+            err.set_cause(py, Some(error_in(py, *cause)));
         }
         _ => {}
     }

@@ -160,10 +160,14 @@ def inject_fault(
             (``RetryableWriteError`` for a retryable write's retryable error,
             ``TransientTransactionError`` in a transaction).
         close_connection: Close the connection before the command runs: nothing is applied,
-            and the client sees a :class:`~bsonic.errors.NetworkError` (and retries).
-        lose_response: Run the command, then lose its answer as a dropped connection does: the
-            client sees a network error although the write was applied, and a retry is not
-            applied twice.
+            and the client retries. When the retry fails too, a read raises
+            :class:`~bsonic.errors.NetworkError`, and a write
+            :class:`~bsonic.errors.WriteOutcomeUnknownError` caused by it, as against a server:
+            nothing tells the client that the write was not applied.
+        lose_response: Run the command, then lose its answer as a dropped connection does: a
+            retry is answered with the write's outcome, and not applied twice. Without one
+            (``retry_writes=False``, a standalone deployment) or when it fails too, the write
+            raises :class:`~bsonic.errors.WriteOutcomeUnknownError` although it was applied.
         write_concern_error: Run the write, then report this write concern error: a code
             (``64``), a name, or ``{"code": ..., "codeName": ..., "errmsg": ...}``.
         latency: Wait this long before the command runs (or fails).

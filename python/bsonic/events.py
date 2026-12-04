@@ -54,6 +54,7 @@ class EventKind(StrEnum):
     OPERATION_RETRIED = "operation.retried"
     TOPOLOGY_CHANGED = "topology.changed"
     CLIENT_CLOSE_TIMED_OUT = "client.close_timed_out"
+    OPERATION_CANCELLED = "operation.cancelled"
     # Emitted by the Python layer:
     CLIENT_CONNECTED = "client.connected"
     CLIENT_CLOSED = "client.closed"

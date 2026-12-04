@@ -77,10 +77,13 @@ async def test_a_retryable_error_is_retried_once_and_sticks_with_times_2() -> No
         assert client.store is not None
         assert client.store.pending_faults == 0
         inject_fault(client, commands="insert", error="NotWritablePrimary", times=2)
-        with pytest.raises(bsonic.BsonicError) as raised:
+        # As against a server, the retry's answer says nothing of the first attempt.
+        with pytest.raises(bsonic.WriteOutcomeUnknownError) as raised:
             await items.insert_one({"_id": 2})
         assert raised.value.code == 10107
-        assert "RetryableWriteError" in raised.value.labels
+        cause = raised.value.__cause__
+        assert isinstance(cause, bsonic.ServerError)
+        assert "RetryableWriteError" in cause.labels
         assert await items.count_documents({}) == 1
 
 
@@ -95,15 +98,20 @@ async def test_an_error_that_is_not_retryable_fails_the_command_without_running_
         assert await items.count_documents({}) == 0
 
 
-async def test_a_closed_connection_is_a_network_error_that_writes_retry_after() -> None:
+async def test_a_write_retries_after_a_closed_connection_and_is_unknown_when_it_sticks() -> None:
     async with memory_client() as client:
         items = client["db"]["items"]
         inject_fault(client, commands="insert", close_connection=True)
         await items.insert_one({"_id": 1})
         inject_fault(client, commands="insert", close_connection=True, times=2)
-        with pytest.raises(bsonic.NetworkError):
+        # Nothing tells the client that the server closed the connection before running it.
+        with pytest.raises(bsonic.WriteOutcomeUnknownError) as raised:
             await items.insert_one({"_id": 2})
+        assert isinstance(raised.value.__cause__, bsonic.NetworkError)
         assert await items.find({}).to_list() == [{"_id": 1}]
+        inject_fault(client, commands="find", close_connection=True, times=2)
+        with pytest.raises(bsonic.NetworkError):
+            await items.find_one({})
 
 
 async def test_a_lost_answer_is_retried_and_the_write_applied_once() -> None:
@@ -114,11 +122,12 @@ async def test_a_lost_answer_is_retried_and_the_write_applied_once() -> None:
         result = await items.update_one({"_id": 1}, {"$inc": {"n": 1}})
         assert (result.matched_count, result.modified_count) == (1, 1)
         assert await items.find_one({"_id": 1}) == {"_id": 1, "n": 1}
-        # Without retries, the client sees the network error, although the write was applied.
+        # Without retries, the client cannot tell that the write was applied.
         async with memory_client(store=client.store, retry_writes=False) as once:
             inject_fault(once, commands="update", lose_response=True)
-            with pytest.raises(bsonic.NetworkError):
+            with pytest.raises(bsonic.WriteOutcomeUnknownError) as raised:
                 await once["db"]["items"].update_one({"_id": 1}, {"$inc": {"n": 1}})
+            assert isinstance(raised.value.__cause__, bsonic.NetworkError)
         assert await items.find_one({"_id": 1}) == {"_id": 1, "n": 2}
 
 

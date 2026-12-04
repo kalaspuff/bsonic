@@ -50,7 +50,7 @@ async def main(client: bsonic.Client | None = None, database: str = "bsonic_exam
             testing.inject_fault(once, commands="update", lose_response=True)
             try:
                 await once.model(Account).update(ada.id, Account.balance.increment(5), returning=False)
-            except bsonic.NetworkError:
+            except bsonic.WriteOutcomeUnknownError:
                 unknown = True  # it was applied: read the account again before trying anew
 
         # MongoDB deletes expired documents every 60 seconds; the in-memory one when told to.

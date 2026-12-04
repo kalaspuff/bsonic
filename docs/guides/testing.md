@@ -168,8 +168,11 @@ name of one (`"NotWritablePrimary"`) or a short name (`"not_primary"`, `"shutdow
 error gets the labels MongoDB and the driver give it (`RetryableWriteError` for a retryable
 write's retryable error, `TransientTransactionError` in a transaction), unless `labels=` gives
 others. `lose_response=True` applies the write and loses its answer as a dropped connection does:
-the client's retry is answered with the outcome of the write, which is not applied twice. Use it
-to test how your code handles [writes whose outcome is unknown](errors-and-retries.md).
+the client's retry is answered with the outcome of the write, which is not applied twice. Without
+a retry (`retry_writes=False`, a standalone deployment), or when the retry fails too, the write
+raises `WriteOutcomeUnknownError`, as against a server, and so does a write whose connection
+`close_connection=True` closed twice. Use them to test how your code handles
+[writes whose outcome is unknown](errors-and-retries.md#writes-whose-outcome-is-unknown).
 
 Faults match `commands`, `database`, `collection` and `app_name` (of the client), and apply to
 every client of the store. A batch of writes is one `bulkWrite` command as MongoDB 8.0, which a

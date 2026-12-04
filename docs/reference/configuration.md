@@ -22,7 +22,7 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `auth_source` | `None` | The database that holds the user's credentials (default: the connection string's database, else `admin`); needs credentials |
 | `connect_timeout` | `None` (10 s) | Time limit to establish a connection |
 | `server_selection_timeout` | `None` (30 s) | How long an operation waits for a suitable server (a primary during a failover, say); then `ServerSelectionError` |
-| `timeout` | `None` (no limit) | Time limit of each operation, waiting for a server included (a change stream's read: beyond its `max_await_time`); then `OperationTimeoutError` (a write may have been applied) |
+| `timeout` | `None` (no limit) | Time limit of each operation, waiting for a server included (a change stream's read: beyond its `max_await_time`); then `OperationTimeoutError`, or `WriteOutcomeUnknownError` for a write that was sent |
 | `max_pool_size` | `None` (100) | Connections per server, at most |
 | `min_pool_size` | `None` (0) | Connections per server kept open |
 | `max_idle_time` | `None` (no limit) | How long a connection may stay idle in the pool |

@@ -17,6 +17,7 @@ Subclass ``Repository[User]`` to keep the queries of an aggregate in one place::
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy as _copy
 import dataclasses
@@ -43,8 +44,12 @@ from bsonic.errors import (
     DocumentNotFoundError,
     DuplicateKeyError,
     FieldError,
+    NetworkError,
+    OperationTimeoutError,
+    ShutdownError,
     UniqueConstraintError,
     VersionConflictError,
+    WriteOutcomeUnknownError,
     validation_error,
 )
 from bsonic.events import EventKind
@@ -66,7 +71,7 @@ from bsonic.models import _get, _Persistence, _run_validators, _schema
 from bsonic.query import DecodeErrorPolicy, Query
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Generator, Sequence
     from datetime import timedelta
 
     from bsonic._core import BulkWriteSpec, RawBatch, RawDocument
@@ -219,6 +224,162 @@ class _Prepared:
             return await self.refusal(what)
         sent = self.document if self.kind in ("create", "put", "save") else None
         return await self.repository._duplicate(self.cls, self.id_value, error, sent)
+
+
+#: The hooks that run after a write of each kind.
+_AFTER_HOOKS: Final = {
+    "create": "after_save",
+    "put": "after_save",
+    "save": "after_save",
+    "update": "after_update",
+    "delete": "after_delete",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Unresolved:
+    """A write of an instance whose outcome is unknown: sent without an answer, or cancelled (section 6.7).
+
+    The instance keeps it (``_bsonic_unresolved``) until its next write settles it
+    (:meth:`Repository._settle`), or ``refresh()`` reads the document.
+    """
+
+    #: What the write did: ``"create"``, ``"put"``, ``"save"``, ``"update"`` or ``"delete"``.
+    kind: str
+    id_value: Any
+    shard: dict[str, Any] | None
+    #: The version the write set (``None``: the model has none, or a delete).
+    token: Any
+    #: Its filter checked the version the instance was read with (a flag rather than that version
+    #: or ``_UNCHECKED``, whose identity copies and pickles of the instance would not keep).
+    checked: bool
+    #: The document as the write leaves it (create, put, save), and the automatic fields it set.
+    document: bytes | None
+    stamps: dict[str, Any]
+    #: An update's actions, as :func:`_actions` gives them: a call with the same ones is its retry.
+    actions: Any
+    #: Its filter checks a condition or a guard.
+    conditional: bool
+
+
+def _actions(write: _Prepared) -> Any:
+    """An update as its caller asked for it: without the fields bsonic sets on every update or insert."""
+    info = write.info
+    automatic = {spec.stored for spec in (info.updated_at, info.version) if spec is not None}
+    update = write.update
+    if isinstance(update, list):
+        stages = update[:-1] if automatic else update
+        return (stages, write.array_filters, write.conditions, write.upsert)
+    trimmed: dict[str, Any] = {}
+    for operator, fields in update.items():
+        if operator == "$setOnInsert":  # what an insert needs, made anew by each call
+            continue
+        if operator == "$set":
+            fields = {key: value for key, value in fields.items() if key not in automatic}
+            if not fields:
+                continue
+        trimmed[operator] = fields
+    return (trimmed, write.array_filters, write.conditions, write.upsert)
+
+
+def _remember(write: _Prepared) -> None:
+    """Keeps a write of an instance whose outcome is unknown on the instance, so that its next write settles it."""
+    instance = write.instance
+    if instance is None:
+        return
+    info = write.info
+    token = None
+    if info.version is not None:
+        if write.kind == "update":
+            update = write.update
+            stored = info.version.stored
+            token = update[-1]["$set"][stored]["$literal"] if isinstance(update, list) else update["$set"][stored]
+        else:
+            token = write.stamps.get(info.version.name)
+    unresolved = _Unresolved(
+        write.kind,
+        write.id_value,
+        write.shard,
+        token,
+        write.expected is not _UNCHECKED,
+        bytes(write.document) if write.document is not None and write.kind != "update" else None,
+        dict(write.stamps),
+        _actions(write) if write.kind == "update" else None,
+        bool(write.conditions or write.guards),
+    )
+    object.__setattr__(instance, "_bsonic_unresolved", unresolved)
+
+
+def _forget(instance: Any) -> None:
+    """Forgets the instance's unresolved write, if it has one: a write or a read settled it."""
+    if _get(instance, "_bsonic_unresolved") is not MISSING:
+        object.__delattr__(instance, "_bsonic_unresolved")
+
+
+@contextlib.contextmanager
+def _sending(write: _Prepared, method: str) -> Generator[None]:
+    """Around the request of a write: an instance remembers a write whose outcome is unknown, or that was cancelled.
+
+    ``WriteOutcomeUnknownError`` of a write of an instance is raised again with what to do, from the
+    native one.
+    """
+    try:
+        yield
+    except WriteOutcomeUnknownError as error:
+        if write.instance is None:
+            raise
+        _remember(write)
+        raise _unknown_outcome(write, method, error) from error
+    except asyncio.CancelledError:
+        _remember(write)
+        raise
+
+
+def _unknown_outcome(write: _Prepared, method: str, error: WriteOutcomeUnknownError) -> WriteOutcomeUnknownError:
+    """The error of a write of an instance that was sent and got no answer."""
+    cause = error.__cause__
+    if isinstance(cause, NetworkError):
+        reason = "the connection failed before its answer came"
+    elif isinstance(cause, OperationTimeoutError) and cause.code is None:
+        reason = "the client's timeout expired before its answer came"
+    elif isinstance(cause, ShutdownError):
+        reason = "the client was closed before its answer came"
+    else:
+        reason = "the error that ended it does not say whether it was applied"
+    unknown = WriteOutcomeUnknownError(
+        f"{method}() of a {write.cls.__name__}: the write was sent and {reason}, so it may have been applied. The "
+        f"instance remembers it: its next write ({method}() again) reads the document to settle it first, and "
+        "refresh() reads the document and forgets it"
+    )
+    unknown.message = str(unknown)
+    unknown.operation = error.operation
+    unknown.code = error.code
+    unknown.code_name = error.code_name
+    return unknown
+
+
+def _applied(unresolved: _Unresolved, info: _Kind, data: bytes | None) -> bool | None:
+    """Whether an unresolved write was applied, given its document as stored now (``None``: none).
+
+    ``None`` when that cannot be told.
+    """
+    kind = unresolved.kind
+    if kind == "delete":
+        return data is None  # gone: deleted, by it or by another writer, as delete() says either way
+    if data is None:
+        return False  # a create was not applied; the document of any other write is gone, and the write with it
+    document = _core.decode(data)
+    if info.version is None:
+        # A create (only its document can tell): the document it sent, or another writer's.
+        assert unresolved.document is not None
+        return True if document == _core.decode(unresolved.document) else None
+    stored = document.get(info.version.stored)
+    if stored == unresolved.token:
+        return True
+    if kind == "create" or (kind == "update" and not unresolved.checked):
+        # Another version: this write, changed since by another writer, or that writer's write alone.
+        return None
+    return False  # the version read (not applied), or another writer's: the call goes on, and refuses it
 
 
 class Repository[M: _Persistence]:
@@ -632,7 +793,7 @@ class Repository[M: _Persistence]:
     async def refresh(self, instance: M, /) -> M:
         """Reads the instance's document again, in place, from the primary (so it sees its own writes).
 
-        It binds the instance to this repository.
+        It binds the instance to this repository, and forgets a write of it whose outcome was unknown.
 
         Raises:
             DocumentNotFoundError: The document is gone.
@@ -644,12 +805,14 @@ class Repository[M: _Persistence]:
             filter.update(self._shard_of(instance))
         data = await self.collection._find_one_raw(filter, read_preference="primary")
         if data is None:
+            _forget(instance)  # gone: what a write of it whose outcome was unknown did no longer matters
             raise DocumentNotFoundError(
                 f"refresh(): the {cls.__name__} document does not exist (deleted, or never stored)",
                 model=cls,
                 id=id_value,
             )
         self._refill(instance, data)
+        _forget(instance)
         if self._loads:
             _after_load(instance)
         return instance
@@ -785,7 +948,9 @@ class Repository[M: _Persistence]:
             ValidationError: A model validator refused the instance, or a value cannot be stored.
         """
         with self.client._model_span(self.model_class, "create"):
-            return await self._create(await self._prepare_create(instance, "create"))
+            if await self._settle(instance, "create") == "done":
+                return instance
+            return await self._create(await self._prepare_create(instance, "create"), "create")
 
     async def _prepare_create(self, instance: Any, method: str) -> _Prepared:
         cls = self._own(instance, method)
@@ -798,13 +963,18 @@ class Repository[M: _Persistence]:
         document = _core.encode_model(kind.schema.plan, instance, stamps or None)
         return _Prepared("create", self, cls, kind, instance, _get(instance, "id"), document=document, stamps=stamps)
 
-    async def _create(self, write: _Prepared) -> Any:
+    async def _create(self, write: _Prepared, method: str) -> Any:
         instance = write.instance
         assert write.document is not None
         try:
-            await self.collection.insert_one(typing.cast("Mapping[str, Any]", write.document))
+            with _sending(write, method):
+                await self.collection.insert_one(typing.cast("Mapping[str, Any]", write.document))
         except DuplicateKeyError as error:
-            raise await write.duplicate(error, "create") from error
+            # A create of the instance whose outcome was unknown may have been applied since.
+            if error.index_name == "_id_" and await self._settle(instance, "create") == "done":
+                return instance
+            raise await write.duplicate(error, method) from error
+        _forget(instance)
         self._written(instance, write.document, write.stamps)
         await _run_hooks(instance, write.info.schema, "after_save")
         return instance
@@ -820,15 +990,18 @@ class Repository[M: _Persistence]:
             UniqueConstraintError: Another document has the value of a unique field.
         """
         with self.client._model_span(self.model_class, "put"):
+            await self._settle(instance, "put")
             write = await self._prepare_put(instance, "put")
             assert write.filter is not None
             assert write.document is not None
             try:
-                await self.collection.replace_one(
-                    write.filter, typing.cast("Mapping[str, Any]", write.document), upsert=True
-                )
+                with _sending(write, "put"):
+                    await self.collection.replace_one(
+                        write.filter, typing.cast("Mapping[str, Any]", write.document), upsert=True
+                    )
             except DuplicateKeyError as error:
                 raise await self._duplicate(write.cls, write.id_value, error) from error
+            _forget(instance)
             self._written(instance, write.document, write.stamps)
             await _run_hooks(instance, write.info.schema, "after_save")
             return instance
@@ -875,19 +1048,25 @@ class Repository[M: _Persistence]:
             ValueError: The id, or a field declared ``immutable=True``, changed.
         """
         with self.client._model_span(self.model_class, "save"):
+            await self._settle(instance, "save")
             write = await self._prepare_save(instance, condition, "save")
             if write is None:
                 return instance
             if write.kind == "create":
-                return await self._create(write)
+                return await self._create(write, "save")
             assert write.filter is not None
             assert write.document is not None
             try:
-                result = await self.collection.update_one(write.filter, write.update)
+                with _sending(write, "save"):
+                    result = await self.collection.update_one(write.filter, write.update)
             except DuplicateKeyError as error:
                 raise await self._duplicate(write.cls, write.id_value, error) from error
             if result.matched_count == 0:
+                if await self._settle(instance, "save") is not None:
+                    # Its earlier write was applied since: save what is left.
+                    return await self.save(instance, condition=condition)
                 raise await write.refusal("save")
+            _forget(instance)
             self._written(instance, write.document, write.stamps)
             await _run_hooks(instance, write.info.schema, "after_save")
             return instance
@@ -1010,7 +1189,7 @@ class Repository[M: _Persistence]:
             return {"$and": [document, *conditions]}
         return document
 
-    def _written(self, instance: Any, document: RawDocument, stamps: dict[str, Any]) -> None:
+    def _written(self, instance: Any, document: RawDocument | bytes, stamps: dict[str, Any]) -> None:
         set_slot = object.__setattr__
         for name, value in stamps.items():
             set_slot(instance, name, value)
@@ -1020,6 +1199,133 @@ class Repository[M: _Persistence]:
         if extra is not None:
             # A pydantic model holds its datetimes as validated: now as stored, as a read returns them.
             extra.written(instance, stamps)
+
+    # ---- unresolved writes (section 6.7) ---------------------------------------------------------
+
+    async def _settle(self, instance: Any, method: str, planned: _Prepared | None = None) -> str | None:
+        """Settles the instance's unresolved write, if it has one, before (or after a refusal of) a write of it.
+
+        It reads the document by id: a version token the write set, a document as a create sent it,
+        or a document gone after a delete says that the write was applied, and the instance becomes
+        what the write left it (its ``after_*`` hooks run; an applied update keeps the fields changed
+        on the instance since, unsaved). Writes that are the same when sent again (``put()``, and
+        ``save()`` without a condition, of a model without a version) need no read, and the other
+        writes of such a model are settled only by their document being gone.
+
+        Returns:
+            ``None`` when there is none, or it was not applied (the call goes on and sends its
+            own write; the instance keeps it, since its request may still be applied), or its
+            document is gone and the model has no version; ``"applied"`` when it was applied;
+            ``"done"`` when it was this call's own write (``create()``, ``delete()``, or ``update()``
+            with the same actions, ``planned``), which is not sent again.
+
+        Raises:
+            WriteOutcomeUnknownError: Reading the document cannot tell whether the write was applied.
+            ValueError: An update that was applied changed fields that the instance has unsaved
+                changes of.
+        """
+        unresolved = _get(instance, "_bsonic_unresolved")
+        if unresolved is MISSING or unresolved is None:
+            return None
+        info = self._kind(self._own(instance, method))
+        kind = unresolved.kind
+        unversioned = info.version is None and kind in ("put", "save", "update")
+        if unversioned and (kind == "put" or (kind == "save" and not unresolved.conditional)):
+            _forget(instance)  # sent again, it writes the same values
+            return None
+        filter = self._id_filter(unresolved.id_value)
+        if unresolved.shard:
+            filter.update(unresolved.shard)
+        data = await self.collection._find_one_raw(filter, read_preference="primary")
+        if unversioned:
+            if data is None:  # gone: whatever the write did, the call goes on without it
+                _forget(instance)
+                return None
+            raise self._still_unknown(instance, unresolved, info)
+        applied = _applied(unresolved, info, data)
+        if applied is None:
+            raise self._still_unknown(instance, unresolved, info)
+        if not applied:
+            return None
+        if kind == "update":
+            assert data is not None
+            edits = self._edits_since(instance, info, data, method)
+            _forget(instance)
+            self._refill(instance, data)
+            if self._loads:
+                _after_load(instance)
+            for name, value in edits.items():  # the caller's changes since the update, still to be saved
+                object.__setattr__(instance, name, value)
+        elif kind == "delete":
+            _forget(instance)
+            object.__setattr__(instance, "_bsonic_raw", None)
+        else:
+            _forget(instance)
+            assert unresolved.document is not None
+            self._written(instance, unresolved.document, unresolved.stamps)
+        await _run_hooks(instance, info.schema, _AFTER_HOOKS[kind])
+        if kind != method:
+            return "applied"
+        if kind in ("create", "delete") or (planned is not None and unresolved.actions == _actions(planned)):
+            return "done"
+        return "applied"
+
+    def _edits_since(self, instance: Any, info: _Kind, data: bytes, method: str) -> dict[str, Any]:
+        """The fields changed on a read instance since its update whose outcome was unknown, with their values.
+
+        Settling the update, which was applied, fills the instance with the stored document
+        ``data``, and keeps these on it, unsaved.
+
+        Raises:
+            ValueError: The stored document changed one of them too, so that keeping either value
+                would lose the other.
+        """
+        raw = _get(instance, "_bsonic_raw")
+        if raw is MISSING or raw is None:
+            return {}  # not read: it takes the stored document, as an update's result
+        plan = info.schema.plan
+        fields = info.schema.fields
+        _, as_read, _, _ = self._baseline(instance, info, raw)
+        edited = [name for name in _changed_fields(_core.encode_model(plan, instance), as_read, info) if name in fields]
+        if not edited:
+            return {}
+        try:
+            stored = _core.decode_model(plan, data, keep_raw=False)
+        except DocumentDecodeError as error:
+            stored = self._upgraded(data, error)
+        if type(stored) is type(instance):  # otherwise filling the instance refuses the document
+            changed = _changed_fields(_core.encode_model(plan, stored), as_read, info)
+            both = [name for name in edited if name in changed]
+            if both:
+                raise ValueError(
+                    f"{method}() of a {type(instance).__name__}: its update() whose outcome was unknown was applied, "
+                    f"and it changed {', '.join(both)}, which the instance has unsaved changes of; refresh() the "
+                    "instance (it reads the document and forgets the update), and make the changes again"
+                )
+        return {name: value for name in edited if (value := _get(instance, name)) is not MISSING}
+
+    def _still_unknown(self, instance: Any, unresolved: _Unresolved, info: _Kind) -> WriteOutcomeUnknownError:
+        """The error of a write of an instance whose unresolved write a read cannot settle."""
+        name = type(instance).__name__
+        kind = unresolved.kind
+        if kind == "create":
+            why = (
+                "a document has the instance's id, and it is not the one create() sent (another writer's, or "
+                "changed since)"
+            )
+        elif info.version is None:
+            why = (
+                f"{name} has no version, so an update or a write with a condition cannot be told apart from "
+                "another writer's"
+            )
+        else:
+            why = "the instance was not read, so the update did not check its version"
+        error = WriteOutcomeUnknownError(
+            f"{name}: whether its {kind}() was applied is still unknown: {why}; refresh() the instance (it reads "
+            "the document and forgets the write), see what it holds, and write again"
+        )
+        error.message = str(error)
+        return error
 
     # ---- updates -------------------------------------------------------------------------------
 
@@ -1091,33 +1397,48 @@ class Repository[M: _Persistence]:
                 MongoDB 7.0 would refuse the write without the shard key.
         """
         with self.client._model_span(self.model_class, "update"):
-            write = await self._prepare_update(
-                self._plan_update(target, actions, condition, upsert, shard_key, "update")
-            )
-            instance = write.instance
+            planned = self._plan_update(target, actions, condition, upsert, shard_key, "update")
+            instance = planned.instance
+            if instance is not None and await self._settle(instance, "update", planned) == "done":
+                return instance if returning else None
+            write = await self._prepare_update(planned)
             filter = write.filter
             assert filter is not None
             if returning:
                 await self._check_shard_key(filter, "update", instance=instance is not None)
             try:
-                if returning:
-                    data = await self.collection._find_and_modify_raw(
-                        filter, update=write.update, upsert=upsert, return_after=True, array_filters=write.array_filters
-                    )
-                    written = data is not None
-                else:
-                    result = await self.collection.update_one(
-                        filter, write.update, upsert=upsert, array_filters=write.array_filters
-                    )
-                    written = result.matched_count > 0 or result.upserted_id is not None
-                    data = None
+                with _sending(write, "update"):
+                    if returning:
+                        data = await self.collection._find_and_modify_raw(
+                            filter,
+                            update=write.update,
+                            upsert=upsert,
+                            return_after=True,
+                            array_filters=write.array_filters,
+                        )
+                        written = data is not None
+                    else:
+                        result = await self.collection.update_one(
+                            filter, write.update, upsert=upsert, array_filters=write.array_filters
+                        )
+                        written = result.matched_count > 0 or result.upserted_id is not None
+                        data = None
             except DuplicateKeyError as error:
                 if upsert and error.index_name == "_id_":
                     # The document exists, and the filter's other conditions do not hold.
                     raise await write.refusal("update") from error
                 raise await self._duplicate(write.cls, write.id_value, error) from error
             if not written:
+                if instance is not None and (settled := await self._settle(instance, "update", write)) is not None:
+                    # Its earlier write was applied since: done, or this one goes on from there.
+                    if settled == "done":
+                        return instance if returning else None
+                    return await self.update(
+                        instance, *actions, condition=condition, upsert=upsert, returning=returning
+                    )
                 raise await write.refusal("update")
+            if instance is not None:
+                _forget(instance)
             if data is None:  # returning=False: the instance is left as it was
                 if instance is not None:
                     await _run_hooks(instance, write.info.schema, "after_update")
@@ -1454,18 +1775,28 @@ class Repository[M: _Persistence]:
             ValueError: MongoDB 7.0 would refuse the delete without the shard key.
         """
         with self.client._model_span(self.model_class, "delete"):
-            write = await self._prepare_delete(self._plan_delete(target, condition, shard_key, "delete"))
-            instance = write.instance
+            planned = self._plan_delete(target, condition, shard_key, "delete")
+            instance = planned.instance
+            if instance is not None and await self._settle(instance, "delete") == "done":
+                return None
+            write = await self._prepare_delete(planned)
             assert write.filter is not None
             await self._check_shard_key(write.filter, "delete", instance=instance is not None)
-            data = await self.collection._find_and_modify_raw(write.filter)
+            with _sending(write, "delete"):
+                data = await self.collection._find_and_modify_raw(write.filter)
             if data is None:
+                if instance is not None and (settled := await self._settle(instance, "delete")) is not None:
+                    # Its earlier write was applied since: done, or this one goes on from there.
+                    return None if settled == "done" else await self.delete(instance, condition=condition)
                 refusal = await write.refusal("delete")
                 if not isinstance(refusal, DocumentNotFoundError):
                     raise refusal
+                if instance is not None:
+                    _forget(instance)  # the document is gone, and what was unresolved with it
                 return None
             deleted = self._deleted(data)
             if instance is not None:
+                _forget(instance)
                 object.__setattr__(instance, "_bsonic_raw", None)
                 await _run_hooks(instance, write.info.schema, "after_delete")
             return deleted
@@ -1950,12 +2281,9 @@ def _refuse_immutable(cls: type, kind: _Kind, changes: RawDocument | None, remov
                 raise ValueError(f"{cls.__name__}.{name} is immutable: it cannot change once stored")
 
 
-def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:
-    """Refuses an update of an instance whose fields changed since it was read: its refresh would lose them."""
-    _, as_read, _, _ = repository._baseline(instance, kind, raw)  # a key read under an old name is no change
-    changes, removals = _core.diff_documents(_core.encode_model(kind.schema.plan, instance), as_read)
-    if changes is None and removals is None:
-        return
+def _changed_fields(document: RawDocument, as_read: bytes, kind: _Kind) -> list[str]:
+    """The top-level fields (by attribute name; a key that is no field by itself) that differ in ``document``."""
+    changes, removals = _core.diff_documents(document, as_read)
     by_stored = kind.schema.by_stored
     names: list[str] = []
     for changed in (changes, removals):
@@ -1967,6 +2295,15 @@ def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Reposito
             name = spec.name if spec is not None else top
             if name not in names:
                 names.append(name)
+    return names
+
+
+def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:
+    """Refuses an update of an instance whose fields changed since it was read: its refresh would lose them."""
+    _, as_read, _, _ = repository._baseline(instance, kind, raw)  # a key read under an old name is no change
+    names = _changed_fields(_core.encode_model(kind.schema.plan, instance), as_read, kind)
+    if not names:
+        return
     cls = type(instance)
     raise ValueError(
         f"update() of a {cls.__name__} with unsaved changes ({', '.join(names)}): its result replaces the "

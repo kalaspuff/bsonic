@@ -13,7 +13,7 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0001](0001-rust-core-python-api.md) | Rust core for protocol, timing and I/O; Python for models and application objects | Accepted |
 | [0002](0002-official-driver-transport.md) | The official Rust driver as the transport, behind a backend port | Accepted |
 | [0003](0003-real-mongod-without-docker.md) | Tests run against real mongod processes, downloaded and started without Docker | Accepted, amended by 0007 |
-| [0004](0004-asyncio-bridge.md) | An own asyncio bridge: results delivered through per-loop ports | Accepted |
+| [0004](0004-asyncio-bridge.md) | An own asyncio bridge: results delivered through per-loop ports | Accepted, amended by 0021 |
 | [0005](0005-bson-type-mapping.md) | Every BSON type maps to one Python type bsonic owns, without pymongo | Accepted |
 | [0006](0006-version-specific-wheels.md) | Version-specific wheels for CPython 3.12 to 3.15 and free-threaded 3.14t and 3.15t, not abi3 | Accepted |
 | [0007](0007-mongodb-versions.md) | MongoDB 7.0 and later, tested on each supported series, and the version reported up | Accepted |
@@ -30,4 +30,5 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0018](0018-no-unsafe-code.md) | No `unsafe` code in either crate: instances are built with safe PyO3 calls, since a bug must raise rather than crash | Accepted |
 | [0019](0019-in-memory-mongodb.md) | An in-memory MongoDB behind the backend port, answering what bsonic sends and refusing the rest by name | Accepted |
 | [0020](0020-pydantic-models.md) | Pydantic models built in Rust as `model_construct()` builds them when that gives what validation would, and validated by pydantic per document otherwise | Accepted |
+| [0021](0021-unknown-write-outcomes.md) | A write sent without an answer is never sent again: it raises `WriteOutcomeUnknownError`, a cancelled one finishes detached, and a model instance settles it with a read | Accepted |
 | [0022](0022-model-change-streams.md) | Model change streams decode raw events by route and entity, join split events, and move their token only past whole changes | Accepted |
