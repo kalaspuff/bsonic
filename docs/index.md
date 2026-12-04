@@ -36,4 +36,6 @@ read and write models. Indexes declared on models and batch writes of models com
 
 - [Architecture](architecture.md): layers, pipelines, invariants, extension points.
 - [Architecture decision records](adr/README.md): why things are the way they are.
+- [Parity of the query engine](parity/README.md): what the in-memory query engine answers as
+  MongoDB 7.0 and 8.0 do, and what it refuses.
 - [Examples](../examples/README.md): runnable programs, executed by the test suite.

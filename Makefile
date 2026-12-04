@@ -1,7 +1,7 @@
 # Development tasks. All Python commands run through uv, which rebuilds the native
 # extension when Rust sources change.
 
-.PHONY: help sync check lint fmt typecheck test test-rust test-topologies test-versions docs-check wheels sdist clean
+.PHONY: help sync check lint fmt typecheck test test-rust test-parity test-topologies test-versions docs-check wheels sdist clean
 
 help:  ## List targets
 	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -9,7 +9,7 @@ help:  ## List targets
 sync:  ## Install dependencies and build the extension
 	uv sync
 
-check: lint typecheck docs-check test-rust test  ## Everything CI runs
+check: lint typecheck docs-check test-rust test-parity test  ## Everything CI runs
 
 lint:  ## Format check and lint (Rust + Python + workflows)
 	cargo fmt --all -- --check
@@ -38,6 +38,11 @@ SERVER_VERSION ?=
 # The older series CI tests on standalone servers and replica sets (docs/adr/0007-mongodb-versions.md):
 # the ones scripts/mongodb.py pins, the newest left out.
 OLDER_SERVER_VERSIONS ?= 8.0 7.0
+
+test-parity:  ## Differential tests of the in-memory query engine against MongoDB 7.0 and 8.0
+	@for version in 7.0 8.0; do \
+		BSONIC_TEST_MQL_REQUIRED=1 uv run python scripts/mongodb.py run --server-version $$version -- cargo test -p bsonic-core --test mql_differential || exit 1; \
+	done
 
 test-topologies:  ## Integration and Rust driver tests on a standalone server, a replica set and a sharded cluster
 	@for topology in standalone replset sharded; do \
