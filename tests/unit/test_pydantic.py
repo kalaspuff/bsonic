@@ -506,6 +506,10 @@ def test_what_makes_a_model_validated_on_reads() -> None:
     class Extra(bsonic.PydanticModel, collection="extra"):
         model_config = ConfigDict(extra="allow")
 
+    class Derived(bsonic.PydanticModel, collection="derived"):
+        price: int
+        total: int = Field(default_factory=lambda data: data["price"] * 2)
+
     def reasons(model: type) -> tuple[str, ...]:
         schema = schema_of(model).pydantic
         assert schema is not None
@@ -516,6 +520,17 @@ def test_what_makes_a_model_validated_on_reads() -> None:
     assert reasons(Transformed) == ("name: AfterValidator", "code: StringConstraints(to_upper=True)")
     assert reasons(Private) == ("model_post_init() or private attributes",)
     assert reasons(Extra) == ('extra="allow"',)
+    assert reasons(Derived) == ("total: a default_factory that takes the validated data",)
+
+
+def test_a_default_factory_that_takes_the_validated_data_runs_on_reads() -> None:
+    class Priced(bsonic.PydanticModel, collection="priced"):
+        price: int
+        total: int = Field(default_factory=lambda data: data["price"] * 2)
+
+    # A read without the field has pydantic validate the document, which calls the factory with it.
+    assert Priced.from_document({"_id": ObjectId(), "price": 5}).total == 10
+    assert Priced.from_document({"_id": ObjectId(), "price": 5, "total": 7}).total == 7
 
 
 def test_extra_allow_keeps_undeclared_keys_in_model_extra() -> None:
