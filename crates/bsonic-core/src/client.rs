@@ -656,9 +656,10 @@ impl Client {
     /// # Errors
     ///
     /// An invalid write (an update without operators, a replacement with them) before anything is
-    /// sent, and a failure that left every write unsent. A refused write is its outcome
-    /// ([`WriteOutcome::Failed`]), and a failure after writes were sent is
-    /// [`BulkWriteOutput::error`].
+    /// sent, and a failure that left every write unsent: an error means that no write was
+    /// applied. A refused write is its outcome ([`WriteOutcome::Failed`]), and a failure after
+    /// writes were sent (the client's timeout included) is [`BulkWriteOutput::error`], with the
+    /// writes it left without an answer [`WriteOutcome::Unknown`].
     pub async fn bulk_write(
         &self,
         writes: Vec<Write>,
@@ -691,8 +692,9 @@ impl Client {
             })
             .collect::<Result<Vec<_>>>()
             .map_err(|error| error.with_operation(OPERATION))?;
+        let count = writes.len();
         let native = self.server_version().await? >= ServerVersion::new(8, 0, 0);
-        let mut output = self
+        let answered = self
             .call(Operation::BulkWrite, None, async {
                 let mut turn = self.lock_for_write(session).await?;
                 if native {
@@ -701,7 +703,18 @@ impl Client {
                     bulk::write_each(&*self.backend, writes, ordered, port(&mut turn)).await
                 }
             })
-            .await?;
+            .await;
+        // The backends fail only when no write was sent. The client's timeout may cut the call
+        // short after its requests were sent: whether those writes were applied is unknown.
+        let mut output = match answered {
+            Ok(output) => output,
+            Err(error) if error.kind == ErrorKind::Timeout => BulkWriteOutput {
+                outcomes: vec![WriteOutcome::Unknown; count],
+                write_concern_error: None,
+                error: Some(error),
+            },
+            Err(error) => return Err(error),
+        };
         for outcome in &mut output.outcomes {
             if let WriteOutcome::Failed(error) = outcome {
                 error.operation.get_or_insert(OPERATION);
@@ -1020,7 +1033,8 @@ mod tests {
     }
 
     /// A backend whose shutdown takes `takes`, or never ends (`None`), as the driver's sometimes
-    /// does; it is asked nothing else.
+    /// does; it is a MongoDB 7.0 server whose updates never get an answer, and it is asked nothing
+    /// else.
     #[derive(Debug, Default)]
     struct SlowToStop {
         takes: Option<Duration>,
@@ -1034,7 +1048,7 @@ mod tests {
         }
 
         async fn server_version(&self) -> Result<ServerVersion> {
-            unreachable!()
+            Ok(ServerVersion::new(7, 0, 0))
         }
 
         async fn start_session(&self, _: SessionOptions) -> Result<Box<dyn SessionPort>> {
@@ -1090,7 +1104,7 @@ mod tests {
             _: UpdateRequest,
             _: Option<&mut dyn SessionPort>,
         ) -> Result<UpdateOutput> {
-            unreachable!()
+            std::future::pending().await
         }
 
         async fn replace_one(
@@ -1200,6 +1214,36 @@ mod tests {
         // Closing again returns at once.
         client.shutdown().await;
         assert_eq!(started.elapsed(), SHUTDOWN_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bulk_write_cut_short_by_the_timeout_leaves_its_writes_unknown() {
+        let config = ClientConfig { timeout: Some(1.0), ..ClientConfig::default() };
+        let events = Arc::new(EventBus::new(16));
+        let client = Client::with_backend(&config, Arc::new(SlowToStop::default()) as _, events);
+        let update = |id: i32| {
+            Write::new(
+                Namespace::new("db", "c"),
+                WriteModel::Update(UpdateRequest {
+                    filter: rawdoc! { "_id": id },
+                    update: Update::Document(rawdoc! { "$set": { "x": 1 } }),
+                    many: false,
+                    upsert: false,
+                    array_filters: None,
+                    options: Default::default(),
+                }),
+            )
+        };
+        let output = client.bulk_write(vec![update(1), update(2)], false, None).await.unwrap();
+        assert_eq!(output.outcomes, [WriteOutcome::Unknown, WriteOutcome::Unknown]);
+        let error = output.error.unwrap();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert_eq!(error.operation, Some("bulk_write"));
+
+        // A closed client sends nothing: that is an error.
+        client.shutdown().await;
+        let error = client.bulk_write(vec![update(1)], false, None).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Shutdown);
     }
 
     #[tokio::test(start_paused = true)]

@@ -135,9 +135,10 @@ fn requests(writes: Vec<Write>, in_order: bool) -> Vec<Request> {
     requests
 }
 
-/// What a request's writes did, in its order: an outcome each, or the failure that left them
-/// all without an answer.
-type Answered = std::result::Result<Vec<WriteOutcome>, Error>;
+/// What a request's writes did, in its order: an outcome each, and the write concern error of
+/// writes that were applied but not acknowledged as asked; or the failure that left them all
+/// without an answer.
+type Answered = std::result::Result<(Vec<WriteOutcome>, Option<Error>), Error>;
 
 async fn run<B: Backend + ?Sized>(
     backend: &B,
@@ -149,7 +150,7 @@ async fn run<B: Backend + ?Sized>(
         Request::Inserts { namespace, documents, .. } => {
             let count = documents.len();
             match backend.insert_many(&namespace, documents, ordered, session).await {
-                Ok(()) => Ok(vec![WriteOutcome::Inserted; count]),
+                Ok(()) => Ok((vec![WriteOutcome::Inserted; count], None)),
                 Err(error) => inserts_refused(error, count, ordered),
             }
         }
@@ -170,8 +171,10 @@ async fn run<B: Backend + ?Sized>(
                 }
             };
             match answer {
-                Ok(outcome) => Ok(vec![outcome]),
-                Err(error) if refuses_the_write(&error) => Ok(vec![WriteOutcome::Failed(error)]),
+                Ok(outcome) => Ok((vec![outcome], None)),
+                // A write concern error of a single write: it was applied (if it matched), and the
+                // driver does not report what it did, so it fails with the error.
+                Err(error) if refuses_the_write(&error) => Ok((vec![WriteOutcome::Failed(error)], None)),
                 Err(error) => Err(error),
             }
         }
@@ -185,8 +188,8 @@ fn refuses_the_write(error: &Error) -> bool {
 }
 
 /// The outcomes of an `insert_many` that failed: each refused document's error, and for the
-/// others, inserted (or, in order, not sent after the first refused one). A failure of the
-/// whole request leaves them without an answer.
+/// others, inserted (or, in order, not sent after the first refused one), with the write concern
+/// error of the documents inserted. A failure of the whole request leaves them without an answer.
 fn inserts_refused(error: Error, count: usize, ordered: bool) -> Answered {
     let (write_errors, write_concern_error) = match error.into_info() {
         ErrorInfo { kind: ErrorKind::BulkWrite { write_errors, write_concern_error, .. }, .. } => {
@@ -206,15 +209,8 @@ fn inserts_refused(error: Error, count: usize, ordered: bool) -> Answered {
             outcomes[position] = WriteOutcome::Failed(refused);
         }
     }
-    if let Some(concern) = write_concern_error {
-        // Applied, but not acknowledged as asked: the inserted documents carry the error.
-        for outcome in &mut outcomes {
-            if *outcome == WriteOutcome::Inserted {
-                *outcome = WriteOutcome::Failed((*concern).clone());
-            }
-        }
-    }
-    Ok(outcomes)
+    // Inserted documents with a write concern error were applied, but not acknowledged as asked.
+    Ok((outcomes, write_concern_error.map(|concern| *concern)))
 }
 
 /// The position of a refused document in its `insert_many`.
@@ -228,7 +224,10 @@ fn position(error: &Error) -> Option<usize> {
 /// Records what a request's writes did; returns whether an ordered bulk write stops there.
 fn record(output: &mut BulkWriteOutput, positions: &[usize], answered: Answered, ordered: bool) -> bool {
     match answered {
-        Ok(outcomes) => {
+        Ok((outcomes, concern)) => {
+            if let Some(concern) = concern {
+                output.write_concern_error.get_or_insert(concern);
+            }
             let mut failed = false;
             for (&position, mut outcome) in positions.iter().zip(outcomes) {
                 if let WriteOutcome::Failed(error) = &mut outcome {
@@ -272,8 +271,9 @@ mod tests {
         ServerVersion, SessionOptions, Update, UpdateOutput, UpdateRequest,
     };
 
-    /// A backend that records its requests and answers by the `_id`s they name: `taken` ids are
-    /// duplicate keys, `lost` ids lose their answer, `unreachable` ids find no server.
+    /// A backend that records its requests and answers by the `_id`s they name: ids from 100 are
+    /// duplicate keys, from 200 lose their answer, from 300 find no server, and from 400 are
+    /// applied with a write concern error.
     #[derive(Debug, Default)]
     struct Scripted {
         requests: Mutex<Vec<String>>,
@@ -291,6 +291,7 @@ mod tests {
             100..200 => Err(Error::duplicate_key(None, Some("_id_".to_owned()), None, None)),
             200..300 => Err(Error::new(ErrorKind::Network, "the connection broke")),
             300..400 => Err(Error::new(ErrorKind::ServerSelection, "no server")),
+            400..500 => Err(Error::new(ErrorKind::WriteConcern, "waiting for replication timed out")),
             _ => Ok(()),
         }
     }
@@ -351,6 +352,7 @@ mod tests {
             let ids: Vec<i32> = documents.iter().map(id_of).collect();
             self.record(format!("insert_many {} {ids:?}", namespace.collection));
             let mut write_errors = Vec::new();
+            let mut write_concern_error = None;
             for (position, id) in ids.into_iter().enumerate() {
                 match answer(id) {
                     Ok(()) => {}
@@ -360,13 +362,14 @@ mod tests {
                             break;
                         }
                     }
+                    Err(error) if error.kind == ErrorKind::WriteConcern => write_concern_error = Some(Box::new(error)),
                     Err(error) => return Err(error),
                 }
             }
-            if write_errors.is_empty() {
+            if write_errors.is_empty() && write_concern_error.is_none() {
                 return Ok(());
             }
-            let kind = ErrorKind::BulkWrite { write_errors, write_concern_error: None, inserted: Vec::new() };
+            let kind = ErrorKind::BulkWrite { write_errors, write_concern_error, inserted: Vec::new() };
             Err(Error::new(kind, "refused"))
         }
 
@@ -585,5 +588,25 @@ mod tests {
         let output = write_each(&backend, vec![update("a", 2), delete("a", 304)], false, None).await.unwrap();
         assert_eq!(kinds(&output), ["updated 1", "not sent"]);
         assert_eq!(output.error.as_ref().map(|error| &error.kind), Some(&ErrorKind::ServerSelection));
+    }
+
+    #[tokio::test]
+    async fn writes_applied_with_a_write_concern_error_report_it() {
+        let backend = Scripted::default();
+        // Inserted documents were applied: they stay inserted, and the error is the output's.
+        let writes = vec![insert("a", 1), insert("a", 401), update("a", 2)];
+        let output = write_each(&backend, writes, true, None).await.unwrap();
+        assert_eq!(kinds(&output), ["inserted", "inserted", "updated 1"]);
+        let concern = output.write_concern_error.as_ref().map(|error| &error.kind);
+        assert_eq!(concern, Some(&ErrorKind::WriteConcern));
+
+        // The driver does not report what an update with a write concern error did: it fails with
+        // the error, and an ordered bulk write goes on, as MongoDB does.
+        let writes = vec![update("a", 402), delete("a", 1)];
+        let output = write_each(&backend, writes, true, None).await.unwrap();
+        assert_eq!(kinds(&output), ["failed write_concern", "deleted 1"]);
+        let concern = output.write_concern_error.as_ref().map(|error| &error.kind);
+        assert_eq!(concern, Some(&ErrorKind::WriteConcern));
+        assert_eq!(output.error, None);
     }
 }
