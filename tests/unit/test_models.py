@@ -172,12 +172,12 @@ def test_automatic_fields_raise_until_written() -> None:
 
 def test_class_attributes_are_typed_paths() -> None:
     assert isinstance(User.age, Path)
-    assert (User.age.model, User.age.name, User.age.stored) == (User, "age", "age")
-    assert User.id.stored == "_id"
+    assert (repr(User.age), str(User.age)) == ("User.age", "age")
+    assert str(User.id) == "_id"
     assert repr(User.email) == "User.email"
-    assert Pet.nickname.stored == "nick"
-    assert Pet.name.model is Pet
-    assert Named.name.model is Named
+    assert str(Pet.nickname) == "nick"
+    assert repr(Pet.name) == "Pet.name"
+    assert repr(Named.name) == "Named.name"
     assert User.limit == 10
     assert make_user().age == 36  # instances hold values
 
@@ -186,9 +186,9 @@ def test_a_subclass_gets_paths_of_its_own() -> None:
     class Admin(User):
         level: Attr[int] = field(default=1)
 
-    assert Admin.level.model is Admin
-    assert Admin.email.model is Admin
-    assert User.email.model is User
+    assert repr(Admin.level) == "Admin.level"
+    assert repr(Admin.email) == "Admin.email"
+    assert repr(User.email) == "User.email"
     assert type(Admin) is not type(User)
     assert issubclass(type(Admin), type(User))
     admin = Admin(email="a@b.c", name="A")
@@ -416,7 +416,7 @@ def test_one_concrete_base() -> None:
         pass
 
     assert Mixed(name="Rex").tag == ""
-    assert Mixed.tag.model is Mixed
+    assert repr(Mixed.tag) == "Mixed.tag"
 
 
 class Order(bsonic.Model, collection="orders"):

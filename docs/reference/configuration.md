@@ -29,9 +29,9 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `retry_reads` | `None` (`True`) | Retry a read once after a network error or a failover |
 | `retry_writes` | `None` (`True`) | Retry a write once after a network error or a failover, where MongoDB makes it safe (replica sets and sharded clusters) |
 | `direct_connection` | `None` | Connect to the one host given, whatever its role in a replica set |
-| `read_preference` | `None` (`"primary"`) | `"primary"`, `"primaryPreferred"`, `"secondary"`, `"secondaryPreferred"` or `"nearest"` |
-| `read_concern` | `None` (the server's) | `"local"`, `"majority"`, `"linearizable"`, `"available"` or `"snapshot"` |
-| `write_concern` | `None` (the server's) | A `WriteConcern` |
+| `read_preference` | `None` (`"primary"`) | A `ReadPreference`, or a mode's name: `"primary"`, `"primaryPreferred"`, `"secondary"`, `"secondaryPreferred"` or `"nearest"` |
+| `read_concern` | `None` (the server's: `"local"`) | `"local"`, `"majority"`, `"linearizable"`, `"available"` or `"snapshot"` |
+| `write_concern` | `None` (the server's: `"majority"` on replica sets) | A `WriteConcern` |
 | `compressors` | `None` (none) | Wire compressors to offer, in order of preference: `"snappy"`, `"zlib"` |
 | `slow_operation_threshold` | `None` (off) | Operations slower than this emit `operation.slow` |
 | `logging` | `None` | `LoggingConfig`; default: every event to the `bsonic.*` loggers at its default level |
@@ -46,6 +46,36 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `timeout` | `None` | How long the server waits for the acknowledgments; then `WriteConcernError` (the write stays applied) |
 
 `WriteConcern.majority(journal=..., timeout=...)` is `WriteConcern(w="majority", ...)`.
+
+## `ReadPreference(...)`
+
+Which members of a replica set serve reads; a sharded cluster's `mongos` passes it on to the
+shards, and a standalone server serves every read preference. Checked when it is built
+(`ValueError`, `TypeError`). `ReadPreference.primary()`, `.primary_preferred(...)`,
+`.secondary(...)`, `.secondary_preferred(...)` and `.nearest(...)` take `tags` and
+`max_staleness` as keywords; a mode's name is accepted wherever a `ReadPreference` is.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `mode` | `"primary"` | `"primary"`, `"primaryPreferred"`, `"secondary"`, `"secondaryPreferred"` or `"nearest"` |
+| `tags` | `()` | Tag sets in order of preference: members that have every tag of the first set any member matches; `{}` matches every member (`[{"region": "eu"}, {}]`); not with `"primary"` |
+| `max_staleness` | `None` (no limit) | How far behind the primary a secondary may be, at least 90 seconds; not with `"primary"` |
+
+## `Collection.with_options(...)`
+
+A database's or a collection's own settings, in place of those above it (the client's, then the
+database's); those not given stay as they are. `Database.with_options(...)`,
+`client.database(name, ...)` and `database.collection(name, ...)` take the same, and a
+collection takes its database's. Reads take `read_preference=` and `read_concern=` of their own,
+writes `write_concern=`, and aggregations all three: the narrowest one given applies. Operations
+in a transaction use the transaction's settings: a collection's give way, and a call's are
+refused (`ValueError`). See [read preference and concerns](../guides/read-preference-and-concerns.md).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `read_preference` | `None` (the level above's) | A `ReadPreference` or a mode's name: which members serve reads (`find`, `find_one`, `count_documents`, `aggregate`, change streams) |
+| `read_concern` | `None` (the level above's) | The read concern level of those reads (and of change streams) |
+| `write_concern` | `None` (the level above's) | A `WriteConcern`: inserts, updates, replaces, deletes, `$out` and `$merge`, index operations and drops |
 
 ## `LoggingConfig(...)`
 
@@ -74,7 +104,8 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 ## `Collection.find(...)`
 
 `find_one` takes the same options but `limit`, `batch_size` and `allow_disk_use`;
-`count_documents` takes `filter`, `skip`, `limit`, `max_time`, `hint`, `collation` and `comment`.
+`count_documents` takes `filter`, `skip`, `limit`, `max_time`, `hint`, `collation`, `comment`,
+`session`, `read_preference` and `read_concern`.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
@@ -90,6 +121,8 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `collation` | `None` | Language-aware string comparison for the filter and the sort |
 | `comment` | `None` | Shown with the query in the server's logs and profiler |
 | `session` | `None` | A `Session` to run the query in (its batches too); see [transactions and sessions](../guides/transactions-and-sessions.md) |
+| `read_preference` | `None` (the collection's) | Which members serve this read; refused in a transaction |
+| `read_concern` | `None` (the collection's) | The read concern level of this read; refused in a transaction |
 
 ## `Collection.aggregate(...)`
 
@@ -104,10 +137,14 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `collation` | `None` | Language-aware string comparison |
 | `comment` | `None` | Shown with the operation in the server's logs and profiler |
 | `session` | `None` | A `Session` to run the pipeline in (its batches too) |
+| `read_preference` | `None` (the collection's) | Which members serve the pipeline (one with `$out` or `$merge` may read from a secondary; it writes on the primary) |
+| `read_concern` | `None` (the collection's) | The read concern level of the pipeline's reads |
+| `write_concern` | `None` (the collection's) | How the writes of `$out` and `$merge` are acknowledged |
 
 Every operation on documents takes `session=` (inserts, updates, replaces, deletes, `find_one`,
 `count_documents`, the raw batch cursors) and so does `Database.command`; index operations and
-drops do not.
+drops do not. Inserts, updates, replaces and deletes take `write_concern=`, a `WriteConcern`
+(default: the collection's; refused in a transaction).
 
 ## `Client.start_session(...)`
 

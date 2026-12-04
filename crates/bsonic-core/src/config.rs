@@ -5,6 +5,7 @@
 //! defines (hosts, SRV, TLS, authentication, the replica set, read and write concerns, ...);
 //! the other fields override what it says when they are given.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -20,6 +21,9 @@ pub const READ_PREFERENCES: [&str; 5] = ["primary", "primaryPreferred", "seconda
 
 /// The read concern levels, as MongoDB names them.
 pub const READ_CONCERNS: [&str; 5] = ["local", "majority", "linearizable", "available", "snapshot"];
+
+/// The shortest `max_staleness` MongoDB accepts, in seconds.
+pub const MIN_MAX_STALENESS: f64 = 90.0;
 
 /// The wire compressors this build supports.
 pub const COMPRESSORS: [&str; 2] = ["snappy", "zlib"];
@@ -44,6 +48,113 @@ pub struct WriteConcernConfig {
     pub journal: Option<bool>,
     /// How long the server waits for the acknowledgments, in seconds.
     pub timeout: Option<f64>,
+}
+
+/// A read preference: which members of a replica set serve reads.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ReadPreferenceConfig {
+    /// The mode (one of [`READ_PREFERENCES`]).
+    pub mode: String,
+    /// Tag sets, in order of preference: a member matches a set when it has each of the set's
+    /// tags, and `{}` matches every member. Not with `"primary"`.
+    #[serde(default)]
+    pub tags: Vec<BTreeMap<String, String>>,
+    /// How far behind the primary a secondary may be, in seconds (at least
+    /// [`MIN_MAX_STALENESS`]). Not with `"primary"`.
+    #[serde(default)]
+    pub max_staleness: Option<f64>,
+}
+
+impl ReadPreferenceConfig {
+    /// A read preference of `mode`, without tags or a staleness limit.
+    pub fn mode(mode: impl Into<String>) -> Self {
+        Self { mode: mode.into(), tags: Vec::new(), max_staleness: None }
+    }
+
+    /// What is wrong with it, if anything.
+    fn check(&self) -> std::result::Result<(), String> {
+        if !READ_PREFERENCES.contains(&self.mode.as_str()) {
+            return Err(format!(
+                "the read preference mode must be one of {}, got {:?}",
+                READ_PREFERENCES.join(", "),
+                self.mode
+            ));
+        }
+        if self.mode == "primary" && (!self.tags.is_empty() || self.max_staleness.is_some()) {
+            return Err("read preference \"primary\" takes no tags and no max_staleness: they choose among \
+                        secondaries"
+                .to_owned());
+        }
+        match self.max_staleness {
+            Some(seconds) if !(seconds.is_finite() && seconds >= MIN_MAX_STALENESS) => Err(format!(
+                "max_staleness must be at least {MIN_MAX_STALENESS} seconds (MongoDB's minimum), got {seconds}"
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What is wrong with a read concern level, if anything.
+fn check_read_concern(level: &str) -> std::result::Result<(), String> {
+    if READ_CONCERNS.contains(&level) {
+        return Ok(());
+    }
+    Err(format!("read_concern must be one of {}, got {level:?}", READ_CONCERNS.join(", ")))
+}
+
+impl WriteConcernConfig {
+    /// What is wrong with it, if anything.
+    fn check(&self) -> std::result::Result<(), String> {
+        if self.w == Some(Acknowledgment::Nodes(0)) {
+            return Err("write_concern w=0 (unacknowledged writes) is not supported: bsonic reports the outcome of \
+                        every write"
+                .to_owned());
+        }
+        if matches!(&self.w, Some(Acknowledgment::Name(name)) if name.is_empty()) {
+            return Err("write_concern w must be a number of members, \"majority\" or a tag set name".to_owned());
+        }
+        match self.timeout {
+            Some(value) if !(value.is_finite() && value > 0.0) => {
+                Err(format!("write_concern timeout must be a positive number of seconds, got {value}"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The read preference, read concern and write concern of a database, a collection or a call:
+/// each one given replaces the client's.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Concerns {
+    /// Which members serve reads.
+    pub read_preference: Option<ReadPreferenceConfig>,
+    /// The read concern level (one of [`READ_CONCERNS`]).
+    pub read_concern: Option<String>,
+    /// How writes are acknowledged.
+    pub write_concern: Option<WriteConcernConfig>,
+}
+
+impl Concerns {
+    /// Whether none is given.
+    pub fn is_empty(&self) -> bool {
+        self.read_preference.is_none() && self.read_concern.is_none() && self.write_concern.is_none()
+    }
+
+    /// Checks each one given ([`ErrorKind::InvalidArgument`](crate::error::ErrorKind)).
+    pub fn validate(&self) -> Result<()> {
+        if let Some(preference) = &self.read_preference {
+            preference.check().map_err(Error::invalid_argument)?;
+        }
+        if let Some(level) = &self.read_concern {
+            check_read_concern(level).map_err(Error::invalid_argument)?;
+        }
+        if let Some(concern) = &self.write_concern {
+            concern.check().map_err(Error::invalid_argument)?;
+        }
+        Ok(())
+    }
 }
 
 /// Client settings.
@@ -78,8 +189,8 @@ pub struct ClientConfig {
     pub retry_writes: Option<bool>,
     /// Connect to the one host given, whatever the topology.
     pub direct_connection: Option<bool>,
-    /// The read preference mode (one of [`READ_PREFERENCES`]).
-    pub read_preference: Option<String>,
+    /// Which members serve reads.
+    pub read_preference: Option<ReadPreferenceConfig>,
     /// The read concern level (one of [`READ_CONCERNS`]).
     pub read_concern: Option<String>,
     /// The write concern.
@@ -253,34 +364,14 @@ impl ClientConfig {
         {
             return Err(Error::config(format!("min_pool_size ({min}) must not be larger than max_pool_size ({max})")));
         }
-        if let Some(mode) = &self.read_preference
-            && !READ_PREFERENCES.contains(&mode.as_str())
-        {
-            return Err(Error::config(format!(
-                "read_preference must be one of {}, got {mode:?}",
-                READ_PREFERENCES.join(", ")
-            )));
+        if let Some(preference) = &self.read_preference {
+            preference.check().map_err(Error::config)?;
         }
-        if let Some(level) = &self.read_concern
-            && !READ_CONCERNS.contains(&level.as_str())
-        {
-            return Err(Error::config(format!(
-                "read_concern must be one of {}, got {level:?}",
-                READ_CONCERNS.join(", ")
-            )));
+        if let Some(level) = &self.read_concern {
+            check_read_concern(level).map_err(Error::config)?;
         }
         if let Some(concern) = &self.write_concern {
-            if concern.w == Some(Acknowledgment::Nodes(0)) {
-                return Err(Error::config(
-                    "write_concern w=0 (unacknowledged writes) is not supported: bsonic reports the outcome of every write",
-                ));
-            }
-            if matches!(&concern.w, Some(Acknowledgment::Name(name)) if name.is_empty()) {
-                return Err(Error::config(
-                    "write_concern w must be a number of members, \"majority\" or a tag set name",
-                ));
-            }
-            positive("write_concern timeout", concern.timeout)?;
+            concern.check().map_err(Error::config)?;
         }
         for compressor in self.compressors.iter().flatten() {
             if !COMPRESSORS.contains(&compressor.as_str()) {
@@ -333,8 +424,11 @@ mod tests {
                 .contains("min_pool_size (5)")
         );
         assert!(
-            refused(ClientConfig { read_preference: Some("secondaries".into()), ..Default::default() })
-                .contains("primaryPreferred")
+            refused(ClientConfig {
+                read_preference: Some(ReadPreferenceConfig::mode("secondaries")),
+                ..Default::default()
+            })
+            .contains("primaryPreferred")
         );
         assert!(
             refused(ClientConfig { read_concern: Some("strong".into()), ..Default::default() }).contains("majority")
@@ -347,6 +441,34 @@ mod tests {
         assert!(refused(ClientConfig { password: Some("x".into()), ..Default::default() }).contains("username"));
         assert!(refused(ClientConfig { event_capacity: 0, ..Default::default() }).contains("event_capacity"));
         assert!(refused(ClientConfig { max_pool_size: Some(0), ..Default::default() }).contains("at least 1"));
+    }
+
+    #[test]
+    fn read_preferences_and_concerns_are_checked() {
+        let refused = |concerns: Concerns| {
+            let error = concerns.validate().unwrap_err();
+            assert_eq!(error.kind, crate::error::ErrorKind::InvalidArgument);
+            error.into_info().message
+        };
+        let preference = |mode: &str, tags: Vec<BTreeMap<String, String>>, max_staleness: Option<f64>| Concerns {
+            read_preference: Some(ReadPreferenceConfig { mode: mode.into(), tags, max_staleness }),
+            ..Concerns::default()
+        };
+        let east = BTreeMap::from([("region".to_owned(), "east".to_owned())]);
+        assert_eq!(preference("secondary", vec![east.clone(), BTreeMap::new()], Some(90.0)).validate(), Ok(()));
+        assert_eq!(preference("nearest", Vec::new(), None).validate(), Ok(()));
+        assert!(refused(preference("primary", vec![east], None)).contains("takes no tags"));
+        assert!(refused(preference("primary", Vec::new(), Some(120.0))).contains("takes no tags and no max_staleness"));
+        assert!(refused(preference("secondary", Vec::new(), Some(89.0))).contains("at least 90"));
+        assert!(refused(preference("secondary", Vec::new(), Some(f64::NAN))).contains("at least 90"));
+        assert!(refused(preference("Secondary", Vec::new(), None)).contains("secondaryPreferred"));
+        assert!(refused(Concerns { read_concern: Some("strong".into()), ..Concerns::default() }).contains("majority"));
+        let unacknowledged = WriteConcernConfig { w: Some(Acknowledgment::Nodes(0)), ..Default::default() };
+        assert!(refused(Concerns { write_concern: Some(unacknowledged), ..Concerns::default() }).contains("w=0"));
+        let no_time = WriteConcernConfig { timeout: Some(0.0), ..Default::default() };
+        assert!(refused(Concerns { write_concern: Some(no_time), ..Concerns::default() }).contains("timeout"));
+        assert!(Concerns::default().is_empty());
+        assert_eq!(Concerns::default().validate(), Ok(()));
     }
 
     #[test]

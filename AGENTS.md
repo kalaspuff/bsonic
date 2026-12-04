@@ -41,6 +41,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Rust tests | `cargo test --workspace` (the driver tests in `crates/bsonic-core/tests/driver.rs` skip without `BSONIC_TEST_URI`; `make test-rust` runs them on a standalone mongod) |
 | Tests against a replica set or a sharded cluster | `python scripts/mongodb.py run --topology replset -- uv run pytest tests/integration -n 4` (`standalone`, `replset`, `sharded`; also `-- cargo test -p bsonic-core --test driver`; `make test-topologies` runs both on all three) |
 | Tests against an older MongoDB (7.0 and later are supported) | `python scripts/mongodb.py run --server-version 7.0 --topology replset -- uv run pytest tests/integration -n 4` (`make test-versions` runs standalone and replica set on every older series, as CI does; `make test-topologies SERVER_VERSION=7.0` every topology on one) |
+| Query engine against MongoDB 7.0 and 8.0 | `make test-parity` (or `python scripts/mongodb.py run --server-version 8.0 -- cargo test -p bsonic-core --test mql_differential`; [docs/parity](docs/parity/README.md)) |
 | A deployment to try things on | `python scripts/mongodb.py serve --topology replset` (prints its URI; Ctrl-C stops it) |
 | Regenerate the reference docs derived from code | `uv run python scripts/generate_reference.py` |
 | Lint/format Python | `uv run ruff check --fix python tests examples scripts && uv run ruff format python tests examples scripts` |
@@ -92,6 +93,13 @@ combinations that make no sense when the class is created), the plan if Rust nee
 `tests/unit/test_models.py`, the typing suite (`tests/typecheck/check_models.py`) and the table
 in `docs/guides/modeling.md`.
 
+**New condition or update action** (a method of `Path`): the method in
+`python/bsonic/expressions.py` (check values with the path's field, and refuse misuse when the
+condition or action is built, never when it is sent), its compiled form and refusals in
+`tests/unit/test_expressions.py`, what it matches or changes on a real server in
+`tests/integration/test_expressions.py`, the typing suite (`tests/typecheck/check_expressions.py`)
+and the tables in `docs/guides/queries.md` and `docs/design/api.md`.
+
 **New field type**: a `Kind` in `crates/bsonic-py/src/plan.rs` (`Kind::parse`, `describe`,
 `bson_types`), its decoding in `decoder.rs` (exact: refuse what does not convert losslessly)
 and encoding in `encoder.rs` (`expected`, `typed`), its `TypeSpec` and check in
@@ -135,6 +143,9 @@ round trips and refusals in `tests/unit/test_model_types.py`, and the tables in
 * Errors such as `ShutdownInProgress` (91) make the driver mark the server unknown, and the next
   operation waits for a heartbeat (seconds): prefer codes that are not state changes in fail
   points.
+* The query engine (`crates/bsonic-core/src/mql`) changes with differential cases
+  (`tests/mql_differential`), each named for the rule it shows, that pass against 7.0 and 8.0;
+  write the logs in `docs/parity` again when the cases change.
 * Examples are tests: if you change the API, update `examples/`.
 * Never pipe test output through `head`/`tail` without `set -o pipefail`.
 

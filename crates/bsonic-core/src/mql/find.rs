@@ -1,0 +1,235 @@
+//! The `find` command over a collection's documents: a filter, a sort, a skip, a limit and a
+//! projection, checked in the order the server checks them and run the way it runs them.
+//!
+//! The server refuses a find that nests too deep first ([`depth`](super::depth)), then checks
+//! `$natural` in the sort, then parses the filter, the projection and the sort, and then folds
+//! the constant parts of the projection's expressions, so that a find with several mistakes
+//! reports the same one. Sorting and projecting can still fail while the find runs (two sort
+//! fields that both go through arrays, an expression on a value of the wrong type), and the
+//! server reports such errors inside an "Executor error". A find on `_id` equality alone,
+//! without a skip and with the collection's collation, reads the document by its `_id` and
+//! sorts nothing (the server's `IDHACK` plan), so its sort never fails.
+
+use bson::Document;
+
+use super::collation::Collator;
+use super::compare::compare;
+use super::depth;
+use super::error::{Error, Result};
+use super::expression::Context;
+use super::filter::Filter;
+use super::order::{SortSource, SortSpec};
+use super::projection::{Policy, Projection};
+use super::value::{Doc, Value};
+use super::{Options, Version};
+
+/// What a `find` asks for, as the command spells it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FindSpec<'a> {
+    /// The filter; none matches every document.
+    pub filter: Option<Doc<'a>>,
+    /// The sort: `{a: 1, b: -1}`, or `{$natural: 1}` (`-1`) for the collection's order (reversed).
+    pub sort: Option<Doc<'a>>,
+    /// The projection.
+    pub projection: Option<Doc<'a>>,
+    /// How many matching documents to skip.
+    pub skip: Option<u64>,
+    /// How many documents to return at most; 0 is no limit.
+    pub limit: Option<u64>,
+}
+
+/// A parsed `find`.
+#[derive(Clone, Debug)]
+pub struct Find {
+    filter: Filter,
+    projection: Option<Projection>,
+    order: Order,
+    skip: u64,
+    limit: Option<u64>,
+    /// The filter is `_id` equality alone and nothing stops the server from reading the
+    /// document by `_id` (`isIdHackEligibleQuery`).
+    id_lookup: bool,
+    version: Version,
+}
+
+/// The order a find returns documents in.
+#[derive(Clone, Debug)]
+enum Order {
+    /// The collection's order (`{$natural: 1}`, or no sort), or its reverse.
+    Natural { forward: bool },
+    /// A sort.
+    Sort(SortSpec),
+}
+
+impl Find {
+    /// Parses a find, with the server's errors in the server's order.
+    pub fn parse(spec: FindSpec<'_>, options: &Options) -> Result<Find> {
+        // What nests too deep is refused before anything is read.
+        for (field, document) in [("filter", spec.filter), ("sort", spec.sort), ("projection", spec.projection)] {
+            if let Some(document) = document {
+                depth::check(document, field)?;
+            }
+        }
+        let natural = match spec.sort {
+            Some(sort) => natural_direction(sort)?,
+            None => None,
+        };
+        let empty = Document::new();
+        let filter_document = spec.filter.unwrap_or(Doc::Owned(&empty));
+        let filter = Filter::parse_checked(filter_document, options)?;
+        let mut projection = match spec.projection {
+            Some(projection) if !projection.is_empty() => Some(Projection::parse(projection, Policy::Find, options)?),
+            _ => None,
+        };
+        let order = match (natural, spec.sort) {
+            (Some(forward), _) => Order::Natural { forward },
+            (None, Some(sort)) if !sort.is_empty() => Order::Sort(SortSpec::parse(sort, SortSource::Find, options)?),
+            (None, _) => Order::Natural { forward: true },
+        };
+        // The server optimizes the projection as it makes the canonical query, after the sort.
+        if let Some(projection) = &mut projection {
+            projection.optimize()?;
+        }
+        let id_lookup = natural.is_none()
+            && spec.skip.unwrap_or(0) == 0
+            && options.collator.is_simple()
+            && is_simple_id_query(filter_document, options.version);
+        Ok(Find {
+            filter,
+            projection,
+            order,
+            skip: spec.skip.unwrap_or(0),
+            limit: spec.limit.filter(|limit| *limit > 0),
+            id_lookup,
+            version: options.version,
+        })
+    }
+
+    /// The filter.
+    pub fn filter(&self) -> &Filter {
+        &self.filter
+    }
+
+    /// The projection, if the find has one (an empty projection is none).
+    pub fn projection(&self) -> Option<&Projection> {
+        self.projection.as_ref()
+    }
+
+    /// What the find returns of a document it found: the document, projected. `namespace`
+    /// (`database.collection`) goes into the messages of errors.
+    pub fn project(&self, document: Doc<'_>, context: &Context, namespace: &str) -> Result<Document> {
+        match &self.projection {
+            None => Ok(document.to_document()),
+            Some(projection) => {
+                projection.apply_find(document, context).map_err(|error| executor_error(error, namespace, self.version))
+            }
+        }
+    }
+
+    /// Whether the find reads one document by its `_id` (the filter is `_id` equality alone):
+    /// the server sorts nothing then.
+    pub fn is_id_lookup(&self) -> bool {
+        self.id_lookup
+    }
+
+    /// Runs the find over a collection's documents, given in the collection's order. Returns
+    /// the positions of the documents found, in the order the find returns them. `namespace`
+    /// (`database.collection`) goes into the messages of errors.
+    pub fn select(&self, documents: &[Doc<'_>], namespace: &str) -> Result<Vec<usize>> {
+        let skip = usize::try_from(self.skip).unwrap_or(usize::MAX);
+        let limit = self.limit.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        let found: Vec<usize> = match &self.order {
+            Order::Natural { forward: false } => self.matching(documents, (0..documents.len()).rev())?,
+            Order::Natural { forward: true } => self.matching(documents, 0..documents.len())?,
+            Order::Sort(_) if self.id_lookup => self.matching(documents, 0..documents.len())?,
+            Order::Sort(sort) => {
+                let matched = self.matching(documents, 0..documents.len())?;
+                // The sort keeps the documents the find skips too.
+                let keep = limit.map(|limit| limit.saturating_add(skip));
+                let order = sort
+                    .order(&matched, keep, |index| documents[*index])
+                    .map_err(|error| executor_error(error, namespace, self.version))?;
+                order.into_iter().map(|position| matched[position]).collect()
+            }
+        };
+        Ok(found.into_iter().skip(skip).take(limit.unwrap_or(usize::MAX)).collect())
+    }
+
+    /// The positions of the documents the filter matches, in the order given.
+    fn matching(&self, documents: &[Doc<'_>], positions: impl Iterator<Item = usize>) -> Result<Vec<usize>> {
+        let mut found = Vec::new();
+        for position in positions {
+            if self.filter.matches(documents[position])? {
+                found.push(position);
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// The direction of a `{$natural: 1}` or `{$natural: -1}` sort; anything else with `$natural`
+/// is refused (`hasInvalidNaturalParam`).
+fn natural_direction(sort: Doc<'_>) -> Result<Option<bool>> {
+    let Some(direction) = sort.get("$natural") else {
+        return Ok(None);
+    };
+    let simple = Collator::simple();
+    if direction.is_number() && sort.len() == 1 {
+        if compare(direction, Value::Int32(1), &simple).is_eq() {
+            return Ok(Some(true));
+        }
+        if compare(direction, Value::Int32(-1), &simple).is_eq() {
+            return Ok(Some(false));
+        }
+    }
+    Err(Error::bad_value("$natural sort cannot be set to a value other than -1 or 1."))
+}
+
+/// Whether a filter is `_id` equality alone (`CanonicalQuery::isSimpleIdQuery`): `{_id: 5}`,
+/// `{_id: {a: 1}}`, but not `{_id: {$eq: 5}}` or `{_id: null}`.
+fn is_simple_id_query(filter: Doc<'_>, version: Version) -> bool {
+    let mut has_id = false;
+    for (name, value) in filter.iter() {
+        if name != "_id" || (has_id && version >= Version::V8_0) {
+            return false;
+        }
+        has_id = true;
+        let exact = match value {
+            Value::Document(document) => document.first().is_none_or(|(name, _)| !name.starts_with('$')),
+            // `Indexability::isExactBoundsGenerating`.
+            Value::Int64(_)
+            | Value::Double(_)
+            | Value::Int32(_)
+            | Value::Decimal128(_)
+            | Value::String(_)
+            | Value::Boolean(_)
+            | Value::DateTime(_)
+            | Value::Timestamp(_)
+            | Value::ObjectId(_)
+            | Value::Binary(..)
+            | Value::JavaScriptCode(_)
+            | Value::JavaScriptCodeWithScope(..)
+            | Value::MinKey
+            | Value::MaxKey => true,
+            _ => false,
+        };
+        if !exact {
+            return false;
+        }
+    }
+    has_id
+}
+
+/// The error the server gives when a find fails while it runs, around the cause.
+pub fn executor_error(error: Error, namespace: &str, version: Version) -> Error {
+    match error {
+        Error::Server { code, message } => {
+            let message = match version {
+                Version::V7_0 => format!("Executor error during find command :: caused by :: {message}"),
+                Version::V8_0 => format!("Executor error during find command: {namespace} :: caused by :: {message}"),
+            };
+            Error::Server { code, message }
+        }
+        other => other,
+    }
+}

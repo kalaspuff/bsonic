@@ -19,7 +19,7 @@ use bsonic_core::bson::{RawDocumentBuf, Timestamp};
 use bsonic_core::config::WriteConcernConfig;
 use bsonic_core::events::EventKind;
 use bsonic_core::metrics::LATENCY_BUCKETS_MS;
-use bsonic_core::{Client, ClientConfig, Namespace, Session};
+use bsonic_core::{Client, ClientConfig, Concerns, Namespace, Session};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
@@ -400,6 +400,17 @@ impl PyCoreClient {
                 Err(error) => Deferred::new(move |py| Err(error_in(py, error))),
             }
         })
+    }
+
+    /// This client for operations with other concerns: `{"read_preference": ..., "read_concern":
+    /// ..., "write_concern": ...}` as `bsonic.client` builds it, each one given replacing the
+    /// client's. It shares the connections, sessions, events and metrics; close the client
+    /// itself, not this one. Checked before anything is sent (`ValidationError`).
+    fn with_concerns(&self, py: Python<'_>, concerns: &Bound<'_, PyAny>) -> PyResult<PyCoreClient> {
+        let concerns: Concerns = depythonize(concerns)
+            .map_err(|error| ValidationError::new_err(format!("invalid read preference or concerns: {error}")))?;
+        let client = self.client()?.with_concerns(&concerns).map_err(|error| error_in(py, error))?;
+        Ok(PyCoreClient { client, pid: self.pid })
     }
 
     /// `"mongodb"`.

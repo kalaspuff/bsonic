@@ -49,7 +49,7 @@ use pyo3::types::{
     PyInt, PyList, PyMemoryView, PySet, PyString, PyTimeAccess, PyTuple, PyType, PyTzInfoAccess,
 };
 
-use crate::encoder::{PyRawDocument, check_key};
+use crate::encoder::{PyEncodedValue, PyRawDocument, check_key};
 use crate::errors::{InvalidDocumentError, InvalidResponseError};
 use crate::types::PyObjectId;
 
@@ -582,6 +582,10 @@ impl<'py> Encoder<'py> {
         if let Ok(raw) = value.cast::<PyRawDocument>() {
             self.buffer.extend_from_slice(raw.get().as_bytes());
             return Ok(0x03);
+        }
+        if let Ok(encoded) = value.cast::<PyEncodedValue>() {
+            self.buffer.extend_from_slice(encoded.get().as_bytes());
+            return Ok(encoded.get().tag());
         }
         if let Some(plan) = crate::encoder::plan_of(value).map_err(python)? {
             self.instance(&plan, value, depth + 1, None)?;
