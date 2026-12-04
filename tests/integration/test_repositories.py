@@ -263,7 +263,6 @@ async def test_upgraded_documents_are_read_and_saved_upgraded(models: bsonic.Cli
     assert await repository.collection.count_documents({"_id": gone}) == 0
 
 
-
 class Frozen(bsonic.Model, collection="frozen"):
     code: Attr[str] = field(immutable=True, read_names=("legacy_code",))
     level: Attr[int] = field(immutable=True)
@@ -300,8 +299,9 @@ async def test_immutable_fields_moved_or_upgraded_are_unchanged(models: bsonic.C
     assert (await stored(models, Frozen, upgraded))["level"] == 2
     changed = await frozen.get_or_raise(moved)
     changed.code = "C"
-    with pytest.raises(ValueError, match="Frozen.code is immutable"):
+    with pytest.raises(ValueError, match=r"Frozen\.code is immutable"):
         await changed.save()
+
 
 # ---- put ---------------------------------------------------------------------------------------
 
@@ -438,6 +438,20 @@ async def test_raw_pipelines_update_and_set_the_automatic_fields(models: bsonic.
     assert ada.version != version
 
 
+async def test_upserts_take_whole_fields_from_the_filter(models: bsonic.Client) -> None:
+    users = models.model(User)
+    required = (User.email.set_on_insert("t@example.com"), User.name.set_on_insert("T"))
+    tagged = await users.find_one_and_update(User.tags == ["a"], *required, upsert=True)
+    assert tagged is not None
+    assert tagged.tags == ["a"]
+    vip = await users.find_one_and_update(
+        User.tags.contains("vip"), User.tags.set(["vip", "x"]), *required, upsert=True
+    )
+    assert vip is not None
+    assert vip.tags == ["vip", "x"]
+    assert (await stored(models, User, vip.id))["tags"] == ["vip", "x"]
+
+
 # ---- delete --------------------------------------------------------------------------------------
 
 
@@ -543,6 +557,8 @@ async def test_hooks_run_around_writes_and_after_reads(models: bsonic.Client) ->
     assert [found.events for found in await hooked.find().all()] == [["after_load"]]
     await read.update(Hooked.name.set("b"))
     assert read.events == ["after_load", "after_update"]  # the stored result refilled it
+    await hooked.update(read, Hooked.name.set("c"), returning=False)  # the instance is not refreshed
+    assert read.events == ["after_load", "after_update", "before_update", "after_update"]
     deleted = await read.delete()
     assert deleted is not None
     assert deleted.events == ["after_load"]
