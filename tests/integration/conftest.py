@@ -34,7 +34,15 @@ def mongodb_uri() -> Iterator[str]:
     if not mongodb.supported():
         pytest.skip("no MongoDB download for this platform: set BSONIC_TEST_URI")
     with mongodb.deployment("standalone") as running:  # a run the main process did not start one for
+        os.environ["BSONIC_TEST_SERVER_VERSION"] = running.version
         yield running.uri
+
+
+@pytest.fixture(scope="session")
+def deployment_version(mongodb_uri: str) -> str | None:
+    """The version ``scripts/mongodb.py`` says the test deployment runs (``"8.0.38"``), or ``None``
+    for a deployment it did not start."""
+    return os.environ.get("BSONIC_TEST_SERVER_VERSION") or None
 
 
 @pytest.fixture(scope="session")

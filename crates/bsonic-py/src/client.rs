@@ -326,6 +326,16 @@ impl PyCoreClient {
         self.run(py, async move { finish(client.ping().await, |py, ()| Ok(py.None())) })
     }
 
+    /// The deployment's version, `(major, minor, patch)` (awaitable; the core asks once per client).
+    fn server_version<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client()?;
+        self.run(py, async move {
+            finish(client.server_version().await, |py, version| {
+                (version.major, version.minor, version.patch).into_py_any(py)
+            })
+        })
+    }
+
     fn command<'py>(
         &self,
         py: Python<'py>,

@@ -1,17 +1,47 @@
-"""What writes return, and the client's metrics."""
+"""What operations return: the outcomes of writes, the server's version and the client's metrics."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple, override
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from bsonic import _core
 
-__all__ = ["DeleteResult", "InsertManyResult", "InsertOneResult", "MetricsSnapshot", "OperationMetrics", "UpdateResult"]
+__all__ = [
+    "DeleteResult",
+    "InsertManyResult",
+    "InsertOneResult",
+    "MetricsSnapshot",
+    "OperationMetrics",
+    "ServerVersion",
+    "UpdateResult",
+]
+
+
+class ServerVersion(NamedTuple):
+    """The version of a MongoDB server, from :meth:`~bsonic.Client.server_version`.
+
+    A tuple, so it compares with tuples: ``version >= (8, 0)`` holds from 8.0.0 on, and
+    ``version < (7, 1)`` for every 7.0 release. ``str(version)`` is ``"8.0.4"``. A pre-release
+    suffix (``-rc1``) is left out.
+
+    Attributes:
+        major: 8 in 8.0.4.
+        minor: 0 in 8.0.4.
+        patch: 4 in 8.0.4.
+    """
+
+    major: int
+    minor: int
+    patch: int
+
+    @override
+    def __str__(self) -> str:
+        return f"{self.major}.{self.minor}.{self.patch}"
 
 
 @dataclass(frozen=True, slots=True)

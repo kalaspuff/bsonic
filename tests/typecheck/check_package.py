@@ -28,6 +28,11 @@ async def client_api(client: Client) -> None:
     async with client as entered:
         assert_type(entered, Client)
     await client.ping(1)  # type: ignore[call-arg]
+    server = await client.server_version()
+    assert_type(server, bsonic.ServerVersion)
+    assert_type(server.major, int)
+    assert_type(server >= (8, 0), bool)
+    server.major = 9  # type: ignore[misc]
 
 
 def settings() -> None:

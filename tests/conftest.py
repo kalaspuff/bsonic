@@ -4,10 +4,11 @@
 asyncio's.
 
 The integration and end-to-end tests run against ``BSONIC_TEST_URI`` when it is set
-(``python scripts/mongodb.py run --topology replset -- uv run pytest`` sets it, and
-``BSONIC_TEST_TOPOLOGY``). Otherwise a test run that includes them starts a standalone mongod
-with ``scripts/mongodb.py`` (downloaded once into ``~/.cache/bsonic/mongodb``), shared by the
-xdist workers, and stops it at the end.
+(``python scripts/mongodb.py run --topology replset -- uv run pytest`` sets it, with
+``BSONIC_TEST_TOPOLOGY`` and ``BSONIC_TEST_SERVER_VERSION``). Otherwise a test run that includes
+them starts a standalone mongod with ``scripts/mongodb.py`` (downloaded once into
+``~/.cache/bsonic/mongodb``), shared by the xdist workers, and stops it at the end: the newest
+pinned MongoDB release, or the series ``BSONIC_MONGODB_VERSION`` names (``7.0``).
 """
 
 from __future__ import annotations
@@ -47,15 +48,19 @@ def _start_mongodb(config: pytest.Config) -> None:
     """Starts a standalone mongod for the whole run (in the main process, before xdist's workers)."""
     import mongodb  # scripts/mongodb.py, on the pytest pythonpath
 
-    if not mongodb.supported():
+    try:
+        release = mongodb.release()
+    except mongodb.MongoDBError as error:  # BSONIC_MONGODB_VERSION names a version that is not pinned
+        raise pytest.UsageError(f"BSONIC_MONGODB_VERSION: {error}") from None
+    if not mongodb.supported(release):
         os.environ["BSONIC_TEST_MONGODB_SKIP"] = (
-            f"no MongoDB download for {'/'.join(part for part in mongodb.target() if part)}: "
+            f"no MongoDB {release} download for {'/'.join(part for part in mongodb.target() if part)}: "
             "set BSONIC_TEST_URI to run the integration tests"
         )
         return
     stack = contextlib.ExitStack()
     try:
-        running = stack.enter_context(mongodb.deployment("standalone"))
+        running = stack.enter_context(mongodb.deployment("standalone", release))
     except Exception as error:
         stack.close()
         os.environ["BSONIC_TEST_MONGODB_ERROR"] = f"could not start mongod: {error}"
@@ -63,6 +68,7 @@ def _start_mongodb(config: pytest.Config) -> None:
     config.add_cleanup(stack.close)
     os.environ["BSONIC_TEST_URI"] = running.uri
     os.environ["BSONIC_TEST_TOPOLOGY"] = "standalone"
+    os.environ["BSONIC_TEST_SERVER_VERSION"] = running.version
 
 
 def pytest_configure(config: pytest.Config) -> None:

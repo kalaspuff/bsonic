@@ -30,7 +30,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - Events (`operation.slow`, `pool.*`, `server.*`, `client.*`) logged to `bsonic.*` loggers and
   delivered to hooks with `client.on()`, and metrics per operation (`client.metrics()`).
 - `scripts/mongodb.py`: downloads a pinned MongoDB and starts a standalone server, a replica set
-  or a sharded cluster for the tests, without Docker.
+  or a sharded cluster for the tests, without Docker. It pins the latest release of each
+  supported series (7.0, 8.0 and 9.0; `--server-version 7.0`).
+- Support for MongoDB 7.0 and later: CI runs the integration tests on every topology of 9.0 and
+  on standalone servers and replica sets of 7.0 and 8.0. `await client.server_version()` returns
+  the deployment's version as a `ServerVersion`, which compares with tuples (`>= (8, 0)`).
 - Wheels for each interpreter, CPython 3.12 to 3.15 and the free-threaded 3.14t and 3.15t, on
   which bsonic runs without the GIL. Under the stable ABI (abi3), encoding took 2.3 times as long
   and decoding batches a quarter longer, and it has no free-threaded variant before 3.15.

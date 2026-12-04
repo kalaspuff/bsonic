@@ -12,7 +12,7 @@ use bsonic_core::backend::{CountRequest, FindRequest, IndexSpec, ReplaceRequest,
 use bsonic_core::bson::{RawBson, RawDocumentBuf, rawdoc};
 use bsonic_core::config::{Acknowledgment, WriteConcernConfig};
 use bsonic_core::events::EventKind;
-use bsonic_core::{Client, ClientConfig, ErrorKind, Namespace, SessionOptions, TransactionOptions};
+use bsonic_core::{Client, ClientConfig, ErrorKind, Namespace, ServerVersion, SessionOptions, TransactionOptions};
 
 fn uri() -> Option<String> {
     let uri = std::env::var("BSONIC_TEST_URI").ok().filter(|uri| !uri.is_empty());
@@ -127,6 +127,31 @@ async fn crud_round_trip_with_batches() {
     assert!(metrics.operations.iter().any(|(name, counters)| *name == "get_more" && counters.calls == 2));
     client.shutdown().await;
     assert_eq!(client.ping().await.unwrap_err().kind, ErrorKind::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_version_is_asked_once() {
+    let Some(uri) = uri() else { return };
+    let client = client(ClientConfig { uri, ..Default::default() }).await;
+    let version = client.server_version().await.expect("server_version");
+    assert!(version >= ServerVersion::new(7, 0, 0), "bsonic supports MongoDB 7.0 and later, not {version}");
+    // scripts/mongodb.py says which version it started (buildInfo's text, `8.0.38`).
+    if let Ok(expected) = std::env::var("BSONIC_TEST_SERVER_VERSION") {
+        assert_eq!(version.to_string(), expected);
+    }
+    // Later calls answer without a request.
+    assert_eq!(client.server_version().await.expect("server_version"), version);
+    let calls = client
+        .metrics()
+        .snapshot()
+        .operations
+        .iter()
+        .find(|(name, _)| *name == "server_version")
+        .map(|(_, metrics)| metrics.calls);
+    assert_eq!(calls, Some(1));
+    client.shutdown().await;
+    let error = client.server_version().await.expect_err("a closed client refuses calls");
+    assert_eq!(error.kind, ErrorKind::Shutdown);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

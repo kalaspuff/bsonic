@@ -122,12 +122,26 @@ jobs:
         run: uv run pytest -n auto --dist worksteal --durations=15
 
   integration:
-    name: Integration on ${{ matrix.topology }}
+    name: Integration on MongoDB ${{ matrix.mongodb }} ${{ matrix.topology }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        topology: [standalone, replset, sharded]
+        # Every topology on the newest MongoDB, under asyncio's and uvloop's event loops;
+        # standalone servers and replica sets on the older series bsonic supports
+        # (docs/adr/0007-mongodb-versions.md). scripts/check_consistency.py keeps this list and
+        # the series scripts/mongodb.py pins together.
+        include:
+          - { mongodb: "9.0", topology: standalone, uvloop: true }
+          - { mongodb: "9.0", topology: replset, uvloop: true }
+          - { mongodb: "9.0", topology: sharded, uvloop: true }
+          - { mongodb: "8.0", topology: standalone }
+          - { mongodb: "8.0", topology: replset }
+          - { mongodb: "7.0", topology: standalone }
+          - { mongodb: "7.0", topology: replset }
+    env:
+      MONGODB: ${{ matrix.mongodb }}
+      TOPOLOGY: ${{ matrix.topology }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -140,16 +154,17 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/bsonic/mongodb
-          key: mongodb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/mongodb.py') }}
+          key: mongodb-${{ runner.os }}-${{ runner.arch }}-${{ matrix.mongodb }}-${{ hashFiles('scripts/mongodb.py') }}
       - run: uv sync
       - name: Python integration tests
-        run: uv run python scripts/mongodb.py run --topology ${{ matrix.topology }} -- uv run pytest tests/integration -n 4 --dist worksteal --durations=10
+        run: uv run python scripts/mongodb.py run --server-version "$MONGODB" --topology "$TOPOLOGY" -- uv run pytest tests/integration -n 4 --dist worksteal --durations=10
       - name: Python integration tests under uvloop
-        run: uv run python scripts/mongodb.py run --topology ${{ matrix.topology }} -- uv run pytest tests/integration -n 4 --dist worksteal
+        if: matrix.uvloop
+        run: uv run python scripts/mongodb.py run --server-version "$MONGODB" --topology "$TOPOLOGY" -- uv run pytest tests/integration -n 4 --dist worksteal
         env:
           BSONIC_TEST_EVENT_LOOP: uvloop
       - name: Rust driver tests
-        run: uv run python scripts/mongodb.py run --topology ${{ matrix.topology }} -- cargo test -p bsonic-core --test driver
+        run: uv run python scripts/mongodb.py run --server-version "$MONGODB" --topology "$TOPOLOGY" -- cargo test -p bsonic-core --test driver
 
   package:
     name: Packaging (sdist, and cross-built wheels for every interpreter)
