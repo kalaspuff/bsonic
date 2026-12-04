@@ -537,6 +537,22 @@ async def test_writes_answered_before_middleware_raised_are_never_sent_again(
 
 
 @pytest.mark.parametrize("ordered", [False, True])
+async def test_batch_create_settles_what_the_server_answered_before_middleware_raised(
+    models: bsonic.Client, members: bsonic.Repository[Member], ordered: bool
+) -> None:
+    batch = [Member(email="m1@example.com"), Member(email="m2@example.com")]
+    remove = models.use(failing_audit)
+    try:
+        with pytest.raises(RuntimeError, match="the audit failed"):
+            await members.batch_create(batch, ordered=ordered)
+    finally:
+        remove()
+    assert all(member.is_loaded for member in batch)
+    assert [member.events for member in batch] == [["before_save", "after_save"]] * 2
+    assert await members.collection.count_documents({}) == 2
+
+
+@pytest.mark.parametrize("ordered", [False, True])
 async def test_a_batch_over_two_databases_settles_the_part_whose_middleware_raised(
     client: bsonic.Client, models: bsonic.Client, database: bsonic.Database, ordered: bool
 ) -> None:
