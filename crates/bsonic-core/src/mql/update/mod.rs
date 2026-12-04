@@ -1,0 +1,514 @@
+//! Updates: documents of update operators (`{$set: {...}, $inc: {...}}`), replacement documents
+//! and upserts, applied as the server applies them.
+//!
+//! [`Update::parse`] reads the `u` of an update statement with its `arrayFilters`, refusing what
+//! the server refuses with its codes and messages: unknown operators, conflicting paths, unused
+//! array filters, invalid arguments. [`Update::apply`] changes one stored document and
+//! [`Update::upsert`] makes the document an upsert inserts when its filter matches nothing.
+//!
+//! What it covers: `$set`, `$setOnInsert`, `$unset`, `$inc`, `$mul`, `$min`, `$max`, `$rename`,
+//! `$currentDate`, `$push` (with `$each`, `$slice`, `$sort` and `$position`), `$addToSet` (with
+//! `$each`), `$pull`, `$pullAll` and `$pop`; `$[]` and `$[<identifier>]` with array filters;
+//! replacements, with the immutable `_id`. The positional `$`, `$bit` and pipeline-style updates
+//! are refused with [`Error::NotImplemented`].
+//!
+//! The server's own order is kept where it is visible: fields an update creates come in the
+//! order of its paths (numeric names by value, then by bytes), equal elements of a `$push` with
+//! `$sort` end up where the server's sort puts them, and a document that fails part-way is
+//! left unchanged. One order is not the server's: the fields an upsert copies from its filter.
+//! The server writes them in the order of a hash table whose seed changes when it restarts; the
+//! engine writes them sorted by path.
+
+mod modifier;
+mod number;
+mod storage;
+mod tree;
+
+use std::collections::BTreeMap;
+
+use bson::{Bson, DateTime, Document, Timestamp};
+
+use self::modifier::{Env, Op};
+use self::tree::{Apply, ArrayFilters, Internal, Parse};
+use super::compare::compare;
+use super::depth;
+use super::display::{self, Length};
+use super::error::{Error, Result, codes};
+use super::filter::{Filter, Node};
+use super::value::{Doc, Value, type_name};
+use super::{Collator, Options};
+
+/// The clock of `$currentDate` and of the empty timestamps (`Timestamp(0, 0)`) at the top level
+/// of replacements.
+pub trait Clock {
+    /// The current time, for dates.
+    fn now(&mut self) -> DateTime;
+
+    /// A new timestamp, later than every one before it (the server's cluster time).
+    fn tick(&mut self) -> Timestamp;
+}
+
+/// The clock of the operating system. Its timestamps count up within a second, as the server's
+/// cluster time does.
+#[derive(Clone, Debug, Default)]
+pub struct SystemClock {
+    last: Option<Timestamp>,
+}
+
+impl Clock for SystemClock {
+    fn now(&mut self) -> DateTime {
+        DateTime::now()
+    }
+
+    fn tick(&mut self) -> Timestamp {
+        let seconds = u32::try_from(DateTime::now().timestamp_millis() / 1000).unwrap_or(u32::MAX);
+        let next = match self.last {
+            Some(last) if last.time >= seconds => Timestamp { time: last.time, increment: last.increment + 1 },
+            _ => Timestamp { time: seconds, increment: 1 },
+        };
+        self.last = Some(next);
+        next
+    }
+}
+
+/// A parsed update.
+#[derive(Clone, Debug)]
+pub struct Update {
+    kind: Kind,
+    filters: ArrayFilters,
+    collator: Collator,
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
+    Operators(Internal),
+    Replacement(Document),
+}
+
+impl Update {
+    /// Parses the `u` of an update statement as the `update` command does: a document whose
+    /// first field starts with `$` holds update operators, any other document replaces the
+    /// stored one, and an array is a pipeline (not implemented). `multi` refuses replacements,
+    /// as `updateMany` does.
+    ///
+    /// One that nests deeper than the server takes is refused first, as the `u` and the
+    /// `arrayFilters` of an update statement that drivers send in a document sequence
+    /// ([`depth::check`]).
+    pub fn parse(update: Value<'_>, array_filters: &[Doc<'_>], multi: bool, options: &Options) -> Result<Update> {
+        check_depth(update, array_filters)?;
+        let filters = parse_array_filters(array_filters, options)?;
+        match update {
+            Value::Array(_) => {
+                if !array_filters.is_empty() {
+                    return Err(Error::failed_to_parse("arrayFilters may not be specified for pipeline-style updates"));
+                }
+                Err(Error::not_implemented("pipeline-style updates"))
+            }
+            Value::Document(document) if document.first().is_some_and(|(key, _)| key.starts_with('$')) => {
+                Self::operators_with(document, filters, options)
+            }
+            Value::Document(document) => {
+                if multi {
+                    return Err(Error::failed_to_parse("multi update is not supported for replacement-style update"));
+                }
+                Ok(Update {
+                    kind: Kind::Replacement(document.to_document()),
+                    filters,
+                    collator: options.collator.clone(),
+                })
+            }
+            other => Err(Error::type_mismatch(format!(
+                "Update argument must be either an object or an array, not {}",
+                type_name(other.element_type())
+            ))),
+        }
+    }
+
+    /// Parses a document of update operators (nested no deeper than [`Update::parse`] takes).
+    pub fn operators(update: Doc<'_>, array_filters: &[Doc<'_>], options: &Options) -> Result<Update> {
+        check_depth(Value::Document(update), array_filters)?;
+        let filters = parse_array_filters(array_filters, options)?;
+        Self::operators_with(update, filters, options)
+    }
+
+    /// Parses a replacement document (nested no deeper than [`Update::parse`] takes).
+    pub fn replacement(replacement: Doc<'_>, options: &Options) -> Result<Update> {
+        check_depth(Value::Document(replacement), &[])?;
+        Ok(Update {
+            kind: Kind::Replacement(replacement.to_document()),
+            filters: BTreeMap::new(),
+            collator: options.collator.clone(),
+        })
+    }
+
+    fn operators_with(update: Doc<'_>, filters: ArrayFilters, options: &Options) -> Result<Update> {
+        let mut root = Internal::root();
+        let mut parse = Parse { filters: &filters, found: Default::default(), options, positional: false };
+        for (name, fields) in update.iter() {
+            let Some(op) = Op::from_name(name) else {
+                return Err(Error::failed_to_parse(format!(
+                    "Unknown modifier: {name}. Expected a valid update modifier or pipeline-style update specified \
+                     as an array"
+                )));
+            };
+            let Value::Document(fields) = fields else {
+                return Err(Error::failed_to_parse(format!(
+                    "Modifiers operate on fields but we found type {} instead. For example: {{$mod: {{<field>: ...}}}} \
+                     not {{{}}}",
+                    type_name(fields.element_type()),
+                    display::element(name, fields, Length::Short)
+                )));
+            };
+            for (field, value) in fields.iter() {
+                parse.merge(&mut root, op, field, value)?;
+            }
+        }
+        for identifier in filters.keys() {
+            if !parse.found.contains(identifier) {
+                return Err(Error::failed_to_parse(format!(
+                    "The array filter for identifier '{identifier}' was not used in the update {}",
+                    display::document(update, Length::Short)
+                )));
+            }
+        }
+        if parse.positional {
+            return Err(Error::not_implemented("the positional $ update operator"));
+        }
+        Ok(Update { kind: Kind::Operators(root), filters, collator: options.collator.clone() })
+    }
+
+    /// Whether this is a replacement document.
+    pub fn is_replacement(&self) -> bool {
+        matches!(self.kind, Kind::Replacement(_))
+    }
+
+    /// Applies the update to a stored document: the updated document, or `None` when the update
+    /// changes nothing. On an error the document is not changed.
+    pub fn apply(&self, document: &Document, clock: &mut dyn Clock) -> Result<Option<Document>> {
+        let updated = match &self.kind {
+            Kind::Operators(tree) => {
+                let mut root = Bson::Document(document.clone());
+                let env = Env { collator: &self.collator, clock };
+                if !Apply::new(&mut root, false, true, &self.filters, env).run(tree)? {
+                    return Ok(None);
+                }
+                into_document(root)
+            }
+            Kind::Replacement(replacement) => {
+                let replacement = with_cluster_times(replacement, clock);
+                // The same bytes change nothing; nor does an empty replacement of a document that
+                // has only its `_id`, which the replacement keeps: nothing is removed or added.
+                if bytes(document) == bytes(&replacement)
+                    || (replacement.is_empty() && document.keys().all(|key| key == "_id"))
+                {
+                    return Ok(None);
+                }
+                let updated = replace(document, &replacement, true)?;
+                id_first(updated)
+            }
+        };
+        if storage::size(&updated) > storage::MAX_SIZE {
+            return Err(Error::server(
+                17419,
+                format!("Resulting document after update is larger than {}", storage::MAX_SIZE),
+            ));
+        }
+        Ok(Some(updated))
+    }
+
+    /// The document an upsert inserts when its filter matches nothing: the filter's equality
+    /// conditions (only those on `_id` for a replacement), then the update. `new_id` makes the
+    /// `_id` when neither gives one; `_id` comes first.
+    pub fn upsert(&self, filter: &Filter, clock: &mut dyn Clock, new_id: impl FnOnce() -> Bson) -> Result<Document> {
+        let base = query_document(filter, self.is_replacement())?;
+        let mut root = Bson::Document(base);
+        let mut id_built = false;
+        match &self.kind {
+            Kind::Operators(tree) => {
+                let env = Env { collator: &self.collator, clock };
+                let mut apply = Apply::new(&mut root, true, false, &self.filters, env);
+                apply.run(tree)?;
+                id_built = apply.id_built;
+            }
+            Kind::Replacement(replacement) => {
+                let replacement = with_cluster_times(replacement, clock);
+                let base = into_document(root);
+                root = Bson::Document(replace(&base, &replacement, false)?);
+            }
+        }
+        let mut document = into_document(root);
+        if !document.contains_key("_id") {
+            let mut with_id = Document::new();
+            with_id.insert("_id", new_id());
+            with_id.extend(document);
+            document = with_id;
+        }
+        let document = id_first(document);
+        let id_is_array = matches!(document.get("_id"), Some(Bson::Array(_)));
+        storage::scan_document(&document, true, !(id_built && id_is_array))?;
+        if id_is_array {
+            return Err(Error::server(
+                codes::NOT_SINGLE_VALUE_FIELD,
+                "After applying the update to the document, the field '_id' was found to be an array or array \
+                 descendant.",
+            ));
+        }
+        if storage::size(&document) > storage::MAX_SIZE {
+            return Err(Error::server(17420, format!("Document to upsert is larger than {}", storage::MAX_SIZE)));
+        }
+        Ok(document)
+    }
+}
+
+fn into_document(root: Bson) -> Document {
+    match root {
+        Bson::Document(document) => document,
+        _ => Document::new(),
+    }
+}
+
+fn bytes(document: &Document) -> Vec<u8> {
+    document.to_vec().unwrap_or_default()
+}
+
+/// `_id` moved to the front, as the server stores it.
+fn id_first(document: Document) -> Document {
+    if document.keys().next().is_none_or(|key| key == "_id") || !document.contains_key("_id") {
+        return document;
+    }
+    let mut document = document;
+    let id = document.remove("_id").unwrap_or(Bson::Null);
+    let mut out = Document::new();
+    out.insert("_id", id);
+    out.extend(document);
+    out
+}
+
+/// A replacement with its top-level empty timestamps (not `_id`) set to the cluster time.
+fn with_cluster_times(replacement: &Document, clock: &mut dyn Clock) -> Document {
+    let mut replacement = replacement.clone();
+    for (key, value) in replacement.iter_mut() {
+        if key != "_id" && matches!(value, Bson::Timestamp(Timestamp { time: 0, increment: 0 })) {
+            *value = Bson::Timestamp(clock.tick());
+        }
+    }
+    replacement
+}
+
+/// `ObjectReplaceExecutor::applyReplacementUpdate`: the replacement's fields, keeping the
+/// original `_id` when it has none; `_id` may not change.
+fn replace(original: &Document, replacement: &Document, validate: bool) -> Result<Document> {
+    let mut updated = Document::new();
+    if !replacement.contains_key("_id")
+        && let Some(id) = original.get("_id")
+    {
+        updated.insert("_id", id.clone());
+    }
+    for (key, value) in replacement {
+        updated.insert(key.clone(), value.clone());
+    }
+    if validate {
+        storage::scan_document(&updated, false, true)?;
+    }
+    // The immutable `_id`: an upsert, which checks the whole document only after, finds an array
+    // here (54) rather than in the storage check (53).
+    if let Some(Bson::Array(_)) = updated.get("_id") {
+        return Err(Error::server(
+            codes::NOT_SINGLE_VALUE_FIELD,
+            "After applying the update to the document, the (immutable) field '_id' was found to be an array or array \
+             descendant.",
+        ));
+    }
+    if let (Some(old), Some(new)) = (original.get("_id"), updated.get("_id"))
+        && !compare(Value::from(new), Value::from(old), &Collator::simple()).is_eq()
+    {
+        return Err(Error::server(
+            codes::IMMUTABLE_FIELD,
+            format!(
+                "After applying the update, the (immutable) field '_id' was found to have been altered to {}",
+                storage::element_string("_id", new)
+            ),
+        ));
+    }
+    Ok(updated)
+}
+
+/// The document an upsert starts from: the filter's equalities, by path
+/// (`populateDocumentWithQueryFields`).
+fn query_document(filter: &Filter, only_id: bool) -> Result<Document> {
+    let mut equalities: Vec<(String, &[String], &Bson)> = filter
+        .equalities()
+        .into_iter()
+        .filter(|(path, _)| !only_id || path.parts().first().is_some_and(|first| first == "_id"))
+        .map(|(path, value)| (path.dotted(), path.parts(), value))
+        .collect();
+    // The server's optimizer sorts the conditions by path, so a path is always checked against
+    // its prefixes.
+    equalities.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut seen = std::collections::BTreeSet::new();
+    for (dotted, parts, _) in &equalities {
+        for end in (1..=parts.len()).rev() {
+            let prefix = parts[..end].join(".");
+            if seen.contains(&prefix) {
+                let message = if end == parts.len() {
+                    format!("cannot infer query fields to set, path '{dotted}' is matched twice")
+                } else {
+                    format!("cannot infer query fields to set, both paths '{dotted}' and '{prefix}' are matched")
+                };
+                return Err(Error::server(codes::NOT_SINGLE_VALUE_FIELD, message));
+            }
+        }
+        seen.insert(dotted.clone());
+    }
+    let mut root = Bson::Document(Document::new());
+    for (_, parts, value) in equalities {
+        tree::set_element_at_path(&mut root, parts, value.clone())?;
+    }
+    Ok(into_document(root))
+}
+
+/// Refuses an update statement's `u` and `arrayFilters` when they nest deeper than the server
+/// takes.
+fn check_depth(update: Value<'_>, array_filters: &[Doc<'_>]) -> Result<()> {
+    depth::check_value(update, "u")?;
+    for (index, filter) in array_filters.iter().enumerate() {
+        depth::check(*filter, &format!("arrayFilters.{index}"))?;
+    }
+    Ok(())
+}
+
+/// Parses `arrayFilters`: each filter names one identifier, its top-level field.
+fn parse_array_filters(filters: &[Doc<'_>], options: &Options) -> Result<ArrayFilters> {
+    let context = |error: Error| match error {
+        Error::Server { code, message } => {
+            Error::server(code, format!("Error parsing array filter :: caused by :: {message}"))
+        }
+        other => other,
+    };
+    let mut parsed = BTreeMap::new();
+    for filter in filters {
+        let filter = Filter::parse_checked(*filter, options).map_err(context)?;
+        let identifier = placeholder(filter.root()).map_err(context)?;
+        if let Some(identifier) = &identifier {
+            let mut bytes = identifier.bytes();
+            let valid = bytes.next().is_some_and(|first| first.is_ascii_lowercase())
+                && bytes.all(|byte| byte.is_ascii_alphanumeric());
+            if !valid {
+                return Err(context(Error::bad_value(format!(
+                    "The top-level field name must be an alphanumeric string beginning with a lowercase letter, found \
+                     '{identifier}'"
+                ))));
+            }
+        }
+        let Some(identifier) = identifier else {
+            return Err(Error::failed_to_parse(
+                "Cannot use an expression without a top-level field name in arrayFilters",
+            ));
+        };
+        if parsed.contains_key(&identifier) {
+            return Err(Error::failed_to_parse(format!(
+                "Found multiple array filters with the same top-level field name {identifier}"
+            )));
+        }
+        parsed.insert(identifier, filter);
+    }
+    Ok(parsed)
+}
+
+/// `parseTopLevelFieldName`: the first part of the filter's paths, which must all agree.
+fn placeholder(node: &Node) -> Result<Option<String>> {
+    match node {
+        Node::Leaf { path, .. } => Ok(path.parts().first().cloned()),
+        Node::And(children) | Node::Or(children) | Node::Nor(children) => {
+            let mut found: Option<String> = None;
+            for child in children {
+                let Some(name) = placeholder(child)? else { continue };
+                match &found {
+                    None => found = Some(name),
+                    Some(first) if *first != name => {
+                        return Err(Error::failed_to_parse(format!(
+                            "Expected a single top-level field name, found '{first}' and '{name}'"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+            Ok(found)
+        }
+        Node::Not(child) => placeholder(child),
+        Node::AlwaysTrue | Node::AlwaysFalse => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::doc;
+
+    use super::*;
+
+    #[test]
+    fn updates_that_nest_too_deep_are_refused() {
+        let options = Options::default();
+        // `{$set: {v: {a: ... {x: 1}}}}`, 10,000 deep: refused, not a stack overflow.
+        let mut levels = vec![("$set", 0x03), ("v", 0x03)];
+        levels.extend(std::iter::repeat_n(("a", 0x03), 10_000));
+        let deep = depth::nest(&levels);
+        let error = Update::parse(Value::Document(deep.as_ref().into()), &[], false, &options).unwrap_err();
+        assert_eq!(error.code(), Some(codes::OVERFLOW));
+        assert!(error.message().contains("field name 'u.$set.v.a.a."), "{}", error.message());
+        let error = Update::operators(deep.as_ref().into(), &[], &options).unwrap_err();
+        assert_eq!(error.code(), Some(codes::OVERFLOW));
+        let replacement = depth::nest(&[("a", 0x03)].repeat(10_000));
+        let error = Update::replacement(replacement.as_ref().into(), &options).unwrap_err();
+        assert_eq!(error.code(), Some(codes::OVERFLOW));
+        let filter = depth::nest(&[("e", 0x03)].repeat(10_000));
+        let update = doc! {"$set": {"a.$[e]": 1}};
+        let error =
+            Update::parse(Value::Document((&update).into()), &[filter.as_ref().into()], false, &options).unwrap_err();
+        assert!(error.message().contains("field name 'arrayFilters.0.e.e."), "{}", error.message());
+    }
+
+    #[test]
+    fn the_deepest_updates_the_server_takes_run() {
+        // On a test thread's 2 MiB stack, unoptimized: updates nested as deep as the server
+        // takes them in an update statement, on a document nested as deep as it stores them.
+        let options = Options::default();
+        let owned = |raw: bson::RawDocumentBuf| Document::try_from(raw.as_ref()).unwrap();
+        let stored = owned(depth::nest(&[&[("_id", 0x03)], &[("a", 0x04), ("0", 0x03)].repeat(89)[..]].concat()));
+        let stored = doc! {"_id": 1, "a": stored.get("_id").unwrap().clone(), "b": [1]};
+        let value = |levels: usize| owned(depth::nest(&[("a", 0x03)].repeat(levels)));
+        let path = vec!["a"; 255].join(".");
+        let updates = [
+            doc! {"$set": {"v": value(197)}},
+            doc! {"$set": {path.as_str(): value(197)}},
+            doc! {"$set": {"a": value(197)}},
+            doc! {"$push": {"b": {"$each": [value(195)]}}},
+            doc! {"$addToSet": {"b": {"$each": [value(195)]}}},
+            doc! {"$max": {"a": value(197)}},
+            doc! {"$pull": {"a": owned(depth::nest(&[("$elemMatch", 0x03), ("a", 0x03)].repeat(98)))}},
+            value(198),
+        ];
+        let mut clock = SystemClock::default();
+        for update in &updates {
+            let parsed = Update::parse(Value::Document(update.into()), &[], false, &options).unwrap();
+            let _ = parsed.apply(&stored, &mut clock);
+        }
+        let filter = Filter::parse(&doc! {"_id": value(198)}, &options).unwrap();
+        let parsed = Update::parse(Value::Document((&doc! {"$set": {"v": 1}}).into()), &[], false, &options).unwrap();
+        let _ = parsed.upsert(&filter, &mut clock, || Bson::Int32(1));
+    }
+
+    #[test]
+    fn update_paths_have_at_most_255_parts() {
+        let options = Options::default();
+        let path = |parts: usize| vec!["a"; parts].join(".");
+        for update in
+            [doc! {"$set": {path(50_000): 1}}, doc! {"$rename": {"b": path(256)}}, doc! {"$inc": {path(256): "x"}}]
+        {
+            let error = Update::operators((&update).into(), &[], &options).unwrap_err();
+            assert_eq!(error.code(), Some(10396001), "{update}");
+            assert_eq!(error.message(), "Field paths cannot contain more than 255 '.'");
+        }
+        assert!(Update::operators((&doc! {"$set": {path(255): 1}}).into(), &[], &options).is_ok());
+    }
+}

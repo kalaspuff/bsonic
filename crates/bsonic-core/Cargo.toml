@@ -14,6 +14,7 @@ categories = ["database", "asynchronous"]
 [dependencies]
 async-trait.workspace = true
 bson.workspace = true
+fancy-regex.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 mongodb.workspace = true
@@ -22,7 +23,20 @@ serde.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+# The differential tests of the query engine (tests/mql_differential) ask a real mongod through
+# the driver's blocking API.
+mongodb = { workspace = true, features = ["sync"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "mql"
+harness = false
+
+[[test]]
+name = "mql_differential"
+harness = false
 
 [lints.rust]
 unsafe_code = "forbid"

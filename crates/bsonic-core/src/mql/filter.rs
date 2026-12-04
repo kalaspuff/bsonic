@@ -1,0 +1,1207 @@
+//! Query filters: parsing a filter document into a tree, and matching documents against it.
+//!
+//! The tree follows the server's match expressions: `{a: {$gt: 1, $lt: 5}}` is two conditions
+//! on `a`, each reading the path on its own, so different array elements may satisfy them;
+//! `$ne`, `$nin`, `$not` and `$exists: false` negate the condition they wrap.
+
+use std::cell::OnceCell;
+use std::cmp::Ordering;
+
+use bson::spec::ElementType;
+use bson::{Bson, Document};
+
+use super::collation::Collator;
+use super::compare::compare;
+use super::decimal::Dec;
+use super::depth;
+use super::display::{self, Length};
+use super::error::{Error, Result};
+use super::path::{Leaf, Path, any_value};
+use super::regex::Regex;
+use super::value::{Doc, Value, type_from_name, type_from_number};
+use super::{Options, Version};
+
+/// The most parts MongoDB accepts in a path (`BSONDepth::getMaxDepthForUserStorage`).
+const MAX_PATH_PARTS: usize = 180;
+
+/// A parsed filter.
+#[derive(Clone, Debug)]
+pub struct Filter {
+    root: Node,
+    collator: Collator,
+    version: Version,
+}
+
+impl Filter {
+    /// Parses a filter as MongoDB 8.0 does, with the simple collation.
+    pub fn new(filter: &Document) -> Result<Self> {
+        Self::parse(filter, &Options::default())
+    }
+
+    /// Parses a filter. One that nests deeper than the server takes is refused as the `filter`
+    /// of a `find` ([`depth::check`]): check the filter of another command with its own field
+    /// first (`"q"` in an update statement).
+    pub fn parse<'a>(filter: impl Into<Doc<'a>>, options: &Options) -> Result<Self> {
+        let filter = filter.into();
+        depth::check(filter, "filter")?;
+        Self::parse_checked(filter, options)
+    }
+
+    /// Parses a filter that stands in a document [`depth::check`] has read: an array filter,
+    /// the condition of a `$pull`.
+    pub(crate) fn parse_checked(filter: Doc<'_>, options: &Options) -> Result<Self> {
+        let root = Parser { level: Level::Top, version: options.version }.document(filter)?;
+        Ok(Filter { root, collator: options.collator.clone(), version: options.version })
+    }
+
+    /// Whether a document matches. A regular expression that runs out of backtracking steps
+    /// on one of its values makes this an error: the answer would be a guess.
+    pub fn matches<'a>(&self, document: impl Into<Doc<'a>>) -> Result<bool> {
+        self.matches_value(Value::Document(document.into()))
+    }
+
+    /// Whether a value matches, as an array element matches the filter of `$elemMatch` or of a
+    /// `$pull` (documents and arrays are read by their fields; other values match nothing but
+    /// conditions on no path).
+    pub fn matches_value(&self, value: Value<'_>) -> Result<bool> {
+        let cx = Cx { collator: &self.collator, exhausted: OnceCell::new() };
+        let matched = self.root.matches(value, &cx);
+        match cx.exhausted.into_inner() {
+            Some(error) => Err(error),
+            None => Ok(matched),
+        }
+    }
+
+    /// The collator.
+    pub fn collator(&self) -> &Collator {
+        &self.collator
+    }
+
+    /// The tree of conditions.
+    pub(crate) fn root(&self) -> &Node {
+        &self.root
+    }
+
+    /// The equality conditions that every matching document meets, as the server's query
+    /// optimizer leaves them for an upsert to copy: `{a: 1}`, `$eq`, `$in` of one value, the
+    /// values of `$all`, and an `$or` of equal values on one path, at the top level or under
+    /// `$and`. None when a condition can never match (`$alwaysFalse`, `$all: []`, and on 8.0
+    /// `$in: []`), as the optimizer then drops the whole `$and`.
+    pub(crate) fn equalities(&self) -> Vec<(&Path, &Bson)> {
+        match Shape::of(&self.root, &self.collator, self.version) {
+            Shape::Eq(path, value) => vec![(path, value)],
+            Shape::And(children) => children
+                .into_iter()
+                .filter_map(|child| match child {
+                    Shape::Eq(path, value) => Some((path, value)),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// A condition as the server's optimizer (`MatchExpression::optimize`) leaves it, as far as an
+/// upsert's equalities go.
+enum Shape<'a> {
+    True,
+    False,
+    Eq(&'a Path, &'a Bson),
+    And(Vec<Shape<'a>>),
+    Or(Vec<Shape<'a>>),
+    Other,
+}
+
+impl<'a> Shape<'a> {
+    fn of(node: &'a Node, collator: &Collator, version: Version) -> Shape<'a> {
+        match node {
+            Node::AlwaysTrue => Shape::True,
+            Node::AlwaysFalse => Shape::False,
+            Node::Leaf { path, test: Test::Compare(Op::Eq, value, _) } => Shape::Eq(path, value),
+            Node::Leaf { path, test: Test::In(set) } if set.regexes.is_empty() => match set.values.first() {
+                // `$in: []` is always false from 8.0 on.
+                None if version >= Version::V8_0 => Shape::False,
+                Some(first) if set.values.iter().all(|value| compare(value.into(), first.into(), collator).is_eq()) => {
+                    Shape::Eq(path, first)
+                }
+                _ => Shape::Other,
+            },
+            Node::And(children) => {
+                let mut list = Vec::new();
+                for child in children {
+                    match Shape::of(child, collator, version) {
+                        Shape::And(grandchildren) => list.extend(grandchildren),
+                        Shape::True => {}
+                        shape => list.push(shape),
+                    }
+                }
+                if list.iter().any(|shape| matches!(shape, Shape::False)) {
+                    return Shape::False;
+                }
+                match list.len() {
+                    0 => Shape::True,
+                    1 => list.pop().unwrap_or(Shape::True),
+                    _ => Shape::And(list),
+                }
+            }
+            Node::Or(children) => {
+                let mut list = Vec::new();
+                for child in children {
+                    match Shape::of(child, collator, version) {
+                        Shape::Or(grandchildren) => list.extend(grandchildren),
+                        Shape::False => {}
+                        shape => list.push(shape),
+                    }
+                }
+                if list.iter().any(|shape| matches!(shape, Shape::True)) {
+                    return Shape::True;
+                }
+                match list.len() {
+                    0 => Shape::False,
+                    1 => list.pop().unwrap_or(Shape::False),
+                    // Equalities on one path become `$in`, which 8.0 (not 7.0) optimizes again
+                    // into an equality when its values are all equal.
+                    _ => match list.first() {
+                        Some(Shape::Eq(path, first))
+                            if version >= Version::V8_0
+                                && list.iter().all(|shape| {
+                                    matches!(shape, Shape::Eq(other, value)
+                                    if other.dotted() == path.dotted()
+                                        && !matches!(value, Bson::RegularExpression(_))
+                                        && compare((*value).into(), (*first).into(), collator).is_eq())
+                                }) =>
+                        {
+                            Shape::Eq(path, first)
+                        }
+                        _ => Shape::Or(list),
+                    },
+                }
+            }
+            Node::Nor(_) | Node::Not(_) | Node::Leaf { .. } => Shape::Other,
+        }
+    }
+}
+
+/// A condition of a filter.
+#[derive(Clone, Debug)]
+pub(crate) enum Node {
+    And(Vec<Node>),
+    Or(Vec<Node>),
+    Nor(Vec<Node>),
+    Not(Box<Node>),
+    AlwaysTrue,
+    AlwaysFalse,
+    /// A test of the values a path reads.
+    Leaf {
+        path: Path,
+        test: Test,
+    },
+}
+
+/// What a leaf tests each value for.
+#[derive(Clone, Debug)]
+pub(crate) enum Test {
+    Compare(Op, Bson, NullMatches),
+    In(InSet),
+    Regex(Box<Regex>),
+    Exists,
+    Type(TypeSet),
+    Mod(i64, i64),
+    Size(i64),
+    ElemMatchObject(Box<Node>),
+    ElemMatchValue(Vec<Node>),
+}
+
+/// What matching reads besides the values: the collation, and the refusal of the first regular
+/// expression that ran out of backtracking steps (which then matched nothing, so that the
+/// answer is refused rather than guessed).
+pub(crate) struct Cx<'a> {
+    pub(crate) collator: &'a Collator,
+    exhausted: OnceCell<Error>,
+}
+
+/// A comparison operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Op {
+    Eq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+}
+
+/// What null in a filter matches besides null: MongoDB 7.0 also matches undefined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NullMatches {
+    Missing,
+    MissingOrUndefined,
+}
+
+/// The values of `$in`.
+#[derive(Clone, Debug)]
+pub(crate) struct InSet {
+    values: Vec<Bson>,
+    regexes: Vec<Regex>,
+    has_null: bool,
+    null_matches: NullMatches,
+}
+
+/// The types of `$type`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TypeSet {
+    numbers: bool,
+    types: Vec<ElementType>,
+}
+
+impl Test {
+    fn leaf(&self) -> Leaf {
+        match self {
+            Test::Size(_) | Test::ElemMatchObject(_) | Test::ElemMatchValue(_) => Leaf::Whole,
+            _ => Leaf::Traverse,
+        }
+    }
+
+    /// `matchesSingleElement`.
+    fn matches(&self, value: Option<Value<'_>>, cx: &Cx<'_>) -> bool {
+        match self {
+            Test::Compare(op, operand, null_matches) => {
+                compare_matches(*op, value, operand, *null_matches, cx.collator)
+            }
+            Test::In(set) => {
+                let Some(value) = value else { return set.has_null };
+                set.values
+                    .iter()
+                    .any(|candidate| compare_matches(Op::Eq, Some(value), candidate, set.null_matches, cx.collator))
+                    || set.regexes.iter().any(|regex| regex_matches(regex, value, cx))
+            }
+            Test::Regex(regex) => value.is_some_and(|value| regex_matches(regex, value, cx)),
+            Test::Exists => value.is_some(),
+            Test::Type(types) => value.is_some_and(|value| types.contains(value.element_type())),
+            Test::Mod(divisor, remainder) => value.is_some_and(|value| mod_matches(value, *divisor, *remainder)),
+            Test::Size(size) => match value {
+                Some(Value::Array(array)) => *size >= 0 && array.len() as i64 == *size,
+                _ => false,
+            },
+            Test::ElemMatchObject(filter) => match value {
+                Some(Value::Array(array)) => array.iter().any(|element| {
+                    matches!(element, Value::Document(_) | Value::Array(_)) && filter.matches(element, cx)
+                }),
+                _ => false,
+            },
+            Test::ElemMatchValue(conditions) => match value {
+                Some(Value::Array(array)) => array
+                    .iter()
+                    .any(|element| conditions.iter().all(|condition| condition.matches_single(Some(element), cx))),
+                _ => false,
+            },
+        }
+    }
+}
+
+impl Node {
+    /// Whether the document (or the array element read as one) matches.
+    pub(crate) fn matches(&self, root: Value<'_>, cx: &Cx<'_>) -> bool {
+        match self {
+            Node::And(children) => children.iter().all(|child| child.matches(root, cx)),
+            Node::Or(children) => children.iter().any(|child| child.matches(root, cx)),
+            Node::Nor(children) => !children.iter().any(|child| child.matches(root, cx)),
+            Node::Not(child) => !child.matches(root, cx),
+            Node::AlwaysTrue => true,
+            Node::AlwaysFalse => false,
+            Node::Leaf { path, test } => {
+                any_value(root, path.parts(), test.leaf(), &mut |value| test.matches(value, cx))
+            }
+        }
+    }
+
+    /// Whether one value matches a condition on no path (inside `$elemMatch` and `$not`).
+    pub(crate) fn matches_single(&self, value: Option<Value<'_>>, cx: &Cx<'_>) -> bool {
+        match self {
+            Node::And(children) => children.iter().all(|child| child.matches_single(value, cx)),
+            Node::Or(children) => children.iter().any(|child| child.matches_single(value, cx)),
+            Node::Nor(children) => !children.iter().any(|child| child.matches_single(value, cx)),
+            Node::Not(child) => !child.matches_single(value, cx),
+            Node::AlwaysTrue => true,
+            Node::AlwaysFalse => false,
+            Node::Leaf { test, .. } => test.matches(value, cx),
+        }
+    }
+}
+
+impl TypeSet {
+    fn contains(&self, element_type: ElementType) -> bool {
+        (self.numbers
+            && matches!(
+                element_type,
+                ElementType::Double | ElementType::Int32 | ElementType::Int64 | ElementType::Decimal128
+            ))
+            || self.types.contains(&element_type)
+    }
+}
+
+/// `ComparisonMatchExpression::matchesSingleElement`.
+fn compare_matches(
+    op: Op,
+    value: Option<Value<'_>>,
+    operand: &Bson,
+    null_matches: NullMatches,
+    collator: &Collator,
+) -> bool {
+    let operand = Value::from(operand);
+    let operand_rank = super::value::canonical_rank(operand.element_type());
+    let value_rank = value.map_or(0, |value| super::value::canonical_rank(value.element_type()));
+    let Some(value) = value.filter(|_| value_rank == operand_rank) else {
+        if value_rank != operand_rank {
+            // Null in the filter matches a missing value for $eq, $lte and $gte (and undefined in
+            // MongoDB 7.0).
+            if value_rank + operand_rank == 5 {
+                let missing = value.is_none()
+                    || (null_matches == NullMatches::MissingOrUndefined && matches!(value, Some(Value::Undefined)));
+                return missing && matches!(op, Op::Eq | Op::Lte | Op::Gte);
+            }
+            match operand {
+                Value::MaxKey => return matches!(op, Op::Lt | Op::Lte),
+                Value::MinKey => return matches!(op, Op::Gt | Op::Gte),
+                _ => return false,
+            }
+        }
+        return false;
+    };
+    if op != Op::Eq {
+        let value_nan = is_nan(value);
+        let operand_nan = is_nan(operand);
+        if value_nan || operand_nan {
+            let both = value_nan && operand_nan;
+            return match op {
+                Op::Lt | Op::Gt => false,
+                _ => both,
+            };
+        }
+    }
+    let order = compare(value, operand, collator);
+    match op {
+        Op::Eq => order == Ordering::Equal,
+        Op::Lt => order == Ordering::Less,
+        Op::Lte => order != Ordering::Greater,
+        Op::Gt => order == Ordering::Greater,
+        Op::Gte => order != Ordering::Less,
+    }
+}
+
+fn is_nan(value: Value<'_>) -> bool {
+    match value {
+        Value::Double(number) => number.is_nan(),
+        Value::Decimal128(number) => Dec::from(number).is_nan(),
+        _ => false,
+    }
+}
+
+fn regex_matches(regex: &Regex, value: Value<'_>, cx: &Cx<'_>) -> bool {
+    match value {
+        Value::String(text) | Value::Symbol(text) => regex.is_match(text).unwrap_or_else(|error| {
+            // Matching nothing: the caller refuses the answer.
+            let _ = cx.exhausted.set(error);
+            false
+        }),
+        Value::Regex(pattern, options) => pattern == regex.pattern() && options == regex.options(),
+        _ => false,
+    }
+}
+
+/// `ModMatchExpression::matchesSingleElement`.
+fn mod_matches(value: Value<'_>, divisor: i64, remainder: i64) -> bool {
+    let dividend = match value {
+        Value::Int32(number) => i64::from(number),
+        Value::Int64(number) => number,
+        Value::Double(number) => {
+            if !number.is_finite() {
+                return false;
+            }
+            let truncated = number.trunc();
+            if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&truncated) {
+                return false;
+            }
+            truncated as i64
+        }
+        Value::Decimal128(number) => {
+            let Some(truncated) = truncate_decimal(Dec::from(number)) else { return false };
+            truncated
+        }
+        _ => return false,
+    };
+    dividend.wrapping_rem(divisor) == remainder
+}
+
+/// A decimal rounded toward zero, if it fits an `i64`.
+fn truncate_decimal(value: Dec) -> Option<i64> {
+    let Dec::Finite { negative, coefficient, exponent } = value else { return None };
+    let mut magnitude = coefficient;
+    if exponent < 0 {
+        for _ in 0..exponent.unsigned_abs().min(40) {
+            magnitude /= 10;
+        }
+    } else {
+        for _ in 0..exponent {
+            magnitude = magnitude.checked_mul(10)?;
+        }
+    }
+    if negative {
+        if magnitude <= 1u128 << 63 { Some((magnitude as i128).wrapping_neg() as i64) } else { None }
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
+
+/// Where a filter document is parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    /// The filter itself.
+    Top,
+    /// A filter inside `$elemMatch` (and `$pull`).
+    Sub,
+}
+
+struct Parser {
+    level: Level,
+    version: Version,
+}
+
+impl Parser {
+    /// The parser of a filter inside `$elemMatch`.
+    fn sub(&self) -> Parser {
+        Parser { level: Level::Sub, version: self.version }
+    }
+
+    fn null_matches(&self) -> NullMatches {
+        match self.version {
+            Version::V7_0 => NullMatches::MissingOrUndefined,
+            Version::V8_0 => NullMatches::Missing,
+        }
+    }
+
+    /// The message of the release.
+    fn says(&self, v7_0: impl Into<String>, v8_0: impl Into<String>) -> String {
+        match self.version {
+            Version::V7_0 => v7_0.into(),
+            Version::V8_0 => v8_0.into(),
+        }
+    }
+
+    /// A comparison of a path's values with an operand.
+    fn comparison(&self, op: Op, name: &str, operand: Value<'_>) -> Result<Test> {
+        if op != Op::Eq && matches!(operand, Value::Regex(..)) {
+            return Err(Error::bad_value(self.says(
+                format!("Can't have RegEx as arg to predicate over field '{name}'."),
+                format!("Can't have RegEx as arg to non-equality predicate over field '{name}'."),
+            )));
+        }
+        if matches!(operand, Value::Undefined) {
+            return Err(Error::bad_value("cannot compare to undefined"));
+        }
+        Ok(Test::Compare(op, operand.to_bson(), self.null_matches()))
+    }
+
+    /// `parse`: a document of conditions, all of which must hold.
+    fn document(&self, filter: Doc<'_>) -> Result<Node> {
+        let mut children = Vec::new();
+        for (key, value) in filter.iter() {
+            if let Some(name) = key.strip_prefix('$') {
+                if let Some(node) = self.pathless(name, key, value)? {
+                    children.push(node);
+                }
+                continue;
+            }
+            if key.bytes().filter(|byte| *byte == b'.').count() + 1 > MAX_PATH_PARTS {
+                return Err(Error::server(5729100, "FieldPath is too long"));
+            }
+            let path = Path::parse(key);
+            if is_expression_document(value, false) {
+                let Value::Document(operators) = value else { unreachable!("an expression document is a document") };
+                self.operators(&path, operators, &mut children)?;
+                continue;
+            }
+            if let Value::Regex(pattern, options) = value {
+                children.push(Node::Leaf { path, test: Test::Regex(Box::new(Regex::new(pattern, options)?)) });
+                continue;
+            }
+            children.push(Node::Leaf { path, test: self.comparison(Op::Eq, key, value)? });
+        }
+        Ok(if children.len() == 1 { children.pop().unwrap_or(Node::AlwaysTrue) } else { Node::And(children) })
+    }
+
+    /// A top-level operator (`$and`, `$or`, ...); `None` for `$comment`.
+    fn pathless(&self, name: &str, key: &str, value: Value<'_>) -> Result<Option<Node>> {
+        Ok(Some(match name {
+            "and" | "or" | "nor" => {
+                let Value::Array(array) = value else {
+                    return Err(Error::bad_value(
+                        self.says(format!("${name} must be an array"), format!("${name} argument must be an array")),
+                    ));
+                };
+                if array.is_empty() {
+                    return Err(Error::bad_value(self.says(
+                        "$and/$or/$nor must be a nonempty array",
+                        format!("${name} argument must be a non-empty array"),
+                    )));
+                }
+                let mut children = Vec::new();
+                for entry in array.iter() {
+                    let Value::Document(entry) = entry else {
+                        return Err(Error::bad_value(self.says(
+                            "$or/$and/$nor entries need to be full objects",
+                            format!("${name} argument's entries must be objects"),
+                        )));
+                    };
+                    children.push(self.document(entry)?);
+                }
+                match name {
+                    "and" => Node::And(children),
+                    "or" => Node::Or(children),
+                    _ => Node::Nor(children),
+                }
+            }
+            "comment" => return Ok(None),
+            "alwaysTrue" | "alwaysFalse" => {
+                let number = integer_to_long(key, value)?;
+                if number != 1 {
+                    return Err(Error::failed_to_parse(format!("${name} must be an integer value of 1")));
+                }
+                if name == "alwaysTrue" { Node::AlwaysTrue } else { Node::AlwaysFalse }
+            }
+            "ref" | "id" | "db" => Node::Leaf { path: Path::parse(key), test: self.comparison(Op::Eq, key, value)? },
+            "expr" | "where" | "text" | "sampleRate" if self.level == Level::Sub => {
+                return Err(Error::bad_value(format!("${name} can only be applied to the top-level document")));
+            }
+            "expr" | "where" | "text" | "jsonSchema" | "sampleRate" => {
+                return Err(Error::not_implemented(format!("the ${name} query operator")));
+            }
+            _ if name.starts_with('_') && is_internal_pathless(name) => {
+                return Err(Error::not_implemented(format!("the ${name} query operator")));
+            }
+            _ => {
+                let hint = if name == "not" {
+                    ". If you are trying to negate an entire expression, use $nor."
+                } else {
+                    ". If you have a field name that starts with a '$' symbol, consider using $getField or $setField."
+                };
+                return Err(Error::bad_value(format!("unknown top level operator: {key}{hint}")));
+            }
+        }))
+    }
+
+    /// `parseSub`: the operators of one path (`{$gt: 1, $lt: 5}`).
+    fn operators(&self, path: &Path, operators: Doc<'_>, out: &mut Vec<Node>) -> Result<()> {
+        if let Some((first, Value::Document(_) | Value::Array(_))) = operators.first()
+            && matches!(first, "$near" | "$nearSphere" | "$geoNear")
+        {
+            return Err(Error::not_implemented(format!("the {first} query operator")));
+        }
+        for (key, value) in operators.iter() {
+            // The operators that hold filters recurse; the others go through a function of their
+            // own, whose frame is not on the stack once per level of a deep filter.
+            let node = match key {
+                "$not" => Some(self.not(path, value)?),
+                "$elemMatch" => Some(self.elem_match(path, value)?),
+                "$all" => Some(self.all(path, value)?),
+                _ => self.operator(path, operators, key, value)?,
+            };
+            if let Some(node) = node {
+                out.push(node);
+            }
+        }
+        Ok(())
+    }
+
+    /// `parseSubField`: one operator of a path, other than `$not`, `$elemMatch` and `$all`.
+    #[inline(never)]
+    fn operator(&self, path: &Path, context: Doc<'_>, key: &str, value: Value<'_>) -> Result<Option<Node>> {
+        let leaf = |test| Ok(Some(Node::Leaf { path: path.clone(), test }));
+        let name = path.dotted();
+        match key {
+            "$eq" => leaf(self.comparison(Op::Eq, &name, value)?),
+            "$lt" => leaf(self.comparison(Op::Lt, &name, value)?),
+            "$lte" => leaf(self.comparison(Op::Lte, &name, value)?),
+            "$gt" => leaf(self.comparison(Op::Gt, &name, value)?),
+            "$gte" => leaf(self.comparison(Op::Gte, &name, value)?),
+            "$ne" => {
+                if matches!(value, Value::Regex(..)) {
+                    return Err(Error::bad_value("Can't have regex as arg to $ne."));
+                }
+                Ok(Some(Node::Not(Box::new(Node::Leaf {
+                    path: path.clone(),
+                    test: self.comparison(Op::Eq, &name, value)?,
+                }))))
+            }
+            "$in" | "$nin" => {
+                let Value::Array(array) = value else {
+                    return Err(Error::bad_value(format!("{key} needs an array")));
+                };
+                let mut set = InSet {
+                    values: Vec::new(),
+                    regexes: Vec::new(),
+                    has_null: false,
+                    null_matches: self.null_matches(),
+                };
+                for element in array.iter() {
+                    if is_expression_document(element, false) {
+                        return Err(Error::bad_value("cannot nest $ under $in"));
+                    }
+                    match element {
+                        Value::Regex(pattern, options) => set.regexes.push(Regex::new(pattern, options)?),
+                        Value::Undefined => {
+                            return Err(Error::bad_value(self.says(
+                                "InMatchExpression equality cannot be undefined",
+                                "Cannot insert undefined into InListData",
+                            )));
+                        }
+                        Value::Null => {
+                            set.has_null = true;
+                            set.values.push(Bson::Null);
+                        }
+                        other => set.values.push(other.to_bson()),
+                    }
+                }
+                let node = Node::Leaf { path: path.clone(), test: Test::In(set) };
+                Ok(Some(if key == "$nin" { Node::Not(Box::new(node)) } else { node }))
+            }
+            "$size" => {
+                let size = integer_to_non_negative_int(key, value)
+                    .map_err(|error| Error::bad_value(format!("Failed to parse $size. {}", error.message())))?;
+                leaf(Test::Size(size))
+            }
+            "$exists" => {
+                let node = Node::Leaf { path: path.clone(), test: Test::Exists };
+                Ok(Some(if value.truthy() || matches!(value, Value::Document(_) | Value::Array(_)) {
+                    node
+                } else {
+                    Node::Not(Box::new(node))
+                }))
+            }
+            "$type" => {
+                let types = parse_type_set(value)?;
+                if types.types.is_empty() && !types.numbers {
+                    return Err(Error::failed_to_parse(format!("{name} must match at least one type")));
+                }
+                leaf(Test::Type(types))
+            }
+            "$mod" => leaf(parse_mod(value)?),
+            "$options" => {
+                if context.iter().any(|(key, _)| key == "$regex") {
+                    Ok(None)
+                } else {
+                    Err(Error::bad_value("$options needs a $regex"))
+                }
+            }
+            "$regex" => leaf(Test::Regex(Box::new(parse_regex_document(context)?))),
+            "$not" | "$elemMatch" | "$all" => unreachable!("{key} is parsed by `operators`"),
+            "$within" | "$geoWithin" | "$geoIntersects" | "$near" | "$nearSphere" | "$geoNear" | "$minDistance"
+            | "$maxDistance" | "$bitsAllClear" | "$bitsAllSet" | "$bitsAnyClear" | "$bitsAnySet" => {
+                Err(Error::not_implemented(format!("the {key} query operator")))
+            }
+            _ if key.starts_with("$_internal") && is_internal_path_operator(&key[1..]) => {
+                Err(Error::not_implemented(format!("the {key} query operator")))
+            }
+            "$where" => Err(Error::bad_value("$where cannot be applied to a field")),
+            _ => Err(Error::bad_value(format!("unknown operator: {key}"))),
+        }
+    }
+
+    /// `$not`: a regex, or a document of operators.
+    fn not(&self, path: &Path, value: Value<'_>) -> Result<Node> {
+        if let Value::Regex(pattern, options) = value {
+            let regex = Regex::new(pattern, options)?;
+            return Ok(Node::Not(Box::new(Node::Leaf { path: path.clone(), test: Test::Regex(Box::new(regex)) })));
+        }
+        let Value::Document(operators) = value else {
+            return Err(Error::bad_value(
+                self.says("$not needs a regex or a document", "$not argument must be a regex or an object"),
+            ));
+        };
+        if operators.is_empty() {
+            return Err(Error::bad_value(
+                self.says("$not cannot be empty", "$not argument must be a non-empty object"),
+            ));
+        }
+        let mut children = Vec::new();
+        self.operators(path, operators, &mut children)?;
+        Ok(Node::Not(Box::new(Node::And(children))))
+    }
+
+    fn elem_match(&self, path: &Path, value: Value<'_>) -> Result<Node> {
+        let Value::Document(object) = value else {
+            return Err(Error::bad_value("$elemMatch needs an Object"));
+        };
+        let value_form = is_expression_document(value, true)
+            && object.first().is_some_and(|(key, _)| !is_pathless_operator(&key[1..]));
+        if value_form {
+            let mut children = Vec::new();
+            self.sub().operators(&Path::empty(), object, &mut children)?;
+            return Ok(Node::Leaf { path: path.clone(), test: Test::ElemMatchValue(children) });
+        }
+        let sub = self.sub().document(object)?;
+        Ok(Node::Leaf { path: path.clone(), test: Test::ElemMatchObject(Box::new(sub)) })
+    }
+
+    fn all(&self, path: &Path, value: Value<'_>) -> Result<Node> {
+        let Value::Array(array) = value else {
+            return Err(Error::bad_value("$all needs an array"));
+        };
+        let first_is_elem_match = matches!(array.get(0), Some(Value::Document(first))
+            if first.first().is_some_and(|(key, _)| key == "$elemMatch"));
+        let mut children = Vec::new();
+        if first_is_elem_match {
+            for element in array.iter() {
+                let Value::Document(object) = element else {
+                    return Err(Error::bad_value("$all/$elemMatch has to be consistent"));
+                };
+                match object.first() {
+                    Some(("$elemMatch", inner)) => children.push(self.elem_match(path, inner)?),
+                    _ => return Err(Error::bad_value("$all/$elemMatch has to be consistent")),
+                }
+            }
+            return Ok(Node::And(children));
+        }
+        for element in array.iter() {
+            match element {
+                Value::Regex(pattern, options) => children.push(Node::Leaf {
+                    path: path.clone(),
+                    test: Test::Regex(Box::new(Regex::new(pattern, options)?)),
+                }),
+                Value::Document(object) if object.first().is_some_and(|(key, _)| is_path_accepting_keyword(key)) => {
+                    return Err(Error::bad_value("no $ expressions in $all"));
+                }
+                other => children
+                    .push(Node::Leaf { path: path.clone(), test: self.comparison(Op::Eq, &path.dotted(), other)? }),
+            }
+        }
+        Ok(if children.is_empty() { Node::AlwaysFalse } else { Node::And(children) })
+    }
+}
+
+/// `isExpressionDocument`: a non-empty document whose first field starts with `$`, and that is
+/// not a DBRef.
+fn is_expression_document(value: Value<'_>, allow_incomplete_dbref: bool) -> bool {
+    let Value::Document(document) = value else { return false };
+    let Some((first, _)) = document.first() else { return false };
+    if !first.starts_with('$') {
+        return false;
+    }
+    !is_dbref_document(document, allow_incomplete_dbref)
+}
+
+fn is_dbref_document(document: Doc<'_>, allow_incomplete: bool) -> bool {
+    let (mut has_ref, mut has_id, mut has_db) = (false, false, false);
+    for (key, _) in document.iter() {
+        match key {
+            "$ref" => has_ref = true,
+            "$id" => has_id = true,
+            "$db" => has_db = true,
+            _ => {}
+        }
+        if has_ref && has_id {
+            break;
+        }
+    }
+    if allow_incomplete { has_ref || has_id || has_db } else { has_ref && has_id }
+}
+
+/// The operators that take no path (`retrievePathlessParser`).
+fn is_pathless_operator(name: &str) -> bool {
+    matches!(
+        name,
+        "alwaysFalse"
+            | "alwaysTrue"
+            | "and"
+            | "comment"
+            | "db"
+            | "expr"
+            | "id"
+            | "jsonSchema"
+            | "nor"
+            | "or"
+            | "ref"
+            | "sampleRate"
+            | "text"
+            | "where"
+    ) || is_internal_pathless(name)
+}
+
+fn is_internal_pathless(name: &str) -> bool {
+    matches!(
+        name,
+        "_internalBucketGeoWithin"
+            | "_internalPath"
+            | "_internalSchemaAllowedProperties"
+            | "_internalSchemaCond"
+            | "_internalSchemaMaxProperties"
+            | "_internalSchemaMinProperties"
+            | "_internalSchemaRootDocEq"
+            | "_internalSchemaXor"
+    )
+}
+
+fn is_internal_path_operator(name: &str) -> bool {
+    matches!(
+        name,
+        "_internalExprEq"
+            | "_internalExprGt"
+            | "_internalExprGte"
+            | "_internalExprLt"
+            | "_internalExprLte"
+            | "_internalEqHash"
+            | "_internalSchemaAllElemMatchFromIndex"
+            | "_internalSchemaBinDataEncryptedType"
+            | "_internalSchemaBinDataSubType"
+            | "_internalSchemaEq"
+            | "_internalSchemaFmod"
+            | "_internalSchemaMatchArrayIndex"
+            | "_internalSchemaMaxItems"
+            | "_internalSchemaMaxLength"
+            | "_internalSchemaMinItems"
+            | "_internalSchemaMinLength"
+            | "_internalSchemaObjectMatch"
+            | "_internalSchemaType"
+            | "_internalSchemaUniqueItems"
+    )
+}
+
+/// Whether a field name is an operator that takes a path (`parsePathAcceptingKeyword`).
+pub(crate) fn is_path_accepting_keyword(key: &str) -> bool {
+    let Some(name) = key.strip_prefix('$') else { return false };
+    matches!(
+        name,
+        "all"
+            | "bitsAllClear"
+            | "bitsAllSet"
+            | "bitsAnyClear"
+            | "bitsAnySet"
+            | "elemMatch"
+            | "eq"
+            | "exists"
+            | "geoIntersects"
+            | "geoNear"
+            | "geoWithin"
+            | "gt"
+            | "gte"
+            | "in"
+            | "lt"
+            | "lte"
+            | "mod"
+            | "ne"
+            | "near"
+            | "nearSphere"
+            | "nin"
+            | "options"
+            | "regex"
+            | "size"
+            | "type"
+            | "within"
+    ) || is_internal_path_operator(name)
+}
+
+/// `parseRegexDocument`: `$regex` with `$options`, in either order.
+fn parse_regex_document(context: Doc<'_>) -> Result<Regex> {
+    let mut pattern: &str = "";
+    let mut options: &str = "";
+    for (key, value) in context.iter() {
+        match key {
+            "$regex" => match value {
+                Value::String(text) => pattern = text,
+                Value::Regex(regex_pattern, flags) => {
+                    pattern = regex_pattern;
+                    if !flags.is_empty() {
+                        if !options.is_empty() {
+                            return Err(Error::server(51074, "options set in both $regex and $options"));
+                        }
+                        options = flags;
+                    }
+                }
+                _ => return Err(Error::bad_value("$regex has to be a string")),
+            },
+            "$options" => {
+                let Value::String(text) = value else {
+                    return Err(Error::bad_value("$options has to be a string"));
+                };
+                if !options.is_empty() {
+                    return Err(Error::server(51075, "options set in both $regex and $options"));
+                }
+                options = text;
+            }
+            _ => {}
+        }
+    }
+    Regex::new(pattern, options)
+}
+
+/// `parseMOD`.
+fn parse_mod(value: Value<'_>) -> Result<Test> {
+    let Value::Array(array) = value else {
+        return Err(Error::bad_value("malformed mod, needs to be an array"));
+    };
+    let mut elements = array.iter();
+    let Some(divisor) = elements.next() else {
+        return Err(Error::bad_value("malformed mod, not enough elements"));
+    };
+    if !divisor.is_number() {
+        return Err(Error::bad_value("malformed mod, divisor not a number"));
+    }
+    let Some(remainder) = elements.next() else {
+        return Err(Error::bad_value("malformed mod, not enough elements"));
+    };
+    if !remainder.is_number() {
+        return Err(Error::bad_value("malformed mod, remainder not a number"));
+    }
+    if elements.next().is_some() {
+        return Err(Error::bad_value("malformed mod, too many elements"));
+    }
+    let divisor = coerce_to_long(divisor).map_err(|reason| {
+        Error::bad_value(format!("malformed mod, divisor value is invalid :: caused by :: {reason}"))
+    })?;
+    let remainder = coerce_to_long(remainder).map_err(|reason| {
+        Error::bad_value(format!("malformed mod, remainder value is invalid :: caused by :: {reason}"))
+    })?;
+    if divisor == 0 {
+        return Err(Error::bad_value("divisor cannot be 0"));
+    }
+    Ok(Test::Mod(divisor, remainder))
+}
+
+/// `BSONElement::tryCoerce` to a `long long`: numbers truncated toward zero.
+fn coerce_to_long(value: Value<'_>) -> std::result::Result<i64, String> {
+    match value {
+        Value::Int32(number) => Ok(i64::from(number)),
+        Value::Int64(number) => Ok(number),
+        Value::Double(number) => {
+            if number.is_nan() || number.is_infinite() {
+                return Err("Unable to coerce NaN/Inf to integral type".to_owned());
+            }
+            let truncated = number.trunc();
+            if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&truncated) {
+                return Err("Out of bounds coercing to integral value".to_owned());
+            }
+            Ok(truncated as i64)
+        }
+        Value::Decimal128(number) => {
+            let value = Dec::from(number);
+            if matches!(value, Dec::NaN | Dec::Infinity { .. }) {
+                return Err("Unable to coerce NaN/Inf to integral type".to_owned());
+            }
+            truncate_decimal(value).ok_or_else(|| "Out of bounds coercing to integral value".to_owned())
+        }
+        _ => Err("Unable to coerce value to integral type".to_owned()),
+    }
+}
+
+/// `MatcherTypeSet::parse`.
+fn parse_type_set(value: Value<'_>) -> Result<TypeSet> {
+    let mut types = TypeSet::default();
+    match value {
+        Value::Array(array) => {
+            for element in array.iter() {
+                add_type(element, &mut types)?;
+            }
+        }
+        other => add_type(other, &mut types)?,
+    }
+    Ok(types)
+}
+
+fn add_type(value: Value<'_>, types: &mut TypeSet) -> Result<()> {
+    match value {
+        Value::String(alias) => {
+            if alias == "number" {
+                types.numbers = true;
+                return Ok(());
+            }
+            match type_from_name(alias) {
+                Some(element_type) => types.types.push(element_type),
+                None if alias == "missing" => {
+                    return Err(Error::bad_value(
+                        "'missing' is not a legal type name. To query for non-existence of a field, use {$exists:false}.",
+                    ));
+                }
+                None => return Err(Error::bad_value(format!("Unknown type name alias: {alias}"))),
+            }
+            Ok(())
+        }
+        number if number.is_number() => {
+            let display_number = display::printf_g(number_as_f64(number), 6);
+            let code = integer_to_long("", number).ok().and_then(|code| i32::try_from(code).ok());
+            match code {
+                Some(0) => Err(Error::bad_value(format!(
+                    "Invalid numerical type code: {display_number}. Instead use {{$exists:false}}."
+                ))),
+                Some(code) => match type_from_number(code) {
+                    Some(element_type) => {
+                        types.types.push(element_type);
+                        Ok(())
+                    }
+                    None => Err(Error::bad_value(format!("Invalid numerical type code: {display_number}"))),
+                },
+                None => Err(Error::bad_value(format!("Invalid numerical type code: {display_number}"))),
+            }
+        }
+        _ => Err(Error::type_mismatch("type must be represented as a number or a string")),
+    }
+}
+
+/// A number as a double (`BSONElement::number()`).
+pub(crate) fn number_as_f64(value: Value<'_>) -> f64 {
+    match value {
+        Value::Int32(number) => f64::from(number),
+        Value::Int64(number) => number as f64,
+        Value::Double(number) => number,
+        Value::Decimal128(number) => Dec::from(number).to_f64(),
+        _ => 0.0,
+    }
+}
+
+/// `BSONElement::parseIntegerElementToLong`, with the element's name for messages.
+pub(crate) fn integer_to_long(name: &str, value: Value<'_>) -> Result<i64> {
+    let shown = || display::element(name, value, Length::Full);
+    match value {
+        Value::Int32(number) => Ok(i64::from(number)),
+        Value::Int64(number) => Ok(number),
+        Value::Double(number) => {
+            if number.is_nan() {
+                return Err(Error::failed_to_parse(format!("Expected an integer, but found NaN in: {}", shown())));
+            }
+            if number >= 9_223_372_036_854_775_808.0 || number < -9_223_372_036_854_775_808.0 {
+                return Err(Error::failed_to_parse(format!("Cannot represent as a 64-bit integer: {}", shown())));
+            }
+            if number != (number as i64) as f64 {
+                return Err(Error::failed_to_parse(format!("Expected an integer: {}", shown())));
+            }
+            Ok(number as i64)
+        }
+        Value::Decimal128(number) => Dec::from(number)
+            .to_i64_exact()
+            .ok_or_else(|| Error::failed_to_parse(format!("Cannot represent as a 64-bit integer: {}", shown()))),
+        _ => Err(Error::failed_to_parse(format!("Expected a number in: {}", shown()))),
+    }
+}
+
+/// `BSONElement::parseIntegerElementToNonNegativeInt`.
+fn integer_to_non_negative_int(name: &str, value: Value<'_>) -> Result<i64> {
+    let number = integer_to_long(name, value)?;
+    if number < i64::from(i32::MIN) || number > i64::from(i32::MAX) {
+        return Err(Error::failed_to_parse(format!(
+            "Cannot represent {} in an int",
+            display::element(name, value, Length::Full)
+        )));
+    }
+    if number < 0 {
+        return Err(Error::failed_to_parse(format!(
+            "Expected a non-negative number in: {}",
+            display::element(name, value, Length::Full)
+        )));
+    }
+    Ok(number)
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::doc;
+
+    use super::*;
+
+    fn matches(filter: Document, document: Document) -> bool {
+        Filter::new(&filter).unwrap().matches(&document).unwrap()
+    }
+
+    #[test]
+    fn equality_reads_array_elements() {
+        assert!(matches(doc! {"a": 1}, doc! {"a": [3, 1]}));
+        assert!(matches(doc! {"a": [3, 1]}, doc! {"a": [3, 1]}));
+        assert!(matches(doc! {"a": {"$eq": 1.0}}, doc! {"a": 1_i64}));
+        assert!(!matches(doc! {"a": 1}, doc! {"a": "1"}));
+    }
+
+    #[test]
+    fn null_matches_missing() {
+        assert!(matches(doc! {"a": null}, doc! {}));
+        assert!(matches(doc! {"a.b": null}, doc! {"a": [{"c": 1}]}));
+        assert!(!matches(doc! {"a.b": null}, doc! {"a": [1, 2]}));
+        assert!(matches(doc! {"a": {"$ne": null}}, doc! {"a": 1}));
+    }
+
+    #[test]
+    fn conditions_on_one_path_read_it_separately() {
+        assert!(matches(doc! {"a": {"$gt": 1, "$lt": 5}}, doc! {"a": [0, 10]}));
+        assert!(!matches(doc! {"a": {"$elemMatch": {"$gt": 1, "$lt": 5}}}, doc! {"a": [0, 10]}));
+    }
+
+    #[test]
+    fn refusals() {
+        let error = Filter::new(&doc! {"$foo": 1}).unwrap_err();
+        assert_eq!(error.code(), Some(2));
+        assert!(error.message().starts_with("unknown top level operator: $foo."));
+        assert_eq!(Filter::new(&doc! {"a": {"$in": 1}}).unwrap_err().message(), "$in needs an array");
+        assert!(matches!(Filter::new(&doc! {"$text": {"$search": "x"}}), Err(Error::NotImplemented { .. })));
+    }
+
+    #[test]
+    fn filters_that_nest_too_deep_are_refused() {
+        // `{$and: [{$and: [... {x: 1}]}]}`, 10,000 deep: refused, not a stack overflow.
+        let deep = depth::nest(&[("$and", 0x04), ("0", 0x03)].repeat(10_000));
+        let error = Filter::parse(deep.as_ref(), &Options::default()).unwrap_err();
+        assert_eq!(error.code(), Some(15));
+        assert!(error.message().starts_with("BSONObj exceeds maximum nested object depth in element with field name"));
+        let deep = depth::nest(&[("$and", 0x04), ("0", 0x03)].repeat(99));
+        assert!(Filter::parse(deep.as_ref(), &Options::default()).is_ok());
+    }
+
+    #[test]
+    fn the_deepest_filters_the_server_takes_run() {
+        // On a test thread's 2 MiB stack, unoptimized: filters nested as deep as the server
+        // takes them in a find, matched against documents nested as deep as it stores them.
+        let options = Options::default();
+        let stored = depth::nest(&[("a", 0x04), ("0", 0x03)].repeat(90));
+        let owned = Document::try_from(stored.as_ref()).unwrap();
+        let mut equal = [("a", 0x04), ("0", 0x03)].repeat(99);
+        equal.push(("x", 0x03));
+        let path = bson::RawDocumentBuf::try_from(&doc! {vec!["a"; 180].join("."): 1}).unwrap();
+        let filters = [
+            depth::nest(&[("$and", 0x04), ("0", 0x03)].repeat(99)),
+            depth::nest(&[("$nor", 0x04), ("0", 0x03)].repeat(99)),
+            depth::nest(&[("a", 0x03), ("$elemMatch", 0x03)].repeat(99)),
+            depth::nest(&[("a", 0x03), ("$not", 0x03), ("$elemMatch", 0x03)].repeat(66)),
+            depth::nest(&[("a", 0x03), ("$all", 0x04), ("0", 0x03), ("$elemMatch", 0x03)].repeat(49)),
+            depth::nest(
+                &[&[("a", 0x03)], &[("$elemMatch", 0x03), ("$not", 0x03)].repeat(98)[..], &[("$elemMatch", 0x03)]]
+                    .concat(),
+            ),
+            depth::nest(&equal),
+            path,
+        ];
+        for filter in &filters {
+            let filter = Filter::parse(filter.as_ref(), &options).unwrap();
+            filter.matches(stored.as_ref()).unwrap();
+            filter.matches(&owned).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_regex_that_runs_out_of_steps_refuses_the_answer() {
+        // Under `$not` and `$nor`, a regex that gave up would otherwise make the document match.
+        let text = format!("{}!", "a".repeat(40));
+        let pattern = r"^((?=\w)\w+)+$";
+        let regex = bson::Regex {
+            pattern: bson::raw::CString::try_from(pattern).unwrap(),
+            options: bson::raw::CString::try_from("").unwrap(),
+        };
+        for (filter, document) in [
+            (doc! {"a": {"$regex": pattern}}, doc! {"a": text.as_str()}),
+            (doc! {"a": {"$not": {"$regex": pattern}}}, doc! {"a": text.as_str()}),
+            (doc! {"$nor": [{"a": {"$regex": pattern}}]}, doc! {"a": text.as_str()}),
+            (doc! {"a": {"$nin": [regex]}}, doc! {"a": text.as_str()}),
+            (doc! {"a": {"$elemMatch": {"$not": {"$regex": pattern}}}}, doc! {"a": [text.as_str()]}),
+        ] {
+            let error = Filter::new(&filter).unwrap().matches(&document).unwrap_err();
+            assert!(matches!(error, Error::NotImplemented { .. }), "{filter}: {error:?}");
+        }
+        // A document the regex settles quickly still matches.
+        assert!(matches(doc! {"a": {"$not": {"$regex": pattern}}}, doc! {"a": "!"}));
+    }
+}
