@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -10,6 +11,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, F, ObjectId, field
+from tests.integration.conftest import FailPoints
 
 
 class Address(bsonic.Document):
@@ -800,3 +802,138 @@ async def test_with_options_and_untyped_paths(models: bsonic.Client) -> None:
     await ada.refresh()
     await ada.update(F("legacy").remove())
     assert "legacy" not in await stored(models, User, ada.id)
+
+
+# ---- writes whose outcome is unknown, and cancelled writes (design section 6.7) ----------------
+
+
+async def cancelled_after_sending(
+    client: bsonic.Client, fail_points: FailPoints, command: str, write: Callable[[], Awaitable[object]]
+) -> bsonic.Event:
+    """Cancels ``write`` while the server holds its command, and returns its ``operation.cancelled`` event."""
+    reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
+    unsubscribe = client.on("operation.cancelled", reported.put_nowait)
+    try:
+        async with fail_points.fail([command], blockConnection=True, blockTimeMS=300):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.1):
+                    await write()
+            return await asyncio.wait_for(reported.get(), 10)
+    finally:
+        unsubscribe()
+
+
+async def test_a_cancelled_create_that_was_applied_is_settled_by_creating_again(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    users = models.model(User)
+    ada = User(email="ada@example.com", name="Ada")
+    event = await cancelled_after_sending(models, fail_points, "insert", lambda: users.create(ada))
+    assert event.fields["outcome"] == "applied"
+    assert not ada.is_loaded  # as before the call
+    assert await users.create(ada) is ada  # it was applied: settled, not sent again
+    assert ada.is_loaded
+    assert (await stored(models, User, ada.id))["version"] == ada.version
+    assert await users.find().count() == 1
+    ada.name = "Ada Lovelace"
+    await ada.save()
+
+
+async def test_a_create_whose_answer_was_lost_is_sent_again_by_the_next_call(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    notes = models.model(Note)
+    note = Note(title="draft")
+    expected = r"create\(\) of a Note: .*\(create\(\) again\)"
+    async with fail_points.fail(["insert"], times=2, closeConnection=True):  # the retry's too
+        with pytest.raises(bsonic.WriteOutcomeUnknownError, match=expected) as caught:
+            await notes.create(note)
+    assert not caught.value.retryable
+    assert caught.value.operation == "insert_one"
+    assert isinstance(caught.value.__cause__, bsonic.WriteOutcomeUnknownError)
+    assert isinstance(caught.value.__cause__.__cause__, bsonic.NetworkError)
+    assert not note.is_loaded
+    assert await notes.create(note) is note  # not applied: sent again
+    assert note.is_loaded
+    assert await notes.find().count() == 1
+
+
+async def test_a_cancelled_save_that_was_applied_succeeds_without_writing_again(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    read = ada.version
+    ada.name = "Ada Lovelace"
+    event = await cancelled_after_sending(models, fail_points, "update", lambda: users.save(ada))
+    assert event.fields["outcome"] == "applied"
+    assert ada.version == read
+    await users.save(ada)  # the stored version is the one the save set: no conflict, nothing sent
+    assert ada.version != read
+    assert (await stored(models, User, ada.id))["version"] == ada.version
+    ada.visits = 2
+    await users.save(ada)
+    assert (await stored(models, User, ada.id))["visits"] == 2
+
+
+async def test_an_update_whose_outcome_was_unknown_is_not_applied_twice(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    event = await cancelled_after_sending(
+        models, fail_points, "findAndModify", lambda: users.update(ada, User.visits.increment())
+    )
+    assert event.fields["outcome"] == "applied"
+    assert ada.visits == 0
+    assert await users.update(ada, User.visits.increment()) is ada  # its retry: settled, not sent again
+    assert ada.visits == 1
+    await users.update(ada, User.visits.increment(2))  # other actions go on from there
+    assert ada.visits == 3
+    assert (await stored(models, User, ada.id))["visits"] == 3
+
+
+async def test_an_unknown_update_of_an_unversioned_model_waits_for_a_refresh(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    notes = models.model(Note)
+    note = await notes.create(Note(title="draft"))
+    event = await cancelled_after_sending(
+        models, fail_points, "findAndModify", lambda: notes.update(note, Note.stars.increment())
+    )
+    assert event.fields["outcome"] == "applied"
+    with pytest.raises(bsonic.WriteOutcomeUnknownError, match=r"refresh\(\) the instance"):
+        await notes.update(note, Note.stars.increment())
+    with pytest.raises(bsonic.WriteOutcomeUnknownError):
+        await note.save()
+    await notes.refresh(note)
+    assert note.stars == 1
+    await notes.update(note, Note.stars.increment())
+    assert (await stored(models, Note, note.id))["stars"] == 2
+
+
+async def test_a_cancelled_delete_that_was_applied_returns_none_once_settled(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    event = await cancelled_after_sending(models, fail_points, "findAndModify", lambda: users.delete(ada))
+    assert event.fields["outcome"] == "applied"
+    assert ada.is_loaded
+    assert await users.delete(ada) is None
+    assert not ada.is_loaded
+    assert await users.get(ada.id) is None
+
+
+async def test_an_unknown_write_of_a_batch_is_settled_by_the_instance(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    notes = models.model(Note)
+    note = Note(title="draft")
+    async with fail_points.fail(["insert"], times=2, closeConnection=True):
+        with pytest.raises(bsonic.BatchWriteError) as caught:
+            await notes.batch_create([note])
+    (failed,) = caught.value.failed
+    assert isinstance(failed.error, bsonic.WriteOutcomeUnknownError)
+    assert await notes.create(note) is note  # not applied: sent again
+    assert await notes.find().count() == 1

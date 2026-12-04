@@ -46,13 +46,47 @@ async def test_writes_are_retried_once_where_mongodb_makes_it_safe(
 ) -> None:
     async with fail_points.fail(["insert"], errorCode=6, errorLabels=["RetryableWriteError"]):  # HostUnreachable
         if topology == "standalone":  # no retryable writes without a replica set
-            with pytest.raises(bsonic.ServerError) as caught:
+            # The driver checks a connection out for the retry before it finds that a standalone
+            # server takes none: a retryable error may have ended a retry, so the outcome is unknown.
+            with pytest.raises(bsonic.WriteOutcomeUnknownError) as caught:
                 await collection.insert_one({"_id": 1})
-            assert caught.value.retryable
-            assert "RetryableWriteError" in caught.value.labels
+            assert not caught.value.retryable
+            cause = caught.value.__cause__
+            assert isinstance(cause, bsonic.ServerError)
+            assert cause.retryable
+            assert "RetryableWriteError" in cause.labels
         else:
             await collection.insert_one({"_id": 1})
     assert await collection.count_documents({"_id": 1}) == (0 if topology == "standalone" else 1)
+
+
+async def test_a_write_whose_answer_was_lost_has_an_unknown_outcome(
+    collection: bsonic.Collection, fail_points: FailPoints, topology: str
+) -> None:
+    # The server closes the connection before it runs the command, on the retry too: neither
+    # attempt was applied, and nothing tells the client so.
+    async with fail_points.fail(["insert", "update", "delete"], times=6, closeConnection=True):
+        with pytest.raises(bsonic.WriteOutcomeUnknownError) as caught:
+            await collection.insert_one({"_id": 1})
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await collection.update_many({}, {"$inc": {"n": 1}})
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await collection.delete_one({"_id": 1})
+    error = caught.value
+    assert (error.operation, error.retryable) == ("insert_one", False)
+    assert isinstance(error.__cause__, bsonic.NetworkError)
+    assert "may have been applied" in str(error)
+    assert await collection.count_documents() == 0
+
+
+async def test_a_write_refused_before_it_was_sent_keeps_its_error(
+    collection: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    async with fail_points.fail(["insert"], errorCode=2):  # BadValue: an answer
+        with pytest.raises(bsonic.CommandError):
+            await collection.insert_one({"_id": 1})
+    with pytest.raises(bsonic.InvalidDocumentError):  # refused before it was sent
+        await collection.insert_one({"tags": {"a"}})
 
 
 async def test_write_concern_errors_say_the_write_was_applied(
@@ -74,6 +108,60 @@ async def test_server_time_limits_raise_operation_timeouts(
             await collection.find({}, max_time=5).to_list()
     assert caught.value.code == 50
     assert caught.value.retryable
+
+
+async def test_the_client_timeout_leaves_a_sent_write_unknown(
+    mongodb_uri: str, app_name: str, fail_points: FailPoints, database: bsonic.Database
+) -> None:
+    await database["items"].insert_one({"_id": 1})
+    async with bsonic.Client(mongodb_uri, app_name=app_name, timeout=0.2) as client:
+        collection = client[database.name]["items"]
+        async with fail_points.fail(["update"], blockConnection=True, blockTimeMS=600):
+            with pytest.raises(bsonic.WriteOutcomeUnknownError, match="the client's timeout expired") as caught:
+                await collection.update_one({"_id": 1}, {"$inc": {"n": 1}})
+        cause = caught.value.__cause__
+        assert isinstance(cause, bsonic.OperationTimeoutError)
+        assert cause.code is None
+
+
+async def test_a_cancelled_write_that_was_sent_finishes_and_reports_its_outcome(
+    mongodb_uri: str, app_name: str, fail_points: FailPoints, database: bsonic.Database
+) -> None:
+    await database["items"].insert_one({"_id": 0})
+    async with bsonic.Client(mongodb_uri, app_name=app_name) as client:
+        reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
+        client.on("operation.cancelled", reported.put_nowait)
+        collection = client[database.name]["items"]
+        async with fail_points.fail(["insert"], blockConnection=True, blockTimeMS=400):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.1):
+                    await collection.insert_one({"_id": 1})
+            event = await asyncio.wait_for(reported.get(), 10)
+        assert event.fields["outcome"] == "applied"
+        assert (event.fields["operation"], event.fields["database"]) == ("insert_one", database.name)
+        assert event.level == "warning"
+        assert await collection.count_documents({"_id": 1}) == 1
+
+
+async def test_a_cancelled_write_not_sent_yet_is_never_sent(
+    mongodb_uri: str, app_name: str, fail_points: FailPoints, database: bsonic.Database
+) -> None:
+    await database["items"].insert_one({"_id": 0})
+    async with bsonic.Client(mongodb_uri, app_name=app_name, max_pool_size=1) as client:
+        reported: list[bsonic.Event] = []
+        client.on("operation.cancelled", reported.append)
+        collection = client[database.name]["items"]
+        await collection.find_one({})  # the pool's only connection is open
+        async with fail_points.fail(["find"], blockConnection=True, blockTimeMS=400):
+            # The find holds the only connection: the insert waits for it, and is cancelled first.
+            reading = asyncio.create_task(collection.find_one({}))
+            await asyncio.sleep(0.05)
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.1):
+                    await collection.insert_one({"_id": 1})
+            await reading
+        assert await collection.count_documents({"_id": 1}) == 0
+        assert reported == []
 
 
 async def test_the_client_timeout_interrupts_a_blocked_command(

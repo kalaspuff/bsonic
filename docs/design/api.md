@@ -1308,10 +1308,13 @@ async with client.batch_writer() as batch:  # several kinds of write, several co
 **Cancellation.** A call cancelled by `task.cancel()` or `asyncio.timeout()` raises
 `CancelledError` at once, as asyncio expects, whatever its request's state:
 
-- A write not yet sent is not sent. A write already sent finishes in the core, detached. An
-  `operation.cancelled` event reports its outcome (applied, refused or unknown), hooks after the
-  write do not run, and the instance keeps its state from before the call, with the write
-  remembered as unresolved (below).
+- A write not yet sent is not sent. A write already sent finishes in the core, detached, within
+  the client's `timeout`. An `operation.cancelled` event reports its outcome (applied, refused or
+  unknown), hooks after the write do not run, and the instance keeps its state from before the
+  call, with the write remembered as unresolved (below). A write is sent once a connection was
+  checked out for it. An `insert_many()` that the driver splits into several commands, and a
+  batch, are dropped where they are instead, so that their commands not sent yet are never sent;
+  the instances of a cancelled batch do not remember its writes.
 - An open transaction is aborted. A commit already sent finishes detached, like a write.
 - A cursor is killed, and its prefetched batch dropped ([section 5.4](#54-pages-batches-and-prefetching)).
 
@@ -1320,23 +1323,36 @@ async with client.batch_writer() as batch:  # several kinds of write, several co
 when the client's `timeout=` expires after the request was sent, after a lost answer to a write
 that is not retryable (`update_many()`, `delete_many()`, every write on a standalone server), and
 when a commit's outcome is still unknown at the transaction's deadline. bsonic never sends such a
-write again by itself, and the error is not `.retryable`. Its own retries of retryable writes
-cannot apply a write twice, since the server recognizes a retry ([retryable writes][retryable-writes]).
+write again by itself, and the error is not `.retryable`; its `__cause__` is the failure. Its own
+retries of retryable writes cannot apply a write twice, since the server recognizes a retry
+([retryable writes][retryable-writes]). A retryable error after a retry says nothing of the attempt
+before it, and since the driver checks a connection out for a retry before it finds that the
+deployment takes none (a standalone server), a retryable error after a send counts as unknown there
+too. In a transaction, a write's failure is left as it is: the transaction applies its writes as it
+commits.
 
-**Resolving them.** An instance remembers its unresolved write: the id bsonic generated for it,
-and the version token the write set on a versioned model. Calling the same method on the instance
-again first reads the document by id to settle it. `create()` succeeds without writing when the
-document with that generated id exists (with that token, on a versioned model). `save()` and
-`update()` of a versioned instance succeed without writing when the stored version is that token,
-and are sent again when it is still the version read. `delete()` writes no token and leaves
-nothing to read, so a document that is gone counts as deleted, and `delete()` returns `None`, as
-it does for a document already deleted; one still there with the version read is deleted again.
-That is what dynamoxy's write ids do ([dynamoxy ADR 0016][dynamoxy-adr-0016]), with values bsonic
-writes anyway. Unversioned models can tell less: `put()`, `save()` (whose `$set` is the same the
-second time) and `delete()` (on the same terms) can be sent again, but an increment, a push or a
-write by filter cannot be told apart from another writer's, so bsonic raises
-`WriteOutcomeUnknownError` again until the instance is refreshed. A
-write that must apply once needs a version.
+**Resolving them.** An instance remembers its unresolved write: the id it wrote, and the version
+token the write set on a versioned model. The next write of the instance (any of `create()`,
+`put()`, `save()`, `update()` and `delete()`) first reads the document by id, from the primary, to
+settle it; a write that was applied leaves the instance as it would have, and its hooks after the
+write run then. `create()` succeeds without writing when the document with that id exists with that
+token, on a versioned model, or as it sent it, on an unversioned one (another document with the id
+raises `WriteOutcomeUnknownError`: another writer's, or this one changed since). `save()` and
+`update()` of a versioned instance succeed without writing when the stored version is that token
+(`save()` then writes what changed since, and `update()` with other actions sends them), and are
+sent again when it is still the version read. `delete()` writes no token and leaves nothing to
+read, so a document that is gone counts as deleted, and `delete()` returns `None`, as it does for
+a document already deleted; one still there with the version read is deleted again. That is what
+dynamoxy's write ids do ([dynamoxy ADR 0016][dynamoxy-adr-0016]), with values bsonic writes
+anyway. A request that arrives after that read (a cancelled write still on its way) makes the
+call's own write match nothing, or meet its own id: the call settles the write again then.
+Unversioned models can tell less: `put()`, `save()` (whose `$set` is the same the second time) and
+`delete()` (on the same terms) can be sent again, but an increment, a push, a write with a
+condition or a write by filter cannot be told apart from another writer's, so bsonic raises
+`WriteOutcomeUnknownError` again until the instance is refreshed (as for an update of a versioned
+instance that was not read). A write that must apply once needs a version. A write of a batch whose
+outcome is unknown is remembered too; batches do not settle an instance's earlier write before
+they send theirs.
 
 ## 7. Transactions and sessions
 
@@ -1631,7 +1647,7 @@ BsonicError
 ├── BatchWriteError                       .failed, .unsent, .result, .write_concern_error
 ├── ChangeStreamInvalidatedError          .resume_token
 ├── TransportError                        network failures, server selection and timeouts
-│   └── WriteOutcomeUnknownError          .document; not retryable (section 6.7)
+│   └── WriteOutcomeUnknownError          __cause__; not retryable (section 6.7)
 └── ShutdownError
 ```
 
@@ -1669,9 +1685,9 @@ This is dynamoxy's design with MongoDB's subjects ([ADR 0016](../adr/0016-observ
   Kinds that MongoDB adds: `topology.changed` (a replica set lost or found its primary),
   `server.changed`, `pool.cleared`, `transaction.retry`, `change_stream.resumed`,
   `document.skipped` ([section 3.8](#38-undeclared-keys-and-changing-shapes)) and
-  `client.close_timed_out`; `index.built` and `operation.cancelled`
-  ([section 6.7](#67-cancellation-and-unknown-outcomes)) are still to come. An event that nothing
-  logs or hooks costs one check.
+  `client.close_timed_out` and `operation.cancelled` (a write cancelled after it was sent, and what
+  it did: [section 6.7](#67-cancellation-and-unknown-outcomes)); `index.built` is still to come. An
+  event that nothing logs or hooks costs one check.
 - **OpenTelemetry**, when an SDK is configured (`bsonic[otel]`), turns every command into a
   `CLIENT` span named like `find users`, with the database semantic conventions
   (`db.system.name=mongodb`, `db.namespace`, `db.collection.name`, `db.operation.name`), and

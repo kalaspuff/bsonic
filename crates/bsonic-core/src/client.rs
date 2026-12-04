@@ -283,8 +283,11 @@ async fn within<T>(deadline: Deadline, future: impl Future<Output = Result<T>>) 
 
 /// Whether a write that failed with `error` may have been applied: outside a transaction (whose
 /// writes apply with its commit), a connection was checked out to send it (`sends`), and the
-/// failure is not the server's answer to it, or is the answer to a retry (`sends` beyond the
-/// `commands` it sends without one) that says nothing of what the attempt before it did.
+/// failure is not the server's answer to it, or is a retryable error after a retry (`sends`
+/// beyond the `commands` it sends without one), which says nothing of the attempt before it. The
+/// driver checks a connection out for a retry before it finds that the deployment takes none (a
+/// standalone server, `retryWrites=false`), so a retryable error there counts as one after a
+/// retry too.
 fn outcome_unknown(error: &Error, sends: u32, commands: u32, in_transaction: bool) -> bool {
     if sends == 0 || in_transaction {
         return false;

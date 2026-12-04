@@ -194,6 +194,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   CPU, against 365 ms for PyMongo's dicts and 1.05 s with pydantic's `model_validate()`
   ([Performance](docs/guides/performance.md)). Both crates forbid `unsafe` code, and a contained
   `unsafe` module for building instances was declined ([ADR 0018](docs/adr/0018-no-unsafe-code.md)).
+- Writes whose outcome is unknown: a write whose request was sent and got no answer (the connection
+  failed, the client's `timeout` expired, a retry failed too) raises `WriteOutcomeUnknownError`, not
+  retryable, with that failure as its `__cause__`, on every topology; it was a `NetworkError` or an
+  `OperationTimeoutError`, which said a retry might succeed. A write cancelled (`task.cancel()`,
+  `asyncio.timeout()`) after it may have been sent finishes in the background within the client's
+  `timeout` and reports what it did as an `operation.cancelled` event; one not sent yet is never
+  sent. A model instance remembers such a write of it, and its next write reads the document to
+  settle it: a create, save, update or delete that was applied is not sent again, and what a read
+  cannot tell raises `WriteOutcomeUnknownError` again until `refresh()`
+  ([Unknown outcomes](docs/guides/repositories.md#unknown-outcomes-and-cancelled-writes)).
 
 ## [0.1.0] - Unreleased
 

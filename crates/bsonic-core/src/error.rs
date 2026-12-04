@@ -311,7 +311,9 @@ impl Error {
             ErrorKind::Network => "the connection failed before its answer came",
             ErrorKind::Timeout if cause.code.is_none() => "the client's timeout expired before its answer came",
             ErrorKind::Shutdown => "the client was closed before its answer came",
-            _ if cause.is_retryable() => "the server's answer to its retry says nothing of the first attempt",
+            _ if cause.is_retryable() => {
+                "the retryable error that ended it does not say whether an earlier attempt was applied"
+            }
             _ => "its answer was lost",
         };
         let message = format!(
