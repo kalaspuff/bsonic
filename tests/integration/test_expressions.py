@@ -34,6 +34,7 @@ class Item(bsonic.Model, collection="items"):
     roles: Attr[set[str]] = field(default_factory=set)
     lines: Attr[list[Line]] = field(default_factory=list, max_length=3)
     labels: Attr[dict[str, int]] = field(default_factory=dict)
+    grid: Attr[list[list[int] | None]] = field(default_factory=list)
 
 
 async def store(collection: bsonic.Collection, *items: Item | dict[str, Any]) -> None:
@@ -179,6 +180,30 @@ async def test_sizes(collection: bsonic.Collection) -> None:
     assert await names(collection, Item.lines.size().between(1, 2)) == ["odd", "t1", "t2"]
 
 
+async def test_sizes_of_nested_arrays(collection: bsonic.Collection) -> None:
+    await store(
+        collection,
+        Item(name="short", grid=[[5]]),
+        Item(name="long", grid=[[5, 6]]),
+        Item(name="empty", grid=[[]]),
+        Item(name="none", grid=[None]),
+    )
+    assert await names(collection, Item.grid.elem_match(lambda row: row.size() <= 1)) == ["empty", "short"]
+    assert await names(collection, Item.grid.elem_match(lambda row: row.size() > 1)) == ["long"]
+    assert await names(collection, Item.grid.elem_match(lambda row: row.size().between(1, 2))) == ["long", "short"]
+    assert await names(collection, Item.grid.elem_match(lambda row: ~(row.size() <= 1))) == ["long"]
+
+    compiled = compile_update([Item.grid.where(lambda row: row.size() < 2).set([0])], Item)
+    await collection.update_many({}, compiled.update, array_filters=compiled.array_filters)
+    grids = {document["name"]: document["grid"] async for document in collection.find({})}
+    assert grids == {"short": [[0]], "long": [[5, 6]], "empty": [[0]], "none": [None]}
+
+    for action in (Item.grid.pull(lambda row: row.contains(6)), Item.grid.pull(lambda row: row.size() == 1)):
+        await collection.update_many({}, compile_update([action], Item).update)
+    grids = {document["name"]: document["grid"] async for document in collection.find({})}
+    assert grids == {"short": [], "long": [], "empty": [], "none": [None]}
+
+
 async def test_dict_values_and_free_paths(collection: bsonic.Collection) -> None:
     await store(
         collection,
@@ -256,6 +281,14 @@ async def test_update_actions(collection: bsonic.Collection) -> None:
     document = await apply(collection, "a", Item.age.remove(), Item.balance.max(Decimal(4)))
     assert "age" not in document
     assert Item.from_document(document).balance == Decimal(4)
+
+
+async def test_push_sorts_by_paths_of_the_elements(collection: bsonic.Collection) -> None:
+    await store(collection, Item(name="a", lines=[Line(sku="b", qty=2)]))
+    document = await apply(collection, "a", Item.lines.push(Line(sku="c", qty=1), sort=Line.sku))
+    assert [line["sku"] for line in document["lines"]] == ["b", "c"]
+    document = await apply(collection, "a", Item.lines.push(Line(sku="a", qty=3), sort=Line.qty))
+    assert [line["sku"] for line in document["lines"]] == ["c", "b", "a"]
 
 
 async def test_pull_removes_equal_elements_only(collection: bsonic.Collection) -> None:

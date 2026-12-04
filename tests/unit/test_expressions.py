@@ -81,6 +81,10 @@ class Shop(bsonic.Model, collection="shops"):
     baskets: Attr[list[Basket]] = field(default_factory=list)
 
 
+class Grid(bsonic.Model, collection="grids"):
+    rows: Attr[list[list[int] | None]] = field(default_factory=list)
+
+
 def where(condition: bsonic.Condition) -> dict[str, Any]:
     return condition.to_filter()
 
@@ -209,11 +213,12 @@ def test_sizes() -> None:
     assert where(User.tags.size() > 2) == {"tags.2": {"$exists": True}}
     assert where(User.tags.size() >= 2) == {"tags.1": {"$exists": True}}
     assert where(User.tags.size() >= 0) == {"tags": {"$type": "array"}}
-    assert where(User.tags.size() < 2) == {"$and": [{"tags": {"$type": "array"}}, {"tags.1": {"$exists": False}}]}
-    assert where(User.tags.size() <= 2) == {"$and": [{"tags": {"$type": "array"}}, {"tags.2": {"$exists": False}}]}
+    assert where(User.tags.size() < 2) == {"tags": {"$type": "array"}, "tags.1": {"$exists": False}}
+    assert where(User.tags.size() <= 2) == {"tags": {"$type": "array"}, "tags.2": {"$exists": False}}
     assert where(User.tags.size().between(1, 3)) == {
-        "$and": [{"tags.0": {"$exists": True}}, {"tags": {"$type": "array"}}, {"tags.3": {"$exists": False}}]
+        "$and": [{"tags.0": {"$exists": True}}, {"tags": {"$type": "array"}, "tags.3": {"$exists": False}}]
     }
+    assert where(~(User.tags.size() <= 2)) == {"$nor": [{"tags": {"$type": "array"}, "tags.2": {"$exists": False}}]}
     assert where(User.tags.size() <= 0) == {"tags": {"$size": 0}}
     assert where(User.tags.size() < 1) == {"tags": {"$size": 0}}
     assert where(User.lines.parts.size() > 3) == {"lines.parts.3": {"$exists": True}}  # any line's parts
@@ -253,6 +258,43 @@ def test_sizes_of_arrays_of_documents() -> None:
         _ = User.meta["codes"].size() > 0
     with pytest.raises(TypeError, match=r"\$expr counts the elements of a field at the top of a filter only"):
         User.lines.elem_match(F("codes").size() > 2).to_filter()
+
+
+def test_sizes_of_nested_arrays() -> None:
+    # Inside elem_match(), the form of fields considers only the elements that are arrays or
+    # documents, so an upper bound needs no $type, which could not stand beside it.
+    assert where(Grid.rows.elem_match(lambda row: row.size() <= 1)) == {
+        "rows": {"$elemMatch": {"1": {"$exists": False}}}
+    }
+    assert where(Grid.rows.elem_match(lambda row: row.size() < 1)) == {"rows": {"$elemMatch": {"$size": 0}}}
+    assert where(Grid.rows.elem_match(lambda row: row.size().between(1, 2))) == {
+        "rows": {"$elemMatch": {"0": {"$exists": True}, "2": {"$exists": False}}}
+    }
+    assert where(Grid.rows.elem_match(lambda row: ~(row.size() <= 1))) == {
+        "rows": {"$elemMatch": {"1": {"$not": {"$exists": False}}}}
+    }
+    assert where(User.lines.elem_match(Line.parts.size() <= 1)) == {
+        "lines": {"$elemMatch": {"parts": {"$type": "array"}, "parts.1": {"$exists": False}}}
+    }
+    compiled = compile_update([Grid.rows.where(lambda row: row.size() < 2).set([])], Grid)
+    assert plain(compiled.array_filters) == [{"l0": {"$type": "array"}, "l0.1": {"$exists": False}}]
+
+
+def test_pull_of_arrays_compares_whole_elements() -> None:
+    def pulled(action: bsonic.UpdateAction) -> dict[str, Any]:
+        return plain(dict(compile_update([action], Grid).update))
+
+    assert pulled(Grid.rows.pull(lambda row: row.size() == 0)) == {"$pull": {"rows": {"$size": 0}}}
+    assert pulled(Grid.rows.pull(lambda row: row.contains(5))) == {"$pull": {"rows": {"$eq": 5}}}
+    assert pulled(Grid.rows.pull([5, 6])) == {"$pull": {"rows": {"$eq": [5, 6]}}}
+    # $pull tests fields and indexes of document elements only: these would never match.
+    message = r"Grid\.rows\.pull\(\): MongoDB tests indexes of elements that are documents only"
+    with pytest.raises(TypeError, match=message):
+        Grid.rows.pull(lambda row: row.size() > 1)
+    with pytest.raises(TypeError, match=message):
+        Grid.rows.pull(lambda row: row.size() <= 1)
+    with pytest.raises(TypeError, match=message):
+        Grid.rows.pull(lambda row: row[0] == 5)
 
 
 def test_guards_count_arrays_of_documents_with_expr() -> None:
@@ -500,6 +542,16 @@ def test_update_actions() -> None:
         "$push": {"lines": {"$each": [{"sku": "x", "qty": 1, "parts": []}], "$sort": {"qty": -1}, "$slice": -3}}
     }
     assert updated(User.scores.push(1, 2, sort=-1)) == {"$push": {"scores": {"$each": [1, 2], "$sort": -1}}}
+    each = [{"sku": "x", "qty": 1, "parts": []}]
+    assert updated(User.lines.push(Line(sku="x"), sort=Line.sku)) == {
+        "$push": {"lines": {"$each": each, "$sort": {"sku": 1}}}
+    }
+    assert updated(User.lines.push(Line(sku="x"), sort=Line.qty)) == {
+        "$push": {"lines": {"$each": each, "$sort": {"qty": 1}}}
+    }
+    assert updated(User.lines.push(Line(sku="x"), sort=[Line.qty.desc(), Line.sku])) == {
+        "$push": {"lines": {"$each": each, "$sort": {"qty": -1, "sku": 1}}}
+    }
     assert updated(User.roles.add({"a"})) == {"$addToSet": {"roles": {"$each": ["a"]}}}
     assert updated(User.roles.discard({"a"})) == {"$pull": {"roles": {"$in": ["a"]}}}
     assert updated(User.tags.pull("x")) == {"$pull": {"tags": {"$eq": "x"}}}
@@ -603,6 +655,10 @@ def test_updates_refused_before_any_request() -> None:
         User.tags.append(["a"] * 6)
     with pytest.raises(ValidationError, match="keeps fewer elements than min_length=1"):
         User.scores.push(1, slice=0)
+    with pytest.raises(TypeError, match=r"takes 1, -1, or paths of the elements, got 1\.0"):
+        User.tags.push("a", sort=1.0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="got True"):
+        User.tags.push("a", sort=True)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="goes through an array"):
         User.lines.sku.set("x")
     with pytest.raises(ValidationError, match="cannot be checked in several elements at once"):
