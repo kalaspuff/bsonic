@@ -114,6 +114,10 @@ pub enum ErrorKind {
     /// The deployment cannot do what was asked: transactions, snapshot reads or change streams on a standalone
     /// server, which only replica sets and sharded clusters support.
     UnsupportedTopology,
+    /// The backend does not implement what was asked, which a MongoDB server does: the message names the
+    /// operator, stage, option or feature (bsonic's in-memory MongoDB refuses what it does not implement rather
+    /// than guess at an answer).
+    Unsupported,
     /// Anything else (an incompatible server, an internal error of the driver).
     Other,
 }
@@ -136,6 +140,7 @@ impl ErrorKind {
             Self::Authentication => "authentication",
             Self::Shutdown => "shutdown",
             Self::UnsupportedTopology => "unsupported_topology",
+            Self::Unsupported => "unsupported",
             Self::Other => "other",
         }
     }
@@ -239,9 +244,16 @@ impl Error {
             .with_code(CHANGE_STREAMS_NEED_A_REPLICA_SET, Some("Location40573".to_owned()))
     }
 
-    /// `feature` is not something `backend` (a [`Backend`](crate::backend::Backend)'s name) can do.
+    /// `feature` is not something `backend` (a [`Backend`](crate::backend::Backend)'s name) can do
+    /// ([`ErrorKind::Unsupported`]).
     pub fn unsupported_by_backend(feature: &str, backend: &str) -> Self {
-        Self::config(format!("{feature} are not supported by the {backend} backend"))
+        Self::unsupported(format!("{feature} are not supported by the {backend} backend"))
+    }
+
+    /// Something the backend does not implement, which a MongoDB server does
+    /// ([`ErrorKind::Unsupported`]): `message` names it, and says what to do instead.
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Unsupported, message)
     }
 
     /// An error a server returned with `code` (or a backend that acts as one), of the kind the
@@ -338,6 +350,7 @@ impl Error {
             | ErrorKind::Authentication
             | ErrorKind::Shutdown
             | ErrorKind::UnsupportedTopology
+            | ErrorKind::Unsupported
             | ErrorKind::DuplicateKey { .. } => false,
             ErrorKind::BulkWrite { write_errors, write_concern_error, .. } => {
                 self.has_retryable_label()

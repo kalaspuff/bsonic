@@ -49,6 +49,8 @@ pub struct Find {
     /// The filter is `_id` equality alone and nothing stops the server from reading the
     /// document by `_id` (`isIdHackEligibleQuery`).
     id_lookup: bool,
+    /// The server reads the documents through the index of `_id` (see [`reads_id_index`]).
+    id_index: bool,
     version: Version,
 }
 
@@ -94,6 +96,7 @@ impl Find {
             && spec.skip.unwrap_or(0) == 0
             && options.collator.is_simple()
             && is_simple_id_query(filter_document, options.version);
+        let id_index = natural.is_none() && options.collator.is_simple() && reads_id_index(filter_document);
         Ok(Find {
             filter,
             projection,
@@ -101,6 +104,7 @@ impl Find {
             skip: spec.skip.unwrap_or(0),
             limit: spec.limit.filter(|limit| *limit > 0),
             id_lookup,
+            id_index,
             version: options.version,
         })
     }
@@ -130,6 +134,14 @@ impl Find {
     /// the server sorts nothing then.
     pub fn is_id_lookup(&self) -> bool {
         self.id_lookup
+    }
+
+    /// Whether the server reads the documents through the index of `_id` when it is the
+    /// collection's only index, in the order of `_id` rather than the collection's: the caller
+    /// passes the documents to [`Find::select`] in that order. Not with a `$natural` sort, which
+    /// scans the collection.
+    pub fn reads_id_index(&self) -> bool {
+        self.id_index
     }
 
     /// Runs the find over a collection's documents, given in the collection's order. Returns
@@ -218,6 +230,50 @@ pub(crate) fn is_simple_id_query(filter: Doc<'_>, version: Version) -> bool {
         }
     }
     has_id
+}
+
+/// Whether the server reads the documents a filter matches through the index of `_id`, in the
+/// order of `_id`, when that is the collection's only index: the filter has a predicate on `_id`
+/// that makes index bounds (`QueryPlannerIXSelect::compatible`), at its top level or in a top-level
+/// `$and`, and the query planner prefers any index scan to a collection scan.
+pub fn reads_id_index(filter: Doc<'_>) -> bool {
+    filter.iter().any(|(name, value)| match name {
+        "_id" => makes_bounds(value),
+        "$and" => match value {
+            Value::Array(clauses) => clauses.iter().any(|clause| match clause {
+                Value::Document(clause) => reads_id_index(clause),
+                _ => false,
+            }),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// Whether the predicate of a field makes index bounds: an equality (to anything but an object of
+/// operators), or an operator of comparison, membership, type, remainder or pattern.
+fn makes_bounds(predicate: Value<'_>) -> bool {
+    let Value::Document(operators) = predicate else { return true };
+    if operators.first().is_none_or(|(name, _)| !name.starts_with('$')) {
+        return true;
+    }
+    operators.iter().any(|(operator, argument)| match operator {
+        "$eq" | "$gt" | "$gte" | "$lt" | "$lte" | "$ne" | "$in" | "$regex" | "$type" | "$mod" | "$all" | "$exists" => {
+            true
+        }
+        "$nin" => match argument {
+            Value::Array(values) => !values.iter().any(|value| matches!(value, Value::Regex(..))),
+            _ => false,
+        },
+        "$not" => match argument {
+            Value::Document(inner) => {
+                inner.iter().all(|(name, _)| matches!(name, "$eq" | "$gt" | "$gte" | "$lt" | "$lte" | "$in"))
+                    && makes_bounds(argument)
+            }
+            _ => false,
+        },
+        _ => false,
+    })
 }
 
 /// The error the server gives when a find fails while it runs, around the cause.

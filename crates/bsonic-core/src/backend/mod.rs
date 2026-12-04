@@ -14,6 +14,7 @@
 //!   so that callers see the same errors from every backend.
 
 pub mod driver;
+pub mod memory;
 
 use std::any::Any;
 use std::fmt;

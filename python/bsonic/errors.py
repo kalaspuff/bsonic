@@ -37,6 +37,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     ├── AuthenticationError         the server refused the credentials
     ├── InvalidResponseError        a reply bsonic cannot read
     ├── ShutdownError               the client is closed or the interpreter is exiting
+    ├── UnsupportedFeatureError     (also a NotImplementedError) what the in-memory MongoDB does not implement
     └── FieldNotLoadedError         (also an AttributeError) a field that a partial read left out
 
 Validation errors of models carry ``.errors``, a :class:`FieldError` for each field that failed (its
@@ -69,6 +70,7 @@ from bsonic._core import (
     ServerSelectionError,
     ShutdownError,
     TransactionConflictError,
+    UnsupportedFeatureError,
     UnsupportedTopologyError,
     ValidationError,
     WriteConcernError,
@@ -102,6 +104,7 @@ __all__ = [
     "ShutdownError",
     "TransactionConflictError",
     "UniqueConstraintError",
+    "UnsupportedFeatureError",
     "UnsupportedTopologyError",
     "ValidationError",
     "VersionConflictError",

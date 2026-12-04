@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload, override
 from urllib.parse import unquote
 
 from bsonic import _core
-from bsonic._core import CoreClient
+from bsonic._core import CoreClient, MemoryStore
 from bsonic._utils import LoopLocal, count, seconds
 from bsonic.change_stream import (
     ChangeStream,
@@ -134,6 +134,9 @@ class Client:
             :meth:`collection` (``"dev_"``), to keep environments that share a deployment apart.
         collection_names: Physical names of logical collection names (``{"users": "users_v2"}``);
             they take no prefix.
+        store: Use this in-memory MongoDB instead of a deployment (see :mod:`bsonic.testing`,
+            whose :func:`~bsonic.testing.memory_client` makes one): the connection string and the
+            options of connections are not used.
     """
 
     def __init__(
@@ -164,9 +167,13 @@ class Client:
         default_database: str | None = None,
         collection_prefix: str = "",
         collection_names: Mapping[str, str] | None = None,
+        store: MemoryStore | None = None,
     ) -> None:
         if not isinstance(uri, str):
             raise TypeError(f"uri must be a str, got {type(uri).__name__}")
+        if store is not None and not isinstance(store, MemoryStore):
+            raise TypeError(f"store must be a bsonic.testing.MemoryStore, got {type(store).__name__}")
+        self._store = store
         if not isinstance(collection_prefix, str):
             raise TypeError(f"collection_prefix must be a str, got {type(collection_prefix).__name__}")
         names = dict(collection_names or {})
@@ -224,7 +231,7 @@ class Client:
         self.events = EventDispatcher(logging)
         self.events.on_change(self._update_event_filter)
         self.telemetry = telemetry
-        self._recorder = TelemetryRecorder(telemetry, uri)
+        self._recorder = TelemetryRecorder(telemetry, uri if store is None else "memory")
         # The middleware as a tuple, replaced (never changed) when one is added or removed: a call
         # runs the chain it started with.
         self._middleware: tuple[Middleware, ...] = ()
@@ -240,7 +247,15 @@ class Client:
 
     @override
     def __repr__(self) -> str:
+        if self._store is not None:
+            return "<bsonic.Client memory>"
         return f"<bsonic.Client {_core.redact_uri(self._config['uri'])}>"
+
+    @property
+    def store(self) -> MemoryStore | None:
+        """The in-memory MongoDB the client uses (:mod:`bsonic.testing`), or ``None`` for a
+        deployment."""
+        return self._store
 
     # ---- lifecycle ------------------------------------------------------------------------
 
@@ -266,7 +281,11 @@ class Client:
             if self._core_client is None:
                 # The kinds hooks and logging want are recorded from the start: the first events
                 # of server monitoring come before connect() returns.
-                created = await CoreClient.connect(self._config, [kind.value for kind in self.events.wanted()])
+                wanted = [kind.value for kind in self.events.wanted()]
+                if self._store is not None:
+                    created = CoreClient.memory(self._config, self._store, wanted)
+                else:
+                    created = await CoreClient.connect(self._config, wanted)
                 # The loop of another thread may have connected meanwhile (each loop has its own
                 # connect lock): the first native client stored is the client's, and the others close.
                 with self._lock:
@@ -281,7 +300,10 @@ class Client:
                     self.events.emit(
                         EventKind.CLIENT_CONNECTED,
                         "client created",
-                        {"backend": created.backend, "uri": _core.redact_uri(self._config["uri"])},
+                        {
+                            "backend": created.backend,
+                            "uri": "memory" if self._store is not None else _core.redact_uri(self._config["uri"]),
+                        },
                     )
         core = self._core_client
         if core is None:  # closed by another thread while connecting

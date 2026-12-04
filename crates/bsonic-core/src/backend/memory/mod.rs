@@ -1,0 +1,1617 @@
+//! An in-memory MongoDB deployment: the [`Backend`] of `bsonic.testing.memory_client()`.
+//!
+//! A [`MemoryStore`] holds the databases of a deployment in memory, and [`MemoryStore::backend`]
+//! gives clients of it. It runs what bsonic sends as a MongoDB 7.0 or 8.0 server runs it, on the
+//! query engine ([`crate::mql`]): documents, unique, sparse, partial and TTL indexes, cursors,
+//! sessions, transactions (snapshot isolation, write conflicts, and writes outside a transaction
+//! that wait for the transactions whose changes they meet), and snapshot reads. Errors are
+//! MongoDB's, with its codes, labels and the kinds the driver gives them, so that callers see the
+//! same errors as from a server. What it does not implement it refuses with
+//! [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported), naming the operator, stage, option
+//! or command: it never answers with a guess.
+//!
+//! Faults make commands fail as MongoDB's `failCommand` fail point does (and as a dropped answer
+//! does, which it cannot): the `configureFailPoint` command sets one for the whole deployment, and
+//! [`MemoryStore::inject_fault`] adds more. The client retries reads, writes and commits after
+//! them as the driver does.
+//!
+//! Everything runs under one lock of the deployment's data, so every command is atomic; a write
+//! that meets a transaction's change waits outside it, until the transaction ends (or runs past
+//! the deployment's transaction lifetime, when it is aborted as MongoDB aborts it).
+
+mod commands;
+mod cursor;
+mod faults;
+mod index;
+mod session;
+mod state;
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bson::{Bson, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf, cstr};
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+
+pub use self::faults::{Fault, WriteConcernFault, code_name, code_of};
+use self::faults::Faults;
+use self::index::Index;
+use self::session::MemorySession;
+use self::state::{Aborted, Collection, Failure, Reader, State, Stored, Writer, as_write_error, write_conflict};
+use super::{
+    AggregateRequest, Backend, Batch, ChangeStreamPort, CountRequest, CursorPage, DeleteRequest, FindAndModifyRequest,
+    FindRequest, Hint, IndexSpec, Modification, Namespace, ReplaceRequest, ServerVersion, SessionOptions, SessionPort,
+    Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget,
+};
+use crate::config::ClientConfig;
+use crate::error::{
+    DUPLICATE_KEY_CODES, Error, ErrorKind, RETRYABLE_CODES, Result, TRANSIENT_TRANSACTION_ERROR,
+    UNKNOWN_TRANSACTION_COMMIT_RESULT,
+};
+use crate::metrics;
+use crate::mql;
+use crate::mql::expression::Context;
+use crate::mql::find::{Find, FindSpec};
+use crate::mql::pipeline::{Catalog, Pipeline};
+use crate::mql::value::{Arr, Doc, Value};
+
+/// The label MongoDB gives a retryable write's error after which the write can be sent again.
+const RETRYABLE_WRITE_ERROR: &str = "RetryableWriteError";
+
+/// The codes of errors after which MongoDB labels a transaction's statement
+/// `TransientTransactionError` (`isTransientTransactionError`): a write conflict, a lock timeout,
+/// a prepared transaction in the way, a snapshot that is gone, an aborted transaction.
+const TRANSIENT_CODES: [i32; 6] = [24, 112, 239, 246, 251, 267];
+
+/// The message of an error the `failCommand` fail point makes without `errmsg`.
+const FAIL_POINT_MESSAGE: &str = "Failing command via 'failCommand' failpoint";
+
+/// The kind of deployment an in-memory store acts as.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Topology {
+    /// A standalone server: no transactions, no snapshot reads, no change streams, and no
+    /// retryable writes.
+    Standalone,
+    /// A replica set (of one member, which every read and write reaches).
+    #[default]
+    ReplicaSet,
+}
+
+impl Topology {
+    /// The topology of a name: `"standalone"`, or `"replica_set"` (`"replset"`).
+    pub fn parse(name: &str) -> Option<Topology> {
+        match name {
+            "standalone" => Some(Topology::Standalone),
+            "replica_set" | "replset" => Some(Topology::ReplicaSet),
+            _ => None,
+        }
+    }
+}
+
+/// How an in-memory deployment behaves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryOptions {
+    /// The MongoDB release whose behaviour it follows: 7.0 or 8.0 (its `buildInfo` reports
+    /// `major.minor.0`).
+    pub server_version: ServerVersion,
+    /// The kind of deployment.
+    pub topology: Topology,
+    /// How long a transaction may run before the deployment aborts it (MongoDB's
+    /// `transactionLifetimeLimitSeconds`, 60 s).
+    pub transaction_lifetime: Duration,
+}
+
+impl Default for MemoryOptions {
+    fn default() -> Self {
+        MemoryOptions {
+            server_version: ServerVersion::new(8, 0, 0),
+            topology: Topology::ReplicaSet,
+            transaction_lifetime: Duration::from_secs(60),
+        }
+    }
+}
+
+/// What the clients of a deployment share.
+struct Shared {
+    /// The data.
+    state: Mutex<State>,
+    /// Woken when a transaction ends (or the backend closes): writes that wait for one try again.
+    changed: Notify,
+    options: MemoryOptions,
+    /// The query engine's options: the release, and the simple collation.
+    engine: mql::Options,
+    faults: Mutex<Faults>,
+}
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shared").field("options", &self.options).finish_non_exhaustive()
+    }
+}
+
+/// An in-memory MongoDB deployment, which clients share ([`MemoryStore::backend`]). Cloning it
+/// gives another handle to the same deployment.
+#[derive(Clone, Debug)]
+pub struct MemoryStore {
+    shared: Arc<Shared>,
+}
+
+impl MemoryStore {
+    /// An empty deployment. Refuses a release the query engine does not follow (7.0 and 8.0
+    /// only).
+    pub fn new(options: MemoryOptions) -> Result<Self> {
+        let version = options.server_version;
+        let release = match (version.major, version.minor) {
+            (7, 0) => mql::Version::V7_0,
+            (8, 0) => mql::Version::V8_0,
+            _ => {
+                return Err(Error::config(format!(
+                    "bsonic's in-memory MongoDB follows MongoDB 7.0 or 8.0, not {version}: choose server_version=\"7.0\" \
+                     or \"8.0\""
+                )));
+            }
+        };
+        if options.transaction_lifetime.is_zero() {
+            return Err(Error::config("transaction_lifetime must be positive"));
+        }
+        Ok(MemoryStore {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State::default()),
+                changed: Notify::new(),
+                engine: mql::Options::new(release),
+                options,
+                faults: Mutex::new(Faults::default()),
+            }),
+        })
+    }
+
+    /// How the deployment behaves.
+    pub fn options(&self) -> &MemoryOptions {
+        &self.shared.options
+    }
+
+    /// A backend of this deployment for a client of `config`: its application name (which
+    /// faults can target) and its retries of reads and writes. The connection string and the
+    /// options of connections are not used.
+    pub fn backend(&self, config: &ClientConfig) -> MemoryBackend {
+        MemoryBackend {
+            store: Arc::clone(&self.shared),
+            app_name: config.app_name.as_deref().map(Arc::from),
+            retry_reads: config.retry_reads.unwrap_or(true),
+            retry_writes: config.retry_writes.unwrap_or(true),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether `other` is a handle to the same deployment.
+    pub fn same_as(&self, other: &MemoryStore) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// Adds a fault for the next commands that match it, after those injected before.
+    pub fn inject_fault(&self, fault: Fault) {
+        self.shared.faults.lock().injected.push(fault);
+    }
+
+    /// Removes the faults injected and the `failCommand` fail point.
+    pub fn clear_faults(&self) {
+        let mut faults = self.shared.faults.lock();
+        faults.injected.clear();
+        faults.fail_command = None;
+    }
+
+    /// The faults that are left: those injected that have times left, then the `failCommand`
+    /// fail point.
+    pub fn faults(&self) -> Vec<Fault> {
+        let faults = self.shared.faults.lock();
+        faults.injected.iter().chain(faults.fail_command.iter()).cloned().collect()
+    }
+
+    /// Deletes the documents that TTL indexes say expired at `now`, as MongoDB's TTL monitor does
+    /// (every 60 s on a server; here, only when called). Returns how many it deleted. A document
+    /// expires when its indexed field holds a date (in an array, the earliest) at least the
+    /// index's `expireAfterSeconds` before `now`; documents that an open transaction changed are
+    /// left for a later pass.
+    pub fn purge_expired(&self, now: bson::DateTime) -> u64 {
+        let mut state = self.shared.state.lock();
+        let mut expired: Vec<(Namespace, u64)> = Vec::new();
+        for (database, collections) in &state.databases {
+            for (name, collection) in &collections.collections {
+                let indexes: Vec<&Index> = collection.indexes.iter().filter(|index| index.expire_after.is_some()).collect();
+                if indexes.is_empty() {
+                    continue;
+                }
+                for (record, document) in collection.scan(Reader::Latest) {
+                    if collection.record(record).is_some_and(state::Record::is_held) {
+                        continue;
+                    }
+                    let expires = indexes.iter().any(|index| {
+                        let after = index.expire_after.unwrap_or(f64::INFINITY);
+                        let keys = index.keys_of(&document).unwrap_or_default();
+                        let earliest = keys
+                            .iter()
+                            .filter_map(|key| match key.first() {
+                                Some(Bson::DateTime(date)) => Some(date.timestamp_millis()),
+                                _ => None,
+                            })
+                            .min();
+                        earliest.is_some_and(|millis| millis as f64 + after * 1000.0 <= now.timestamp_millis() as f64)
+                    });
+                    if expires {
+                        expired.push((Namespace::new(database.as_str(), name.as_str()), record));
+                    }
+                }
+            }
+        }
+        let mut deleted = 0;
+        for (namespace, record) in expired {
+            if state.write(&namespace, Some(record), None, Writer::Direct).is_ok() {
+                deleted += 1;
+            }
+        }
+        deleted
+    }
+
+    /// Drops every database: the deployment is empty again (its faults stay).
+    pub fn reset(&self) {
+        let mut state = self.shared.state.lock();
+        let open: Vec<u64> = state.transactions.keys().copied().collect();
+        for id in open {
+            state.abort(id, Aborted::Failed);
+        }
+        state.databases.clear();
+        drop(state);
+        self.shared.changed.notify_waiters();
+    }
+}
+
+/// A client's connection to a [`MemoryStore`].
+#[derive(Clone)]
+pub struct MemoryBackend {
+    store: Arc<Shared>,
+    app_name: Option<Arc<str>>,
+    retry_reads: bool,
+    retry_writes: bool,
+    closed: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for MemoryBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryBackend")
+            .field("app_name", &self.app_name)
+            .field("retry_reads", &self.retry_reads)
+            .field("retry_writes", &self.retry_writes)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether and how the client retries a command after a retryable error, as the driver does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    /// A retryable read (`retry_reads`): after a network error or a retryable code.
+    Read,
+    /// A retryable write (`retry_writes`, outside a transaction, not on a standalone server):
+    /// after a network error or an error labelled `RetryableWriteError`.
+    Write,
+    /// A commit: as a retryable write, whatever `retry_writes` says.
+    Commit,
+    /// Not retried.
+    Never,
+}
+
+/// A command, as faults match it and the client retries it.
+#[derive(Clone, Copy, Debug)]
+struct Command<'a> {
+    /// The command's name (`"insert"`).
+    name: &'a str,
+    /// The collection it runs on.
+    namespace: Option<&'a Namespace>,
+    retry: Retry,
+    /// Whether it writes (a fault's write concern error applies to it).
+    write: bool,
+    /// Whether its errors are those of a batch of writes ([`ErrorKind::BulkWrite`]).
+    bulk: bool,
+    /// The time limit of its wait for a transaction (`maxTimeMS`).
+    max_time: Option<Duration>,
+}
+
+impl<'a> Command<'a> {
+    fn read(name: &'a str, namespace: Option<&'a Namespace>, retry: Retry) -> Self {
+        Command { name, namespace, retry, write: false, bulk: false, max_time: None }
+    }
+
+    fn write(name: &'a str, namespace: Option<&'a Namespace>, retry: Retry) -> Self {
+        Command { name, namespace, retry, write: true, bulk: false, max_time: None }
+    }
+}
+
+/// What an attempt of a command did.
+enum Step<T> {
+    /// It ran: its result.
+    Done(Result<T>),
+    /// A write met the change of the open transaction `id`: it runs again when the transaction
+    /// ends.
+    Blocked(u64),
+}
+
+/// What the labels of a command's errors depend on.
+#[derive(Clone, Copy, Debug)]
+struct Situation {
+    /// The command runs in a transaction (and is not its commit).
+    in_transaction: bool,
+    /// It is a retryable write that the client retries.
+    retryable_write: bool,
+    /// It is a transaction's commit.
+    commit: bool,
+}
+
+impl MemoryBackend {
+    /// The session of an operation, which must be one of this deployment's.
+    fn session<'s>(&self, session: Option<&'s mut dyn SessionPort>) -> Result<Option<&'s mut MemorySession>> {
+        let Some(session) = session else { return Ok(None) };
+        match session.as_any_mut().downcast_mut::<MemorySession>() {
+            Some(session) if session.belongs_to(&self.store) => Ok(Some(session)),
+            Some(_) => Err(Error::invalid_argument("the session was started on another in-memory deployment")),
+            None => Err(Error::invalid_argument("the session was started by another backend")),
+        }
+    }
+
+    /// The query engine's options.
+    fn engine(&self) -> &mql::Options {
+        &self.store.engine
+    }
+
+    /// The fault for the next attempt of `command`, if one applies.
+    fn take_fault(&self, command: &Command<'_>) -> Option<Fault> {
+        self.store.faults.lock().take(command.name, command.namespace, self.app_name.as_deref())
+    }
+
+    /// Runs `command`: each attempt meets the faults that apply to it, then runs `attempt` under
+    /// the lock of the data (again when it waits for a transaction), and the client retries it
+    /// once after a retryable error, as the driver does. An error of the command itself in a
+    /// transaction aborts the transaction, as MongoDB aborts it (a fault's error does not).
+    async fn run<T: Send>(
+        &self,
+        command: Command<'_>,
+        mut session: Option<&mut MemorySession>,
+        mut attempt: impl FnMut(&mut State, Option<&mut MemorySession>) -> Step<T> + Send,
+    ) -> Result<T> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::shutdown());
+        }
+        let in_transaction = session.as_deref().is_some_and(MemorySession::in_transaction_now);
+        let replicated = self.store.options.topology != Topology::Standalone;
+        let retryable_write = command.retry == Retry::Write && self.retry_writes && !in_transaction && replicated;
+        let situation =
+            Situation { in_transaction: in_transaction && command.retry != Retry::Commit, retryable_write, commit: command.retry == Retry::Commit };
+        let retries = match command.retry {
+            Retry::Read => self.retry_reads && !in_transaction,
+            Retry::Write => retryable_write,
+            Retry::Commit => true,
+            Retry::Never => false,
+        };
+        let mut attempts_left = if retries { 2 } else { 1 };
+        // The result of an attempt that was applied but whose answer was lost: a retry answers
+        // with it, as a server answers a retried write it has a record of.
+        let mut applied: Option<T> = None;
+        loop {
+            attempts_left -= 1;
+            metrics::attempt_started();
+            let fault = self.take_fault(&command);
+            let outcome = 'attempt: {
+                if let Some(fault) = &fault {
+                    if let Some(latency) = fault.latency {
+                        tokio::time::sleep(latency).await;
+                    }
+                    if fault.close_connection {
+                        break 'attempt Err(network_error(situation));
+                    }
+                    if let Some(code) = fault.error_code {
+                        break 'attempt Err(fault_error(fault, code, situation));
+                    }
+                }
+                let value = match applied.take() {
+                    Some(value) => value,
+                    None => match self.execute(&command, session.as_deref_mut(), &mut attempt).await {
+                        Ok(value) => value,
+                        Err(error) => break 'attempt Err(error),
+                    },
+                };
+                if let Some(fault) = &fault {
+                    if let Some(concern) = &fault.write_concern_error
+                        && command.write
+                    {
+                        applied = Some(value);
+                        break 'attempt Err(write_concern_error(concern, situation, command.bulk));
+                    }
+                    if fault.lose_response {
+                        applied = Some(value);
+                        break 'attempt Err(network_error(situation));
+                    }
+                }
+                Ok(value)
+            };
+            match outcome {
+                Ok(value) => return Ok(value),
+                Err(error) if attempts_left > 0 && retries_after(&error, command.retry) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// One attempt of a command: `attempt` under the lock of the data, again each time it waits
+    /// for a transaction to end.
+    async fn execute<T>(
+        &self,
+        command: &Command<'_>,
+        mut session: Option<&mut MemorySession>,
+        attempt: &mut (impl FnMut(&mut State, Option<&mut MemorySession>) -> Step<T> + Send),
+    ) -> Result<T> {
+        let limit = command.max_time.map(|limit| Instant::now() + limit);
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Error::shutdown());
+            }
+            let (mut notified, owner, deadline) = {
+                let mut state = self.store.state.lock();
+                self.expire(&mut state);
+                match attempt(&mut state, session.as_deref_mut()) {
+                    Step::Done(result) => {
+                        if result.is_err()
+                            && let Some(session) = session.as_deref_mut()
+                        {
+                            session.failed(&mut state);
+                        }
+                        return result;
+                    }
+                    Step::Blocked(owner) => {
+                        let mut notified = Box::pin(self.store.changed.notified());
+                        notified.as_mut().enable();
+                        let lifetime = self.store.options.transaction_lifetime;
+                        let deadline = state.transactions.get(&owner).map(|transaction| transaction.started + lifetime);
+                        (notified, owner, deadline)
+                    }
+                }
+            };
+            let Some(deadline) = deadline else { continue };
+            let wait_until = match limit {
+                Some(limit) if limit < deadline => limit,
+                _ => deadline,
+            };
+            if tokio::time::timeout_at(wait_until.into(), notified.as_mut()).await.is_err() {
+                if limit.is_some_and(|limit| Instant::now() >= limit) {
+                    return Err(Error::server(50, Some("MaxTimeMSExpired".to_owned()), "operation exceeded time limit"));
+                }
+                // The transaction ran past its lifetime: the deployment aborts it.
+                let mut state = self.store.state.lock();
+                if state.aborted(owner).is_none() {
+                    state.abort(owner, Aborted::Expired);
+                }
+                drop(state);
+                self.store.changed.notify_waiters();
+            }
+        }
+    }
+
+    /// Aborts the transactions that ran past the transaction lifetime.
+    fn expire(&self, state: &mut State) {
+        let expired = state.expired(self.store.options.transaction_lifetime);
+        if !expired.is_empty() {
+            for id in expired {
+                state.abort(id, Aborted::Expired);
+            }
+            self.store.changed.notify_waiters();
+        }
+    }
+
+    /// Commits the transaction of `session` (`commitTransaction`), with the faults and the retry
+    /// of a commit.
+    async fn commit(&self, session: &mut MemorySession) -> Result<()> {
+        let command = Command::write("commitTransaction", None, Retry::Commit);
+        let result = self.run(command, None, |state, _| Step::Done(session.commit_once(state))).await;
+        result.map_err(|error| {
+            if unknown_commit_result(&error) { error.with_labels([UNKNOWN_TRANSACTION_COMMIT_RESULT]) } else { error }
+        })
+    }
+
+    /// The attempts of an `abortTransaction`: the faults that apply to it are met (and the
+    /// client retries once after a retryable one), but the driver ignores its errors: the
+    /// transaction ends either way.
+    async fn attempt_abort(&self) {
+        let command = Command::write("abortTransaction", None, Retry::Commit);
+        for _ in 0..2 {
+            metrics::attempt_started();
+            let Some(fault) = self.take_fault(&command) else { return };
+            if let Some(latency) = fault.latency {
+                tokio::time::sleep(latency).await;
+            }
+            let retryable = fault.close_connection
+                || fault.lose_response
+                || fault.error_code.is_some_and(|code| RETRYABLE_CODES.contains(&code));
+            if !retryable {
+                return;
+            }
+        }
+    }
+
+    /// The documents of a collection that `reader` sees, in the order a query reads them.
+    fn documents(collection: &Collection, reader: Reader, order: &ReadOrder) -> Vec<(u64, Stored)> {
+        match order {
+            ReadOrder::Natural { forward: true } => collection.scan(reader),
+            ReadOrder::Natural { forward: false } => {
+                let mut documents = collection.scan(reader);
+                documents.reverse();
+                documents
+            }
+            ReadOrder::Id => {
+                let mut documents = collection.scan(reader);
+                sort_by_id(&mut documents);
+                documents
+            }
+            ReadOrder::Lookup(id) => {
+                if reader == Reader::Latest {
+                    collection
+                        .by_id(id)
+                        .into_iter()
+                        .filter_map(|record| {
+                            collection.record(record)?.read(reader).map(|document| (record, Arc::clone(document)))
+                        })
+                        .collect()
+                } else {
+                    collection.scan(reader)
+                }
+            }
+            ReadOrder::Index(name) => match collection.index(name) {
+                Some(index) => index_order(index, collection.scan(reader)),
+                None => collection.scan(reader),
+            },
+        }
+    }
+
+    /// The documents a find selects (projected when it projects), as `reader` sees them.
+    fn select(
+        &self,
+        state: &State,
+        namespace: &Namespace,
+        find: &Find,
+        filter: &RawDocument,
+        hint: Option<&Hint>,
+        reader: Reader,
+    ) -> Result<Vec<(u64, Stored)>> {
+        let Some(collection) = state.collection(namespace) else { return Ok(Vec::new()) };
+        let order = read_order(collection, namespace, find, filter, hint)?;
+        let documents = Self::documents(collection, reader, &order);
+        let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
+        let positions = find.select(&docs, &namespace.to_string()).map_err(engine_error)?;
+        Ok(positions.into_iter().map(|position| documents[position].clone()).collect())
+    }
+
+    /// `documents` as a find returns them: projected when it projects.
+    fn project(&self, find: &Find, namespace: &Namespace, documents: Vec<Stored>) -> Result<Vec<Stored>> {
+        if find.projection().is_none() {
+            return Ok(documents);
+        }
+        let context = Context::default();
+        let name = namespace.to_string();
+        documents
+            .into_iter()
+            .map(|document| {
+                let projected = find.project(Doc::Raw(&document), &context, &name).map_err(engine_error)?;
+                Ok(Arc::new(raw(&projected)?))
+            })
+            .collect()
+    }
+}
+
+/// The order in which a query reads a collection's documents.
+#[derive(Clone, Debug)]
+enum ReadOrder {
+    /// The collection's order (`$natural`), or its reverse.
+    Natural { forward: bool },
+    /// The order of `_id` (the index of `_id`).
+    Id,
+    /// The documents with this `_id` (the server's `IDHACK`).
+    Lookup(Bson),
+    /// The order of the keys of an index (a hint): only the documents it holds.
+    Index(String),
+}
+
+/// The order a find reads documents in: its hint's, or the index of `_id` when the server reads
+/// through it. Refuses a hint of an index the collection does not have (or hides).
+fn read_order(
+    collection: &Collection,
+    namespace: &Namespace,
+    find: &Find,
+    filter: &RawDocument,
+    hint: Option<&Hint>,
+) -> Result<ReadOrder> {
+    if let Some(hint) = hint {
+        return hinted(collection, namespace, hint);
+    }
+    if find.is_id_lookup()
+        && let Ok(Some(id)) = filter.get("_id")
+        && let Ok(id) = Bson::try_from(id)
+    {
+        return Ok(ReadOrder::Lookup(id));
+    }
+    if find.reads_id_index() {
+        return Ok(ReadOrder::Id);
+    }
+    Ok(ReadOrder::Natural { forward: true })
+}
+
+/// The order of a hint: `{$natural: 1}` (or `-1`), or an index by its name or its keys.
+fn hinted(collection: &Collection, namespace: &Namespace, hint: &Hint) -> Result<ReadOrder> {
+    let index = match hint {
+        Hint::Name(name) => collection.index(name).filter(|index| !index.hidden()),
+        Hint::Keys(keys) => {
+            if let Ok(Some(direction)) = keys.get("$natural") {
+                let forward = !matches!(
+                    direction,
+                    RawBsonRef::Int32(-1) | RawBsonRef::Int64(-1)
+                ) && !matches!(direction, RawBsonRef::Double(value) if value < 0.0);
+                return Ok(ReadOrder::Natural { forward });
+            }
+            collection.indexes.iter().find(|index| !index.hidden() && index.keys.as_bytes() == keys.as_bytes())
+        }
+    };
+    match index {
+        Some(index) if index.name == "_id_" => Ok(ReadOrder::Id),
+        Some(index) => Ok(ReadOrder::Index(index.name.clone())),
+        None => Err(Error::server(
+            2,
+            Some("BadValue".to_owned()),
+            format!(
+                "error processing query: ns={namespace} planner returned error :: caused by :: hint provided does not \
+                 correspond to an existing index"
+            ),
+        )),
+    }
+}
+
+/// Sorts documents by `_id`, as the index of `_id` holds them.
+fn sort_by_id(documents: &mut [(u64, Stored)]) {
+    let simple = mql::Collator::simple();
+    documents.sort_by(|(_, a), (_, b)| {
+        let a = Doc::Raw(a).get("_id").unwrap_or(Value::Null);
+        let b = Doc::Raw(b).get("_id").unwrap_or(Value::Null);
+        mql::compare::compare(a, b, &simple)
+    });
+}
+
+/// The documents an index holds, in the order of its keys (a document with several keys at the
+/// first of them; documents with the same key in the collection's order).
+fn index_order(index: &Index, documents: Vec<(u64, Stored)>) -> Vec<(u64, Stored)> {
+    let descending: Vec<bool> = index
+        .keys
+        .iter()
+        .map(|element| match element.map(|(_, value)| value) {
+            Ok(RawBsonRef::Int32(value)) => value < 0,
+            Ok(RawBsonRef::Int64(value)) => value < 0,
+            Ok(RawBsonRef::Double(value)) => value < 0.0,
+            _ => false,
+        })
+        .collect();
+    let simple = mql::Collator::simple();
+    let compare = |a: &[Bson], b: &[Bson]| {
+        for (position, (a, b)) in a.iter().zip(b).enumerate() {
+            let order = mql::compare::compare(a.into(), b.into(), &simple);
+            let order = if descending.get(position).copied().unwrap_or(false) { order.reverse() } else { order };
+            if order.is_ne() {
+                return order;
+            }
+        }
+        std::cmp::Ordering::Equal
+    };
+    let mut keyed: Vec<(Vec<Bson>, u64, Stored)> = documents
+        .into_iter()
+        .filter_map(|(record, document)| {
+            let keys = index.keys_of(&document).ok()?;
+            let first = keys.into_iter().min_by(|a, b| compare(a, b))?;
+            Some((first, record, document))
+        })
+        .collect();
+    keyed.sort_by(|a, b| compare(&a.0, &b.0).then(a.1.cmp(&b.1)));
+    keyed.into_iter().map(|(_, record, document)| (record, document)).collect()
+}
+
+/// The collections of a database as a transaction or a read sees them, for `$lookup`.
+struct StateCatalog<'s> {
+    state: &'s State,
+    database: &'s str,
+    reader: Reader,
+}
+
+impl Catalog for StateCatalog<'_> {
+    fn read(&self, collection: &str, read: &mut dyn FnMut(&[Doc<'_>]) -> mql::Result<()>) -> mql::Result<()> {
+        let documents = self.state.scan(&Namespace::new(self.database, collection), self.reader);
+        let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
+        read(&docs)
+    }
+}
+
+/// An error of the query engine as MongoDB's (or, for what it does not implement,
+/// [`ErrorKind::Unsupported`]).
+fn engine_error(error: mql::Error) -> Error {
+    let message = error.message().into_owned();
+    match error {
+        mql::Error::Server { code, .. } => Error::server(code, Some(code_name(code)), message),
+        mql::Error::NotImplemented { .. } => Error::unsupported(message),
+    }
+}
+
+/// What the in-memory backend does not implement, named.
+fn not_implemented(feature: impl fmt::Display) -> Error {
+    Error::unsupported(format!("bsonic's in-memory MongoDB does not implement {feature}; run this against a MongoDB server"))
+}
+
+/// Refuses a collation other than the simple one, which is all the query engine compares with.
+fn check_collation(collation: Option<&RawDocumentBuf>) -> Result<()> {
+    let Some(collation) = collation else { return Ok(()) };
+    let simple = collation.get_str("locale").ok() == Some("simple") && collation.iter().count() == 1;
+    if simple { Ok(()) } else { Err(not_implemented("collations other than the simple one ({\"locale\": \"simple\"})")) }
+}
+
+/// A document of the query engine as raw BSON.
+fn raw(document: &bson::Document) -> Result<RawDocumentBuf> {
+    RawDocumentBuf::try_from(document)
+        .map_err(|error| Error::new(ErrorKind::Other, format!("internal error: a document could not be encoded: {error}")))
+}
+
+/// `document` with `_id` first, as MongoDB stores it.
+fn id_first(document: RawDocumentBuf) -> RawDocumentBuf {
+    let first_is_id = document.iter().next().is_none_or(|element| element.is_ok_and(|(key, _)| key.as_str() == "_id"));
+    let Ok(Some(id)) = document.get("_id") else { return document };
+    if first_is_id {
+        return document;
+    }
+    let mut ordered = RawDocumentBuf::new();
+    ordered.append(cstr!("_id"), RawBson::from(id));
+    for (key, value) in document.iter().flatten() {
+        if key.as_str() != "_id" {
+            ordered.append(key, RawBson::from(value));
+        }
+    }
+    ordered
+}
+
+/// The `_id` of a stored document.
+fn id_of(document: &RawDocument) -> Option<RawBson> {
+    document.get("_id").ok().flatten().map(RawBson::from)
+}
+
+/// How `writer` writes for `session` (at once without one).
+fn writer_of(state: &mut State, session: Option<&mut MemorySession>) -> Result<Writer> {
+    match session {
+        Some(session) => session.writer(state),
+        None => Ok(Writer::Direct),
+    }
+}
+
+/// What `session` reads (the latest versions without one).
+fn reader_of(state: &mut State, session: Option<&mut MemorySession>) -> Result<Reader> {
+    match session {
+        Some(session) => session.reader(state),
+        None => Ok(Reader::Latest),
+    }
+}
+
+/// The step of a write that failed: a write error (statement `index` of a batch), a write
+/// conflict, or a wait for a transaction.
+fn refused<T>(failure: Failure, index: Option<usize>) -> Step<T> {
+    match failure {
+        Failure::Blocked(owner) => Step::Blocked(owner),
+        Failure::Conflict => Step::Done(Err(write_conflict())),
+        Failure::Refused(error) if error.code == Some(251) => Step::Done(Err(error)),
+        Failure::Refused(error) => Step::Done(Err(as_write_error(error, index))),
+    }
+}
+
+/// The step of a failed `findAndModify` write: a command error, a write conflict, or a wait.
+fn refused_command<T>(failure: Failure) -> Step<T> {
+    match failure {
+        Failure::Blocked(owner) => Step::Blocked(owner),
+        Failure::Conflict => Step::Done(Err(write_conflict())),
+        Failure::Refused(error) => Step::Done(Err(error)),
+    }
+}
+
+/// A closed connection, as the driver reports it, with the labels the driver adds.
+fn network_error(situation: Situation) -> Error {
+    let error = Error::new(ErrorKind::Network, "network error: the connection was closed (a fault of the in-memory MongoDB)");
+    let mut labels = Vec::new();
+    if situation.in_transaction {
+        labels.push(TRANSIENT_TRANSACTION_ERROR);
+    }
+    if situation.retryable_write || situation.commit {
+        labels.push(RETRYABLE_WRITE_ERROR);
+    }
+    error.with_labels(labels)
+}
+
+/// The labels MongoDB gives an error of `code`.
+fn server_labels(code: i32, situation: Situation, write_concern: bool) -> Vec<&'static str> {
+    let mut labels = Vec::new();
+    let transient = TRANSIENT_CODES.contains(&code) && !(situation.commit && code == 251 && write_concern);
+    if (situation.in_transaction || situation.commit) && transient && !write_concern {
+        labels.push(TRANSIENT_TRANSACTION_ERROR);
+    }
+    if (situation.retryable_write || situation.commit) && RETRYABLE_CODES.contains(&code) {
+        labels.push(RETRYABLE_WRITE_ERROR);
+    }
+    labels
+}
+
+/// The error of a fault's `errorCode`, as the driver reports the server's answer.
+fn fault_error(fault: &Fault, code: i32, situation: Situation) -> Error {
+    let name = code_name(code);
+    let message = fault.message.clone().unwrap_or_else(|| FAIL_POINT_MESSAGE.to_owned());
+    let error = if DUPLICATE_KEY_CODES.contains(&code) {
+        Error::duplicate_key(None, None, None, None).with_code(code, Some(name))
+    } else {
+        Error::server(code, Some(name), message)
+    };
+    match &fault.error_labels {
+        Some(labels) => error.with_labels(labels.iter().cloned()),
+        None => error.with_labels(server_labels(code, situation, false)),
+    }
+}
+
+/// The write concern error of a fault, after the write was applied.
+fn write_concern_error(concern: &WriteConcernFault, situation: Situation, bulk: bool) -> Error {
+    let message = match concern.message.as_deref() {
+        Some(message) if !message.is_empty() => {
+            format!("the write was not acknowledged as the write concern asks: {message}")
+        }
+        _ => "the write was not acknowledged as the write concern asks".to_owned(),
+    };
+    let labels = server_labels(concern.code, situation, true);
+    let error = Error::new(ErrorKind::WriteConcern, message).with_code(concern.code, concern.code_name.clone());
+    if bulk {
+        let message = error.message.clone();
+        Error::new(
+            ErrorKind::BulkWrite { write_errors: Vec::new(), write_concern_error: Some(Box::new(error)), inserted: Vec::new() },
+            message,
+        )
+        .with_labels(labels)
+    } else {
+        error.with_labels(labels)
+    }
+}
+
+/// Whether the client sends a command again after `error`, as the driver decides.
+fn retries_after(error: &Error, retry: Retry) -> bool {
+    match retry {
+        Retry::Read => {
+            error.kind == ErrorKind::Network || error.code.is_some_and(|code| RETRYABLE_CODES.contains(&code))
+        }
+        Retry::Write | Retry::Commit => error.kind == ErrorKind::Network || error.has_label(RETRYABLE_WRITE_ERROR),
+        Retry::Never => false,
+    }
+}
+
+/// Whether the driver labels a commit's error `UnknownTransactionCommitResult`: the commit may
+/// have been applied.
+fn unknown_commit_result(error: &Error) -> bool {
+    if error.has_label(TRANSIENT_TRANSACTION_ERROR) {
+        return false;
+    }
+    error.kind == ErrorKind::Network
+        || error.has_label(RETRYABLE_WRITE_ERROR)
+        || error.code.is_some_and(|code| matches!(code, 50 | 64 | 91))
+}
+
+/// The update an [`UpdateRequest`] or a [`FindAndModifyRequest`] makes.
+fn parse_update(
+    update: &Update,
+    array_filters: Option<&[RawDocumentBuf]>,
+    many: bool,
+    options: &mql::Options,
+) -> Result<mql::update::Update> {
+    match update {
+        Update::Document(document) => {
+            let filters: Vec<Doc<'_>> =
+                array_filters.unwrap_or_default().iter().map(|filter| Doc::Raw(filter)).collect();
+            mql::update::Update::parse(Value::Document(Doc::Raw(document)), &filters, many, options)
+                .map_err(engine_error)
+        }
+        Update::Pipeline(_) => Err(not_implemented("pipeline-style updates")),
+    }
+}
+
+/// A find of the documents a write changes: its filter, and for `findAndModify` its sort and
+/// projection; at most one document unless `many`.
+fn parse_write_find(
+    filter: &RawDocument,
+    sort: Option<&RawDocumentBuf>,
+    projection: Option<&RawDocumentBuf>,
+    many: bool,
+    options: &mql::Options,
+) -> Result<Find> {
+    Find::parse(
+        FindSpec {
+            filter: Some(Doc::Raw(filter)),
+            sort: sort.map(|sort| Doc::Raw(sort)),
+            projection: projection.map(|projection| Doc::Raw(projection)),
+            skip: None,
+            limit: if many { None } else { Some(1) },
+        },
+        options,
+    )
+    .map_err(engine_error)
+}
+
+/// What an update did so far: it goes on where it was after waiting for a transaction.
+#[derive(Debug, Default)]
+struct Progress {
+    /// The records it matched (and changed, or found unchanged).
+    done: std::collections::BTreeSet<u64>,
+    matched: u64,
+    modified: u64,
+}
+
+/// A new `_id` for an upserted document.
+fn new_id() -> Bson {
+    Bson::ObjectId(bson::oid::ObjectId::from_bytes(crate::oid::generate()))
+}
+
+impl MemoryBackend {
+    /// An `update` statement: the first matching document (every one when `many`) changed by
+    /// `update`, or the upsert's document inserted when none matches.
+    #[allow(clippy::too_many_arguments)]
+    fn update_documents(
+        &self,
+        state: &mut State,
+        session: Option<&mut MemorySession>,
+        namespace: &Namespace,
+        find: &Find,
+        filter: &RawDocument,
+        update: &mql::update::Update,
+        request_upsert: bool,
+        many: bool,
+        hint: Option<&Hint>,
+        progress: &mut Progress,
+    ) -> Step<UpdateOutput> {
+        let writer = match writer_of(state, session) {
+            Ok(writer) => writer,
+            Err(error) => return Step::Done(Err(error)),
+        };
+        let found = match self.select(state, namespace, find, filter, hint, writer.reader()) {
+            Ok(found) => found,
+            Err(error) => return Step::Done(Err(as_write_error(error, None))),
+        };
+        for (record, document) in found {
+            if progress.done.contains(&record) {
+                continue;
+            }
+            let updated = match update.apply(&Doc::Raw(&document).to_document(), &mut state.update_clock) {
+                Ok(updated) => updated,
+                Err(error) => return Step::Done(Err(as_write_error(engine_error(error), None))),
+            };
+            if let Some(updated) = updated {
+                let updated = match raw(&updated) {
+                    Ok(updated) => updated,
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                if let Err(failure) = state.write(namespace, Some(record), Some(Arc::new(updated)), writer) {
+                    return refused(failure, None);
+                }
+                progress.modified += 1;
+            }
+            progress.done.insert(record);
+            progress.matched += 1;
+            if !many {
+                break;
+            }
+        }
+        if progress.matched > 0 || !request_upsert {
+            return Step::Done(Ok(UpdateOutput {
+                matched_count: progress.matched,
+                modified_count: progress.modified,
+                upserted_id: None,
+            }));
+        }
+        let inserted = match update.upsert(find.filter(), &mut state.update_clock, new_id) {
+            Ok(inserted) => inserted,
+            Err(error) => return Step::Done(Err(as_write_error(engine_error(error), None))),
+        };
+        let inserted = match raw(&inserted) {
+            Ok(inserted) => inserted,
+            Err(error) => return Step::Done(Err(error)),
+        };
+        let upserted_id = id_of(&inserted);
+        match state.write(namespace, None, Some(Arc::new(inserted)), writer) {
+            Ok(_) => Step::Done(Ok(UpdateOutput { matched_count: 0, modified_count: 0, upserted_id })),
+            Err(failure) => refused(failure, None),
+        }
+    }
+}
+
+#[async_trait]
+impl Backend for MemoryBackend {
+    fn name(&self) -> &'static str {
+        "memory"
+    }
+
+    async fn server_version(&self) -> Result<ServerVersion> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::shutdown());
+        }
+        Ok(self.store.options.server_version)
+    }
+
+    async fn start_session(&self, options: SessionOptions) -> Result<Box<dyn SessionPort>> {
+        if options.snapshot == Some(true) && self.store.options.topology == Topology::Standalone {
+            return Err(Error::standalone_snapshot());
+        }
+        Ok(Box::new(MemorySession::new(Arc::clone(&self.store), options, self.clone())))
+    }
+
+    async fn command(
+        &self,
+        database: &str,
+        command: RawDocumentBuf,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<RawDocumentBuf> {
+        let session = self.session(session)?;
+        commands::run(self, database, &command, session).await
+    }
+
+    async fn list_database_names(&self) -> Result<Vec<String>> {
+        let command = Command::read("listDatabases", None, Retry::Read);
+        self.run(command, None, |state, _| {
+            Step::Done(Ok(state
+                .databases
+                .iter()
+                .filter(|(_, database)| !database.collections.is_empty())
+                .map(|(name, _)| name.clone())
+                .collect()))
+        })
+        .await
+    }
+
+    async fn drop_database(&self, database: &str) -> Result<()> {
+        let command = Command::write("dropDatabase", None, Retry::Never);
+        let store = &self.store;
+        self.run(command, None, |state, _| {
+            state.abort_writers(database, None);
+            state.databases.remove(database);
+            store.changed.notify_waiters();
+            Step::Done(Ok(()))
+        })
+        .await
+    }
+
+    async fn list_collection_names(&self, database: &str) -> Result<Vec<String>> {
+        let command = Command::read("listCollections", None, Retry::Read);
+        self.run(command, None, |state, _| {
+            Step::Done(Ok(state
+                .databases
+                .get(database)
+                .map(|database| database.collections.keys().cloned().collect())
+                .unwrap_or_default()))
+        })
+        .await
+    }
+
+    async fn insert_one(
+        &self,
+        namespace: &Namespace,
+        document: RawDocumentBuf,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<()> {
+        let session = self.session(session)?;
+        let document: Stored = Arc::new(id_first(document));
+        let command = Command::write("insert", Some(namespace), Retry::Write);
+        self.run(command, session, |state, session| {
+            let writer = match writer_of(state, session) {
+                Ok(writer) => writer,
+                Err(error) => return Step::Done(Err(error)),
+            };
+            match state.write(namespace, None, Some(Arc::clone(&document)), writer) {
+                Ok(_) => Step::Done(Ok(())),
+                Err(failure) => refused(failure, None),
+            }
+        })
+        .await
+    }
+
+    async fn insert_many(
+        &self,
+        namespace: &Namespace,
+        documents: Vec<RawDocumentBuf>,
+        ordered: bool,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<()> {
+        let session = self.session(session)?;
+        let documents: Vec<Stored> = documents.into_iter().map(|document| Arc::new(id_first(document))).collect();
+        let mut command = Command::write("insert", Some(namespace), Retry::Write);
+        command.bulk = true;
+        // Where the insert is, across waits for transactions, and the documents refused so far.
+        let mut next = 0;
+        let mut write_errors: Vec<Error> = Vec::new();
+        self.run(command, session, |state, session| {
+            let writer = match writer_of(state, session) {
+                Ok(writer) => writer,
+                Err(error) => return Step::Done(Err(error)),
+            };
+            while next < documents.len() {
+                match state.write(namespace, None, Some(Arc::clone(&documents[next])), writer) {
+                    Ok(_) => {}
+                    Err(Failure::Refused(error)) if error.code != Some(251) => {
+                        write_errors.push(as_write_error(error, Some(next)));
+                        // In a transaction, the first error aborts it.
+                        if ordered || writer != Writer::Direct {
+                            next = documents.len();
+                            break;
+                        }
+                    }
+                    Err(failure) => return refused(failure, Some(next)),
+                }
+                next += 1;
+            }
+            if write_errors.is_empty() {
+                return Step::Done(Ok(()));
+            }
+            let write_errors = std::mem::take(&mut write_errors);
+            let message = match write_errors.len() {
+                1 => format!("1 document was refused: {}", write_errors[0].message),
+                count => format!("{count} documents were refused; the first: {}", write_errors[0].message),
+            };
+            Step::Done(Err(Error::new(
+                ErrorKind::BulkWrite { write_errors, write_concern_error: None, inserted: Vec::new() },
+                message,
+            )))
+        })
+        .await
+    }
+
+    async fn find(
+        &self,
+        namespace: &Namespace,
+        request: FindRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<CursorPage> {
+        let session = self.session(session)?;
+        let limit = request.limit.unwrap_or(0);
+        let single_batch = limit < 0;
+        let parsed = check_collation(request.options.collation.as_ref()).and_then(|()| {
+            Find::parse(
+                FindSpec {
+                    filter: Some(Doc::Raw(&request.filter)),
+                    sort: request.sort.as_deref().map(Doc::Raw),
+                    projection: request.projection.as_deref().map(Doc::Raw),
+                    skip: request.skip,
+                    limit: Some(limit.unsigned_abs()),
+                },
+                self.engine(),
+            )
+            .map_err(engine_error)
+        });
+        let mut command = Command::read("find", Some(namespace), Retry::Read);
+        command.max_time = request.max_time;
+        let found = self
+            .run(command, session, |state, session| {
+                let find = match &parsed {
+                    Ok(find) => find,
+                    Err(error) => return Step::Done(Err(error.clone())),
+                };
+                let reader = match reader_of(state, session) {
+                    Ok(reader) => reader,
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                let found = self.select(state, namespace, find, &request.filter, request.options.hint.as_ref(), reader);
+                Step::Done(found.and_then(|found| {
+                    self.project(find, namespace, found.into_iter().map(|(_, document)| document).collect())
+                }))
+            })
+            .await?;
+        let batch_size = if single_batch { None } else { request.batch_size };
+        if single_batch {
+            let mut array = RawArrayBuf::new();
+            for document in &found {
+                array.push(document.as_ref().as_ref());
+            }
+            return Ok(CursorPage { batch: Batch::new(array), cursor: None });
+        }
+        Ok(cursor::page(self, namespace, found, batch_size))
+    }
+
+    async fn find_one(
+        &self,
+        namespace: &Namespace,
+        mut request: FindRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<Option<RawDocumentBuf>> {
+        request.limit = Some(-1);
+        request.batch_size = None;
+        let page = self.find(namespace, request, session).await?;
+        let documents = page.batch.documents()?;
+        match documents.into_iter().next() {
+            Some(document) => {
+                let document = document
+                    .ok()
+                    .and_then(|document| document.as_document())
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidResponse, "a batch held a value that is not a document"))?;
+                Ok(Some(document.to_owned()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn update(
+        &self,
+        namespace: &Namespace,
+        request: UpdateRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<UpdateOutput> {
+        let session = self.session(session)?;
+        let engine = self.engine();
+        let parsed = check_collation(request.options.collation.as_ref())
+            .and_then(|()| parse_write_find(&request.filter, None, None, request.many, engine))
+            .and_then(|find| {
+                let update = parse_update(&request.update, request.array_filters.as_deref(), request.many, engine)?;
+                Ok((find, update))
+            })
+            .map_err(|error| as_write_error(error, None));
+        let retry = if request.many { Retry::Never } else { Retry::Write };
+        let command = Command::write("update", Some(namespace), retry);
+        let mut progress = Progress::default();
+        self.run(command, session, |state, session| {
+            let (find, update) = match &parsed {
+                Ok(parsed) => parsed,
+                Err(error) => return Step::Done(Err(error.clone())),
+            };
+            self.update_documents(
+                state,
+                session,
+                namespace,
+                find,
+                &request.filter,
+                update,
+                request.upsert,
+                request.many,
+                request.options.hint.as_ref(),
+                &mut progress,
+            )
+        })
+        .await
+    }
+
+    async fn replace_one(
+        &self,
+        namespace: &Namespace,
+        request: ReplaceRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<UpdateOutput> {
+        let session = self.session(session)?;
+        let engine = self.engine();
+        let parsed = check_collation(request.options.collation.as_ref())
+            .and_then(|()| parse_write_find(&request.filter, None, None, false, engine))
+            .and_then(|find| {
+                let update =
+                    mql::update::Update::replacement(Doc::Raw(&request.replacement), engine).map_err(engine_error)?;
+                Ok((find, update))
+            })
+            .map_err(|error| as_write_error(error, None));
+        let command = Command::write("update", Some(namespace), Retry::Write);
+        let mut progress = Progress::default();
+        self.run(command, session, |state, session| {
+            let (find, update) = match &parsed {
+                Ok(parsed) => parsed,
+                Err(error) => return Step::Done(Err(error.clone())),
+            };
+            self.update_documents(
+                state,
+                session,
+                namespace,
+                find,
+                &request.filter,
+                update,
+                request.upsert,
+                false,
+                request.options.hint.as_ref(),
+                &mut progress,
+            )
+        })
+        .await
+    }
+
+    async fn delete(
+        &self,
+        namespace: &Namespace,
+        request: DeleteRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<u64> {
+        let session = self.session(session)?;
+        let parsed = check_collation(request.options.collation.as_ref())
+            .and_then(|()| parse_write_find(&request.filter, None, None, request.many, self.engine()))
+            .map_err(|error| as_write_error(error, None));
+        let retry = if request.many { Retry::Never } else { Retry::Write };
+        let command = Command::write("delete", Some(namespace), retry);
+        let mut deleted: u64 = 0;
+        self.run(command, session, |state, session| {
+            let find = match &parsed {
+                Ok(find) => find,
+                Err(error) => return Step::Done(Err(error.clone())),
+            };
+            let writer = match writer_of(state, session) {
+                Ok(writer) => writer,
+                Err(error) => return Step::Done(Err(error)),
+            };
+            if !request.many && deleted > 0 {
+                return Step::Done(Ok(deleted));
+            }
+            let hint = request.options.hint.as_ref();
+            let found = match self.select(state, namespace, find, &request.filter, hint, writer.reader()) {
+                Ok(found) => found,
+                Err(error) => return Step::Done(Err(as_write_error(error, None))),
+            };
+            for (record, _) in found {
+                if let Err(failure) = state.write(namespace, Some(record), None, writer) {
+                    return refused(failure, None);
+                }
+                deleted += 1;
+                if !request.many {
+                    break;
+                }
+            }
+            Step::Done(Ok(deleted))
+        })
+        .await
+    }
+
+    async fn find_and_modify(
+        &self,
+        namespace: &Namespace,
+        request: FindAndModifyRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<Option<RawDocumentBuf>> {
+        let session = self.session(session)?;
+        let engine = self.engine();
+        let parsed = check_collation(request.options.collation.as_ref()).and_then(|()| {
+            let find = parse_write_find(
+                &request.filter,
+                request.sort.as_ref(),
+                request.projection.as_ref(),
+                false,
+                engine,
+            )?;
+            let update = match &request.modification {
+                Modification::Update { update, array_filters } => {
+                    Some(parse_update(update, array_filters.as_deref(), false, engine)?)
+                }
+                Modification::Replace(replacement) => {
+                    Some(mql::update::Update::replacement(Doc::Raw(replacement), engine).map_err(engine_error)?)
+                }
+                Modification::Delete => None,
+            };
+            Ok((find, update))
+        });
+        let mut command = Command::write("findAndModify", Some(namespace), Retry::Write);
+        command.max_time = request.max_time;
+        let returned = self
+            .run(command, session, |state, session| {
+                let (find, update) = match &parsed {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Step::Done(Err(error.clone())),
+                };
+                let writer = match writer_of(state, session) {
+                    Ok(writer) => writer,
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                let hint = request.options.hint.as_ref();
+                let found = match self.select(state, namespace, find, &request.filter, hint, writer.reader()) {
+                    Ok(found) => found,
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                let Some(update) = update else {
+                    // A deletion returns the deleted document.
+                    let Some((record, document)) = found.into_iter().next() else { return Step::Done(Ok(None)) };
+                    return match state.write(namespace, Some(record), None, writer) {
+                        Ok(_) => Step::Done(Ok(Some(document))),
+                        Err(failure) => refused_command(failure),
+                    };
+                };
+                match found.into_iter().next() {
+                    Some((record, document)) => {
+                        let updated = match update.apply(&Doc::Raw(&document).to_document(), &mut state.update_clock) {
+                            Ok(updated) => updated,
+                            Err(error) => return Step::Done(Err(engine_error(error))),
+                        };
+                        let after = match updated {
+                            Some(updated) => {
+                                let updated = match raw(&updated) {
+                                    Ok(updated) => Arc::new(updated),
+                                    Err(error) => return Step::Done(Err(error)),
+                                };
+                                if let Err(failure) =
+                                    state.write(namespace, Some(record), Some(Arc::clone(&updated)), writer)
+                                {
+                                    return refused_command(failure);
+                                }
+                                updated
+                            }
+                            None => Arc::clone(&document),
+                        };
+                        Step::Done(Ok(Some(if request.return_after { after } else { document })))
+                    }
+                    None if request.upsert => {
+                        let inserted = match update.upsert(find.filter(), &mut state.update_clock, new_id) {
+                            Ok(inserted) => inserted,
+                            Err(error) => return Step::Done(Err(engine_error(error))),
+                        };
+                        let inserted = match raw(&inserted) {
+                            Ok(inserted) => Arc::new(inserted),
+                            Err(error) => return Step::Done(Err(error)),
+                        };
+                        match state.write(namespace, None, Some(Arc::clone(&inserted)), writer) {
+                            Ok(_) => Step::Done(Ok(request.return_after.then_some(inserted))),
+                            Err(failure) => refused_command(failure),
+                        }
+                    }
+                    None => Step::Done(Ok(None)),
+                }
+            })
+            .await?;
+        let Some(document) = returned else { return Ok(None) };
+        let (find, _) = parsed.as_ref().map_err(Clone::clone)?;
+        let projected = self.project(find, namespace, vec![document])?;
+        Ok(projected.into_iter().next().map(|document| (*document).clone()))
+    }
+
+    async fn count_documents(
+        &self,
+        namespace: &Namespace,
+        request: CountRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<u64> {
+        // The driver counts with an aggregation: the filter, the skip and the limit, and a group.
+        let mut pipeline = vec![bson::rawdoc! { "$match": request.filter.clone() }];
+        if let Some(skip) = request.skip {
+            pipeline.push(bson::rawdoc! { "$skip": i64::try_from(skip).unwrap_or(i64::MAX) });
+        }
+        if let Some(limit) = request.limit {
+            pipeline.push(bson::rawdoc! { "$limit": i64::try_from(limit).unwrap_or(i64::MAX) });
+        }
+        pipeline.push(bson::rawdoc! { "$group": { "_id": 1, "n": { "$sum": 1 } } });
+        let aggregate = AggregateRequest {
+            pipeline,
+            batch_size: None,
+            max_time: request.max_time,
+            allow_disk_use: None,
+            let_vars: None,
+            options: request.options,
+        };
+        let page = self.aggregate(namespace, aggregate, session).await?;
+        let documents = page.batch.documents()?;
+        let count = documents
+            .into_iter()
+            .next()
+            .and_then(|document| document.ok()?.as_document()?.get("n").ok().flatten())
+            .map_or(0, |count| match count {
+                RawBsonRef::Int32(count) => u64::try_from(count).unwrap_or(0),
+                RawBsonRef::Int64(count) => u64::try_from(count).unwrap_or(0),
+                RawBsonRef::Double(count) => count as u64,
+                _ => 0,
+            });
+        Ok(count)
+    }
+
+    async fn aggregate(
+        &self,
+        namespace: &Namespace,
+        request: AggregateRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<CursorPage> {
+        let session = self.session(session)?;
+        let mut stages = RawArrayBuf::new();
+        for stage in &request.pipeline {
+            stages.push(stage.as_ref());
+        }
+        let parsed = check_collation(request.options.collation.as_ref())
+            .and_then(|()| match &request.let_vars {
+                Some(variables) if !variables.is_empty() => Err(not_implemented("aggregate's let variables")),
+                _ => Ok(()),
+            })
+            .and_then(|()| {
+                Pipeline::parse(Arr::Raw(&stages), &namespace.database, self.engine()).map_err(engine_error)
+            });
+        let mut command = Command::read("aggregate", Some(namespace), Retry::Read);
+        command.max_time = request.max_time;
+        let found = self
+            .run(command, session, |state, session| {
+                let pipeline = match &parsed {
+                    Ok(pipeline) => pipeline,
+                    Err(error) => return Step::Done(Err(error.clone())),
+                };
+                let reader = match reader_of(state, session) {
+                    Ok(reader) => reader,
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                let documents = match state.collection(namespace) {
+                    None => Vec::new(),
+                    Some(collection) => {
+                        let order = match request.options.hint.as_ref() {
+                            Some(hint) => match hinted(collection, namespace, hint) {
+                                Ok(order) => order,
+                                Err(error) => return Step::Done(Err(error)),
+                            },
+                            None if pipeline.reads_id_index() => ReadOrder::Id,
+                            None => ReadOrder::Natural { forward: true },
+                        };
+                        Self::documents(collection, reader, &order)
+                    }
+                };
+                let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
+                let catalog = StateCatalog { state, database: &namespace.database, reader };
+                let results = pipeline.run(&docs, &catalog, &Context::default()).map_err(engine_error);
+                Step::Done(results.and_then(|results| {
+                    results.iter().map(|document| raw(document).map(Arc::new)).collect::<Result<Vec<Stored>>>()
+                }))
+            })
+            .await?;
+        Ok(cursor::page(self, namespace, found, request.batch_size))
+    }
+
+    async fn create_indexes(&self, namespace: &Namespace, indexes: Vec<IndexSpec>) -> Result<Vec<String>> {
+        let built: Result<Vec<Index>> = indexes.iter().map(|spec| Index::new(spec, self.engine())).collect();
+        let command = Command::write("createIndexes", Some(namespace), Retry::Never);
+        let mut built = Some(built);
+        self.run(command, None, |state, _| {
+            let built = match built.take() {
+                Some(Ok(built)) => built,
+                Some(Err(error)) => return Step::Done(Err(error)),
+                None => return Step::Done(Err(Error::new(ErrorKind::Other, "internal error: indexes built twice"))),
+            };
+            Step::Done(commands::add_indexes(state, namespace, built))
+        })
+        .await
+    }
+
+    async fn list_indexes(&self, namespace: &Namespace) -> Result<CursorPage> {
+        let command = Command::read("listIndexes", Some(namespace), Retry::Read);
+        let specs = self
+            .run(command, None, |state, _| {
+                Step::Done(Ok(state
+                    .collection(namespace)
+                    .map(|collection| collection.indexes.iter().map(|index| Arc::new(index.spec.clone())).collect())
+                    .unwrap_or_default()))
+            })
+            .await?;
+        Ok(cursor::page(self, namespace, specs, None))
+    }
+
+    async fn drop_index(&self, namespace: &Namespace, name: &str) -> Result<()> {
+        let command = Command::write("dropIndexes", Some(namespace), Retry::Never);
+        self.run(command, None, |state, _| Step::Done(commands::drop_indexes(state, namespace, name).map(drop)))
+            .await
+    }
+
+    async fn drop_collection(&self, namespace: &Namespace) -> Result<()> {
+        let command = Command::write("drop", Some(namespace), Retry::Never);
+        let store = &self.store;
+        self.run(command, None, |state, _| {
+            commands::drop_collection(state, namespace);
+            store.changed.notify_waiters();
+            Step::Done(Ok(()))
+        })
+        .await
+    }
+
+    async fn watch(&self, target: WatchTarget, request: WatchRequest) -> Result<Box<dyn ChangeStreamPort>> {
+        let _ = (target, request);
+        if self.store.options.topology == Topology::Standalone {
+            return Err(Error::standalone_change_streams());
+        }
+        Err(not_implemented("change streams"))
+    }
+
+    async fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.store.changed.notify_waiters();
+    }
+}

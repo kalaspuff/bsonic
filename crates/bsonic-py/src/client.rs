@@ -18,7 +18,7 @@ use bsonic_core::backend::{
 };
 use bsonic_core::bson::{RawDocumentBuf, Timestamp};
 use bsonic_core::config::WriteConcernConfig;
-use bsonic_core::events::EventKind;
+use bsonic_core::events::{EventBus, EventKind};
 use bsonic_core::metrics::{CallStats, LATENCY_BUCKETS_MS};
 use bsonic_core::{Client, ClientConfig, Concerns, Namespace, Session};
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -29,6 +29,7 @@ use pythonize::depythonize;
 
 use crate::codec::{BatchDecoder, decode_document, decode_value, encode};
 use crate::errors::{ConfigurationError, ShutdownError, ValidationError, error_in};
+use crate::memory::PyMemoryStore;
 use crate::raw::PyRawBatch;
 use crate::runtime::{Deferred, drop_elsewhere, future_into_py, future_into_py_in};
 
@@ -499,6 +500,27 @@ impl PyCoreClient {
         })
     }
 
+    /// Creates a client of an in-memory deployment (`bsonic.testing`), at once. The connection
+    /// string and the options of connections are not used; the application name (which faults
+    /// can target), the retries, the concerns, the timeout and the events are.
+    #[staticmethod]
+    #[pyo3(signature = (config, store, events = Vec::new()))]
+    fn memory(
+        py: Python<'_>,
+        config: &Bound<'_, PyAny>,
+        store: PyRef<'_, PyMemoryStore>,
+        events: Vec<String>,
+    ) -> PyResult<PyCoreClient> {
+        let config = parse_config(config)?;
+        config.validate().map_err(|error| error_in(py, error))?;
+        let kinds = parse_event_kinds(&events)?;
+        let bus = Arc::new(EventBus::new(config.event_capacity));
+        bus.set_enabled(&kinds);
+        let backend = store.store.backend(&config);
+        let client = Client::with_backend(&config, Arc::new(backend), bus);
+        Ok(PyCoreClient { client, pid: std::process::id() })
+    }
+
     /// This client for operations with other concerns: `{"read_preference": ..., "read_concern":
     /// ..., "write_concern": ...}` as `bsonic.client` builds it, each one given replacing the
     /// client's. It shares the connections, sessions, events and metrics; close the client
@@ -510,7 +532,7 @@ impl PyCoreClient {
         Ok(PyCoreClient { client, pid: self.pid })
     }
 
-    /// `"mongodb"`.
+    /// `"mongodb"`, or `"memory"`.
     #[getter]
     fn backend(&self) -> &'static str {
         self.client.backend_name()
