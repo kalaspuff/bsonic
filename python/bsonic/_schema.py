@@ -991,12 +991,14 @@ class FieldSpec:
         role: ``"id"``, ``"created_at"``, ``"updated_at"``, ``"version"``, ``"ttl"`` or ``None``.
         missing: What a stored document without the field reads as (for the Rust plan).
         init: Whether the constructor takes the field.
+        annotation: The type the field's values have (``X`` of ``Attr[X]``), for the constructor's
+            signature.
         step: What the constructor does without a value: ``(name, check, how, payload)``, with
             ``how`` one of :data:`REQUIRED`, :data:`DEFAULT` (``payload`` is the checked
             default, immutable), :data:`COPY` (a mutable default, copied) and :data:`FACTORY`.
     """
 
-    __slots__ = ("check", "info", "init", "missing", "name", "role", "step", "stored", "type")
+    __slots__ = ("annotation", "check", "info", "init", "missing", "name", "role", "step", "stored", "type")
 
     def __init__(
         self,
@@ -1007,8 +1009,10 @@ class FieldSpec:
         info: FieldInfo,
         role: Role | None,
         missing: tuple[str] | tuple[str, Any],
+        annotation: Any = Any,
     ) -> None:
         self.name = name
+        self.annotation = annotation
         self.stored = stored
         self.type = spec
         self.check = check
@@ -1359,7 +1363,7 @@ def _build_fields(cls: type, models: Any) -> Schema:
             missing = ("value", None)
         else:
             missing = ("required",)
-        specs.append(FieldSpec(attr, stored, spec, check, info, role, missing))
+        specs.append(FieldSpec(attr, stored, spec, check, info, role, missing, annotation))
         nested.extend(spec.documents)
     if is_model and (not specs or specs[0].role != "id"):
         raise TypeError(f"{name}: a model's first field is its id")
