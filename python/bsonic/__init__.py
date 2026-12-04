@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 from bsonic import attributes as attributes
 from bsonic import batch as batch
 from bsonic import change_stream as change_stream
+from bsonic import changes as changes
 from bsonic import client as client
 from bsonic import codecs as codecs
 from bsonic import collection as collection
@@ -81,6 +82,7 @@ from bsonic.change_stream import (
     RawBatchChangeStream,
     ResumeToken,
 )
+from bsonic.changes import Change, ModelChangeStream, OperationType, UpdateDescription
 from bsonic.client import Client, Compressor
 from bsonic.codecs import Codec, UUIDCodec
 from bsonic.collection import Collection, Filter, Index, IndexKeys, Projection, Sort
@@ -94,6 +96,8 @@ from bsonic.errors import (
     BatchWriteError,
     BsonicError,
     BulkWriteError,
+    ChangeDecodeError,
+    ChangeStreamInvalidatedError,
     CommandError,
     ConditionalCheckFailedError,
     ConfigurationError,
@@ -189,7 +193,10 @@ __all__ = [
     "BsonicError",
     "BulkWriteError",
     "CallNext",
+    "Change",
+    "ChangeDecodeError",
     "ChangeStream",
+    "ChangeStreamInvalidatedError",
     "Client",
     "Code",
     "Codec",
@@ -240,11 +247,13 @@ __all__ = [
     "Middleware",
     "MinKey",
     "Model",
+    "ModelChangeStream",
     "NetworkError",
     "ObjectId",
     "OperationMetrics",
     "OperationRecord",
     "OperationTimeoutError",
+    "OperationType",
     "Page",
     "Path",
     "PoolMetrics",
@@ -282,6 +291,7 @@ __all__ = [
     "UnsupportedFeatureError",
     "UnsupportedTopologyError",
     "UpdateAction",
+    "UpdateDescription",
     "UpdateResult",
     "UpdatedAt",
     "UseCodec",

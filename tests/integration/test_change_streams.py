@@ -58,7 +58,7 @@ async def test_a_collection_stream_reports_its_changes(items: bsonic.Collection)
     async with items.watch(max_await_time=WAIT) as stream:
         assert repr(stream) == "<bsonic.ChangeStream open>"
         start = stream.resume_token
-        assert isinstance(start, dict)
+        assert isinstance(start, bsonic.ResumeToken)
         assert await stream.try_next() is None  # nothing changed yet
         await items.insert_one({"_id": 1, "name": "Ada"})
         await items.update_one({"_id": 1}, {"$set": {"name": "Ada Lovelace"}})

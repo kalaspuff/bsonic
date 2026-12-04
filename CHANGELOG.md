@@ -240,6 +240,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   constructing the instance would (constraints, validators, embedded documents and model
   validators), for collections that other programs write too; a document that fails is a
   `DocumentDecodeError`, which queries raise, skip or replace as `on_decode_error=` says.
+- Change streams of models: `client.model(Order).watch()` and `client.watch(Order, Payment)`
+  return a `ModelChangeStream` of typed `Change`s (`operation_type`, `id` typed as the model's,
+  `key`, `new` and `old` as instances of the model, `update` with the updated fields typed by
+  the model's paths, `touches(path)` and `get(path)`, `resume_token`, `cluster_time`,
+  `wall_time`, `namespace`), for `bsonic.Model` and `bsonic.PydanticModel`. `full_document=`
+  and `full_document_before_change=` read post- and pre-images, which collections keep when
+  their model declares `change_stream_images=True` and `ensure_indexes()` has run (it reports
+  them as `IndexReport.change_stream_images`). A subclass of a polymorphic model watches its own
+  entities; events over 16 MiB are joined from their fragments; a change that does not decode
+  raises `ChangeDecodeError` and the stream goes on, and a dropped collection raises
+  `ChangeStreamInvalidatedError`; both carry a resume token ([Change
+  streams](docs/guides/change-streams.md#models), [ADR 0022](docs/adr/0022-model-change-streams.md)).
+- `bsonic.ResumeToken` is a class: a read-only mapping that equals the token's dict and converts
+  to and from text (`to_text()`, `ResumeToken.from_text()`) for storage. It was a `dict` alias:
+  use `dict(token)` where a dict is needed.
 
 ## [0.1.0] - Unreleased
 

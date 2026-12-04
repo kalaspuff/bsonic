@@ -97,6 +97,8 @@ class ModelOptions:
         on_decode_error: What reads of several documents do with one that does not fit
             (``None``: ``"raise"``).
         validate_reads: Documents are validated as they are read, as constructing them would.
+        change_stream_images: The collection keeps pre- and post-images for change streams
+            (``ensure_indexes()`` turns them on).
     """
 
     is_model: bool
@@ -108,6 +110,7 @@ class ModelOptions:
     undeclared: Literal["keep", "forbid"] = "keep"
     on_decode_error: Any = None
     validate_reads: bool = False
+    change_stream_images: bool = False
 
 
 def resolve_options(
@@ -124,6 +127,7 @@ def resolve_options(
     undeclared: Literal["keep", "forbid"] | None = None,
     on_decode_error: Any = None,
     validate_reads: bool | None = None,
+    change_stream_images: bool | None = None,
 ) -> ModelOptions:
     """A class's options: its class keywords, checked, with what its bases declare (``inherited``).
 
@@ -134,6 +138,7 @@ def resolve_options(
     base_collection = next((options.collection for options in inherited if options.collection), None)
     base_database = next((options.database for options in inherited if options.database), None)
     base_type_attribute = next((options.type_attribute for options in inherited if options.type_attribute), None)
+    base_images = any(options.change_stream_images for options in inherited)
     if not is_model and (collection or database or entity or type_attribute):
         raise TypeError(f"{where}: collection=, database=, entity= and type_attribute= are for models")
     if collection is not None:
@@ -166,6 +171,13 @@ def resolve_options(
             raise TypeError(f"{where}: validate_reads= is for models")
         if not isinstance(validate_reads, bool):
             raise TypeError(f"{where}: validate_reads must be a bool, got {validate_reads!r}")
+    if change_stream_images is not None:
+        if not is_model:
+            raise TypeError(f"{where}: change_stream_images= is for models")
+        if not isinstance(change_stream_images, bool):
+            raise TypeError(f"{where}: change_stream_images must be a bool, got {change_stream_images!r}")
+        if base_collection is not None or (collection is None and not abstract):
+            raise TypeError(f"{where}: change_stream_images= is declared where the collection is")
     options = ModelOptions(
         is_model=is_model,
         abstract=abstract,
@@ -180,6 +192,7 @@ def resolve_options(
         validate_reads=validate_reads
         if validate_reads is not None
         else any(options.validate_reads for options in inherited),
+        change_stream_images=bool(change_stream_images) or base_images,
     )
     if is_model and not abstract and not library and options.collection is None:
         raise TypeError(f'{where}: a model needs a collection (class {name}(bsonic.Model, collection="..."))')
@@ -455,6 +468,7 @@ class ModelMeta(type):
         undeclared: Literal["keep", "forbid"] | None = None,
         on_decode_error: Any = None,
         validate_reads: bool | None = None,
+        change_stream_images: bool | None = None,
         **kwargs: Any,
     ) -> ModelMeta:
         library = bool(namespace.pop("__bsonic_library__", False))
@@ -476,6 +490,7 @@ class ModelMeta(type):
             undeclared=undeclared,
             on_decode_error=on_decode_error,
             validate_reads=validate_reads,
+            change_stream_images=change_stream_images,
         )
         check_concrete_bases(where, model_bases)
         # The fields: the bases', then the class body's.
@@ -1483,6 +1498,10 @@ class Model(Document, _Persistence, abstract=True):
             fails is a :class:`~bsonic.DocumentDecodeError`. For collections that other writers
             fill: reads skip that work by default, since bsonic validated what it wrote and
             decoding checks every type exactly.
+        change_stream_images: ``True`` makes the collection keep the documents before and after
+            each change for change streams (``full_document="when_available"`` or
+            ``"required"``, ``full_document_before_change=``): ``client.ensure_indexes()`` turns
+            them on (``changeStreamPreAndPostImages``). Declared where the collection is.
 
     Instances that a repository read or wrote are bound to it and write themselves through it:
     ``save()``, ``update()``, ``increment()``, ``add()``, ``refresh()`` and ``delete()`` call
@@ -1525,5 +1544,6 @@ class Model(Document, _Persistence, abstract=True):
             undeclared: Literal["keep", "forbid"] = ...,
             on_decode_error: DecodeErrorPolicy | None = None,
             validate_reads: bool = ...,
+            change_stream_images: bool = ...,
         ) -> None:
             """The class keywords (see the class's documentation)."""

@@ -23,6 +23,7 @@ BsonicError
 ├── ValidationError             an invalid request or value, refused before it is sent  .errors
 │   ├── InvalidDocumentError    a value that cannot be stored as BSON
 │   └── DocumentDecodeError     a stored document that does not fit its model     .model .id .errors
+│       └── ChangeDecodeError   a change of a model's change stream that does not decode  .resume_token
 ├── FieldNotLoadedError         a field without a value (also an AttributeError)
 ├── DocumentNotFoundError       no document of the model has the id               .model .id
 ├── ServerError                 MongoDB refused the operation
@@ -41,6 +42,7 @@ BsonicError
 │   └── ServerSelectionError    no suitable server within server_selection_timeout
 ├── OperationTimeoutError       the server's time limit or the client's timeout (retryable)
 ├── BatchWriteError             writes of a batch failed, each with its error  .failed .unsent .result .write_concern_error
+├── ChangeStreamInvalidatedError a model's change stream ended: its collection was dropped or renamed  .resume_token
 ├── WriteOutcomeUnknownError    a write sent without an answer, or a commit, whose outcome is unknown (not retryable)
 ├── AuthenticationError         the server refused the credentials
 ├── InvalidResponseError        a reply bsonic cannot read
@@ -56,6 +58,8 @@ BsonicError
 | `ValidationError` | A value that a model's field refuses (`.errors` lists each problem), an update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many`; a session in use by another operation, ended, or a snapshot session given a write; read concern `"available"` or `"linearizable"` in a causally consistent session; a commit or abort without a transaction; an update whose guard refuses it, since a field would leave its bounds (`.errors` names the field) | Fix the value or the request; to replace a document use `replace_one`, to change fields `update_one`; give each task a session of its own |
 | `DocumentNotFoundError` | `get_or_raise()`, `refresh()` or `query.one()` found no document, or a write of one (`save()`, `update()`) found none with the id: deleted, never stored, or, in the repository of a polymorphic subclass, of another entity | `.id` is the id looked for: create the document, or treat it as gone |
 | `DocumentDecodeError` | A stored document does not fit its model: a value of another type, a required field missing, a key that an `undeclared="forbid"` model does not declare. The message names the model, the fields and the stored BSON types, never the values | `.errors` lists the fields, `.id` is the document's `_id`: fix the document, or read it with an `@bsonic.upgrade` method |
+| `ChangeDecodeError` | A change of a model's change stream (`client.model(Order).watch()`) whose document, key or updated fields do not fit the model; or, in a subclass's stream, a change without a document to tell its entity by (an image that was not kept, an `"update_lookup"` that found the document deleted). A `DocumentDecodeError`. The stream goes on after it | `.resume_token` is the token after the change: record it (or the change) and read on, or fix the document |
+| `ChangeStreamInvalidatedError` | A model's change stream ended because its collection (or database) was dropped or renamed. The stream reads nothing more | Go on with `watch(start_after=error.resume_token)`, which reads the collection created again |
 | `FieldNotLoadedError` | A field without a value was read: a projection left it out, or bsonic sets it on the first write (`created_at`). It is an `AttributeError`, so `getattr(user, "email", None)` and `hasattr()` work | Read the document with the field, or write it first |
 | `InvalidDocumentError` | A value BSON cannot store (a naive datetime, a set, an int over 64 bits, a key with NUL), named by its path (`document.tags[1]`) | Convert the value as the message says |
 | `ServerError` | Base class of the server's refusals | Check `.code` and `.code_name` |

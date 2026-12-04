@@ -639,7 +639,7 @@ impl PyRawDocument {
 /// compares the stored datetime, an update of a `set` field writes the sorted array.
 #[pyclass(name = "ValueKind", module = "bsonic._core", frozen)]
 pub struct PyValueKind {
-    kind: Kind,
+    pub(crate) kind: Kind,
 }
 
 #[pymethods]

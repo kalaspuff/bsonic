@@ -31,6 +31,7 @@ recorded in [docs/adr](adr/README.md).
 │  session.py    Session: transactions and their retries                       │
 │  concerns.py   ReadPreference, WriteConcern: settings per level and call     │
 │  change_stream.py ChangeStream, RawBatchChangeStream: changes as they happen │
+│  changes.py    Change, ModelChangeStream: models' changes, typed             │
 │  results.py    InsertOneResult, UpdateResult, ..., MetricsSnapshot           │
 │  events.py     EventKind, Event, LoggingConfig, EventDispatcher              │
 │  telemetry.py  Telemetry, collect(): OpenTelemetry spans and metrics, usage  │
@@ -44,6 +45,7 @@ recorded in [docs/adr](adr/README.md).
 │  codec.rs      Python ⇄ BSON, straight from and into raw bytes               │
 │  memory.rs     MemoryStore: an in-memory deployment, its faults              │
 │  raw.rs        RawBatch: a batch of a cursor as the server sent it           │
+│  change.rs     change events split for the model layer                       │
 │  plan.rs       DocumentPlan: how one model class is stored, field by field   │
 │  decoder.rs    raw BSON → model instances, checked against the plan          │
 │  encoder.rs    instances, and values of a kind → BSON (keys checked); diffs  │
@@ -241,6 +243,20 @@ or `operation.failed` ([ADR 0016](adr/0016-observability.md)).
 3. After a resumable error the backend sends the `aggregate` again from the last token, inside
    the same read. An invalidation, or another error, ends the stream.
 
+### A model's change stream (`client.model(Order).watch()`)
+
+1. `watch()` (`python/bsonic/changes.py`) checks what the model's documents can tell (images
+   declared with `change_stream_images=True`, entities of a subclass) and returns a
+   `ModelChangeStream`, which reads raw batches as `watch_raw_batches()` does, with bsonic's
+   `$match` first and `$changeStreamSplitLargeEvent` last. `client.watch(Order, Payment)` opens
+   the stream of their collection, database or deployment, and routes events by namespace.
+2. Each event is split by `change.rs`: the event decoded without its documents, and the bytes of
+   its images, key and updated fields. A subclass's stream peeks at the image's type attribute
+   and drops other entities' changes; the repository's plan decodes the images, and the fields'
+   value kinds the key and the updated fields, by stored path (`decoder.rs`, `decode_fields`).
+   Fragments of a split event are joined before the change is handed out, and the resume token
+   moves only past whole changes ([ADR 0022](adr/0022-model-change-streams.md)).
+
 ### Conversion
 
 The binding converts between Python and BSON through `codec.rs`'s interface only: `encode`,
@@ -430,6 +446,7 @@ These are relied upon across layers; tests cover each of them.
 | Model documents ⇄ instances | `crates/bsonic-py/src/{plan,decoder,encoder,instance}.rs` |
 | Typed paths, conditions, sort keys and update actions | `python/bsonic/expressions.py` |
 | Repositories, queries and pages | `python/bsonic/repository.py`, `python/bsonic/query.py` |
+| Change streams of models | `python/bsonic/changes.py`, `crates/bsonic-py/src/change.rs` |
 | Indexes and shard keys of models | `python/bsonic/indexes.py` |
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |

@@ -197,11 +197,14 @@ pub(super) struct Collection {
     next_record: u64,
     /// The indexes, `_id_` first.
     pub indexes: Vec<Index>,
+    /// Whether it keeps pre- and post-images for change streams (`changeStreamPreAndPostImages`):
+    /// kept and reported, since the in-memory deployment has no change streams.
+    pub images: bool,
 }
 
 impl Collection {
     fn new() -> Self {
-        Collection { records: BTreeMap::new(), next_record: 1, indexes: vec![Index::id()] }
+        Collection { records: BTreeMap::new(), next_record: 1, indexes: vec![Index::id()], images: false }
     }
 
     /// The documents `reader` sees, in the collection's order, with their records.

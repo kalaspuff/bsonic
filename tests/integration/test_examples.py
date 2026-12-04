@@ -45,7 +45,9 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
             "batched": (4, 1, ["create: UniqueConstraintError"]),
         }
     ),
-    "change_streams": lambda reported: reported == ["insert 1 new", "update 1 shipped", "insert 2 resumed"],
+    "change_streams": lambda reported: (
+        reported == ["insert new 30", "update new -> shipped", "insert 12 resumed", "insert login"]
+    ),
     "pydantic_models": lambda result: (
         result
         == {

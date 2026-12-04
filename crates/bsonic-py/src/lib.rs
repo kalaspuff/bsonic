@@ -4,6 +4,7 @@
 //! bridge and exceptions. Keep logic in the core crate. Every public item must be reflected in
 //! `python/bsonic/_core.pyi` (`scripts/check_consistency.py` compares them).
 
+mod change;
 mod client;
 mod codec;
 mod decoder;
@@ -102,6 +103,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<encoder::PyEncodedValue>()?;
     m.add_function(wrap_pyfunction!(decoder::decode_model, m)?)?;
     m.add_function(wrap_pyfunction!(decoder::decode_models, m)?)?;
+    m.add_function(wrap_pyfunction!(decoder::decode_fields, m)?)?;
+    m.add_function(wrap_pyfunction!(change::decode_change, m)?)?;
+    m.add_function(wrap_pyfunction!(change::entity_of, m)?)?;
     m.add_function(wrap_pyfunction!(encoder::encode_model, m)?)?;
     m.add_function(wrap_pyfunction!(encoder::diff_documents, m)?)?;
     m.add_function(wrap_pyfunction!(event_kinds, m)?)?;

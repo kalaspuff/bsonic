@@ -34,6 +34,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload, overr
 from bsonic import _core
 from bsonic._schema import mask_keys, schema_of
 from bsonic.attributes import MISSING
+from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
+from bsonic.changes import watch as _watch
 from bsonic.errors import (
     BsonicError,
     ConditionalCheckFailedError,
@@ -70,13 +72,16 @@ from bsonic.query import DecodeErrorPolicy, Query
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
+    from datetime import timedelta
 
     from bsonic._core import BulkWriteSpec, RawBatch, RawDocument
     from bsonic._schema import FieldSpec, Schema
+    from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
     from bsonic.client import Client
     from bsonic.collection import Collection
     from bsonic.concerns import ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
     from bsonic.results import BatchWriteResult, UpdateResult
+    from bsonic.types import Timestamp
 
 __all__ = ["Repository"]
 
@@ -866,6 +871,82 @@ class Repository[M: _Persistence]:
         """
         reply = await self.collection.database.command({"count": self.collection.name})
         return int(reply.get("n", 0))
+
+    # ---- change streams --------------------------------------------------------------------------
+
+    def watch(
+        self,
+        *,
+        operations: Iterable[OperationType] = OPERATIONS,
+        full_document: FullDocument | None = None,
+        full_document_before_change: FullDocumentBeforeChange | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        start_after: Mapping[str, Any] | None = None,
+        start_at: Timestamp | None = None,
+        raw_pipeline: Sequence[Mapping[str, Any]] = (),
+        batch_size: int | None = None,
+        max_await_time: float | timedelta | None = None,
+        comment: str | None = None,
+    ) -> ModelChangeStream[M]:
+        """The changes to the model's documents, as they happen (nothing is sent yet).
+
+        A :class:`~bsonic.ModelChangeStream` of :class:`~bsonic.Change` objects, which starts on
+        the server when it is entered, started or first read. Change streams need a replica set
+        or a sharded cluster (on a standalone server, starting one raises
+        :class:`~bsonic.errors.UnsupportedTopologyError`). A subclass of a polymorphic model
+        watches its own entities. See ``docs/guides/change-streams.md``::
+
+            async with client.model(Order).watch(full_document="update_lookup") as stream:
+                async for change in stream:
+                    if change.operation_type == "update" and change.update.touches(Order.status):
+                        await notify(change.new)
+
+        Args:
+            operations: The operations to report (``"insert"``, ``"update"``, ``"replace"``,
+                ``"delete"``; all of them by default).
+            full_document: What an update's ``change.new`` holds: ``"update_lookup"`` (the
+                document as it is when the change is read), ``"when_available"`` or
+                ``"required"`` (the document the update left, which the collection keeps with
+                ``change_stream_images=True``); ``None`` without it. Inserts and replaces
+                carry the document anyway.
+            full_document_before_change: ``"when_available"`` or ``"required"``: ``change.old``
+                holds the document before an update, a replace or a delete (which the collection
+                keeps with ``change_stream_images=True``).
+            resume_after: Start after the change of this token (``change.resume_token``,
+                ``stream.resume_token``).
+            start_after: As ``resume_after``, and also after an invalidation (the token of a
+                :class:`~bsonic.errors.ChangeStreamInvalidatedError`).
+            start_at: Start at this cluster time (``change.cluster_time``).
+            raw_pipeline: Stages added after bsonic's ``$match`` (raw MongoDB: values from user
+                input go in ``{"$eq": value}``); they must keep the event's ``_id``.
+            batch_size: Changes per batch from the server.
+            max_await_time: How long the server waits for changes before it answers a batch
+                with none (seconds or ``timedelta``; the server's default is 1 s).
+            comment: Shown with the operation in the server's logs and profiler.
+
+        Raises:
+            ConfigurationError: Images asked of a model without ``change_stream_images=True``, or
+                a subclass's watch whose operations would not tell their entity (an update
+                without ``full_document=`` or ``full_document_before_change=``, a delete without
+                ``full_document_before_change=``).
+            TypeError: An argument of the wrong type.
+            ValueError: An unknown operation, or more than one of ``resume_after``,
+                ``start_after`` and ``start_at``.
+        """
+        return _watch(
+            self.client,
+            [self],
+            operations=operations,
+            full_document=full_document,
+            full_document_before_change=full_document_before_change,
+            resume_after=resume_after,
+            start_after=start_after,
+            start_at=start_at,
+            raw_pipeline=raw_pipeline,
+            batch_size=batch_size,
+            max_await_time=max_await_time,
+            comment=comment,
+        )
 
     # ---- writes of instances -------------------------------------------------------------------
 

@@ -411,6 +411,18 @@ class Invoice(bsonic.Model, collection="invoices"):
 `bsonic.UUIDCodec(legacy="java")` reads and writes UUIDs as binary subtype 3, in the byte order
 that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).
 
+## Change streams
+
+A model declared with `change_stream_images=True` (where its collection is declared) has its
+collection keep the documents before and after each change, which change streams read as
+`change.old` and `change.new`; `client.ensure_indexes()` turns that on. See
+[Change streams](change-streams.md#models).
+
+```python
+class Order(bsonic.Model, collection="orders", change_stream_images=True):
+    status: Attr[str]
+```
+
 ## Instances
 
 | | |
