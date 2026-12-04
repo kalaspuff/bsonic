@@ -263,7 +263,9 @@ class Repository[M: _Persistence]:
                 "Repository[User]"
             )
         if not isinstance(resolved, type) or not issubclass(resolved, _Persistence):
-            raise TypeError(f"a repository is of a model class (bsonic.Model or bsonic.PydanticModel), got {resolved!r}")
+            raise TypeError(
+                f"a repository is of a model class (bsonic.Model or bsonic.PydanticModel), got {resolved!r}"
+            )
         options = _options(resolved)
         if options.collection is None:
             raise TypeError(f"{resolved.__name__} is abstract and has no collection; use a model that declares one")
@@ -391,7 +393,9 @@ class Repository[M: _Persistence]:
         for name, path, typed in self._shard:
             value = instance
             for attribute in name.split("."):
-                value = _get(value, attribute) if isinstance(value, _Persistence) else getattr(value, attribute, MISSING)
+                value = (
+                    _get(value, attribute) if isinstance(value, _Persistence) else getattr(value, attribute, MISSING)
+                )
                 if value is MISSING or value is None:
                     break
             if value is not MISSING:

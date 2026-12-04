@@ -410,7 +410,7 @@ class StoredName:
 
 @dataclass(frozen=True, slots=True)
 class CreatedAt:
-    """Marks a ``datetime | None`` field of a pydantic model that bsonic sets on the first write (:func:`created_at`)."""
+    """Marks a ``datetime | None`` field of a pydantic model that bsonic sets when it creates (:func:`created_at`)."""
 
 
 @dataclass(frozen=True, slots=True)

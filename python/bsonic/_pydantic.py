@@ -42,7 +42,7 @@ import functools
 import sys
 import typing
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, dataclass_transform, override
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast, dataclass_transform, override
 
 import annotated_types
 from pydantic import (
@@ -70,7 +70,7 @@ from pydantic._internal._typing_extra import parent_frame_namespace
 from pydantic.fields import FieldInfo as PydanticFieldInfo
 from pydantic.functional_serializers import PlainSerializer, WrapSerializer
 from pydantic.json_schema import Examples, SkipJsonSchema, WithJsonSchema
-from pydantic.types import AllowInfNan, Discriminator, FailFast, Strict
+from pydantic.types import AllowInfNan, Discriminator, FailFast, Strict, Tag
 from pydantic_core import PydanticUndefined, SchemaValidator
 
 from bsonic import _core
@@ -125,7 +125,7 @@ from bsonic.models import (
 from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from bsonic._core import DocumentPlan
     from bsonic.query import DecodeErrorPolicy
@@ -150,14 +150,21 @@ _INERT: Final = (
     PlainSerializer,
     WrapSerializer,
     WithJsonSchema,
-    SkipJsonSchema,
+    cast("type", SkipJsonSchema),  # a class at runtime, an alias to type checkers
     Examples,
     Discriminator,
+    Tag,
 )
 #: The options of ``StringConstraints`` that change values (its others are checks).
 _TRANSFORMS: Final = ("strip_whitespace", "to_lower", "to_upper")
 #: Configuration that changes values as pydantic validates them.
-_CONFIG_TRANSFORMS: Final = ("str_strip_whitespace", "str_to_lower", "str_to_upper", "use_enum_values", "validate_default")
+_CONFIG_TRANSFORMS: Final = (
+    "str_strip_whitespace",
+    "str_to_lower",
+    "str_to_upper",
+    "use_enum_values",
+    "validate_default",
+)
 #: Kinds whose values a write normalizes: BSON keeps milliseconds of dates and durations in UTC.
 _TIME_KINDS: Final = frozenset({"datetime", "timedelta", "any"})
 
@@ -193,11 +200,38 @@ class _ModelMetaclass(ModelMetaclass):
             # its metaclass, which is this one: hand it the class statement's.
             namespace["__pydantic_parent_namespace__"] = build_lenient_weakvaluedict(parent_frame_namespace())
             kwargs["__pydantic_reset_parent_namespace__"] = False
+        if any(isinstance(base, _ModelMetaclass) for base in bases):
+            # Before pydantic warns that the field shadows a method.
+            _refuse_api_names(name, _annotated_names(namespace))
         token = _BUILDING.set(True)
         try:
             return super().__new__(mcs, name, bases, namespace, **kwargs)
         finally:
             _BUILDING.reset(token)
+
+
+def _annotated_names(namespace: Mapping[str, Any]) -> list[str]:
+    """The names that a class statement annotates, before the class exists."""
+    annotations = namespace.get("__annotations__")
+    if annotations is None and sys.version_info >= (3, 14):
+        # Without `from __future__ import annotations`, a function evaluates them.
+        annotate = namespace.get("__annotate_func__") or namespace.get("__annotate__")
+        if callable(annotate):
+            import annotationlib
+
+            annotations = annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)
+    return list(annotations or ())
+
+
+def _refuse_api_names(name: str, fields: Iterable[str]) -> None:
+    """Refuses fields named as a method of the model API (``save``), which they would hide."""
+    taken = sorted(_MODEL_API.intersection(fields))
+    if taken:
+        field_name = taken[0]
+        raise TypeError(
+            f"{name}.{field_name}: {field_name} is a name of the model API; name the field differently and keep the "
+            f"stored name with Annotated[..., bsonic.StoredName({field_name!r})]"
+        )
 
 
 class _FieldPath(Attr[Any]):
@@ -300,7 +334,8 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
             f"{where}: bsonic reads a union of documents by the stored value of a field: give the discriminator as "
             "a field name (Field(discriminator='kind')), not a function"
         )
-    factory = field.default_factory if field.default_factory is not None and not _takes_data(field) else None
+    # A factory that takes the validated data (which a read has not) makes the field required.
+    factory = cast("Callable[[], Any] | None", None if _takes_data(field) else field.default_factory)
     return FieldInfo(
         default=MISSING if field.default is PydanticUndefined or factory is not None else field.default,
         default_factory=factory,
@@ -354,14 +389,7 @@ def _infos(cls: type, *, is_model: bool) -> dict[str, Declared]:
 def _install(cls: type[PydanticModel]) -> None:
     """Gives a new ``PydanticModel`` class what bsonic keeps on model classes: its paths, plan and options."""
     name = cls.__name__
-    fields = cls.__pydantic_fields__
-    taken = sorted(_MODEL_API.intersection(fields))
-    if taken:
-        field_name = taken[0]
-        raise TypeError(
-            f"{name}.{field_name}: {field_name} is a name of the model API; name the field differently and keep the "
-            f"stored name with Annotated[..., bsonic.StoredName({field_name!r})]"
-        )
+    _refuse_api_names(name, cls.__pydantic_fields__)  # the fields of plain pydantic bases too
     options: ModelOptions = type.__getattribute__(cls, "__bsonic_options__")
     infos = _infos(cls, is_model=True)
     paths: dict[str, Attr[Any]] = {}
@@ -992,7 +1020,9 @@ def build_schema(cls: type) -> Schema:
         if stored == "_id" and role != "id" and is_model:
             raise TypeError(f"{where}: only the id is stored as _id")
         _check_role(where, role, spec, info, field)
-        specs.append(FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, _missing(role, field)))
+        specs.append(
+            FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, _missing(role, field))
+        )
         nested.extend(spec.documents)
     if is_model and (not specs or specs[0].role != "id"):
         raise TypeError(f"{name}: a model's first field is its id")

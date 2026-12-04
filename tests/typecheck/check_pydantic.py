@@ -1,0 +1,96 @@
+"""What type checkers infer for pydantic models (``bsonic.PydanticModel``) (``scripts/check_typing.py``)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Annotated, Any, assert_type
+
+from pydantic import BaseModel, Field
+
+import bsonic
+from bsonic import Attr, Query, Repository, UpdateAction
+from bsonic.expressions import Condition, Path
+
+
+class Address(BaseModel):
+    street: str
+    city: str = "Oslo"
+
+
+class Customer(bsonic.PydanticModel, collection="customers"):
+    email: Annotated[str, bsonic.Unique()]
+    name: str = Field(min_length=1)
+    display_name: str = Field(default="", alias="displayName")
+    visits: int = Field(default=0, ge=0)
+    tags: list[str] = Field(default_factory=list)
+    address: Address | None = None
+    created_at: Annotated[datetime | None, bsonic.CreatedAt()] = None
+    version: Annotated[str | None, bsonic.Version()] = None
+
+    by_city = bsonic.Index("address.city")
+
+
+class Country(bsonic.PydanticModel, collection="countries"):
+    # pyright wants `= Field()` on a field without a default that overrides one with a default.
+    id: Annotated[str, bsonic.Id()] = Field()
+    name: str
+
+
+def construction() -> None:
+    customer = Customer(email="ada@example.com", name="Ada")
+    assert_type(customer, Customer)
+    Customer(email="ada@example.com", name="Ada", displayName="A", visits=1, address=Address(street="Main 1"))
+    Country(id="SE", name="Sweden")
+    Customer(name="Ada")  # type: ignore[call-arg]
+    Customer(email="ada@example.com", name="Ada", address="Main 1")  # type: ignore[arg-type]
+    Country(id=1, name="Sweden")  # type: ignore[arg-type]
+
+
+def instances(customer: Customer, country: Country) -> None:
+    assert_type(customer.id, Any)  # see bsonic.PydanticModel.id
+    assert_type(country.id, str)
+    assert_type(customer.email, str)
+    assert_type(customer.address, Address | None)
+    assert_type(customer.created_at, datetime | None)
+    assert_type(customer.is_loaded, bool)
+    customer.visits = 2
+    customer.visits = "2"  # type: ignore[assignment]
+    assert_type(customer.to_document(), dict[str, Any])
+    assert_type(Customer.from_document({}), Customer)
+    assert_type(bsonic.undeclared(customer), dict[str, Any])
+    assert_type(customer.model_dump(), dict[str, Any])
+
+
+def paths() -> None:
+    # Type checkers see pydantic's class attributes: the fields' values.
+    assert_type(Customer.email, str)
+    assert_type(bsonic.attr(Customer.email), Attr[str])
+    assert_type(bsonic.attr(Customer.visits), Attr[int])
+    assert_type(bsonic.attr(Customer.email) == "ada@example.com", Condition)
+    assert_type(bsonic.attr(Customer.visits) >= 1, Condition)
+    assert_type(bsonic.attr(Customer.tags).contains("vip"), Condition)
+    assert_type(bsonic.attr(Customer.address).city, Path[Any])
+    assert_type(bsonic.attr(Customer.visits).increment(), UpdateAction)
+    assert_type(bsonic.attr(Customer.name).set("Ada"), UpdateAction)
+    bsonic.attr(Customer.visits) >= "1"  # type: ignore[operator]
+    bsonic.attr(Customer.name).set(1)  # type: ignore[arg-type]
+    bsonic.attr(Customer.visits).increment("1")  # type: ignore[call-overload]
+
+
+async def persistence(client: bsonic.Client, customer: Customer, customer_id: bsonic.ObjectId) -> None:
+    customers = client.model(Customer)
+    assert_type(customers, Repository[Customer])
+    assert_type(await customers.get(customer_id), Customer | None)
+    assert_type(await customers.create(Customer(email="a@example.com", name="A")), Customer)
+    assert_type(await Customer.create(client, email="a@example.com", name="A"), Customer)
+    assert_type(await Customer.get(client, customer_id), Customer | None)
+    assert_type(Customer.find(client, bsonic.attr(Customer.visits) >= 1), Query[Customer])
+    assert_type(await customer.save(), Customer)
+    assert_type(await customer.increment(bsonic.attr(Customer.visits), 2), Customer)
+    assert_type(await customer.add(bsonic.attr(Customer.tags), "vip"), Customer)
+    assert_type(await customer.refresh(), Customer)
+    assert_type(await customer.delete(), Customer | None)
+    assert_type(await client.ensure_indexes(Customer), bsonic.IndexReport)
+    await Customer.create(client, email="a@example.com")  # type: ignore[call-overload]
+    await customer.increment(bsonic.attr(Customer.name))  # type: ignore[arg-type]
+    client.model(Address)  # type: ignore[type-var]

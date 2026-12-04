@@ -15,7 +15,7 @@ import re
 import sys
 import types
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, dataclass_transform, overload, override
 
@@ -155,8 +155,7 @@ def resolve_options(
             raise TypeError(f"{where}: on_decode_error= is for models")
         if on_decode_error not in ("raise", "skip") and not callable(on_decode_error):
             raise TypeError(
-                f'{where}: on_decode_error must be "raise", "skip" or a function of the error, got '
-                f"{on_decode_error!r}"
+                f'{where}: on_decode_error must be "raise", "skip" or a function of the error, got {on_decode_error!r}'
             )
     if validate_reads is not None:
         if not is_model:
@@ -183,7 +182,7 @@ def resolve_options(
     return options
 
 
-def check_concrete_bases(name: str, bases: list[type]) -> None:
+def check_concrete_bases(name: str, bases: Sequence[type]) -> None:
     """Refuses a model that derives from more than one concrete model (``bases``: its model bases)."""
     concrete = [
         base
@@ -1135,7 +1134,6 @@ class _Persistence:
     """
 
     __slots__ = ()
-
 
     if TYPE_CHECKING:
         # `cls` is typed as the constructor, so type checkers check the field values of

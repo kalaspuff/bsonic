@@ -176,6 +176,7 @@ if TYPE_CHECKING:
     from bsonic._pydantic import PydanticModel
 
 __all__ = [
+    "TTL",
     "Attr",
     "AuthenticationError",
     "BatchWrite",
@@ -269,7 +270,6 @@ __all__ = [
     "Sort",
     "SortKey",
     "StoredName",
-    "TTL",
     "Telemetry",
     "Timestamp",
     "TransactionConflictError",

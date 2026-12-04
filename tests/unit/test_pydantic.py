@@ -1,0 +1,657 @@
+"""Pydantic models as bsonic models: class rules, stored forms, exact and validated reads, and paths."""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import enum
+import ipaddress
+import pickle
+import subprocess
+import sys
+import textwrap
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Annotated, Any, Literal
+
+import pydantic
+import pytest
+from pydantic import (
+    AliasPath,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    NaiveDatetime,
+    RootModel,
+    SecretStr,
+    Tag,
+    field_validator,
+    model_validator,
+)
+
+import bsonic
+from bsonic import DocumentDecodeError, InvalidDocumentError, ObjectId
+from bsonic._schema import schema_of
+from bsonic.expressions import Path
+from bsonic.indexes import model_indexes
+from bsonic.models import _get
+
+
+class Address(BaseModel):  # a plain pydantic model: an embedded document
+    street: str
+    city: str = "Oslo"
+
+
+class Customer(bsonic.PydanticModel, collection="customers"):
+    email: Annotated[str, bsonic.Unique()]
+    name: str = Field(min_length=1, max_length=20)
+    nickname: Annotated[str | None, bsonic.StoredName("nick", read_names=("alias",))] = None
+    visits: int = Field(default=0, ge=0)
+    tags: list[str] = Field(default_factory=list)
+    address: Address | None = None
+    website: HttpUrl | None = None
+    created_at: Annotated[datetime | None, bsonic.CreatedAt()] = None
+    updated_at: Annotated[datetime | None, bsonic.UpdatedAt()] = None
+    version: Annotated[str | None, bsonic.Version()] = None
+
+    by_city = bsonic.Index("address.city")
+
+
+class Card(BaseModel):
+    kind: Literal["card"] = "card"
+    last4: str
+
+
+class Invoice(BaseModel):
+    kind: Literal["invoice"] = "invoice"
+    number: int
+
+
+class Order(bsonic.PydanticModel, collection="orders"):
+    payment: Card | Invoice = Field(discriminator="kind")
+    history: list[Annotated[Card | Invoice, Field(discriminator="kind")]] = Field(default_factory=list)
+
+
+def stored(instance: bsonic.PydanticModel) -> dict[str, Any]:
+    return instance.to_document()
+
+
+# ---- the class ------------------------------------------------------------------------------------
+
+
+def test_a_pydantic_model_is_a_pydantic_model_with_paths_on_the_class() -> None:
+    ada = Customer(email="ada@example.com", name="Ada")
+    assert isinstance(ada, BaseModel)
+    assert isinstance(ada.id, ObjectId)
+    assert (ada.email, ada.visits, ada.tags) == ("ada@example.com", 0, [])
+    assert ada.model_dump(exclude={"id"}) == {
+        "email": "ada@example.com",
+        "name": "Ada",
+        "nickname": None,
+        "visits": 0,
+        "tags": [],
+        "address": None,
+        "website": None,
+        "created_at": None,
+        "updated_at": None,
+        "version": None,
+    }
+    # On the class, fields are paths, under their stored names.
+    assert isinstance(Customer.email, Path)
+    condition = Customer.email == "ada@example.com"
+    assert condition.to_filter() == {"email": {"$eq": "ada@example.com"}}  # pyright: ignore[reportAttributeAccessIssue]
+    assert (Customer.nickname == "A").to_filter() == {"nick": {"$eq": "A"}}  # pyright: ignore[reportAttributeAccessIssue]
+    assert (Customer.id == ada.id).to_filter() == {"_id": {"$eq": ada.id}}  # pyright: ignore[reportAttributeAccessIssue]
+    assert bsonic.attr(Customer.email) is Customer.email
+    assert str(bsonic.attr(Customer.address).city) == "address.city"  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(TypeError, match=r"bsonic.attr\(\) takes a field of a model's class"):
+        bsonic.attr(ada.email)
+    # Pydantic's own view of the class is unchanged.
+    assert list(Customer.model_fields)[:3] == ["id", "email", "name"]
+    assert Customer.model_fields["visits"].default == 0
+
+
+def test_markers_declare_what_field_options_do() -> None:
+    fields = schema_of(Customer).fields
+    assert fields["email"].info.unique
+    assert (fields["nickname"].stored, fields["nickname"].info.read_names) == ("nick", ("alias",))
+    assert [(name, spec.role) for name, spec in fields.items() if spec.role] == [
+        ("id", "id"),
+        ("created_at", "created_at"),
+        ("updated_at", "updated_at"),
+        ("version", "version"),
+    ]
+    assert [(index.name, index.unique) for index in model_indexes(Customer)] == [
+        ("email_1", True),
+        ("address.city_1", False),
+    ]
+
+
+def test_assignments_are_validated_by_pydantic() -> None:
+    ada = Customer(email="ada@example.com", name="Ada")
+    with pytest.raises(pydantic.ValidationError, match="greater than or equal to 0"):
+        ada.visits = -1
+    ada.website = "https://example.com"  # pyright: ignore[reportAttributeAccessIssue]
+    assert ada.website == HttpUrl("https://example.com/")
+
+
+def test_the_model_api_and_misplaced_markers_are_refused() -> None:
+    with pytest.raises(TypeError, match=r"Bad\.save: save is a name of the model API.*StoredName\('save'\)"):
+
+        class Bad(bsonic.PydanticModel, collection="bad"):
+            save: int = 0  # pyrefly: ignore[bad-override]  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match=r"Bad2\.key: bsonic\.Id\(\) marks the field id; name it id"):
+
+        class Bad2(bsonic.PydanticModel, collection="bad"):
+            key: Annotated[str, bsonic.Id()]
+
+    with pytest.raises(TypeError, match=r"bsonic\.CreatedAt\(\) marks a field of datetime \| None with the default"):
+
+        class Bad3(bsonic.PydanticModel, collection="bad"):
+            created: Annotated[datetime, bsonic.CreatedAt()]
+
+    with pytest.raises(TypeError, match=r"bsonic\.Unique\(\) marks a field: put it in the Annotated"):
+
+        class Bad4(bsonic.PydanticModel, collection="bad"):
+            emails: list[Annotated[str, bsonic.Unique()]]
+
+    class Embedded(BaseModel):
+        code: Annotated[str, bsonic.Unique()]
+
+    with pytest.raises(
+        TypeError, match=r'Embedded\.code: the marker declares an index.*bsonic\.Index\("<field>\.code"'
+    ):
+
+        class Bad5(bsonic.PydanticModel, collection="bad"):
+            embedded: Embedded
+
+    with pytest.raises(TypeError, match=r"Customer is a model, with a collection of its own"):
+
+        class Bad6(bsonic.PydanticModel, collection="bad"):
+            customer: Customer
+
+    with pytest.raises(TypeError, match=r"needs a collection"):
+
+        class Bad7(bsonic.PydanticModel):
+            name: str
+
+
+def test_unions_that_reads_cannot_tell_apart_are_refused() -> None:
+    with pytest.raises(
+        TypeError, match=r"Card and Invoice are both stored as BSON object.*Field\(discriminator=\.\.\.\)"
+    ):
+
+        class Bad(bsonic.PydanticModel, collection="bad"):
+            payment: Card | Invoice
+
+    with pytest.raises(TypeError, match="give the discriminator as a field name"):
+
+        class Bad2(bsonic.PydanticModel, collection="bad"):
+            payment: Annotated[Card, Tag("card")] | Annotated[Invoice, Tag("invoice")] = Field(
+                discriminator=pydantic.Discriminator(lambda value: "card")
+            )
+
+    with pytest.raises(TypeError, match="NaiveDatetime would not read back as it was"):
+
+        class Bad3(bsonic.PydanticModel, collection="bad"):
+            when: NaiveDatetime
+
+
+def test_class_keywords_are_the_native_models() -> None:
+    class Account(bsonic.PydanticModel, collection="accounts", undeclared="forbid", validate_reads=True):
+        name: str
+
+    options = Account.__bsonic_options__  # pyright: ignore[reportAttributeAccessIssue]
+    assert (options.collection, options.undeclared, options.validate_reads) == ("accounts", "forbid", True)
+    with pytest.raises(TypeError, match="a subclass keeps its base's collection"):
+
+        class Other(Account, collection="others"):
+            pass
+
+    with pytest.raises(TypeError, match="validate_reads must be a bool"):
+
+        class Wrong(bsonic.PydanticModel, collection="wrong", validate_reads="yes"):  # type: ignore[call-arg]
+            pass
+
+
+# ---- stored forms ---------------------------------------------------------------------------------
+
+
+def test_documents_are_stored_under_stored_names_and_read_back_equal() -> None:
+    ada = Customer(
+        email="ada@example.com",
+        name="Ada",
+        nickname="A",
+        tags=["x"],
+        address=Address(street="Main 1"),
+        website="https://example.com",  # pyright: ignore[reportArgumentType]
+    )
+    document = stored(ada)
+    assert document == {
+        "_id": ada.id,
+        "email": "ada@example.com",
+        "name": "Ada",
+        "nick": "A",
+        "visits": 0,
+        "tags": ["x"],
+        "address": {"street": "Main 1", "city": "Oslo"},
+        "website": "https://example.com/",
+        "created_at": None,
+        "updated_at": None,
+        "version": None,
+    }
+    back = Customer.from_document(document)
+    assert back == ada
+    assert back.model_fields_set == set(Customer.model_fields)
+    # A key of the field's read_names reads too.
+    document["alias"] = document.pop("nick")
+    assert Customer.from_document(document).nickname == "A"
+
+
+def test_aliases_are_pydantic_keys_and_stored_names_are_documents_keys() -> None:
+    class Person(bsonic.PydanticModel, collection="people"):
+        model_config = ConfigDict(alias_generator=lambda name: name.upper())
+
+        given_name: str
+        family_name: Annotated[str, bsonic.StoredName("family")]
+
+    person = Person(GIVEN_NAME="Ada", FAMILY_NAME="Lovelace")  # pyright: ignore[reportCallIssue]
+    assert stored(person) == {"_id": person.id, "given_name": "Ada", "family": "Lovelace"}
+    assert Person.from_document(stored(person)) == person
+    assert person.model_dump(by_alias=True, exclude={"id"}) == {"GIVEN_NAME": "Ada", "FAMILY_NAME": "Lovelace"}
+
+
+def test_types_bsonic_does_not_know_are_stored_as_pydantic_dumps_them() -> None:
+    @dataclasses.dataclass
+    class Point:
+        x: int
+        y: int
+
+    class Tags(RootModel[list[str]]):
+        pass
+
+    class Device(bsonic.PydanticModel, collection="devices"):
+        ip: ipaddress.IPv4Address
+        pair: tuple[int, str] = (0, "")
+        by_number: dict[int, str] = Field(default_factory=dict)
+        point: Point | None = None
+        tags: Tags | None = None
+        seen: AwareDatetime | None = None
+        password: SecretStr | None = None
+
+    device = Device(
+        ip="10.0.0.1",  # pyright: ignore[reportArgumentType]
+        pair=(1, "a"),
+        by_number={1: "one"},
+        point=Point(1, 2),
+        tags=Tags(["a"]),
+        seen=datetime(2026, 1, 1, tzinfo=UTC),
+        password="s3cr3t",  # pyright: ignore[reportArgumentType]
+    )
+    assert stored(device) == {
+        "_id": device.id,
+        "ip": "10.0.0.1",
+        "pair": [1, "a"],
+        "by_number": {"1": "one"},
+        "point": {"x": 1, "y": 2},
+        "tags": ["a"],
+        "seen": datetime(2026, 1, 1, tzinfo=UTC),
+        "password": "s3cr3t",  # stored as its value: its JSON form masks it
+    }
+    assert schema_of(Device).pydantic.exact  # pyright: ignore[reportOptionalMemberAccess]
+    back = Device.from_document(stored(device))
+    assert back == device
+    assert isinstance(back.ip, ipaddress.IPv4Address)
+    assert repr(back.password) == "SecretStr('**********')"
+    # Conditions take the field's values, and store them in the same form.
+    assert (Device.ip == "10.0.0.1").to_filter() == {"ip": {"$eq": "10.0.0.1"}}  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(bsonic.ValidationError, match="ip"):
+        _ = Device.ip == "not an address"
+    with pytest.raises(DocumentDecodeError, match=r"ip: .*IPv4"):
+        Device.from_document({**stored(device), "ip": "10.0.0"})
+
+
+def test_datetimes_are_stored_in_utc_milliseconds() -> None:
+    class Event(bsonic.PydanticModel, collection="events"):
+        at: datetime
+        took: timedelta = timedelta(0)
+
+    event = Event(
+        at=datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone(timedelta(hours=2))),
+        took=timedelta(microseconds=1500),
+    )
+    assert stored(event)["at"] == datetime(2026, 1, 1, 10, 0, 0, 123000, tzinfo=UTC)
+    back = Event.from_document(stored(event))
+    assert back.at == datetime(2026, 1, 1, 10, 0, 0, 123000, tzinfo=UTC)
+    assert back.took == timedelta(milliseconds=1)
+    with pytest.raises(InvalidDocumentError, match=r"Event\.at: .*naive"):
+        stored(Event(at=datetime(2026, 1, 1)))
+
+
+def test_discriminated_unions_read_each_document_as_its_class() -> None:
+    order = Order(payment=Card(last4="4242"), history=[Invoice(number=7), Card(last4="1")])
+    document = stored(order)
+    assert document["payment"] == {"kind": "card", "last4": "4242"}
+    back = Order.from_document(document)
+    assert back == order
+    assert [type(item) for item in back.history] == [Invoice, Card]
+    assert (bsonic.F("payment.kind") == "card").to_filter() == {"payment.kind": {"$eq": "card"}}
+
+
+def test_enum_fields_and_use_enum_values() -> None:
+    class Color(enum.Enum):
+        RED = "red"
+        BLUE = "blue"
+
+    class Paint(bsonic.PydanticModel, collection="paints"):
+        color: Color = Color.RED
+        shade: Literal[Color.BLUE] = Color.BLUE
+
+    class PaintValues(bsonic.PydanticModel, collection="paints"):
+        model_config = ConfigDict(use_enum_values=True)
+
+        colors: list[Color] = Field(default_factory=list)
+        shade: Literal[Color.BLUE] = Color.BLUE
+
+    paint = Paint(color=Color.BLUE)
+    assert stored(paint)["color"] == "blue"
+    assert Paint.from_document(stored(paint)).color is Color.BLUE
+    values = PaintValues(colors=[Color.BLUE])
+    assert values.colors == ["blue"]
+    assert stored(values) == {"_id": values.id, "colors": ["blue"], "shade": "blue"}
+    assert PaintValues.from_document(stored(values)).model_dump() == {
+        "id": values.id,
+        "colors": ["blue"],
+        "shade": "blue",
+    }
+    assert (PaintValues.colors == [Color.BLUE]).to_filter() == {"colors": {"$eq": ["blue"]}}  # pyright: ignore[reportAttributeAccessIssue]
+
+
+# ---- reads: exact or validated ----------------------------------------------------------------------
+
+
+def test_exact_models_are_read_without_validation() -> None:
+    assert schema_of(Customer).pydantic.exact  # pyright: ignore[reportOptionalMemberAccess]
+    ada = Customer(email="ada@example.com", name="Ada")
+    # Constraints are checked when values are set, as native models' are, not when read.
+    document = {**stored(ada), "visits": -1}
+    assert Customer.from_document(document).visits == -1
+    # Types are, exactly.
+    with pytest.raises(DocumentDecodeError, match=r"visits: expected int, got BSON string"):
+        Customer.from_document({**stored(ada), "visits": "1"})
+    # A field the document lacks gets its default, and is not in the fields set.
+    del document["tags"]
+    back = Customer.from_document(document)
+    assert back.tags == []
+    assert "tags" not in back.model_fields_set
+    with pytest.raises(DocumentDecodeError, match="email: a required field is missing"):
+        Customer.from_document({"_id": ObjectId(), "name": "Ada"})
+
+
+def test_models_that_validation_changes_are_validated_on_reads() -> None:
+    class Shouty(bsonic.PydanticModel, collection="shouty"):
+        name: str
+
+        @field_validator("name")
+        @classmethod
+        def upper(cls, value: str) -> str:
+            return value.upper()
+
+        @model_validator(mode="after")
+        def not_bob(self) -> Shouty:
+            if self.name == "BOB":
+                raise ValueError("no Bob")
+            return self
+
+    schema = schema_of(Shouty).pydantic
+    assert schema is not None
+    assert (schema.exact, schema.reasons) == (False, ("model validators", "field validators"))
+    document = {"_id": ObjectId(), "name": "ada"}
+    assert Shouty.from_document(document).name == "ADA"
+    with pytest.raises(
+        DocumentDecodeError, match=r"Shouty: a stored document does not fit the model: __model__: Value error, no Bob"
+    ):
+        Shouty.from_document({"_id": ObjectId(), "name": "bob"})
+    with pytest.raises(DocumentDecodeError, match="name: Field required"):
+        Shouty.from_document({"_id": ObjectId()})
+
+
+def test_validate_reads_checks_constraints_on_reads() -> None:
+    class Checked(bsonic.PydanticModel, collection="checked", validate_reads=True):
+        visits: int = Field(default=0, ge=0)
+        address: Address | None = None
+
+    assert schema_of(Checked).pydantic.reasons == ("validate_reads=True",)  # pyright: ignore[reportOptionalMemberAccess]
+    with pytest.raises(DocumentDecodeError, match=r"visits: Input should be greater than or equal to 0") as caught:
+        Checked.from_document({"_id": ObjectId(), "visits": -5})
+    assert "-5" not in str(caught.value)  # messages leave out the values
+    assert Checked.from_document({"_id": ObjectId(), "address": {"street": "Main 1"}}).address == Address(
+        street="Main 1"
+    )
+
+
+def test_what_makes_a_model_validated_on_reads() -> None:
+    class Plain(bsonic.PydanticModel, collection="plain"):
+        name: str = Field(min_length=1, pattern="^[a-z]+$")
+        count: Annotated[int, pydantic.Strict()] = 0
+
+    class Stripped(bsonic.PydanticModel, collection="stripped"):
+        model_config = ConfigDict(str_strip_whitespace=True)
+        name: str
+
+    class Transformed(bsonic.PydanticModel, collection="transformed"):
+        name: Annotated[str, pydantic.AfterValidator(str.strip)]
+        code: Annotated[str, pydantic.StringConstraints(to_upper=True)] = ""
+
+    class Private(bsonic.PydanticModel, collection="private"):
+        _cache: dict[str, int] = pydantic.PrivateAttr(default_factory=dict)
+
+    class Extra(bsonic.PydanticModel, collection="extra"):
+        model_config = ConfigDict(extra="allow")
+
+    def reasons(model: type) -> tuple[str, ...]:
+        schema = schema_of(model).pydantic
+        assert schema is not None
+        return schema.reasons
+
+    assert reasons(Plain) == ()
+    assert reasons(Stripped) == ("str_strip_whitespace=True",)
+    assert reasons(Transformed) == ("name: AfterValidator", "code: StringConstraints(to_upper=True)")
+    assert reasons(Private) == ("model_post_init() or private attributes",)
+    assert reasons(Extra) == ('extra="allow"',)
+
+
+def test_extra_allow_keeps_undeclared_keys_in_model_extra() -> None:
+    class Profile(bsonic.PydanticModel, collection="profiles"):
+        model_config = ConfigDict(extra="allow")
+        customer_name: str = Field(alias="customerName")
+
+    profile = Profile.from_document({"_id": ObjectId(), "customer_name": "Ada", "plan": "pro"})
+    assert profile.customer_name == "Ada"
+    assert profile.model_extra == {"plan": "pro"}
+    profile.theme = "dark"  # pyright: ignore[reportAttributeAccessIssue]
+    assert stored(profile) == {"_id": profile.id, "customer_name": "Ada", "plan": "pro", "theme": "dark"}
+    # Extra keys come from requests: they are checked as keys of a dict field are.
+    profile.__pydantic_extra__["$where"] = "1"  # pyright: ignore[reportOptionalSubscript]
+    with pytest.raises(InvalidDocumentError, match=r"keys must not start with '\$'"):
+        stored(profile)
+    del profile.__pydantic_extra__["$where"]  # pyright: ignore[reportOptionalSubscript]
+    profile.__pydantic_extra__["customer_name"] = "Eve"  # pyright: ignore[reportOptionalSubscript]
+    with pytest.raises(InvalidDocumentError, match='the undeclared key "customer_name" is a field\'s stored name'):
+        stored(profile)
+
+
+def test_undeclared_keys_are_kept_and_written_back() -> None:
+    document = {
+        "_id": ObjectId(),
+        "email": "ada@example.com",
+        "name": "Ada",
+        "address": {"street": "Main 1", "city": "Oslo", "zip": "0150"},
+        "legacy": True,
+    }
+    ada = Customer.from_document(document)
+    assert bsonic.undeclared(ada) == {"legacy": True}
+    assert bsonic.undeclared(ada.address) == {"zip": "0150"}
+    assert "legacy" not in ada.model_dump()
+    assert stored(ada)["legacy"] is True
+    assert stored(ada)["address"] == {"street": "Main 1", "city": "Oslo", "zip": "0150"}
+    # Assignments keep them (pydantic's validated assignments replace the instance's state).
+    ada.name = "Ada L"
+    ada.address.city = "Bergen"  # pyright: ignore[reportOptionalMemberAccess]
+    assert bsonic.undeclared(ada) == {"legacy": True}
+    assert stored(ada)["address"]["zip"] == "0150"
+    with pytest.raises(TypeError, match="undeclared\\(\\) takes a model or document instance"):
+        bsonic.undeclared(object())
+
+
+def test_copies_and_pickles_keep_what_bsonic_knows() -> None:
+    ada = Customer.from_document({"_id": ObjectId(), "email": "ada@example.com", "name": "Ada", "legacy": 1})
+    for clone in (copy.copy(ada), copy.deepcopy(ada), pickle.loads(pickle.dumps(ada)), ada.model_copy()):
+        assert clone == ada
+        assert bsonic.undeclared(clone) == {"legacy": 1}
+        assert _get(clone, "_bsonic_raw") == _get(ada, "_bsonic_raw")
+
+
+def test_the_json_schema_of_an_object_id_is_a_string() -> None:
+    schema = Customer.model_json_schema()
+    assert schema["properties"]["id"] == {"pattern": "^[0-9a-fA-F]{24}$", "title": "Id", "type": "string"}
+    assert Customer.model_validate_json(
+        '{"id": "6b128bbc264bb777b0b8f184", "email": "a@b.c", "name": "A"}'
+    ).id == ObjectId("6b128bbc264bb777b0b8f184")
+    assert (
+        '"id":"6b128bbc264bb777b0b8f184"'
+        in Customer(id=ObjectId("6b128bbc264bb777b0b8f184"), email="a@b.c", name="A").model_dump_json()
+    )
+
+
+# ---- models and their bases ---------------------------------------------------------------------
+
+
+class Existing(BaseModel):
+    email: str
+    name: str
+
+
+class StoredExisting(Existing, bsonic.PydanticModel, collection="existing"):
+    email: Annotated[str, bsonic.Unique()]  # only the field that needs a marker
+
+
+class Payment(bsonic.PydanticModel, collection="payments"):
+    amount: int
+
+
+class CardPayment(Payment, entity="card"):
+    last4: str
+
+
+class InvoicePayment(Payment, entity="invoice"):
+    number: int
+
+
+def test_existing_models_are_stored_by_subclassing_them() -> None:
+    instance = StoredExisting(email="a@b.c", name="Ada")
+    assert isinstance(instance, Existing)
+    assert stored(instance) == {"_id": instance.id, "email": "a@b.c", "name": "Ada"}
+    assert [(index.name, index.unique) for index in model_indexes(StoredExisting)] == [("email_1", True)]
+
+
+def test_subclasses_with_entities_read_as_their_class() -> None:
+    card = CardPayment(amount=5, last4="4242")
+    assert stored(card) == {"_id": card.id, "_type": "card", "amount": 5, "last4": "4242"}
+    assert type(Payment.from_document(stored(card))) is CardPayment
+    assert type(Payment.from_document(stored(InvoicePayment(amount=1, number=2)))) is InvoicePayment
+
+
+class Parent(bsonic.PydanticModel, collection="parents"):
+    child: Child  # declared below
+    children: list[Child] = Field(default_factory=list)
+
+
+class Child(BaseModel):
+    x: int
+
+
+def test_annotations_of_classes_declared_later_resolve_on_first_use() -> None:
+    parent = Parent(child=Child(x=1), children=[Child(x=2)])
+    assert stored(parent) == {"_id": parent.id, "child": {"x": 1}, "children": [{"x": 2}]}
+
+    class Orphan(bsonic.PydanticModel, collection="orphans"):
+        missing: Missing  # pyright: ignore[reportUndefinedVariable]  # noqa: F821
+
+    with pytest.raises(NameError, match=r"Orphan: an annotation names 'Missing', which is not defined"):
+        schema_of(Orphan)
+
+
+def test_plain_pydantic_models_nest_in_native_models() -> None:
+    class Shop(bsonic.Model, collection="shops"):
+        address: bsonic.Attr[Address]
+
+    shop = Shop(address=Address(street="Main 1"))
+    assert shop.to_document() == {"_id": shop.id, "address": {"street": "Main 1", "city": "Oslo"}}
+    assert Shop.from_document(shop.to_document()).address == Address(street="Main 1")
+
+
+def test_update_actions_check_values_with_the_fields_validation() -> None:
+    assert Customer.visits.increment(2) is not None  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(bsonic.ValidationError, match=r"name: String should have at least 1 character"):
+        Customer.name.set("")  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(bsonic.ValidationError, match="website"):
+        Customer.website.set("not a url")  # pyright: ignore[reportAttributeAccessIssue]
+    action = Customer.website.set("https://example.com")  # pyright: ignore[reportAttributeAccessIssue]
+    assert action is not None
+
+
+def test_validation_aliases_that_are_paths_are_refused_when_validated() -> None:
+    with pytest.raises(TypeError, match=r"its validation alias is a path"):
+
+        class Nested(bsonic.PydanticModel, collection="nested", validate_reads=True):
+            name: str = Field(validation_alias=AliasPath("names", 0))
+
+
+# ---- bsonic without pydantic -----------------------------------------------------------------------
+
+
+def run(script: str) -> str:
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(script)], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def test_bsonic_imports_pydantic_only_for_pydantic_models() -> None:
+    assert (
+        run(
+            """
+            import sys
+            import bsonic
+            assert "pydantic" not in sys.modules, "imported by bsonic"
+            assert "PydanticModel" in bsonic.__all__
+            model = bsonic.PydanticModel
+            assert "pydantic" in sys.modules
+            print(model.__name__)
+            """
+        )
+        == "PydanticModel"
+    )
+
+
+def test_without_pydantic_the_extra_is_named() -> None:
+    assert (
+        run(
+            """
+            import sys
+            sys.modules["pydantic"] = None  # as if it were not installed
+            import bsonic
+            from bsonic import *  # noqa: F403
+            assert "PydanticModel" not in bsonic.__all__
+            try:
+                bsonic.PydanticModel
+            except ImportError as error:
+                print(error)
+            """
+        )
+        == "bsonic.PydanticModel needs pydantic: uv add 'bsonic[pydantic]'"
+    )

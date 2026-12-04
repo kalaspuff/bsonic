@@ -1,0 +1,257 @@
+"""Pydantic models on a real server: writes, exact and validated reads, queries, indexes and batches."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Annotated, Any, Literal
+
+import pytest
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+
+import bsonic
+from bsonic import ObjectId
+
+
+class Address(BaseModel):
+    street: str
+    city: str
+
+
+class Customer(bsonic.PydanticModel, collection="customers"):
+    email: Annotated[str, bsonic.Unique()]
+    name: str = Field(min_length=1)
+    nickname: Annotated[str | None, bsonic.StoredName("nick")] = None
+    visits: int = Field(default=0, ge=0, le=10)
+    tags: list[str] = Field(default_factory=list)
+    address: Address | None = None
+    website: HttpUrl | None = None
+    created_at: Annotated[datetime | None, bsonic.CreatedAt()] = None
+    updated_at: Annotated[datetime | None, bsonic.UpdatedAt()] = None
+    version: Annotated[str | None, bsonic.Version()] = None
+
+    by_city = bsonic.Index("address.city")
+
+
+class Team(bsonic.PydanticModel, collection="teams"):
+    """Validated on reads (a field validator), and its model validator runs before writes."""
+
+    name: str
+    members: list[str] = Field(default_factory=list)
+    version: Annotated[str | None, bsonic.Version()] = None
+
+    @field_validator("name")
+    @classmethod
+    def lower(cls, value: str) -> str:
+        return value.lower()
+
+    @model_validator(mode="after")
+    def small(self) -> Team:
+        if len(self.members) > 3:
+            raise ValueError("a team has at most 3 members")
+        return self
+
+
+class Profile(bsonic.PydanticModel, collection="profiles", on_decode_error="skip"):
+    model_config = ConfigDict(extra="allow")
+
+    display_name: str = Field(alias="displayName")
+
+
+class Payment(bsonic.PydanticModel, collection="payments"):
+    amount: int
+
+
+class CardPayment(Payment, entity="card"):
+    last4: str
+
+
+class InvoicePayment(Payment, entity="invoice"):
+    number: int
+
+
+class Card(BaseModel):
+    kind: Literal["card"] = "card"
+    last4: str
+
+
+class Invoice(BaseModel):
+    kind: Literal["invoice"] = "invoice"
+    number: int
+
+
+class Order(bsonic.PydanticModel, collection="orders"):
+    payment: Card | Invoice = Field(discriminator="kind")
+
+
+async def stored(client: bsonic.Client, model: type[bsonic.PydanticModel], id: Any) -> dict[str, Any]:
+    document = await client.model(model).collection.find_one({"_id": id})
+    assert document is not None
+    return document
+
+
+# ---- writes ---------------------------------------------------------------------------------------
+
+
+async def test_create_sets_the_automatic_fields_and_reads_back_equal(models: bsonic.Client) -> None:
+    ada = await Customer.create(models, email="ada@example.com", name="Ada", website="https://example.com")  # pyright: ignore[reportArgumentType]
+    assert ada.is_loaded
+    assert ada.created_at is not None
+    assert ada.created_at == ada.updated_at
+    assert ada.created_at.microsecond % 1000 == 0  # as stored: to the millisecond
+    assert {"created_at", "updated_at", "version"} <= ada.model_fields_set
+    document = await stored(models, Customer, ada.id)
+    assert document == {
+        "_id": ada.id,
+        "email": "ada@example.com",
+        "name": "Ada",
+        "nick": None,
+        "visits": 0,
+        "tags": [],
+        "address": None,
+        "website": "https://example.com/",
+        "created_at": ada.created_at,
+        "updated_at": ada.updated_at,
+        "version": ada.version,
+    }
+    loaded = await Customer.get(models, ada.id)
+    assert loaded == ada
+    assert loaded is not None
+    assert loaded.is_loaded
+    assert await Customer.get(models, ObjectId()) is None
+
+
+async def test_save_writes_only_what_changed_and_checks_the_version(models: bsonic.Client) -> None:
+    customers = models.model(Customer)
+    ada = await customers.create(Customer(email="ada@example.com", name="Ada", address=Address(street="S", city="Oslo")))
+    await customers.collection.update_one({"_id": ada.id}, {"$set": {"legacy": "kept", "address.zip": "0150"}})
+    loaded = await customers.get_or_raise(ada.id)
+    loaded.nickname = "A"
+    loaded.address.city = "Bergen"  # pyright: ignore[reportOptionalMemberAccess]  # a change in place
+    await loaded.save()
+    document = await stored(models, Customer, ada.id)
+    assert document["nick"] == "A"
+    assert document["address"] == {"street": "S", "city": "Bergen", "zip": "0150"}
+    assert document["legacy"] == "kept"
+    assert document["version"] == loaded.version != ada.version
+    ada.name = "Mine"
+    with pytest.raises(bsonic.VersionConflictError) as caught:
+        await ada.save()
+    assert isinstance(caught.value.document, Customer)
+    await ada.refresh()
+    assert (ada.nickname, ada.version) == ("A", loaded.version)
+    await customers.put(ada)
+    assert (await stored(models, Customer, ada.id))["legacy"] == "kept"
+
+
+async def test_update_actions_check_values_and_guard_bounds(models: bsonic.Client) -> None:
+    ada = await Customer.create(models, email="ada@example.com", name="Ada", visits=9)
+    await ada.update(bsonic.attr(Customer.tags).append(["vip"]), bsonic.attr(Customer.name).set("Countess"))
+    assert (ada.tags, ada.name) == (["vip"], "Countess")
+    await ada.increment(bsonic.attr(Customer.visits))
+    assert ada.visits == 10
+    with pytest.raises(bsonic.ValidationError, match="le=10"):
+        await ada.increment(bsonic.attr(Customer.visits))  # 10 is the bound
+    with pytest.raises(bsonic.ValidationError, match="String should have at least 1 character"):
+        await ada.update(bsonic.attr(Customer.name).set(""))
+    await ada.update(bsonic.attr(Customer.website).set("https://bsonic.dev"))
+    assert ada.website == HttpUrl("https://bsonic.dev/")
+    assert (await stored(models, Customer, ada.id))["website"] == "https://bsonic.dev/"
+
+
+async def test_unique_fields_raise_unique_constraint_errors(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Customer)
+    await Customer.create(models, email="ada@example.com", name="Ada")
+    with pytest.raises(bsonic.UniqueConstraintError, match=r"Customer\.email is taken") as raised:
+        await Customer.create(models, email="ada@example.com", name="Other")
+    assert raised.value.fields == ("email",)
+    customers = models.model(Customer)
+    found, created = await customers.get_or_create(Customer.email == "ada@example.com", name="Ignored")  # pyright: ignore[reportArgumentType]
+    assert (found.name, created) == ("Ada", False)
+    new, created = await customers.get_or_create(Customer.email == "new@example.com", name="New")  # pyright: ignore[reportArgumentType]
+    assert created
+    assert isinstance(new, Customer)
+    assert (await stored(models, Customer, new.id))["name"] == "New"
+
+
+async def test_model_validators_run_before_writes(models: bsonic.Client) -> None:
+    team = await Team.create(models, name="Core", members=["a"])
+    assert team.name == "core"
+    team.members.extend(["b", "c", "d"])  # in place: pydantic does not see it
+    with pytest.raises(bsonic.ValidationError, match="a team has at most 3 members"):
+        await team.save()
+    team.members.pop()
+    await team.save()
+    assert (await stored(models, Team, team.id))["members"] == ["a", "b", "c"]
+
+
+async def test_delete_and_batches(models: bsonic.Client) -> None:
+    ada = await Customer.create(models, email="ada@example.com", name="Ada")
+    bob = await Customer.create(models, email="bob@example.com", name="Bob")
+    ada.nickname = "A"
+    async with models.batch_writer() as batch:
+        batch.create(new := Customer(email="new@example.com", name="New"))
+        batch.save(ada)
+        batch.update(bob, bsonic.attr(Customer.visits).increment(2))
+    assert batch.result == bsonic.BatchWriteResult(created=1, updated=2)
+    assert new.is_loaded
+    assert (await stored(models, Customer, ada.id))["nick"] == "A"
+    assert (await stored(models, Customer, bob.id))["visits"] == 2
+    deleted = await ada.delete()
+    assert isinstance(deleted, Customer)
+    assert await Customer.get(models, ada.id) is None
+
+
+# ---- reads ----------------------------------------------------------------------------------------
+
+
+async def test_queries_take_typed_paths(models: bsonic.Client) -> None:
+    for name, city in (("Ada", "Oslo"), ("Bob", "Bergen"), ("Cy", "Oslo")):
+        await Customer.create(models, email=f"{name}@example.com", name=name, address=Address(street="S", city=city))
+    found = await Customer.find(models, Customer.address.city == "Oslo").sort(Customer.name.desc()).all()  # pyright: ignore[reportAttributeAccessIssue]
+    assert [customer.name for customer in found] == ["Cy", "Ada"]
+    assert all(isinstance(customer, Customer) and customer.is_loaded for customer in found)
+    typed = Customer.find(models, bsonic.attr(Customer.name).is_in(["Ada", "Bob"]))
+    assert await typed.count() == 2
+    by_name = Customer.find(models).sort(bsonic.attr(Customer.name).asc()).page_size(2)
+    page = await by_name.page()
+    assert [customer.name for customer in page] == ["Ada", "Bob"]
+    assert page.cursor is not None
+    assert [customer.name for customer in await by_name.after(page.cursor).page()] == ["Cy"]
+
+
+async def test_validated_models_run_their_validators_on_reads(models: bsonic.Client) -> None:
+    teams = models.model(Team)
+    await teams.collection.insert_many(
+        [{"name": "LOUD", "members": []}, {"name": "big", "members": ["a", "b", "c", "d"]}]
+    )
+    with pytest.raises(bsonic.DocumentDecodeError, match="__model__: Value error, a team has at most 3 members"):
+        await teams.find().all()
+    names = [team.name for team in await teams.find().on_decode_error("skip").all()]
+    assert names == ["loud"]
+
+
+async def test_extra_values_and_undeclared_keys_survive_writes(models: bsonic.Client) -> None:
+    profiles = models.model(Profile)
+    profile = await profiles.create(Profile(displayName="Ada", theme="dark"))  # pyright: ignore[reportCallIssue]
+    document = await stored(models, Profile, profile.id)
+    assert document == {"_id": profile.id, "display_name": "Ada", "theme": "dark"}
+    loaded = await profiles.get_or_raise(profile.id)
+    assert loaded.model_extra == {"theme": "dark"}
+    loaded.display_name = "Ada L"  # a validated assignment of an extra="allow" model
+    await loaded.save()
+    assert await stored(models, Profile, profile.id) == {"_id": profile.id, "display_name": "Ada L", "theme": "dark"}
+    # The class says what queries do with documents that do not fit.
+    await profiles.collection.insert_one({"_id": ObjectId(), "display_name": 1})
+    assert [item.display_name for item in await Profile.find(models).all()] == ["Ada L"]
+
+
+async def test_polymorphic_models_read_as_their_classes(models: bsonic.Client) -> None:
+    await CardPayment.create(models, amount=5, last4="4242")
+    await InvoicePayment.create(models, amount=7, number=3)
+    payments = await Payment.find(models).sort(bsonic.attr(Payment.amount).asc()).all()
+    assert [type(payment) for payment in payments] == [CardPayment, InvoicePayment]
+    assert [payment.amount for payment in await CardPayment.find(models).all()] == [5]
+    order = await Order.create(models, payment=Card(last4="1"))
+    assert (await stored(models, Order, order.id))["payment"] == {"kind": "card", "last4": "1"}
+    assert await Order.find(models, bsonic.F("payment.kind") == "card").count() == 1
+    assert (await Order.get(models, order.id)) == order

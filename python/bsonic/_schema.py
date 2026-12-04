@@ -797,11 +797,7 @@ def resolve_type(
     if annotation is type(None) or annotation is None:
         raise TypeError(f"{where}: a field cannot hold only None")
     if origin is Literal:
-        values = typing.get_args(annotation)
-        if fallback is not None and fallback.enum_values:
-            # pydantic's `use_enum_values=True` makes Literal members their values too.
-            values = tuple(value.value if isinstance(value, enum.Enum) else value for value in values)
-        return _literal_spec(values, where)
+        return _literal_spec(typing.get_args(annotation), where)
     if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
         if fallback is not None and fallback.enum_values:
             # The field holds the members' values, stored as they are.
@@ -832,9 +828,7 @@ def resolve_type(
             if fallback is not None:
                 return fallback(original, where)
             raise UnsupportedType(f"{where}: bsonic stores tuple[X, ...]; for fixed fields, declare a bsonic.Document")
-        return _sequence_spec(
-            tuple, resolve_type(arguments[0], where, discriminator=discriminator, fallback=fallback)
-        )
+        return _sequence_spec(tuple, resolve_type(arguments[0], where, discriminator=discriminator, fallback=fallback))
     if origin is dict or annotation is dict:
         key, value = typing.get_args(annotation) or (str, Any)
         if key is not str:

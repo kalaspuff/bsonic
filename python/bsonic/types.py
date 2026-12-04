@@ -23,7 +23,7 @@ __all__ = ["Binary", "Code", "Int64", "JsonValue", "MaxKey", "MinKey", "ObjectId
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 
 
-def _object_id_schema(source: Any, handler: Any) -> Any:  # noqa: ARG001 - pydantic's signature
+def _object_id_schema(source: Any, handler: Any) -> Any:
     """The pydantic core schema of :class:`ObjectId` (its ``__get_pydantic_core_schema__``).
 
     Values are ObjectIds, or their 24 hexadecimal digits (a path parameter, a JSON body); JSON
