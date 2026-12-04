@@ -31,6 +31,7 @@ recorded in [docs/adr](adr/README.md).
 │ Core  crates/bsonic-core (no Python)                                         │
 │  client.rs     Client, Session: validation, timeouts, metrics, slow ops      │
 │  backend/      the Backend port; driver/ implements it on the official driver│
+│  mql/          the query engine: filters, updates, sorts over BSON documents │
 │  validate.rs   updates, pipelines and replacements checked before sending    │
 │  error.rs      Error, ErrorKind: a small typed set of failures               │
 │  config.rs     ClientConfig (from Client's settings)                         │
@@ -67,6 +68,23 @@ are plain Rust types and raw BSON (`RawDocumentBuf`):
 ([ADR 0002](adr/0002-official-driver-transport.md)): its raw batch cursors, its sessions and
 transactions, and its error types, which `backend/driver/errors.rs` classifies and which never
 leave that module. An in-memory backend for tests implements the same port.
+
+### The query engine
+
+`bsonic_core::mql` evaluates MongoDB's query language over BSON documents, owned (`Document`)
+or raw (`RawDocument`), without I/O: filters (`filter`), update operators, replacements and
+upserts (`update`), and the sorts, skips and limits of finds (`find`, `order`). The in-memory
+backend is built on it ([ADR 0006](adr/0006-query-engine-differential-tests.md)).
+
+* It answers as the MongoDB release it follows (`mql::Version`, 7.0 or 8.0), errors included:
+  the server's code and message (`mql::Error::Server`).
+* What it does not implement it refuses with `mql::Error::NotImplemented`, naming the operator.
+* Values compare in the server's order of types (`compare`), with the server's numeric
+  comparisons (`decimal`) and through a `Collator`. Where the server's algorithms show in its
+  answers (the order of equal sort keys, the modified count of an update), the engine runs the
+  same algorithms (`sort`).
+* Differential tests (`tests/mql_differential`) hold it to real 7.0 and 8.0 servers, and
+  [docs/parity](parity/README.md) records their answers.
 
 ## Pipelines
 
@@ -189,3 +207,4 @@ These are relied upon across layers; tests cover each of them.
 | Request validation | `crates/bsonic-core/src/validate.rs`, `python/bsonic/collection.py` (arguments) |
 | BSON ⇄ Python | `crates/bsonic-py/src/codec.rs`, `python/bsonic/types.py` |
 | The test deployments | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
+| The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |

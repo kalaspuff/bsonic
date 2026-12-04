@@ -54,6 +54,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
 
+  query-engine:
+    name: Query engine against MongoDB ${{ matrix.mongodb }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mongodb: ["7.0", "8.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache MongoDB
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/bsonic/mongodb
+          key: mongodb-${{ matrix.mongodb }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/mongodb.py') }}
+      - name: Differential tests (the engine answers as the server does)
+        run: python3 scripts/mongodb.py run --version ${{ matrix.mongodb }} -- cargo test -p bsonic-core --test mql_differential
+        env:
+          BSONIC_TEST_MQL_REQUIRED: "1"
+          BSONIC_PROPTEST_CASES: "1000"
+
   python:
     name: Python ${{ matrix.python }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

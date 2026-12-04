@@ -1,0 +1,77 @@
+# Parity of the query engine with MongoDB
+
+bsonic's in-memory query engine (`bsonic_core::mql`, [ADR 0006](../adr/0006-query-engine-differential-tests.md))
+answers as MongoDB 7.0 and 8.0 do. Its differential tests (`crates/bsonic-core/tests/mql_differential`)
+run each case on the engine and on a real `mongod` and compare the answers: documents byte for byte
+(field order included), errors by code and message, and the matched and modified counts and
+upserted `_id` of updates. CI runs them against MongoDB 7.0.48 and 8.0.38.
+
+The two logs record every hand-written case as the server answered it: the documents, the request
+and the answer. Where the logs differ, the releases differ.
+
+- [mongod-7.0.log](mongod-7.0.log): MongoDB 7.0.48.
+- [mongod-8.0.log](mongod-8.0.log): MongoDB 8.0.38.
+
+## What the cases cover
+
+Each hand-written case is named for the rule it shows (`filter/null/matches-missing-fields`,
+`update/push/sort-by-a-field-of-documents`), and runs on documents chosen to show it. Generated
+cases (proptest, with a fixed seed) add filters and updates over random documents; CI runs 1,000 of
+each against each release.
+
+| Group | Cases | What they cover |
+| --- | --- | --- |
+| `filter` | 355 | Comparison across types (numbers by value, arrays by element and as a whole, `null` and missing fields), `$in`/`$nin`, `$exists`, `$type`, `$size`, `$all`, `$elemMatch`, `$mod`, `$regex`, `$not`, `$and`/`$or`/`$nor`, paths through arrays and array positions, and the errors of malformed filters |
+| `find` | 91 | Sort order across types, arrays (least or greatest element), missing fields, positions, parallel arrays, directions, `$natural`, the order of equal keys, skips and limits (a limit changes which equal keys come first), the `_id` lookup that sorts nothing, and the order in which a find reports its errors |
+| `update` | 357 | Every update operator (`$set`, `$unset`, `$inc`, `$mul`, `$min`, `$max`, `$rename`, `$currentDate`, `$setOnInsert`, `$push` with `$each`/`$slice`/`$sort`/`$position`, `$addToSet`, `$pull`, `$pullAll`, `$pop`), `$[]` and `$[<id>]` with array filters, replacements, upserts (the document built from the filter's equalities), `multi`, modified counts, and the errors of each |
+| `generated-filter` | 300 locally, 1,000 in CI | Random filters over random documents |
+| `generated-update` | 300 locally, 1,000 in CI | Random updates (a quarter of them upserts) over random documents |
+
+## What the engine refuses
+
+The engine answers `Error::NotImplemented`, naming what it does not implement, rather than
+guess. These cases are in the logs too (marked "the engine refuses this on purpose"), so that what
+the server does there is on record:
+
+- Query operators: `$expr`, `$where`, `$text`, `$jsonSchema`, `$sampleRate`, the geospatial
+  operators, the bitwise operators (`$bitsAllSet` and the others) and the server's internal ones.
+- Regular expressions that use what PCRE has and the engine's regular expressions do not: `\C`,
+  `\G`, `\K`, `\X`, recursion, callouts, conditional groups, backtracking control verbs, branch
+  reset groups, forward references and a few Unicode properties.
+- Sorts by `$meta`, positional (`$`) updates, pipeline-style updates and the `$bit` operator.
+- Projections, aggregation pipelines and collations other than the simple one: they come next.
+
+## Where the releases differ
+
+The engine takes the release to follow (`mql::Version`) and gives that release's answers:
+
+- **Error messages.** Field paths (in sorts) and find's executor errors are worded differently.
+- **The order of equal sort keys.** 7.0 sorts query results with `std::stable_sort`, which keeps
+  equal keys in the collection's order; 8.0 with `std::sort`, which moves them once there are more
+  than 16 documents.
+- **`null` and `undefined`.** In 7.0 `{a: null}` also matches `undefined`; in 8.0 it does not.
+- **Upserts.** The document an upsert inserts takes the equalities of the filter as the query
+  optimizer leaves it: 8.0 reads `{$in: []}` as matching nothing and an `$or` of equalities to one
+  value as that equality, 7.0 does neither.
+
+## Running the tests
+
+```bash
+make test-parity    # against MongoDB 7.0 and 8.0
+python scripts/mongodb.py run --version 8.0 -- cargo test -p bsonic-core --test mql_differential
+# only the cases whose names contain a text:
+python scripts/mongodb.py run --version 7.0 -- cargo test -p bsonic-core --test mql_differential -- find/sort
+# more generated cases, with another seed:
+BSONIC_PROPTEST_CASES=5000 BSONIC_PROPTEST_SEED=7 python scripts/mongodb.py run --version 8.0 -- \
+    cargo test -p bsonic-core --test mql_differential -- generated
+```
+
+A failing case prints the request and both answers. After a change to the cases, write the logs
+again:
+
+```bash
+for version in 7.0 8.0; do
+    BSONIC_PARITY_LOG=$PWD/docs/parity/mongod-$version.log python scripts/mongodb.py run --version $version -- \
+        cargo test -p bsonic-core --test mql_differential
+done
+```

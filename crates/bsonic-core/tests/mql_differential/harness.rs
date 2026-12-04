@@ -16,6 +16,7 @@ pub enum Request {
     /// An `update` command of one statement.
     Update(Update),
     /// An `aggregate` command.
+    #[expect(dead_code, reason = "the aggregate cases come with the pipeline stages")]
     Aggregate { pipeline: Vec<Document>, collation: Option<Document> },
 }
 
@@ -89,6 +90,7 @@ pub fn update(name: impl Into<String>, documents: &[Document], filter: Document,
 }
 
 /// An `aggregate` case.
+#[expect(dead_code, reason = "the aggregate cases come with the pipeline stages")]
 pub fn aggregate(name: impl Into<String>, documents: &[Document], pipeline: Vec<Document>) -> Case {
     Case {
         name: name.into(),
@@ -100,6 +102,7 @@ pub fn aggregate(name: impl Into<String>, documents: &[Document], pipeline: Vec<
     }
 }
 
+// Not every case uses every option.
 #[allow(dead_code)]
 impl Case {
     fn find_mut(&mut self) -> &mut Find {
@@ -523,12 +526,12 @@ pub struct Server {
 
 impl Server {
     fn connect(uri: &str) -> Server {
-        let client = Client::with_uri_str(uri).expect("BSONIC_TEST_MONGODB_URI is a MongoDB URI");
+        let client = Client::with_uri_str(uri).expect("BSONIC_TEST_URI is a MongoDB URI");
         let info = client
             .database("admin")
             .run_command(doc! {"buildInfo": 1})
             .run()
-            .expect("the server at BSONIC_TEST_MONGODB_URI answers");
+            .expect("the server at BSONIC_TEST_URI answers");
         let version = info.get_str("version").unwrap_or("unknown").to_owned();
         Server { client, version }
     }
@@ -799,6 +802,10 @@ pub fn check(target: &Target, case: &Case, previous_documents: Option<&[Document
     }
     let _ = writeln!(log, "{}", describe_request(&case.request));
     let _ = writeln!(log, "answer: {}", describe(&server));
+    if case.refused {
+        log.push_str("the engine refuses this on purpose\n");
+    }
+    let log = log.lines().map(shorten).collect::<Vec<_>>().join("\n") + "\n";
     let failure = if case.refused {
         match engine {
             Answer::NotImplemented(_) => None,
@@ -820,6 +827,17 @@ pub fn check(target: &Target, case: &Case, previous_documents: Option<&[Document
     Outcome { name: case.name.clone(), log, failure }
 }
 
+/// The longest line of the parity log: longer ones keep their start and say how long they were.
+const LONGEST_LOG_LINE: usize = 2000;
+
+fn shorten(line: &str) -> String {
+    if line.chars().count() <= LONGEST_LOG_LINE {
+        return line.to_owned();
+    }
+    let start: String = line.chars().take(LONGEST_LOG_LINE).collect();
+    format!("{start} ... ({} characters in all)", line.chars().count())
+}
+
 /// A group of hand-written cases.
 pub type Group = (&'static str, fn() -> Vec<Case>);
 
@@ -833,15 +851,25 @@ fn env(name: &str) -> Option<String> {
 
 /// Runs every group and exits with a failure if any case failed.
 pub fn main(groups: &[Group], generated: &[GeneratedGroup]) {
-    let Some(uri) = env("BSONIC_TEST_MONGODB_URI") else {
-        eprintln!("mql_differential: skipped, BSONIC_TEST_MONGODB_URI is not set");
+    // CI sets BSONIC_TEST_MQL_REQUIRED, so that a missing or other server fails rather than skips.
+    let skip = |reason: String| {
+        let message = format!(
+            "mql_differential: skipped, {reason}: run `python scripts/mongodb.py run --version 8.0 -- cargo test -p \
+             bsonic-core --test mql_differential` (or --version 7.0)"
+        );
+        assert!(env("BSONIC_TEST_MQL_REQUIRED").is_none(), "{message}");
+        eprintln!("{message}");
+    };
+    let Some(uri) = env("BSONIC_TEST_URI") else {
+        skip("BSONIC_TEST_URI is not set".to_owned());
         return;
     };
     let selection: Vec<String> = std::env::args().skip(1).filter(|argument| !argument.starts_with('-')).collect();
     let selected = |name: &str| selection.is_empty() || selection.iter().any(|text| name.contains(text.as_str()));
     let server = Server::connect(&uri);
     let Some(version) = mql::Version::from_server_version(&server.version) else {
-        panic!("mongod {} is not a release the engine follows (7.0 or 8.0)", server.version);
+        skip(format!("mongod {} is not a release the engine follows (7.0 or 8.0)", server.version));
+        return;
     };
     let started = Instant::now();
     println!("mql_differential: mongod {}", server.version);

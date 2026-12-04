@@ -2,16 +2,17 @@
 //! engine and on a real mongod, and the answers must be the same, documents byte for byte and
 //! errors by code and message.
 //!
-//! The server comes from `BSONIC_TEST_MONGODB_URI` (a replica set, for transactions to come); the
-//! tests are skipped when it is not set. CI and docs/parity run them against MongoDB 7.0 and 8.0.
+//! The server comes from `BSONIC_TEST_URI`, as `scripts/mongodb.py run` sets it; the tests are
+//! skipped without it, or when the server is not a release the engine follows (7.0 or 8.0),
+//! unless `BSONIC_TEST_MQL_REQUIRED` is set (CI sets it). CI runs them against MongoDB 7.0 and
+//! 8.0, and docs/parity records what those answered.
 //!
 //! ```bash
-//! BSONIC_TEST_MONGODB_URI=mongodb://127.0.0.1:27080/?directConnection=true \
-//!     cargo test -p bsonic-core --test mql_differential
+//! python scripts/mongodb.py run --version 8.0 -- cargo test -p bsonic-core --test mql_differential
 //! # only the cases whose names contain a text:
-//! BSONIC_TEST_MONGODB_URI=... cargo test -p bsonic-core --test mql_differential -- filter/null
+//! python scripts/mongodb.py run --version 7.0 -- cargo test -p bsonic-core --test mql_differential -- filter/null
 //! # also write what the server answered (docs/parity):
-//! BSONIC_PARITY_LOG=docs/parity/mongod-8.0.38.log BSONIC_TEST_MONGODB_URI=... cargo test ...
+//! BSONIC_PARITY_LOG=$PWD/docs/parity/mongod-8.0.log python scripts/mongodb.py run --version 8.0 -- cargo test ...
 //! ```
 //!
 //! `BSONIC_PROPTEST_CASES` sets how many cases each generated group runs (default 300) and
@@ -19,8 +20,6 @@
 
 // Errors of the server are answers, compared like documents: no need to box them.
 #![allow(clippy::result_large_err)]
-// Updates and pipelines come with their engine modules.
-#![allow(dead_code)]
 
 mod filters;
 mod finds;

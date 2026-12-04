@@ -15,3 +15,4 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0003](0003-real-mongod-without-docker.md) | Tests run against real mongod processes, downloaded and started without Docker | Accepted |
 | [0004](0004-asyncio-bridge.md) | An own asyncio bridge: results delivered through per-loop ports | Accepted |
 | [0005](0005-bson-type-mapping.md) | Every BSON type maps to one Python type bsonic owns, without pymongo | Accepted |
+| [0006](0006-query-engine-differential-tests.md) | An own query engine in the core, held to real servers by differential tests | Accepted |

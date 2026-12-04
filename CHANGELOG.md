@@ -30,7 +30,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - Events (`operation.slow`, `pool.*`, `server.*`, `client.*`) logged to `bsonic.*` loggers and
   delivered to hooks with `client.on()`, and metrics per operation (`client.metrics()`).
 - `scripts/mongodb.py`: downloads a pinned MongoDB and starts a standalone server, a replica set
-  or a sharded cluster for the tests, without Docker.
+  or a sharded cluster for the tests, without Docker; `--version 7.0` and `--version 8.0` start
+  those releases.
+- An in-memory query engine in the Rust core (`bsonic_core::mql`), for the in-memory backend to
+  come: filters, update operators, replacements and upserts, and the sorts, skips and limits of
+  finds, answering as MongoDB 7.0 or 8.0 does (errors included) and refusing what it does not
+  implement. Differential tests hold it to real servers of both releases
+  ([docs/parity](docs/parity/README.md)).
 
 ## [0.1.0] - Unreleased
 
