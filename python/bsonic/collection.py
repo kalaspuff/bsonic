@@ -1351,7 +1351,8 @@ class Collection:
             batch_size: Documents per batch from the server.
             max_time: The server's time limit for the pipeline (seconds or ``timedelta``).
             allow_disk_use: Let large stages use temporary files on the server.
-            let: Variables for the pipeline (``$$name`` in expressions).
+            let: Variables for the pipeline (``$$name`` in expressions). Their values are
+                expressions too: put a value from user input in ``{"$literal": value}``.
             hint: The index to use (its name or keys).
             collation: Language-aware string comparison.
             comment: Shown with the operation in the server's logs and profiler.
@@ -1416,7 +1417,8 @@ class Collection:
             batch_size: Documents per batch from the server.
             max_time: The server's time limit for the pipeline (seconds or ``timedelta``).
             allow_disk_use: Let large stages use temporary files on the server.
-            let: Variables for the pipeline (``$$name`` in expressions).
+            let: Variables for the pipeline (``$$name`` in expressions). Their values are
+                expressions too: put a value from user input in ``{"$literal": value}``.
             hint: The index to use (its name or keys).
             collation: Language-aware string comparison.
             comment: Shown with the operation in the server's logs and profiler.

@@ -297,14 +297,15 @@ read that settled it (a cancelled write still on its way) makes the call's own w
 or meet its own id; the call then settles it again and goes on from there. A write of a batch whose
 outcome is unknown (in `BatchWriteError.failed`) is remembered in the same way. Batches send their
 writes without settling an instance's earlier one; one that succeeds forgets it when it created,
-replaced or deleted the document, or checked the version the instance was read with.
+replaced or deleted the document, or checked the version the instance was read with. A batch
+refuses to queue an `update()` of an instance whose earlier `update()` is unknown and checked no
+version (a model without one, or an instance that was not read): sent again, it could apply twice.
+`refresh()` the instance first.
 
-In 0.1.0 that has consequences ([issue #38](https://github.com/kalaspuff/bsonic/issues/38)). An
-`update()` of a model without a version (an increment, a push) that was applied although its answer
-was lost is applied again when the instance is queued in a batch. A versioned write fails with
-`VersionConflictError`, and a repeated `create()` with `DocumentAlreadyExistsError`, even when the
-earlier write was the instance's own. A batch that is cancelled leaves no trace on its instances.
-So after `WriteOutcomeUnknownError` or a cancellation, `refresh()` the instance, or write it once
+In 0.1.0 that has consequences ([issue #38](https://github.com/kalaspuff/bsonic/issues/38)). In a
+batch, a versioned write fails with `VersionConflictError`, and a repeated `create()` with
+`DocumentAlreadyExistsError`, even when the earlier write was the instance's own. A batch that is
+cancelled leaves no trace on its instances. So after `WriteOutcomeUnknownError` or a cancellation, `refresh()` the instance, or write it once
 on its own (which settles it, or raises `WriteOutcomeUnknownError` again until `refresh()`), before
 queueing it in a batch. `WriteOutcomeUnknownError` carries no `.document`: the id is the
 instance's, or the `target` of the batch's `FailedWrite`.

@@ -173,11 +173,11 @@ Collections take the session as `session=`:
 
 ```python
 async def transfer(session: bsonic.Session) -> int:
-    source = await accounts.find_one({"_id": source_id}, session=session)
+    source = await accounts.find_one({"_id": {"$eq": source_id}}, session=session)
     if source is None or source["balance"] < amount:
         raise InsufficientFunds(source_id)  # aborts the transaction, and is raised
-    await accounts.update_one({"_id": source_id}, {"$inc": {"balance": -amount}}, session=session)
-    await accounts.update_one({"_id": target_id}, {"$inc": {"balance": amount}}, session=session)
+    await accounts.update_one({"_id": {"$eq": source_id}}, {"$inc": {"balance": -amount}}, session=session)
+    await accounts.update_one({"_id": {"$eq": target_id}}, {"$inc": {"balance": amount}}, session=session)
     return source["balance"] - amount
 
 
@@ -254,7 +254,7 @@ async with client.start_session() as session:
     await session.start_transaction()
     try:
         await orders.insert_one(order, session=session)
-        await stock.update_one({"_id": item}, {"$inc": {"count": -1}}, session=session)
+        await stock.update_one({"_id": {"$eq": item}}, {"$inc": {"count": -1}}, session=session)
     except BaseException:
         await session.abort_transaction()
         raise

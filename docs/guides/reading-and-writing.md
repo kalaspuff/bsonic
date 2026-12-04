@@ -114,7 +114,8 @@ async for row in users.aggregate(pipeline):
     ...
 ```
 
-Each stage must be one `$stage` key; `let` passes variables (`$$name`). Models aggregate with
+Each stage must be one `$stage` key; `let` passes variables (`$$name`), whose values are
+expressions too: put a value from user input in `{"$literal": value}`. Models aggregate with
 typed paths and accumulators, into result models ([Aggregations of models](aggregation.md)).
 
 ## Values from user input
@@ -135,7 +136,8 @@ await users.aggregate([{"$set": {"label": {"$literal": label}}}]).to_list()  # s
 Better still, check that the value has the type you expect before it reaches a query. Keys of
 `$set` and of projections are field paths: never build them from user input either. A model's
 typed paths build filters and updates this way themselves
-([Queries and updates](queries.md)).
+([Queries and updates](queries.md)), and `Model.from_document()` refuses keys that start with
+`$` or hold a `.`, which MongoDB would read as operators or paths.
 
 ## Indexes
 

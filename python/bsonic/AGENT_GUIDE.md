@@ -403,8 +403,9 @@ same name. Unordered by default (`ordered=True` stops at the first failure). **N
 batch whose outcome is unknown fails with `WriteOutcomeUnknownError` in `.failed` and is not sent
 again. A batch cancelled while it is sent is dropped where it is, and its instances do not
 remember its writes; batches also do not settle an instance's earlier unknown write before
-sending a new one: read the documents back, and use versioned models or transactions for writes
-that must apply once.
+sending a new one, and refuse to queue an `update()` after an unknown one that no version check
+guards (`WriteOutcomeUnknownError`): `refresh()` such instances first, and use versioned models
+or transactions for writes that must apply once.
 
 ## 9. Transactions and sessions
 
@@ -489,8 +490,8 @@ users = client["app"]["users"]  # or client.database("app").collection("users")
 await users.insert_one({"email": "ada@example.com"})  # .inserted_id; the dict is not changed
 await users.find_one({"email": {"$eq": email}})  # $eq for user input
 docs = await users.find({"age": {"$gte": 18}}, sort={"age": -1}, limit=100, projection=["name"]).to_list()
-await users.update_one({"_id": user_id}, {"$set": {"name": "Ada"}})  # must use operators
-await users.replace_one({"_id": user_id}, {"name": "Ada"})  # must not
+await users.update_one({"_id": {"$eq": user_id}}, {"$set": {"name": "Ada"}})  # must use operators
+await users.replace_one({"_id": {"$eq": user_id}}, {"name": "Ada"})  # must not
 await users.find_one_and_update({"state": {"$eq": "queued"}}, {"$set": {"state": "running"}}, return_document="after")
 await users.aggregate([{"$match": {"active": True}}]).to_list()
 await users.create_index("email", unique=True)
