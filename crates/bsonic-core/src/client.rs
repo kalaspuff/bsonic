@@ -281,13 +281,20 @@ async fn within<T>(deadline: Deadline, future: impl Future<Output = Result<T>>) 
     }
 }
 
+/// The attempts of a write that checked out `sends` connections for its `commands`: no more than
+/// one a command where the backend does not retry writes (a standalone server), since the driver
+/// checks a connection out for a retry before it finds that it cannot send one. (It resends a
+/// write there only after the server refused it as overloaded, an answer that says it was not
+/// applied, so the last attempt's outcome is the write's.)
+fn attempts(backend: &dyn Backend, sends: u32, commands: u32) -> u32 {
+    if backend.retries_writes() { sends } else { sends.min(commands) }
+}
+
 /// Whether a write that failed with `error` may have been applied: outside a transaction (whose
-/// writes apply with its commit), a connection was checked out to send it (`sends`), and the
-/// failure is not the server's answer to it, or is a retryable error after a retry (`sends`
-/// beyond the `commands` it sends without one), which says nothing of the attempt before it. The
-/// driver checks a connection out for a retry before it finds that the deployment takes none (a
-/// standalone server, `retryWrites=false`), so a retryable error there counts as one after a
-/// retry too.
+/// writes apply with its commit), a connection was checked out to send it (`sends`, as
+/// [`attempts`] counts them), and the failure is not the server's answer to it, or is a retryable
+/// error after a retry (`sends` beyond the `commands` it sends without one), which says nothing of
+/// the attempt before it.
 fn outcome_unknown(error: &Error, sends: u32, commands: u32, in_transaction: bool) -> bool {
     if sends == 0 || in_transaction {
         return false;
@@ -295,15 +302,28 @@ fn outcome_unknown(error: &Error, sends: u32, commands: u32, in_transaction: boo
     match &error.kind {
         // The server answered: the write was applied, without its write concern's acknowledgement.
         ErrorKind::WriteConcern | ErrorKind::OutcomeUnknown { .. } => false,
-        // The server answered: the write was refused, or (a retryable error) not applied by the
-        // last attempt.
-        ErrorKind::Command | ErrorKind::Write { .. } | ErrorKind::DuplicateKey { .. } | ErrorKind::BulkWrite { .. } => {
-            sends > commands && error.is_retryable()
-        }
+        // The deployment answered: the write was refused, or (a retryable error) not applied by
+        // the last attempt.
+        ErrorKind::Command
+        | ErrorKind::Write { .. }
+        | ErrorKind::DuplicateKey { .. }
+        | ErrorKind::BulkWrite { .. }
+        | ErrorKind::Unsupported => sends > commands && error.is_retryable(),
         ErrorKind::Timeout if error.code.is_some() => sends > commands && error.is_retryable(),
-        // No answer: the connection, the client's timeout, the client closed, or a retry that
-        // could not be sent after the attempt before it was.
-        _ => true,
+        // The client refused the attempt before sending it (a document too large for the server,
+        // a connection it could not set up): unknown only when an attempt before it was sent.
+        ErrorKind::InvalidArgument
+        | ErrorKind::Configuration
+        | ErrorKind::Authentication
+        | ErrorKind::UnsupportedTopology => sends > commands,
+        // No answer: the connection, the client's timeout, the client closed, a reply that could
+        // not be read, or a retry that could not be sent after the attempt before it was.
+        ErrorKind::Network
+        | ErrorKind::ServerSelection
+        | ErrorKind::Timeout
+        | ErrorKind::Shutdown
+        | ErrorKind::InvalidResponse
+        | ErrorKind::Other => true,
     }
 }
 
@@ -320,6 +340,7 @@ struct Detachable<T: Send + 'static> {
 /// What the [`EventKind::OperationCancelled`] event of a detached write names.
 struct Cancelled {
     events: Arc<EventBus>,
+    backend: Arc<dyn Backend>,
     operation: Operation,
     namespace: Namespace,
     /// The commands the write sends without a retry.
@@ -335,7 +356,11 @@ impl Cancelled {
             let (outcome, error) = match result {
                 Ok(_) => ("applied", None),
                 Err(error) if error.kind == ErrorKind::WriteConcern => ("applied", Some(error)),
-                Err(error) if outcome_unknown(error, sends, self.commands, false) => ("unknown", Some(error)),
+                Err(error)
+                    if outcome_unknown(error, attempts(&*self.backend, sends, self.commands), self.commands, false) =>
+                {
+                    ("unknown", Some(error))
+                }
                 Err(error) => ("refused", Some(error)),
             };
             let event = Event::new(
@@ -807,6 +832,7 @@ impl Client {
             let result = if detachable {
                 let report = Cancelled {
                     events: Arc::clone(&self.inner.events),
+                    backend: Arc::clone(&self.inner.backend),
                     operation,
                     namespace: namespace.clone(),
                     commands: expected.commands,
@@ -821,7 +847,8 @@ impl Client {
         };
         let expected = Expected { timed_inside: true, ..expected };
         self.call_as(operation, Some(namespace), expected, writing).await.map_err(|error| {
-            if outcome_unknown(&error, sends.load(Ordering::Relaxed), expected.commands, in_transaction) {
+            let sends = attempts(&*self.inner.backend, sends.load(Ordering::Relaxed), expected.commands);
+            if outcome_unknown(&error, sends, expected.commands, in_transaction) {
                 Error::outcome_unknown(error)
             } else {
                 error
@@ -1780,6 +1807,8 @@ mod tests {
     struct Scripted {
         steps: parking_lot::Mutex<std::collections::VecDeque<Step>>,
         ended: std::sync::atomic::AtomicU32,
+        /// A standalone server: it takes no retryable writes.
+        standalone: bool,
     }
 
     impl Scripted {
@@ -1796,6 +1825,10 @@ mod tests {
     impl Backend for Scripted {
         fn name(&self) -> &'static str {
             "scripted"
+        }
+
+        fn retries_writes(&self) -> bool {
+            !self.standalone
         }
 
         async fn server_version(&self) -> Result<ServerVersion> {
@@ -1939,7 +1972,9 @@ mod tests {
         let concern = Error::new(ErrorKind::WriteConcern, "waiting for replication timed out").with_code(64, None);
         let time_limit = Error::server(50, None, "operation exceeded time limit");
         let timeout = timed_out(Duration::from_secs(1), Duration::ZERO);
-        for error in [network(), timeout.clone(), Error::shutdown(), Error::new(ErrorKind::ServerSelection, "none")] {
+        let unreadable = Error::new(ErrorKind::InvalidResponse, "could not read the server's reply");
+        let no_answer = [network(), timeout.clone(), Error::shutdown(), Error::new(ErrorKind::ServerSelection, "none")];
+        for error in no_answer.into_iter().chain([unreadable]) {
             assert!(outcome_unknown(&error, 1, 1, false), "{error:?}");
             assert!(!outcome_unknown(&error, 0, 1, false), "nothing was sent: {error:?}");
             assert!(!outcome_unknown(&error, 1, 1, true), "a transaction applies its writes as it commits: {error:?}");
@@ -1954,6 +1989,14 @@ mod tests {
         assert!(!outcome_unknown(&concern, 2, 1, false));
         assert!(!outcome_unknown(&stepped_down(), 2, 2, false), "two commands, without a retry");
         assert!(!outcome_unknown(&Error::outcome_unknown(network()), 1, 1, false));
+        // Refused before its attempt was sent (by the driver once it has a connection, or by the
+        // in-memory deployment): unknown only after an earlier attempt that was.
+        let too_large = Error::invalid_argument("insert document must be within 16777216 bytes");
+        let unsupported = Error::new(ErrorKind::Unsupported, "$function is not supported");
+        for error in [too_large, unsupported] {
+            assert!(!outcome_unknown(&error, 1, 1, false), "{error:?}");
+        }
+        assert!(outcome_unknown(&Error::invalid_argument("too large"), 2, 1, false));
     }
 
     #[test]
@@ -1988,6 +2031,22 @@ mod tests {
         // The server's answer to the only attempt: not applied.
         assert_eq!(insert(&client).await.unwrap_err().kind, ErrorKind::Command);
         // The answer to a retry: the first attempt's outcome is unknown.
+        assert_eq!(insert(&client).await.unwrap_err().kind.name(), "outcome_unknown");
+    }
+
+    #[tokio::test]
+    async fn a_standalone_server_answering_the_only_attempt_says_what_happened() {
+        // The driver checks a connection out for a retry before it finds that a standalone
+        // server takes none: the second checkout sends nothing.
+        let steps =
+            || [Step { sends: 2, ..Step::sent(Err(stepped_down())) }, Step { sends: 2, ..Step::sent(Err(network())) }];
+        let standalone = Arc::new(Scripted { standalone: true, ..Scripted::default() });
+        standalone.steps.lock().extend(steps());
+        let client = scripted(&standalone, None);
+        assert_eq!(insert(&client).await.unwrap_err().code, Some(189));
+        assert_eq!(insert(&client).await.unwrap_err().kind.name(), "outcome_unknown");
+        let replicated = Scripted::with(steps());
+        let client = scripted(&replicated, None);
         assert_eq!(insert(&client).await.unwrap_err().kind.name(), "outcome_unknown");
     }
 

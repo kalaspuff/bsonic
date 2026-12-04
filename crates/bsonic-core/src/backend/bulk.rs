@@ -35,8 +35,9 @@ impl Request {
 }
 
 /// Whether a request that failed with `error` was never sent, so that its writes were not
-/// applied: refused by the client, or no server to send it to. Every other failure (the
-/// connection, a time limit, the server) may come after the server applied writes.
+/// applied: refused by the client, refused by a backend that does not implement it (which it
+/// refuses before applying any of its writes), or no server to send it to. Every other failure
+/// (the connection, a time limit, the server) may come after the server applied writes.
 pub fn never_sent(error: &Error) -> bool {
     matches!(
         error.kind,
@@ -45,6 +46,7 @@ pub fn never_sent(error: &Error) -> bool {
             | ErrorKind::ServerSelection
             | ErrorKind::Authentication
             | ErrorKind::UnsupportedTopology
+            | ErrorKind::Unsupported
     )
 }
 

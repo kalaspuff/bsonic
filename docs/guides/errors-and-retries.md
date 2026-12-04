@@ -44,10 +44,12 @@ the error of that failure, and one that the server refused raises the server's e
 transaction, which applies its writes as it commits, a write's failure is left as it is:
 `run_transaction` decides from its labels ([below](#transactions)).
 
-bsonic knows that a write was sent once a connection was checked out for it. The driver checks one
-out for a retry before it finds that the deployment takes no retries (a standalone server,
-`retryWrites=false`), so there a retryable error of the server (`ShutdownInProgress` while it
-stops, say) raises `WriteOutcomeUnknownError` too, with the server's error as its cause.
+bsonic knows that a write was sent once a connection was checked out for it. Only the last error
+of a write and its retry reaches bsonic, so a retryable error that ends a retry (two
+`NotWritablePrimary` answers during an election, say) raises `WriteOutcomeUnknownError` too, with
+that error as its cause: it says nothing of the first attempt, which may have been sent without an
+answer. A standalone server takes no retries, and there the server's error to the one attempt is
+raised as it is.
 
 A model instance remembers such a write of it, and its next write settles it: it reads the
 document first, and does not send again a write that was applied
@@ -68,8 +70,8 @@ yet are never sent.
 ## Duplicate keys
 
 `DuplicateKeyError` names the unique index (`.index_name`, `.key_pattern`) and carries the key
-(`.key_value`) for updates and replacements; inserts only name the index (the driver does not
-keep the server's reply for them). Messages never quote the key: it may be personal data.
+(`.key_value`) for updates, replacements and `find_one_and_*()`; inserts and the writes of a batch
+only name the index (the driver does not keep the server's reply for them). Messages never quote the key: it may be personal data.
 
 ## Time limits
 

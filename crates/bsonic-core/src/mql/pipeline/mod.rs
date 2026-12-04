@@ -34,7 +34,7 @@ use super::document::{Fields, Val};
 use super::error::{Error, Result};
 use super::expression::{Context, Engine, Expression};
 use super::field_path;
-use super::find::is_simple_id_query;
+use super::find::{is_simple_id_query, reads_id_index};
 use super::path::is_strict_position;
 use super::projection::{self, Policy, Projection};
 use super::value::{Arr, Doc, Value};
@@ -149,6 +149,8 @@ pub struct Pipeline {
     /// How many of `stages`, from the first, MongoDB 8.0's slot-based engine runs, with the
     /// query; none in the classic engine.
     slots: usize,
+    /// The query layer reads the documents through the index of `_id`.
+    id_index: bool,
 }
 
 /// What the query layer fetches of the documents (`buildProjectionForPushdown`): the fields the
@@ -204,7 +206,16 @@ impl Pipeline {
         let (fetch, no_fields) = fetch(&stages, options)?;
         let slots =
             if id_lookup || options.version < Version::V8_0 { 0 } else { slot_stages(&query, &stages, no_fields) };
-        Ok(Pipeline { query, fetch, stages, slots })
+        let id_index = options.collator.is_simple()
+            && matches!(query.first(), Some(Stage::Match(stage)) if reads_id_index(Doc::Owned(&stage.spec)));
+        Ok(Pipeline { query, fetch, stages, slots, id_index })
+    }
+
+    /// Whether the server's query layer reads the documents through the index of `_id` when it is
+    /// the collection's only index, in the order of `_id` rather than the collection's: the
+    /// caller passes the documents to [`Pipeline::run`] in that order.
+    pub fn reads_id_index(&self) -> bool {
+        self.id_index
     }
 
     /// Runs the pipeline over a collection's documents, given in the collection's order, reading
@@ -311,7 +322,10 @@ fn slot_stages(query: &[Stage], stages: &[Stage], no_fields: bool) -> usize {
     let positional_sort = query.iter().any(|stage| {
         matches!(stage, Stage::Sort(sort) if sort.spec.pattern().any(|(path, _)| path.split('.').any(is_strict_position)))
     });
-    if positional_sort {
+    // A query the engine does not compile (an expression of its `$expr`) runs in the classic
+    // engine, and so do the stages after it.
+    let compiled = query.iter().all(|stage| !matches!(stage, Stage::Match(stage) if !stage.filter.is_sbe_compatible()));
+    if positional_sort || !compiled {
         return 0;
     }
     // The query layer takes in a leading inclusion (`buildProjectionForPushdown`) when the stages
@@ -411,7 +425,7 @@ fn fetch(stages: &[Stage], options: &Options) -> Result<(Fetch, bool)> {
 fn run_stage<'a>(stage: &'a Stage, upstream: Stream<'a>, catalog: &'a dyn Catalog, context: Context) -> Stream<'a> {
     match stage {
         Stage::Match(stage) => Box::new(upstream.filter_map(move |item| match item {
-            Ok(item) => match stage.filter.matches(item.doc()) {
+            Ok(item) => match stage.filter.matches_in(Value::Document(item.doc()), &context) {
                 Ok(true) => Some(Ok(item)),
                 Ok(false) => None,
                 Err(error) => Some(Err(error)),

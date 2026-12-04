@@ -1326,9 +1326,9 @@ when a commit's outcome is still unknown at the transaction's deadline. bsonic n
 write again by itself, and the error is not `.retryable`; its `__cause__` is the failure. Its own
 retries of retryable writes cannot apply a write twice, since the server recognizes a retry
 ([retryable writes][retryable-writes]). A retryable error after a retry says nothing of the attempt
-before it, and since the driver checks a connection out for a retry before it finds that the
-deployment takes none (a standalone server), a retryable error after a send counts as unknown there
-too. In a transaction, a write's failure is left as it is: the transaction applies its writes as it
+before it (only the last error reaches bsonic), so it counts as unknown; a standalone server takes
+no retries (the driver checks a connection out for one before it finds that, which bsonic does not
+count as a send there), so its error to the one attempt says what happened. In a transaction, a write's failure is left as it is: the transaction applies its writes as it
 commits.
 
 **Resolving them.** An instance remembers its unresolved write: the id it wrote, and the version

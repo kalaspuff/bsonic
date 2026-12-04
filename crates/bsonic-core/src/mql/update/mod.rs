@@ -436,7 +436,8 @@ fn placeholder(node: &Node) -> Result<Option<String>> {
             Ok(found)
         }
         Node::Not(child) => placeholder(child),
-        Node::AlwaysTrue | Node::AlwaysFalse => Ok(None),
+        // Array filters may not hold `$expr`.
+        Node::AlwaysTrue | Node::AlwaysFalse | Node::Expr(_) => Ok(None),
     }
 }
 

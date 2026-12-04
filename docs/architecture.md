@@ -35,10 +35,12 @@ recorded in [docs/adr](adr/README.md).
 │  middleware.py Request, Response: what middleware sees of an operation       │
 │  errors.py     the exception tree (native classes, pickling)                 │
 │  types.py      Int64, Binary, Timestamp, Regex, Code, MinKey, MaxKey         │
+│  testing.py    memory_client(), inject_fault(), purge_expired(): for tests   │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Binding  crates/bsonic-py → bsonic._core (built per CPython, 3.14t+ too)     │
 │  client.rs     CoreClient, CoreCursor, CoreSession, CoreChangeStream         │
 │  codec.rs      Python ⇄ BSON, straight from and into raw bytes               │
+│  memory.rs     MemoryStore: an in-memory deployment, its faults              │
 │  raw.rs        RawBatch: a batch of a cursor as the server sent it           │
 │  plan.rs       DocumentPlan: how one model class is stored, field by field   │
 │  decoder.rs    raw BSON → model instances, checked against the plan          │
@@ -53,6 +55,7 @@ recorded in [docs/adr](adr/README.md).
 │  client.rs     Client, Session: validation, timeouts, metrics, slow ops      │
 │  backend/      the Backend port; driver/ implements it on the official driver│
 │                (bulk.rs: bulk writes before MongoDB 8.0, a request per write)│
+│                and memory/ in memory, on the query engine (for tests)        │
 │  mql/          the query engine: finds, updates, pipelines over BSON         │
 │  validate.rs   updates, pipelines and replacements checked before sending    │
 │  error.rs      Error, ErrorKind: a small typed set of failures               │
@@ -121,7 +124,21 @@ classifies the server's refusal the same way. Transactions always read from the 
 whatever the client's read preference. Its change streams (`backend/driver/change_stream.rs`)
 are `aggregate`s with a `$changeStream` stage read through the driver's raw batch cursor, with
 the resume rules of MongoDB's drivers implemented there, since the driver's own change stream
-hands over one event at a time ([ADR 0011](adr/0011-change-streams.md)). An in-memory backend for tests implements the same port.
+hands over one event at a time ([ADR 0011](adr/0011-change-streams.md)).
+
+`MemoryBackend` (`backend/memory/`) implements the port in memory, for tests
+(`bsonic.testing.memory_client()`; [ADR 0019](adr/0019-in-memory-mongodb.md)). A `MemoryStore`
+is a deployment that follows a MongoDB release (7.0 or 8.0) and a topology (a replica set of one
+member, or a standalone server); each client gets a backend of it, and `Client(store=...)` in
+Python connects to one. It runs each command on the query engine under one lock of the store's
+data, never held across an `.await`, so that commands are atomic, and answers as the server and
+the driver answer: the server's codes, messages and labels, and the driver's retries of reads,
+writes and commits. Documents are raw BSON in records that keep their versions: transactions
+read a snapshot, their writes hold their records until they end (another transaction's write
+conflicts, a write outside one waits), and queries scan their collections, whose indexes are
+kept for what they refuse and for the order of a hinted one. Faults (`failCommand`, and
+`inject_fault()` for lost answers and latency) apply to each attempt. What it does not implement
+it refuses with `ErrorKind::Unsupported`, naming it.
 
 ### The query engine
 
@@ -368,7 +385,7 @@ These are relied upon across layers; tests cover each of them.
 ## Extension points
 
 * **Backends:** implement `bsonic_core::backend::Backend` (and `CursorPort` for cursors) and
-  create a client with `Client::with_backend`. The in-memory backend comes this way.
+  create a client with `Client::with_backend`, as the in-memory backend does.
 * **Events:** add a kind to `event_kinds!` in `crates/bsonic-core/src/events.rs` and to
   `EventKind` in `python/bsonic/events.py`, then run `scripts/generate_reference.py`.
 * **Field types:** a `Kind` in `crates/bsonic-py/src/plan.rs` (parsed from what `_schema.py`
@@ -397,3 +414,4 @@ These are relied upon across layers; tests cover each of them.
 | Indexes and shard keys of models | `python/bsonic/indexes.py` |
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |
+| The in-memory MongoDB | `crates/bsonic-core/src/backend/memory/`, `crates/bsonic-py/src/memory.rs`, `python/bsonic/testing.py` |

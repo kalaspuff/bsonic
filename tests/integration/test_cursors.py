@@ -89,6 +89,7 @@ async def test_tasks_reading_one_cursor_get_each_document_once(hundred: bsonic.C
     assert sorted(n for part in parts for n in part) == list(range(100))
 
 
+@pytest.mark.server("$currentOp, which lists the open cursors")
 async def test_closed_cursors_are_closed_on_the_server(hundred: bsonic.Collection) -> None:
     admin = hundred.database.client["admin"]
 

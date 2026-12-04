@@ -24,6 +24,34 @@ async def test_command_errors_keep_the_servers_code(collection: bsonic.Collectio
     assert str(error).startswith("find_one: ")
 
 
+async def test_duplicate_keys_carry_the_key_where_the_servers_reply_reaches_bsonic(
+    collection: bsonic.Collection,
+) -> None:
+    await collection.create_index("email", unique=True)
+    await collection.insert_many([{"_id": 1, "email": "a@example.com"}, {"_id": 2, "email": "b@example.com"}])
+    # Inserts name the index only: the driver keeps nothing else of the server's reply to them.
+    with pytest.raises(bsonic.DuplicateKeyError) as inserted:
+        await collection.insert_one({"_id": 3, "email": "a@example.com"})
+    assert (inserted.value.index_name, inserted.value.key_pattern, inserted.value.key_value) == ("email_1", None, None)
+    with pytest.raises(bsonic.BulkWriteError) as many:
+        await collection.insert_many([{"_id": 3, "email": "a@example.com"}])
+    (refused,) = many.value.write_errors
+    assert isinstance(refused, bsonic.DuplicateKeyError)
+    assert (refused.index_name, refused.key_pattern, refused.key_value) == ("email_1", None, None)
+    # Updates, replacements and findAndModify carry the key pattern and the key.
+    changes = [
+        lambda: collection.update_one({"_id": 2}, {"$set": {"email": "a@example.com"}}),
+        lambda: collection.replace_one({"_id": 2}, {"email": "a@example.com"}),
+        lambda: collection.find_one_and_update({"_id": 2}, {"$set": {"email": "a@example.com"}}),
+    ]
+    for change in changes:
+        with pytest.raises(bsonic.DuplicateKeyError) as changed:
+            await change()
+        assert (changed.value.index_name, changed.value.key_pattern) == ("email_1", {"email": 1})
+        assert changed.value.key_value == {"email": "a@example.com"}
+        assert "a@example.com" not in str(changed.value)
+
+
 async def test_reads_are_retried_once_after_a_network_error(
     collection: bsonic.Collection, fail_points: FailPoints
 ) -> None:
@@ -45,19 +73,21 @@ async def test_writes_are_retried_once_where_mongodb_makes_it_safe(
     collection: bsonic.Collection, fail_points: FailPoints, topology: str
 ) -> None:
     async with fail_points.fail(["insert"], errorCode=6, errorLabels=["RetryableWriteError"]):  # HostUnreachable
-        if topology == "standalone":  # no retryable writes without a replica set
-            # The driver checks a connection out for the retry before it finds that a standalone
-            # server takes none: a retryable error may have ended a retry, so the outcome is unknown.
-            with pytest.raises(bsonic.WriteOutcomeUnknownError) as caught:
+        if topology == "standalone":  # no retryable writes without a replica set: the answer says what happened
+            with pytest.raises(bsonic.ServerError) as caught:
                 await collection.insert_one({"_id": 1})
-            assert not caught.value.retryable
-            cause = caught.value.__cause__
-            assert isinstance(cause, bsonic.ServerError)
-            assert cause.retryable
-            assert "RetryableWriteError" in cause.labels
+            assert caught.value.retryable
+            assert "RetryableWriteError" in caught.value.labels
         else:
             await collection.insert_one({"_id": 1})
     assert await collection.count_documents({"_id": 1}) == (0 if topology == "standalone" else 1)
+    if topology != "standalone":
+        # The answer to a retry that failed too says nothing of the attempt before it.
+        async with fail_points.fail(["insert"], times=2, errorCode=6, errorLabels=["RetryableWriteError"]):
+            with pytest.raises(bsonic.WriteOutcomeUnknownError) as unknown:
+                await collection.insert_one({"_id": 2})
+        assert (unknown.value.code, unknown.value.retryable) == (6, False)
+        assert isinstance(unknown.value.__cause__, bsonic.ServerError)
 
 
 async def test_a_write_whose_answer_was_lost_has_an_unknown_outcome(

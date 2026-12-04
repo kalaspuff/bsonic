@@ -146,7 +146,8 @@ impl SortSpec {
                 best = Some(key.to_vec());
             }
         };
-        keys(&names, &fixed, Some(Container::Document(document)), &positional, &mut emit)?;
+        let parallel = |_: &str, _: &str| Error::bad_value("cannot sort with keys that are parallel arrays");
+        keys(&names, &fixed, Some(Container::Document(document)), &positional, &parallel, &mut emit)?;
         Ok(best.unwrap_or_else(|| vec![Value::Null; self.parts.len()]))
     }
 
@@ -191,23 +192,43 @@ struct Positional<'a, 's> {
     dotted: Option<Value<'a>>,
 }
 
+/// The keys an index over the dotted paths `fields` holds for a document
+/// (`BtreeKeyGenerator::getKeys`): one for each element of the array a path goes through, a
+/// missing field as null and an empty array as `undefined`. Two paths that go through different
+/// arrays are refused (`CannotIndexParallelArrays`). The keys may repeat.
+pub fn index_keys<'a>(document: Doc<'a>, fields: &[&str]) -> Result<Vec<Vec<Value<'a>>>> {
+    let fixed = vec![Value::Null; fields.len()];
+    let positional = vec![Positional::default(); fields.len()];
+    let mut found = Vec::new();
+    let parallel =
+        |current: &str, first: &str| Error::server(171, format!("cannot index parallel arrays [{current}] [{first}]"));
+    keys(fields, &fixed, Some(Container::Document(document)), &positional, &parallel, &mut |key| {
+        found.push(key.to_vec());
+    })?;
+    Ok(found)
+}
+
 /// `BtreeKeyGenerator::_getKeysWithArray`: calls `emit` with each key of the document.
+/// `parallel` makes the error of two paths through different arrays, from the names of the
+/// array fields (the one found second first).
 fn keys<'a, 's>(
     names: &[&'s str],
     fixed: &[Value<'a>],
     container: Option<Container<'a>>,
     positional: &[Positional<'a, 's>],
+    parallel: &dyn Fn(&str, &str) -> Error,
     emit: &mut dyn FnMut(&[Value<'a>]),
 ) -> Result<()> {
     let mut names = names.to_vec();
     let mut fixed = fixed.to_vec();
-    let mut array: Option<Arr<'a>> = None;
+    let mut array: Option<(Arr<'a>, &'s str)> = None;
     let mut through_array: Vec<usize> = Vec::new();
     let mut expand = true;
     for index in 0..names.len() {
         if names[index].is_empty() {
             continue;
         }
+        let before = names[index];
         let (element, nested) = extract_next(container, &positional[index], &mut names[index])?;
         match element {
             None => {
@@ -216,11 +237,10 @@ fn keys<'a, 's>(
             }
             Some(Value::Array(found)) => {
                 through_array.push(index);
+                let field = array_field(before, names[index]);
                 match array {
-                    None => array = Some(found),
-                    Some(existing) if !same_array(existing, found) => {
-                        return Err(Error::bad_value("cannot sort with keys that are parallel arrays"));
-                    }
+                    None => array = Some((found, field)),
+                    Some((existing, first)) if !same_array(existing, found) => return Err(parallel(field, first)),
                     Some(_) => {}
                 }
                 if nested {
@@ -230,7 +250,7 @@ fn keys<'a, 's>(
             Some(value) => fixed[index] = value,
         }
     }
-    let Some(array) = array else {
+    let Some((array, _)) = array else {
         emit(&fixed);
         return Ok(());
     };
@@ -242,7 +262,7 @@ fn keys<'a, 's>(
             }
         }
         let none = vec![Positional::default(); names.len()];
-        return keys(&names, &fixed, None, &none, emit);
+        return keys(&names, &fixed, None, &none, parallel, emit);
     }
     let mut below = vec![Positional::default(); names.len()];
     for index in 0..names.len() {
@@ -267,9 +287,16 @@ fn keys<'a, 's>(
             Value::Document(document) => Some(Container::Document(document)),
             _ => None,
         };
-        keys(&names, &element_fixed, inner, &below, emit)?;
+        keys(&names, &element_fixed, inner, &below, parallel, emit)?;
     }
     Ok(())
+}
+
+/// The name of the array field a path read up to (the server's `BSONElement::fieldName`): the
+/// last part of `before` that `after` (what is left of the path) does not hold.
+fn array_field<'s>(before: &'s str, after: &str) -> &'s str {
+    let read = before.strip_suffix(after).map_or(before, |read| read.trim_end_matches('.'));
+    read.rsplit('.').next().unwrap_or(read)
 }
 
 /// `_extractNextElement`: what the next part of a path reads, and whether it read an array at
@@ -384,5 +411,29 @@ mod tests {
         let spec = SortSpec::parse((&doc! {"a.b": 1, "a.c": 1}).into(), SortSource::Find, &Options::default())
             .expect("a sort");
         assert!(spec.key((&doc! {"a": [{"b": 1, "c": 2}]}).into()).is_ok());
+    }
+
+    fn index_keys_of(fields: &[&str], document: &bson::Document) -> Result<Vec<Vec<Bson>>> {
+        let keys = index_keys(document.into(), fields)?;
+        Ok(keys.iter().map(|key| key.iter().map(Value::to_bson).collect()).collect())
+    }
+
+    #[test]
+    fn an_index_holds_a_key_for_each_element() {
+        let keys = index_keys_of(&["a", "b"], &doc! {"a": [1, 2, 1], "b": "x"}).expect("keys");
+        let x = || Bson::String("x".to_owned());
+        assert_eq!(keys, vec![vec![Bson::Int32(1), x()], vec![Bson::Int32(2), x()], vec![Bson::Int32(1), x()]]);
+        assert_eq!(
+            index_keys_of(&["a.b"], &doc! {"a": [{"b": 1}, {"c": 2}]}).expect("keys"),
+            vec![vec![Bson::Int32(1)], vec![Bson::Null]]
+        );
+        assert_eq!(index_keys_of(&["a"], &doc! {}).expect("keys"), vec![vec![Bson::Null]]);
+        assert_eq!(index_keys_of(&["a"], &doc! {"a": []}).expect("keys"), vec![vec![Bson::Undefined]]);
+    }
+
+    #[test]
+    fn an_index_refuses_parallel_arrays_by_their_names() {
+        let error = index_keys_of(&["a.b", "c"], &doc! {"a": {"b": [1]}, "c": [2]}).expect_err("parallel arrays");
+        assert_eq!(error, Error::server(171, "cannot index parallel arrays [c] [b]"));
     }
 }

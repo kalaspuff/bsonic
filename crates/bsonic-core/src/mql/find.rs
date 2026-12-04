@@ -49,6 +49,8 @@ pub struct Find {
     /// The filter is `_id` equality alone and nothing stops the server from reading the
     /// document by `_id` (`isIdHackEligibleQuery`).
     id_lookup: bool,
+    /// The server reads the documents through the index of `_id` (see [`reads_id_index`]).
+    id_index: bool,
     version: Version,
 }
 
@@ -76,7 +78,11 @@ impl Find {
         };
         let empty = Document::new();
         let filter_document = spec.filter.unwrap_or(Doc::Owned(&empty));
-        let filter = Filter::parse_checked(filter_document, options)?;
+        // A positional projection (`a.$`) reads the array position the filter matched, which a
+        // `$expr` does not give: the server refuses `$expr` in its filter.
+        let positional =
+            spec.projection.is_some_and(|projection| projection.iter().any(|(key, _)| key.ends_with(".$")));
+        let filter = Filter::parse_query(filter_document, options, !positional)?;
         let mut projection = match spec.projection {
             Some(projection) if !projection.is_empty() => Some(Projection::parse(projection, Policy::Find, options)?),
             _ => None,
@@ -94,6 +100,7 @@ impl Find {
             && spec.skip.unwrap_or(0) == 0
             && options.collator.is_simple()
             && is_simple_id_query(filter_document, options.version);
+        let id_index = natural.is_none() && options.collator.is_simple() && reads_id_index(filter_document);
         Ok(Find {
             filter,
             projection,
@@ -101,6 +108,7 @@ impl Find {
             skip: spec.skip.unwrap_or(0),
             limit: spec.limit.filter(|limit| *limit > 0),
             id_lookup,
+            id_index,
             version: options.version,
         })
     }
@@ -132,34 +140,60 @@ impl Find {
         self.id_lookup
     }
 
+    /// Whether the server reads the documents through the index of `_id` when it is the
+    /// collection's only index, in the order of `_id` rather than the collection's: the caller
+    /// passes the documents to [`Find::select`] in that order. Not with a `$natural` sort, which
+    /// scans the collection.
+    pub fn reads_id_index(&self) -> bool {
+        self.id_index
+    }
+
     /// Runs the find over a collection's documents, given in the collection's order. Returns
     /// the positions of the documents found, in the order the find returns them. `namespace`
     /// (`database.collection`) goes into the messages of errors.
     pub fn select(&self, documents: &[Doc<'_>], namespace: &str) -> Result<Vec<usize>> {
+        let version = self.version;
+        self.select_with(documents, &|error| executor_error(error, namespace, version))
+    }
+
+    /// Runs the query of another command over a collection's documents (an update's, a
+    /// `findAndModify`'s, a `count`'s): as [`Find::select`], with the errors of running it
+    /// (of `$expr`, of a sort) as `report` gives them.
+    pub fn select_with(&self, documents: &[Doc<'_>], report: &dyn Fn(Error) -> Error) -> Result<Vec<usize>> {
         let skip = usize::try_from(self.skip).unwrap_or(usize::MAX);
         let limit = self.limit.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        // The documents the find skips count towards its limit.
+        let keep = limit.map(|limit| limit.saturating_add(skip));
+        // Without a sort, the server stops reading once it has the documents it returns: the
+        // filter never runs on the others (nor fails on them, through `$expr`).
         let found: Vec<usize> = match &self.order {
-            Order::Natural { forward: false } => self.matching(documents, (0..documents.len()).rev())?,
-            Order::Natural { forward: true } => self.matching(documents, 0..documents.len())?,
-            Order::Sort(_) if self.id_lookup => self.matching(documents, 0..documents.len())?,
+            Order::Natural { forward: false } => self.matching(documents, (0..documents.len()).rev(), keep, report)?,
+            Order::Natural { forward: true } => self.matching(documents, 0..documents.len(), keep, report)?,
+            Order::Sort(_) if self.id_lookup => self.matching(documents, 0..documents.len(), keep, report)?,
             Order::Sort(sort) => {
-                let matched = self.matching(documents, 0..documents.len())?;
-                // The sort keeps the documents the find skips too.
-                let keep = limit.map(|limit| limit.saturating_add(skip));
-                let order = sort
-                    .order(&matched, keep, |index| documents[*index])
-                    .map_err(|error| executor_error(error, namespace, self.version))?;
+                let matched = self.matching(documents, 0..documents.len(), None, report)?;
+                let order = sort.order(&matched, keep, |index| documents[*index]).map_err(report)?;
                 order.into_iter().map(|position| matched[position]).collect()
             }
         };
         Ok(found.into_iter().skip(skip).take(limit.unwrap_or(usize::MAX)).collect())
     }
 
-    /// The positions of the documents the filter matches, in the order given.
-    fn matching(&self, documents: &[Doc<'_>], positions: impl Iterator<Item = usize>) -> Result<Vec<usize>> {
+    /// The positions of the documents the filter matches, in the order given, up to `keep` of
+    /// them; an error of `$expr` as `report` gives it.
+    fn matching(
+        &self,
+        documents: &[Doc<'_>],
+        positions: impl Iterator<Item = usize>,
+        keep: Option<usize>,
+        report: &dyn Fn(Error) -> Error,
+    ) -> Result<Vec<usize>> {
         let mut found = Vec::new();
         for position in positions {
-            if self.filter.matches(documents[position])? {
+            if keep.is_some_and(|keep| found.len() >= keep) {
+                break;
+            }
+            if self.filter.matches(documents[position]).map_err(report)? {
                 found.push(position);
             }
         }
@@ -218,6 +252,50 @@ pub(crate) fn is_simple_id_query(filter: Doc<'_>, version: Version) -> bool {
         }
     }
     has_id
+}
+
+/// Whether the server reads the documents a filter matches through the index of `_id`, in the
+/// order of `_id`, when that is the collection's only index: the filter has a predicate on `_id`
+/// that makes index bounds (`QueryPlannerIXSelect::compatible`), at its top level or in a top-level
+/// `$and`, and the query planner prefers any index scan to a collection scan.
+pub fn reads_id_index(filter: Doc<'_>) -> bool {
+    filter.iter().any(|(name, value)| match name {
+        "_id" => makes_bounds(value),
+        "$and" => match value {
+            Value::Array(clauses) => clauses.iter().any(|clause| match clause {
+                Value::Document(clause) => reads_id_index(clause),
+                _ => false,
+            }),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// Whether the predicate of a field makes index bounds: an equality (to anything but an object of
+/// operators), or an operator of comparison, membership, type, remainder or pattern.
+fn makes_bounds(predicate: Value<'_>) -> bool {
+    let Value::Document(operators) = predicate else { return true };
+    if operators.first().is_none_or(|(name, _)| !name.starts_with('$')) {
+        return true;
+    }
+    operators.iter().any(|(operator, argument)| match operator {
+        "$eq" | "$gt" | "$gte" | "$lt" | "$lte" | "$ne" | "$in" | "$regex" | "$type" | "$mod" | "$all" | "$exists" => {
+            true
+        }
+        "$nin" => match argument {
+            Value::Array(values) => !values.iter().any(|value| matches!(value, Value::Regex(..))),
+            _ => false,
+        },
+        "$not" => match argument {
+            Value::Document(inner) => {
+                inner.iter().all(|(name, _)| matches!(name, "$eq" | "$gt" | "$gte" | "$lt" | "$lte" | "$in"))
+                    && makes_bounds(argument)
+            }
+            _ => false,
+        },
+        _ => false,
+    })
 }
 
 /// The error the server gives when a find fails while it runs, around the cause.

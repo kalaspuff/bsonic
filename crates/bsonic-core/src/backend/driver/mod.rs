@@ -534,14 +534,7 @@ fn hint(hint: Option<&Hint>) -> Result<Option<DriverHint>> {
 }
 
 fn collation(raw: Option<&RawDocumentBuf>) -> Result<Option<Collation>> {
-    raw.map(|raw| {
-        bson::deserialize_from_document(document(raw)?).map_err(|error| {
-            Error::invalid_argument(format!(
-                "invalid collation (a document such as {{\"locale\": \"en\", \"strength\": 2}}): {error}"
-            ))
-        })
-    })
-    .transpose()
+    super::parse_collation(raw)
 }
 
 fn comment(options: &QueryOptions) -> Option<bson::Bson> {
@@ -858,6 +851,11 @@ fn page(
 impl Backend for DriverBackend {
     fn name(&self) -> &'static str {
         "mongodb"
+    }
+
+    fn retries_writes(&self) -> bool {
+        // With `retryWrites=false` the driver does not check a connection out for a retry.
+        self.deployment.get() != Deployment::Standalone
     }
 
     fn with_concerns(&self, concerns: &Concerns) -> Result<Option<Arc<dyn Backend>>> {

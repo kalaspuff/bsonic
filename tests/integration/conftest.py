@@ -1,4 +1,10 @@
-"""Fixtures of the integration tests: a client of the test deployment and a database per test."""
+"""Fixtures of the integration tests: a client of the test deployment and a database per test.
+
+The deployment is a MongoDB server, or bsonic's in-memory MongoDB with ``BSONIC_TEST_BACKEND=memory``
+(a store of its own for each test). Tests make clients of it with the ``connect`` fixture; those that
+need a server's connection string take ``mongodb_uri``, which skips them on the in-memory MongoDB,
+and those that need what it does not implement are marked ``server``.
+"""
 
 from __future__ import annotations
 
@@ -9,18 +15,48 @@ import re
 import sys
 import tempfile
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import bsonic
+from bsonic.testing import MemoryStore
+
+#: ``mongodb`` (a server) or ``memory`` (bsonic's in-memory MongoDB), from ``BSONIC_TEST_BACKEND``.
+BACKEND = os.environ.get("BSONIC_TEST_BACKEND", "mongodb")
+#: The release and the topology of the in-memory MongoDB.
+MEMORY_VERSION = os.environ.get("BSONIC_TEST_MEMORY_VERSION", "8.0")
+MEMORY_TOPOLOGY = os.environ.get("BSONIC_TEST_MEMORY_TOPOLOGY", "replica_set")
+
+#: Makes a client of the test deployment: ``bsonic.Client``'s keyword arguments.
+type Connect = Callable[..., bsonic.Client]
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Skips the tests marked ``server`` on the in-memory MongoDB."""
+    if BACKEND != "memory":
+        return
+    for item in items:
+        marker = item.get_closest_marker("server")
+        if marker is not None:
+            reason = marker.args[0] if marker.args else "needs a MongoDB server"
+            item.add_marker(pytest.mark.skip(reason=f"in-memory MongoDB: {reason}"))
+
+
+@pytest.fixture(scope="session")
+def backend() -> str:
+    """``mongodb`` or ``memory``: what the tests run on."""
+    return BACKEND
 
 
 @pytest.fixture(scope="session")
 def mongodb_uri() -> Iterator[str]:
-    """The connection string of the test deployment (see tests/conftest.py)."""
+    """The connection string of the test deployment (see tests/conftest.py). Skips the test on the
+    in-memory MongoDB."""
+    if BACKEND == "memory":
+        pytest.skip("needs a MongoDB server's connection string (the tests run on the in-memory MongoDB)")
     uri = os.environ.get("BSONIC_TEST_URI")
     if uri:
         yield uri
@@ -39,16 +75,39 @@ def mongodb_uri() -> Iterator[str]:
 
 
 @pytest.fixture(scope="session")
-def deployment_version(mongodb_uri: str) -> str | None:
-    """The version ``scripts/mongodb.py`` says the test deployment runs (``"8.0.38"``), or ``None``
-    for a deployment it did not start."""
+def deployment_version(request: pytest.FixtureRequest) -> str | None:
+    """The version ``scripts/mongodb.py`` says the test deployment runs (``"8.0.38"``; the in-memory
+    MongoDB's release, ``"8.0.0"``), or ``None`` for a deployment it did not start."""
+    if BACKEND == "memory":
+        return f"{MEMORY_VERSION}.0"
+    request.getfixturevalue("mongodb_uri")
     return os.environ.get("BSONIC_TEST_SERVER_VERSION") or None
 
 
 @pytest.fixture(scope="session")
-def topology(mongodb_uri: str) -> str:
+def topology(request: pytest.FixtureRequest) -> str:
     """``standalone``, ``replset`` or ``sharded``."""
+    if BACKEND == "memory":
+        return "standalone" if MEMORY_TOPOLOGY == "standalone" else "replset"
+    request.getfixturevalue("mongodb_uri")
     return os.environ.get("BSONIC_TEST_TOPOLOGY", "standalone")
+
+
+@pytest.fixture
+def memory_store() -> MemoryStore:
+    """The in-memory MongoDB of the test (``BSONIC_TEST_BACKEND=memory``)."""
+    return MemoryStore(server_version=MEMORY_VERSION, topology=MEMORY_TOPOLOGY)
+
+
+@pytest.fixture
+def connect(request: pytest.FixtureRequest) -> Connect:
+    """Makes a client of the test deployment with ``bsonic.Client``'s keyword arguments (the
+    caller closes it)."""
+    if BACKEND == "memory":
+        store: MemoryStore = request.getfixturevalue("memory_store")
+        return lambda **options: bsonic.Client(store=store, **options)
+    uri: str = request.getfixturevalue("mongodb_uri")
+    return lambda **options: bsonic.Client(uri, **options)
 
 
 def _name(request: pytest.FixtureRequest) -> str:
@@ -63,9 +122,9 @@ def app_name() -> str:
 
 
 @pytest.fixture
-async def client(mongodb_uri: str, app_name: str) -> AsyncIterator[bsonic.Client]:
+async def client(connect: Connect, app_name: str) -> AsyncIterator[bsonic.Client]:
     """A client of the test deployment, closed after the test."""
-    async with bsonic.Client(mongodb_uri, app_name=app_name) as client:
+    async with connect(app_name=app_name) as client:
         yield client
 
 
@@ -92,9 +151,9 @@ def with_database(uri: str, name: str) -> str:
 
 
 @pytest.fixture
-async def models(mongodb_uri: str, app_name: str, database: bsonic.Database) -> AsyncIterator[bsonic.Client]:
+async def models(connect: Connect, app_name: str, database: bsonic.Database) -> AsyncIterator[bsonic.Client]:
     """A client whose default database is the test's ``database``: the models' collections are there."""
-    async with bsonic.Client(mongodb_uri, app_name=app_name, default_database=database.name) as client:
+    async with connect(app_name=app_name, default_database=database.name) as client:
         yield client
 
 
@@ -103,10 +162,10 @@ class FailPoints:
 
     A fail point is a setting of the whole server, and a later one replaces an earlier one: tests
     that set one hold a lock across processes (xdist workers) for as long as it is set, and limit
-    it to their client's ``appName``.
+    it to their client's ``appName``. The in-memory MongoDB of a test is its own: no lock.
     """
 
-    def __init__(self, admin: bsonic.Client, app_name: str, lock_path: Path) -> None:
+    def __init__(self, admin: bsonic.Client, app_name: str, lock_path: Path | None) -> None:
         self._admin = admin
         self._app_name = app_name
         self._lock_path = lock_path
@@ -118,10 +177,7 @@ class FailPoints:
         ``data`` is the rest of ``failCommand``'s data: ``errorCode``, ``errorLabels``,
         ``closeConnection``, ``blockConnection`` with ``blockTimeMS``, ``writeConcernError``.
         """
-        import fcntl
-
-        with self._lock_path.open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        async with self._locked():
             try:
                 await self._configure(
                     {"times": times}, {"failCommands": list(commands), "appName": self._app_name, **data}
@@ -129,6 +185,19 @@ class FailPoints:
                 yield
             finally:
                 await self._configure("off", {})
+
+    @contextlib.asynccontextmanager
+    async def _locked(self) -> AsyncGenerator[None]:
+        if self._lock_path is None:
+            yield
+            return
+        import fcntl
+
+        with self._lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
     async def _configure(self, mode: str | Mapping[str, Any], data: Mapping[str, Any]) -> None:
@@ -136,11 +205,16 @@ class FailPoints:
 
 
 @pytest.fixture
-async def fail_points(mongodb_uri: str, app_name: str) -> AsyncIterator[FailPoints]:
+async def fail_points(connect: Connect, app_name: str, request: pytest.FixtureRequest) -> AsyncIterator[FailPoints]:
     """Fail points for the ``client`` fixture's commands (see :class:`FailPoints`)."""
+    if BACKEND == "memory":
+        async with connect(app_name="bsonic-tests-admin") as admin:
+            yield FailPoints(admin, app_name, None)
+        return
     if sys.platform == "win32":
         pytest.skip("the fail point lock needs fcntl")
+    mongodb_uri: str = request.getfixturevalue("mongodb_uri")
     digest = hashlib.sha256(mongodb_uri.encode()).hexdigest()[:16]
     lock_path = Path(tempfile.gettempdir()) / f"bsonic-fail-point-{digest}.lock"
-    async with bsonic.Client(mongodb_uri, app_name="bsonic-tests-admin") as admin:
+    async with connect(app_name="bsonic-tests-admin") as admin:
         yield FailPoints(admin, app_name, lock_path)

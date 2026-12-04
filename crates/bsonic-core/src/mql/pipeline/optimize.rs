@@ -39,7 +39,10 @@ fn optimize_each(stages: &mut Vec<Stage>) -> Result<()> {
     let mut kept = Vec::with_capacity(stages.len());
     for mut stage in stages.drain(..) {
         let keep = match &mut stage {
-            Stage::Match(stage) => !stage.is_empty(),
+            Stage::Match(stage) => {
+                stage.filter.optimize().map_err(|error| context(error, "Failed to optimize pipeline"))?;
+                !stage.is_empty()
+            }
             Stage::Skip(skip) => *skip != 0,
             Stage::Project(projection) | Stage::AddFields(projection) => {
                 projection.optimize().map_err(|error| context(error, "Failed to optimize pipeline"))?;

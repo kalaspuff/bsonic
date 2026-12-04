@@ -181,26 +181,40 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   written (`.result`) and a `.write_concern_error`. A write whose request lost its answer (or that
   the client's timeout cut short) fails with `WriteOutcomeUnknownError` and is not sent again
   ([Batches](docs/guides/repositories.md#batches), [ADR 0017](docs/adr/0017-batch-writes.md)).
-- An in-memory query engine in the Rust core (`bsonic_core::mql`), for the in-memory backend to
-  come: filters, update operators, replacements and upserts, the sorts, skips and limits of
-  finds, find projections with the aggregation expressions they compute, and aggregation
+- An in-memory query engine in the Rust core (`bsonic_core::mql`), on which the in-memory MongoDB
+  runs: filters (`$expr` included), update operators, replacements and upserts, the sorts, skips and
+  limits of finds, find projections with the aggregation expressions they compute, and aggregation
   pipelines (`$match`, `$sort`, `$skip`, `$limit`, `$project`, `$unset`, `$set`/`$addFields`,
-  `$replaceRoot`/`$replaceWith`, `$unwind`, `$group`, `$count` and `$lookup`), answering as
-  MongoDB 7.0 or 8.0 does (errors included, and 8.0's slot-based engine where 8.0 uses it) and
-  refusing what it does not implement. Differential tests hold it to real servers of both
-  releases ([docs/parity](docs/parity/README.md)).
+  `$replaceRoot`/`$replaceWith`, `$unwind`, `$group`, `$count` and `$lookup`), answering as MongoDB
+  7.0 or 8.0 does (errors included, and 8.0's slot-based engine where 8.0 uses it) and refusing what
+  it does not implement. Differential tests hold it to real servers of both releases
+  ([docs/parity](docs/parity/README.md)).
 - `scripts/benchmark.py` measures the client's CPU per call against PyMongo's async client, with
   dicts, dataclasses and pydantic models: reading 100,000 documents into models took 241 ms of
   CPU, against 365 ms for PyMongo's dicts and 1.05 s with pydantic's `model_validate()`
   ([Performance](docs/guides/performance.md)). Both crates forbid `unsafe` code, and a contained
   `unsafe` module for building instances was declined ([ADR 0018](docs/adr/0018-no-unsafe-code.md)).
+- An in-memory MongoDB for tests: `bsonic.testing.memory_client()` returns a client of a deployment
+  that runs in the process on the query engine and answers what bsonic sends as a MongoDB 7.0 or 8.0
+  replica set of one member (or a standalone server) answers it: documents, models, repositories and
+  batches (one `bulkWrite` command as 8.0), unique, partial, sparse, hashed and TTL indexes with the
+  server's duplicate key errors, cursors, sessions, transactions with snapshot isolation and write
+  conflicts, snapshot reads, retryable reads and writes, write concerns, and the `failCommand` fail
+  point. What it does not implement (change streams, collations in queries, pipeline-style updates,
+  ...) it refuses with `UnsupportedFeatureError`, a `NotImplementedError` that names the operator,
+  stage, option or command. `bsonic.testing.inject_fault()` makes commands fail, close their
+  connection, lose their answer after the write, report a write concern error or wait;
+  `purge_expired()` deletes what TTL indexes say expired; clients share a `MemoryStore`
+  (`Client(store=...)`); `capture_events()` collects a client's events. An insert takes about 66 µs,
+  against 315 µs on a local `mongod` ([Testing](docs/guides/testing.md), [ADR
+  0019](docs/adr/0019-in-memory-mongodb.md)).
 - Writes whose outcome is unknown: a write whose request was sent and got no answer (the connection
   failed, the client's `timeout` expired, a retry failed too) raises `WriteOutcomeUnknownError`, not
   retryable, with that failure as its `__cause__`, on every topology; it was a `NetworkError` or an
   `OperationTimeoutError`, which said a retry might succeed. A write cancelled (`task.cancel()`,
   `asyncio.timeout()`) after it may have been sent finishes in the background within the client's
   `timeout` and reports what it did as an `operation.cancelled` event; one not sent yet is never
-  sent. A model instance remembers such a write of it, and its next write reads the document to
+  sent. The in-memory MongoDB's lost answers and closed connections do the same. A model instance remembers such a write of it, and its next write reads the document to
   settle it: a create, save, update or delete that was applied is not sent again, and what a read
   cannot tell raises `WriteOutcomeUnknownError` again until `refresh()`
   ([Unknown outcomes](docs/guides/repositories.md#unknown-outcomes-and-cancelled-writes)).

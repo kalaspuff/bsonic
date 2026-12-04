@@ -155,6 +155,76 @@ pub fn strings() -> Vec<Document> {
     ]
 }
 
+/// `$expr` over a value of every type: the truth of what the expression gives.
+fn expr_on_values() -> Vec<(&'static str, Document)> {
+    vec![
+        ("truth-of-a-field-false-null-missing-undefined-and-zeros-are-false", doc! {"$expr": "$a"}),
+        ("truth-of-a-negation", doc! {"$expr": {"$not": ["$a"]}}),
+        ("compares-as-expressions-do-without-type-brackets", doc! {"$expr": {"$gt": ["$a", 1]}}),
+        ("equality-of-expressions-does-not-read-into-arrays", doc! {"$expr": {"$eq": ["$a", 1]}}),
+        ("a-constant-true-matches-every-document", doc! {"$expr": true}),
+        ("a-constant-zero-matches-none", doc! {"$expr": 0}),
+        ("an-array-is-true", doc! {"$expr": [0]}),
+        ("reads-the-whole-document-as-root", doc! {"$expr": {"$eq": [{"$type": "$$ROOT"}, "object"]}}),
+        ("now-is-a-date", doc! {"$expr": {"$lt": ["$$NOW", date(4_102_444_800_000)]}}),
+        ("with-conditions-on-paths", doc! {"a": {"$type": "number"}, "$expr": {"$gte": ["$a", 1]}}),
+    ]
+}
+
+/// Documents with arrays of each length, and fields that are not arrays.
+fn expr_documents() -> Vec<Document> {
+    vec![
+        doc! {"_id": 1, "a": [], "b": 1},
+        doc! {"_id": 2, "a": [1], "b": 2},
+        doc! {"_id": 3, "a": [1, 2], "b": 3},
+        doc! {"_id": 4, "a": [[1, 2, 3]], "b": 4},
+        doc! {"_id": 5, "a": "ab", "b": 5},
+        doc! {"_id": 6, "b": 6},
+        doc! {"_id": 7, "a": {"b": [1, 2]}, "b": 7},
+    ]
+}
+
+/// `$expr` over arrays: their sizes (as bsonic counts them), errors while it runs, and the order
+/// the server evaluates conditions in.
+fn expr_on_documents() -> Vec<(&'static str, Document)> {
+    let sized = |operator: &str, bound: i32| {
+        doc! {"$expr": {"$and": [{"$isArray": "$a"}, {operator: [{"$size": "$a"}, bound]}]}}
+    };
+    vec![
+        ("sizes-of-arrays-guarded-by-is-array-at-least", sized("$gte", 2)),
+        ("sizes-of-arrays-guarded-by-is-array-at-most", sized("$lte", 1)),
+        ("negated-size-guard-matches-what-is-not-an-array", doc! {"$nor": [sized("$gte", 1)]}),
+        ("compares-two-fields-of-a-document", doc! {"$expr": {"$gt": ["$b", {"$size": {"$ifNull": ["$a", []]}}]}}),
+        ("an-error-while-it-runs-fails-the-find", doc! {"$expr": {"$gt": [{"$size": "$a"}, 0]}}),
+        (
+            "runs-after-the-conditions-on-paths-whatever-their-order",
+            doc! {"$expr": {"$gt": [{"$size": "$a"}, 0]}, "a": {"$type": "array"}},
+        ),
+        (
+            "runs-after-a-condition-on-a-path-inside-and",
+            doc! {"$and": [{"$expr": {"$gt": [{"$size": "$a"}, 0]}}], "a": {"$type": "array"}},
+        ),
+        (
+            "an-or-runs-before-the-conditions-on-paths",
+            doc! {"b": 2, "$or": [{"$expr": {"$gt": [{"$size": "$a"}, 0]}}, {"c": 1}]},
+        ),
+        (
+            "or-stops-at-a-path-condition-that-matches",
+            doc! {"$or": [{"$expr": {"$gt": [{"$size": "$a"}, 0]}}, {"a": {"$type": "array"}}]},
+        ),
+        ("a-constant-error-fails-before-any-document", doc! {"$expr": {"$divide": [1, 0]}, "b": 99}),
+        (
+            "an-error-of-the-parser-comes-before-an-optimization-error",
+            doc! {"$expr": {"$divide": [1, 0]}, "b": {"$bad": 1}},
+        ),
+        ("an-undefined-variable", doc! {"$expr": {"$eq": ["$$x", 1]}}),
+        ("an-unknown-operator", doc! {"$expr": {"$nope": 1}}),
+        ("only-at-the-top-not-in-elem-match", doc! {"a": {"$elemMatch": {"$expr": true}}}),
+        ("not-an-operator-of-a-path", doc! {"a": {"$not": {"$expr": true}}}),
+        ("not-an-operator-of-a-path-alone", doc! {"a": {"$expr": true}}),
+    ]
+}
+
 pub fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
     cases.extend(cases_on(
@@ -752,12 +822,13 @@ pub fn cases() -> Vec<Case> {
             ("dbref-id-alone-is-an-operator", doc! {"r": {"$id": 1}}),
         ],
     ));
+    cases.extend(cases_on("expr", &mixed(), expr_on_values()));
+    cases.extend(cases_on("expr", &expr_documents(), expr_on_documents()));
     cases.extend(
         cases_on(
             "refused",
             &mixed(),
             vec![
-                ("expr", doc! {"$expr": {"$eq": ["$a", 1]}}),
                 ("where", doc! {"$where": "this.a == 1"}),
                 ("text", doc! {"$text": {"$search": "a"}}),
                 ("json-schema", doc! {"$jsonSchema": {}}),

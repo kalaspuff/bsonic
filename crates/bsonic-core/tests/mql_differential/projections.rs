@@ -37,6 +37,18 @@ pub fn cases() -> Vec<Case> {
     cases.extend(long_paths());
     cases.extend(slices());
     cases.extend(elem_matches());
+    cases.push(
+        find("projection/expr/not-in-an-elem-match-projection", &[doc! {"_id": 1, "a": [1, 2]}], doc! {})
+            .projection(doc! {"a": {"$elemMatch": {"$expr": true}}}),
+    );
+    cases.push(
+        find(
+            "projection/expr/a-filter-with-expr-and-a-positional-projection",
+            &[doc! {"_id": 1, "a": [1, 5, 9], "b": 2}, doc! {"_id": 2, "a": [4], "b": 1}],
+            doc! {"a": {"$gt": 3}, "$expr": {"$gt": [{"$size": "$a"}, "$b"]}},
+        )
+        .projection(doc! {"a.$": 1}),
+    );
     cases
 }
 

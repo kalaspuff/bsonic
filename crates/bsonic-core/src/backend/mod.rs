@@ -15,6 +15,7 @@
 
 pub mod bulk;
 pub mod driver;
+pub mod memory;
 
 use std::any::Any;
 use std::fmt;
@@ -285,6 +286,22 @@ pub struct IndexSpec {
     pub hidden: Option<bool>,
     /// The collation of the index.
     pub collation: Option<RawDocumentBuf>,
+}
+
+/// The collation `raw` describes, as the driver sends it, or `InvalidArgument` when it is not one
+/// (no `locale`, a value of the wrong type or out of range). Unknown fields are left out, as the
+/// driver leaves them out.
+pub(crate) fn parse_collation(raw: Option<&RawDocumentBuf>) -> Result<Option<mongodb::options::Collation>> {
+    raw.map(|raw| {
+        let document = bson::Document::try_from(raw.as_ref())
+            .map_err(|error| Error::invalid_argument(format!("invalid BSON document: {error}")))?;
+        bson::deserialize_from_document(document).map_err(|error| {
+            Error::invalid_argument(format!(
+                "invalid collation (a document such as {{\"locale\": \"en\", \"strength\": 2}}): {error}"
+            ))
+        })
+    })
+    .transpose()
 }
 
 /// The outcome of an update or a replacement.
@@ -625,6 +642,16 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
     fn with_concerns(&self, concerns: &Concerns) -> Result<Option<Arc<dyn Backend>>> {
         let _ = concerns;
         Ok(None)
+    }
+
+    /// Whether a write may be sent again after a retryable error (a retryable write, which a
+    /// standalone server does not support). The client counts no more attempts than commands
+    /// for a write of a backend that says no, whatever connections it checked out
+    /// ([`metrics::sending`](crate::metrics::sending)): the driver checks one out for a retry
+    /// before it finds that it cannot send one. The default says yes, right for a backend that
+    /// counts only the attempts it sends.
+    fn retries_writes(&self) -> bool {
+        true
     }
 
     /// The version of the deployment's servers: of the primary (or, during an election, of
