@@ -1,0 +1,833 @@
+//! BSON to Python and back, in Rust.
+//!
+//! Encoding writes a document straight into one buffer (lengths are patched once a document or
+//! array is complete). Decoding reads the server's reply in place and builds Python objects; the
+//! keys of a batch are created once and shared by its documents, which also saves Python from
+//! hashing them again.
+//!
+//! The rest of the binding converts through this module's interface only: [`encode`],
+//! [`decode_document`], [`decode_value`], and batches with [`BatchDecoder`] (in steps) or
+//! [`decode_batch`] (at once), which [`locate`] prepares. How documents become Python objects
+//! can change behind it (model instances built through a per-class plan, say) without touching
+//! the client or the asyncio bridge.
+//!
+//! | BSON | Python |
+//! | --- | --- |
+//! | double | `float` |
+//! | string, symbol | `str` |
+//! | document | `dict` (any mapping when encoding) |
+//! | array | `list` (`list` or `tuple` when encoding) |
+//! | binary (subtype 0) | `bytes` (`bytes`, `bytearray` or `memoryview` when encoding) |
+//! | binary (subtype 4) | `uuid.UUID` |
+//! | binary (other subtypes) | `bsonic.Binary` |
+//! | ObjectId | `bsonic.ObjectId` |
+//! | boolean | `bool` |
+//! | UTC datetime | `datetime.datetime` with `tzinfo=UTC` (aware datetimes only when encoding) |
+//! | null, undefined | `None` |
+//! | regular expression | `bsonic.Regex` (and `re.Pattern` when encoding) |
+//! | JavaScript code (with scope) | `bsonic.Code` |
+//! | 32-bit integer | `int` |
+//! | 64-bit integer | `int` (`bsonic.Int64` to store a small one as 64-bit) |
+//! | timestamp | `bsonic.Timestamp` |
+//! | decimal128 | `decimal.Decimal` |
+//! | min key, max key | `bsonic.MinKey()`, `bsonic.MaxKey()` |
+
+use std::collections::HashMap;
+use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::str::FromStr;
+use std::time::Instant;
+
+use bsonic_core::Batch;
+use bsonic_core::bson::spec::BinarySubtype;
+use bsonic_core::bson::{Decimal128, RawArray, RawBsonRef, RawDocument, RawDocumentBuf};
+use pyo3::intern;
+use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMemoryView, PySet, PyString, PyTuple,
+    PyType,
+};
+
+use crate::errors::{InvalidDocumentError, InvalidResponseError};
+use crate::types::PyObjectId;
+
+/// How deep documents and arrays may nest (MongoDB's own limit is 100 levels).
+const MAX_DEPTH: usize = 100;
+
+/// Python types the codec recognizes and creates, imported once.
+struct Types {
+    datetime: Py<PyType>,
+    date: Py<PyType>,
+    utc: Py<PyAny>,
+    epoch: Py<PyAny>,
+    decimal: Py<PyType>,
+    uuid: Py<PyType>,
+    pattern: Py<PyType>,
+    mapping: Py<PyType>,
+    int64: Py<PyType>,
+    binary: Py<PyType>,
+    timestamp: Py<PyType>,
+    regex: Py<PyType>,
+    code: Py<PyType>,
+    min_key: Py<PyType>,
+    max_key: Py<PyType>,
+}
+
+static TYPES: PyOnceLock<Types> = PyOnceLock::new();
+
+fn types(py: Python<'_>) -> PyResult<&'static Types> {
+    TYPES.get_or_try_init(py, || {
+        let datetime = py.import("datetime")?;
+        let utc = datetime.getattr("timezone")?.getattr("utc")?;
+        let datetime_type = datetime.getattr("datetime")?.cast_into::<PyType>()?;
+        let epoch = datetime_type.call1((1970, 1, 1, 0, 0, 0, 0, &utc))?;
+        let bson_types = py.import("bsonic.types")?;
+        let class =
+            |name: &str| -> PyResult<Py<PyType>> { Ok(bson_types.getattr(name)?.cast_into::<PyType>()?.unbind()) };
+        Ok::<_, PyErr>(Types {
+            datetime: datetime_type.unbind(),
+            date: datetime.getattr("date")?.cast_into::<PyType>()?.unbind(),
+            utc: utc.unbind(),
+            epoch: epoch.unbind(),
+            decimal: py.import("decimal")?.getattr("Decimal")?.cast_into::<PyType>()?.unbind(),
+            uuid: py.import("uuid")?.getattr("UUID")?.cast_into::<PyType>()?.unbind(),
+            pattern: py.import("re")?.getattr("Pattern")?.cast_into::<PyType>()?.unbind(),
+            mapping: py.import("collections.abc")?.getattr("Mapping")?.cast_into::<PyType>()?.unbind(),
+            int64: class("Int64")?,
+            binary: class("Binary")?,
+            timestamp: class("Timestamp")?,
+            regex: class("Regex")?,
+            code: class("Code")?,
+            min_key: class("MinKey")?,
+            max_key: class("MaxKey")?,
+        })
+    })
+}
+
+fn type_name(value: &Bound<'_, PyAny>) -> String {
+    value.get_type().name().map_or_else(|_| "?".to_owned(), |name| name.to_string())
+}
+
+// ---- encoding -------------------------------------------------------------------------------
+
+/// Where a value is in the document being encoded, for messages (`address.zip`, `tags[2]`).
+enum Segment {
+    Key(String),
+    Index(usize),
+}
+
+/// Why a value cannot be encoded, and where it is.
+struct EncodeError {
+    message: String,
+    cause: Option<PyErr>,
+    /// Innermost first.
+    path: Vec<Segment>,
+}
+
+type Encoded<T = ()> = Result<T, Box<EncodeError>>;
+
+fn refuse(message: impl Into<String>) -> Box<EncodeError> {
+    Box::new(EncodeError { message: message.into(), cause: None, path: Vec::new() })
+}
+
+fn python(error: PyErr) -> Box<EncodeError> {
+    Box::new(EncodeError { message: String::new(), cause: Some(error), path: Vec::new() })
+}
+
+trait At<T> {
+    fn at(self, segment: impl FnOnce() -> Segment) -> Encoded<T>;
+}
+
+impl<T> At<T> for Encoded<T> {
+    fn at(self, segment: impl FnOnce() -> Segment) -> Encoded<T> {
+        self.map_err(|mut error| {
+            error.path.push(segment());
+            error
+        })
+    }
+}
+
+impl EncodeError {
+    fn into_py(self, py: Python<'_>, what: &str) -> PyErr {
+        let mut location = String::from(what);
+        for segment in self.path.iter().rev() {
+            match segment {
+                Segment::Key(key) => {
+                    location.push('.');
+                    location.push_str(key);
+                }
+                Segment::Index(index) => location.push_str(&format!("[{index}]")),
+            }
+        }
+        match self.cause {
+            // Errors of bsonic's own checks (a nested ObjectId(...) call, ...) keep their class.
+            Some(cause) if cause.is_instance_of::<InvalidDocumentError>(py) => cause,
+            Some(cause) => {
+                let error = InvalidDocumentError::new_err(format!("{location}: {}", cause.value(py)));
+                error.set_cause(py, Some(cause));
+                error
+            }
+            None => InvalidDocumentError::new_err(format!("{location}: {}", self.message)),
+        }
+    }
+}
+
+struct Encoder<'py> {
+    py: Python<'py>,
+    types: &'static Types,
+    buffer: Vec<u8>,
+}
+
+/// Encodes `value` (a mapping) as a BSON document; `what` names it in messages (`"filter"`).
+/// With `add_id`, a document without `_id` gets a new ObjectId first.
+pub fn encode(value: &Bound<'_, PyAny>, what: &str, add_id: bool) -> PyResult<RawDocumentBuf> {
+    let py = value.py();
+    let mut encoder = Encoder { py, types: types(py)?, buffer: Vec::with_capacity(256) };
+    encoder.document(value, 1, add_id).map_err(|error| error.into_py(py, what))?;
+    RawDocumentBuf::from_bytes(encoder.buffer)
+        .map_err(|error| InvalidDocumentError::new_err(format!("{what}: invalid BSON: {error}")))
+}
+
+impl<'py> Encoder<'py> {
+    fn document(&mut self, value: &Bound<'py, PyAny>, depth: usize, add_id: bool) -> Encoded {
+        if depth > MAX_DEPTH {
+            return Err(refuse(format!("documents and arrays nest more than {MAX_DEPTH} levels deep")));
+        }
+        let start = self.buffer.len();
+        self.buffer.extend_from_slice(&[0; 4]);
+        if let Ok(dict) = value.cast::<PyDict>() {
+            if add_id && !dict.contains(intern!(self.py, "_id")).map_err(python)? {
+                self.new_id();
+            }
+            for (key, item) in dict.iter() {
+                self.element(&key, &item, depth)?;
+            }
+        } else if value.is_instance(self.types.mapping.bind(self.py)).map_err(python)? {
+            if add_id && !value.contains(intern!(self.py, "_id")).map_err(python)? {
+                self.new_id();
+            }
+            let items = value.call_method0(intern!(self.py, "items")).map_err(python)?;
+            for pair in items.try_iter().map_err(python)? {
+                let (key, item): (Bound<'py, PyAny>, Bound<'py, PyAny>) =
+                    pair.and_then(|pair| pair.extract()).map_err(python)?;
+                self.element(&key, &item, depth)?;
+            }
+        } else {
+            return Err(refuse(format!("must be a dict (or another mapping), got {}", type_name(value))));
+        }
+        self.buffer.push(0);
+        self.patch_length(start)
+    }
+
+    fn patch_length(&mut self, start: usize) -> Encoded {
+        let length = i32::try_from(self.buffer.len() - start)
+            .map_err(|_| refuse("the document is larger than BSON allows (2 GiB)"))?;
+        self.buffer[start..start + 4].copy_from_slice(&length.to_le_bytes());
+        Ok(())
+    }
+
+    fn new_id(&mut self) {
+        self.buffer.push(0x07);
+        self.buffer.extend_from_slice(b"_id\0");
+        self.buffer.extend_from_slice(&bsonic_core::oid::generate());
+    }
+
+    fn element(&mut self, key: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>, depth: usize) -> Encoded {
+        let Ok(key) = key.cast::<PyString>() else {
+            return Err(refuse(format!(
+                "document keys must be str, got {} {}",
+                type_name(key),
+                key.repr().map_or_else(|_| String::new(), |repr| repr.to_string())
+            )));
+        };
+        let key = key.to_str().map_err(python)?;
+        if key.as_bytes().contains(&0) {
+            return Err(refuse(format!("keys must not contain NUL characters, got {key:?}")));
+        }
+        let tag_at = self.buffer.len();
+        self.buffer.push(0);
+        self.buffer.extend_from_slice(key.as_bytes());
+        self.buffer.push(0);
+        let tag = self.value(value, depth).at(|| Segment::Key(key.to_owned()))?;
+        self.buffer[tag_at] = tag;
+        Ok(())
+    }
+
+    fn array<'a>(&mut self, items: impl Iterator<Item = Bound<'py, PyAny>>, depth: usize) -> Encoded {
+        if depth > MAX_DEPTH {
+            return Err(refuse(format!("documents and arrays nest more than {MAX_DEPTH} levels deep")));
+        }
+        let start = self.buffer.len();
+        self.buffer.extend_from_slice(&[0; 4]);
+        for (index, item) in items.enumerate() {
+            let tag_at = self.buffer.len();
+            self.buffer.push(0);
+            write_index(&mut self.buffer, index);
+            self.buffer.push(0);
+            let tag = self.value(&item, depth).at(|| Segment::Index(index))?;
+            self.buffer[tag_at] = tag;
+        }
+        self.buffer.push(0);
+        self.patch_length(start)
+    }
+
+    fn string(&mut self, value: &Bound<'py, PyString>) -> Encoded {
+        let text = value.to_str().map_err(python)?;
+        self.cstring_or_string(text);
+        Ok(())
+    }
+
+    /// A BSON string: its length (with the terminating NUL), its UTF-8 bytes and a NUL.
+    fn cstring_or_string(&mut self, text: &str) {
+        let length = text.len() as i32 + 1;
+        self.buffer.extend_from_slice(&length.to_le_bytes());
+        self.buffer.extend_from_slice(text.as_bytes());
+        self.buffer.push(0);
+    }
+
+    fn cstring(&mut self, text: &str, what: &str) -> Encoded {
+        if text.as_bytes().contains(&0) {
+            return Err(refuse(format!("{what} must not contain NUL characters")));
+        }
+        self.buffer.extend_from_slice(text.as_bytes());
+        self.buffer.push(0);
+        Ok(())
+    }
+
+    fn int(&mut self, value: &Bound<'py, PyAny>) -> Encoded<u8> {
+        match value.extract::<i64>() {
+            Ok(number) => Ok(match i32::try_from(number) {
+                Ok(small) => {
+                    self.buffer.extend_from_slice(&small.to_le_bytes());
+                    0x10
+                }
+                Err(_) => {
+                    self.buffer.extend_from_slice(&number.to_le_bytes());
+                    0x12
+                }
+            }),
+            Err(_) => Err(refuse(
+                "integers must fit in 64 bits (-2**63 to 2**63 - 1); store larger ones as decimal.Decimal or str",
+            )),
+        }
+    }
+
+    fn binary(&mut self, data: &[u8], subtype: u8) -> Encoded<u8> {
+        if subtype == 2 {
+            // The old binary subtype repeats the length inside the data.
+            let length = i32::try_from(data.len() + 4).map_err(|_| refuse("binary data is too large"))?;
+            self.buffer.extend_from_slice(&length.to_le_bytes());
+            self.buffer.push(subtype);
+            self.buffer.extend_from_slice(&(length - 4).to_le_bytes());
+        } else {
+            let length = i32::try_from(data.len()).map_err(|_| refuse("binary data is too large"))?;
+            self.buffer.extend_from_slice(&length.to_le_bytes());
+            self.buffer.push(subtype);
+        }
+        self.buffer.extend_from_slice(data);
+        Ok(0x05)
+    }
+
+    fn datetime(&mut self, value: &Bound<'py, PyAny>) -> Encoded<u8> {
+        let py = self.py;
+        if value.getattr(intern!(py, "tzinfo")).map_err(python)?.is_none() {
+            return Err(refuse(
+                "datetimes must be aware (have a time zone), such as datetime.now(UTC): BSON stores UTC, \
+                 and a naive datetime does not say which time it is",
+            ));
+        }
+        let delta = value
+            .sub(self.types.epoch.bind(py))
+            .map_err(|_| refuse("the datetime's time zone has no UTC offset: give it one (datetime.now(UTC))"))?;
+        let part = |name: &Bound<'py, PyString>| -> Encoded<i64> {
+            delta.getattr(name).and_then(|part| part.extract::<i64>()).map_err(python)
+        };
+        let days = part(intern!(py, "days"))?;
+        let seconds = part(intern!(py, "seconds"))?;
+        let microseconds = part(intern!(py, "microseconds"))?;
+        let millis = days * 86_400_000 + seconds * 1000 + microseconds / 1000;
+        self.buffer.extend_from_slice(&millis.to_le_bytes());
+        Ok(0x09)
+    }
+
+    fn decimal(&mut self, value: &Bound<'py, PyAny>) -> Encoded<u8> {
+        let text = value.str().map_err(python)?;
+        let text = text.to_str().map_err(python)?;
+        let decimal = Decimal128::from_str(text).map_err(|_| {
+            refuse(format!(
+                "{text} cannot be stored exactly as a BSON decimal128 (34 significant digits, exponents -6176 to 6111)"
+            ))
+        })?;
+        self.buffer.extend_from_slice(&decimal.bytes());
+        Ok(0x13)
+    }
+
+    fn regex(&mut self, pattern: &str, flags: &str) -> Encoded<u8> {
+        if let Some(flag) = flags.chars().find(|flag| !"ilmsux".contains(*flag)) {
+            return Err(refuse(format!("regular expression flags may be i, l, m, s, u and x, got {flag:?}")));
+        }
+        let mut sorted: Vec<char> = flags.chars().collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        self.cstring(pattern, "regular expression patterns")?;
+        self.cstring(&sorted.into_iter().collect::<String>(), "regular expression flags")?;
+        Ok(0x0B)
+    }
+
+    fn value(&mut self, value: &Bound<'py, PyAny>, depth: usize) -> Encoded<u8> {
+        // The common types first, by exact type.
+        if let Ok(string) = value.cast_exact::<PyString>() {
+            self.string(string)?;
+            return Ok(0x02);
+        }
+        if value.is_none() {
+            return Ok(0x0A);
+        }
+        if let Ok(flag) = value.cast_exact::<PyBool>() {
+            self.buffer.push(u8::from(flag.is_true()));
+            return Ok(0x08);
+        }
+        if value.is_exact_instance_of::<PyInt>() {
+            return self.int(value);
+        }
+        if let Ok(float) = value.cast_exact::<PyFloat>() {
+            self.buffer.extend_from_slice(&float.value().to_le_bytes());
+            return Ok(0x01);
+        }
+        if value.is_exact_instance_of::<PyDict>() {
+            self.document(value, depth + 1, false)?;
+            return Ok(0x03);
+        }
+        if let Ok(list) = value.cast_exact::<PyList>() {
+            self.array(list.iter(), depth + 1)?;
+            return Ok(0x04);
+        }
+        if let Ok(id) = value.cast_exact::<PyObjectId>() {
+            self.buffer.extend_from_slice(&id.get().bytes);
+            return Ok(0x07);
+        }
+        if value.get_type().is(self.types.datetime.bind(self.py)) {
+            return self.datetime(value);
+        }
+        self.other(value, depth)
+    }
+
+    /// Subclasses of the common types, and the rare ones.
+    fn other(&mut self, value: &Bound<'py, PyAny>, depth: usize) -> Encoded<u8> {
+        let py = self.py;
+        let types = self.types;
+        let is = |class: &Py<PyType>| value.is_instance(class.bind(py)).map_err(python);
+        if is(&types.int64)? {
+            let number =
+                value.extract::<i64>().map_err(|_| refuse("Int64 values must fit in 64 bits (-2**63 to 2**63 - 1)"))?;
+            self.buffer.extend_from_slice(&number.to_le_bytes());
+            return Ok(0x12);
+        }
+        if value.is_instance_of::<PyBool>() {
+            self.buffer.push(u8::from(value.is_truthy().map_err(python)?));
+            return Ok(0x08);
+        }
+        if value.is_instance_of::<PyInt>() {
+            return self.int(value);
+        }
+        if let Ok(string) = value.cast::<PyString>() {
+            self.string(string)?;
+            return Ok(0x02);
+        }
+        if let Ok(float) = value.cast::<PyFloat>() {
+            self.buffer.extend_from_slice(&float.value().to_le_bytes());
+            return Ok(0x01);
+        }
+        if value.is_instance_of::<PyDict>() {
+            self.document(value, depth + 1, false)?;
+            return Ok(0x03);
+        }
+        if let Ok(list) = value.cast::<PyList>() {
+            self.array(list.iter(), depth + 1)?;
+            return Ok(0x04);
+        }
+        if let Ok(tuple) = value.cast::<PyTuple>() {
+            self.array(tuple.iter(), depth + 1)?;
+            return Ok(0x04);
+        }
+        if let Ok(bytes) = value.cast::<PyBytes>() {
+            return self.binary(bytes.as_bytes(), 0);
+        }
+        if let Ok(bytes) = value.cast::<PyByteArray>() {
+            return self.binary(&bytes.to_vec(), 0);
+        }
+        if value.is_instance_of::<PyMemoryView>() {
+            let bytes = value.call_method0(intern!(py, "tobytes")).map_err(python)?;
+            let bytes = bytes.cast::<PyBytes>().map_err(|error| python(error.into()))?;
+            return self.binary(bytes.as_bytes(), 0);
+        }
+        if is(&types.datetime)? {
+            return self.datetime(value);
+        }
+        if is(&types.date)? {
+            return Err(refuse(
+                "BSON has no date type: store a datetime (datetime.combine(day, time(), UTC)) or an ISO date string",
+            ));
+        }
+        if is(&types.decimal)? {
+            return self.decimal(value);
+        }
+        if is(&types.uuid)? {
+            let bytes = value.getattr(intern!(py, "bytes")).map_err(python)?;
+            let bytes = bytes.cast::<PyBytes>().map_err(|error| python(error.into()))?;
+            return self.binary(bytes.as_bytes(), 4);
+        }
+        if is(&types.binary)? {
+            let data = value.getattr(intern!(py, "data")).map_err(python)?;
+            let data = data.cast::<PyBytes>().map_err(|_| refuse("Binary.data must be bytes"))?;
+            let subtype = value
+                .getattr(intern!(py, "subtype"))
+                .and_then(|subtype| subtype.extract::<u8>())
+                .map_err(|_| refuse("Binary.subtype must be an int from 0 to 255"))?;
+            return self.binary(data.as_bytes(), subtype);
+        }
+        if is(&types.timestamp)? {
+            let part = |name: &Bound<'py, PyString>| {
+                value
+                    .getattr(name)
+                    .and_then(|part| part.extract::<u32>())
+                    .map_err(|_| refuse("Timestamp.time and Timestamp.increment must be ints from 0 to 2**32 - 1"))
+            };
+            let time = part(intern!(py, "time"))?;
+            let increment = part(intern!(py, "increment"))?;
+            self.buffer.extend_from_slice(&increment.to_le_bytes());
+            self.buffer.extend_from_slice(&time.to_le_bytes());
+            return Ok(0x11);
+        }
+        if is(&types.regex)? {
+            let pattern: String =
+                value.getattr(intern!(py, "pattern")).and_then(|part| part.extract()).map_err(python)?;
+            let flags: String = value.getattr(intern!(py, "flags")).and_then(|part| part.extract()).map_err(python)?;
+            return self.regex(&pattern, &flags);
+        }
+        if is(&types.pattern)? {
+            let pattern = value.getattr(intern!(py, "pattern")).map_err(python)?;
+            let Ok(pattern) = pattern.extract::<String>() else {
+                return Err(refuse("regular expressions of bytes cannot be stored: use a str pattern"));
+            };
+            let flags: i64 = value.getattr(intern!(py, "flags")).and_then(|flags| flags.extract()).map_err(python)?;
+            let mut options = String::new();
+            for (flag, option) in [(2, 'i'), (8, 'm'), (16, 's'), (64, 'x')] {
+                if flags & flag != 0 {
+                    options.push(option);
+                }
+            }
+            return self.regex(&pattern, &options);
+        }
+        if is(&types.code)? {
+            let code: String = value.getattr(intern!(py, "code")).and_then(|part| part.extract()).map_err(python)?;
+            let scope = value.getattr(intern!(py, "scope")).map_err(python)?;
+            if scope.is_none() {
+                self.cstring_or_string(&code);
+                return Ok(0x0D);
+            }
+            let start = self.buffer.len();
+            self.buffer.extend_from_slice(&[0; 4]);
+            self.cstring_or_string(&code);
+            self.document(&scope, depth + 1, false).at(|| Segment::Key("scope".to_owned()))?;
+            self.patch_length(start)?;
+            return Ok(0x0F);
+        }
+        if is(&types.min_key)? {
+            return Ok(0xFF);
+        }
+        if is(&types.max_key)? {
+            return Ok(0x7F);
+        }
+        if is(&types.mapping)? {
+            self.document(value, depth + 1, false)?;
+            return Ok(0x03);
+        }
+        if value.is_instance_of::<PySet>() || value.is_instance_of::<PyFrozenSet>() {
+            return Err(refuse("BSON has no set type: store a list (sorted(values))"));
+        }
+        Err(refuse(format!(
+            "cannot store a value of type {} as BSON; use str, int, float, bool, None, dict, list, tuple, bytes, \
+             datetime (aware), Decimal, UUID, ObjectId or the types of bsonic.types",
+            type_name(value)
+        )))
+    }
+}
+
+/// Writes the decimal digits of an array index (the keys of BSON arrays).
+fn write_index(buffer: &mut Vec<u8>, index: usize) {
+    if index < 10 {
+        buffer.push(b'0' + index as u8);
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut position = digits.len();
+    let mut rest = index;
+    while rest > 0 {
+        position -= 1;
+        digits[position] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    buffer.extend_from_slice(&digits[position..]);
+}
+
+// ---- decoding -------------------------------------------------------------------------------
+
+/// FNV-1a: a fast hash for the short keys of [`Decoder`]'s cache.
+struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
+/// Key strings created so far.
+type Keys = HashMap<Box<str>, Py<PyString>, BuildHasherDefault<Fnv>>;
+
+/// The most keys a decoder keeps (documents with ever new keys do not grow it without bound).
+const MAX_CACHED_KEYS: usize = 4096;
+
+fn invalid(error: impl fmt::Display) -> PyErr {
+    InvalidResponseError::new_err(format!("invalid BSON from the server: {error}"))
+}
+
+/// Converts BSON values to Python objects, sharing the key strings between documents.
+struct Decoder<'py, 'k> {
+    py: Python<'py>,
+    types: &'static Types,
+    /// The key strings of a batch, shared by its documents (`None` for a single document, whose
+    /// keys are rarely repeated: caching them would cost more than it saves).
+    keys: Option<&'k mut Keys>,
+}
+
+/// Decodes one document.
+pub fn decode_document<'py>(py: Python<'py>, document: &RawDocument) -> PyResult<Bound<'py, PyDict>> {
+    Decoder { py, types: types(py)?, keys: None }.document(document, 1)
+}
+
+/// Decodes one value.
+pub fn decode_value<'py>(py: Python<'py>, value: RawBsonRef<'_>) -> PyResult<Bound<'py, PyAny>> {
+    Decoder { py, types: types(py)?, keys: None }.value(value, 1)
+}
+
+impl<'py> Decoder<'py, '_> {
+    fn key(&mut self, key: &str) -> Bound<'py, PyString> {
+        let Some(keys) = self.keys.as_deref_mut() else {
+            return PyString::new(self.py, key);
+        };
+        if let Some(cached) = keys.get(key) {
+            return cached.bind(self.py).clone();
+        }
+        let created = PyString::new(self.py, key);
+        if keys.len() < MAX_CACHED_KEYS {
+            keys.insert(key.into(), created.clone().unbind());
+        }
+        created
+    }
+
+    fn document(&mut self, document: &RawDocument, depth: usize) -> PyResult<Bound<'py, PyDict>> {
+        if depth > MAX_DEPTH * 2 {
+            return Err(invalid("documents nest too deep"));
+        }
+        let dict = PyDict::new(self.py);
+        for element in document {
+            let (key, value) = element.map_err(invalid)?;
+            let key = self.key(key.as_str());
+            dict.set_item(key, self.value(value, depth)?)?;
+        }
+        Ok(dict)
+    }
+
+    fn array(&mut self, array: &RawArray, depth: usize) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(self.py);
+        for element in array {
+            list.append(self.value(element.map_err(invalid)?, depth)?)?;
+        }
+        Ok(list)
+    }
+
+    fn value(&mut self, value: RawBsonRef<'_>, depth: usize) -> PyResult<Bound<'py, PyAny>> {
+        let py = self.py;
+        let types = self.types;
+        Ok(match value {
+            RawBsonRef::String(text) | RawBsonRef::Symbol(text) => PyString::new(py, text).into_any(),
+            RawBsonRef::Int32(number) => number.into_pyobject(py)?.into_any(),
+            RawBsonRef::Int64(number) => number.into_pyobject(py)?.into_any(),
+            RawBsonRef::Double(number) => PyFloat::new(py, number).into_any(),
+            RawBsonRef::Boolean(flag) => PyBool::new(py, flag).to_owned().into_any(),
+            RawBsonRef::Null | RawBsonRef::Undefined => py.None().into_bound(py),
+            RawBsonRef::Document(document) => self.document(document, depth + 1)?.into_any(),
+            RawBsonRef::Array(array) => self.array(array, depth + 1)?.into_any(),
+            RawBsonRef::ObjectId(id) => Bound::new(py, PyObjectId { bytes: id.bytes() })?.into_any(),
+            RawBsonRef::DateTime(datetime) => datetime_to_py(py, datetime.timestamp_millis())?,
+            RawBsonRef::Binary(binary) => match binary.subtype {
+                BinarySubtype::Generic => PyBytes::new(py, binary.bytes).into_any(),
+                BinarySubtype::Uuid if binary.bytes.len() == 16 => {
+                    let arguments = PyDict::new(py);
+                    arguments.set_item(intern!(py, "bytes"), PyBytes::new(py, binary.bytes))?;
+                    types.uuid.bind(py).call((), Some(&arguments))?
+                }
+                subtype => types.binary.bind(py).call1((PyBytes::new(py, binary.bytes), u8::from(subtype)))?,
+            },
+            RawBsonRef::Decimal128(decimal) => types.decimal.bind(py).call1((decimal.to_string(),))?,
+            RawBsonRef::RegularExpression(regex) => {
+                types.regex.bind(py).call1((regex.pattern.as_str(), regex.options.as_str()))?
+            }
+            RawBsonRef::Timestamp(timestamp) => {
+                types.timestamp.bind(py).call1((timestamp.time, timestamp.increment))?
+            }
+            RawBsonRef::JavaScriptCode(code) => types.code.bind(py).call1((code,))?,
+            RawBsonRef::JavaScriptCodeWithScope(code) => {
+                let scope = self.document(code.scope, depth + 1)?;
+                types.code.bind(py).call1((code.code, scope))?
+            }
+            RawBsonRef::MinKey => types.min_key.bind(py).call0()?,
+            RawBsonRef::MaxKey => types.max_key.bind(py).call0()?,
+            RawBsonRef::DbPointer(_) => {
+                return Err(InvalidResponseError::new_err(
+                    "a DBPointer value (deprecated since MongoDB 1.x) cannot be read: convert it to a DBRef document",
+                ));
+            }
+        })
+    }
+}
+
+/// A BSON datetime (milliseconds since the epoch) as an aware `datetime` in UTC.
+fn datetime_to_py(py: Python<'_>, millis: i64) -> PyResult<Bound<'_, PyAny>> {
+    let types = types(py)?;
+    let civil = bsonic_core::datetime::civil_from_millis(millis);
+    if !(1..=9999).contains(&civil.year) {
+        return Err(InvalidResponseError::new_err(format!(
+            "a datetime outside the years 1 to 9999 that Python supports ({millis} ms since 1970-01-01)"
+        )));
+    }
+    types.datetime.bind(py).call1((
+        civil.year,
+        civil.month,
+        civil.day,
+        civil.hour,
+        civil.minute,
+        civil.second,
+        civil.microsecond,
+        types.utc.bind(py),
+    ))
+}
+
+/// Where each document of a batch is in the batch's array: `(start, end)` byte offsets.
+pub type Locations = Vec<(usize, usize)>;
+
+/// Locates the documents of `batch` (off the event loop's thread: it reads their lengths).
+pub fn locate(batch: &Batch) -> bsonic_core::Result<Locations> {
+    let array = batch.documents()?;
+    let base = array.as_bytes().as_ptr() as usize;
+    let mut documents = Vec::new();
+    for element in array {
+        let element = element.map_err(|error| {
+            bsonic_core::Error::new(bsonic_core::ErrorKind::InvalidResponse, format!("invalid BSON: {error}"))
+        })?;
+        let RawBsonRef::Document(document) = element else {
+            return Err(bsonic_core::Error::new(
+                bsonic_core::ErrorKind::InvalidResponse,
+                "a cursor batch holds a value that is not a document",
+            ));
+        };
+        let start = document.as_bytes().as_ptr() as usize - base;
+        documents.push((start, start + document.as_bytes().len()));
+    }
+    Ok(documents)
+}
+
+/// Documents decoded between two checks of the step's deadline.
+const DOCUMENTS_PER_CHECK: usize = 16;
+
+/// Decodes the documents of `batch` at `locations[*done..]` into `list`, sharing `keys`, until all
+/// are (`true`) or `deadline` has passed (`false`; at least some documents are decoded first, so
+/// that steps make progress).
+fn decode_into(
+    py: Python<'_>,
+    list: &Bound<'_, PyList>,
+    batch: &Batch,
+    locations: &[(usize, usize)],
+    done: &mut usize,
+    keys: &mut Keys,
+    deadline: Option<Instant>,
+) -> PyResult<bool> {
+    let bytes = batch.documents().map_err(|error| invalid(&error.message))?.as_bytes();
+    let mut decoder = Decoder { py, types: types(py)?, keys: Some(keys) };
+    let mut decoded = false;
+    while *done < locations.len() {
+        if decoded && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(false);
+        }
+        let end = (*done + DOCUMENTS_PER_CHECK).min(locations.len());
+        for &(start, stop) in &locations[*done..end] {
+            let document = RawDocument::from_bytes(&bytes[start..stop]).map_err(invalid)?;
+            list.append(decoder.document(document, 1)?)?;
+        }
+        *done = end;
+        decoded = true;
+    }
+    Ok(true)
+}
+
+/// Decodes the documents of `batch` (at `locations`) at once, sharing key strings between them.
+pub fn decode_batch<'py>(py: Python<'py>, batch: &Batch, locations: &[(usize, usize)]) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    decode_into(py, &list, batch, locations, &mut 0, &mut Keys::default(), None)?;
+    Ok(list)
+}
+
+/// The documents of a batch, decoded in steps on the event loop's thread (see
+/// [`crate::runtime::Deferred::in_steps`]).
+pub struct BatchDecoder {
+    batch: Batch,
+    locations: Locations,
+    done: usize,
+    list: Option<Py<PyList>>,
+    keys: Keys,
+}
+
+impl BatchDecoder {
+    /// Locates the documents of `batch` (off the event loop's thread: it reads their lengths).
+    pub fn new(batch: Batch) -> bsonic_core::Result<Self> {
+        let locations = locate(&batch)?;
+        Ok(Self { batch, locations, done: 0, list: None, keys: Keys::default() })
+    }
+
+    /// The number of documents.
+    pub fn len(&self) -> usize {
+        self.locations.len()
+    }
+
+    /// Decodes documents until all are (returning the list) or `deadline` has passed (`None`:
+    /// call it again). Each call decodes some documents, so that steps make progress.
+    pub fn step<'py>(&mut self, py: Python<'py>, deadline: Instant) -> PyResult<Option<Bound<'py, PyList>>> {
+        let list = match &self.list {
+            Some(list) => list.bind(py).clone(),
+            None => {
+                let list = PyList::empty(py);
+                self.list = Some(list.clone().unbind());
+                list
+            }
+        };
+        if !decode_into(py, &list, &self.batch, &self.locations, &mut self.done, &mut self.keys, Some(deadline))? {
+            return Ok(None);
+        }
+        self.list = None;
+        Ok(Some(list))
+    }
+}

@@ -1,0 +1,219 @@
+"""The asyncio bridge (``crates/bsonic-py/src/runtime.rs``): how native calls resolve on event loops.
+
+Native calls run on the runtime's threads and are delivered through the loop's port (a socket
+the loop watches, or ``call_soon_threadsafe`` for loops without ``add_reader``). These tests need
+no server: they wait for events (``wait_events``) and for a server that does not exist.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import os
+import sys
+import threading
+import weakref
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+import bsonic
+from bsonic._core import CoreClient
+
+#: Nothing listens on port 1: connections are refused at once.
+UNREACHABLE = "mongodb://127.0.0.1:1/"
+
+
+def uvloop_factory() -> Callable[[], asyncio.AbstractEventLoop]:
+    uvloop = pytest.importorskip("uvloop")
+    return uvloop.new_event_loop
+
+
+@pytest.fixture(params=["asyncio", "uvloop"])
+def new_loop(request: pytest.FixtureRequest) -> Callable[[], asyncio.AbstractEventLoop]:
+    """Creates event loops of each kind the bridge is tested on."""
+    return asyncio.new_event_loop if request.param == "asyncio" else uvloop_factory()
+
+
+async def wait_until(condition: Callable[[], bool], timeout: float = 10.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not condition():  # noqa: ASYNC110 - polls client metrics (there is no event)
+            await asyncio.sleep(0.001)
+
+
+async def core_client(**config: Any) -> CoreClient:
+    return await CoreClient.connect({"uri": UNREACHABLE, "server_selection_timeout": 0.05, **config})
+
+
+async def ping(core: CoreClient) -> None:
+    await core.ping()
+
+
+async def scenario() -> list[Any]:
+    """Calls that finish on the runtime's threads: three waits at once, then a failing ping."""
+    core = await core_client()
+    waited = await asyncio.gather(*(core.wait_events(0.01) for _ in range(3)))
+    try:
+        await core.ping()
+    except bsonic.ServerSelectionError as error:
+        failed = type(error).__name__
+    else:
+        failed = "no error"
+    await core.close()
+    return [*waited, failed]
+
+
+EXPECTED = [False, False, False, "ServerSelectionError"]
+
+
+async def test_async_tests_run_on_the_selected_event_loop() -> None:
+    loop = asyncio.get_running_loop()
+    if os.environ.get("BSONIC_TEST_EVENT_LOOP") == "uvloop":
+        import uvloop
+
+        assert isinstance(loop, uvloop.Loop)
+    else:
+        assert type(loop).__module__.startswith("asyncio")
+
+
+async def test_calls_resolve_on_their_loop() -> None:
+    assert await scenario() == EXPECTED
+
+
+async def test_cancelling_a_call_drops_its_work() -> None:
+    core = await core_client(server_selection_timeout=60.0)
+    task = asyncio.get_running_loop().create_task(ping(core))
+    await wait_until(lambda: core.metrics()["in_flight"] == 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await wait_until(lambda: core.metrics()["in_flight"] == 0)
+    await core.close()
+
+
+async def test_calls_after_close_are_refused() -> None:
+    core = await core_client()
+    await core.close()
+    assert core.closed
+    with pytest.raises(bsonic.ShutdownError, match="closed"):
+        await core.ping()
+
+
+def test_loops_without_add_reader_are_woken_threadsafe() -> None:
+    class NoReaders(asyncio.SelectorEventLoop):  # like the Windows proactor loop
+        def add_reader(self, *args: Any, **kwargs: Any) -> None:
+            raise NotImplementedError
+
+    loop = NoReaders()
+    try:
+        assert loop.run_until_complete(scenario()) == EXPECTED
+    finally:
+        loop.close()
+
+
+def test_each_thread_and_loop_gets_its_own_results(new_loop: Callable[[], asyncio.AbstractEventLoop]) -> None:
+    results: dict[int, Any] = {}
+
+    def run(number: int) -> None:
+        results[number] = asyncio.run(scenario(), loop_factory=new_loop)
+
+    threads = [threading.Thread(target=run, args=(number,)) for number in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert results == dict.fromkeys(range(4), EXPECTED)
+
+
+def test_threads_registering_loops_at_once(new_loop: Callable[[], asyncio.AbstractEventLoop]) -> None:
+    """A thread's first call on a new loop goes over the registered loops (to release the closed
+    ones) while other threads register theirs."""
+
+    async def call() -> None:
+        core = await core_client()
+        await core.wait_events(0.001)
+        await core.close()
+
+    closed: list[asyncio.AbstractEventLoop] = []  # stay registered while referenced
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        for _ in range(15):
+            loop = new_loop()
+            try:
+                loop.run_until_complete(call())
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                loop.close()
+            closed.append(loop)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # switch threads often, inside the registry's iteration too
+    try:
+        threads = [threading.Thread(target=run) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+    finally:
+        sys.setswitchinterval(interval)
+    assert errors == []
+    assert len(closed) == 90
+
+
+def test_a_closed_loop_does_not_keep_its_pending_calls(new_loop: Callable[[], asyncio.AbstractEventLoop]) -> None:
+    async def start() -> asyncio.Task[Any]:
+        core = await core_client(server_selection_timeout=60.0)
+        task = asyncio.get_running_loop().create_task(ping(core))
+        await wait_until(lambda: core.metrics()["in_flight"] == 1)
+        return task
+
+    loop = new_loop()
+    loop.set_exception_handler(lambda _loop, _context: None)  # "Task was destroyed but it is pending!"
+    task = loop.run_until_complete(start())
+    loop.close()  # the call is still pending: nobody cancelled its task
+    closed = weakref.ref(loop)
+    del loop, task
+    # A new loop: its port releases the closed loop's calls.
+    assert asyncio.run(scenario(), loop_factory=new_loop) == EXPECTED
+    gc.collect()
+    assert closed() is None
+
+
+def _open_descriptors() -> int:
+    for directory in ("/proc/self/fd", "/dev/fd"):
+        if os.path.isdir(directory):
+            return len(os.listdir(directory))
+    pytest.skip("cannot count the open file descriptors here")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the proactor loop is woken threadsafe, without sockets")
+def test_closed_loops_that_stay_alive_keep_no_sockets(new_loop: Callable[[], asyncio.AbstractEventLoop]) -> None:
+    # A framework may keep a reference to every loop it ran (a test client may run one per
+    # test): each such loop must not keep its port's socket pair open.
+    async def call() -> None:
+        core = await core_client()
+        await core.wait_events(0.001)
+        await core.close()
+
+    kept: list[asyncio.AbstractEventLoop] = []
+    loop = new_loop()  # the bridge and the loop's own descriptors warmed up
+    loop.run_until_complete(call())
+    loop.close()
+    kept.append(loop)
+    before = _open_descriptors()
+    for _ in range(30):
+        loop = new_loop()
+        loop.run_until_complete(call())
+        loop.close()
+        kept.append(loop)
+    assert _open_descriptors() - before <= 2, "only the last loop's pair, until another loop registers"
+    assert asyncio.run(scenario(), loop_factory=new_loop) == EXPECTED, "a new loop still works"
+    assert _open_descriptors() - before <= 2
+
+
+def test_uvloop() -> None:
+    uvloop = pytest.importorskip("uvloop")
+    assert uvloop.run(scenario()) == EXPECTED

@@ -6,9 +6,112 @@ Each ``assert_type`` must hold for pyright, mypy and pyrefly, and each line mark
 
 from __future__ import annotations
 
-from typing import assert_type
+from collections.abc import AsyncIterator, Callable, Mapping
+from datetime import timedelta
+from typing import Any, assert_type
 
 import bsonic
+from bsonic import Client, Collection, Cursor, Database, Index, WriteConcern
 
 assert_type(bsonic.__version__, str)
 version: int = bsonic.__version__  # type: ignore[assignment]
+
+
+async def client_api(client: Client) -> None:
+    assert_type(await client.ping(), None)
+    assert_type(client["app"], Database)
+    assert_type(client.database("app"), Database)
+    assert_type(await client.list_database_names(), list[str])
+    assert_type(client.metrics(), bsonic.MetricsSnapshot)
+    assert_type(client.metrics().operations["find"].calls, int)
+    assert_type(client.closed, bool)
+    async with client as entered:
+        assert_type(entered, Client)
+    await client.ping(1)  # type: ignore[call-arg]
+
+
+def settings() -> None:
+    Client("mongodb://localhost", timeout=timedelta(seconds=2), read_preference="nearest")
+    Client(write_concern=WriteConcern.majority(timeout=5), compressors=["zlib"])
+    Client(timeout="2")  # type: ignore[arg-type]
+    Client(read_preference="secondaries")  # type: ignore[arg-type]
+    Client(compressors=["zstd"])  # type: ignore[list-item]
+    WriteConcern(w=1.5)  # type: ignore[arg-type]
+
+
+async def database_api(database: Database) -> None:
+    assert_type(database["users"], Collection)
+    assert_type(await database.command({"ping": 1}), dict[str, Any])
+    assert_type(await database.list_collection_names(), list[str])
+
+
+async def collection_api(users: Collection) -> None:
+    assert_type(await users.insert_one({"name": "Ada"}), bsonic.InsertOneResult)
+    assert_type((await users.insert_many([{"n": 1}])).inserted_ids, tuple[Any, ...])
+    assert_type(await users.find_one({"name": "Ada"}), dict[str, Any] | None)
+    assert_type(users.find({}, sort={"age": -1}, projection=["name"], limit=10), Cursor)
+    assert_type(users.find(sort=[("age", -1), ("name", 1)]), Cursor)
+    assert_type(await users.find().to_list(), list[dict[str, Any]])
+    assert_type(users.aggregate([{"$match": {}}]), Cursor)
+    assert_type(await users.update_one({}, {"$set": {"a": 1}}), bsonic.UpdateResult)
+    assert_type(await users.update_many({}, [{"$set": {"a": 1}}]), bsonic.UpdateResult)
+    assert_type(await users.replace_one({}, {"a": 1}), bsonic.UpdateResult)
+    assert_type((await users.delete_many({})).deleted_count, int)
+    assert_type(await users.count_documents(), int)
+    assert_type(await users.create_index("email", unique=True), str)
+    assert_type(await users.create_indexes([Index([("a", 1), ("b", -1)])]), list[str])
+    assert_type(await users.list_indexes(), list[dict[str, Any]])
+    await users.update_one({})  # type: ignore[call-arg]
+    await users.delete_many()  # type: ignore[call-arg]
+    users.find(limit="10")  # type: ignore[arg-type]
+    await users.insert_one([("name", "Ada")])  # type: ignore[arg-type]
+
+
+async def cursor_api(cursor: Cursor) -> None:
+    async for document in cursor:
+        assert_type(document, dict[str, Any])
+    assert_type(cursor.batches(), AsyncIterator[list[dict[str, Any]]])
+    async with cursor as opened:
+        assert_type(opened, Cursor)
+
+
+async def raw_batches(users: Collection) -> None:
+    cursor = users.find_raw_batches({"active": True}, sort={"name": 1}, batch_size=1000)
+    assert_type(cursor, bsonic.RawBatchCursor)
+    assert_type(users.aggregate_raw_batches([{"$match": {}}]), bsonic.RawBatchCursor)
+    async for batch in cursor:
+        assert_type(batch, bsonic.RawBatch)
+        assert_type(len(batch), int)
+        assert_type(bytes(batch), bytes)
+        assert_type(batch.nbytes, int)
+        assert_type(batch.documents(), list[bytes])
+        assert_type(batch.decode(), list[dict[str, Any]])
+    assert_type(await cursor.to_list(), list[bsonic.RawBatch])
+    users.find_raw_batches(skip="1")  # type: ignore[arg-type]
+
+
+def errors(error: bsonic.DuplicateKeyError, bulk: bsonic.BulkWriteError) -> None:
+    assert_type(error.code, int | None)
+    assert_type(error.index_name, str | None)
+    assert_type(error.key_value, dict[str, Any] | None)
+    assert_type(error.retryable, bool)
+    assert_type(bulk.inserted, tuple[int, ...])
+    assert_type(bulk.write_errors, tuple[bsonic.WriteError, ...])
+
+
+def types() -> None:
+    assert_type(bsonic.ObjectId().generation_time.year, int)
+    assert_type(bsonic.ObjectId("0123456789abcdef01234567") < bsonic.ObjectId(), bool)
+    assert_type(bsonic.Int64(5) + 1, int)
+    bsonic.ObjectId(5)  # type: ignore[arg-type]
+    bsonic.Timestamp(1)  # type: ignore[call-arg]
+
+
+def events(client: Client) -> None:
+    @client.on("server.changed")
+    def hook(event: bsonic.Event) -> None:
+        assert_type(event.kind, bsonic.EventKind)
+        assert_type(event.fields, Mapping[str, Any])
+
+    unsubscribe = client.on(bsonic.EventKind.POOL_CLEARED, hook)
+    assert_type(unsubscribe, Callable[[], None])

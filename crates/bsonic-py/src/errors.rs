@@ -1,0 +1,189 @@
+//! Python exception hierarchy and conversion from core errors.
+//!
+//! ```text
+//! BsonicError                     .retryable .message .operation .code .code_name .labels .details
+//! ├── ConfigurationError          invalid client configuration or connection string
+//! ├── ValidationError             an invalid request, refused before it is sent
+//! │   └── InvalidDocumentError    a value that cannot be stored as BSON
+//! ├── ServerError                 MongoDB refused the operation
+//! │   ├── CommandError            a command failed
+//! │   ├── WriteError              .index: a write was refused
+//! │   │   ├── DuplicateKeyError   .index_name .key_pattern .key_value
+//! │   │   └── BulkWriteError      .write_errors .write_concern_error .inserted (insert_many)
+//! │   └── WriteConcernError       applied, but not acknowledged as the write concern asks
+//! ├── NetworkError                the connection failed (retryable)
+//! │   └── ServerSelectionError    no suitable server within server_selection_timeout
+//! ├── OperationTimeoutError       the server's time limit or the client's timeout
+//! ├── AuthenticationError         the server refused the credentials
+//! ├── InvalidResponseError        a reply bsonic cannot read
+//! └── ShutdownError               the client is closed or the interpreter is exiting
+//! ```
+//!
+//! The native classes name `bsonic.errors` as their module: it re-exports them, so tracebacks
+//! show the public name and `pickle` finds them there.
+
+use bsonic_core::{Error, ErrorKind};
+use pyo3::create_exception;
+use pyo3::exceptions::PyException;
+use pyo3::intern;
+use pyo3::prelude::*;
+use pyo3::types::PyTuple;
+
+use crate::codec::decode_document;
+
+create_exception!(bsonic.errors, BsonicError, PyException, "Base class of all bsonic errors.");
+create_exception!(bsonic.errors, ConfigurationError, BsonicError, "Invalid client configuration or connection string.");
+create_exception!(bsonic.errors, ValidationError, BsonicError, "An invalid request, refused before it is sent.");
+create_exception!(
+    bsonic.errors,
+    InvalidDocumentError,
+    ValidationError,
+    "A value that cannot be stored as BSON (a type BSON has no equivalent for, a key with a NUL character, an integer over 64 bits, ...)."
+);
+create_exception!(bsonic.errors, ServerError, BsonicError, "MongoDB refused the operation (see `.code`).");
+create_exception!(bsonic.errors, CommandError, ServerError, "A command failed on the server.");
+create_exception!(bsonic.errors, WriteError, ServerError, "The server refused a write.");
+create_exception!(
+    bsonic.errors,
+    DuplicateKeyError,
+    WriteError,
+    "A write would have stored a second document with the same key in a unique index."
+);
+create_exception!(
+    bsonic.errors,
+    BulkWriteError,
+    WriteError,
+    "Some documents of an insert_many were refused (see `.write_errors` and `.inserted`)."
+);
+create_exception!(
+    bsonic.errors,
+    WriteConcernError,
+    ServerError,
+    "The write was applied, but not acknowledged by as many members as the write concern asks for (or not in time)."
+);
+create_exception!(bsonic.errors, NetworkError, BsonicError, "The connection to the server failed.");
+create_exception!(
+    bsonic.errors,
+    ServerSelectionError,
+    NetworkError,
+    "No suitable server was found within server_selection_timeout."
+);
+create_exception!(
+    bsonic.errors,
+    OperationTimeoutError,
+    BsonicError,
+    "The operation ran out of time (the server's time limit or the client's timeout); a write may have been applied."
+);
+create_exception!(bsonic.errors, AuthenticationError, BsonicError, "The server refused the credentials.");
+create_exception!(bsonic.errors, InvalidResponseError, BsonicError, "A reply from the server that bsonic cannot read.");
+create_exception!(bsonic.errors, ShutdownError, BsonicError, "The client is closed or the interpreter is exiting.");
+
+fn class(kind: &ErrorKind) -> fn(String) -> PyErr {
+    match kind {
+        ErrorKind::Configuration => ConfigurationError::new_err,
+        ErrorKind::InvalidArgument => ValidationError::new_err,
+        ErrorKind::InvalidResponse => InvalidResponseError::new_err,
+        ErrorKind::Command => CommandError::new_err,
+        ErrorKind::Write { .. } => WriteError::new_err,
+        ErrorKind::DuplicateKey { .. } => DuplicateKeyError::new_err,
+        ErrorKind::WriteConcern => WriteConcernError::new_err,
+        ErrorKind::BulkWrite { .. } => BulkWriteError::new_err,
+        ErrorKind::Network => NetworkError::new_err,
+        ErrorKind::ServerSelection => ServerSelectionError::new_err,
+        ErrorKind::Timeout => OperationTimeoutError::new_err,
+        ErrorKind::Authentication => AuthenticationError::new_err,
+        ErrorKind::Shutdown => ShutdownError::new_err,
+        _ => BsonicError::new_err,
+    }
+}
+
+/// Converts a core error into a Python exception with structured attributes.
+pub fn error_in(py: Python<'_>, error: Error) -> PyErr {
+    build(py, error).unwrap_or_else(|err| err)
+}
+
+fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
+    let retryable = error.is_retryable();
+    let err = class(&error.kind)(error.to_string());
+    let value = err.value(py);
+    value.setattr(intern!(py, "retryable"), retryable)?;
+    let info = error.into_info();
+    value.setattr(intern!(py, "message"), &info.message)?;
+    value.setattr(intern!(py, "operation"), info.operation)?;
+    value.setattr(intern!(py, "code"), info.code)?;
+    value.setattr(intern!(py, "code_name"), &info.code_name)?;
+    value.setattr(intern!(py, "labels"), PyTuple::new(py, &info.labels)?)?;
+    if let Some(details) = &info.details {
+        value.setattr(intern!(py, "details"), decode_document(py, details)?)?;
+    }
+    match info.kind {
+        ErrorKind::Write { index } => {
+            value.setattr(intern!(py, "index"), index)?;
+        }
+        ErrorKind::DuplicateKey { index, index_name, key_pattern, key_value } => {
+            value.setattr(intern!(py, "index"), index)?;
+            value.setattr(intern!(py, "index_name"), index_name)?;
+            if let Some(pattern) = &key_pattern {
+                value.setattr(intern!(py, "key_pattern"), decode_document(py, pattern)?)?;
+            }
+            if let Some(key) = &key_value {
+                value.setattr(intern!(py, "key_value"), decode_document(py, key)?)?;
+            }
+        }
+        ErrorKind::BulkWrite { write_errors, write_concern_error, inserted } => {
+            let errors = write_errors.into_iter().map(|write_error| error_in(py, write_error).into_value(py));
+            value.setattr(intern!(py, "write_errors"), PyTuple::new(py, errors)?)?;
+            if let Some(concern) = write_concern_error {
+                value.setattr(intern!(py, "write_concern_error"), error_in(py, *concern).into_value(py))?;
+            }
+            value.setattr(intern!(py, "inserted"), PyTuple::new(py, inserted)?)?;
+        }
+        _ => {}
+    }
+    Ok(err)
+}
+
+/// Registers the exception classes on the module, with class-level attribute defaults.
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    let classes = [
+        ("BsonicError", py.get_type::<BsonicError>()),
+        ("ConfigurationError", py.get_type::<ConfigurationError>()),
+        ("ValidationError", py.get_type::<ValidationError>()),
+        ("InvalidDocumentError", py.get_type::<InvalidDocumentError>()),
+        ("ServerError", py.get_type::<ServerError>()),
+        ("CommandError", py.get_type::<CommandError>()),
+        ("WriteError", py.get_type::<WriteError>()),
+        ("DuplicateKeyError", py.get_type::<DuplicateKeyError>()),
+        ("BulkWriteError", py.get_type::<BulkWriteError>()),
+        ("WriteConcernError", py.get_type::<WriteConcernError>()),
+        ("NetworkError", py.get_type::<NetworkError>()),
+        ("ServerSelectionError", py.get_type::<ServerSelectionError>()),
+        ("OperationTimeoutError", py.get_type::<OperationTimeoutError>()),
+        ("AuthenticationError", py.get_type::<AuthenticationError>()),
+        ("InvalidResponseError", py.get_type::<InvalidResponseError>()),
+        ("ShutdownError", py.get_type::<ShutdownError>()),
+    ];
+    for (name, class) in classes {
+        m.add(name, &class)?;
+    }
+    // Class-level defaults on the base class; instances created by `error_in` override them.
+    let base = py.get_type::<BsonicError>();
+    base.setattr("retryable", false)?;
+    for attribute in ["message", "operation", "code", "code_name", "details"] {
+        base.setattr(attribute, py.None())?;
+    }
+    base.setattr("labels", PyTuple::empty(py))?;
+    py.get_type::<WriteError>().setattr("index", py.None())?;
+    let duplicate = py.get_type::<DuplicateKeyError>();
+    for attribute in ["index_name", "key_pattern", "key_value"] {
+        duplicate.setattr(attribute, py.None())?;
+    }
+    let bulk = py.get_type::<BulkWriteError>();
+    bulk.setattr("write_errors", PyTuple::empty(py))?;
+    bulk.setattr("write_concern_error", py.None())?;
+    bulk.setattr("inserted", PyTuple::empty(py))?;
+    py.get_type::<NetworkError>().setattr("retryable", true)?;
+    py.get_type::<OperationTimeoutError>().setattr("retryable", true)?;
+    Ok(())
+}
