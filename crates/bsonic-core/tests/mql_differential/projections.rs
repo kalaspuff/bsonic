@@ -34,6 +34,7 @@ pub fn cases() -> Vec<Case> {
     cases.extend(exclusions());
     cases.extend(computed());
     cases.extend(refusals());
+    cases.extend(long_paths());
     cases.extend(slices());
     cases.extend(elem_matches());
     cases
@@ -140,6 +141,58 @@ fn refusals() -> Vec<Case> {
         projected("positional-literal", &people, doc! {"tags.$": "x"}),
         find("projection/positional", &people, doc! {"tags": "b"}).projection(doc! {"tags.$": 1}).refused(),
         projected("meta", &people, doc! {"s": {"$meta": "textScore"}}).refused(),
+    ]
+}
+
+/// A projection's paths add up across its sub-projections, and the server refuses those of more
+/// than 200 parts: a sub-projection as it reads it, any other once it has read them all.
+fn long_paths() -> Vec<Case> {
+    let people = people();
+    let path = |name: &str, parts: usize| vec![name; parts].join(".");
+    let nested = |outer: usize, inner: usize, value: Bson| {
+        let mut inner_projection = Document::new();
+        inner_projection.insert(path("b", inner), value);
+        let mut projection = Document::new();
+        projection.insert(path("a", outer), inner_projection);
+        projection
+    };
+    let three_levels = |first: usize, second: usize, third: usize| {
+        let mut projection = Document::new();
+        projection.insert(path("a", first), nested(second, third, Bson::Int32(1)));
+        projection
+    };
+    vec![
+        projected("path-of-200-parts-across-sub-projections", &people, three_levels(100, 99, 1)),
+        projected("path-of-201-parts-across-sub-projections", &people, three_levels(100, 99, 2)),
+        projected("sub-projection-at-200-parts", &people, three_levels(100, 100, 1)),
+        projected("sub-projection-beyond-200-parts", &people, three_levels(100, 101, 1)),
+        projected("path-of-200-parts-under-a-sub-projection", &people, nested(199, 1, Bson::Int32(1))),
+        projected("path-of-201-parts-under-a-sub-projection", &people, nested(150, 51, Bson::Int32(1))),
+        projected("sub-projection-of-200-parts", &people, nested(200, 1, Bson::Int32(1))),
+        projected("long-exclusion-path", &people, nested(150, 51, Bson::Int32(0))),
+        projected("long-computed-path", &people, nested(150, 51, Bson::Document(doc! {"$literal": 1}))),
+        projected("long-slice-path", &people, nested(150, 51, Bson::Document(doc! {"$slice": 1}))),
+        projected("long-path-is-refused-after-the-fields-are-read", &people, {
+            let mut projection = nested(150, 51, Bson::Int32(1));
+            projection.insert("b", 0);
+            projection
+        }),
+        projected("long-path-is-refused-before-constants-fold", &people, {
+            let mut projection = doc! {"x": {"$divide": [1, 0]}};
+            projection.extend(nested(150, 52, Bson::Int32(1)));
+            projection
+        }),
+        projected("long-path-is-refused-before-the-sort", &people, nested(150, 51, Bson::Int32(1))).sort(doc! {"a": 2}),
+        projected("sub-projection-beyond-200-parts-is-refused-before-its-fields", &people, {
+            let mut projection = doc! {"b": 0};
+            projection.extend(three_levels(100, 101, 1));
+            projection
+        }),
+        projected("empty-sub-projection-is-refused-before-its-path-length", &people, {
+            let mut projection = Document::new();
+            projection.insert(path("a", 100), doc! {path("b", 100): {}});
+            projection
+        }),
     ]
 }
 

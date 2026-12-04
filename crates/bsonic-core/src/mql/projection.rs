@@ -94,6 +94,8 @@ enum Ast {
 struct Parser<'o> {
     policy: Policy,
     options: &'o Options,
+    /// How many parts the path to the sub-projection being read has (`fullPathToParent`).
+    prefix: usize,
     kind: Option<Kind>,
     id_specified: bool,
     has_find_slice: bool,
@@ -111,6 +113,7 @@ impl Projection {
         let mut parser = Parser {
             policy,
             options,
+            prefix: 0,
             kind: None,
             id_specified: false,
             has_find_slice: false,
@@ -124,6 +127,11 @@ impl Projection {
                 parser.id_specified |= name == "_id" || name.starts_with("_id.");
             }
             parser.element(name, value, &mut root, true)?;
+        }
+        // The server builds the path of every node of the tree as it reads it, and refuses those
+        // of more than 200 parts.
+        if longest_path(&root) > field_path::MAX_PARTS {
+            return Err(Error::server(codes::OVERFLOW, "FieldPath is too long"));
         }
         let kind = match parser.kind {
             Some(kind) => kind,
@@ -182,6 +190,7 @@ impl Projection {
         let mut parser = Parser {
             policy: Policy::Project,
             options,
+            prefix: 0,
             kind: None,
             id_specified: false,
             has_find_slice: false,
@@ -476,11 +485,14 @@ impl Parser<'_> {
         let Some(children) = inner_node(parent, &path) else {
             return Err(Error::server(31249, format!("Path collision at {name}")));
         };
+        let outer = self.prefix;
+        self.prefix = if at_root { path.len() } else { concat_length(outer, path.len())? };
         let mut children = std::mem::take(children);
         let result = object.iter().try_for_each(|(child, value)| self.element(child, value, &mut children, false));
         if let Some(slot) = inner_node(parent, &path) {
             *slot = children;
         }
+        self.prefix = outer;
         result
     }
 
@@ -607,6 +619,32 @@ impl Parser<'_> {
 
 fn split(path: &str) -> Vec<&str> {
     path.split('.').collect()
+}
+
+/// The number of parts of a path joined to another (`FieldPath::concat`), which may not reach
+/// 200.
+fn concat_length(head: usize, tail: usize) -> Result<usize> {
+    let length = head + tail;
+    if length > field_path::MAX_PARTS {
+        return Err(Error::server(codes::OVERFLOW, "FieldPath concat would be too long"));
+    }
+    // The joined path's positions of dots count one more than its parts.
+    if length + 1 > field_path::MAX_PARTS {
+        return Err(Error::server(codes::OVERFLOW, "FieldPath is too long"));
+    }
+    Ok(length)
+}
+
+/// How many parts the longest path of a tree has.
+fn longest_path(children: &[(String, Ast)]) -> usize {
+    children
+        .iter()
+        .map(|(_, ast)| match ast {
+            Ast::Path(grandchildren) => 1 + longest_path(grandchildren),
+            _ => 1,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// `BSONElement::safeNumberInt`: doubles truncated and saturated, NaN as 0.
@@ -1101,4 +1139,33 @@ fn slice_array<T>(items: Vec<T>, skip: Option<i32>, limit: i32) -> Vec<T> {
         }
     };
     items.into_iter().skip(start as usize).take(count as usize).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::{Document, doc};
+
+    use super::{Policy, Projection};
+    use crate::mql::find::{Find, FindSpec};
+    use crate::mql::{Options, Version};
+
+    /// Keys of 199 parts in sub-projections 198 deep make paths of about 40,000 parts: the
+    /// server refuses the second, and so must the engine, before it builds a tree that deep.
+    #[test]
+    fn refuses_long_paths_across_sub_projections_before_building_them() {
+        let key = |level: usize| (0..199).map(|part| format!("l{level}p{part}")).collect::<Vec<_>>().join(".");
+        let mut projection = doc! {"x": 1};
+        for level in 0..198 {
+            let mut outer = Document::new();
+            outer.insert(key(level), projection);
+            projection = outer;
+        }
+        let options = Options::new(Version::V8_0);
+        let error = Projection::parse((&projection).into(), Policy::Find, &options).expect_err("a refusal");
+        assert_eq!(error.code(), Some(15));
+        assert_eq!(error.message(), "FieldPath concat would be too long");
+        let spec = FindSpec { projection: Some((&projection).into()), ..FindSpec::default() };
+        let error = Find::parse(spec, &options).expect_err("a refusal");
+        assert_eq!(error.message(), "FieldPath concat would be too long");
+    }
 }

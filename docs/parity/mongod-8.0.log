@@ -2370,7 +2370,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 5, a: 2.5 }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 32, a: 9007199254740992.0 }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 38, a: Code("y", { v: 1 }) } ]
+answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 5, a: 2.5 }, { _id: 9, a: [ 1, 2 ] }, { _id: 13, a: true }, { _id: 15, a: MinKey }, { _id: 18, a: Date(0) }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 31, a: Long(9007199254740993) }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 40, a: Long(-1) } ]
 the engine refuses this on purpose
 
 ## find
@@ -3255,6 +3255,81 @@ find: { filter: {}, projection: { s: { $meta: "textScore" } } }
 answer: error 40218: query requires text score metadata, but it is not available
 the engine refuses this on purpose
 
+### projection/path-of-200-parts-across-sub-projections
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (199 bytes): { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (197 bytes): { b: 1 } } } }
+answer: [ { _id: 1, a: {} }, { _id: 2, a: [ {}, {}, [ {} ] ] }, { _id: 3 }, { _id: 4, a: [] }, { _id: 5 } ]
+
+### projection/path-of-201-parts-across-sub-projections
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (199 bytes): { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (197 bytes): { "b.b": 1 } } } }
+answer: error 15: FieldPath is too long
+
+### projection/sub-projection-at-200-parts
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (199 bytes): { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (199 bytes): { b: 1 } } } }
+answer: error 15: FieldPath is too long
+
+### projection/sub-projection-beyond-200-parts
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (199 bytes): { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (201 bytes): { b: 1 } } } }
+answer: error 15: FieldPath concat would be too long
+
+### projection/path-of-200-parts-under-a-sub-projection
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (397 bytes): { b: 1 } } }
+answer: [ { _id: 1, a: {} }, { _id: 2, a: [ {}, {}, [ {} ] ] }, { _id: 3 }, { _id: 4, a: [] }, { _id: 5 } ]
+
+### projection/path-of-201-parts-under-a-sub-projection
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (299 bytes): { "b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b": 1 } } }
+answer: error 15: FieldPath is too long
+
+### projection/sub-projection-of-200-parts
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (399 bytes): { b: 1 } } }
+answer: error 15: FieldPath is too long
+
+### projection/long-exclusion-path
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (299 bytes): { "b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b": 0 } } }
+answer: error 15: FieldPath is too long
+
+### projection/long-computed-path
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (299 bytes): { "b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b": { $literal: 1 } } } }
+answer: error 15: FieldPath is too long
+
+### projection/long-slice-path
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (299 bytes): { "b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b": { $slice: 1 } } } }
+answer: error 15: FieldPath is too long
+
+### projection/long-path-is-refused-after-the-fields-are-read
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (299 bytes): { "b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b": 1 }, b: 0 } }
+answer: error 31254: Cannot do exclusion on field b in inclusion projection
+
+### projection/long-path-is-refused-before-constants-fold
+documents: as above
+find: { filter: {}, projection: { x: { $divide: [ 1, 0 ] }, "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (299 bytes): { "b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b": 1 } } }
+answer: error 15: FieldPath is too long
+
+### projection/long-path-is-refused-before-the-sort
+documents: as above
+find: { filter: {}, sort: { a: 2 }, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (299 bytes): { "b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b": 1 } } }
+answer: error 15: FieldPath is too long
+
+### projection/sub-projection-beyond-200-parts-is-refused-before-its-fields
+documents: as above
+find: { filter: {}, projection: { b: 0, "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (199 bytes): { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (201 bytes): { b: 1 } } } }
+answer: error 15: FieldPath concat would be too long
+
+### projection/empty-sub-projection-is-refused-before-its-path-length
+documents: as above
+find: { filter: {}, projection: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (199 bytes): { "b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b...." (199 bytes): {} } } }
+answer: error 51270: Invalid empty sub-projection: b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b
+
 ### projection/slice-first
 documents: as above
 find: { filter: {}, projection: { tags: { $slice: 2 } } }
@@ -3646,6 +3721,16 @@ answer: error 28680: Executor error during find command: <namespace> :: caused b
 documents: [ { _id: 1, a: 1, b: 2.5, s: "Hello", arr: [ 1, 2, 3 ], o: { x: 1 } }, { _id: 2, a: Long(5), b: Decimal128('1.5'), s: "ÄÖ ü", arr: [], o: {} }, { _id: 3, a: null, b: -0.0, s: "", arr: [ [ 1 ], { x: 2 }, null ], o: null }, { _id: 4 }, { _id: 5, a: 2147483647, b: NaN, s: "x", arr: [ "b", "a" ], o: { x: { y: [ 1, 2 ] } } } ]
 find: { filter: {}, projection: { r: { $abs: "$s" } } }
 answer: error 28765: Executor error during find command: <namespace> :: caused by :: $abs only supports numeric types, not string
+
+### expression/abs-clears-the-sign-of-zeros-and-infinities
+documents: [ { _id: 1, a: Decimal128('-0') }, { _id: 2, a: Decimal128('-0E+3') }, { _id: 3, a: -0.0 }, { _id: 4, a: Decimal128('-Infinity') }, { _id: 5, a: Decimal128('NaN') } ]
+find: { filter: {}, projection: { r: { $abs: "$a" } } }
+answer: [ { _id: 1, r: Decimal128('0') }, { _id: 2, r: Decimal128('0E+3') }, { _id: 3, r: 0.0 }, { _id: 4, r: Decimal128('Infinity') }, { _id: 5, r: Decimal128('NaN') } ]
+
+### expression/abs-of-a-constant-negative-zero
+documents: [ { _id: 1, a: 1, b: 2.5, s: "Hello", arr: [ 1, 2, 3 ], o: { x: 1 } }, { _id: 2, a: Long(5), b: Decimal128('1.5'), s: "ÄÖ ü", arr: [], o: {} }, { _id: 3, a: null, b: -0.0, s: "", arr: [ [ 1 ], { x: 2 }, null ], o: null }, { _id: 4 }, { _id: 5, a: 2147483647, b: NaN, s: "x", arr: [ "b", "a" ], o: { x: { y: [ 1, 2 ] } } } ]
+find: { filter: {}, projection: { r: { $abs: Decimal128('-0.00') } } }
+answer: [ { _id: 1, r: Decimal128('0.00') }, { _id: 2, r: Decimal128('0.00') }, { _id: 3, r: Decimal128('0.00') }, { _id: 4, r: Decimal128('0.00') }, { _id: 5, r: Decimal128('0.00') } ]
 
 ### expression/abs-arity
 documents: [ { _id: 1, a: 7, b: 2 }, { _id: 2, a: Long(-7), b: 3.5 }, { _id: 3, a: 2147483647, b: 2147483647 }, { _id: 4, a: Long(9223372036854775807), b: Long(2) }, { _id: 5, a: Decimal128('10.5'), b: 4 }, { _id: 6, a: -0.0, b: Infinity }, { _id: 7, a: NaN, b: 1 }, { _id: 8, a: null, b: 1 }, { _id: 9, b: 1 }, { _id: 10, a: -2147483648, b: -1 } ]
@@ -4311,6 +4396,36 @@ answer: error 16877: Missing 'in' parameter to $let
 documents: as above
 find: { filter: {}, projection: { r: { $ifNull: [ "$$CURRENT.o.x", "none" ] } } }
 answer: [ { _id: 1, r: 1 }, { _id: 2, r: "none" }, { _id: 3, r: "none" }, { _id: 4, r: "none" }, { _id: 5, r: { y: [ 1, 2 ] } } ]
+
+### expression/let-may-rebind-current-which-field-paths-read
+documents: as above
+find: { filter: {}, projection: { r: { $let: { vars: { CURRENT: "$o" }, in: [ "$x", "$$CURRENT.x", "$$ROOT.a", "$$CURRENT" ] } } } }
+answer: [ { _id: 1, r: [ 1, 1, 1, { x: 1 } ] }, { _id: 2, r: [ null, null, Long(5), {} ] }, { _id: 3, r: [ null, null, null, null ] }, { _id: 4, r: [ null, null, null, null ] }, { _id: 5, r: [ { y: [ 1, 2 ] }, { y: [ 1, 2 ] }, 2147483647, { x: { y: [ 1, 2 ] } } ] } ]
+
+### expression/let-binds-current-after-reading-its-values
+documents: as above
+find: { filter: {}, projection: { r: { $let: { vars: { CURRENT: "$o", y: "$a" }, in: { $let: { vars: { CURRENT: "$$ROOT" }, in: [ "$a", "$$y" ] } } } } } }
+answer: [ { _id: 1, r: [ 1, 1 ] }, { _id: 2, r: [ Long(5), Long(5) ] }, { _id: 3, r: [ null, null ] }, { _id: 4, r: [ null, null ] }, { _id: 5, r: [ 2147483647, 2147483647 ] } ]
+
+### expression/let-may-rebind-current-to-a-number
+documents: as above
+find: { filter: {}, projection: { r: { $let: { vars: { CURRENT: 5 }, in: "$x" } } } }
+answer: [ { _id: 1 }, { _id: 2 }, { _id: 3 }, { _id: 4 }, { _id: 5 } ]
+
+### expression/map-may-name-its-variable-current
+documents: as above
+find: { filter: {}, projection: { r: { $map: { input: [ { x: 1 }, { x: 2 } ], as: "CURRENT", in: { $add: [ "$x", 1 ] } } } } }
+answer: [ { _id: 1, r: [ 2, 3 ] }, { _id: 2, r: [ 2, 3 ] }, { _id: 3, r: [ 2, 3 ] }, { _id: 4, r: [ 2, 3 ] }, { _id: 5, r: [ 2, 3 ] } ]
+
+### expression/filter-may-name-its-variable-current
+documents: as above
+find: { filter: {}, projection: { r: { $filter: { input: "$arr", as: "CURRENT", cond: { $eq: [ "$x", 2 ] } } } } }
+answer: [ { _id: 1, r: [] }, { _id: 2, r: [] }, { _id: 3, r: [ { x: 2 } ] }, { _id: 4, r: null }, { _id: 5, r: [] } ]
+
+### expression/let-may-not-rebind-root
+documents: as above
+find: { filter: {}, projection: { r: { $let: { vars: { ROOT: 1 }, in: 1 } } } }
+answer: error 9: 'ROOT' starts with an invalid character for a user variable name
 
 ### expression/root-path
 documents: as above

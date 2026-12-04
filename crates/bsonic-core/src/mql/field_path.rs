@@ -5,7 +5,7 @@ use super::Version;
 use super::error::{Error, Result, codes};
 
 /// The most parts a field path may have (`BSONDepth::getMaxAllowableDepth`).
-const MAX_PARTS: usize = 200;
+pub(crate) const MAX_PARTS: usize = 200;
 
 /// `$`-prefixed names that field paths may still use: the fields of a DBRef.
 const ALLOWED_DOLLAR_NAMES: [&str; 4] = ["$id", "$ref", "$db", "$sortKey"];
