@@ -49,7 +49,10 @@ nobody learnt what it did. The design of the model layer ([api.md](../design/api
 ## Consequences
 
 * A retryable error of a write says that it was not applied, and `WriteOutcomeUnknownError` that
-  the document must be read before the write is sent again.
+  the document must be read before the write is sent again. An error that says that a write was
+  applied (a write concern error, or that of an `insert_many` that inserted documents) is not
+  retryable, whatever its code and labels say: the driver retries such a write as a retry the
+  server recognizes, but a new call would apply it a second time.
 * A retry that fails with a retryable error is reported as unknown even when both attempts were
   answered (two `NotWritablePrimary` answers during an election): a false alarm rather than an
   invitation to apply a write twice.

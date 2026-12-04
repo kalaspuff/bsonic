@@ -5,12 +5,13 @@ exported from `bsonic` (and `bsonic.errors`). `scripts/check_consistency.py` ver
 name in `bsonic.errors.__all__` is documented here. Invalid arguments of Python calls (a negative
 `limit`, a `str` where a number goes) raise `TypeError` and `ValueError` as usual.
 
-Every error has `.retryable` (whether the same call may succeed when made again: network
-failures, failovers, time limits; the driver has already retried a retryable read or write
-once), `.message` and `.operation` (`"insert_one"`, which the message starts with). Errors the
-server returned also carry `.code` (`11000`), `.code_name` (`"DuplicateKey"`), `.labels`
-(error labels such as `"RetryableWriteError"`) and `.details` (the server's `errInfo`, such as
-the reasons of a schema validation failure).
+Every error has `.retryable` (whether the same call may succeed when made again: network failures,
+failovers, time limits; the driver has already retried a retryable read or write once; never an
+error that says that a write was applied, such as a `WriteConcernError`), `.message` and
+`.operation` (`"insert_one"`, which the message starts with). Errors the server returned also carry
+`.code` (`11000`), `.code_name` (`"DuplicateKey"`), `.labels` (error labels such as
+`"RetryableWriteError"`) and `.details` (the server's `errInfo`, such as the reasons of a schema
+validation failure).
 
 Messages never quote document values (they may hold personal data and end up in logs). Errors
 carry them as attributes: `DuplicateKeyError.key_value`.
@@ -61,8 +62,8 @@ BsonicError
 | `CommandError` | A command failed (an unknown index name in a hint, a conflicting index, a bad operator, `shard_collection()` off a sharded cluster) | Fix the command; `.code` says why |
 | `WriteError` | A write was refused (document validation, say); `.index` is the position in an `insert_many` | Check `.code` and `.details` |
 | `DuplicateKeyError` | A write would store a second document with the same key in a unique index (`_id` included) | `.index_name` names the index; `.key_value` has the key for updates and replacements (inserts and batches only name the index) |
-| `BulkWriteError` | Some documents of an `insert_many` were refused | `.write_errors` says which (`.index`) and why; `.inserted` lists the positions inserted |
-| `WriteConcernError` | The write was applied but not acknowledged by enough members in time | The write stays applied: check before writing again |
+| `BulkWriteError` | Some documents of an `insert_many` were refused | `.write_errors` says which (`.index`) and why; `.inserted` lists the positions inserted. It is `.retryable` only when nothing was inserted and it has no `.write_concern_error` |
+| `WriteConcernError` | The write was applied but not acknowledged by enough members in time | The write stays applied: check before writing again (it is not `.retryable`, whatever its code and labels say) |
 | `ConditionalCheckFailedError` | `condition=` of `save()`, `update()` or `delete()` did not hold, so nothing was written; its subclasses are the version and the id | `.document` is the document as stored then: decide again from it |
 | `VersionConflictError` | `save()`, `update()` or `delete()` of an instance of a versioned model (`bsonic.version()`) that another writer changed since it was read | `refresh()` the instance, apply the change again and write it; `.document` is the stored one, `.expected_version` the version read |
 | `DocumentAlreadyExistsError` | `create()`, or `save()` of a new instance, of an id that another document has; it keeps the server's code (11000) | Use another id, or `put()` to replace the document |

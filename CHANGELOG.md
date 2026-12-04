@@ -218,7 +218,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   remembers such a write of it, and its next write reads the document to settle it: a create, save,
   update or delete that was applied is not sent again, and what a read cannot tell raises
   `WriteOutcomeUnknownError` again until `refresh()` ([Unknown
-  outcomes](docs/guides/repositories.md#unknown-outcomes-and-cancelled-writes)).
+  outcomes](docs/guides/repositories.md#unknown-outcomes-and-cancelled-writes)). A
+  `WriteConcernError`, and the `BulkWriteError` of an `insert_many()` that inserted documents, are
+  no longer `.retryable`, whatever their code and labels say: their writes were applied.
 - Pydantic models (`bsonic[pydantic]`): `bsonic.PydanticModel` is a pydantic model that is also a
   bsonic model, with repositories, typed paths, saves of what changed with a version check, update
   actions, unique errors, indexes, polymorphic subclasses and batches. Field options are

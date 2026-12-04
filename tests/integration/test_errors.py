@@ -139,6 +139,26 @@ async def test_write_concern_errors_say_the_write_was_applied(
     assert await collection.count_documents({"_id": 1}) == 1
 
 
+async def test_write_concern_errors_are_not_retryable_whatever_their_code(
+    collection: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    # The driver retries a write on ExceededTimeLimit (the server recognizes its retry), so the
+    # error comes twice; a call made again would apply the write a second time.
+    write_concern_error = {"code": 262, "codeName": "ExceededTimeLimit", "errmsg": "waiting for replication"}
+    async with fail_points.fail(["insert"], times=2, writeConcernError=write_concern_error):
+        with pytest.raises(bsonic.WriteConcernError) as caught:
+            await collection.insert_one({"_id": 1})
+    assert caught.value.code == 262
+    assert not caught.value.retryable
+    async with fail_points.fail(["insert"], times=2, writeConcernError=write_concern_error):
+        with pytest.raises(bsonic.BulkWriteError) as bulk:
+            await collection.insert_many([{"_id": 2}, {"_id": 3}])
+    assert bulk.value.write_concern_error is not None
+    assert bulk.value.write_concern_error.code == 262
+    assert not bulk.value.retryable
+    assert await collection.count_documents() == 3
+
+
 async def test_server_time_limits_raise_operation_timeouts(
     collection: bsonic.Collection, fail_points: FailPoints
 ) -> None:

@@ -381,7 +381,10 @@ impl Error {
     /// Whether trying the same operation again may succeed: network failures, server selection
     /// failures, time limits, and server errors that are retryable by their code or labels. The
     /// driver already retried a retryable read or write once (when `retry_reads` and
-    /// `retry_writes` are on, as by default) before such an error is returned.
+    /// `retry_writes` are on, as by default) before such an error is returned. An error that says
+    /// that writes were applied is not, whatever its code and labels say: a write concern error,
+    /// or that of an `insert_many` that inserted documents, since the same call would apply them
+    /// a second time.
     pub fn is_retryable(&self) -> bool {
         match &self.kind {
             ErrorKind::Network | ErrorKind::ServerSelection | ErrorKind::Timeout => true,
@@ -393,11 +396,13 @@ impl Error {
             | ErrorKind::UnsupportedTopology
             | ErrorKind::OutcomeUnknown { .. }
             | ErrorKind::Unsupported
+            | ErrorKind::WriteConcern
             | ErrorKind::DuplicateKey { .. } => false,
-            ErrorKind::BulkWrite { write_errors, write_concern_error, .. } => {
-                self.has_retryable_label()
-                    || write_concern_error.as_ref().is_some_and(|error| error.is_retryable())
-                    || (!write_errors.is_empty() && write_errors.iter().all(Error::is_retryable))
+            ErrorKind::BulkWrite { write_errors, write_concern_error, inserted } => {
+                write_concern_error.is_none()
+                    && inserted.is_empty()
+                    && (self.has_retryable_label()
+                        || (!write_errors.is_empty() && write_errors.iter().all(Error::is_retryable)))
             }
             _ => self.has_retryable_label() || self.code.is_some_and(|code| RETRYABLE_CODES.contains(&code)),
         }
@@ -466,6 +471,27 @@ mod tests {
             "duplicate key in unique index \"email_1\" on email: a document with the same key exists already"
         );
         assert!(!duplicate.message.contains("ada@"));
+    }
+
+    #[test]
+    fn errors_that_say_writes_were_applied_are_not_retryable() {
+        // A primary that stepped down as it waited for the write concern: the driver retries the
+        // write on such an error (the server knows a retry), but a new call would apply it again.
+        let concern = || {
+            Error::new(ErrorKind::WriteConcern, "not acknowledged")
+                .with_code(189, Some("PrimarySteppedDown".into()))
+                .with_labels(["RetryableWriteError"])
+        };
+        assert!(!concern().is_retryable());
+        let refused = || Error::new(ErrorKind::Write { index: Some(1) }, "stepped down").with_code(189, None);
+        assert!(refused().is_retryable());
+        let bulk = |write_concern_error: Option<Error>, inserted: Vec<usize>| {
+            let write_concern_error = write_concern_error.map(Box::new);
+            Error::new(ErrorKind::BulkWrite { write_errors: vec![refused()], write_concern_error, inserted }, "refused")
+        };
+        assert!(bulk(None, vec![]).is_retryable(), "nothing was applied");
+        assert!(!bulk(None, vec![0]).is_retryable(), "a document was inserted");
+        assert!(!bulk(Some(concern()), vec![]).is_retryable(), "writes were applied without their acknowledgement");
     }
 
     #[test]

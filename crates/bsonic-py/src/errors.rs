@@ -70,7 +70,7 @@ create_exception!(
     bsonic.errors,
     WriteConcernError,
     ServerError,
-    "The write was applied, but not acknowledged by as many members as the write concern asks for (or not in time)."
+    "The write was applied, but not acknowledged by as many members as the write concern asks for (or not in time). Not retryable, whatever its code and labels say: sent again, the write would be applied twice."
 );
 create_exception!(
     bsonic.errors,

@@ -10,11 +10,13 @@ The driver retries a read, and a write where MongoDB makes it safe (replica sets
 clusters, with retryable writes), once after a network error or a failover. bsonic retries
 nothing else: an error you see is the outcome after that one retry.
 
-`.retryable` says whether the same call may succeed when made again later: network errors,
-server selection, time limits, and errors the server labels as retryable. A write that may have
-been applied raises `WriteOutcomeUnknownError` instead, which is not retryable
-([below](#writes-whose-outcome-is-unknown)): a retryable error of a write says that it was not
-applied.
+`.retryable` says whether the same call may succeed when made again later: network errors, server
+selection, time limits, and errors the server labels as retryable. A write that may have been
+applied raises `WriteOutcomeUnknownError` instead, which is not retryable
+([below](#writes-whose-outcome-is-unknown)), and an error that says that a write was applied is not
+retryable either, whatever its code and labels say: a `WriteConcernError`
+([below](#write-concerns)), or the `BulkWriteError` of an `insert_many()` that inserted documents.
+So a retryable error of a write says that it was not applied.
 
 ```python
 try:
@@ -25,6 +27,9 @@ except bsonic.DuplicateKeyError as error:
     raise
 except bsonic.WriteOutcomeUnknownError:
     ...  # sent, without an answer: read the document to see whether it was applied
+    raise
+except bsonic.WriteConcernError:
+    ...  # applied, without the acknowledgement the write concern asks for: do not send it again
     raise
 except bsonic.BsonicError as error:
     if error.retryable:
@@ -86,15 +91,17 @@ only name the index (the driver does not keep the server's reply for them). Mess
 
 ## Write concerns
 
-`WriteConcernError` means that the server applied the write but could not get the
-acknowledgments the write concern asks for in time. The write stays applied: do not insert it
-again blindly. bsonic refuses `w=0` (unacknowledged writes), so every write's outcome is known.
-Its `.code` is the server's: `UnsatisfiableWriteConcern` (100) when the deployment has fewer
-members than `w` asks for, for one. A sharded cluster before MongoDB 9.0 reports two or more
-write concern errors of one write as one `WriteConcernFailed` (64): those of the shards it wrote
-to, or of an insert and of the collection it created.
-The write concern is set on the client, a database, a collection or a call
-([read preference and concerns](read-preference-and-concerns.md#write-concern)).
+`WriteConcernError` means that the server applied the write but could not get the acknowledgments
+the write concern asks for in time. The write stays applied: do not insert it again blindly. It is
+not `.retryable`, even with a code or a label that the driver retries on (a primary that stepped
+down as it waited, say): the driver's retry is one the server recognizes, while a new call would
+apply the write a second time. bsonic refuses `w=0` (unacknowledged writes), so every write's
+outcome is known. Its `.code` is the server's: `UnsatisfiableWriteConcern` (100) when the deployment
+has fewer members than `w` asks for, for one. A sharded cluster before MongoDB 9.0 reports two or
+more write concern errors of one write as one `WriteConcernFailed` (64): those of the shards it
+wrote to, or of an insert and of the collection it created. The write concern is set on the client,
+a database, a collection or a call ([read preference and
+concerns](read-preference-and-concerns.md#write-concern)).
 
 ## Transactions
 
