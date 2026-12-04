@@ -93,6 +93,7 @@ def test_a_connection_string_without_its_scheme_is_refused_without_its_password(
         ({"compressors": ["zstd"]}, bsonic.ConfigurationError, "snappy and zlib"),
         ({"compressors": "zlib"}, TypeError, r"list of names, such as \['zlib'\]"),
         ({"password": "x"}, bsonic.ConfigurationError, "password requires username"),
+        ({"app_name": "x" * 129}, bsonic.ConfigurationError, "app_name is 129 bytes long"),
         ({"write_concern": {"w": 1}}, TypeError, "WriteConcern"),
         ({"event_buffer": 0}, ValueError, "event_buffer"),
         ({"slow_operation_threshold": -0.1}, ValueError, "slow_operation_threshold"),
@@ -124,6 +125,18 @@ async def test_options_bsonic_is_built_without_are_refused_with_what_to_do(query
             await client.ping()
     assert "feature" not in str(caught.value)
     assert "s3cret" not in str(caught.value)
+
+
+async def test_an_app_name_in_the_connection_string_too_long_for_the_server_is_refused() -> None:
+    # The server would refuse every handshake: the client would wait for server selection, then
+    # say that no server was found.
+    client = bsonic.Client(f"{UNREACHABLE}?appName={'y' * 129}&serverSelectionTimeoutMS=30000")
+    async with asyncio.timeout(5):
+        with pytest.raises(bsonic.ConfigurationError, match="the connection string's appName is 129 bytes long"):
+            await client.connect()
+    await client.close()
+    async with bsonic.Client(f"{UNREACHABLE}?appName={'y' * 129}", app_name="short") as named:
+        assert named.closed is False  # app_name= takes its place
 
 
 async def test_settings_are_accepted_by_the_driver() -> None:
@@ -318,6 +331,54 @@ async def test_async_hooks_run_as_tasks_and_close_waits_for_them() -> None:
     await client.connect()
     await client.close()
     assert finished.is_set()
+
+
+async def test_close_waits_for_async_hooks_for_a_bounded_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bsonic.client, "_HOOKS_WAIT", 0.2, raising=False)
+    release = asyncio.Event()
+    finished: list[str] = []
+    warnings: list[bsonic.Event] = []
+    client = bsonic.Client(UNREACHABLE)
+    client.on("client.hooks_timed_out", warnings.append)
+
+    async def stuck(event: bsonic.Event) -> None:
+        await release.wait()
+        finished.append(event.kind)
+
+    client.on("client.connected", stuck)
+    client.on("client.closed", stuck)
+    await client.connect()
+    async with asyncio.timeout(2):  # without a bound, close() would wait for the hooks for good
+        await client.close()
+    assert client.closed
+    # Once as the connections close (the hook of client.connected), once as close() returns (that of
+    # client.closed: the first is not waited for again).
+    assert [event.kind for event in warnings] == [EventKind.CLIENT_HOOKS_TIMED_OUT] * 2
+    assert warnings[0].level == "warning"
+    assert [event.fields for event in warnings] == [{"hooks": "1"}, {"hooks": "1"}]
+    # The hooks were left running, and finish on their own.
+    release.set()
+    await asyncio.sleep(0.01)
+    assert sorted(finished) == [EventKind.CLIENT_CLOSED, EventKind.CLIENT_CONNECTED]
+
+
+async def test_the_hooks_of_client_closed_get_a_wait_of_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bsonic.client, "_HOOKS_WAIT", 1.0, raising=False)
+    finished: list[str] = []
+    warnings: list[bsonic.Event] = []
+    client = bsonic.Client(UNREACHABLE)
+    client.on("client.hooks_timed_out", warnings.append)
+
+    async def slow(event: bsonic.Event) -> None:
+        await asyncio.sleep(0.6)
+        finished.append(event.kind)
+
+    client.on("client.connected", slow)
+    client.on("client.closed", slow)
+    await client.connect()
+    await client.close()
+    assert finished == [EventKind.CLIENT_CONNECTED, EventKind.CLIENT_CLOSED]
+    assert warnings == []
 
 
 async def test_failing_hooks_never_break_calls(caplog: pytest.LogCaptureFixture) -> None:

@@ -24,6 +24,8 @@ mod number;
 mod storage;
 mod tree;
 
+pub(crate) use self::storage::check_insert_id;
+
 use std::collections::BTreeMap;
 
 use bson::{Bson, DateTime, Document, Timestamp};

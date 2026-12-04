@@ -187,6 +187,8 @@ async fn client_options(
         ClientOptions::parse(&config.uri).await.map_err(|error| errors::configuration(error, &config.uri))?;
     if let Some(name) = &config.app_name {
         options.app_name = Some(name.clone());
+    } else if let Some(name) = &options.app_name {
+        crate::config::check_app_name(name, "the connection string's appName")?;
     }
     if let Some(username) = &config.username {
         let mut credential = options.credential.take().unwrap_or_default();

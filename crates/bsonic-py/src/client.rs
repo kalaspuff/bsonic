@@ -620,7 +620,8 @@ impl PyCoreClient {
         self.client.is_closed()
     }
 
-    /// Closes the client (awaitable): calls in progress are interrupted, connections closed.
+    /// Closes the client (awaitable): later calls are refused, connections closed; calls in
+    /// progress are not interrupted.
     ///
     /// In a child forked after the client was created, it only resolves: the connections and
     /// the tasks that serve them belong to the parent, whose runtime has no threads in the child,

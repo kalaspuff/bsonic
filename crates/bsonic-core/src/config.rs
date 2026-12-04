@@ -344,6 +344,22 @@ fn positive(name: &str, value: Option<f64>) -> Result<()> {
     }
 }
 
+/// The longest application name MongoDB takes in a handshake, in bytes of UTF-8.
+pub(crate) const MAX_APP_NAME: usize = 128;
+
+/// Refuses an application name the server would refuse in every handshake: a client with one
+/// connects to no server, and only says so once server selection gives up.
+pub(crate) fn check_app_name(name: &str, what: &str) -> Result<()> {
+    if name.len() > MAX_APP_NAME {
+        return Err(Error::config(format!(
+            "{what} is {} bytes long (in UTF-8), and MongoDB refuses to connect with one longer than {MAX_APP_NAME}: \
+             shorten it",
+            name.len()
+        )));
+    }
+    Ok(())
+}
+
 impl ClientConfig {
     /// Checks every field (the connection string itself is parsed when connecting). Messages
     /// name the field and what is allowed.
@@ -386,6 +402,9 @@ impl ClientConfig {
         if self.password.is_some() && self.username.is_none() {
             return Err(Error::config("password requires username"));
         }
+        if let Some(name) = &self.app_name {
+            check_app_name(name, "app_name")?;
+        }
         if !(self.slow_operation_threshold.is_finite() && self.slow_operation_threshold >= 0.0) {
             return Err(Error::config(format!(
                 "slow_operation_threshold must be a non-negative number of seconds, got {}",
@@ -412,6 +431,16 @@ impl ClientConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_names_longer_than_the_server_takes_are_refused() {
+        let named = |name: String| ClientConfig { app_name: Some(name), ..Default::default() }.validate();
+        assert_eq!(named("x".repeat(MAX_APP_NAME)), Ok(()));
+        let message = named("x".repeat(MAX_APP_NAME + 1)).unwrap_err().into_info().message;
+        assert!(message.starts_with("app_name is 129 bytes long"), "{message}");
+        // Bytes of UTF-8, not characters: 65 of these are 130 bytes.
+        assert!(named("é".repeat(65)).is_err());
+    }
 
     #[test]
     fn defaults_validate_and_bad_values_are_refused() {

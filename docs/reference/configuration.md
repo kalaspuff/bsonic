@@ -17,7 +17,7 @@ keyword argument given overrides it, `None` keeps what it says (else the default
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `uri` | `"mongodb://localhost:27017"` | The connection string (`mongodb://` or `mongodb+srv://`): hosts, TLS, credentials, `replicaSet`, read and write concerns, ...; its database (`mongodb://host/app`) holds the collections of models whose class names none |
-| `app_name` | `None` | The application name the server shows in its logs, `currentOp` and the profiler |
+| `app_name` | `None` | The application name the server shows in its logs, `currentOp` and the profiler: at most 128 bytes of UTF-8, as MongoDB takes (a longer one, here or as the connection string's `appName`, is refused) |
 | `username` | `None` | The user to authenticate as (instead of the connection string's) |
 | `password` | `None` | The user's password; needs `username`; never shown by `repr()` or in messages |
 | `auth_source` | `None` | The database that holds the user's credentials (default: the connection string's database, else `admin`); needs credentials |
