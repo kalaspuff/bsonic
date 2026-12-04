@@ -7,7 +7,9 @@ details such as which metaclasses apply ``dataclass_transform``. The suite pins 
 promises: ``assert_type`` lines must hold, and each line marked ``# type: ignore[<mypy's code>]``
 must be refused. mypy (``--warn-unused-ignores``) and pyright (``reportUnnecessaryTypeIgnoreComment``
 in ``tests/typecheck/pyrightconfig.json``) check the marks themselves; pyrefly runs with ``# type:
-ignore`` disabled, and its errors must fall on exactly the marked lines.
+ignore`` disabled, and its errors must fall on exactly the marked lines. A line marked ``# pyright:
+ignore[<rule>]`` must be refused by pyright and pyrefly only, for what mypy does not check (it reads
+``LiteralString`` as ``str``).
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SUITE = ROOT / "tests" / "typecheck"
 #: The oldest Python bsonic supports, so that newer syntax in the suite or the examples fails.
 PYTHON_VERSION = "3.12"
-IGNORE = re.compile(r"#\s*type:\s*ignore\b")
+IGNORE = re.compile(r"#\s*(?:type|pyright):\s*ignore\b")
 
 
 def run(name: str, command: list[str]) -> bool:

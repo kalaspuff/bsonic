@@ -160,6 +160,8 @@ project-includes = ["python", "tests", "examples", "scripts"]
 project-excludes = ["spikes/**"]
 python-version = "3.12"
 search-path = ["python", "scripts"]
+# `# pyright: ignore` marks the typing suite's lines that mypy accepts (scripts/check_typing.py).
+enabled-ignores = ["type", "pyrefly", "pyright"]
 
 [tool.pytest.ini_options]
 minversion = "9.0"

@@ -12,8 +12,9 @@ recorded in [docs/adr](adr/README.md).
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Python API  python/bsonic                                                    │
 │  models.py     Model, Document, ModelMeta: slots, paths, validation, hooks   │
-│  attributes.py field(), id_field(), created_at(), ...: field specifiers       │
-│  expressions.py Attr, Path: typed paths to fields                            │
+│  attributes.py field(), id_field(), created_at(), ...: field specifiers      │
+│  expressions.py Path, Attr, Condition, UpdateAction: typed paths, filters,   │
+│                sort keys and updates, compiled against the model's schema    │
 │  _schema.py    each field's type and checks, and the class's plan            │
 │  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
 │  client.py     Client: settings, lazy connection, event pump, metrics        │
@@ -21,6 +22,7 @@ recorded in [docs/adr](adr/README.md).
 │  collection.py Collection: reads, writes, indexes; Index                     │
 │  cursor.py     Cursor, RawBatchCursor: batches read on demand                │
 │  session.py    Session: transactions and their retries                       │
+│  concerns.py   ReadPreference, WriteConcern: settings per level and call     │
 │  change_stream.py ChangeStream, RawBatchChangeStream: changes as they happen │
 │  results.py    InsertOneResult, UpdateResult, ..., MetricsSnapshot           │
 │  events.py     EventKind, Event, LoggingConfig, EventDispatcher              │
@@ -33,7 +35,7 @@ recorded in [docs/adr](adr/README.md).
 │  raw.rs        RawBatch: a batch of a cursor as the server sent it           │
 │  plan.rs       DocumentPlan: how one model class is stored, field by field   │
 │  decoder.rs    raw BSON → model instances, checked against the plan          │
-│  encoder.rs    model instances → BSON (keys checked); diffs of documents     │
+│  encoder.rs    instances, and values of a kind → BSON (keys checked); diffs  │
 │  instance.rs   the four calls that build and read instances                  │
 │  reader.rs     reads BSON elements in place                                  │
 │  types.rs      ObjectId                                                      │
@@ -82,6 +84,15 @@ are plain Rust types and raw BSON (`RawDocumentBuf`):
   that a backend without them needs no code). They hand over whole batches with the token to
   resume after each, and resume by themselves after resumable errors; the core counts each batch
   as `watch_get_more` and emits `change_stream.resumed`.
+* **Read preference, read concern and write concern** are the client's, unless a database, a
+  collection or a call gives its own: the core's `Client::with_concerns` returns a view of the
+  client (the same pool, events and metrics) whose operations run on the backend that
+  `Backend::with_concerns` returns. Its default returns none, which suits a backend with one copy
+  of the data; the driver backend returns one that shares the driver's client and builds each
+  collection with the settings. The view checks the settings first, and refuses the read
+  concerns a causally consistent session cannot read with before anything is sent. In a
+  transaction the transaction's settings apply, and a snapshot session reads through a backend
+  with read concern `"snapshot"` ([ADR 0013](adr/0013-read-preference-and-concerns.md)).
 * **Errors** keep MongoDB's codes and labels. A backend builds them with `Error::server` (the
   kind follows the code) and `Error::duplicate_key`, so callers see the same errors from every
   backend.
@@ -205,6 +216,23 @@ defaults, and the plans of the documents it embeds ([ADR 0010](adr/0010-models-i
   `object.__setattr__` and `object.__delattr__` on the instance's slots, and attribute reads. No
   `unsafe` code touches objects.
 
+### Queries and updates
+
+A model's class attributes are `Path`s (`expressions.py`), which know their field and its
+`TypeSpec`. Comparing a path or calling one of its methods checks the value at once, with the
+field's type (conditions) or its type, constraints and validators (update actions), and encodes
+it with the field's kind (`ValueKind` in `encoder.rs`) into an `EncodedValue`: one BSON value,
+stored exactly as a document of the model stores it (sets sorted, timedeltas in milliseconds,
+dates at midnight UTC), which `codec.rs` writes as it is wherever it lands in a command.
+
+Conditions are trees (`&`, `|`, `~`, `elem_match()`) compiled into a filter only when one is
+needed, in a context that knows whether paths are absolute, relative to the elements of an array
+(`elem_match()`, `pull()`, `where()`) or part of an update. Filters always use explicit operators
+(`$eq` for equality), and a constant in an expression is a `$literal`. Update actions compile
+into the update document, its `arrayFilters` (one per `where()`, named `l0`, `l1`, ...) and its
+*guards*: conditions that keep a field within bounds that depend on the stored value, which the
+update adds to its filter.
+
 ### Events
 
 The core records events in a bounded buffer (`EventBus`), only of the kinds some hook or logger
@@ -223,7 +251,8 @@ These are relied upon across layers; tests cover each of them.
    Filters, updates and pipelines are MongoDB's syntax, sent as given: values from user input
    go in `{"$eq": value}` (filters) or `{"$literal": value}` (expressions), as the guides and
    examples show. Models refuse keys that start with `$` or contain `.` in every value they
-   write, and the model layer builds its filters and updates itself.
+   write, and typed paths build their filters and updates themselves, with every value checked
+   by its field.
 2. **Fail fast before I/O.** Arguments (types, ranges, names of databases and collections),
    documents (BSON types, NUL characters, nesting, 64-bit integers) and settings are checked
    locally, with messages that say what to change.
@@ -296,5 +325,6 @@ These are relied upon across layers; tests cover each of them.
 | BSON ⇄ Python | `crates/bsonic-py/src/codec.rs`, `python/bsonic/types.py` |
 | Model classes, fields and validation | `python/bsonic/models.py`, `python/bsonic/attributes.py`, `python/bsonic/_schema.py` |
 | Model documents ⇄ instances | `crates/bsonic-py/src/{plan,decoder,encoder,instance}.rs` |
+| Typed paths, conditions, sort keys and update actions | `python/bsonic/expressions.py` |
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |

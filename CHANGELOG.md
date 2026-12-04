@@ -81,6 +81,28 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   invalidation, and raise `UnsupportedTopologyError` (code 40573) on a standalone server.
   `watch_raw_batches()` hands over the server's batches as `RawBatch`es
   ([ADR 0011](docs/adr/0011-change-streams.md)).
+- Read preference, read concern and write concern on a database (`client.database(name,
+  read_concern=...)`), a collection (`database.collection(name, ...)`, `with_options(...)`) and a
+  call (`find(..., read_preference=...)`, `insert_one(..., write_concern=...)`), the narrowest
+  one applying, without another connection pool. `bsonic.ReadPreference` (`.secondary(tags=[...],
+  max_staleness=120)`, ...) adds tag sets and a staleness limit to the five modes, whose names
+  still work. Everything is checked before anything is sent: an unknown mode or level, a
+  staleness under 90 seconds, tags with `"primary"`, `w=0`, a call's settings in a transaction
+  (`ValueError`), and read concerns `"available"` and `"linearizable"` in causally consistent
+  sessions (`ValidationError`). Snapshot sessions read with `"snapshot"` whatever the client's,
+  database's or collection's level, and refuse a call's other level
+  ([ADR 0013](docs/adr/0013-read-preference-and-concerns.md)).
+- Typed query paths: a model's paths build conditions (`User.age >= 18`, `&`, `|`, `~`,
+  `is_in()`, `exists()`, `contains()`, `size()`, `elem_match()`, `starts_with()`, `ends_with()`,
+  `contains_text()`, and `regex()` of a `LiteralString`), sort keys (`desc()`, `asc()`) and update
+  actions (`set()`, `remove()`, `increment()`, `mul()`, `min()`, `max()`, `append()`, `push()`,
+  `pull()`, `pop_first()`, `add()` and `discard()` on sets, `set_on_insert()`, and elements by
+  index, `each()` and `where()`). Values are checked by their field when the condition or action
+  is built and encoded as the field stores them, equality is always `$eq`, and values never
+  become operators. Update actions carry guards, conditions that keep bounds which depend on the
+  stored value. `bsonic.F()` names undeclared keys, `bsonic.path()` takes a path an API client
+  chooses through an allowlist, and `raw_filter()`, `raw_update()` and `raw_pipeline()` mark raw
+  MongoDB ([Queries and updates](docs/guides/queries.md)).
 - An in-memory query engine in the Rust core (`bsonic_core::mql`), for the in-memory backend to
   come: filters, update operators, replacements and upserts, and the sorts, skips and limits of
   finds, answering as MongoDB 7.0 or 8.0 does (errors included) and refusing what it does not

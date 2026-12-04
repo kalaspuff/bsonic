@@ -20,10 +20,11 @@ use mongodb::event::EventHandler;
 use mongodb::event::cmap::{CmapEvent, ConnectionCheckoutFailedReason};
 use mongodb::event::sdam::{SdamEvent, TopologyDescription, TopologyType};
 use mongodb::options::{
-    Acknowledgment as DriverAcknowledgment, AggregateOptions, ClientOptions, Collation, Compressor, CountOptions,
-    DeleteOptions, FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions, ReadConcern, ReadPreference,
-    ReplaceOptions, SelectionCriteria, SessionOptions as DriverSessionOptions,
-    TransactionOptions as DriverTransactionOptions, UpdateModifications, UpdateOptions, WriteConcern,
+    Acknowledgment as DriverAcknowledgment, AggregateOptions, ClientOptions, Collation, CollectionOptions, Compressor,
+    CountOptions, DatabaseOptions, DeleteOptions, FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions,
+    ReadConcern, ReadPreference, ReadPreferenceOptions, ReplaceOptions, SelectionCriteria,
+    SessionOptions as DriverSessionOptions, TransactionOptions as DriverTransactionOptions, UpdateModifications,
+    UpdateOptions, WriteConcern,
 };
 use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor, SessionRawBatchCursor};
 use mongodb::{ClientSession, Collection, IndexModel};
@@ -34,7 +35,7 @@ use super::{
     DeleteRequest, FindRequest, Hint, IndexSpec, Namespace, QueryOptions, ReplaceRequest, ServerVersion,
     SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget,
 };
-use crate::config::{Acknowledgment, ClientConfig, WriteConcernConfig, duration};
+use crate::config::{Acknowledgment, ClientConfig, Concerns, ReadPreferenceConfig, WriteConcernConfig, duration};
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{Event, EventBus, EventKind};
 pub use errors::classify;
@@ -95,6 +96,9 @@ impl DeploymentState {
 pub struct DriverBackend {
     client: mongodb::Client,
     deployment: Arc<DeploymentState>,
+    /// The read preference, read concern and write concern that replace the client's
+    /// ([`Backend::with_concerns`]); `None`: the client's.
+    options: Option<CollectionOptions>,
 }
 
 impl DriverBackend {
@@ -109,12 +113,58 @@ impl DriverBackend {
         let options = client_options(config, events, Arc::clone(&deployment)).await?;
         let client =
             mongodb::Client::with_options(options).map_err(|error| errors::configuration(error, &config.uri))?;
-        Ok(Self { client, deployment })
+        Ok(Self { client, deployment, options: None })
     }
 
+    /// The collection, with this backend's concerns.
     fn collection(&self, namespace: &Namespace) -> Collection<RawDocumentBuf> {
-        self.client.database(&namespace.database).collection(&namespace.collection)
+        let database = self.client.database(&namespace.database);
+        match &self.options {
+            Some(options) => database.collection_with_options(&namespace.collection, options.clone()),
+            None => database.collection(&namespace.collection),
+        }
     }
+
+    /// The database, with this backend's concerns.
+    fn database(&self, name: &str) -> mongodb::Database {
+        match &self.options {
+            Some(options) => self.client.database_with_options(
+                name,
+                DatabaseOptions::builder()
+                    .selection_criteria(options.selection_criteria.clone())
+                    .read_concern(options.read_concern.clone())
+                    .write_concern(options.write_concern.clone())
+                    .build(),
+            ),
+            None => self.client.database(name),
+        }
+    }
+}
+
+/// The driver's read preference for `config` (which is valid).
+fn read_preference(config: &ReadPreferenceConfig) -> Result<ReadPreference> {
+    let options = || {
+        if config.tags.is_empty() && config.max_staleness.is_none() {
+            return None;
+        }
+        let tag_sets = (!config.tags.is_empty()).then(|| {
+            config.tags.iter().map(|tags| tags.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).collect()
+        });
+        Some(
+            ReadPreferenceOptions::builder()
+                .tag_sets(tag_sets)
+                .max_staleness(config.max_staleness.map(duration))
+                .build(),
+        )
+    };
+    Ok(match config.mode.as_str() {
+        "primary" => ReadPreference::Primary,
+        "primaryPreferred" => ReadPreference::PrimaryPreferred { options: options() },
+        "secondary" => ReadPreference::Secondary { options: options() },
+        "secondaryPreferred" => ReadPreference::SecondaryPreferred { options: options() },
+        "nearest" => ReadPreference::Nearest { options: options() },
+        other => return Err(Error::invalid_argument(format!("unknown read preference mode {other:?}"))),
+    })
 }
 
 async fn client_options(
@@ -169,15 +219,8 @@ async fn client_options(
     if config.direct_connection.is_some() {
         options.direct_connection = config.direct_connection;
     }
-    if let Some(mode) = &config.read_preference {
-        let preference = match mode.as_str() {
-            "primary" => ReadPreference::Primary,
-            "primaryPreferred" => ReadPreference::PrimaryPreferred { options: None },
-            "secondary" => ReadPreference::Secondary { options: None },
-            "secondaryPreferred" => ReadPreference::SecondaryPreferred { options: None },
-            "nearest" => ReadPreference::Nearest { options: None },
-            other => return Err(Error::config(format!("unknown read_preference {other:?}"))),
-        };
+    if let Some(preference) = &config.read_preference {
+        let preference = read_preference(preference).map_err(|error| Error::config(error.into_info().message))?;
         options.selection_criteria = Some(SelectionCriteria::ReadPreference(preference));
     }
     if let Some(level) = &config.read_concern {
@@ -564,6 +607,27 @@ impl Backend for DriverBackend {
         "mongodb"
     }
 
+    fn with_concerns(&self, concerns: &Concerns) -> Result<Option<Arc<dyn Backend>>> {
+        if concerns.is_empty() {
+            return Ok(None);
+        }
+        let mut options = CollectionOptions::default();
+        if let Some(preference) = &concerns.read_preference {
+            options.selection_criteria = Some(SelectionCriteria::ReadPreference(read_preference(preference)?));
+        }
+        if let Some(level) = &concerns.read_concern {
+            options.read_concern = Some(read_concern(level).map_err(Error::invalid_argument)?);
+        }
+        if let Some(concern) = &concerns.write_concern {
+            options.write_concern = Some(write_concern(WriteConcern::default(), concern));
+        }
+        Ok(Some(Arc::new(Self {
+            client: self.client.clone(),
+            deployment: Arc::clone(&self.deployment),
+            options: Some(options),
+        })))
+    }
+
     async fn server_version(&self) -> Result<ServerVersion> {
         let mut command = RawDocumentBuf::new();
         command.append(cstr!("buildInfo"), 1);
@@ -610,7 +674,7 @@ impl Backend for DriverBackend {
     }
 
     async fn drop_database(&self, database: &str) -> Result<()> {
-        self.client.database(database).drop().await.map_err(classify)
+        self.database(database).drop().await.map_err(classify)
     }
 
     async fn list_collection_names(&self, database: &str) -> Result<Vec<String>> {
@@ -808,7 +872,9 @@ impl Backend for DriverBackend {
     }
 
     async fn list_indexes(&self, namespace: &Namespace) -> Result<CursorPage> {
-        match self.collection(namespace).list_indexes().batch().await.map_err(classify) {
+        // On the primary, whatever the read preference: what the indexes are now.
+        let collection = self.client.database(&namespace.database).collection::<RawDocumentBuf>(&namespace.collection);
+        match collection.list_indexes().batch().await.map_err(classify) {
             Ok(cursor) => first_page(cursor).await,
             // A collection that does not exist has no indexes.
             Err(error) if error.code == Some(NAMESPACE_NOT_FOUND) => {
@@ -827,7 +893,13 @@ impl Backend for DriverBackend {
     }
 
     async fn watch(&self, target: WatchTarget, request: WatchRequest) -> Result<Box<dyn ChangeStreamPort>> {
-        let stream = change_stream::DriverChangeStream::open(self.client.clone(), &self.deployment, target, request);
+        let stream = change_stream::DriverChangeStream::open(
+            self.client.clone(),
+            self.options.clone(),
+            &self.deployment,
+            target,
+            request,
+        );
         Ok(Box::new(stream.await?))
     }
 

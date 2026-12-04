@@ -35,6 +35,7 @@ from bsonic import change_stream as change_stream
 from bsonic import client as client
 from bsonic import codecs as codecs
 from bsonic import collection as collection
+from bsonic import concerns as concerns
 from bsonic import cursor as cursor
 from bsonic import database as database
 from bsonic import errors as errors
@@ -53,10 +54,11 @@ from bsonic.change_stream import (
     RawBatchChangeStream,
     ResumeToken,
 )
-from bsonic.client import Client, Compressor, ReadConcern, ReadPreference, WriteConcern
+from bsonic.client import Client, Compressor
 from bsonic.codecs import Codec, UUIDCodec
 from bsonic.collection import Collection, Filter, Index, IndexKeys, Projection, Sort
 from bsonic.collection import Document as DocumentDict
+from bsonic.concerns import ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
 from bsonic.cursor import Cursor, RawBatch, RawBatchCursor
 from bsonic.database import Database
 from bsonic.errors import (
@@ -84,7 +86,22 @@ from bsonic.errors import (
     WriteOutcomeUnknownError,
 )
 from bsonic.events import Event, EventHook, EventKind, LoggingConfig
-from bsonic.expressions import Attr, Path
+from bsonic.expressions import (
+    Attr,
+    Condition,
+    F,
+    Path,
+    RawPipeline,
+    SortKey,
+    UpdateAction,
+    and_,
+    not_,
+    or_,
+    path,
+    raw_filter,
+    raw_pipeline,
+    raw_update,
+)
 from bsonic.models import (
     Document,
     Model,
@@ -124,6 +141,7 @@ __all__ = [
     "Collection",
     "CommandError",
     "Compressor",
+    "Condition",
     "ConfigurationError",
     "Cursor",
     "Database",
@@ -135,6 +153,7 @@ __all__ = [
     "Event",
     "EventHook",
     "EventKind",
+    "F",
     "FieldError",
     "FieldNotLoadedError",
     "Filter",
@@ -162,8 +181,10 @@ __all__ = [
     "RawBatch",
     "RawBatchChangeStream",
     "RawBatchCursor",
+    "RawPipeline",
     "ReadConcern",
     "ReadPreference",
+    "ReadPreferenceMode",
     "Regex",
     "ResumeToken",
     "ServerError",
@@ -172,11 +193,13 @@ __all__ = [
     "Session",
     "ShutdownError",
     "Sort",
+    "SortKey",
     "Timestamp",
     "TransactionConflictError",
     "TransactionReadConcern",
     "UUIDCodec",
     "UnsupportedTopologyError",
+    "UpdateAction",
     "UpdateResult",
     "ValidationError",
     "WriteConcern",
@@ -188,12 +211,19 @@ __all__ = [
     "after_load",
     "after_save",
     "after_update",
+    "and_",
     "before_delete",
     "before_save",
     "before_update",
     "created_at",
     "field",
     "id_field",
+    "not_",
+    "or_",
+    "path",
+    "raw_filter",
+    "raw_pipeline",
+    "raw_update",
     "ttl",
     "undeclared",
     "updated_at",

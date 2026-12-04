@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from bsonic._core import DocumentPlan, ObjectId
+from bsonic._core import DocumentPlan, EncodedValue, ObjectId, ValueKind
 from bsonic.attributes import MISSING, FieldInfo, Role
 from bsonic.errors import FieldError, validation_error
 
@@ -101,14 +101,15 @@ def field_errors(name: str, error: ValueError | Invalid, value: Any) -> list[Fie
 
 def raise_invalid(model: type, errors: Sequence[FieldError]) -> typing.NoReturn:
     """Raises the :class:`~bsonic.ValidationError` of ``errors`` (dict keys masked in the message)."""
-    summary = "; ".join(f"{_mask_keys(error.path)}: {error.message}" for error in errors)
+    summary = "; ".join(f"{mask_keys(error.path)}: {error.message}" for error in errors)
     raise validation_error(f"{model.__name__} is invalid: {summary}", errors)
 
 
 _KEY_IN_PATH: Final = re.compile(r"\[(?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")\]")
 
 
-def _mask_keys(path: str) -> str:
+def mask_keys(path: str) -> str:
+    """``path`` with its dict keys masked (``labels[…]``): keys may hold personal data."""
     return _KEY_IN_PATH.sub("[…]", path)
 
 
@@ -128,9 +129,27 @@ class TypeSpec:
         documents: The embedded document classes it refers to (their plans must be defined).
         literal: The values of a ``Literal`` (``None`` for other types).
         sized: Whether values have a length (``min_length=`` and ``max_length=`` apply).
+        form: What the type is: the first item of ``kind`` (``"list"``, ``"optional"``, ...), or
+            ``kind`` itself (``"str"``).
+        element: The type of the elements of a list, tuple or set, or of a dict's values.
+        inner: The type of ``X | None``'s values other than ``None``.
     """
 
-    __slots__ = ("accepts", "bson", "check", "documents", "kind", "literal", "name", "nullable", "sized")
+    __slots__ = (
+        "accepts",
+        "bson",
+        "check",
+        "documents",
+        "element",
+        "form",
+        "inner",
+        "kind",
+        "literal",
+        "name",
+        "nullable",
+        "sized",
+        "value_kind",
+    )
 
     def __init__(
         self,
@@ -144,6 +163,8 @@ class TypeSpec:
         documents: tuple[type, ...] = (),
         literal: tuple[Any, ...] | None = None,
         sized: bool = False,
+        element: TypeSpec | None = None,
+        inner: TypeSpec | None = None,
     ) -> None:
         self.name = name
         self.kind = kind
@@ -154,6 +175,23 @@ class TypeSpec:
         self.documents = documents
         self.literal = literal
         self.sized = sized
+        self.form: str = kind if isinstance(kind, str) else kind[0]
+        self.element = element
+        self.inner = inner
+        self.value_kind: ValueKind | None = None
+
+    def encode(self, value: Any, what: object) -> EncodedValue:
+        """``value`` (checked already) encoded as this type stores it, for a filter or an update.
+
+        Raises:
+            InvalidDocumentError: The value is not of the type, or holds a key that MongoDB would
+                read as an operator or a path; ``what`` names it in the message (a ``str``, or an
+                object whose ``repr()`` does, taken only then).
+        """
+        value_kind = self.value_kind
+        if value_kind is None:
+            value_kind = self.value_kind = ValueKind(self.kind)
+        return value_kind.encode(value, what)
 
     def __repr__(self) -> str:
         return f"TypeSpec({self.name})"
@@ -445,6 +483,7 @@ def _sequence_spec(origin: type, element: TypeSpec) -> TypeSpec:
         frozenset({"array"}),
         documents=element.documents,
         sized=True,
+        element=element,
     )
 
 
@@ -493,6 +532,7 @@ def _dict_spec(element: TypeSpec) -> TypeSpec:
         frozenset({"object"}),
         documents=element.documents,
         sized=True,
+        element=element,
     )
 
 
@@ -533,6 +573,7 @@ def _optional_spec(inner: TypeSpec) -> TypeSpec:
         documents=inner.documents,
         literal=inner.literal,
         sized=inner.sized,
+        inner=inner,
     )
 
 

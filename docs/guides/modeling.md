@@ -34,8 +34,8 @@ User.age                                 # the field's path, for queries and ind
 
 Type checkers know the constructor (which fields are required, and their types), the values on
 instances (`ada.age` is `int | None`) and the paths on the class (`User.age` is
-`Attr[int | None]`). Reading a value runs no Python code: values live in the instance's
-`__slots__`.
+`Attr[int | None]`), which build conditions and updates ([Queries and updates](queries.md)).
+Reading a value runs no Python code: values live in the instance's `__slots__`.
 
 Reading and writing models through a client (repositories) comes in the next release. Until
 then, `to_document()` and `from_document()` convert to and from the documents that the client's
