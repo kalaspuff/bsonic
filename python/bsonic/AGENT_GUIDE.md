@@ -601,7 +601,9 @@ from bsonic import testing
 
 @pytest.fixture
 async def client():
-    async with testing.memory_client() as client:  # server_version="7.0", topology="standalone"
+    # MongoDB 8.0, a replica set of one member; memory_client(server_version="7.0") or
+    # memory_client(topology="standalone") to test those.
+    async with testing.memory_client() as client:
         await client.ensure_indexes(User)
         yield client
 
