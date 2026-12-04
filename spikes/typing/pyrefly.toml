@@ -1,0 +1,3 @@
+# pyrefly's settings for this prototype, so that it reads none of the repository's.
+project-includes = ["slotmodel.py", "cases.py"]
+python-version = "3.12"
