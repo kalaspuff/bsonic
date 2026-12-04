@@ -502,6 +502,78 @@ async def test_middleware_sees_the_database_of_each_write_of_a_batch_writer(
         await other.drop()
 
 
+async def failing_audit(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
+    """Middleware that raises after the server applied a batch's writes."""
+    response = await call_next(request)
+    if request.operation == "bulk_write" and request.database is not None and not request.database.endswith("_x"):
+        raise RuntimeError("the audit failed after the write")
+    return response
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+async def test_writes_answered_before_middleware_raised_are_never_sent_again(
+    models: bsonic.Client, members: bsonic.Repository[Member], ordered: bool
+) -> None:
+    member = await members.create(Member(email="counted@example.com"))
+    new = Member(email="new@example.com")
+    batch = models.batch_writer(ordered=ordered)
+    batch.create(new)
+    batch.update(member, Member.visits.increment())  # one part in order too: it ends there
+    remove = models.use(failing_audit)
+    try:
+        with pytest.raises(RuntimeError, match="the audit failed"):
+            await batch.flush()
+    finally:
+        remove()
+    # Settled from the server's answer: written, bound, hooks run, counted, and no longer queued.
+    assert len(batch) == 0
+    assert batch.result == bsonic.BatchWriteResult(created=1, updated=1)
+    assert new.is_loaded
+    assert new.events == ["before_save", "after_save"]
+    assert member.events[-2:] == ["before_update", "after_update"]
+    assert await batch.flush() == bsonic.BatchWriteResult()  # sends nothing again
+    assert (await members.get_or_raise(member.id)).visits == 1
+    assert await members.collection.count_documents({"email": "new@example.com"}) == 1
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+async def test_a_batch_over_two_databases_settles_the_part_whose_middleware_raised(
+    client: bsonic.Client, models: bsonic.Client, database: bsonic.Database, ordered: bool
+) -> None:
+    other = client[f"{database.name}_x"]
+
+    class Entry(bsonic.Model, collection="entries", database=other.name):
+        note: Attr[str]
+
+    account, entry = Account(owner="ada"), Entry(note="a")
+    batch = models.batch_writer(ordered=ordered)
+    batch.create(account)  # the middleware raises after this database's answer
+    batch.create(entry)
+    remove = models.use(failing_audit)
+    try:
+        if ordered:
+            # An ordered batch stops after that part: the next is not sent.
+            with pytest.raises(bsonic.BatchWriteError) as caught:
+                await batch.flush()
+            assert isinstance(caught.value.__cause__, RuntimeError)
+            assert [write.target for write in caught.value.unsent] == [entry]
+            assert caught.value.failed == ()
+        else:
+            # Each database's part goes on its own: both are written.
+            with pytest.raises(RuntimeError, match="the audit failed"):
+                await batch.flush()
+    finally:
+        remove()
+        written = await client[other.name]["entries"].count_documents({})
+        await other.drop()
+    assert account.is_loaded
+    assert await models.model(Account).collection.count_documents({}) == 1
+    assert entry.is_loaded is not ordered
+    assert written == (0 if ordered else 1)
+    assert batch.result == bsonic.BatchWriteResult(created=1 if ordered else 2)
+    assert len(batch) == 0
+
+
 async def test_usage_records_count_what_a_batch_wrote(
     models: bsonic.Client, members: bsonic.Repository[Member]
 ) -> None:

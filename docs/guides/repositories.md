@@ -311,6 +311,11 @@ refused document too, for a quarter of the client's CPU.
 - **Unknown outcomes.** A write whose request was sent and lost its answer (a broken connection
   after the driver's retry, or the client's `timeout`) fails with `WriteOutcomeUnknownError`: it
   may have been applied, and bsonic does not send it again.
+- **Answered is settled.** [Middleware](observability.md#middleware) that raises after the server
+  answered does not make the writes look unsent: they are settled from the answer (bound, hooks
+  run, counted in the result), a batch writer does not queue them again, and the exception is raised
+  then. An ordered batch sends nothing after that request; the writes it did not send are in
+  `BatchWriteError.unsent`, whose cause is the middleware's exception.
 - **Updates** send `updateOne`, as `update(returning=False)` does: the instance is left as it was
   (`refresh()` it before saving it). A delete of a document that is gone already is no error, and
   counts as no delete.
