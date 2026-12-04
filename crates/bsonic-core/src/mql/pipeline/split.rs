@@ -11,7 +11,7 @@
 use bson::{Bson, Document};
 
 use crate::mql::dependencies::{Changes, Dependencies, Modified, is_path_prefix_of, overlap};
-use crate::mql::path::is_all_digits;
+use crate::mql::path::is_strict_position;
 
 /// A part of a filter: a field and its condition, or a top-level operator (`$or`, `$nor`, ...).
 #[derive(Clone, Debug)]
@@ -50,16 +50,11 @@ fn add_part_dependencies(name: &str, value: &Bson, dependencies: &mut Dependenci
 fn dependency_of(path: &str) -> String {
     let parts: Vec<&str> = path.split('.').collect();
     for (index, part) in parts.iter().enumerate().skip(1) {
-        if is_numeric_strict(part) {
+        if is_strict_position(part) {
             return parts[..index].join(".");
         }
     }
     path.to_owned()
-}
-
-/// `FieldRef::isNumericPathComponentStrict`: digits, without a leading zero unless `0`.
-fn is_numeric_strict(part: &str) -> bool {
-    !part.is_empty() && is_all_digits(part) && (part.len() == 1 || !part.starts_with('0'))
 }
 
 /// Splits a filter by what a stage changes. Returns the part that may move ahead of the stage,
