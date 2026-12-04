@@ -21,6 +21,7 @@ recorded in [docs/adr](adr/README.md).
 │  repository.py Repository: a model's reads and writes, conditional by id     │
 │  batch.py      BatchWriter: many writes in one call, an outcome each         │
 │  query.py      Query, QueryCursor, Page: typed finds, read-ahead, pages      │
+│  aggregation.py Aggregation, accumulators: typed pipelines, result models    │
 │  indexes.py    ShardKey, the indexes a model declares, ensure_indexes()      │
 │  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
 │  client.py     Client: settings, lazy connection, event pump, metrics; the   │
@@ -328,6 +329,11 @@ collections (concerns, events, metrics, and sessions later) applies to models to
   condition and the guards. `save()` sends the difference that `diff_documents()` (`encoder.rs`)
   computes between the new encoding and the stored bytes. When a filter matches nothing, one
   read by id from the primary tells which error to raise.
+* **Aggregations** (`aggregation.py`) are immutable builders of a pipeline. Each stage is
+  compiled when it is added, against the shape of the documents there: the model's, a lookup's
+  model under the field it added, the result model of `into()` or `project()`, or none after a
+  `group()` (`F()` paths only). Results are read as raw batches and decoded by the result
+  model's plan, unbound ([ADR 0024](adr/0024-model-aggregations.md)).
 * **Indexes and shard keys** (`indexes.py`) are resolved from the model's declarations into
   stored keys, names and partial filters, checked when the class is created and compared with the
   collections' by `client.ensure_indexes()`. Writes turn duplicate key errors into
@@ -446,6 +452,7 @@ These are relied upon across layers; tests cover each of them.
 | Model documents ⇄ instances | `crates/bsonic-py/src/{plan,decoder,encoder,instance}.rs` |
 | Typed paths, conditions, sort keys and update actions | `python/bsonic/expressions.py` |
 | Repositories, queries and pages | `python/bsonic/repository.py`, `python/bsonic/query.py` |
+| Aggregations of models | `python/bsonic/aggregation.py` |
 | Change streams of models | `python/bsonic/changes.py`, `crates/bsonic-py/src/change.rs` |
 | Indexes and shard keys of models | `python/bsonic/indexes.py` |
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |

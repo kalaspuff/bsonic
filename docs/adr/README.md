@@ -32,3 +32,4 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0020](0020-pydantic-models.md) | Pydantic models built in Rust as `model_construct()` builds them when that gives what validation would, and validated by pydantic per document otherwise | Accepted |
 | [0021](0021-unknown-write-outcomes.md) | A write sent without an answer is never sent again: it raises `WriteOutcomeUnknownError`, a cancelled one finishes detached, and a model instance settles it with a read | Accepted |
 | [0022](0022-model-change-streams.md) | Model change streams decode raw events by route and entity, join split events, and move their token only past whole changes | Accepted |
+| [0024](0024-model-aggregations.md) | Model aggregations are immutable builders whose paths follow the documents of each stage, with results decoded by result models' plans | Accepted |

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,16 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
         and "db.client.connection.count" in result["metrics"]
     ),
     "transactions": lambda balances: balances == {"ada": 70, "grace": 50},
+    "model_aggregation": lambda result: (
+        result
+        == {
+            "revenue": [("NO", 1, Decimal("99.90"), Decimal("99.90")), ("SE", 2, Decimal("42.50"), Decimal("30.00"))],
+            "products": [("tea", 4), ("pot", 2)],
+            "cards": [("Ada", "$name"), ("Alan", "$name")],
+            "counted": {"customers": 2},
+            "batches": [2, 1],
+        }
+    ),
     "models": lambda result: (
         result
         == {

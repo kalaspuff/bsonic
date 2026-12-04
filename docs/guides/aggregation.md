@@ -1,0 +1,277 @@
+# Aggregations of models
+
+A model's aggregation is a pipeline built with the typed paths that queries take
+([Queries and updates](queries.md)): stages that match, sort, group, unwind and look up
+documents, accumulators that sum and collect them, and a result model that bsonic's Rust core
+decodes the results into. Raw stages cover what the builder does not.
+
+```python
+import bsonic
+from bsonic import Attr, field
+
+
+class Address(bsonic.Document):
+    city: Attr[str]
+
+
+class User(bsonic.Model, collection="users"):
+    name: Attr[str]
+    active: Attr[bool] = field(default=True)
+    age: Attr[int | None] = field(default=None)
+    tags: Attr[list[str]] = field(default_factory=list)
+    address: Attr[Address | None] = field(default=None)
+
+
+class CityStats(bsonic.Document):
+    city: Attr[str] = field(stored_name="_id")
+    users: Attr[int]
+    average_age: Attr[float | None]
+
+
+top = await (
+    User.aggregate(client)                      # or client.model(User).aggregate()
+    .match(User.active == True)
+    .group(User.address.city, users=bsonic.count(), average_age=bsonic.avg(User.age))
+    .into(CityStats)
+    .sort(CityStats.users.desc())
+    .limit(10)
+    .all()
+)  # list[CityStats]
+```
+
+That sends:
+
+```python
+[
+    {"$match": {"active": {"$eq": True}}},
+    {"$group": {"_id": "$address.city", "users": {"$sum": 1}, "average_age": {"$avg": "$age"}}},
+    {"$sort": {"users": -1}},
+    {"$limit": 10},
+]
+```
+
+An aggregation is immutable: each method returns a new one, so a partial pipeline can be kept
+and extended. Nothing is sent until it is read. `to_pipeline()` shows the stages as they are
+sent, and `repr()` names them: `<bsonic.Aggregation User: $match, $group, $sort, $limit →
+CityStats>`.
+
+## Stages
+
+| Method | MongoDB stage | Results after it |
+| --- | --- | --- |
+| `match(User.age >= 18, ...)` | `$match` (conditions as queries compile them) | unchanged |
+| `sort(User.age.desc(), User.name)` | `$sort` | unchanged |
+| `skip(n)`, `limit(n)` | `$skip`, `$limit` | unchanged |
+| `group(by, **accumulators)` | `$group` | dicts |
+| `project(Model, **fields)` | `$project` | `Model` |
+| `unwind(User.tags, preserve_empty=False, include_index=None)` | `$unwind` | dicts |
+| `lookup(Order, local=User.id, foreign=Order.customer_id, into="orders")` | `$lookup` (equality) | dicts |
+| `stage(bsonic.raw_pipeline([...]))` | the stages as given | dicts |
+| `into(Model)` | none: declares the documents | `Model` |
+
+`User.aggregate(client, bsonic.raw_pipeline([...]))` starts with raw stages.
+
+## Paths at each stage
+
+Paths name the fields of the documents at the stage they are used in, and bsonic refuses a path
+that does not, before anything is sent:
+
+- At first, the documents are the model's: `User.age`, `User.address.city`.
+- After `group()`, the documents are the groups. `into(Model)` declares them, and its paths name
+  their fields from then on; until then, `bsonic.F("users")` names a field.
+- `project(Model)` and `into(Model)` make the documents `Model`'s.
+- After `lookup(Order, ..., into="orders")`, `Order`'s paths name the documents it added:
+  `Order.total > 100` compiles to `{"orders.total": {"$gt": 100}}`. A model looked up twice is
+  ambiguous; name its fields with `bsonic.F("orders.total")`.
+- After `unwind(User.tags)`, `User.tags` names one element of the array.
+
+`match()` and `sort()` take paths through arrays as queries do: `Order.lines.sku == "x"` matches
+an order with any such line. `group()`, `project()` and `unwind()` put paths in expressions,
+which read a path through an array as the list of its elements' values, so that
+`bsonic.sum(Order.lines.qty)` would sum no number. bsonic refuses such a path there until the
+array is unwound: `unwind(Order.lines)`, and `unwind(bsonic.F("orders"))` for the list of
+documents a lookup added.
+
+```python
+orders.aggregate().unwind(Order.lines).group(Order.lines.sku, items=bsonic.sum(Order.lines.qty))
+# [{"$unwind": {"path": "$lines"}}, {"$group": {"_id": "$lines.sku", "items": {"$sum": "$lines.qty"}}}]
+```
+
+```python
+users.aggregate().group(User.address.city, users=bsonic.count()).sort(User.name)
+# TypeError: User.name: after group(), the documents are the groups, not User documents: declare
+# them with into(Model) and use its paths (into(CityStats).sort(CityStats.users)), or bsonic.F("name")
+```
+
+`stage()` cannot know what its raw stages change: paths of the documents before them still
+compile.
+
+## Groups and accumulators
+
+`group(by, **accumulators)` makes one document per value of `by`, its `_id`, with a field for
+each accumulator. A result model names the `_id` with `field(stored_name="_id")`.
+
+```python
+users.aggregate().group(User.address.city, users=bsonic.count())              # _id: the city
+users.aggregate().group({"city": User.address.city, "active": User.active})   # _id: {"city": ..., "active": ...}
+users.aggregate().group(None, users=bsonic.count())                           # one group, _id: None
+```
+
+| Accumulator | MongoDB | Its value |
+| --- | --- | --- |
+| `bsonic.count()` | `{"$sum": 1}` | `int` |
+| `bsonic.sum(User.visits)` | `$sum` | the field's number type, or `timedelta`; `0` for no numbers |
+| `bsonic.avg(User.age)` | `$avg` | `float \| None` (`Decimal \| None` of `Decimal` fields); `None` for no numbers |
+| `bsonic.min(User.age)`, `bsonic.max(...)` | `$min`, `$max` | the field's type, or `None` |
+| `bsonic.first(User.name)`, `bsonic.last(...)` | `$first`, `$last` | the field's type, or `None` |
+| `bsonic.first(User)`, `bsonic.last(User)` | `$first`/`$last` of `$$ROOT` | the whole document |
+| `bsonic.push(User.age)`, `bsonic.push(User)` | `$push` | a list of the values or documents |
+| `bsonic.add_to_set(User.age)` | `$addToSet` | the distinct values (a list, or a set field) |
+
+`bsonic.sum`, `bsonic.min` and `bsonic.max` are accumulators: they are left out of
+`from bsonic import *`, which keeps Python's builtins. `sum()` and `avg()` take paths of numbers
+(and `sum()` of `timedelta`s, stored as milliseconds), and type checkers refuse others. `first`
+and `last` follow the order of the documents, so sort them first. `add_to_set()` of an array
+field adds each whole array, as `push()` does: unwind it first to collect its elements.
+
+`bsonic.push(Order)` after a lookup into `orders` and `unwind(bsonic.F("orders"))` collects
+the documents the lookup added.
+
+## Result models
+
+`into(Model)` decodes each result with the model's plan, as reads of the model do, straight
+from the server's batches. `Model` is a `bsonic.Document`, a `bsonic.Model` or a pydantic model
+(`BaseModel` or `bsonic.PydanticModel`). After `group()` or `project()`, bsonic knows the fields
+of the documents, and checks before sending that they fill every required field of the model,
+and that each accumulator fills a field that can hold its values:
+
+```python
+users.aggregate().group(User.address.city, users=bsonic.avg(User.age)).into(CityStats)
+# TypeError: into(CityStats): CityStats.users is int, which cannot hold the value of
+# bsonic.avg(User.age): declare it as float
+```
+
+`project(Model, **fields)` keeps the fields of `Model` (each by its stored name, and the names
+it reads), and decodes into it. A keyword gives a field a value: a path of the documents, or a
+constant that the field checks and that is sent as a `$literal`:
+
+```python
+class UserCard(bsonic.Document):
+    name: Attr[str]
+    city: Attr[str | None]
+    kind: Attr[str]
+
+
+cards = await users.aggregate().project(UserCard, city=bsonic.F("address.city"), kind="user").all()
+# {"$project": {"_id": 0, "name": 1, "city": "$address.city", "kind": {"$literal": "user"}}}
+```
+
+Results are not stored documents: a `bsonic.Model` result is not bound to a repository, and
+`save()` on it raises `RuntimeError`. Its hooks that run after a load (`after_load`) do run.
+
+A result that does not fit the model raises `DocumentDecodeError`, unless
+`on_decode_error("skip")` (or the result model's own `on_decode_error` option) leaves it out with
+a `document.skipped` event, or a function returns an instance in its place
+([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
+
+## Lookups
+
+```python
+class Order(bsonic.Model, collection="orders"):
+    customer_id: Attr[bsonic.ObjectId]
+    total: Attr[Decimal]
+
+
+class Placed(bsonic.Document):      # what results keep of an order: models are not embedded
+    total: Attr[Decimal]
+
+
+class Customer(bsonic.Document):
+    name: Attr[str]
+    orders: Attr[list[Placed]]
+
+
+customers = await (
+    users.aggregate()
+    .lookup(Order, local=User.id, foreign=Order.customer_id, into="orders")
+    .match(Order.total > Decimal(100))   # users with an order over 100
+    .into(Customer)
+    .all()
+)
+
+spent = await (
+    users.aggregate()
+    .lookup(Order, local=User.id, foreign=Order.customer_id, into="orders")
+    .unwind(bsonic.F("orders"))          # one document per order
+    .group(User.id, spent=bsonic.sum(Order.total))
+    .all()
+)
+```
+
+Each document gets the list of the other model's documents whose `foreign` path equals its
+`local` one, empty when none does. The other model's collection must be in the same database. A
+subclass of a polymorphic model finds its own entities only. Lookups with pipelines of their own
+go through raw stages.
+
+## Raw stages and variables
+
+`stage(bsonic.raw_pipeline([...]))` appends stages in MongoDB's own language, sent as given, for
+whatever the builder does not cover (`$facet`, `$bucket`, `$geoNear`, `$search`, computed
+fields). In their expressions a string that starts with `$` is a field path, so values from user
+input go in `let()` variables, which bsonic sends as `$literal`s, and the stages name them
+`$$name`:
+
+```python
+named = await (
+    users.aggregate()
+    .let(name=body["name"])   # a value, whatever it holds
+    .stage(bsonic.raw_pipeline([{"$match": {"$expr": {"$eq": ["$name", "$$name"]}}}]))
+    .all()
+)
+```
+
+Everything else the builder emits keeps values as values too: conditions compile as queries'
+do, `project()` constants are `$literal`s, and the names of groups, accumulators, lookups and
+indexes are checked so that MongoDB never reads them as operators or paths.
+
+## Options
+
+| Method | Default | Description |
+| --- | --- | --- |
+| `allow_disk_use(True)` | the server's | Let stages that outgrow their memory limit write temporary files |
+| `batch_size(n)` | the server's | Results per batch |
+| `prefetch(n)` | `1` | Batches read ahead while iterating (`0`: each when it is needed) |
+| `hint(index)` | none | An `Index` declared on the model, its name, or its keys |
+| `collation({...})` | the collection's | Language-aware string comparison |
+| `timeout(seconds)` | none | The server's time limit for each request (`OperationTimeoutError`) |
+| `comment("...")` | none | Shown in the server's logs and profiler |
+| `let(**variables)` | none | Variables of raw stages, sent as `$literal`s |
+| `read_preference(...)` | the repository's | Which members serve the aggregation |
+| `read_concern(...)` | the repository's | The read concern level |
+| `on_decode_error(policy)` | the result model's, else `"raise"` | What to do with a result that does not fit |
+
+A subclass of a polymorphic model aggregates its own entities: its pipeline starts with a
+`$match` of their entity names.
+
+## Reading the results
+
+```python
+async for stats in aggregation:                 # batch by batch, the next read ahead
+    ...
+first = await aggregation.first()               # or None; sent with {"$limit": 1}
+only = await aggregation.one()                  # DocumentNotFoundError, or ValueError for several
+every = await aggregation.all()
+
+async with aggregation.batch_size(500).cursor() as cursor:   # closes the server's cursor
+    async for batch in cursor.batches():        # list[CityStats], as the server sends them
+        ...
+```
+
+`all()` runs in one `User.aggregate` span, the parent of its `aggregate` and `getMore` commands
+([Observability](observability.md)).
+
+## In tests
+
+The in-memory MongoDB ([Testing](testing.md)) runs every stage and accumulator the builder
+emits. It refuses `let()` variables and collations other than the simple one, by name: tests of
+those run against a server.

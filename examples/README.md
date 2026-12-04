@@ -17,6 +17,7 @@ needs no server.
 | [quickstart.py](quickstart.py) | A unique index, inserts, queries with sort and projection, updates, duplicate keys, deletes |
 | [models.py](models.py) | Models in a repository: creates, reads by id, saves of what changed with a version check, guarded and conditional updates, batches, typed queries, keyset pages |
 | [pydantic_models.py](pydantic_models.py) | Pydantic models stored by bsonic (`bsonic.PydanticModel`): markers, an existing model subclassed, validators on reads, typed paths through `bsonic.attr()`, a discriminated union, JSON responses |
+| [model_aggregation.py](model_aggregation.py) | Aggregations of models: a lookup, an unwind and a group with typed accumulators decoded into a result model, the elements of an array grouped, `project()` with a constant from user input, a raw stage, a cursor's batches |
 | [aggregation.py](aggregation.py) | Cursors read in batches, `to_list(length)`, an aggregation pipeline, `$literal` for untrusted values |
 | [observability.py](observability.py) | Event hooks, logging configuration, slow operations, the client's metrics, a request's usage records (`collect()`), middleware that refuses an operation and audits writes, OpenTelemetry spans and metrics |
 | [read_preference_and_concerns.py](read_preference_and_concerns.py) | Settings on a database, a collection and a call; reading your own writes from secondaries in a causally consistent session |

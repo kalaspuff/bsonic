@@ -111,6 +111,11 @@ ada.model_dump_json()  # '{"id":"…","email":"ada@example.com","name":"Ada","vi
   a version check, and applies typed updates whose guards keep fields within their bounds;
   instances it read write themselves (`await user.save()`). Batches of writes, of any models, go
   in one request, and each write gets its own outcome (`client.batch_writer()`).
+- **Typed aggregations** ([aggregation guide](docs/guides/aggregation.md)):
+  `User.aggregate(client).match(...).group(User.address.city, users=bsonic.count()).into(CityStats)`
+  builds a pipeline with typed paths and accumulators, checks before sending that the groups fill
+  the result model, and decodes the results into it in Rust; lookups between models, unwinds,
+  projections, and raw stages for the rest.
 - **An in-memory MongoDB for tests** ([testing guide](docs/guides/testing.md)):
   `bsonic.testing.memory_client()` runs what bsonic sends in the process, answered as MongoDB 7.0
   or 8.0 answers it (errors included) by a query engine that differential tests hold to real
