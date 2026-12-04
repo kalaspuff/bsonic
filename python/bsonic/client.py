@@ -253,8 +253,7 @@ class Client:
 
     @property
     def store(self) -> MemoryStore | None:
-        """The in-memory MongoDB the client uses (:mod:`bsonic.testing`), or ``None`` for a
-        deployment."""
+        """The in-memory MongoDB the client uses (:mod:`bsonic.testing`); ``None`` for a server."""
         return self._store
 
     # ---- lifecycle ------------------------------------------------------------------------

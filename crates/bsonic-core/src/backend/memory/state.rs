@@ -179,9 +179,7 @@ impl Record {
     fn prune(&mut self, oldest: Option<u64>) -> bool {
         let keep_from = match oldest {
             None => self.versions.len().saturating_sub(1),
-            Some(oldest) => {
-                self.versions.iter().rposition(|(committed, _)| *committed <= oldest).unwrap_or(0)
-            }
+            Some(oldest) => self.versions.iter().rposition(|(committed, _)| *committed <= oldest).unwrap_or(0),
         };
         if keep_from > 0 {
             self.versions.drain(..keep_from);

@@ -89,15 +89,17 @@ async def test_upserts_return_the_new_id(collection: bsonic.Collection) -> None:
     assert replaced.upserted_id == "grace"
 
 
-async def test_pipeline_updates_and_array_filters(collection: bsonic.Collection) -> None:
-    await collection.insert_one({"_id": 1, "first": "Ada", "last": "Lovelace", "scores": [50, 90, 70]})
+@pytest.mark.server("pipeline-style updates")
+async def test_pipeline_updates(collection: bsonic.Collection) -> None:
+    await collection.insert_one({"_id": 1, "first": "Ada", "last": "Lovelace"})
     await collection.update_one({"_id": 1}, [{"$set": {"full": {"$concat": ["$first", " ", "$last"]}}}])
+    assert await collection.find_one({"_id": 1}, projection={"full": 1}) == {"_id": 1, "full": "Ada Lovelace"}
+
+
+async def test_array_filters(collection: bsonic.Collection) -> None:
+    await collection.insert_one({"_id": 1, "scores": [50, 90, 70]})
     await collection.update_one({"_id": 1}, {"$set": {"scores.$[low]": 0}}, array_filters=[{"low": {"$lt": 60}}])
-    assert await collection.find_one({"_id": 1}, projection={"full": 1, "scores": 1}) == {
-        "_id": 1,
-        "full": "Ada Lovelace",
-        "scores": [0, 90, 70],
-    }
+    assert await collection.find_one({"_id": 1}) == {"_id": 1, "scores": [0, 90, 70]}
 
 
 async def test_updates_must_be_operators_and_replacements_must_not(collection: bsonic.Collection) -> None:
@@ -186,6 +188,15 @@ async def test_aggregate(collection: bsonic.Collection) -> None:
     await collection.insert_many([{"country": country, "n": n} for n, country in enumerate("ABABA")])
     pipeline = [{"$group": {"_id": "$country", "users": {"$sum": 1}}}, {"$sort": {"_id": 1}}]
     assert await collection.aggregate(pipeline).to_list() == [{"_id": "A", "users": 3}, {"_id": "B", "users": 2}]
+    above = collection.aggregate(
+        [{"$match": {"$expr": {"$gte": ["$n", 3]}}}, {"$project": {"_id": 0, "n": 1}}, {"$sort": {"n": 1}}]
+    )
+    assert await above.to_list() == [{"n": 3}, {"n": 4}]
+
+
+@pytest.mark.server("aggregate's let variables")
+async def test_aggregate_let(collection: bsonic.Collection) -> None:
+    await collection.insert_many([{"n": n} for n in range(5)])
     limited = collection.aggregate(
         [{"$match": {"$expr": {"$gte": ["$n", "$$minimum"]}}}, {"$project": {"_id": 0, "n": 1}}, {"$sort": {"n": 1}}],
         let={"minimum": 3},
@@ -211,11 +222,17 @@ async def test_untrusted_values_wrapped_in_eq_match_literally(collection: bsonic
     assert literal == [{"value": "$password"}]
 
 
-async def test_hints_collations_and_comments(collection: bsonic.Collection) -> None:
-    await collection.create_index("name")
+@pytest.mark.server("collations other than the simple one")
+async def test_collations(collection: bsonic.Collection) -> None:
     await collection.insert_many([{"name": "ada"}, {"name": "Ada"}, {"name": "grace"}])
     collation = {"locale": "en", "strength": 2}
     assert await collection.count_documents({"name": "ADA"}, collation=collation) == 2
+
+
+async def test_hints_and_comments(collection: bsonic.Collection) -> None:
+    await collection.create_index("name")
+    await collection.insert_many([{"name": "ada"}, {"name": "Ada"}, {"name": "grace"}])
+    assert await collection.count_documents({"name": "ada"}, collation={"locale": "simple"}) == 1
     found = await collection.find({"name": {"$gte": ""}}, hint="name_1", comment="tests", sort={"name": 1}).to_list()
     assert [document["name"] for document in found] == ["Ada", "ada", "grace"]
     assert await collection.find_one({"name": "ada"}, hint=[("name", 1)]) is not None

@@ -60,6 +60,8 @@ pub(super) struct Index {
     partial: Option<Filter>,
     /// The TTL index's time to live, in seconds.
     pub expire_after: Option<f64>,
+    /// A collation other than the simple one, as the driver sent it.
+    pub collation: Option<RawDocumentBuf>,
     /// The specification `listIndexes` reports.
     pub spec: RawDocumentBuf,
     /// The records whose latest version or pending change has each key (unique indexes only).
@@ -78,6 +80,7 @@ impl Index {
             sparse: None,
             partial: None,
             expire_after: None,
+            collation: None,
             spec: rawdoc! { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
             entries: BTreeMap::new(),
         }
@@ -122,15 +125,25 @@ impl Index {
             }
             fields.push(field.as_str().to_owned());
         }
-        if let Some(collation) = &spec.collation
-            && collation.get_str("locale").ok() != Some("simple")
-        {
-            return Err(Error::unsupported(
-                "bsonic's in-memory MongoDB does not implement collations other than the simple one; run this \
-                 against a MongoDB server",
+        // A collation as the driver sends it (the simple one: none); one that is not simple changes
+        // nothing the in-memory backend answers unless the index is unique, or a TTL index with a
+        // partial filter (which compare strings by it), and those it refuses.
+        let collation = match crate::backend::parse_collation(spec.collation.as_ref())? {
+            Some(collation) if collation.locale != "simple" => Some(
+                bson::serialize_to_raw_document_buf(&collation)
+                    .map_err(|error| Error::invalid_argument(format!("invalid collation: {error}")))?,
+            ),
+            _ => None,
+        };
+        let unique = spec.unique == Some(true);
+        if collation.is_some() && unique {
+            return Err(super::not_implemented("unique indexes with a collation other than the simple one"));
+        }
+        if collation.is_some() && spec.expire_after.is_some() && spec.partial_filter.is_some() {
+            return Err(super::not_implemented(
+                "TTL indexes with a partial filter and a collation other than the simple one",
             ));
         }
-        let unique = spec.unique == Some(true);
         if spec.sparse == Some(true) && spec.partial_filter.is_some() {
             return Err(cannot_create(format!(
                 "Error in specification {{ key: {}, name: \"{name}\" }} :: caused by :: cannot mix \
@@ -154,15 +167,21 @@ impl Index {
             ));
         }
         let partial = match &spec.partial_filter {
-            Some(filter) => Some(Filter::parse(Doc::Raw(filter), options).map_err(super::engine_error)?),
+            Some(filter) => Some(Filter::parse_partial(Doc::Raw(filter), options).map_err(|error| {
+                super::engine_error(match error {
+                    mql::Error::Server { code, message } => mql::Error::Server {
+                        code,
+                        message: format!("Error in specification {} :: caused by :: {message}", request(spec, &name)),
+                    },
+                    other => other,
+                })
+            })?),
             None => None,
         };
         let sparse = if spec.sparse == Some(true) {
             let mut any = bson::Document::new();
-            let clauses: Vec<Bson> = fields
-                .iter()
-                .map(|field| Bson::Document(bson::doc! { field.as_str(): { "$exists": true } }))
-                .collect();
+            let clauses: Vec<Bson> =
+                fields.iter().map(|field| Bson::Document(bson::doc! { field.as_str(): { "$exists": true } })).collect();
             any.insert("$or", clauses);
             Some(Filter::parse(&any, options).map_err(super::engine_error)?)
         } else {
@@ -182,6 +201,9 @@ impl Index {
         if let Some(filter) = &spec.partial_filter {
             listed.append(cstr!("partialFilterExpression"), filter.clone());
         }
+        if let Some(collation) = &collation {
+            listed.append(cstr!("collation"), collation.clone());
+        }
         if spec.hidden == Some(true) {
             listed.append(cstr!("hidden"), true);
         }
@@ -194,6 +216,7 @@ impl Index {
             sparse,
             partial,
             expire_after,
+            collation,
             spec: listed,
             entries: BTreeMap::new(),
         })
@@ -211,6 +234,7 @@ impl Index {
             && self.spec.get("partialFilterExpression").ok().flatten()
                 == other.spec.get("partialFilterExpression").ok().flatten()
             && self.unique == other.unique
+            && self.collation == other.collation
     }
 
     /// Whether the index is hidden from the query planner.
@@ -381,6 +405,34 @@ fn display(keys: &RawDocument) -> String {
 }
 
 /// MongoDB's `CannotCreateIndex` (67).
+/// An index's specification as the server shows the request's in its errors: the fields the
+/// driver sends, in its order.
+fn request(spec: &IndexSpec, name: &str) -> String {
+    let document = |raw: &RawDocumentBuf| Bson::Document(bson::Document::try_from(raw.as_ref()).unwrap_or_default());
+    let mut request = bson::Document::new();
+    request.insert("key", document(&spec.keys));
+    if let Some(after) = spec.expire_after {
+        request.insert("expireAfterSeconds", i64::try_from(after.as_secs()).unwrap_or(i64::MAX));
+    }
+    request.insert("name", name);
+    if let Some(sparse) = spec.sparse {
+        request.insert("sparse", sparse);
+    }
+    if let Some(unique) = spec.unique {
+        request.insert("unique", unique);
+    }
+    if let Some(filter) = &spec.partial_filter {
+        request.insert("partialFilterExpression", document(filter));
+    }
+    if let Some(collation) = &spec.collation {
+        request.insert("collation", document(collation));
+    }
+    if let Some(hidden) = spec.hidden {
+        request.insert("hidden", hidden);
+    }
+    mql::display::document(Doc::Owned(&request), mql::display::Length::Short)
+}
+
 fn cannot_create(message: String) -> Error {
     Error::server(67, Some("CannotCreateIndex".to_owned()), message)
 }

@@ -287,6 +287,22 @@ pub struct IndexSpec {
     pub collation: Option<RawDocumentBuf>,
 }
 
+/// The collation `raw` describes, as the driver sends it, or `InvalidArgument` when it is not one
+/// (no `locale`, a value of the wrong type or out of range). Unknown fields are left out, as the
+/// driver leaves them out.
+pub(crate) fn parse_collation(raw: Option<&RawDocumentBuf>) -> Result<Option<mongodb::options::Collation>> {
+    raw.map(|raw| {
+        let document = bson::Document::try_from(raw.as_ref())
+            .map_err(|error| Error::invalid_argument(format!("invalid BSON document: {error}")))?;
+        bson::deserialize_from_document(document).map_err(|error| {
+            Error::invalid_argument(format!(
+                "invalid collation (a document such as {{\"locale\": \"en\", \"strength\": 2}}): {error}"
+            ))
+        })
+    })
+    .transpose()
+}
+
 /// The outcome of an update or a replacement.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UpdateOutput {

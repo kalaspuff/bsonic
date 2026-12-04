@@ -39,9 +39,7 @@ impl PyMemoryStore {
             ))
         })?;
         let topology = Topology::parse(topology).ok_or_else(|| {
-            ConfigurationError::new_err(format!(
-                "topology must be \"replica_set\" or \"standalone\", got {topology:?}"
-            ))
+            ConfigurationError::new_err(format!("topology must be \"replica_set\" or \"standalone\", got {topology:?}"))
         })?;
         if !(transaction_lifetime.is_finite() && transaction_lifetime > 0.0) {
             return Err(ConfigurationError::new_err("transaction_lifetime must be a positive number of seconds"));
@@ -136,7 +134,12 @@ impl PyMemoryStore {
                 Ok(WriteConcernFault { code, code_name, message })
             })
             .transpose()?;
-        if error_code.is_none() && !close_connection && !lose_response && write_concern_error.is_none() && latency.is_none() {
+        if error_code.is_none()
+            && !close_connection
+            && !lose_response
+            && write_concern_error.is_none()
+            && latency.is_none()
+        {
             return Err(ValidationError::new_err(
                 "a fault needs an error, close_connection, lose_response, a write_concern_error or a latency",
             ));

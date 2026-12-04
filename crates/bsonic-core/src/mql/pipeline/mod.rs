@@ -322,7 +322,10 @@ fn slot_stages(query: &[Stage], stages: &[Stage], no_fields: bool) -> usize {
     let positional_sort = query.iter().any(|stage| {
         matches!(stage, Stage::Sort(sort) if sort.spec.pattern().any(|(path, _)| path.split('.').any(is_strict_position)))
     });
-    if positional_sort {
+    // A query the engine does not compile (an expression of its `$expr`) runs in the classic
+    // engine, and so do the stages after it.
+    let compiled = query.iter().all(|stage| !matches!(stage, Stage::Match(stage) if !stage.filter.is_sbe_compatible()));
+    if positional_sort || !compiled {
         return 0;
     }
     // The query layer takes in a leading inclusion (`buildProjectionForPushdown`) when the stages
@@ -422,7 +425,7 @@ fn fetch(stages: &[Stage], options: &Options) -> Result<(Fetch, bool)> {
 fn run_stage<'a>(stage: &'a Stage, upstream: Stream<'a>, catalog: &'a dyn Catalog, context: Context) -> Stream<'a> {
     match stage {
         Stage::Match(stage) => Box::new(upstream.filter_map(move |item| match item {
-            Ok(item) => match stage.filter.matches(item.doc()) {
+            Ok(item) => match stage.filter.matches_in(Value::Document(item.doc()), &context) {
                 Ok(true) => Some(Ok(item)),
                 Ok(false) => None,
                 Err(error) => Some(Err(error)),

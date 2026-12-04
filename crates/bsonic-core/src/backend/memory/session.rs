@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use super::state::{Aborted, Reader, State, Writer, no_such_transaction};
 use super::{Shared, Topology};
 use crate::backend::{SessionOptions, SessionPort, TransactionOptions};
+use crate::config::WriteConcernConfig;
 use crate::error::{Error, Result};
 
 /// Where a session's transaction is (the driver's `TransactionState`).
@@ -44,6 +45,9 @@ pub(super) struct MemorySession {
     snapshot: Option<u64>,
     /// The client's backend, for the faults and retries of commits.
     pub(super) backend: Option<super::MemoryBackend>,
+    /// The write concern the transaction's commit is sent with: the transaction's, the
+    /// session's default, or the client's.
+    pub(super) write_concern: Option<WriteConcernConfig>,
 }
 
 impl MemorySession {
@@ -55,6 +59,7 @@ impl MemorySession {
             number: 0,
             snapshot: None,
             backend: Some(backend),
+            write_concern: None,
         }
     }
 
@@ -153,7 +158,7 @@ impl SessionPort for MemorySession {
         self.in_transaction_now()
     }
 
-    async fn start_transaction(&mut self, _options: TransactionOptions) -> Result<()> {
+    async fn start_transaction(&mut self, options: TransactionOptions) -> Result<()> {
         if self.store.options.topology == Topology::Standalone {
             return Err(Error::standalone("transactions"));
         }
@@ -171,6 +176,10 @@ impl SessionPort for MemorySession {
         }
         self.number += 1;
         self.transaction = Transaction::Starting;
+        self.write_concern = options
+            .write_concern
+            .or_else(|| self.options.default_transaction.as_ref().and_then(|defaults| defaults.write_concern.clone()))
+            .or_else(|| self.backend.as_ref().and_then(|backend| backend.write_concern.clone()));
         Ok(())
     }
 
@@ -184,7 +193,9 @@ impl SessionPort for MemorySession {
                 self.transaction = Transaction::Committed { id: None, applied: true };
                 return Ok(());
             }
-            Transaction::InProgress { id } => self.transaction = Transaction::Committed { id: Some(id), applied: false },
+            Transaction::InProgress { id } => {
+                self.transaction = Transaction::Committed { id: Some(id), applied: false }
+            }
             Transaction::Committed { id: None, .. } => return Ok(()),
             Transaction::Committed { .. } => {}
         }

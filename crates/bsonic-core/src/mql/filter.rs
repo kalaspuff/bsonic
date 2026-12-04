@@ -15,7 +15,8 @@ use super::compare::compare;
 use super::decimal::Dec;
 use super::depth;
 use super::display::{self, Length};
-use super::error::{Error, Result};
+use super::error::{Error, Result, codes};
+use super::expression::{Context, Expression};
 use super::path::{Leaf, Path, any_value};
 use super::regex::Regex;
 use super::value::{Arr, Doc, Value, type_from_name, type_from_number};
@@ -30,6 +31,18 @@ pub struct Filter {
     root: Node,
     collator: Collator,
     version: Version,
+    /// `$$NOW` in its `$expr`: the time it was parsed, as a server reads the clock once for a
+    /// command.
+    now: bson::DateTime,
+}
+
+/// Where `$expr` may stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expr {
+    /// At the top of the filter (a query, a `$match`).
+    Allowed,
+    /// Nowhere: an array filter, the condition of a `$pull`, a partial index.
+    Banned,
 }
 
 impl Filter {
@@ -44,21 +57,70 @@ impl Filter {
     pub fn parse<'a>(filter: impl Into<Doc<'a>>, options: &Options) -> Result<Self> {
         let filter = filter.into();
         depth::check(filter, "filter")?;
-        Self::parse_checked(filter, options)
+        Self::build(filter, options, false, Expr::Allowed)?.optimized()
+    }
+
+    /// Parses the filter of an upsert, which may not hold `$expr` (the document the upsert
+    /// inserts is built from the filter's equalities).
+    pub fn parse_upsert<'a>(filter: impl Into<Doc<'a>>, options: &Options) -> Result<Self> {
+        let filter = filter.into();
+        depth::check(filter, "filter")?;
+        Self::build(filter, options, false, Expr::Banned).map_err(|error| match error {
+            Error::Server { code: codes::QUERY_FEATURE_NOT_ALLOWED, .. } => Error::server(
+                codes::QUERY_FEATURE_NOT_ALLOWED,
+                "$expr is not allowed in the query predicate for an upsert",
+            ),
+            other => other,
+        })
+    }
+
+    /// Parses the filter of a partial index, which may not hold `$expr`.
+    pub fn parse_partial<'a>(filter: impl Into<Doc<'a>>, options: &Options) -> Result<Self> {
+        let filter = filter.into();
+        depth::check(filter, "filter")?;
+        Self::build(filter, options, false, Expr::Banned)
+    }
+
+    /// Parses the filter of a query in a request [`depth::check`] has read (a find's), which
+    /// may hold `$expr` when `expr` says so.
+    pub(crate) fn parse_query(filter: Doc<'_>, options: &Options, expr: bool) -> Result<Self> {
+        Self::build(filter, options, false, if expr { Expr::Allowed } else { Expr::Banned })?.optimized()
     }
 
     /// Parses a filter that stands in a document [`depth::check`] has read: an array filter,
-    /// the condition of a `$pull`.
+    /// the condition of a `$pull` (neither may hold `$expr`).
     pub(crate) fn parse_checked(filter: Doc<'_>, options: &Options) -> Result<Self> {
-        let root = Parser { level: Level::Top, version: options.version, in_match: false }.document(filter)?;
-        Ok(Filter { root, collator: options.collator.clone(), version: options.version })
+        Self::build(filter, options, false, Expr::Banned)
     }
 
     /// Parses the filter of a `$match` stage, in a pipeline [`depth::check`] has read: as a
-    /// find's, but `$where` is not allowed there.
+    /// find's, but `$where` is not allowed there. The pipeline optimizes it
+    /// ([`Filter::optimize`]) once every stage parsed.
     pub(crate) fn parse_match(filter: Doc<'_>, options: &Options) -> Result<Self> {
-        let root = Parser { level: Level::Top, version: options.version, in_match: true }.document(filter)?;
-        Ok(Filter { root, collator: options.collator.clone(), version: options.version })
+        Self::build(filter, options, true, Expr::Allowed)
+    }
+
+    fn build(filter: Doc<'_>, options: &Options, in_match: bool, expr: Expr) -> Result<Self> {
+        let parser = Parser { level: Level::Top, version: options.version, in_match, expr, options };
+        let root = parser.document(filter)?;
+        Ok(Filter { root, collator: options.collator.clone(), version: options.version, now: bson::DateTime::now() })
+    }
+
+    fn optimized(mut self) -> Result<Self> {
+        self.optimize()?;
+        Ok(self)
+    }
+
+    /// Optimizes the filter as the server optimizes a query once the whole of it parsed
+    /// (`MatchExpression::normalize`): the expressions of its `$expr`s, in the order of the
+    /// filter (a constant part that fails fails the query, before it reads a document), then the
+    /// order of its conditions, which the errors of `$expr` show.
+    pub(crate) fn optimize(&mut self) -> Result<()> {
+        if self.root.has_expr() {
+            self.root.optimize_expressions(1)?;
+            self.root.normalize();
+        }
+        Ok(())
     }
 
     /// Whether a document matches. A regular expression that runs out of backtracking steps
@@ -71,7 +133,13 @@ impl Filter {
     /// `$pull` (documents and arrays are read by their fields; other values match nothing but
     /// conditions on no path).
     pub fn matches_value(&self, value: Value<'_>) -> Result<bool> {
-        let cx = Cx { collator: &self.collator, exhausted: OnceCell::new() };
+        let context = Context { now: self.now, ..Context::default() };
+        self.matches_in(value, &context)
+    }
+
+    /// Whether a value matches, with the `$$NOW` and the engine of `context` (a pipeline's).
+    pub(crate) fn matches_in(&self, value: Value<'_>, context: &Context) -> Result<bool> {
+        let cx = Cx { collator: &self.collator, exhausted: OnceCell::new(), context: *context };
         let matched = self.root.matches(value, &cx);
         match cx.exhausted.into_inner() {
             Some(error) => Err(error),
@@ -89,7 +157,8 @@ impl Filter {
     /// server's `elemMatchKey`).
     pub(crate) fn elem_match_position(&self, items: Arr<'_>) -> Result<Option<usize>> {
         let Node::Leaf { test, .. } = &self.root else { return Ok(None) };
-        let cx = Cx { collator: &self.collator, exhausted: OnceCell::new() };
+        let context = Context { now: self.now, ..Context::default() };
+        let cx = Cx { collator: &self.collator, exhausted: OnceCell::new(), context };
         let position = match test {
             Test::ElemMatchObject(filter) => items.iter().position(|element| {
                 matches!(element, Value::Document(_) | Value::Array(_)) && filter.matches(element, &cx)
@@ -108,6 +177,18 @@ impl Filter {
     /// The tree of conditions.
     pub(crate) fn root(&self) -> &Node {
         &self.root
+    }
+
+    /// Whether MongoDB 8.0's slot-based engine compiles the filter: every expression of its
+    /// `$expr` (`expressionCompatibleWithSbe`).
+    pub(crate) fn is_sbe_compatible(&self) -> bool {
+        let mut compatible = true;
+        self.root.walk(&mut |node| {
+            if let Node::Expr(expression) = node {
+                compatible &= expression.is_sbe_compatible();
+            }
+        });
+        compatible
     }
 
     /// The equality conditions that every matching document meets, as the server's query
@@ -206,7 +287,7 @@ impl<'a> Shape<'a> {
                     },
                 }
             }
-            Node::Nor(_) | Node::Not(_) | Node::Leaf { .. } => Shape::Other,
+            Node::Nor(_) | Node::Not(_) | Node::Leaf { .. } | Node::Expr(_) => Shape::Other,
         }
     }
 }
@@ -225,6 +306,8 @@ pub(crate) enum Node {
         path: Path,
         test: Test,
     },
+    /// `$expr`: the truth of an expression of the document.
+    Expr(Box<Expression>),
 }
 
 /// What a leaf tests each value for.
@@ -247,6 +330,8 @@ pub(crate) enum Test {
 pub(crate) struct Cx<'a> {
     pub(crate) collator: &'a Collator,
     exhausted: OnceCell<Error>,
+    /// `$$NOW` and the engine of `$expr`.
+    context: Context,
 }
 
 /// A comparison operator.
@@ -340,6 +425,116 @@ impl Node {
             Node::Leaf { path, test } => {
                 any_value(root, path.parts(), test.leaf(), &mut |value| test.matches(value, cx))
             }
+            Node::Expr(expression) => {
+                let Value::Document(document) = root else { return false };
+                match expression.evaluate(document, &cx.context) {
+                    Ok(value) => value.as_ref().is_some_and(|value| Value::from(value).truthy()),
+                    Err(error) => {
+                        // The first error ends the query; what matched until then does not count.
+                        let _ = cx.exhausted.set(error);
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    /// Calls `visit` on the node and on every node under it, `$elemMatch` included.
+    fn walk(&self, visit: &mut dyn FnMut(&Node)) {
+        visit(self);
+        match self {
+            Node::And(children) | Node::Or(children) | Node::Nor(children) => {
+                for child in children {
+                    child.walk(visit);
+                }
+            }
+            Node::Not(child) => child.walk(visit),
+            Node::Leaf { test: Test::ElemMatchObject(child), .. } => child.walk(visit),
+            Node::Leaf { test: Test::ElemMatchValue(children), .. } => {
+                for child in children {
+                    child.walk(visit);
+                }
+            }
+            Node::AlwaysTrue | Node::AlwaysFalse | Node::Leaf { .. } | Node::Expr(_) => {}
+        }
+    }
+
+    /// Whether a `$expr` stands in the tree.
+    fn has_expr(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |node| found |= matches!(node, Node::Expr(_)));
+        found
+    }
+
+    /// Optimizes the expressions of the `$expr`s, in the order of the filter, as the server
+    /// optimizes a query before it runs it (constant parts that fail fail the query). The server
+    /// optimizes each condition of the tree in a call of its own that puts its context on an
+    /// error: an error has one "Failed to optimize expression" for each of `levels`.
+    fn optimize_expressions(&mut self, levels: usize) -> Result<()> {
+        match self {
+            Node::And(children) | Node::Or(children) | Node::Nor(children) => {
+                children.iter_mut().try_for_each(|child| child.optimize_expressions(levels + 1))
+            }
+            Node::Not(child) => child.optimize_expressions(levels + 1),
+            Node::Expr(expression) => expression.optimize().map_err(|mut error| {
+                for _ in 0..levels {
+                    error = super::projection::context(error, "Failed to optimize expression");
+                }
+                error
+            }),
+            Node::AlwaysTrue | Node::AlwaysFalse | Node::Leaf { .. } => Ok(()),
+        }
+    }
+
+    /// Orders the conditions as the server's normalized tree does (`sortMatchExpressionTree`,
+    /// after `$and`s in `$and`s and `$or`s in `$or`s are flattened): by the kind of condition,
+    /// `$and` and `$or` first and `$expr` after the conditions on paths. A condition after one
+    /// that decides the answer is not evaluated, which the errors of `$expr` show.
+    fn normalize(&mut self) {
+        match self {
+            Node::And(children) | Node::Or(children) | Node::Nor(children) => {
+                for child in children.iter_mut() {
+                    child.normalize();
+                }
+            }
+            Node::Not(child) => child.normalize(),
+            _ => return,
+        }
+        match self {
+            Node::And(children) => flatten(children, |node| matches!(node, Node::And(_))),
+            Node::Or(children) => flatten(children, |node| matches!(node, Node::Or(_))),
+            _ => {}
+        }
+        if let Node::And(children) | Node::Or(children) | Node::Nor(children) = self {
+            children.sort_by_key(Node::rank);
+        }
+    }
+
+    /// The position of the kind of condition in the server's order (`MatchExpression::MatchType`).
+    fn rank(&self) -> u8 {
+        match self {
+            Node::And(_) => 0,
+            Node::Or(_) => 1,
+            Node::Leaf { test, .. } => match test {
+                Test::ElemMatchObject(_) => 2,
+                Test::ElemMatchValue(_) => 3,
+                Test::Size(_) => 4,
+                Test::Compare(Op::Eq, ..) => 5,
+                Test::Compare(Op::Lte, ..) => 6,
+                Test::Compare(Op::Lt, ..) => 7,
+                Test::Compare(Op::Gt, ..) => 8,
+                Test::Compare(Op::Gte, ..) => 9,
+                Test::Regex(_) => 10,
+                Test::Mod(..) => 11,
+                Test::Exists => 12,
+                Test::In(_) => 13,
+                Test::Type(_) => 20,
+            },
+            Node::Not(_) => 18,
+            Node::Nor(_) => 19,
+            Node::Expr(_) => 23,
+            Node::AlwaysFalse => 24,
+            Node::AlwaysTrue => 25,
         }
     }
 
@@ -353,8 +548,29 @@ impl Node {
             Node::AlwaysTrue => true,
             Node::AlwaysFalse => false,
             Node::Leaf { test, .. } => test.matches(value, cx),
+            // `$expr` stands only at the top of a filter.
+            Node::Expr(_) => false,
         }
     }
+}
+
+/// Moves the children of the nodes `nested` picks into `children`, in their place.
+fn flatten(children: &mut Vec<Node>, nested: impl Fn(&Node) -> bool) {
+    if !children.iter().any(&nested) {
+        return;
+    }
+    let mut flat = Vec::with_capacity(children.len());
+    for child in children.drain(..) {
+        if nested(&child) {
+            match child {
+                Node::And(grandchildren) | Node::Or(grandchildren) => flat.extend(grandchildren),
+                other => flat.push(other),
+            }
+        } else {
+            flat.push(child);
+        }
+    }
+    *children = flat;
 }
 
 impl TypeSet {
@@ -490,17 +706,27 @@ enum Level {
     Sub,
 }
 
-struct Parser {
+struct Parser<'o> {
     level: Level,
     version: Version,
     /// The filter of a `$match` stage, which may not run JavaScript (`$where`).
     in_match: bool,
+    /// Whether `$expr` may stand at the top.
+    expr: Expr,
+    /// The release and the collation of `$expr`'s expressions.
+    options: &'o Options,
 }
 
-impl Parser {
+impl<'o> Parser<'o> {
     /// The parser of a filter inside `$elemMatch`.
-    fn sub(&self) -> Parser {
-        Parser { level: Level::Sub, version: self.version, in_match: self.in_match }
+    fn sub(&self) -> Parser<'o> {
+        Parser {
+            level: Level::Sub,
+            version: self.version,
+            in_match: self.in_match,
+            expr: self.expr,
+            options: self.options,
+        }
     }
 
     fn null_matches(&self) -> NullMatches {
@@ -604,7 +830,12 @@ impl Parser {
                 return Err(Error::bad_value(format!("${name} can only be applied to the top-level document")));
             }
             "where" if self.in_match => return Err(Error::bad_value("$where is not allowed in this context")),
-            "expr" | "where" | "text" | "jsonSchema" | "sampleRate" => {
+            "expr" if self.expr == Expr::Banned => {
+                return Err(Error::server(codes::QUERY_FEATURE_NOT_ALLOWED, "$expr is not allowed in this context"));
+            }
+            // Optimized once the whole filter parsed.
+            "expr" => Node::Expr(Box::new(Expression::parse(value, self.options)?)),
+            "where" | "text" | "jsonSchema" | "sampleRate" => {
                 return Err(Error::not_implemented(format!("the ${name} query operator")));
             }
             _ if name.starts_with('_') && is_internal_pathless(name) => {

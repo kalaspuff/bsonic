@@ -36,8 +36,8 @@ use bson::{Bson, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf, 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-pub use self::faults::{Fault, WriteConcernFault, code_name, code_of};
 use self::faults::Faults;
+pub use self::faults::{Fault, WriteConcernFault, code_name, code_of};
 use self::index::Index;
 use self::session::MemorySession;
 use self::state::{Aborted, Collection, Failure, Reader, State, Stored, Writer, as_write_error, write_conflict};
@@ -46,7 +46,7 @@ use super::{
     FindRequest, Hint, IndexSpec, Modification, Namespace, ReplaceRequest, ServerVersion, SessionOptions, SessionPort,
     Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget,
 };
-use crate::config::ClientConfig;
+use crate::config::{Acknowledgment, ClientConfig, Concerns, WriteConcernConfig};
 use crate::error::{
     DUPLICATE_KEY_CODES, Error, ErrorKind, RETRYABLE_CODES, Result, TRANSIENT_TRANSACTION_ERROR,
     UNKNOWN_TRANSACTION_COMMIT_RESULT,
@@ -183,6 +183,7 @@ impl MemoryStore {
             retry_reads: config.retry_reads.unwrap_or(true),
             retry_writes: config.retry_writes.unwrap_or(true),
             closed: Arc::new(AtomicBool::new(false)),
+            write_concern: config.write_concern.clone(),
         }
     }
 
@@ -220,7 +221,8 @@ impl MemoryStore {
         let mut expired: Vec<(Namespace, u64)> = Vec::new();
         for (database, collections) in &state.databases {
             for (name, collection) in &collections.collections {
-                let indexes: Vec<&Index> = collection.indexes.iter().filter(|index| index.expire_after.is_some()).collect();
+                let indexes: Vec<&Index> =
+                    collection.indexes.iter().filter(|index| index.expire_after.is_some()).collect();
                 if indexes.is_empty() {
                     continue;
                 }
@@ -276,6 +278,8 @@ pub struct MemoryBackend {
     retry_reads: bool,
     retry_writes: bool,
     closed: Arc<AtomicBool>,
+    /// The write concern of the client, or of the database, collection or call that gives one.
+    write_concern: Option<WriteConcernConfig>,
 }
 
 impl fmt::Debug for MemoryBackend {
@@ -316,15 +320,17 @@ struct Command<'a> {
     bulk: bool,
     /// The time limit of its wait for a transaction (`maxTimeMS`).
     max_time: Option<Duration>,
+    /// The write concern it is sent with (outside a transaction, or as its commit).
+    write_concern: Option<&'a WriteConcernConfig>,
 }
 
 impl<'a> Command<'a> {
     fn read(name: &'a str, namespace: Option<&'a Namespace>, retry: Retry) -> Self {
-        Command { name, namespace, retry, write: false, bulk: false, max_time: None }
+        Command { name, namespace, retry, write: false, bulk: false, max_time: None, write_concern: None }
     }
 
     fn write(name: &'a str, namespace: Option<&'a Namespace>, retry: Retry) -> Self {
-        Command { name, namespace, retry, write: true, bulk: false, max_time: None }
+        Command { name, namespace, retry, write: true, bulk: false, max_time: None, write_concern: None }
     }
 }
 
@@ -385,8 +391,11 @@ impl MemoryBackend {
         let in_transaction = session.as_deref().is_some_and(MemorySession::in_transaction_now);
         let replicated = self.store.options.topology != Topology::Standalone;
         let retryable_write = command.retry == Retry::Write && self.retry_writes && !in_transaction && replicated;
-        let situation =
-            Situation { in_transaction: in_transaction && command.retry != Retry::Commit, retryable_write, commit: command.retry == Retry::Commit };
+        let situation = Situation {
+            in_transaction: in_transaction && command.retry != Retry::Commit,
+            retryable_write,
+            commit: command.retry == Retry::Commit,
+        };
         let retries = match command.retry {
             Retry::Read => self.retry_reads && !in_transaction,
             Retry::Write => retryable_write,
@@ -394,6 +403,9 @@ impl MemoryBackend {
             Retry::Never => false,
         };
         let mut attempts_left = if retries { 2 } else { 1 };
+        // A write in a transaction has the transaction's write concern, which its commit is sent with.
+        let concern = if situation.in_transaction { None } else { command.write_concern };
+        let concern = concern.map(|concern| self.check_write_concern(concern));
         // The result of an attempt that was applied but whose answer was lost: a retry answers
         // with it, as a server answers a retried write it has a record of.
         let mut applied: Option<T> = None;
@@ -413,11 +425,25 @@ impl MemoryBackend {
                         break 'attempt Err(fault_error(fault, code, situation));
                     }
                 }
+                let unsatisfiable = match &concern {
+                    Some(Err(refused)) => break 'attempt Err(refused.clone()),
+                    Some(Ok(unsatisfiable)) => unsatisfiable.as_ref(),
+                    None => None,
+                };
                 let value = match applied.take() {
                     Some(value) => value,
                     None => match self.execute(&command, session.as_deref_mut(), &mut attempt).await {
                         Ok(value) => value,
-                        Err(error) => break 'attempt Err(error),
+                        Err(mut error) => {
+                            // The writes of a batch that were applied still meet the write concern.
+                            if let (Some(unsatisfiable), ErrorKind::BulkWrite { write_concern_error: reported, .. }) =
+                                (unsatisfiable, &mut error.kind)
+                                && reported.is_none()
+                            {
+                                *reported = Some(Box::new(write_concern_error(unsatisfiable, situation, false)));
+                            }
+                            break 'attempt Err(error);
+                        }
                     },
                 };
                 if let Some(fault) = &fault {
@@ -432,6 +458,10 @@ impl MemoryBackend {
                         break 'attempt Err(network_error(situation));
                     }
                 }
+                if let Some(unsatisfiable) = unsatisfiable {
+                    applied = Some(value);
+                    break 'attempt Err(write_concern_error(unsatisfiable, situation, command.bulk));
+                }
                 Ok(value)
             };
             match outcome {
@@ -440,6 +470,60 @@ impl MemoryBackend {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// What the deployment says of a write concern: `Err` when it refuses the command before
+    /// running it (a standalone server, which has no other members), `Ok(Some)` when it runs the
+    /// command but cannot acknowledge it as asked (a replica set of one member, without tags).
+    fn check_write_concern(&self, concern: &WriteConcernConfig) -> Result<Option<WriteConcernFault>> {
+        let standalone = self.store.options.topology == Topology::Standalone;
+        match &concern.w {
+            Some(Acknowledgment::Nodes(nodes)) if *nodes > 50 => Err(Error::server(
+                9,
+                Some("FailedToParse".to_owned()),
+                format!("w has to be a non-negative number and not greater than 50; found: {nodes}"),
+            )),
+            Some(Acknowledgment::Nodes(nodes)) if *nodes > 1 => {
+                if standalone {
+                    Err(Error::server(
+                        2,
+                        Some("BadValue".to_owned()),
+                        "cannot use 'w' > 1 when a host is not replicated",
+                    ))
+                } else {
+                    Ok(Some(WriteConcernFault {
+                        code: 100,
+                        code_name: Some("UnsatisfiableWriteConcern".to_owned()),
+                        message: Some("Not enough data-bearing nodes".to_owned()),
+                    }))
+                }
+            }
+            Some(Acknowledgment::Name(mode)) if mode != "majority" => {
+                if standalone {
+                    Err(Error::server(
+                        2,
+                        Some("BadValue".to_owned()),
+                        format!(
+                            "cannot use non-majority 'w' mode \"{mode}\" when a host is not a member of a replica set"
+                        ),
+                    ))
+                } else {
+                    Ok(Some(WriteConcernFault {
+                        code: 79,
+                        code_name: Some("UnknownReplWriteConcern".to_owned()),
+                        message: Some(format!(
+                            "No write concern mode named '{mode}' found in replica set configuration"
+                        )),
+                    }))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A command that writes with the backend's write concern.
+    fn write_command<'a>(&'a self, name: &'a str, namespace: Option<&'a Namespace>, retry: Retry) -> Command<'a> {
+        Command { write_concern: self.write_concern.as_ref(), ..Command::write(name, namespace, retry) }
     }
 
     /// One attempt of a command: `attempt` under the lock of the data, again each time it waits
@@ -483,7 +567,11 @@ impl MemoryBackend {
             };
             if tokio::time::timeout_at(wait_until.into(), notified.as_mut()).await.is_err() {
                 if limit.is_some_and(|limit| Instant::now() >= limit) {
-                    return Err(Error::server(50, Some("MaxTimeMSExpired".to_owned()), "operation exceeded time limit"));
+                    return Err(Error::server(
+                        50,
+                        Some("MaxTimeMSExpired".to_owned()),
+                        "operation exceeded time limit",
+                    ));
                 }
                 // The transaction ran past its lifetime: the deployment aborts it.
                 let mut state = self.store.state.lock();
@@ -510,7 +598,9 @@ impl MemoryBackend {
     /// Commits the transaction of `session` (`commitTransaction`), with the faults and the retry
     /// of a commit.
     async fn commit(&self, session: &mut MemorySession) -> Result<()> {
-        let command = Command::write("commitTransaction", None, Retry::Commit);
+        let concern = session.write_concern.clone();
+        let command =
+            Command { write_concern: concern.as_ref(), ..Command::write("commitTransaction", None, Retry::Commit) };
         let result = self.run(command, None, |state, _| Step::Done(session.commit_once(state))).await;
         result.map_err(|error| {
             if unknown_commit_result(&error) { error.with_labels([UNKNOWN_TRANSACTION_COMMIT_RESULT]) } else { error }
@@ -572,6 +662,7 @@ impl MemoryBackend {
     }
 
     /// The documents a find selects (projected when it projects), as `reader` sees them.
+    #[allow(clippy::too_many_arguments)]
     fn select(
         &self,
         state: &State,
@@ -580,12 +671,27 @@ impl MemoryBackend {
         filter: &RawDocument,
         hint: Option<&Hint>,
         reader: Reader,
+        query: Query,
     ) -> Result<Vec<(u64, Stored)>> {
         let Some(collection) = state.collection(namespace) else { return Ok(Vec::new()) };
         let order = read_order(collection, namespace, find, filter, hint)?;
         let documents = Self::documents(collection, reader, &order);
         let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
-        let positions = find.select(&docs, &namespace.to_string()).map_err(engine_error)?;
+        let name = namespace.to_string();
+        let version = self.store.engine.version;
+        let positions = find
+            .select_with(&docs, &|error| match query {
+                Query::Find => mql::find::executor_error(error, &name, version),
+                Query::FindAndModify => match error {
+                    mql::Error::Server { code, message } => mql::Error::Server {
+                        code,
+                        message: format!("Plan executor error during findAndModify :: caused by :: {message}"),
+                    },
+                    other => other,
+                },
+                Query::Other => error,
+            })
+            .map_err(engine_error)?;
         Ok(positions.into_iter().map(|position| documents[position].clone()).collect())
     }
 
@@ -604,6 +710,17 @@ impl MemoryBackend {
             })
             .collect()
     }
+}
+
+/// The command a query runs for, which decides how an error of running it reads.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Query {
+    /// A `find`: "Executor error during find command".
+    Find,
+    /// A `findAndModify`: "Plan executor error during findAndModify".
+    FindAndModify,
+    /// An update, a delete or a `count`: the cause alone.
+    Other,
 }
 
 /// The order in which a query reads a collection's documents.
@@ -649,10 +766,8 @@ fn hinted(collection: &Collection, namespace: &Namespace, hint: &Hint) -> Result
         Hint::Name(name) => collection.index(name).filter(|index| !index.hidden()),
         Hint::Keys(keys) => {
             if let Ok(Some(direction)) = keys.get("$natural") {
-                let forward = !matches!(
-                    direction,
-                    RawBsonRef::Int32(-1) | RawBsonRef::Int64(-1)
-                ) && !matches!(direction, RawBsonRef::Double(value) if value < 0.0);
+                let forward = !matches!(direction, RawBsonRef::Int32(-1) | RawBsonRef::Int64(-1))
+                    && !matches!(direction, RawBsonRef::Double(value) if value < 0.0);
                 return Ok(ReadOrder::Natural { forward });
             }
             collection.indexes.iter().find(|index| !index.hidden() && index.keys.as_bytes() == keys.as_bytes())
@@ -660,6 +775,10 @@ fn hinted(collection: &Collection, namespace: &Namespace, hint: &Hint) -> Result
     };
     match index {
         Some(index) if index.name == "_id_" => Ok(ReadOrder::Id),
+        // The index orders strings by its collation, which the query engine does not compare with.
+        Some(index) if index.collation.is_some() => {
+            Err(not_implemented("hints of indexes with a collation other than the simple one"))
+        }
         Some(index) => Ok(ReadOrder::Index(index.name.clone())),
         None => Err(Error::server(
             2,
@@ -744,21 +863,28 @@ fn engine_error(error: mql::Error) -> Error {
 }
 
 /// What the in-memory backend does not implement, named.
-fn not_implemented(feature: impl fmt::Display) -> Error {
-    Error::unsupported(format!("bsonic's in-memory MongoDB does not implement {feature}; run this against a MongoDB server"))
+pub(super) fn not_implemented(feature: impl fmt::Display) -> Error {
+    Error::unsupported(format!(
+        "bsonic's in-memory MongoDB does not implement {feature}; run this against a MongoDB server"
+    ))
 }
 
-/// Refuses a collation other than the simple one, which is all the query engine compares with.
+/// Refuses what is not a collation (as the driver refuses it) and a collation other than the
+/// simple one, which is all the query engine compares with.
 fn check_collation(collation: Option<&RawDocumentBuf>) -> Result<()> {
-    let Some(collation) = collation else { return Ok(()) };
-    let simple = collation.get_str("locale").ok() == Some("simple") && collation.iter().count() == 1;
-    if simple { Ok(()) } else { Err(not_implemented("collations other than the simple one ({\"locale\": \"simple\"})")) }
+    match crate::backend::parse_collation(collation)? {
+        Some(collation) if collation.locale != "simple" => {
+            Err(not_implemented("collations other than the simple one ({\"locale\": \"simple\"})"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A document of the query engine as raw BSON.
 fn raw(document: &bson::Document) -> Result<RawDocumentBuf> {
-    RawDocumentBuf::try_from(document)
-        .map_err(|error| Error::new(ErrorKind::Other, format!("internal error: a document could not be encoded: {error}")))
+    RawDocumentBuf::try_from(document).map_err(|error| {
+        Error::new(ErrorKind::Other, format!("internal error: a document could not be encoded: {error}"))
+    })
 }
 
 /// `document` with `_id` first, as MongoDB stores it.
@@ -821,7 +947,8 @@ fn refused_command<T>(failure: Failure) -> Step<T> {
 
 /// A closed connection, as the driver reports it, with the labels the driver adds.
 fn network_error(situation: Situation) -> Error {
-    let error = Error::new(ErrorKind::Network, "network error: the connection was closed (a fault of the in-memory MongoDB)");
+    let error =
+        Error::new(ErrorKind::Network, "network error: the connection was closed (a fault of the in-memory MongoDB)");
     let mut labels = Vec::new();
     if situation.in_transaction {
         labels.push(TRANSIENT_TRANSACTION_ERROR);
@@ -873,7 +1000,11 @@ fn write_concern_error(concern: &WriteConcernFault, situation: Situation, bulk: 
     if bulk {
         let message = error.message.clone();
         Error::new(
-            ErrorKind::BulkWrite { write_errors: Vec::new(), write_concern_error: Some(Box::new(error)), inserted: Vec::new() },
+            ErrorKind::BulkWrite {
+                write_errors: Vec::new(),
+                write_concern_error: Some(Box::new(error)),
+                inserted: Vec::new(),
+            },
             message,
         )
         .with_labels(labels)
@@ -944,6 +1075,15 @@ fn parse_write_find(
     .map_err(engine_error)
 }
 
+/// Refuses the filter of an upsert that holds `$expr`, as the server does whether or not a
+/// document matches.
+fn check_upsert_filter(filter: &RawDocument, upsert: bool, options: &mql::Options) -> Result<()> {
+    if upsert {
+        mql::filter::Filter::parse_upsert(Doc::Raw(filter), options).map_err(engine_error)?;
+    }
+    Ok(())
+}
+
 /// What an update did so far: it goes on where it was after waiting for a transaction.
 #[derive(Debug, Default)]
 struct Progress {
@@ -979,7 +1119,7 @@ impl MemoryBackend {
             Ok(writer) => writer,
             Err(error) => return Step::Done(Err(error)),
         };
-        let found = match self.select(state, namespace, find, filter, hint, writer.reader()) {
+        let found = match self.select(state, namespace, find, filter, hint, writer.reader(), Query::Other) {
             Ok(found) => found,
             Err(error) => return Step::Done(Err(as_write_error(error, None))),
         };
@@ -1036,6 +1176,14 @@ impl Backend for MemoryBackend {
         "memory"
     }
 
+    /// One copy of the data serves every read preference and read concern; a write concern
+    /// decides what the deployment answers a write with.
+    fn with_concerns(&self, concerns: &Concerns) -> Result<Option<Arc<dyn Backend>>> {
+        Ok(concerns.write_concern.as_ref().map(|concern| {
+            Arc::new(MemoryBackend { write_concern: Some(concern.clone()), ..self.clone() }) as Arc<dyn Backend>
+        }))
+    }
+
     async fn server_version(&self) -> Result<ServerVersion> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::shutdown());
@@ -1074,7 +1222,7 @@ impl Backend for MemoryBackend {
     }
 
     async fn drop_database(&self, database: &str) -> Result<()> {
-        let command = Command::write("dropDatabase", None, Retry::Never);
+        let command = self.write_command("dropDatabase", None, Retry::Never);
         let store = &self.store;
         self.run(command, None, |state, _| {
             state.abort_writers(database, None);
@@ -1105,7 +1253,7 @@ impl Backend for MemoryBackend {
     ) -> Result<()> {
         let session = self.session(session)?;
         let document: Stored = Arc::new(id_first(document));
-        let command = Command::write("insert", Some(namespace), Retry::Write);
+        let command = self.write_command("insert", Some(namespace), Retry::Write);
         self.run(command, session, |state, session| {
             let writer = match writer_of(state, session) {
                 Ok(writer) => writer,
@@ -1128,7 +1276,7 @@ impl Backend for MemoryBackend {
     ) -> Result<()> {
         let session = self.session(session)?;
         let documents: Vec<Stored> = documents.into_iter().map(|document| Arc::new(id_first(document))).collect();
-        let mut command = Command::write("insert", Some(namespace), Retry::Write);
+        let mut command = self.write_command("insert", Some(namespace), Retry::Write);
         command.bulk = true;
         // Where the insert is, across waits for transactions, and the documents refused so far.
         let mut next = 0;
@@ -1203,7 +1351,15 @@ impl Backend for MemoryBackend {
                     Ok(reader) => reader,
                     Err(error) => return Step::Done(Err(error)),
                 };
-                let found = self.select(state, namespace, find, &request.filter, request.options.hint.as_ref(), reader);
+                let found = self.select(
+                    state,
+                    namespace,
+                    find,
+                    &request.filter,
+                    request.options.hint.as_ref(),
+                    reader,
+                    Query::Find,
+                );
                 Step::Done(found.and_then(|found| {
                     self.project(find, namespace, found.into_iter().map(|(_, document)| document).collect())
                 }))
@@ -1232,10 +1388,9 @@ impl Backend for MemoryBackend {
         let documents = page.batch.documents()?;
         match documents.into_iter().next() {
             Some(document) => {
-                let document = document
-                    .ok()
-                    .and_then(|document| document.as_document())
-                    .ok_or_else(|| Error::new(ErrorKind::InvalidResponse, "a batch held a value that is not a document"))?;
+                let document = document.ok().and_then(|document| document.as_document()).ok_or_else(|| {
+                    Error::new(ErrorKind::InvalidResponse, "a batch held a value that is not a document")
+                })?;
                 Ok(Some(document.to_owned()))
             }
             None => Ok(None),
@@ -1250,15 +1405,17 @@ impl Backend for MemoryBackend {
     ) -> Result<UpdateOutput> {
         let session = self.session(session)?;
         let engine = self.engine();
+        // The server parses the update before the query.
         let parsed = check_collation(request.options.collation.as_ref())
-            .and_then(|()| parse_write_find(&request.filter, None, None, request.many, engine))
-            .and_then(|find| {
-                let update = parse_update(&request.update, request.array_filters.as_deref(), request.many, engine)?;
+            .and_then(|()| parse_update(&request.update, request.array_filters.as_deref(), request.many, engine))
+            .and_then(|update| {
+                let find = parse_write_find(&request.filter, None, None, request.many, engine)?;
+                check_upsert_filter(&request.filter, request.upsert, engine)?;
                 Ok((find, update))
             })
             .map_err(|error| as_write_error(error, None));
         let retry = if request.many { Retry::Never } else { Retry::Write };
-        let command = Command::write("update", Some(namespace), retry);
+        let command = self.write_command("update", Some(namespace), retry);
         let mut progress = Progress::default();
         self.run(command, session, |state, session| {
             let (find, update) = match &parsed {
@@ -1290,14 +1447,16 @@ impl Backend for MemoryBackend {
         let session = self.session(session)?;
         let engine = self.engine();
         let parsed = check_collation(request.options.collation.as_ref())
-            .and_then(|()| parse_write_find(&request.filter, None, None, false, engine))
-            .and_then(|find| {
-                let update =
-                    mql::update::Update::replacement(Doc::Raw(&request.replacement), engine).map_err(engine_error)?;
+            .and_then(|()| {
+                mql::update::Update::replacement(Doc::Raw(&request.replacement), engine).map_err(engine_error)
+            })
+            .and_then(|update| {
+                let find = parse_write_find(&request.filter, None, None, false, engine)?;
+                check_upsert_filter(&request.filter, request.upsert, engine)?;
                 Ok((find, update))
             })
             .map_err(|error| as_write_error(error, None));
-        let command = Command::write("update", Some(namespace), Retry::Write);
+        let command = self.write_command("update", Some(namespace), Retry::Write);
         let mut progress = Progress::default();
         self.run(command, session, |state, session| {
             let (find, update) = match &parsed {
@@ -1331,7 +1490,7 @@ impl Backend for MemoryBackend {
             .and_then(|()| parse_write_find(&request.filter, None, None, request.many, self.engine()))
             .map_err(|error| as_write_error(error, None));
         let retry = if request.many { Retry::Never } else { Retry::Write };
-        let command = Command::write("delete", Some(namespace), retry);
+        let command = self.write_command("delete", Some(namespace), retry);
         let mut deleted: u64 = 0;
         self.run(command, session, |state, session| {
             let find = match &parsed {
@@ -1346,7 +1505,8 @@ impl Backend for MemoryBackend {
                 return Step::Done(Ok(deleted));
             }
             let hint = request.options.hint.as_ref();
-            let found = match self.select(state, namespace, find, &request.filter, hint, writer.reader()) {
+            let found = match self.select(state, namespace, find, &request.filter, hint, writer.reader(), Query::Other)
+            {
                 Ok(found) => found,
                 Err(error) => return Step::Done(Err(as_write_error(error, None))),
             };
@@ -1373,13 +1533,7 @@ impl Backend for MemoryBackend {
         let session = self.session(session)?;
         let engine = self.engine();
         let parsed = check_collation(request.options.collation.as_ref()).and_then(|()| {
-            let find = parse_write_find(
-                &request.filter,
-                request.sort.as_ref(),
-                request.projection.as_ref(),
-                false,
-                engine,
-            )?;
+            // The server parses the update before the query.
             let update = match &request.modification {
                 Modification::Update { update, array_filters } => {
                     Some(parse_update(update, array_filters.as_deref(), false, engine)?)
@@ -1389,9 +1543,12 @@ impl Backend for MemoryBackend {
                 }
                 Modification::Delete => None,
             };
+            let find =
+                parse_write_find(&request.filter, request.sort.as_ref(), request.projection.as_ref(), false, engine)?;
+            check_upsert_filter(&request.filter, request.upsert && update.is_some(), engine)?;
             Ok((find, update))
         });
-        let mut command = Command::write("findAndModify", Some(namespace), Retry::Write);
+        let mut command = self.write_command("findAndModify", Some(namespace), Retry::Write);
         command.max_time = request.max_time;
         let returned = self
             .run(command, session, |state, session| {
@@ -1404,7 +1561,15 @@ impl Backend for MemoryBackend {
                     Err(error) => return Step::Done(Err(error)),
                 };
                 let hint = request.options.hint.as_ref();
-                let found = match self.select(state, namespace, find, &request.filter, hint, writer.reader()) {
+                let found = match self.select(
+                    state,
+                    namespace,
+                    find,
+                    &request.filter,
+                    hint,
+                    writer.reader(),
+                    Query::FindAndModify,
+                ) {
                     Ok(found) => found,
                     Err(error) => return Step::Done(Err(error)),
                 };
@@ -1559,7 +1724,7 @@ impl Backend for MemoryBackend {
 
     async fn create_indexes(&self, namespace: &Namespace, indexes: Vec<IndexSpec>) -> Result<Vec<String>> {
         let built: Result<Vec<Index>> = indexes.iter().map(|spec| Index::new(spec, self.engine())).collect();
-        let command = Command::write("createIndexes", Some(namespace), Retry::Never);
+        let command = self.write_command("createIndexes", Some(namespace), Retry::Never);
         let mut built = Some(built);
         self.run(command, None, |state, _| {
             let built = match built.take() {
@@ -1586,13 +1751,12 @@ impl Backend for MemoryBackend {
     }
 
     async fn drop_index(&self, namespace: &Namespace, name: &str) -> Result<()> {
-        let command = Command::write("dropIndexes", Some(namespace), Retry::Never);
-        self.run(command, None, |state, _| Step::Done(commands::drop_indexes(state, namespace, name).map(drop)))
-            .await
+        let command = self.write_command("dropIndexes", Some(namespace), Retry::Never);
+        self.run(command, None, |state, _| Step::Done(commands::drop_indexes(state, namespace, name).map(drop))).await
     }
 
     async fn drop_collection(&self, namespace: &Namespace) -> Result<()> {
-        let command = Command::write("drop", Some(namespace), Retry::Never);
+        let command = self.write_command("drop", Some(namespace), Retry::Never);
         let store = &self.store;
         self.run(command, None, |state, _| {
             commands::drop_collection(state, namespace);

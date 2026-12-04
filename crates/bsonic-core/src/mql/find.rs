@@ -78,7 +78,11 @@ impl Find {
         };
         let empty = Document::new();
         let filter_document = spec.filter.unwrap_or(Doc::Owned(&empty));
-        let filter = Filter::parse_checked(filter_document, options)?;
+        // A positional projection (`a.$`) reads the array position the filter matched, which a
+        // `$expr` does not give: the server refuses `$expr` in its filter.
+        let positional =
+            spec.projection.is_some_and(|projection| projection.iter().any(|(key, _)| key.ends_with(".$")));
+        let filter = Filter::parse_query(filter_document, options, !positional)?;
         let mut projection = match spec.projection {
             Some(projection) if !projection.is_empty() => Some(Projection::parse(projection, Policy::Find, options)?),
             _ => None,
@@ -148,30 +152,42 @@ impl Find {
     /// the positions of the documents found, in the order the find returns them. `namespace`
     /// (`database.collection`) goes into the messages of errors.
     pub fn select(&self, documents: &[Doc<'_>], namespace: &str) -> Result<Vec<usize>> {
+        let version = self.version;
+        self.select_with(documents, &|error| executor_error(error, namespace, version))
+    }
+
+    /// Runs the query of another command over a collection's documents (an update's, a
+    /// `findAndModify`'s, a `count`'s): as [`Find::select`], with the errors of running it
+    /// (of `$expr`, of a sort) as `report` gives them.
+    pub fn select_with(&self, documents: &[Doc<'_>], report: &dyn Fn(Error) -> Error) -> Result<Vec<usize>> {
         let skip = usize::try_from(self.skip).unwrap_or(usize::MAX);
         let limit = self.limit.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
         let found: Vec<usize> = match &self.order {
-            Order::Natural { forward: false } => self.matching(documents, (0..documents.len()).rev())?,
-            Order::Natural { forward: true } => self.matching(documents, 0..documents.len())?,
-            Order::Sort(_) if self.id_lookup => self.matching(documents, 0..documents.len())?,
+            Order::Natural { forward: false } => self.matching(documents, (0..documents.len()).rev(), report)?,
+            Order::Natural { forward: true } => self.matching(documents, 0..documents.len(), report)?,
+            Order::Sort(_) if self.id_lookup => self.matching(documents, 0..documents.len(), report)?,
             Order::Sort(sort) => {
-                let matched = self.matching(documents, 0..documents.len())?;
+                let matched = self.matching(documents, 0..documents.len(), report)?;
                 // The sort keeps the documents the find skips too.
                 let keep = limit.map(|limit| limit.saturating_add(skip));
-                let order = sort
-                    .order(&matched, keep, |index| documents[*index])
-                    .map_err(|error| executor_error(error, namespace, self.version))?;
+                let order = sort.order(&matched, keep, |index| documents[*index]).map_err(report)?;
                 order.into_iter().map(|position| matched[position]).collect()
             }
         };
         Ok(found.into_iter().skip(skip).take(limit.unwrap_or(usize::MAX)).collect())
     }
 
-    /// The positions of the documents the filter matches, in the order given.
-    fn matching(&self, documents: &[Doc<'_>], positions: impl Iterator<Item = usize>) -> Result<Vec<usize>> {
+    /// The positions of the documents the filter matches, in the order given; an error of
+    /// `$expr` as `report` gives it.
+    fn matching(
+        &self,
+        documents: &[Doc<'_>],
+        positions: impl Iterator<Item = usize>,
+        report: &dyn Fn(Error) -> Error,
+    ) -> Result<Vec<usize>> {
         let mut found = Vec::new();
         for position in positions {
-            if self.filter.matches(documents[position])? {
+            if self.filter.matches(documents[position]).map_err(report)? {
                 found.push(position);
             }
         }

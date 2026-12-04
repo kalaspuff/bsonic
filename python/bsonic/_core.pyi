@@ -160,7 +160,7 @@ class MemoryStore:
         cls,
         *,
         server_version: str = "8.0",
-        topology: Literal["replica_set", "standalone"] | str = "replica_set",
+        topology: str = "replica_set",
         transaction_lifetime: float = 60.0,
     ) -> Self: ...
     @property

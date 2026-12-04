@@ -70,8 +70,21 @@ const NOT_IMPLEMENTED: &[&str] = &[
 ];
 
 /// The fields of a command that every command takes and none of them reads here.
-const GENERIC_FIELDS: &[&str] =
-    &["$db", "lsid", "txnNumber", "autocommit", "startTransaction", "writeConcern", "readConcern", "comment", "maxTimeMS", "$readPreference", "apiVersion", "apiStrict", "apiDeprecationErrors"];
+const GENERIC_FIELDS: &[&str] = &[
+    "$db",
+    "lsid",
+    "txnNumber",
+    "autocommit",
+    "startTransaction",
+    "writeConcern",
+    "readConcern",
+    "comment",
+    "maxTimeMS",
+    "$readPreference",
+    "apiVersion",
+    "apiStrict",
+    "apiDeprecationErrors",
+];
 
 /// Runs a database command.
 pub(super) async fn run(
@@ -125,7 +138,8 @@ pub(super) async fn run(
                     let empty = RawDocumentBuf::new();
                     let filter = command.get_document("query").unwrap_or(&empty);
                     let hint = hint_of(command);
-                    let found = backend.select(state, namespace, find, filter, hint.as_ref(), reader);
+                    let found =
+                        backend.select(state, namespace, find, filter, hint.as_ref(), reader, super::Query::Other);
                     Step::Done(found.map(|found| rawdoc! { "n": found.len() as i32, "ok": 1.0 }))
                 })
                 .await
@@ -139,9 +153,7 @@ pub(super) async fn run(
                 _ => return Err(bad_value("collMod's index must be a document")),
             };
             let write = Command::write(name, Some(namespace), Retry::Never);
-            backend
-                .run(write, session, |state, _| Step::Done(coll_mod(state, namespace, change.as_deref())))
-                .await
+            backend.run(write, session, |state, _| Step::Done(coll_mod(state, namespace, change.as_deref()))).await
         }
         "create" => {
             let namespace = collection_namespace(namespace.as_ref(), name)?;
@@ -269,9 +281,7 @@ pub(super) async fn run(
                 .await
         }
         "dbStats" => {
-            backend
-                .run(call(Retry::Never), session, |state, _| Step::Done(Ok(db_stats(state, database))))
-                .await
+            backend.run(call(Retry::Never), session, |state, _| Step::Done(Ok(db_stats(state, database)))).await
         }
         "configureFailPoint" => {
             if database != "admin" {
@@ -502,7 +512,8 @@ fn coll_mod(state: &mut State, namespace: &Namespace, change: Option<&RawDocumen
         (None, None) => false,
     });
     let Some(position) = position else {
-        let which = name.unwrap_or_else(|| keys.map(|keys| display::document(Doc::Raw(&keys), Length::Short)).unwrap_or_default());
+        let which = name
+            .unwrap_or_else(|| keys.map(|keys| display::document(Doc::Raw(&keys), Length::Short)).unwrap_or_default());
         return Err(Error::server(
             27,
             Some("IndexNotFound".to_owned()),
@@ -649,11 +660,7 @@ pub(super) fn drop_indexes(state: &mut State, namespace: &Namespace, name: &str)
             collection.indexes.remove(position);
             Ok(count)
         }
-        None => Err(Error::server(
-            27,
-            Some("IndexNotFound".to_owned()),
-            format!("index not found with name [{name}]"),
-        )),
+        None => Err(Error::server(27, Some("IndexNotFound".to_owned()), format!("index not found with name [{name}]"))),
     }
 }
 

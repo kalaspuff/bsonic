@@ -41,8 +41,7 @@ fn batch(documents: &mut VecDeque<Stored>, size: Option<usize>) -> RawArrayBuf {
     let mut count = 0;
     let mut bytes = 0;
     while let Some(document) = documents.front() {
-        if size.is_some_and(|size| count >= size)
-            || (count > 0 && bytes + document.as_bytes().len() > MAX_BATCH_BYTES)
+        if size.is_some_and(|size| count >= size) || (count > 0 && bytes + document.as_bytes().len() > MAX_BATCH_BYTES)
         {
             break;
         }

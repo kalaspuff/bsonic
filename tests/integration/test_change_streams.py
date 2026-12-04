@@ -10,6 +10,8 @@ import pytest
 import bsonic
 from tests.integration.conftest import FailPoints
 
+pytestmark = pytest.mark.server("change streams")
+
 #: Short server waits, so that a batch without changes comes back at once.
 WAIT = 0.1
 

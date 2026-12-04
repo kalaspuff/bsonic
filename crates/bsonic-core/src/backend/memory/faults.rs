@@ -133,7 +133,13 @@ impl Fault {
                         return Err(bad_value("writeConcernError must be a document"));
                     };
                     fault.write_concern_error = Some(WriteConcernFault {
-                        code: error.get("code").ok().flatten().map(|code| integer(code, "code")).transpose()?.unwrap_or(64),
+                        code: error
+                            .get("code")
+                            .ok()
+                            .flatten()
+                            .map(|code| integer(code, "code"))
+                            .transpose()?
+                            .unwrap_or(64),
                         code_name: error.get_str("codeName").ok().map(str::to_owned),
                         message: error.get_str("errmsg").ok().map(str::to_owned),
                     });
@@ -190,7 +196,12 @@ pub(super) struct Faults {
 
 impl Faults {
     /// The fault that applies to the next command, counted against its times.
-    pub(super) fn take(&mut self, command: &str, namespace: Option<&Namespace>, app_name: Option<&str>) -> Option<Fault> {
+    pub(super) fn take(
+        &mut self,
+        command: &str,
+        namespace: Option<&Namespace>,
+        app_name: Option<&str>,
+    ) -> Option<Fault> {
         let slots = self.fail_command.iter_mut().chain(self.injected.iter_mut());
         let mut found = None;
         for fault in slots {

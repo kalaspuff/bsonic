@@ -440,7 +440,83 @@ pub fn cases() -> Vec<Case> {
         ),
     ];
     cases.extend(sorts_after_limits());
+    cases.extend(expr_matches());
     cases
+}
+
+/// `$match` with `$expr`: where the optimizer moves it, its errors, and the engine that runs it.
+fn expr_matches() -> Vec<Case> {
+    let docs = vec![
+        doc! {"_id": 1, "a": 1, "b": 2, "list": [1, 5, 9]},
+        doc! {"_id": 2, "a": 3, "b": 2, "list": []},
+        doc! {"_id": 3, "a": 5, "b": 9, "list": "x"},
+    ];
+    let greater = doc! {"$match": {"$expr": {"$gt": ["$a", "$b"]}}};
+    vec![
+        pipeline("expr/match", &docs, vec![greater.clone(), doc! {"$project": {"a": 1}}]),
+        pipeline(
+            "expr/match-after-a-stage-that-changes-what-it-reads",
+            &docs,
+            vec![doc! {"$set": {"a": {"$multiply": ["$a", 10]}}}, greater.clone()],
+        ),
+        pipeline(
+            "expr/match-after-a-stage-that-renames-what-it-reads",
+            &docs,
+            vec![doc! {"$project": {"a": "$b", "b": "$a"}}, greater.clone()],
+        ),
+        pipeline(
+            "expr/match-after-a-stage-that-changes-something-else",
+            &docs,
+            vec![doc! {"$set": {"c": {"$size": "$list"}}}, greater.clone()],
+        ),
+        pipeline(
+            "expr/match-reading-root-after-a-stage",
+            &docs,
+            vec![doc! {"$set": {"c": 1}}, doc! {"$match": {"$expr": {"$eq": [{"$type": "$$ROOT.c"}, "int"]}}}],
+        ),
+        pipeline("expr/an-error-while-it-runs", &docs, vec![doc! {"$match": {"$expr": {"$add": ["$list", 1]}}}]),
+        pipeline(
+            "expr/a-constant-error-fails-the-optimizer",
+            &docs,
+            vec![doc! {"$match": {"$expr": {"$divide": [1, 0]}}}],
+        ),
+        pipeline(
+            "expr/a-later-stage-that-does-not-parse-comes-first",
+            &docs,
+            vec![doc! {"$match": {"$expr": {"$divide": [1, 0]}}}, doc! {"$nope": 1}],
+        ),
+    ]
+}
+
+/// `$match` with `$expr` before a `$group`: MongoDB 8.0 runs both in its slot-based engine when
+/// it compiles the expressions of both.
+fn expr_slots() -> Vec<Case> {
+    let docs = vec![
+        doc! {"_id": 1, "a": 1, "b": 2, "list": [1, 5, 9]},
+        doc! {"_id": 2, "a": 3, "b": 2, "list": []},
+        doc! {"_id": 3, "a": 5, "b": 9, "list": "x"},
+    ];
+    let count = doc! {"$group": {"_id": null, "n": {"$sum": 1}}};
+    vec![
+        slot(
+            "expr/a-match-before-a-group-runs-in-the-slot-engine",
+            &docs,
+            vec![doc! {"$match": {"$expr": {"$add": ["$list", 1]}}}, count.clone()],
+        ),
+        slot(
+            "expr/a-match-before-a-group-counts",
+            &docs,
+            vec![doc! {"$match": {"$expr": {"$gt": ["$a", "$b"]}}}, count.clone()],
+        ),
+        slot(
+            "expr/an-expression-the-slot-engine-does-not-compile-keeps-the-classic-engine",
+            &docs,
+            vec![
+                doc! {"$match": {"$expr": {"$and": [{"$add": ["$list", 1]}, {"$size": {"$ifNull": ["$nope", []]}}]}}},
+                count,
+            ],
+        ),
+    ]
 }
 
 /// Sorts whose limits move: the same documents in every order the optimizer can make.
@@ -971,6 +1047,12 @@ fn many(operator: &str, count: usize, last: &str) -> Document {
 /// a pipeline when it compiles every expression parsed up to them: its answers (MongoDB 7.0 and
 /// the classic engine give the others), and what keeps a pipeline in the classic engine.
 pub fn slots() -> Vec<Case> {
+    let mut cases = expr_slots();
+    cases.extend(slots_of_groups());
+    cases
+}
+
+fn slots_of_groups() -> Vec<Case> {
     let docs = odd_values();
     let null_and_text = doc! {"$add": ["$s", "$n"]};
     let one = |rule: &str, expression: Document| slot(rule, &docs, vec![by(expression)]);

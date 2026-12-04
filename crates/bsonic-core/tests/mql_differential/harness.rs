@@ -781,7 +781,12 @@ fn engine_update(documents: &[Document], update: &Update, options: &mql::Options
     if update.collation.is_some() {
         return Answer::NotImplemented("collations".to_owned());
     }
-    let filter = match mql::filter::Filter::parse(&update.filter, options) {
+    let filter = if update.upsert {
+        mql::filter::Filter::parse_upsert(&update.filter, options)
+    } else {
+        mql::filter::Filter::parse(&update.filter, options)
+    };
+    let filter = match filter {
         Ok(filter) => filter,
         Err(error) => return failed(error, documents.to_vec()),
     };

@@ -657,7 +657,61 @@ pub fn cases() -> Vec<Case> {
         update("update/multi/one-without-multi", &many, doc! {}, doc! {"$inc": {"b": 1}}),
         update("update/multi/no-match", &many, doc! {"a": 9}, doc! {"$inc": {"b": 1}}).multi(),
     ]);
+    cases.extend(expr_updates());
     cases
+}
+
+/// `$expr` in what an update reads: its filter, not its array filters, its `$pull` conditions or
+/// the filter of an upsert.
+fn expr_updates() -> Vec<Case> {
+    let many = vec![
+        doc! {"_id": 1, "a": 1, "b": 2, "list": [1, 5, 9]},
+        doc! {"_id": 2, "a": 3, "b": 2, "list": []},
+        doc! {"_id": 3, "a": 5, "b": 9, "list": [7]},
+    ];
+    let greater = doc! {"$expr": {"$gt": ["$a", "$b"]}};
+    vec![
+        update("update/expr/filters-the-documents", &many, greater.clone(), doc! {"$set": {"x": 1}}).multi(),
+        update("update/expr/filters-the-first-document", &many, greater.clone(), doc! {"$set": {"x": 1}}),
+        update(
+            "update/expr/an-error-while-it-runs-is-a-write-error",
+            &many,
+            doc! {"$expr": {"$add": ["$list", 1]}},
+            doc! {"$set": {"x": 1}},
+        )
+        .multi(),
+        update(
+            "update/expr/a-constant-error-is-a-write-error",
+            &many,
+            doc! {"$expr": {"$divide": [1, 0]}},
+            doc! {"$set": {"x": 1}},
+        ),
+        update("update/expr/not-in-the-filter-of-an-upsert", &many, greater.clone(), doc! {"$set": {"x": 1}}).upsert(),
+        update(
+            "update/expr/not-in-the-filter-of-an-upsert-under-and",
+            &many,
+            doc! {"$and": [{"a": 7}, greater.clone()]},
+            doc! {"$set": {"x": 1}},
+        )
+        .upsert(),
+        update("update/expr/not-in-the-filter-of-a-replacing-upsert", &many, greater.clone(), doc! {"y": 1}).upsert(),
+        update(
+            "update/expr/the-update-is-parsed-before-the-filter",
+            &many,
+            doc! {"$expr": {"$divide": [1, 0]}},
+            doc! {"$nope": {"x": 1}},
+        ),
+        update("update/expr/not-in-array-filters", &many, doc! {}, doc! {"$set": {"list.$[x]": 0}})
+            .array_filters(vec![doc! {"$expr": {"$gt": ["$x", 1]}}]),
+        update(
+            "update/expr/not-in-array-filters-beside-an-identifier",
+            &many,
+            doc! {},
+            doc! {"$set": {"list.$[x]": 0}},
+        )
+        .array_filters(vec![doc! {"x": {"$gt": 1}, "$expr": true}]),
+        update("update/expr/not-in-pull", &many, doc! {}, doc! {"$pull": {"list": {"$expr": true}}}),
+    ]
 }
 
 /// The server refuses an update that nests objects or arrays more than 200 levels below the
