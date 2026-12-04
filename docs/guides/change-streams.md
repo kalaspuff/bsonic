@@ -127,6 +127,14 @@ async with orders.watch_raw_batches() as stream:
         await checkpoints.store(stream.resume_token)
 ```
 
+## Sharded clusters
+
+On a sharded cluster, `mongos` reports a change once every shard has gone past its cluster time,
+so that changes come in order. A shard without writes goes on with a no-op write every 10 seconds
+(the server parameter `periodicNoopIntervalSecs`), so a change may come up to that much later
+than on a replica set (measured: about 9.5 seconds with one shard idle). `max_await_time` does not
+change this.
+
 ## Standalone servers
 
 A standalone server has no change streams: starting one raises `UnsupportedTopologyError` (a

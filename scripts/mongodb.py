@@ -497,10 +497,10 @@ class Deployment:
         raise last_error
 
     def _replica_set(self, name: str, members: int, *arguments: str, configsvr: bool = False) -> list[Server]:
-        servers = [
-            self._start(f"{name}-{index}", "mongod", ["--replSet", name, "--oplogSize", "64", *arguments])
-            for index in range(members)
-        ]
+        # A sharded cluster's change streams report a change once every shard's oplog has passed it,
+        # and an idle shard writes a no-op to move on every 10 s by default: 1 s keeps tests quick.
+        options = ["--replSet", name, "--oplogSize", "64", "--setParameter", "periodicNoopIntervalSecs=1"]
+        servers = [self._start(f"{name}-{index}", "mongod", [*options, *arguments]) for index in range(members)]
         config: dict[str, Any] = {
             "_id": name,
             "members": [
