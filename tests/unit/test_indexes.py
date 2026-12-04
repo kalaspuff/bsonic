@@ -209,6 +209,26 @@ def test_index_options_on_fields_of_embedded_documents_are_refused() -> None:
             expires: Attr[datetime | None] = bsonic.ttl(default=None)
 
 
+def test_abstract_documents_declare_indexed_fields_for_the_models_that_inherit_them() -> None:
+    class Stamped(bsonic.Document, abstract=True):
+        slug: Attr[str] = field(unique=True)
+
+    class Page(Stamped, bsonic.Model, collection="pages"):
+        title: Attr[str]
+
+    assert [(index.name, index.unique) for index in model_indexes(Page)] == [("slug_1", True)]
+
+    with pytest.raises(TypeError, match=re.escape("Tag.slug: field(unique=True), which Tag inherits from Stamped")):
+
+        class Tag(Stamped):
+            label: Attr[str] = field(default="")
+
+    class Label(Stamped):  # redeclared without the index
+        slug: Attr[str] = field()
+
+    assert Label(slug="a").slug == "a"
+
+
 def test_the_indexes_of_a_subclass_cover_its_entities() -> None:
     indexes = declared(Payment)
     assert indexes["Payment.note"].partial_filter == {"note": {"$type": "string"}}
