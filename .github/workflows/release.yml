@@ -70,7 +70,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
       - name: Build a wheel for each interpreter
         # Interpreters that are not installed (all of them, for other targets) come from
         # maturin's bundled sysconfig: zig links without them.
@@ -109,7 +109,7 @@ jobs:
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
       - name: Build a wheel for each interpreter
         run: |
           read -ra pythons <<< "$PYTHONS"
@@ -145,7 +145,7 @@ jobs:
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
       # bash, not the Windows default (PowerShell), so that $MATURIN_VERSION reads the env var.
       - name: Build a wheel for each interpreter
         shell: bash
@@ -185,7 +185,7 @@ jobs:
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
       # bash, not the Windows default (PowerShell), so that $MATURIN_VERSION reads the env var.
       - name: Build a wheel for each interpreter uv can install
         shell: bash
@@ -224,7 +224,7 @@ jobs:
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
       - run: uvx --from "maturin==$MATURIN_VERSION" maturin sdist --out dist
       - name: Build and smoke-test a wheel from the sdist
         run: |
@@ -258,7 +258,7 @@ jobs:
         with:
           name: wheel-${{ matrix.platform.wheel }}
           path: dist
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
       - name: Install each wheel and run the smoke test
         shell: bash
         run: |

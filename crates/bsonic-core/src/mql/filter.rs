@@ -4,6 +4,7 @@
 //! on `a`, each reading the path on its own, so different array elements may satisfy them;
 //! `$ne`, `$nin`, `$not` and `$exists: false` negate the condition they wrap.
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 
 use bson::spec::ElementType;
@@ -12,6 +13,7 @@ use bson::{Bson, Document};
 use super::collation::Collator;
 use super::compare::compare;
 use super::decimal::Dec;
+use super::depth;
 use super::display::{self, Length};
 use super::error::{Error, Result};
 use super::path::{Leaf, Path, any_value};
@@ -36,22 +38,38 @@ impl Filter {
         Self::parse(filter, &Options::default())
     }
 
-    /// Parses a filter.
+    /// Parses a filter. One that nests deeper than the server takes is refused as the `filter`
+    /// of a `find` ([`depth::check`]): check the filter of another command with its own field
+    /// first (`"q"` in an update statement).
     pub fn parse<'a>(filter: impl Into<Doc<'a>>, options: &Options) -> Result<Self> {
-        let root = Parser { level: Level::Top, version: options.version }.document(filter.into())?;
+        let filter = filter.into();
+        depth::check(filter, "filter")?;
+        Self::parse_checked(filter, options)
+    }
+
+    /// Parses a filter that stands in a document [`depth::check`] has read: an array filter,
+    /// the condition of a `$pull`.
+    pub(crate) fn parse_checked(filter: Doc<'_>, options: &Options) -> Result<Self> {
+        let root = Parser { level: Level::Top, version: options.version }.document(filter)?;
         Ok(Filter { root, collator: options.collator.clone(), version: options.version })
     }
 
-    /// Whether a document matches.
-    pub fn matches<'a>(&self, document: impl Into<Doc<'a>>) -> bool {
-        self.root.matches(Value::Document(document.into()), &self.collator)
+    /// Whether a document matches. A regular expression that runs out of backtracking steps
+    /// on one of its values makes this an error: the answer would be a guess.
+    pub fn matches<'a>(&self, document: impl Into<Doc<'a>>) -> Result<bool> {
+        self.matches_value(Value::Document(document.into()))
     }
 
     /// Whether a value matches, as an array element matches the filter of `$elemMatch` or of a
     /// `$pull` (documents and arrays are read by their fields; other values match nothing but
     /// conditions on no path).
-    pub fn matches_value(&self, value: Value<'_>) -> bool {
-        self.root.matches(value, &self.collator)
+    pub fn matches_value(&self, value: Value<'_>) -> Result<bool> {
+        let cx = Cx { collator: &self.collator, exhausted: OnceCell::new() };
+        let matched = self.root.matches(value, &cx);
+        match cx.exhausted.into_inner() {
+            Some(error) => Err(error),
+            None => Ok(matched),
+        }
     }
 
     /// The collator.
@@ -62,16 +80,21 @@ impl Filter {
     /// The position of the first element of an array that the filter's `$elemMatch` matches, when
     /// the filter is a single `{field: {$elemMatch: ...}}` (a find's `$elemMatch` projection; the
     /// server's `elemMatchKey`).
-    pub(crate) fn elem_match_position(&self, items: Arr<'_>) -> Option<usize> {
-        let Node::Leaf { test, .. } = &self.root else { return None };
-        match test {
+    pub(crate) fn elem_match_position(&self, items: Arr<'_>) -> Result<Option<usize>> {
+        let Node::Leaf { test, .. } = &self.root else { return Ok(None) };
+        let cx = Cx { collator: &self.collator, exhausted: OnceCell::new() };
+        let position = match test {
             Test::ElemMatchObject(filter) => items.iter().position(|element| {
-                matches!(element, Value::Document(_) | Value::Array(_)) && filter.matches(element, &self.collator)
+                matches!(element, Value::Document(_) | Value::Array(_)) && filter.matches(element, &cx)
             }),
-            Test::ElemMatchValue(conditions) => items.iter().position(|element| {
-                conditions.iter().all(|condition| condition.matches_single(Some(element), &self.collator))
-            }),
+            Test::ElemMatchValue(conditions) => items
+                .iter()
+                .position(|element| conditions.iter().all(|condition| condition.matches_single(Some(element), &cx))),
             _ => None,
+        };
+        match cx.exhausted.into_inner() {
+            Some(error) => Err(error),
+            None => Ok(position),
         }
     }
 
@@ -211,6 +234,14 @@ pub(crate) enum Test {
     ElemMatchValue(Vec<Node>),
 }
 
+/// What matching reads besides the values: the collation, and the refusal of the first regular
+/// expression that ran out of backtracking steps (which then matched nothing, so that the
+/// answer is refused rather than guessed).
+pub(crate) struct Cx<'a> {
+    pub(crate) collator: &'a Collator,
+    exhausted: OnceCell<Error>,
+}
+
 /// A comparison operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -253,17 +284,19 @@ impl Test {
     }
 
     /// `matchesSingleElement`.
-    fn matches(&self, value: Option<Value<'_>>, collator: &Collator) -> bool {
+    fn matches(&self, value: Option<Value<'_>>, cx: &Cx<'_>) -> bool {
         match self {
-            Test::Compare(op, operand, null_matches) => compare_matches(*op, value, operand, *null_matches, collator),
+            Test::Compare(op, operand, null_matches) => {
+                compare_matches(*op, value, operand, *null_matches, cx.collator)
+            }
             Test::In(set) => {
                 let Some(value) = value else { return set.has_null };
                 set.values
                     .iter()
-                    .any(|candidate| compare_matches(Op::Eq, Some(value), candidate, set.null_matches, collator))
-                    || set.regexes.iter().any(|regex| regex_matches(regex, value))
+                    .any(|candidate| compare_matches(Op::Eq, Some(value), candidate, set.null_matches, cx.collator))
+                    || set.regexes.iter().any(|regex| regex_matches(regex, value, cx))
             }
-            Test::Regex(regex) => value.is_some_and(|value| regex_matches(regex, value)),
+            Test::Regex(regex) => value.is_some_and(|value| regex_matches(regex, value, cx)),
             Test::Exists => value.is_some(),
             Test::Type(types) => value.is_some_and(|value| types.contains(value.element_type())),
             Test::Mod(divisor, remainder) => value.is_some_and(|value| mod_matches(value, *divisor, *remainder)),
@@ -273,14 +306,14 @@ impl Test {
             },
             Test::ElemMatchObject(filter) => match value {
                 Some(Value::Array(array)) => array.iter().any(|element| {
-                    matches!(element, Value::Document(_) | Value::Array(_)) && filter.matches(element, collator)
+                    matches!(element, Value::Document(_) | Value::Array(_)) && filter.matches(element, cx)
                 }),
                 _ => false,
             },
             Test::ElemMatchValue(conditions) => match value {
-                Some(Value::Array(array)) => array.iter().any(|element| {
-                    conditions.iter().all(|condition| condition.matches_single(Some(element), collator))
-                }),
+                Some(Value::Array(array)) => array
+                    .iter()
+                    .any(|element| conditions.iter().all(|condition| condition.matches_single(Some(element), cx))),
                 _ => false,
             },
         }
@@ -289,30 +322,30 @@ impl Test {
 
 impl Node {
     /// Whether the document (or the array element read as one) matches.
-    pub(crate) fn matches(&self, root: Value<'_>, collator: &Collator) -> bool {
+    pub(crate) fn matches(&self, root: Value<'_>, cx: &Cx<'_>) -> bool {
         match self {
-            Node::And(children) => children.iter().all(|child| child.matches(root, collator)),
-            Node::Or(children) => children.iter().any(|child| child.matches(root, collator)),
-            Node::Nor(children) => !children.iter().any(|child| child.matches(root, collator)),
-            Node::Not(child) => !child.matches(root, collator),
+            Node::And(children) => children.iter().all(|child| child.matches(root, cx)),
+            Node::Or(children) => children.iter().any(|child| child.matches(root, cx)),
+            Node::Nor(children) => !children.iter().any(|child| child.matches(root, cx)),
+            Node::Not(child) => !child.matches(root, cx),
             Node::AlwaysTrue => true,
             Node::AlwaysFalse => false,
             Node::Leaf { path, test } => {
-                any_value(root, path.parts(), test.leaf(), &mut |value| test.matches(value, collator))
+                any_value(root, path.parts(), test.leaf(), &mut |value| test.matches(value, cx))
             }
         }
     }
 
     /// Whether one value matches a condition on no path (inside `$elemMatch` and `$not`).
-    pub(crate) fn matches_single(&self, value: Option<Value<'_>>, collator: &Collator) -> bool {
+    pub(crate) fn matches_single(&self, value: Option<Value<'_>>, cx: &Cx<'_>) -> bool {
         match self {
-            Node::And(children) => children.iter().all(|child| child.matches_single(value, collator)),
-            Node::Or(children) => children.iter().any(|child| child.matches_single(value, collator)),
-            Node::Nor(children) => !children.iter().any(|child| child.matches_single(value, collator)),
-            Node::Not(child) => !child.matches_single(value, collator),
+            Node::And(children) => children.iter().all(|child| child.matches_single(value, cx)),
+            Node::Or(children) => children.iter().any(|child| child.matches_single(value, cx)),
+            Node::Nor(children) => !children.iter().any(|child| child.matches_single(value, cx)),
+            Node::Not(child) => !child.matches_single(value, cx),
             Node::AlwaysTrue => true,
             Node::AlwaysFalse => false,
-            Node::Leaf { test, .. } => test.matches(value, collator),
+            Node::Leaf { test, .. } => test.matches(value, cx),
         }
     }
 }
@@ -385,9 +418,13 @@ fn is_nan(value: Value<'_>) -> bool {
     }
 }
 
-fn regex_matches(regex: &Regex, value: Value<'_>) -> bool {
+fn regex_matches(regex: &Regex, value: Value<'_>, cx: &Cx<'_>) -> bool {
     match value {
-        Value::String(text) | Value::Symbol(text) => regex.is_match(text),
+        Value::String(text) | Value::Symbol(text) => regex.is_match(text).unwrap_or_else(|error| {
+            // Matching nothing: the caller refuses the answer.
+            let _ = cx.exhausted.set(error);
+            false
+        }),
         Value::Regex(pattern, options) => pattern == regex.pattern() && options == regex.options(),
         _ => false,
     }
@@ -582,19 +619,27 @@ impl Parser {
             return Err(Error::not_implemented(format!("the {first} query operator")));
         }
         for (key, value) in operators.iter() {
-            if let Some(node) = self.operator(path, operators, key, value)? {
+            // The operators that hold filters recurse; the others go through a function of their
+            // own, whose frame is not on the stack once per level of a deep filter.
+            let node = match key {
+                "$not" => Some(self.not(path, value)?),
+                "$elemMatch" => Some(self.elem_match(path, value)?),
+                "$all" => Some(self.all(path, value)?),
+                _ => self.operator(path, operators, key, value)?,
+            };
+            if let Some(node) = node {
                 out.push(node);
             }
         }
         Ok(())
     }
 
-    /// `parseSubField`: one operator of a path.
+    /// `parseSubField`: one operator of a path, other than `$not`, `$elemMatch` and `$all`.
+    #[inline(never)]
     fn operator(&self, path: &Path, context: Doc<'_>, key: &str, value: Value<'_>) -> Result<Option<Node>> {
         let leaf = |test| Ok(Some(Node::Leaf { path: path.clone(), test }));
         let name = path.dotted();
         match key {
-            "$not" => self.not(path, value).map(Some),
             "$eq" => leaf(self.comparison(Op::Eq, &name, value)?),
             "$lt" => leaf(self.comparison(Op::Lt, &name, value)?),
             "$lte" => leaf(self.comparison(Op::Lte, &name, value)?),
@@ -670,8 +715,7 @@ impl Parser {
                 }
             }
             "$regex" => leaf(Test::Regex(Box::new(parse_regex_document(context)?))),
-            "$elemMatch" => self.elem_match(path, value).map(Some),
-            "$all" => self.all(path, value).map(Some),
+            "$not" | "$elemMatch" | "$all" => unreachable!("{key} is parsed by `operators`"),
             "$within" | "$geoWithin" | "$geoIntersects" | "$near" | "$nearSphere" | "$geoNear" | "$minDistance"
             | "$maxDistance" | "$bitsAllClear" | "$bitsAllSet" | "$bitsAnyClear" | "$bitsAnySet" => {
                 Err(Error::not_implemented(format!("the {key} query operator")))
@@ -1084,7 +1128,7 @@ mod tests {
     use super::*;
 
     fn matches(filter: Document, document: Document) -> bool {
-        Filter::new(&filter).unwrap().matches(&document)
+        Filter::new(&filter).unwrap().matches(&document).unwrap()
     }
 
     #[test]
@@ -1116,5 +1160,69 @@ mod tests {
         assert!(error.message().starts_with("unknown top level operator: $foo."));
         assert_eq!(Filter::new(&doc! {"a": {"$in": 1}}).unwrap_err().message(), "$in needs an array");
         assert!(matches!(Filter::new(&doc! {"$text": {"$search": "x"}}), Err(Error::NotImplemented { .. })));
+    }
+
+    #[test]
+    fn filters_that_nest_too_deep_are_refused() {
+        // `{$and: [{$and: [... {x: 1}]}]}`, 10,000 deep: refused, not a stack overflow.
+        let deep = depth::nest(&[("$and", 0x04), ("0", 0x03)].repeat(10_000));
+        let error = Filter::parse(deep.as_ref(), &Options::default()).unwrap_err();
+        assert_eq!(error.code(), Some(15));
+        assert!(error.message().starts_with("BSONObj exceeds maximum nested object depth in element with field name"));
+        let deep = depth::nest(&[("$and", 0x04), ("0", 0x03)].repeat(99));
+        assert!(Filter::parse(deep.as_ref(), &Options::default()).is_ok());
+    }
+
+    #[test]
+    fn the_deepest_filters_the_server_takes_run() {
+        // On a test thread's 2 MiB stack, unoptimized: filters nested as deep as the server
+        // takes them in a find, matched against documents nested as deep as it stores them.
+        let options = Options::default();
+        let stored = depth::nest(&[("a", 0x04), ("0", 0x03)].repeat(90));
+        let owned = Document::try_from(stored.as_ref()).unwrap();
+        let mut equal = [("a", 0x04), ("0", 0x03)].repeat(99);
+        equal.push(("x", 0x03));
+        let path = bson::RawDocumentBuf::try_from(&doc! {vec!["a"; 180].join("."): 1}).unwrap();
+        let filters = [
+            depth::nest(&[("$and", 0x04), ("0", 0x03)].repeat(99)),
+            depth::nest(&[("$nor", 0x04), ("0", 0x03)].repeat(99)),
+            depth::nest(&[("a", 0x03), ("$elemMatch", 0x03)].repeat(99)),
+            depth::nest(&[("a", 0x03), ("$not", 0x03), ("$elemMatch", 0x03)].repeat(66)),
+            depth::nest(&[("a", 0x03), ("$all", 0x04), ("0", 0x03), ("$elemMatch", 0x03)].repeat(49)),
+            depth::nest(
+                &[&[("a", 0x03)], &[("$elemMatch", 0x03), ("$not", 0x03)].repeat(98)[..], &[("$elemMatch", 0x03)]]
+                    .concat(),
+            ),
+            depth::nest(&equal),
+            path,
+        ];
+        for filter in &filters {
+            let filter = Filter::parse(filter.as_ref(), &options).unwrap();
+            filter.matches(stored.as_ref()).unwrap();
+            filter.matches(&owned).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_regex_that_runs_out_of_steps_refuses_the_answer() {
+        // Under `$not` and `$nor`, a regex that gave up would otherwise make the document match.
+        let text = format!("{}!", "a".repeat(40));
+        let pattern = r"^((?=\w)\w+)+$";
+        let regex = bson::Regex {
+            pattern: bson::raw::CString::try_from(pattern).unwrap(),
+            options: bson::raw::CString::try_from("").unwrap(),
+        };
+        for (filter, document) in [
+            (doc! {"a": {"$regex": pattern}}, doc! {"a": text.as_str()}),
+            (doc! {"a": {"$not": {"$regex": pattern}}}, doc! {"a": text.as_str()}),
+            (doc! {"$nor": [{"a": {"$regex": pattern}}]}, doc! {"a": text.as_str()}),
+            (doc! {"a": {"$nin": [regex]}}, doc! {"a": text.as_str()}),
+            (doc! {"a": {"$elemMatch": {"$not": {"$regex": pattern}}}}, doc! {"a": [text.as_str()]}),
+        ] {
+            let error = Filter::new(&filter).unwrap().matches(&document).unwrap_err();
+            assert!(matches!(error, Error::NotImplemented { .. }), "{filter}: {error:?}");
+        }
+        // A document the regex settles quickly still matches.
+        assert!(matches(doc! {"a": {"$not": {"$regex": pattern}}}, doc! {"a": "!"}));
     }
 }

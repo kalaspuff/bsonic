@@ -95,6 +95,10 @@ impl Internal {
 }
 
 /// The parts of a dotted path (`FieldRef`): the empty path has none.
+/// The most parts an update path may have: the server refuses a path of 256 parts, though its
+/// message speaks of 255 dots.
+const MAX_PATH_PARTS: usize = 255;
+
 fn parts_of(path: &str) -> Vec<String> {
     if path.is_empty() { Vec::new() } else { path.split('.').map(str::to_owned).collect() }
 }
@@ -163,6 +167,10 @@ impl Parse<'_> {
         path: &str,
         leaf: impl FnOnce(&Options) -> Result<Modifier>,
     ) -> Result<()> {
+        // `FieldRef::parse`, before anything else reads the path.
+        if path.split('.').count() > MAX_PATH_PARTS {
+            return Err(Error::server(10396001, "Field paths cannot contain more than 255 '.'"));
+        }
         let parts = parts_of(path);
         if parts.is_empty() {
             return Err(Error::server(codes::EMPTY_FIELD_NAME, "An empty update path is not valid."));
@@ -398,9 +406,12 @@ impl<'a, 'e> Apply<'a, 'e> {
         let mut matching: Vec<Vec<usize>> = vec![Vec::new(); array.len()];
         for (index, item) in array.iter_mut().enumerate() {
             for (position, (identifier, _)) in node.children.iter().enumerate() {
-                if identifier.is_empty()
-                    || self.filters.get(identifier).is_some_and(|filter| matches_element(filter, identifier, item))
-                {
+                let matched = match self.filters.get(identifier) {
+                    _ if identifier.is_empty() => true,
+                    Some(filter) => matches_element(filter, identifier, item)?,
+                    None => false,
+                };
+                if matched {
                     matching[index].push(position);
                 }
             }
@@ -605,7 +616,7 @@ impl<'a, 'e> Apply<'a, 'e> {
 
 /// Whether an array element matches an array filter: the element is read as the value of the
 /// filter's identifier.
-fn matches_element(filter: &Filter, identifier: &str, item: &mut Bson) -> bool {
+fn matches_element(filter: &Filter, identifier: &str, item: &mut Bson) -> Result<bool> {
     let mut wrapper = Document::new();
     wrapper.insert(identifier, std::mem::take(item));
     let matched = filter.matches(&wrapper);

@@ -5,7 +5,8 @@
 //! when it wants dicts; the model layer decodes them straight into model instances.
 
 use bsonic_core::Batch;
-use bsonic_core::bson::RawArrayBuf;
+use bsonic_core::bson::{RawArrayBuf, RawDocumentBuf};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 
@@ -32,6 +33,12 @@ impl PyRawBatch {
         Self { batch: Batch::new(RawArrayBuf::new()), locations: Locations::new() }
     }
 
+    /// The bytes of each document, in order.
+    pub(crate) fn each(&self) -> PyResult<impl Iterator<Item = &[u8]>> {
+        let bytes = self.bytes()?;
+        Ok(self.locations.iter().map(move |&(start, end)| &bytes[start..end]))
+    }
+
     fn bytes(&self) -> PyResult<&[u8]> {
         let array = self.batch.documents().map_err(|error| InvalidResponseError::new_err(error.message.clone()))?;
         Ok(array.as_bytes())
@@ -40,6 +47,19 @@ impl PyRawBatch {
 
 #[pymethods]
 impl PyRawBatch {
+    /// A batch of `documents` (each one complete BSON document), as a cursor returns them: for
+    /// tests, and documents kept elsewhere.
+    #[staticmethod]
+    fn from_documents(documents: Vec<Vec<u8>>) -> PyResult<Self> {
+        let mut array = RawArrayBuf::new();
+        for data in documents {
+            let document = RawDocumentBuf::from_bytes(data)
+                .map_err(|error| PyValueError::new_err(format!("not a BSON document: {error}")))?;
+            array.push(document);
+        }
+        Self::new(Batch::new(array)).map_err(|error| PyValueError::new_err(error.message.clone()))
+    }
+
     /// The number of documents.
     fn __len__(&self) -> usize {
         self.locations.len()

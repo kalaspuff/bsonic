@@ -16,7 +16,9 @@ contents.
 | `pool.checkout_failed` | `bsonic.pool` | warning | core | No connection to a server could be checked out of its pool (the server could not be reached, or the pool was cleared or closed). |
 | `server.changed` | `bsonic.server` | info | core | A server changed its role (a new primary was elected, a member became a secondary or unreachable). |
 | `server.heartbeat_failed` | `bsonic.server` | warning | core | A server did not answer the monitor's heartbeat: it is unreachable or not responding. |
+| `change_stream.resumed` | `bsonic.change_stream` | info | core | A change stream was opened again from its last resume token after a resumable error (a failover, a network error). |
 | `client.connected` | `bsonic.client` | info | Python | The client created its connection pool (servers are contacted in the background; operations wait for one). |
 | `client.closed` | `bsonic.client` | info | Python | The client was closed. |
 | `hook.failed` | `bsonic.hook` | error | Python | An event hook raised an exception (the operation was not affected). |
 | `events.dropped` | `bsonic.events` | warning | Python | Core events were dropped because the event buffer was full. |
+| `transaction.retry` | `bsonic.transaction` | info | Python | run_transaction() runs a transaction again after MongoDB aborted it, or sends its commit again after an unknown outcome. |

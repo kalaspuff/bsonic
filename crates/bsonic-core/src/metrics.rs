@@ -55,6 +55,8 @@ operations! {
     StartSession => "start_session",
     CommitTransaction => "commit_transaction",
     AbortTransaction => "abort_transaction",
+    Watch => "watch",
+    WatchGetMore => "watch_get_more",
 }
 
 #[derive(Debug, Default)]

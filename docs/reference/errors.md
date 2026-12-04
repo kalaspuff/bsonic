@@ -18,17 +18,22 @@ carry them as attributes: `DuplicateKeyError.key_value`.
 ```text
 BsonicError
 ├── ConfigurationError          invalid settings or connection string
-├── ValidationError             an invalid request, refused before it is sent
-│   └── InvalidDocumentError    a value that cannot be stored as BSON
+│   └── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
+├── ValidationError             an invalid request or value, refused before it is sent  .errors
+│   ├── InvalidDocumentError    a value that cannot be stored as BSON
+│   └── DocumentDecodeError     a stored document that does not fit its model     .model .id .errors
+├── FieldNotLoadedError         a field without a value (also an AttributeError)
 ├── ServerError                 MongoDB refused the operation
 │   ├── CommandError            a command failed
 │   ├── WriteError              a write was refused                  .index
 │   │   ├── DuplicateKeyError                                       .index_name .key_pattern .key_value
 │   │   └── BulkWriteError      documents of an insert_many refused  .write_errors .write_concern_error .inserted
-│   └── WriteConcernError       applied, but not acknowledged as the write concern asks
+│   ├── WriteConcernError       applied, but not acknowledged as the write concern asks
+│   └── TransactionConflictError MongoDB aborted a transaction on every attempt (retryable)
 ├── NetworkError                the connection failed (retryable)
 │   └── ServerSelectionError    no suitable server within server_selection_timeout
 ├── OperationTimeoutError       the server's time limit or the client's timeout (retryable)
+├── WriteOutcomeUnknownError    a commit whose outcome is unknown (not retryable)
 ├── AuthenticationError         the server refused the credentials
 ├── InvalidResponseError        a reply bsonic cannot read
 └── ShutdownError               the client is closed, or used in a forked child, or the interpreter is exiting
@@ -38,7 +43,10 @@ BsonicError
 | --- | --- | --- |
 | `BsonicError` | Base class | Catch it to handle every bsonic failure |
 | `ConfigurationError` | `Client(...)` with invalid settings, or a connection string that does not parse (the password is hidden in the message) | Fix the setting the message names |
-| `ValidationError` | An update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many` | Fix the request; to replace a document use `replace_one`, to change fields `update_one` |
+| `UnsupportedTopologyError` | A transaction (code 20, `IllegalOperation`), a snapshot read (code 123, `NotAReplicaSet`) or a change stream (code 40573) on a standalone server: refused when the client knows it is connected to one, else as the server refuses | Run a replica set (a single-node one will do for development) or a sharded cluster |
+| `ValidationError` | A value that a model's field refuses (`.errors` lists each problem), an update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many`; a session in use by another operation, ended, or a snapshot session given a write; a commit or abort without a transaction | Fix the value or the request; to replace a document use `replace_one`, to change fields `update_one`; give each task a session of its own |
+| `DocumentDecodeError` | A stored document does not fit its model: a value of another type, a required field missing, a key that an `undeclared="forbid"` model does not declare. The message names the model, the fields and the stored BSON types, never the values | `.errors` lists the fields, `.id` is the document's `_id`: fix the document, or read it with an `@bsonic.upgrade` method |
+| `FieldNotLoadedError` | A field without a value was read: a projection left it out, or bsonic sets it on the first write (`created_at`). It is an `AttributeError`, so `getattr(user, "email", None)` and `hasattr()` work | Read the document with the field, or write it first |
 | `InvalidDocumentError` | A value BSON cannot store (a naive datetime, a set, an int over 64 bits, a key with NUL), named by its path (`document.tags[1]`) | Convert the value as the message says |
 | `ServerError` | Base class of the server's refusals | Check `.code` and `.code_name` |
 | `CommandError` | A command failed (an unknown index name in a hint, a conflicting index, a bad operator) | Fix the command; `.code` says why |
@@ -46,12 +54,24 @@ BsonicError
 | `DuplicateKeyError` | A write would store a second document with the same key in a unique index (`_id` included) | `.index_name` names the index; `.key_value` has the key for updates and replacements (inserts only name the index) |
 | `BulkWriteError` | Some documents of an `insert_many` were refused | `.write_errors` says which (`.index`) and why; `.inserted` lists the positions inserted |
 | `WriteConcernError` | The write was applied but not acknowledged by enough members in time | The write stays applied: check before writing again |
+| `TransactionConflictError` | `run_transaction` gave up: MongoDB aborted the transaction (`TransientTransactionError`: a write conflict, a failover) on every attempt until its `timeout`, or after a commit whose outcome was unknown; nothing was applied. `.code` and `.labels` are the last error's | Run it again later, or make transactions conflict less |
+| `WriteOutcomeUnknownError` | `run_transaction` could not find out whether the commit was applied (`UnknownTransactionCommitResult` until its `timeout`, or another error after it); `.code` and `.labels` are the last error's | Read the transaction's writes back before running it again |
 | `NetworkError` | The connection failed (after the driver's one retry of retryable operations) | Retry later; a write may have been applied |
 | `ServerSelectionError` | No suitable server within `server_selection_timeout` (none reachable, no primary) | Check the deployment and the connection string |
 | `OperationTimeoutError` | The client's `timeout` or the server's `max_time` (code 50) ran out | Retry, or give it more time; a write may have been applied |
 | `AuthenticationError` | The server refused the credentials (code 18) | Check the user, password and `auth_source` |
 | `InvalidResponseError` | A reply bsonic cannot read (a datetime outside years 1-9999, a DBPointer) | Convert the stored value, or report a bug |
 | `ShutdownError` | The client is closed, was created before `fork()`, or the interpreter is exiting | Create a new `Client` |
+
+Validation errors of models list their problems in `.errors`, one `FieldError` each:
+
+| `FieldError` | |
+| --- | --- |
+| `.path` | Where: a field (`"email"`), a path into it (`"address.city"`, `"tags[2]"`, `"labels['de']"`), or `"__model__"` for a `@bsonic.validator` |
+| `.message` | What is wrong and what is allowed |
+| `.value` | The offending value, when known (left out of `str()` and `repr()`) |
+
+Messages mask the keys of dicts (`labels[…]`), which may be data; `.path` keeps them.
 
 Errors pickle and copy with their attributes, so they cross process boundaries
 (`multiprocessing`, task queues) intact.

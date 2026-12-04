@@ -9,7 +9,9 @@ use mongodb::error::{
     WriteFailure,
 };
 
-use crate::error::{DUPLICATE_KEY_CODES, Error, ErrorKind};
+use crate::error::{
+    CHANGE_STREAMS_NEED_A_REPLICA_SET, DUPLICATE_KEY_CODES, Error, ErrorKind, ILLEGAL_OPERATION, NOT_A_REPLICA_SET,
+};
 
 /// Classifies a driver error.
 pub fn classify(error: DriverError) -> Error {
@@ -119,6 +121,15 @@ fn from_code(
         Some(ErrorKind::Write { index }) => index,
         _ => None,
     };
+    if code == ILLEGAL_OPERATION && refuses_transaction_numbers(&message) {
+        return Error::standalone("transactions");
+    }
+    if code == CHANGE_STREAMS_NEED_A_REPLICA_SET {
+        return Error::standalone_change_streams();
+    }
+    if code == NOT_A_REPLICA_SET && message.contains("readConcern: snapshot") {
+        return Error::standalone_snapshot();
+    }
     if DUPLICATE_KEY_CODES.contains(&code) {
         let (key_pattern, key_value) = response.map(|response| duplicate_details(response, index)).unwrap_or_default();
         return Error::duplicate_key(index, index_name(&message), key_pattern, key_value).with_code(code, code_name);
@@ -128,6 +139,15 @@ fn from_code(
         error.kind = write;
     }
     error
+}
+
+/// Whether a code 20 (`IllegalOperation`) message is a standalone server's refusal of a
+/// transaction number: "Transaction numbers are only allowed on a replica set member or mongos",
+/// which the driver rewrites to a hint about retryable writes once the operation has run on a
+/// connection (bsonic sends transaction numbers to a standalone server only in a transaction).
+fn refuses_transaction_numbers(message: &str) -> bool {
+    message.starts_with("Transaction numbers are only allowed on a replica set member")
+        || message.starts_with("This MongoDB deployment does not support retryable writes")
 }
 
 /// The index name in the server's message of a duplicate key error
@@ -196,6 +216,35 @@ mod tests {
     use bson::rawdoc;
 
     use super::*;
+
+    #[test]
+    fn standalone_refusals_of_transactions_say_why() {
+        for message in [
+            "Transaction numbers are only allowed on a replica set member or mongos",
+            "This MongoDB deployment does not support retryable writes. Please add retryWrites=false to your connection string.",
+        ] {
+            let error = from_code(20, Some("IllegalOperation".into()), message.into(), None, None);
+            assert_eq!(error.kind, ErrorKind::UnsupportedTopology);
+            assert_eq!(error.code, Some(20));
+            assert!(
+                error.message.starts_with("transactions need a replica set or a sharded cluster"),
+                "{}",
+                error.message
+            );
+        }
+        let other = from_code(20, Some("IllegalOperation".into()), "something else".into(), None, None);
+        assert_eq!(other.kind, ErrorKind::Command);
+        let message = "node needs to be a replica set member to use readConcern: snapshot";
+        let snapshot = from_code(123, Some("NotAReplicaSet".into()), message.into(), None, None);
+        assert_eq!(snapshot.kind, ErrorKind::UnsupportedTopology);
+        assert_eq!((snapshot.code, snapshot.code_name.as_deref()), (Some(123), Some("NotAReplicaSet")));
+        assert!(snapshot.message.starts_with("snapshot reads need a replica set"), "{}", snapshot.message);
+        let message = "The $changeStream stage is only supported on replica sets";
+        let streams = from_code(40573, Some("Location40573".into()), message.into(), None, None);
+        assert_eq!(streams.kind, ErrorKind::UnsupportedTopology);
+        assert_eq!(streams.code, Some(40573));
+        assert!(streams.message.starts_with("change streams need a replica set"), "{}", streams.message);
+    }
 
     #[test]
     fn index_names_are_read_from_duplicate_key_messages() {

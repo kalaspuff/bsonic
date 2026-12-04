@@ -970,7 +970,7 @@ impl Node {
                     out.set(name, value);
                 }
                 Entry::Computed(name, Computed::ElemMatch(filter, field)) => {
-                    out.set(name, elem_match(filter, field, root));
+                    out.set(name, elem_match(filter, field, root)?);
                 }
             }
         }
@@ -1027,13 +1027,13 @@ impl Node {
 }
 
 /// Find's `$elemMatch`: the first element of the array that matches, in an array, or nothing.
-fn elem_match(filter: &Filter, field: &str, root: Doc<'_>) -> Option<Val> {
-    if !filter.matches(root) {
-        return None;
+fn elem_match(filter: &Filter, field: &str, root: Doc<'_>) -> Result<Option<Val>> {
+    if !filter.matches(root)? {
+        return Ok(None);
     }
-    let Some(Value::Array(items)) = root.get(field) else { return None };
-    let position = filter.elem_match_position(items)?;
-    Some(Val::Array(vec![Val::from_value(items.get(position)?)]))
+    let Some(Value::Array(items)) = root.get(field) else { return Ok(None) };
+    let Some(position) = filter.elem_match_position(items)? else { return Ok(None) };
+    Ok(items.get(position).map(|item| Val::Array(vec![Val::from_value(item)])))
 }
 
 /// Find's `$slice` at a path of a document (`applyFindSliceProjectionHelper`).

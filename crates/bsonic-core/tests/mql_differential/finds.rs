@@ -1,6 +1,6 @@
 //! Finds with sorts, skips, limits and projections.
 
-use bson::{Bson, Document, doc};
+use bson::{Bson, Document, JavaScriptCodeWithScope, doc};
 
 use crate::filters::{date, decimal, regex};
 use crate::harness::{Case, find};
@@ -130,12 +130,60 @@ pub fn cases() -> Vec<Case> {
         find("find/skip/with-a-sort-and-no-limit", &ties(40), doc! {}).sort(doc! {"k": -1}).skip(5),
         find("find/limit/one-of-equal-keys-is-the-first", &ties(40), doc! {}).sort(doc! {"j": 1}).limit(1),
         find("find/limit/parallel-arrays-still-fail", &nested(), doc! {}).sort(doc! {"a": 1, "c": 1}).limit(1),
+        sorted(
+            "two-empty-arrays-are-parallel",
+            &[doc! {"_id": 1, "a": 1, "c": 2}, doc! {"_id": 2, "a": [], "c": []}],
+            doc! {},
+            doc! {"a": 1, "c": 1},
+        ),
+        sorted(
+            "an-empty-array-and-another-are-parallel",
+            &[doc! {"_id": 1, "a": [], "c": [1]}],
+            doc! {"_id": {"$gte": 1}},
+            doc! {"a": 1, "c": 1},
+        ),
     ]);
     cases.push(sorted("meta-text-score", &mixed(), doc! {}, doc! {"a": {"$meta": "textScore"}}).refused());
     cases.extend(natural());
     cases.extend(id_lookups());
     cases.extend(parse_order());
+    cases.extend(nesting());
     cases
+}
+
+/// `{a: {a: ... 1}}` with `levels` documents.
+pub fn nested_value(levels: usize) -> Bson {
+    (0..levels).fold(Bson::Int32(1), |value, _| Bson::Document(doc! {"a": value}))
+}
+
+/// `[[... [1] ...]]` with `levels` arrays.
+fn nested_arrays(levels: usize) -> Bson {
+    (0..levels).fold(Bson::Int32(1), |value, _| Bson::Array(vec![value]))
+}
+
+/// The server refuses a find that nests objects or arrays more than 200 levels below the
+/// command, before it reads any of it, and names the first that stands too deep.
+fn nesting() -> Vec<Case> {
+    let documents = ties(3);
+    let case = |rule: &str, filter: Document| find(format!("find/nesting/{rule}"), &documents, filter);
+    let and = |levels: usize| (0..levels).fold(doc! {"k": 1}, |filter, _| doc! {"$and": [filter]});
+    let scope = |levels: usize| {
+        let Bson::Document(scope) = nested_value(levels) else { unreachable!("a document") };
+        Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope { code: "f".to_owned(), scope })
+    };
+    vec![
+        case("filter-200-levels-below-the-command", doc! {"x": nested_value(199)}),
+        case("filter-201-levels-below-the-command-is-refused", doc! {"x": nested_value(200)}),
+        case("arrays-are-levels", doc! {"x": nested_arrays(200)}),
+        case("and-99-deep", and(99)),
+        case("and-100-deep-is-refused", and(100)),
+        case("code-with-scope-is-a-level-and-its-scope-another", doc! {"x": scope(198)}),
+        case("code-with-scope-nested-too-deep-is-refused", doc! {"x": scope(199)}),
+        case("sort-nested-too-deep-is-refused", doc! {}).sort(doc! {"a": nested_value(200)}),
+        case("projection-nested-too-deep-is-refused", doc! {}).projection(doc! {"x": nested_value(200)}),
+        case("refused-before-the-filter-is-parsed", doc! {"$bad": 1}).projection(doc! {"x": nested_value(200)}),
+        case("refused-before-natural-is-checked", doc! {"x": nested_value(200)}).sort(doc! {"$natural": 2}),
+    ]
 }
 
 /// `{$natural: 1}` and `{$natural: -1}` are the collection's order and its reverse; nothing else

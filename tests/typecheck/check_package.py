@@ -11,7 +11,7 @@ from datetime import timedelta
 from typing import Any, assert_type
 
 import bsonic
-from bsonic import Client, Collection, Cursor, Database, Index, WriteConcern
+from bsonic import Client, Collection, Cursor, Database, Index, Session, WriteConcern
 
 assert_type(bsonic.__version__, str)
 version: int = bsonic.__version__  # type: ignore[assignment]
@@ -93,6 +93,71 @@ async def raw_batches(users: Collection) -> None:
         assert_type(batch.decode(), list[dict[str, Any]])
     assert_type(await cursor.to_list(), list[bsonic.RawBatch])
     users.find_raw_batches(skip="1")  # type: ignore[arg-type]
+
+
+async def sessions(client: Client, users: Collection) -> None:
+    async with client.start_session() as session:
+        assert_type(session, Session)
+        assert_type(session.in_transaction, bool)
+        assert_type(await users.insert_one({"name": "Ada"}, session=session), bsonic.InsertOneResult)
+        assert_type(users.find({}, session=session), Cursor)
+        assert_type(await users.count_documents({}, session=session), int)
+        assert_type(await client["app"].command({"ping": 1}, session=session), dict[str, Any])
+        await session.start_transaction(read_concern="majority", write_concern=WriteConcern.majority())
+        await session.commit_transaction()
+    client.start_session(snapshot=True, causal_consistency=False)
+    client.start_session(snapshot="yes")  # type: ignore[arg-type]
+    await users.find_one({}, session="session")  # type: ignore[arg-type]
+    await session.start_transaction(read_concern="linearizable")  # type: ignore[arg-type]
+
+
+async def transactions(client: Client, session: Session, accounts: Collection) -> None:
+    async def transfer(session: Session) -> int:
+        await accounts.update_one({"_id": "a"}, {"$inc": {"balance": -10}}, session=session)
+        return 90
+
+    assert_type(await client.run_transaction(transfer), int)
+    assert_type(await session.run_transaction(transfer, timeout=timedelta(seconds=30)), int)
+    assert_type(
+        await client.run_transaction(
+            lambda session: accounts.find_one({}, session=session),
+            read_concern="majority",
+            write_concern=WriteConcern(w="majority", journal=True),
+            max_commit_time=5,
+        ),
+        dict[str, Any] | None,
+    )
+
+    def not_async(session: Session) -> int:
+        return 1
+
+    async def takes_no_session() -> int:
+        return 1
+
+    await client.run_transaction(not_async)  # type: ignore[arg-type]
+    await client.run_transaction(takes_no_session)  # type: ignore[arg-type]
+    await client.run_transaction(transfer, retries=3)  # type: ignore[call-arg]
+    await client.run_transaction(transfer, write_concern={"w": 1})  # type: ignore[arg-type]
+
+
+async def change_streams(client: Client, users: Collection) -> None:
+    async with users.watch([{"$match": {"operationType": "insert"}}], full_document="update_lookup") as stream:
+        assert_type(stream, bsonic.ChangeStream)
+        async for change in stream:
+            assert_type(change, dict[str, Any])
+        assert_type(await stream.try_next(), dict[str, Any] | None)
+        assert_type(stream.resume_token, dict[str, Any] | None)
+        token = stream.resume_token
+    assert_type(users.database.watch(resume_after=token), bsonic.ChangeStream)
+    assert_type(client.watch(start_at_operation_time=bsonic.Timestamp(1, 0)), bsonic.ChangeStream)
+    raw = users.watch_raw_batches(full_document_before_change="when_available", max_await_time=timedelta(seconds=1))
+    assert_type(raw, bsonic.RawBatchChangeStream)
+    async for batch in raw:
+        assert_type(batch, bsonic.RawBatch)
+    assert_type(await raw.try_next(), bsonic.RawBatch | None)
+    users.watch(full_document="updateLookup")  # type: ignore[arg-type]
+    users.watch(start_at_operation_time=5)  # type: ignore[arg-type]
+    client.watch(batch_size="10")  # type: ignore[arg-type]
 
 
 def errors(error: bsonic.DuplicateKeyError, bulk: bsonic.BulkWriteError) -> None:

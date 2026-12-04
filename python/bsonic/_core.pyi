@@ -8,6 +8,8 @@ from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final, Literal, Self, TypedDict, final, overload
 
+from bsonic.errors import FieldError
+
 __version__: Final[str]
 CORE_VERSION: Final[str]
 
@@ -21,7 +23,11 @@ class BsonicError(Exception):
     details: dict[str, Any] | None
 
 class ConfigurationError(BsonicError): ...
-class ValidationError(BsonicError): ...
+class UnsupportedTopologyError(ConfigurationError): ...
+
+class ValidationError(BsonicError):
+    errors: tuple[FieldError, ...]
+
 class InvalidDocumentError(ValidationError): ...
 class ServerError(BsonicError): ...
 class CommandError(ServerError): ...
@@ -40,9 +46,11 @@ class BulkWriteError(WriteError):
     inserted: tuple[int, ...]
 
 class WriteConcernError(ServerError): ...
+class TransactionConflictError(ServerError): ...
 class NetworkError(BsonicError): ...
 class ServerSelectionError(NetworkError): ...
 class OperationTimeoutError(BsonicError): ...
+class WriteOutcomeUnknownError(BsonicError): ...
 class AuthenticationError(BsonicError): ...
 class InvalidResponseError(BsonicError): ...
 class ShutdownError(BsonicError): ...
@@ -84,6 +92,11 @@ class MetricsDict(TypedDict):
     in_flight: int
     latency_buckets_ms: list[float]
 
+class WriteConcernDict(TypedDict):
+    w: int | str | None
+    journal: bool | None
+    timeout: float | None
+
 class IndexDict(TypedDict):
     keys: Mapping[str, Any]
     name: str | None
@@ -105,13 +118,23 @@ class CoreClient:
     def close(self) -> Awaitable[None]: ...
     def ping(self) -> Awaitable[None]: ...
     def server_version(self) -> Awaitable[tuple[int, int, int]]: ...
-    def command(self, database: str, command: Mapping[str, Any]) -> Awaitable[Document]: ...
+    def command(
+        self, database: str, command: Mapping[str, Any], *, session: CoreSession | None = None
+    ) -> Awaitable[Document]: ...
     def list_database_names(self) -> Awaitable[list[str]]: ...
     def drop_database(self, database: str) -> Awaitable[None]: ...
     def list_collection_names(self, database: str) -> Awaitable[list[str]]: ...
-    def insert_one(self, database: str, collection: str, document: Mapping[str, Any]) -> Awaitable[Any]: ...
+    def insert_one(
+        self, database: str, collection: str, document: Mapping[str, Any], *, session: CoreSession | None = None
+    ) -> Awaitable[Any]: ...
     def insert_many(
-        self, database: str, collection: str, documents: Iterable[Mapping[str, Any]], *, ordered: bool = True
+        self,
+        database: str,
+        collection: str,
+        documents: Iterable[Mapping[str, Any]],
+        *,
+        ordered: bool = True,
+        session: CoreSession | None = None,
     ) -> Awaitable[list[Any]]: ...
     @overload
     def find(
@@ -131,6 +154,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         raw: Literal[False] = False,
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
     @overload
     def find(
@@ -150,6 +174,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         raw: Literal[True],
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[RawBatch, CoreCursor[RawBatch] | None]]: ...
     def find_one(
         self,
@@ -164,6 +189,7 @@ class CoreClient:
         max_time: float | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: CoreSession | None = None,
     ) -> Awaitable[Document | None]: ...
     def update(
         self,
@@ -178,6 +204,7 @@ class CoreClient:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[int, int, Any]]: ...
     def replace_one(
         self,
@@ -190,6 +217,7 @@ class CoreClient:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[int, int, Any]]: ...
     def delete(
         self,
@@ -201,6 +229,7 @@ class CoreClient:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: CoreSession | None = None,
     ) -> Awaitable[int]: ...
     def count_documents(
         self,
@@ -214,6 +243,7 @@ class CoreClient:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: CoreSession | None = None,
     ) -> Awaitable[int]: ...
     @overload
     def aggregate(
@@ -230,6 +260,7 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         raw: Literal[False] = False,
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
     @overload
     def aggregate(
@@ -246,13 +277,55 @@ class CoreClient:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         raw: Literal[True],
+        session: CoreSession | None = None,
     ) -> Awaitable[tuple[RawBatch, CoreCursor[RawBatch] | None]]: ...
+    @overload
+    def watch(
+        self,
+        database: str | None,
+        collection: str | None,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        full_document: str | None = None,
+        full_document_before_change: str | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        start_after: Mapping[str, Any] | None = None,
+        start_at_operation_time: tuple[int, int] | None = None,
+        batch_size: int | None = None,
+        max_await_time: float | None = None,
+        show_expanded_events: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[False] = False,
+    ) -> Awaitable[CoreChangeStream[list[Document]]]: ...
+    @overload
+    def watch(
+        self,
+        database: str | None,
+        collection: str | None,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        full_document: str | None = None,
+        full_document_before_change: str | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        start_after: Mapping[str, Any] | None = None,
+        start_at_operation_time: tuple[int, int] | None = None,
+        batch_size: int | None = None,
+        max_await_time: float | None = None,
+        show_expanded_events: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[True],
+    ) -> Awaitable[CoreChangeStream[RawBatch]]: ...
     def create_indexes(self, database: str, collection: str, indexes: Sequence[IndexDict]) -> Awaitable[list[str]]: ...
     def list_indexes(
         self, database: str, collection: str
     ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
     def drop_index(self, database: str, collection: str, name: str) -> Awaitable[None]: ...
     def drop_collection(self, database: str, collection: str) -> Awaitable[None]: ...
+    def start_session(
+        self, *, causal_consistency: bool | None = None, snapshot: bool | None = None
+    ) -> Awaitable[CoreSession]: ...
     def metrics(self) -> MetricsDict: ...
     def reset_metrics(self) -> None: ...
     def enable_events(self, kinds: Sequence[str]) -> None: ...
@@ -268,9 +341,35 @@ class CoreCursor[T]:
     def close(self) -> None: ...
 
 @final
+class CoreChangeStream[T]:
+    @property
+    def exhausted(self) -> bool: ...
+    def next_batch(self) -> Awaitable[tuple[T, dict[str, Any] | None]]: ...
+    def close(self) -> None: ...
+
+@final
+class CoreSession:
+    @property
+    def in_transaction(self) -> bool: ...
+    @property
+    def ended(self) -> bool: ...
+    def start_transaction(
+        self,
+        *,
+        read_concern: str | None = None,
+        write_concern: WriteConcernDict | Mapping[str, Any] | None = None,
+        max_commit_time: float | None = None,
+    ) -> Awaitable[None]: ...
+    def commit_transaction(self) -> Awaitable[None]: ...
+    def abort_transaction(self) -> Awaitable[None]: ...
+    def end(self) -> Awaitable[None]: ...
+
+@final
 class RawBatch:
     """The documents of one batch of a cursor, as the server sent them (BSON, not decoded)."""
 
+    @staticmethod
+    def from_documents(documents: Sequence[bytes]) -> RawBatch: ...
     @property
     def nbytes(self) -> int: ...
     def __len__(self) -> int: ...
@@ -278,6 +377,65 @@ class RawBatch:
     def documents(self) -> list[bytes]: ...
     def decode(self) -> list[Document]: ...
 
+#: How a field's values are read and written (``python/bsonic/schema.py`` builds them): a name
+#: (``"str"``) or a tuple whose first item says what it is (``("list", kind)``, ...).
+type Kind = str | tuple[Any, ...]
+
+#: What a missing key reads as: ``("required",)``, ``("empty",)``, ``("value", v)``, ``("factory", f)``.
+type Missing = tuple[str] | tuple[str, Any]
+
+@final
+class DocumentPlan:
+    """How the documents of one model class are read and written (defined once, by its schema)."""
+
+    def __new__(cls, model: type, name: str) -> Self: ...
+    def define(
+        self,
+        fields: Sequence[tuple[str, str, Kind, Missing, Sequence[str]]],
+        *,
+        undeclared: str = "keep",
+        extra_slot: str | None = None,
+        raw_slot: str | None = None,
+        entities: tuple[str, Mapping[str, DocumentPlan], bool] | None = None,
+        entity: tuple[str, Any] | None = None,
+    ) -> None: ...
+    def register_entity(self, name: str, plan: DocumentPlan) -> None: ...
+    @property
+    def defined(self) -> bool: ...
+    @property
+    def cls(self) -> type: ...
+
+@final
+class RawDocument:
+    """One BSON document as bytes, written as it is wherever a document or a value goes."""
+
+    def __new__(cls, data: bytes) -> Self: ...
+    def __bytes__(self) -> bytes: ...
+    @property
+    def nbytes(self) -> int: ...
+    def decode(self) -> Document: ...
+
+def decode_model(
+    plan: DocumentPlan,
+    data: bytes,
+    *,
+    keep_raw: bool = True,
+    partial: bool = False,
+    bind: Sequence[tuple[str, Any]] | None = None,
+    target: object | None = None,
+) -> Any: ...
+def decode_models(
+    plan: DocumentPlan,
+    batch: RawBatch,
+    *,
+    keep_raw: bool = True,
+    partial: bool = False,
+    bind: Sequence[tuple[str, Any]] | None = None,
+    errors: list[tuple[int, BaseException]] | None = None,
+) -> list[Any]: ...
+def encode_model(plan: DocumentPlan, instance: object, overrides: dict[str, Any] | None = None) -> RawDocument: ...
+def encode_field_value(plan: DocumentPlan, name: str, value: object) -> RawDocument: ...
+def diff_documents(new: RawDocument, old: bytes) -> tuple[RawDocument | None, RawDocument | None]: ...
 def event_kinds() -> list[tuple[str, str, str]]: ...
 def operation_names() -> list[str]: ...
 def validate_config(config: Mapping[str, Any]) -> None: ...

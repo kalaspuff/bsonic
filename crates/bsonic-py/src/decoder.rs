@@ -1,0 +1,840 @@
+//! Raw BSON to model instances, through [`DocumentPlan`]s.
+//!
+//! The decoder walks each document once, in stored order. Documents that bsonic wrote keep their
+//! fields in declaration order, so the next expected field is checked first, with one comparison
+//! of bytes, before the plan's table of keys. Each value is checked against its field's [`Kind`]
+//! as it is converted straight from its bytes to a Python object: reads are exact, and a stored
+//! value of another type is never converted with a loss (api.md section 3.4). Instances are built
+//! through [`crate::instance`], without `__init__` or `__setattr__`.
+//!
+//! A document that does not fit its plan raises `bsonic.DocumentDecodeError`, which lists every
+//! field that failed (`.errors`), and names fields and BSON types, never values.
+
+use std::fmt::Write as _;
+use std::sync::atomic::Ordering;
+
+use bsonic_core::bson::Decimal128;
+use pyo3::exceptions::PyValueError;
+use pyo3::intern;
+use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{
+    PyBool, PyBytes, PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyFrozenSet, PyList, PySet, PyString, PyTuple,
+    PyTzInfo,
+};
+
+use crate::codec::{Types, types};
+use crate::errors::InvalidResponseError;
+use crate::instance::Builder;
+use crate::plan::{DocumentPlan, Kind, Missing, Tag, Undeclared};
+use crate::reader::{self, Element, Elements, Invalid};
+use crate::types::PyObjectId;
+
+/// How deep documents and arrays may nest (MongoDB's own limit is 100 levels).
+const MAX_DEPTH: usize = 100;
+/// The most key strings a decoder keeps for the dicts it builds.
+const MAX_CACHED_KEYS: usize = 4096;
+/// Integers a double holds exactly (2^53).
+const EXACT_DOUBLE: i64 = 1 << 53;
+
+/// Where a value is in a document, for messages (`address.city`, `tags[2]`).
+#[derive(Clone, Debug)]
+pub enum Segment {
+    /// A field (its Python name).
+    Field(String),
+    /// A key of a `dict` field.
+    Key(String),
+    /// A position in an array.
+    Index(usize),
+}
+
+/// A field of a document that does not fit its plan.
+#[derive(Debug)]
+pub struct FieldProblem {
+    /// Where, innermost first.
+    pub path: Vec<Segment>,
+    /// What is wrong, without the value.
+    pub message: String,
+}
+
+impl FieldProblem {
+    /// The path, outermost first, with each key of a dict as `key` writes it (masked in
+    /// messages: keys may be data).
+    pub fn render(&self, key: impl Fn(&str) -> String) -> String {
+        let mut text = String::new();
+        for segment in self.path.iter().rev() {
+            match segment {
+                Segment::Field(name) => {
+                    if !text.is_empty() {
+                        text.push('.');
+                    }
+                    text.push_str(name);
+                }
+                Segment::Key(name) => {
+                    text.push('[');
+                    text.push_str(&key(name));
+                    text.push(']');
+                }
+                Segment::Index(index) => {
+                    let _ = write!(text, "[{index}]");
+                }
+            }
+        }
+        text
+    }
+}
+
+/// Why a document could not be decoded.
+pub enum Problem {
+    /// Its fields do not fit the plan.
+    Fields(Vec<FieldProblem>),
+    /// Not valid BSON, or a Python error: the read stops.
+    Fatal(PyErr),
+}
+
+impl From<PyErr> for Problem {
+    fn from(error: PyErr) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl From<Invalid> for Problem {
+    fn from(error: Invalid) -> Self {
+        Self::Fatal(InvalidResponseError::new_err(format!("invalid BSON: {error}")))
+    }
+}
+
+/// A decoding result.
+pub type Decoded<T> = Result<T, Problem>;
+
+fn problem<T>(message: impl Into<String>) -> Decoded<T> {
+    Err(Problem::Fields(vec![FieldProblem { path: Vec::new(), message: message.into() }]))
+}
+
+fn mismatch<T>(kind: &Kind, tag: u8) -> Decoded<T> {
+    problem(format!("expected {}, got BSON {}", kind.describe(), reader::type_name(tag)))
+}
+
+/// Adds a segment to the paths of a decoding error's problems.
+fn at<T>(result: Decoded<T>, segment: impl Fn() -> Segment) -> Decoded<T> {
+    result.map_err(|problem| match problem {
+        Problem::Fields(mut problems) => {
+            for problem in &mut problems {
+                problem.path.push(segment());
+            }
+            Problem::Fields(problems)
+        }
+        fatal => fatal,
+    })
+}
+
+/// `bsonic.errors.DocumentDecodeError` and `bsonic.errors.FieldError`.
+static ERRORS: PyOnceLock<(Py<PyAny>, Py<PyAny>)> = PyOnceLock::new();
+
+fn error_classes(py: Python<'_>) -> PyResult<&'static (Py<PyAny>, Py<PyAny>)> {
+    ERRORS.get_or_try_init(py, || {
+        let errors = py.import("bsonic.errors")?;
+        Ok::<_, PyErr>((errors.getattr("DocumentDecodeError")?.unbind(), errors.getattr("FieldError")?.unbind()))
+    })
+}
+
+/// The `DocumentDecodeError` of a document that does not fit `plan`: it names the model and the
+/// fields, and carries the document's `_id` (`.id`) and a `FieldError` per field (`.errors`).
+pub fn decode_error(py: Python<'_>, plan: &DocumentPlan, doc: &[u8], problems: Vec<FieldProblem>) -> PyErr {
+    let build = || -> PyResult<PyErr> {
+        let (error_class, field_error) = error_classes(py)?;
+        let errors = PyList::empty(py);
+        let mut summary = Vec::with_capacity(problems.len());
+        // Keys as Python writes them (`labels['de']`), as in validation errors.
+        let repr =
+            |key: &str| PyString::new(py, key).repr().map_or_else(|_| format!("{key:?}"), |text| text.to_string());
+        for problem in &problems {
+            let path = problem.render(repr);
+            summary.push(format!("{}: {}", problem.render(|_| "…".to_owned()), problem.message));
+            errors.append(field_error.bind(py).call1((path, problem.message.as_str()))?)?;
+        }
+        let id = match reader::find(doc, b"_id") {
+            Ok(Some(element)) => Decoder::new(py)?.any(element.tag, element.value, 1).ok(),
+            _ => None,
+        };
+        let message = format!("{}: a stored document does not fit the model: {}", plan.name, summary.join("; "));
+        let kwargs = PyDict::new(py);
+        kwargs.set_item(intern!(py, "model"), plan.cls.bind(py))?;
+        kwargs.set_item(intern!(py, "id"), id)?;
+        kwargs.set_item(intern!(py, "errors"), PyTuple::new(py, errors)?)?;
+        let error = error_class.bind(py).call((message,), Some(&kwargs))?;
+        Ok(PyErr::from_value(error))
+    };
+    build().unwrap_or_else(|error| error)
+}
+
+/// What a top-level document gets besides its fields.
+pub struct Top<'a, 'py> {
+    /// Keep the document's bytes in the plan's raw slot (for `save()`'s diff).
+    pub keep_raw: bool,
+    /// Leave fields the document lacks empty, rather than defaulted (a projection read them).
+    pub partial: bool,
+    /// Slots to set on the instance (its repository).
+    pub bind: &'a [(Bound<'py, PyString>, Bound<'py, PyAny>)],
+    /// Fill this instance rather than a new one (`refresh()`).
+    pub target: Option<&'a Bound<'py, PyAny>>,
+}
+
+/// Turns raw BSON into Python objects, for one call: it shares the key strings of the dicts it
+/// builds.
+pub struct Decoder<'py> {
+    pub py: Python<'py>,
+    types: &'static Types,
+    utc: Bound<'py, PyTzInfo>,
+    builder: Builder<'py>,
+    keys: crate::plan::FxMap<Box<[u8]>, Py<PyString>>,
+    /// Field values of the documents being decoded (a stack shared by nested documents).
+    values: Vec<Option<Bound<'py, PyAny>>>,
+}
+
+impl<'py> Decoder<'py> {
+    /// A decoder for the current call.
+    pub fn new(py: Python<'py>) -> PyResult<Self> {
+        Ok(Self {
+            py,
+            types: types(py)?,
+            utc: PyTzInfo::utc(py)?.to_owned(),
+            builder: Builder::new(py)?,
+            keys: crate::plan::FxMap::default(),
+            values: Vec::with_capacity(64),
+        })
+    }
+
+    fn key(&mut self, key: &[u8]) -> Decoded<Bound<'py, PyString>> {
+        if let Some(cached) = self.keys.get(key) {
+            return Ok(cached.bind(self.py).clone());
+        }
+        let text = PyString::from_bytes(self.py, key).map_err(|_| Invalid("a key is not valid UTF-8"))?;
+        if self.keys.len() < MAX_CACHED_KEYS {
+            self.keys.insert(key.into(), text.clone().unbind());
+        }
+        Ok(text)
+    }
+
+    fn text(&self, bytes: &[u8]) -> Decoded<Bound<'py, PyAny>> {
+        Ok(PyString::from_bytes(self.py, bytes).map_err(|_| Invalid("a string is not valid UTF-8"))?.into_any())
+    }
+
+    fn int(&self, value: i64) -> Decoded<Bound<'py, PyAny>> {
+        let Ok(number) = value.into_pyobject(self.py);
+        Ok(number.into_any())
+    }
+
+    fn datetime(&self, millis: i64) -> Decoded<Bound<'py, PyAny>> {
+        let civil = bsonic_core::datetime::civil_from_millis(millis);
+        if !(1..=9999).contains(&civil.year) {
+            return problem("a date outside the years 1 to 9999 that Python supports");
+        }
+        Ok(PyDateTime::new(
+            self.py,
+            civil.year as i32,
+            civil.month as u8,
+            civil.day as u8,
+            civil.hour as u8,
+            civil.minute as u8,
+            civil.second as u8,
+            civil.microsecond as u32,
+            Some(&self.utc),
+        )?
+        .into_any())
+    }
+
+    fn date(&self, millis: i64) -> Decoded<Bound<'py, PyAny>> {
+        if millis.rem_euclid(86_400_000) != 0 {
+            return problem("expected date, got a date that is not at midnight UTC");
+        }
+        let civil = bsonic_core::datetime::civil_from_millis(millis);
+        if !(1..=9999).contains(&civil.year) {
+            return problem("a date outside the years 1 to 9999 that Python supports");
+        }
+        Ok(PyDate::new(self.py, civil.year as i32, civil.month as u8, civil.day as u8)?.into_any())
+    }
+
+    fn timedelta(&self, millis: i64) -> Decoded<Bound<'py, PyAny>> {
+        let days = millis.div_euclid(86_400_000);
+        let rest = millis.rem_euclid(86_400_000);
+        let Ok(days) = i32::try_from(days) else {
+            return problem("a duration beyond what timedelta holds");
+        };
+        match PyDelta::new(self.py, days, (rest / 1000) as i32, (rest % 1000 * 1000) as i32, true) {
+            Ok(delta) => Ok(delta.into_any()),
+            Err(_) => problem("a duration beyond what timedelta holds"),
+        }
+    }
+
+    fn uuid(&self, bytes: &[u8]) -> Decoded<Bound<'py, PyAny>> {
+        let py = self.py;
+        let arguments = PyDict::new(py);
+        arguments.set_item(intern!(py, "bytes"), PyBytes::new(py, bytes))?;
+        Ok(self.types.uuid.bind(py).call((), Some(&arguments))?)
+    }
+
+    fn decimal(&self, value: &[u8]) -> Decoded<Bound<'py, PyAny>> {
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&value[..16]);
+        let text = Decimal128::from_bytes(bytes).to_string();
+        Ok(self.types.decimal.bind(self.py).call1((text,))?)
+    }
+
+    fn object_id(&self, value: &[u8]) -> Decoded<Bound<'py, PyAny>> {
+        let mut bytes = [0u8; 12];
+        bytes.copy_from_slice(&value[..12]);
+        Ok(Bound::new(self.py, PyObjectId { bytes })?.into_any())
+    }
+
+    /// Any BSON value, as bsonic decodes documents without a model (ADR 0005).
+    pub fn any(&mut self, tag: u8, value: &[u8], depth: usize) -> Decoded<Bound<'py, PyAny>> {
+        let py = self.py;
+        let types = self.types;
+        Ok(match tag {
+            reader::DOUBLE => PyFloat::new(py, reader::f64_le(value)).into_any(),
+            reader::STRING | reader::SYMBOL => self.text(reader::string_value(value))?,
+            reader::DOCUMENT => self.dict(value, depth + 1, None)?.into_any(),
+            reader::ARRAY => {
+                if depth > MAX_DEPTH {
+                    return Err(Invalid("documents and arrays nest too deep").into());
+                }
+                let list = PyList::empty(py);
+                let mut elements = Elements::new(value);
+                while let Some(element) = elements.next()? {
+                    list.append(self.any(element.tag, element.value, depth + 1)?)?;
+                }
+                list.into_any()
+            }
+            reader::BINARY => {
+                let (subtype, data) = reader::binary_value(value);
+                match subtype {
+                    0 => PyBytes::new(py, data).into_any(),
+                    4 if data.len() == 16 => self.uuid(data)?,
+                    _ => types.binary.bind(py).call1((PyBytes::new(py, data), subtype))?,
+                }
+            }
+            reader::UNDEFINED | reader::NULL => py.None().into_bound(py),
+            reader::OBJECT_ID => self.object_id(value)?,
+            reader::BOOLEAN => PyBool::new(py, value[0] != 0).to_owned().into_any(),
+            reader::DATETIME => {
+                let millis = reader::i64_le(value);
+                match self.datetime(millis) {
+                    Ok(datetime) => datetime,
+                    Err(_) => {
+                        return Err(Problem::Fatal(InvalidResponseError::new_err(format!(
+                            "a datetime outside the years 1 to 9999 that Python supports ({millis} ms since 1970-01-01)"
+                        ))));
+                    }
+                }
+            }
+            reader::REGEX => {
+                let first = value.iter().position(|&byte| byte == 0).unwrap_or(0);
+                let pattern =
+                    std::str::from_utf8(&value[..first]).map_err(|_| Invalid("a regex is not valid UTF-8"))?;
+                let options = std::str::from_utf8(&value[first + 1..value.len() - 1])
+                    .map_err(|_| Invalid("regex options are not valid UTF-8"))?;
+                types.regex.bind(py).call1((pattern, options))?
+            }
+            reader::JAVASCRIPT => types.code.bind(py).call1((self.text(reader::string_value(value))?,))?,
+            reader::CODE_WITH_SCOPE => {
+                let code_length = reader::i32_at(value, 4)?;
+                if code_length < 1 || 8 + code_length as usize > value.len() {
+                    return Err(Invalid("JavaScript code with scope has a wrong length").into());
+                }
+                let code_end = 8 + code_length as usize;
+                let code = self.text(&value[8..code_end - 1])?;
+                let scope = &value[code_end..];
+                reader::check_document(scope)?;
+                let scope = self.dict(scope, depth + 1, None)?;
+                types.code.bind(py).call1((code, scope))?
+            }
+            reader::INT32 => self.int(i64::from(reader::i32_le(value)))?,
+            reader::INT64 => self.int(reader::i64_le(value))?,
+            reader::TIMESTAMP => {
+                let increment = reader::i32_le(value) as u32;
+                let time = reader::i32_le(&value[4..]) as u32;
+                types.timestamp.bind(py).call1((time, increment))?
+            }
+            reader::DECIMAL128 => self.decimal(value)?,
+            reader::MIN_KEY => types.min_key.bind(py).call0()?,
+            reader::MAX_KEY => types.max_key.bind(py).call0()?,
+            reader::DB_POINTER => {
+                return Err(Problem::Fatal(InvalidResponseError::new_err(
+                    "a DBPointer value (deprecated since MongoDB 1.x) cannot be read: convert it to a DBRef document",
+                )));
+            }
+            _ => return Err(Invalid("an element has an unknown type").into()),
+        })
+    }
+
+    /// A document as a dict, its values decoded as `kind` (any value when `None`).
+    fn dict(&mut self, doc: &[u8], depth: usize, kind: Option<&Kind>) -> Decoded<Bound<'py, PyDict>> {
+        if depth > MAX_DEPTH {
+            return Err(Invalid("documents and arrays nest too deep").into());
+        }
+        let dict = PyDict::new(self.py);
+        let mut elements = Elements::new(doc);
+        let mut problems = Vec::new();
+        while let Some(element) = elements.next()? {
+            let key = self.key(element.key)?;
+            let value = match kind {
+                None => self.any(element.tag, element.value, depth),
+                Some(kind) => at(self.value(kind, element.tag, element.value, depth), || Segment::Key(key.to_string())),
+            };
+            match value {
+                Ok(value) => dict.set_item(key, value)?,
+                Err(Problem::Fields(found)) => problems.extend(found),
+                Err(fatal) => return Err(fatal),
+            }
+        }
+        if problems.is_empty() { Ok(dict) } else { Err(Problem::Fields(problems)) }
+    }
+
+    /// The elements of an array, decoded as `kind`.
+    fn elements(&mut self, array: &[u8], kind: &Kind, depth: usize) -> Decoded<Vec<Bound<'py, PyAny>>> {
+        if depth > MAX_DEPTH {
+            return Err(Invalid("documents and arrays nest too deep").into());
+        }
+        let mut items = Vec::new();
+        let mut problems = Vec::new();
+        let mut elements = Elements::new(array);
+        let mut index = 0;
+        while let Some(element) = elements.next()? {
+            match at(self.value(kind, element.tag, element.value, depth + 1), || Segment::Index(index)) {
+                Ok(item) => items.push(item),
+                Err(Problem::Fields(found)) => problems.extend(found),
+                Err(fatal) => return Err(fatal),
+            }
+            index += 1;
+        }
+        if problems.is_empty() { Ok(items) } else { Err(Problem::Fields(problems)) }
+    }
+
+    /// A value of a field of kind `kind`, checked against it.
+    pub fn value(&mut self, kind: &Kind, tag: u8, value: &[u8], depth: usize) -> Decoded<Bound<'py, PyAny>> {
+        let py = self.py;
+        match kind {
+            Kind::Any => self.any(tag, value, depth),
+            Kind::Str => match tag {
+                reader::STRING | reader::SYMBOL => self.text(reader::string_value(value)),
+                _ => mismatch(kind, tag),
+            },
+            Kind::Int => match tag {
+                reader::INT32 => self.int(i64::from(reader::i32_le(value))),
+                reader::INT64 => self.int(reader::i64_le(value)),
+                reader::DOUBLE => {
+                    let number = reader::f64_le(value);
+                    // Whole doubles in the range of int64: other writers store integers as doubles.
+                    if number.fract() == 0.0 && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&number)
+                    {
+                        self.int(number as i64)
+                    } else {
+                        problem("expected int, got a double that is not a whole number")
+                    }
+                }
+                reader::DECIMAL128 => {
+                    let decimal = self.decimal(value)?;
+                    let whole = decimal.call_method0(intern!(py, "to_integral_value"))?;
+                    if decimal.call_method0(intern!(py, "is_finite"))?.is_truthy()? && decimal.eq(&whole)? {
+                        Ok(py.get_type::<pyo3::types::PyInt>().call1((whole,))?)
+                    } else {
+                        problem("expected int, got a decimal that is not a whole number")
+                    }
+                }
+                _ => mismatch(kind, tag),
+            },
+            Kind::Float => match tag {
+                reader::DOUBLE => Ok(PyFloat::new(py, reader::f64_le(value)).into_any()),
+                reader::INT32 => Ok(PyFloat::new(py, f64::from(reader::i32_le(value))).into_any()),
+                reader::INT64 => {
+                    let number = reader::i64_le(value);
+                    if (-EXACT_DOUBLE..=EXACT_DOUBLE).contains(&number) {
+                        Ok(PyFloat::new(py, number as f64).into_any())
+                    } else {
+                        problem("expected float, got an int64 that a double cannot hold exactly")
+                    }
+                }
+                _ => mismatch(kind, tag),
+            },
+            Kind::Decimal => match tag {
+                reader::DECIMAL128 => self.decimal(value),
+                reader::INT32 => Ok(self.types.decimal.bind(py).call1((reader::i32_le(value),))?),
+                reader::INT64 => Ok(self.types.decimal.bind(py).call1((reader::i64_le(value),))?),
+                _ => mismatch(kind, tag),
+            },
+            Kind::Bool => match tag {
+                reader::BOOLEAN => Ok(PyBool::new(py, value[0] != 0).to_owned().into_any()),
+                _ => mismatch(kind, tag),
+            },
+            Kind::Bytes => match tag {
+                reader::BINARY => match reader::binary_value(value) {
+                    (0, data) => Ok(PyBytes::new(py, data).into_any()),
+                    (subtype, _) => problem(format!("expected bytes (binary subtype 0), got binary subtype {subtype}")),
+                },
+                _ => mismatch(kind, tag),
+            },
+            Kind::DateTime => match tag {
+                reader::DATETIME => self.datetime(reader::i64_le(value)),
+                _ => mismatch(kind, tag),
+            },
+            Kind::Date => match tag {
+                reader::DATETIME => self.date(reader::i64_le(value)),
+                _ => mismatch(kind, tag),
+            },
+            Kind::TimeDelta => match tag {
+                reader::INT64 => self.timedelta(reader::i64_le(value)),
+                reader::INT32 => self.timedelta(i64::from(reader::i32_le(value))),
+                _ => mismatch(kind, tag),
+            },
+            Kind::Uuid => match tag {
+                reader::BINARY => match reader::binary_value(value) {
+                    (4, data) if data.len() == 16 => self.uuid(data),
+                    (subtype, _) => problem(format!("expected UUID (binary subtype 4), got binary subtype {subtype}")),
+                },
+                _ => mismatch(kind, tag),
+            },
+            Kind::ObjectId => match tag {
+                reader::OBJECT_ID => self.object_id(value),
+                _ => mismatch(kind, tag),
+            },
+            Kind::Enum(choices) | Kind::Literal(choices) => match Tag::read(tag, value) {
+                Some(found) => match choices.by_tag.get(&found) {
+                    Some(member) => Ok(member.bind(py).clone()),
+                    None => problem(format!("a value that {} does not declare", choices.name)),
+                },
+                None => mismatch(kind, tag),
+            },
+            Kind::List(inner) | Kind::Tuple(inner) | Kind::Set(inner) | Kind::FrozenSet(inner) => {
+                if tag != reader::ARRAY {
+                    return mismatch(kind, tag);
+                }
+                let items = self.elements(value, inner, depth)?;
+                let count = items.len();
+                Ok(match kind {
+                    Kind::List(_) => PyList::new(py, items)?.into_any(),
+                    Kind::Tuple(_) => PyTuple::new(py, items)?.into_any(),
+                    Kind::Set(_) => {
+                        let set = PySet::new(py, items)?;
+                        if set.len() != count {
+                            return problem("expected a set, got an array with duplicates");
+                        }
+                        set.into_any()
+                    }
+                    _ => {
+                        let set = PyFrozenSet::new(py, items)?;
+                        if set.len() != count {
+                            return problem("expected a frozenset, got an array with duplicates");
+                        }
+                        set.into_any()
+                    }
+                })
+            }
+            Kind::Dict(inner) => match tag {
+                reader::DOCUMENT => Ok(self.dict(value, depth + 1, Some(inner))?.into_any()),
+                _ => mismatch(kind, tag),
+            },
+            Kind::Document(plan) => match tag {
+                reader::DOCUMENT => {
+                    if depth > MAX_DEPTH {
+                        return Err(Invalid("documents and arrays nest too deep").into());
+                    }
+                    self.instance(plan.bind(py), value, None, depth + 1, false)
+                }
+                _ => mismatch(kind, tag),
+            },
+            Kind::Optional(inner) => match tag {
+                reader::NULL | reader::UNDEFINED => Ok(py.None().into_bound(py)),
+                _ => self.value(inner, tag, value, depth),
+            },
+            Kind::Union(union) => match union.by_type[tag as usize] {
+                0 => mismatch(kind, tag),
+                position => self.value(&union.members[position as usize - 1], tag, value, depth),
+            },
+            Kind::Tagged(tagged) => {
+                if tag != reader::DOCUMENT {
+                    return mismatch(kind, tag);
+                }
+                let Some(element) = reader::find(value, &tagged.key)? else {
+                    return problem(format!(
+                        "a document without the discriminator {:?} that {} needs",
+                        String::from_utf8_lossy(&tagged.key),
+                        tagged.name
+                    ));
+                };
+                match Tag::read(element.tag, element.value).and_then(|found| tagged.plans.get(&found)) {
+                    Some(plan) => {
+                        if depth > MAX_DEPTH {
+                            return Err(Invalid("documents and arrays nest too deep").into());
+                        }
+                        self.instance(plan.bind(py), value, None, depth + 1, false)
+                    }
+                    None => problem(format!("a discriminator value that {} does not declare", tagged.name)),
+                }
+            }
+            Kind::Codec(codec) => {
+                let stored = self.value(&codec.inner, tag, value, depth)?;
+                match codec.codec.bind(py).call_method1(intern!(py, "decode"), (stored,)) {
+                    Ok(decoded) => Ok(decoded),
+                    Err(error)
+                        if error.is_instance_of::<PyValueError>(py)
+                            || error.is_instance_of::<pyo3::exceptions::PyTypeError>(py) =>
+                    {
+                        problem(format!("{} cannot read the stored value: {}", codec.name, error.value(py)))
+                    }
+                    Err(error) => Err(Problem::Fatal(error)),
+                }
+            }
+        }
+    }
+
+    /// The plan a document of a polymorphic model is read with: its entity's, else `plan` itself.
+    fn entity_plan(&self, plan: &Bound<'py, DocumentPlan>, doc: &[u8]) -> Decoded<Option<Bound<'py, DocumentPlan>>> {
+        let body = plan.get().body()?;
+        let Some(entities) = &body.entities else { return Ok(None) };
+        if !entities.active.load(Ordering::Acquire) && entities.fallback {
+            return Ok(None); // not polymorphic (yet): no need to search the document
+        }
+        let found = reader::find(doc, &entities.key)?;
+        if let Some(element) = found
+            && let Some(tag) = Tag::read(element.tag, element.value)
+            && let Some(sub) = entities.plans.read().get(&tag).map(|plan| plan.clone_ref(self.py))
+        {
+            return Ok(Some(sub.into_bound(self.py)));
+        }
+        if entities.fallback {
+            return Ok(None);
+        }
+        problem(format!(
+            "{} is abstract, and the document's {:?} names no class",
+            plan.get().name,
+            String::from_utf8_lossy(&entities.key)
+        ))
+    }
+
+    /// A document as an instance of `plan`'s class (or of the class its entity names).
+    pub fn instance(
+        &mut self,
+        plan: &Bound<'py, DocumentPlan>,
+        doc: &[u8],
+        top: Option<&Top<'_, 'py>>,
+        depth: usize,
+        resolved: bool,
+    ) -> Decoded<Bound<'py, PyAny>> {
+        if !resolved
+            && let Some(sub) = self.entity_plan(plan, doc)?
+            && !sub.is(plan)
+        {
+            return self.instance(&sub, doc, top, depth, true);
+        }
+        let py = self.py;
+        let plan_ref = plan.get();
+        let body = plan_ref.body()?;
+        let fields = &body.fields;
+        let count = fields.len();
+        let base = self.values.len();
+        self.values.resize(base + count, None);
+        // Whether a field's value came from one of its old names (its own key wins).
+        let mut from_old = 0u64;
+        let mut extras: Option<Bound<'py, PyDict>> = None;
+        let mut problems: Vec<FieldProblem> = Vec::new();
+        // The type attribute of a class that has an entity: the encoder writes it back. (A class
+        // without one keeps the key with the undeclared ones, so that `put()` keeps it.)
+        let entity_key = body.entity.as_ref().map(|(key, _)| key);
+        let result = (|| -> Decoded<()> {
+            let mut elements = Elements::new(doc);
+            let mut expected = 0usize;
+            while let Some(Element { tag, key, value }) = elements.next()? {
+                let found = if expected < count && *fields[expected].key == *key {
+                    Some((expected, false))
+                } else {
+                    body.by_key.get(key).copied()
+                };
+                let Some((position, old)) = found else {
+                    if entity_key.is_some_and(|entity| **entity == *key) {
+                        continue;
+                    }
+                    match body.undeclared {
+                        Undeclared::Keep => {
+                            let name = self.key(key)?;
+                            let decoded = self.any(tag, value, depth)?;
+                            extras.get_or_insert_with(|| PyDict::new(py)).set_item(name, decoded)?;
+                        }
+                        Undeclared::Forbid => problems.push(FieldProblem {
+                            path: Vec::new(),
+                            message: format!(
+                                "the key {:?} that no field declares (the model is undeclared=\"forbid\")",
+                                String::from_utf8_lossy(key)
+                            ),
+                        }),
+                    }
+                    continue;
+                };
+                expected = position + 1;
+                let slot = base + position;
+                if self.values[slot].is_some() && (old || position >= 64 || from_old & (1 << position) == 0) {
+                    continue; // read already, under its own key
+                }
+                let field = &fields[position];
+                match at(self.value(&field.kind, tag, value, depth), || Segment::Field(field.label.clone())) {
+                    Ok(decoded) => {
+                        self.values[slot] = Some(decoded);
+                        if old && position < 64 {
+                            from_old |= 1 << position;
+                        } else if position < 64 {
+                            from_old &= !(1 << position);
+                        }
+                    }
+                    Err(Problem::Fields(found)) => problems.extend(found),
+                    Err(fatal) => return Err(fatal),
+                }
+            }
+            let partial = top.is_some_and(|top| top.partial);
+            for (position, field) in fields.iter().enumerate() {
+                let slot = base + position;
+                if self.values[slot].is_some() || partial {
+                    continue;
+                }
+                match &field.missing {
+                    // (Unless its stored value was the problem.)
+                    Missing::Required
+                        if !problems.iter().any(|problem| {
+                            matches!(problem.path.last(), Some(Segment::Field(label)) if *label == field.label)
+                        }) =>
+                    {
+                        problems.push(FieldProblem {
+                            path: vec![Segment::Field(field.label.clone())],
+                            message: "a required field is missing".to_owned(),
+                        })
+                    }
+                    Missing::Required => {}
+                    Missing::Empty => {}
+                    Missing::Value(value) => self.values[slot] = Some(value.bind(py).clone()),
+                    Missing::Factory(factory) => self.values[slot] = Some(factory.bind(py).call0()?),
+                }
+            }
+            Ok(())
+        })();
+        if let Err(fatal) = result {
+            self.values.truncate(base);
+            return Err(fatal);
+        }
+        if !problems.is_empty() {
+            self.values.truncate(base);
+            return Err(Problem::Fields(problems));
+        }
+        let built = (|| -> PyResult<Bound<'py, PyAny>> {
+            let instance = match top.and_then(|top| top.target) {
+                Some(target) => target.clone(),
+                None => self.builder.new_instance(plan_ref.cls.bind(py))?,
+            };
+            let refill = top.is_some_and(|top| top.target.is_some());
+            for (position, field) in fields.iter().enumerate() {
+                match &self.values[base + position] {
+                    Some(value) => self.builder.set_field(&instance, field.name.bind(py), value)?,
+                    None if refill => self.builder.clear_field(&instance, field.name.bind(py))?,
+                    None => {}
+                }
+            }
+            if let Some(slot) = &body.extra_slot {
+                // Left empty when there are none: one call less for each instance read (the
+                // encoder reads an empty slot as no undeclared keys).
+                match &extras {
+                    Some(extras) => self.builder.set_field(&instance, slot.bind(py), extras.as_any())?,
+                    None if refill => self.builder.set_field(&instance, slot.bind(py), &py.None().into_bound(py))?,
+                    None => {}
+                }
+            }
+            if let Some(top) = top {
+                if let Some(slot) = &body.raw_slot {
+                    if top.keep_raw {
+                        self.builder.set_field(&instance, slot.bind(py), PyBytes::new(py, doc).as_any())?;
+                    } else if refill {
+                        self.builder.clear_field(&instance, slot.bind(py))?;
+                    }
+                }
+                for (name, value) in top.bind {
+                    self.builder.set_field(&instance, name, value)?;
+                }
+            }
+            Ok(instance)
+        })();
+        self.values.truncate(base);
+        Ok(built?)
+    }
+}
+
+/// Decodes one whole document (`doc`) as an instance of `plan`'s class, or raises
+/// `DocumentDecodeError`.
+pub fn decode_instance<'py>(
+    decoder: &mut Decoder<'py>,
+    plan: &Bound<'py, DocumentPlan>,
+    doc: &[u8],
+    top: &Top<'_, 'py>,
+) -> PyResult<Bound<'py, PyAny>> {
+    reader::check_document(doc).map_err(|error| InvalidResponseError::new_err(format!("invalid BSON: {error}")))?;
+    match decoder.instance(plan, doc, Some(top), 1, false) {
+        Ok(instance) => Ok(instance),
+        Err(Problem::Fatal(error)) => Err(error),
+        Err(Problem::Fields(problems)) => Err(decode_error(decoder.py, plan.get(), doc, problems)),
+    }
+}
+
+/// Slots set on every instance a call decodes: `(slot name, value)` pairs.
+type Bind<'py> = Option<Vec<(Bound<'py, PyString>, Bound<'py, PyAny>)>>;
+
+/// Decodes the BSON document `data` as an instance of `plan`'s class (or of the class its entity
+/// names), without running `__init__` or validation.
+///
+/// `keep_raw` keeps `data` in the plan's raw slot (for `save()`'s diff); `partial` leaves the
+/// fields that `data` lacks empty, rather than defaulted (a projection read them); `bind` sets
+/// slots of the instance; `target` fills that instance rather than a new one. Raises
+/// `DocumentDecodeError` when the document does not fit.
+#[pyfunction]
+#[pyo3(signature = (plan, data, *, keep_raw = true, partial = false, bind = None, target = None))]
+pub fn decode_model<'py>(
+    plan: &Bound<'py, DocumentPlan>,
+    data: &[u8],
+    keep_raw: bool,
+    partial: bool,
+    bind: Bind<'py>,
+    target: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = plan.py();
+    let bind = bind.unwrap_or_default();
+    let top = Top { keep_raw, partial, bind: &bind, target: target.as_ref() };
+    decode_instance(&mut Decoder::new(py)?, plan, data, &top)
+}
+
+/// Decodes the documents of a raw batch as instances of `plan`'s class (see [`decode_model`]).
+///
+/// With `errors` (a list), a document that does not fit is left out, and `(position,
+/// DocumentDecodeError)` is appended to it; without, the first such document raises.
+#[pyfunction]
+#[pyo3(signature = (plan, batch, *, keep_raw = true, partial = false, bind = None, errors = None))]
+pub fn decode_models<'py>(
+    plan: &Bound<'py, DocumentPlan>,
+    batch: &crate::raw::PyRawBatch,
+    keep_raw: bool,
+    partial: bool,
+    bind: Bind<'py>,
+    errors: Option<Bound<'py, PyList>>,
+) -> PyResult<Bound<'py, PyList>> {
+    let py = plan.py();
+    let bind = bind.unwrap_or_default();
+    let top = Top { keep_raw, partial, bind: &bind, target: None };
+    let mut decoder = Decoder::new(py)?;
+    let list = PyList::empty(py);
+    for (position, doc) in batch.each()?.enumerate() {
+        match decode_instance(&mut decoder, plan, doc, &top) {
+            Ok(instance) => list.append(instance)?,
+            Err(error) => match &errors {
+                Some(errors) if error.is_instance(py, error_classes(py)?.0.bind(py)) => {
+                    errors.append((position, error.value(py)))?;
+                }
+                _ => return Err(error),
+            },
+        }
+    }
+    Ok(list)
+}

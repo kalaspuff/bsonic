@@ -31,6 +31,7 @@ use bson::{Bson, DateTime, Document, Timestamp};
 use self::modifier::{Env, Op};
 use self::tree::{Apply, ArrayFilters, Internal, Parse};
 use super::compare::compare;
+use super::depth;
 use super::display::{self, Length};
 use super::error::{Error, Result, codes};
 use super::filter::{Filter, Node};
@@ -89,7 +90,12 @@ impl Update {
     /// first field starts with `$` holds update operators, any other document replaces the
     /// stored one, and an array is a pipeline (not implemented). `multi` refuses replacements,
     /// as `updateMany` does.
+    ///
+    /// One that nests deeper than the server takes is refused first, as the `u` and the
+    /// `arrayFilters` of an update statement that drivers send in a document sequence
+    /// ([`depth::check`]).
     pub fn parse(update: Value<'_>, array_filters: &[Doc<'_>], multi: bool, options: &Options) -> Result<Update> {
+        check_depth(update, array_filters)?;
         let filters = parse_array_filters(array_filters, options)?;
         match update {
             Value::Array(_) => {
@@ -118,14 +124,16 @@ impl Update {
         }
     }
 
-    /// Parses a document of update operators.
+    /// Parses a document of update operators (nested no deeper than [`Update::parse`] takes).
     pub fn operators(update: Doc<'_>, array_filters: &[Doc<'_>], options: &Options) -> Result<Update> {
+        check_depth(Value::Document(update), array_filters)?;
         let filters = parse_array_filters(array_filters, options)?;
         Self::operators_with(update, filters, options)
     }
 
-    /// Parses a replacement document.
+    /// Parses a replacement document (nested no deeper than [`Update::parse`] takes).
     pub fn replacement(replacement: Doc<'_>, options: &Options) -> Result<Update> {
+        check_depth(Value::Document(replacement), &[])?;
         Ok(Update {
             kind: Kind::Replacement(replacement.to_document()),
             filters: BTreeMap::new(),
@@ -359,6 +367,16 @@ fn query_document(filter: &Filter, only_id: bool) -> Result<Document> {
     Ok(into_document(root))
 }
 
+/// Refuses an update statement's `u` and `arrayFilters` when they nest deeper than the server
+/// takes.
+fn check_depth(update: Value<'_>, array_filters: &[Doc<'_>]) -> Result<()> {
+    depth::check_value(update, "u")?;
+    for (index, filter) in array_filters.iter().enumerate() {
+        depth::check(*filter, &format!("arrayFilters.{index}"))?;
+    }
+    Ok(())
+}
+
 /// Parses `arrayFilters`: each filter names one identifier, its top-level field.
 fn parse_array_filters(filters: &[Doc<'_>], options: &Options) -> Result<ArrayFilters> {
     let context = |error: Error| match error {
@@ -369,7 +387,7 @@ fn parse_array_filters(filters: &[Doc<'_>], options: &Options) -> Result<ArrayFi
     };
     let mut parsed = BTreeMap::new();
     for filter in filters {
-        let filter = Filter::parse(*filter, options).map_err(context)?;
+        let filter = Filter::parse_checked(*filter, options).map_err(context)?;
         let identifier = placeholder(filter.root()).map_err(context)?;
         if let Some(identifier) = &identifier {
             let mut bytes = identifier.bytes();
@@ -419,5 +437,78 @@ fn placeholder(node: &Node) -> Result<Option<String>> {
         }
         Node::Not(child) => placeholder(child),
         Node::AlwaysTrue | Node::AlwaysFalse => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::doc;
+
+    use super::*;
+
+    #[test]
+    fn updates_that_nest_too_deep_are_refused() {
+        let options = Options::default();
+        // `{$set: {v: {a: ... {x: 1}}}}`, 10,000 deep: refused, not a stack overflow.
+        let mut levels = vec![("$set", 0x03), ("v", 0x03)];
+        levels.extend(std::iter::repeat_n(("a", 0x03), 10_000));
+        let deep = depth::nest(&levels);
+        let error = Update::parse(Value::Document(deep.as_ref().into()), &[], false, &options).unwrap_err();
+        assert_eq!(error.code(), Some(codes::OVERFLOW));
+        assert!(error.message().contains("field name 'u.$set.v.a.a."), "{}", error.message());
+        let error = Update::operators(deep.as_ref().into(), &[], &options).unwrap_err();
+        assert_eq!(error.code(), Some(codes::OVERFLOW));
+        let replacement = depth::nest(&[("a", 0x03)].repeat(10_000));
+        let error = Update::replacement(replacement.as_ref().into(), &options).unwrap_err();
+        assert_eq!(error.code(), Some(codes::OVERFLOW));
+        let filter = depth::nest(&[("e", 0x03)].repeat(10_000));
+        let update = doc! {"$set": {"a.$[e]": 1}};
+        let error =
+            Update::parse(Value::Document((&update).into()), &[filter.as_ref().into()], false, &options).unwrap_err();
+        assert!(error.message().contains("field name 'arrayFilters.0.e.e."), "{}", error.message());
+    }
+
+    #[test]
+    fn the_deepest_updates_the_server_takes_run() {
+        // On a test thread's 2 MiB stack, unoptimized: updates nested as deep as the server
+        // takes them in an update statement, on a document nested as deep as it stores them.
+        let options = Options::default();
+        let owned = |raw: bson::RawDocumentBuf| Document::try_from(raw.as_ref()).unwrap();
+        let stored = owned(depth::nest(&[&[("_id", 0x03)], &[("a", 0x04), ("0", 0x03)].repeat(89)[..]].concat()));
+        let stored = doc! {"_id": 1, "a": stored.get("_id").unwrap().clone(), "b": [1]};
+        let value = |levels: usize| owned(depth::nest(&[("a", 0x03)].repeat(levels)));
+        let path = vec!["a"; 255].join(".");
+        let updates = [
+            doc! {"$set": {"v": value(197)}},
+            doc! {"$set": {path.as_str(): value(197)}},
+            doc! {"$set": {"a": value(197)}},
+            doc! {"$push": {"b": {"$each": [value(195)]}}},
+            doc! {"$addToSet": {"b": {"$each": [value(195)]}}},
+            doc! {"$max": {"a": value(197)}},
+            doc! {"$pull": {"a": owned(depth::nest(&[("$elemMatch", 0x03), ("a", 0x03)].repeat(98)))}},
+            value(198),
+        ];
+        let mut clock = SystemClock::default();
+        for update in &updates {
+            let parsed = Update::parse(Value::Document(update.into()), &[], false, &options).unwrap();
+            let _ = parsed.apply(&stored, &mut clock);
+        }
+        let filter = Filter::parse(&doc! {"_id": value(198)}, &options).unwrap();
+        let parsed = Update::parse(Value::Document((&doc! {"$set": {"v": 1}}).into()), &[], false, &options).unwrap();
+        let _ = parsed.upsert(&filter, &mut clock, || Bson::Int32(1));
+    }
+
+    #[test]
+    fn update_paths_have_at_most_255_parts() {
+        let options = Options::default();
+        let path = |parts: usize| vec!["a"; parts].join(".");
+        for update in
+            [doc! {"$set": {path(50_000): 1}}, doc! {"$rename": {"b": path(256)}}, doc! {"$inc": {path(256): "x"}}]
+        {
+            let error = Update::operators((&update).into(), &[], &options).unwrap_err();
+            assert_eq!(error.code(), Some(10396001), "{update}");
+            assert_eq!(error.message(), "Field paths cannot contain more than 255 '.'");
+        }
+        assert!(Update::operators((&doc! {"$set": {path(255): 1}}).into(), &[], &options).is_ok());
     }
 }

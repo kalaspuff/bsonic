@@ -45,43 +45,43 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMemoryView, PySet, PyString, PyTuple,
-    PyType,
+    PyBool, PyByteArray, PyBytes, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyDict, PyFloat, PyFrozenSet,
+    PyInt, PyList, PyMemoryView, PySet, PyString, PyTimeAccess, PyTuple, PyType, PyTzInfoAccess,
 };
 
+use crate::encoder::{PyRawDocument, check_key};
 use crate::errors::{InvalidDocumentError, InvalidResponseError};
 use crate::types::PyObjectId;
 
 /// How deep documents and arrays may nest (MongoDB's own limit is 100 levels).
-const MAX_DEPTH: usize = 100;
+pub(crate) const MAX_DEPTH: usize = 100;
 
 /// Python types the codec recognizes and creates, imported once.
-struct Types {
-    datetime: Py<PyType>,
-    date: Py<PyType>,
-    utc: Py<PyAny>,
-    epoch: Py<PyAny>,
-    decimal: Py<PyType>,
-    uuid: Py<PyType>,
-    pattern: Py<PyType>,
-    mapping: Py<PyType>,
-    int64: Py<PyType>,
-    binary: Py<PyType>,
-    timestamp: Py<PyType>,
-    regex: Py<PyType>,
-    code: Py<PyType>,
-    min_key: Py<PyType>,
-    max_key: Py<PyType>,
+pub(crate) struct Types {
+    pub(crate) datetime: Py<PyType>,
+    pub(crate) date: Py<PyType>,
+    pub(crate) utc: Py<PyAny>,
+    pub(crate) decimal: Py<PyType>,
+    pub(crate) uuid: Py<PyType>,
+    pub(crate) pattern: Py<PyType>,
+    pub(crate) mapping: Py<PyType>,
+    pub(crate) int64: Py<PyType>,
+    pub(crate) binary: Py<PyType>,
+    pub(crate) timestamp: Py<PyType>,
+    pub(crate) regex: Py<PyType>,
+    pub(crate) code: Py<PyType>,
+    pub(crate) min_key: Py<PyType>,
+    pub(crate) max_key: Py<PyType>,
 }
 
 static TYPES: PyOnceLock<Types> = PyOnceLock::new();
 
-fn types(py: Python<'_>) -> PyResult<&'static Types> {
+/// The Python types of the codec, imported on first use.
+pub(crate) fn types(py: Python<'_>) -> PyResult<&'static Types> {
     TYPES.get_or_try_init(py, || {
         let datetime = py.import("datetime")?;
         let utc = datetime.getattr("timezone")?.getattr("utc")?;
         let datetime_type = datetime.getattr("datetime")?.cast_into::<PyType>()?;
-        let epoch = datetime_type.call1((1970, 1, 1, 0, 0, 0, 0, &utc))?;
         let bson_types = py.import("bsonic.types")?;
         let class =
             |name: &str| -> PyResult<Py<PyType>> { Ok(bson_types.getattr(name)?.cast_into::<PyType>()?.unbind()) };
@@ -89,7 +89,6 @@ fn types(py: Python<'_>) -> PyResult<&'static Types> {
             datetime: datetime_type.unbind(),
             date: datetime.getattr("date")?.cast_into::<PyType>()?.unbind(),
             utc: utc.unbind(),
-            epoch: epoch.unbind(),
             decimal: py.import("decimal")?.getattr("Decimal")?.cast_into::<PyType>()?.unbind(),
             uuid: py.import("uuid")?.getattr("UUID")?.cast_into::<PyType>()?.unbind(),
             pattern: py.import("re")?.getattr("Pattern")?.cast_into::<PyType>()?.unbind(),
@@ -105,37 +104,37 @@ fn types(py: Python<'_>) -> PyResult<&'static Types> {
     })
 }
 
-fn type_name(value: &Bound<'_, PyAny>) -> String {
+pub(crate) fn type_name(value: &Bound<'_, PyAny>) -> String {
     value.get_type().name().map_or_else(|_| "?".to_owned(), |name| name.to_string())
 }
 
 // ---- encoding -------------------------------------------------------------------------------
 
 /// Where a value is in the document being encoded, for messages (`address.zip`, `tags[2]`).
-enum Segment {
+pub(crate) enum Segment {
     Key(String),
     Index(usize),
 }
 
 /// Why a value cannot be encoded, and where it is.
-struct EncodeError {
+pub(crate) struct EncodeError {
     message: String,
     cause: Option<PyErr>,
     /// Innermost first.
     path: Vec<Segment>,
 }
 
-type Encoded<T = ()> = Result<T, Box<EncodeError>>;
+pub(crate) type Encoded<T = ()> = Result<T, Box<EncodeError>>;
 
-fn refuse(message: impl Into<String>) -> Box<EncodeError> {
+pub(crate) fn refuse(message: impl Into<String>) -> Box<EncodeError> {
     Box::new(EncodeError { message: message.into(), cause: None, path: Vec::new() })
 }
 
-fn python(error: PyErr) -> Box<EncodeError> {
+pub(crate) fn python(error: PyErr) -> Box<EncodeError> {
     Box::new(EncodeError { message: String::new(), cause: Some(error), path: Vec::new() })
 }
 
-trait At<T> {
+pub(crate) trait At<T> {
     fn at(self, segment: impl FnOnce() -> Segment) -> Encoded<T>;
 }
 
@@ -149,7 +148,7 @@ impl<T> At<T> for Encoded<T> {
 }
 
 impl EncodeError {
-    fn into_py(self, py: Python<'_>, what: &str) -> PyErr {
+    pub(crate) fn into_py(self, py: Python<'_>, what: &str) -> PyErr {
         let mut location = String::from(what);
         for segment in self.path.iter().rev() {
             match segment {
@@ -173,24 +172,41 @@ impl EncodeError {
     }
 }
 
-struct Encoder<'py> {
-    py: Python<'py>,
-    types: &'static Types,
-    buffer: Vec<u8>,
+/// Writes Python values as BSON into one buffer.
+pub(crate) struct Encoder<'py> {
+    pub(crate) py: Python<'py>,
+    pub(crate) types: &'static Types,
+    pub(crate) buffer: Vec<u8>,
+    /// Refuse keys that MongoDB would read as operators or paths (empty, `$...`, with a `.`): the
+    /// keys of values that models write.
+    pub(crate) strict: bool,
+    /// Reads the slots of model instances (created on first use).
+    pub(crate) builder: Option<crate::instance::Builder<'py>>,
 }
 
 /// Encodes `value` (a mapping) as a BSON document; `what` names it in messages (`"filter"`).
 /// With `add_id`, a document without `_id` gets a new ObjectId first.
 pub fn encode(value: &Bound<'_, PyAny>, what: &str, add_id: bool) -> PyResult<RawDocumentBuf> {
     let py = value.py();
-    let mut encoder = Encoder { py, types: types(py)?, buffer: Vec::with_capacity(256) };
+    if let Ok(raw) = value.cast_exact::<PyRawDocument>() {
+        let bytes = raw.get().with_id(add_id);
+        return RawDocumentBuf::from_bytes(bytes)
+            .map_err(|error| InvalidDocumentError::new_err(format!("{what}: invalid BSON: {error}")));
+    }
+    let mut encoder = Encoder::new(py, false)?;
     encoder.document(value, 1, add_id).map_err(|error| error.into_py(py, what))?;
     RawDocumentBuf::from_bytes(encoder.buffer)
         .map_err(|error| InvalidDocumentError::new_err(format!("{what}: invalid BSON: {error}")))
 }
 
 impl<'py> Encoder<'py> {
-    fn document(&mut self, value: &Bound<'py, PyAny>, depth: usize, add_id: bool) -> Encoded {
+    /// An encoder with an empty buffer; `strict` refuses keys that MongoDB reads as operators or
+    /// paths.
+    pub(crate) fn new(py: Python<'py>, strict: bool) -> PyResult<Self> {
+        Ok(Self { py, types: types(py)?, buffer: Vec::with_capacity(256), strict, builder: None })
+    }
+
+    pub(crate) fn document(&mut self, value: &Bound<'py, PyAny>, depth: usize, add_id: bool) -> Encoded {
         if depth > MAX_DEPTH {
             return Err(refuse(format!("documents and arrays nest more than {MAX_DEPTH} levels deep")));
         }
@@ -220,7 +236,7 @@ impl<'py> Encoder<'py> {
         self.patch_length(start)
     }
 
-    fn patch_length(&mut self, start: usize) -> Encoded {
+    pub(crate) fn patch_length(&mut self, start: usize) -> Encoded {
         let length = i32::try_from(self.buffer.len() - start)
             .map_err(|_| refuse("the document is larger than BSON allows (2 GiB)"))?;
         self.buffer[start..start + 4].copy_from_slice(&length.to_le_bytes());
@@ -233,7 +249,7 @@ impl<'py> Encoder<'py> {
         self.buffer.extend_from_slice(&bsonic_core::oid::generate());
     }
 
-    fn element(&mut self, key: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>, depth: usize) -> Encoded {
+    pub(crate) fn element(&mut self, key: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>, depth: usize) -> Encoded {
         let Ok(key) = key.cast::<PyString>() else {
             return Err(refuse(format!(
                 "document keys must be str, got {} {}",
@@ -245,6 +261,9 @@ impl<'py> Encoder<'py> {
         if key.as_bytes().contains(&0) {
             return Err(refuse(format!("keys must not contain NUL characters, got {key:?}")));
         }
+        if self.strict {
+            check_key(key)?;
+        }
         let tag_at = self.buffer.len();
         self.buffer.push(0);
         self.buffer.extend_from_slice(key.as_bytes());
@@ -254,7 +273,7 @@ impl<'py> Encoder<'py> {
         Ok(())
     }
 
-    fn array<'a>(&mut self, items: impl Iterator<Item = Bound<'py, PyAny>>, depth: usize) -> Encoded {
+    pub(crate) fn array(&mut self, items: impl Iterator<Item = Bound<'py, PyAny>>, depth: usize) -> Encoded {
         if depth > MAX_DEPTH {
             return Err(refuse(format!("documents and arrays nest more than {MAX_DEPTH} levels deep")));
         }
@@ -272,14 +291,14 @@ impl<'py> Encoder<'py> {
         self.patch_length(start)
     }
 
-    fn string(&mut self, value: &Bound<'py, PyString>) -> Encoded {
+    pub(crate) fn string(&mut self, value: &Bound<'py, PyString>) -> Encoded {
         let text = value.to_str().map_err(python)?;
         self.cstring_or_string(text);
         Ok(())
     }
 
     /// A BSON string: its length (with the terminating NUL), its UTF-8 bytes and a NUL.
-    fn cstring_or_string(&mut self, text: &str) {
+    pub(crate) fn cstring_or_string(&mut self, text: &str) {
         let length = text.len() as i32 + 1;
         self.buffer.extend_from_slice(&length.to_le_bytes());
         self.buffer.extend_from_slice(text.as_bytes());
@@ -295,7 +314,7 @@ impl<'py> Encoder<'py> {
         Ok(())
     }
 
-    fn int(&mut self, value: &Bound<'py, PyAny>) -> Encoded<u8> {
+    pub(crate) fn int(&mut self, value: &Bound<'py, PyAny>) -> Encoded<u8> {
         match value.extract::<i64>() {
             Ok(number) => Ok(match i32::try_from(number) {
                 Ok(small) => {
@@ -313,7 +332,7 @@ impl<'py> Encoder<'py> {
         }
     }
 
-    fn binary(&mut self, data: &[u8], subtype: u8) -> Encoded<u8> {
+    pub(crate) fn binary(&mut self, data: &[u8], subtype: u8) -> Encoded<u8> {
         if subtype == 2 {
             // The old binary subtype repeats the length inside the data.
             let length = i32::try_from(data.len() + 4).map_err(|_| refuse("binary data is too large"))?;
@@ -329,29 +348,45 @@ impl<'py> Encoder<'py> {
         Ok(0x05)
     }
 
-    fn datetime(&mut self, value: &Bound<'py, PyAny>) -> Encoded<u8> {
-        let py = self.py;
-        if value.getattr(intern!(py, "tzinfo")).map_err(python)?.is_none() {
-            return Err(refuse(
-                "datetimes must be aware (have a time zone), such as datetime.now(UTC): BSON stores UTC, \
-                 and a naive datetime does not say which time it is",
-            ));
-        }
-        let delta = value
-            .sub(self.types.epoch.bind(py))
-            .map_err(|_| refuse("the datetime's time zone has no UTC offset: give it one (datetime.now(UTC))"))?;
-        let part = |name: &Bound<'py, PyString>| -> Encoded<i64> {
-            delta.getattr(name).and_then(|part| part.extract::<i64>()).map_err(python)
-        };
-        let days = part(intern!(py, "days"))?;
-        let seconds = part(intern!(py, "seconds"))?;
-        let microseconds = part(intern!(py, "microseconds"))?;
-        let millis = days * 86_400_000 + seconds * 1000 + microseconds / 1000;
+    pub(crate) fn datetime(&mut self, value: &Bound<'py, PyAny>) -> Encoded<u8> {
+        let millis = self.datetime_millis(value)?;
         self.buffer.extend_from_slice(&millis.to_le_bytes());
         Ok(0x09)
     }
 
-    fn decimal(&mut self, value: &Bound<'py, PyAny>) -> Encoded<u8> {
+    /// The milliseconds since 1970-01-01 UTC of an aware datetime (microseconds are truncated).
+    pub(crate) fn datetime_millis(&self, value: &Bound<'py, PyAny>) -> Encoded<i64> {
+        let py = self.py;
+        let datetime = value.cast::<PyDateTime>().map_err(|error| python(error.into()))?;
+        let Some(tzinfo) = datetime.get_tzinfo() else {
+            return Err(refuse(
+                "datetimes must be aware (have a time zone), such as datetime.now(UTC): BSON stores UTC, \
+                 and a naive datetime does not say which time it is",
+            ));
+        };
+        let offset = if tzinfo.is(self.types.utc.bind(py)) {
+            0
+        } else {
+            let offset = value.call_method0(intern!(py, "utcoffset")).map_err(python)?;
+            let Ok(offset) = offset.cast::<PyDelta>() else {
+                return Err(refuse("the datetime's time zone has no UTC offset: give it one (datetime.now(UTC))"));
+            };
+            micros_of(offset)
+        };
+        let days = bsonic_core::datetime::days_from_civil(
+            i64::from(datetime.get_year()),
+            u32::from(datetime.get_month()),
+            u32::from(datetime.get_day()),
+        );
+        let local = days * 86_400_000_000
+            + i64::from(datetime.get_hour()) * 3_600_000_000
+            + i64::from(datetime.get_minute()) * 60_000_000
+            + i64::from(datetime.get_second()) * 1_000_000
+            + i64::from(datetime.get_microsecond());
+        Ok((local - offset).div_euclid(1000))
+    }
+
+    pub(crate) fn decimal(&mut self, value: &Bound<'py, PyAny>) -> Encoded<u8> {
         let text = value.str().map_err(python)?;
         let text = text.to_str().map_err(python)?;
         let decimal = Decimal128::from_str(text).map_err(|_| {
@@ -375,7 +410,7 @@ impl<'py> Encoder<'py> {
         Ok(0x0B)
     }
 
-    fn value(&mut self, value: &Bound<'py, PyAny>, depth: usize) -> Encoded<u8> {
+    pub(crate) fn value(&mut self, value: &Bound<'py, PyAny>, depth: usize) -> Encoded<u8> {
         // The common types first, by exact type.
         if let Ok(string) = value.cast_exact::<PyString>() {
             self.string(string)?;
@@ -544,6 +579,14 @@ impl<'py> Encoder<'py> {
             self.document(value, depth + 1, false)?;
             return Ok(0x03);
         }
+        if let Ok(raw) = value.cast::<PyRawDocument>() {
+            self.buffer.extend_from_slice(raw.get().as_bytes());
+            return Ok(0x03);
+        }
+        if let Some(plan) = crate::encoder::plan_of(value).map_err(python)? {
+            self.instance(&plan, value, depth + 1, None)?;
+            return Ok(0x03);
+        }
         if value.is_instance_of::<PySet>() || value.is_instance_of::<PyFrozenSet>() {
             return Err(refuse("BSON has no set type: store a list (sorted(values))"));
         }
@@ -553,6 +596,13 @@ impl<'py> Encoder<'py> {
             type_name(value)
         )))
     }
+}
+
+/// The length of a `timedelta` in microseconds.
+pub(crate) fn micros_of(delta: &Bound<'_, PyDelta>) -> i64 {
+    i64::from(delta.get_days()) * 86_400_000_000
+        + i64::from(delta.get_seconds()) * 1_000_000
+        + i64::from(delta.get_microseconds())
 }
 
 /// Writes the decimal digits of an array index (the keys of BSON arrays).

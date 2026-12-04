@@ -369,7 +369,7 @@ impl Modifier {
                 let before = array.len();
                 let items = std::mem::take(array);
                 for item in items {
-                    let (item, remove) = self.culls(item, env.collator);
+                    let (item, remove) = self.culls(item, env.collator)?;
                     if !remove {
                         array.push(item);
                     }
@@ -432,17 +432,20 @@ impl Modifier {
     }
 
     /// Whether `$pull` or `$pullAll` removes an element (handed back with the answer).
-    fn culls(&self, item: Bson, collator: &Collator) -> (Bson, bool) {
-        match self {
+    fn culls(&self, item: Bson, collator: &Collator) -> Result<(Bson, bool)> {
+        Ok(match self {
             Modifier::Pull(matcher) => match &**matcher {
                 PullMatcher::Object(filter) => {
-                    let remove = matches!(&item, Bson::Document(document) if filter.matches(document));
+                    let remove = match &item {
+                        Bson::Document(document) => filter.matches(document)?,
+                        _ => false,
+                    };
                     (item, remove)
                 }
                 PullMatcher::Wrapped(filter) => {
                     let mut wrapper = Document::new();
                     wrapper.insert("", item);
-                    let remove = filter.matches(&wrapper);
+                    let remove = filter.matches(&wrapper)?;
                     (wrapper.remove("").unwrap_or(Bson::Null), remove)
                 }
                 PullMatcher::Equal(value) => {
@@ -456,7 +459,7 @@ impl Modifier {
                 (item, remove)
             }
             _ => (item, false),
-        }
+        })
     }
 }
 
@@ -723,11 +726,11 @@ impl PullMatcher {
     fn parse(value: Value<'_>, options: &Options) -> Result<PullMatcher> {
         Ok(match value {
             Value::Document(document) if !document.first().is_some_and(|(key, _)| is_path_accepting_keyword(key)) => {
-                PullMatcher::Object(Filter::parse(document, options)?)
+                PullMatcher::Object(Filter::parse_checked(document, options)?)
             }
             Value::Document(_) | Value::Regex(..) => {
                 let wrapped = doc! {"": value.to_bson()};
-                PullMatcher::Wrapped(Filter::parse(&wrapped, options)?)
+                PullMatcher::Wrapped(Filter::parse_checked((&wrapped).into(), options)?)
             }
             other => PullMatcher::Equal(other.to_bson()),
         })

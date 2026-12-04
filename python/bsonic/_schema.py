@@ -1,0 +1,1203 @@
+"""Model schemas: each field's type resolved from its annotation, its validation, and its plan.
+
+A model's schema is built once, when its class is defined (or on first use, when an annotation
+names a class that is defined later). For each field it holds:
+
+* a :class:`TypeSpec`: how values are checked when they are assigned (``check``) and the *kind*
+  that the class's :class:`~bsonic._core.DocumentPlan` reads and writes them with in Rust;
+* the field's options from its specifier (:class:`~bsonic.attributes.FieldInfo`);
+* what a stored document without the field reads as.
+
+Decoding never runs this module's checks: Rust checks each stored value against its field's kind,
+exactly (docs/design/api.md section 3.4).
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import enum
+import functools
+import re
+import sys
+import threading
+import types
+import typing
+import uuid
+from collections.abc import Callable, Mapping
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, Final, Literal
+
+from bsonic._core import DocumentPlan, ObjectId
+from bsonic.attributes import MISSING, FieldInfo, Role
+from bsonic.errors import FieldError, validation_error
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
+    from bsonic.codecs import Codec
+
+__all__ = ["FieldSpec", "Invalid", "Schema", "TypeSpec", "schema_of"]
+
+UTC: Final = _dt.UTC
+_INT64_MIN: Final = -(2**63)
+_INT64_MAX: Final = 2**63 - 1
+
+#: The BSON types (as ``$type`` names them) that values of a kind are stored as.
+_ALL_BSON: Final = frozenset({"*"})
+
+
+# ---- problems ------------------------------------------------------------------------------
+
+
+class Key(str):
+    """A key of a ``dict`` field, in the path of a problem (shown as ``[…]`` in messages)."""
+
+    __slots__ = ()
+
+
+#: A step of a path into a value: a field's name, a position in a list, or a key of a dict.
+type Segment = str | int | Key
+
+
+class Invalid(Exception):  # noqa: N818 - internal, never raised to applications
+    """Problems found inside a value: ``(path into the value, message)`` pairs."""
+
+    def __init__(self, problems: list[tuple[tuple[Segment, ...], str]]) -> None:
+        super().__init__(problems)
+        self.problems = problems
+
+
+def render(path: Iterable[Segment], *, mask: bool = False) -> str:
+    """A path as text: ``address.city``, ``tags[2]``, ``labels['de']`` (``labels[…]`` with ``mask``)."""
+    text = ""
+    for segment in path:
+        if isinstance(segment, int):
+            text += f"[{segment}]"
+        elif isinstance(segment, Key):
+            text += "[…]" if mask else f"[{str(segment)!r}]"
+        else:
+            text = f"{text}.{segment}" if text else segment
+    return text
+
+
+def _collect(
+    problems: list[tuple[tuple[Segment, ...], str]] | None, segment: Segment, error: ValueError | Invalid
+) -> list[tuple[tuple[Segment, ...], str]]:
+    found = problems if problems is not None else []
+    if isinstance(error, Invalid):
+        found.extend(((segment, *path), message) for path, message in error.problems)
+    else:
+        found.append(((segment,), str(error)))
+    return found
+
+
+def field_errors(name: str, error: ValueError | Invalid, value: Any) -> list[FieldError]:
+    """The :class:`FieldError` objects of a problem with the field ``name``."""
+    if isinstance(error, Invalid):
+        return [FieldError(render((name, *path)), message) for path, message in error.problems]
+    return [FieldError(name, str(error), value)]
+
+
+def raise_invalid(model: type, errors: Sequence[FieldError]) -> typing.NoReturn:
+    """Raises the :class:`~bsonic.ValidationError` of ``errors`` (dict keys masked in the message)."""
+    summary = "; ".join(f"{_mask_keys(error.path)}: {error.message}" for error in errors)
+    raise validation_error(f"{model.__name__} is invalid: {summary}", errors)
+
+
+_KEY_IN_PATH: Final = re.compile(r"\[(?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")\]")
+
+
+def _mask_keys(path: str) -> str:
+    return _KEY_IN_PATH.sub("[…]", path)
+
+
+# ---- types ---------------------------------------------------------------------------------
+
+
+class TypeSpec:
+    """How the values of one annotation are checked, described and stored.
+
+    Attributes:
+        name: How messages name the type (``"int"``, ``"list[str]"``, ``"Address | None"``).
+        kind: What the Rust plan reads and writes (see ``Kind::parse`` in crates/bsonic-py).
+        check: Validates a value and returns it normalized (``ValueError`` or :class:`Invalid`).
+        accepts: Whether a value is of this type as it is (unions pick their member with it).
+        bson: The BSON types its values are stored as (``{"*"}``: any).
+        nullable: Whether ``None`` is a value (``X | None``).
+        documents: The embedded document classes it refers to (their plans must be defined).
+        literal: The values of a ``Literal`` (``None`` for other types).
+        sized: Whether values have a length (``min_length=`` and ``max_length=`` apply).
+    """
+
+    __slots__ = ("accepts", "bson", "check", "documents", "kind", "literal", "name", "nullable", "sized")
+
+    def __init__(
+        self,
+        name: str,
+        kind: str | tuple[Any, ...],
+        check: Callable[[Any], Any],
+        accepts: Callable[[Any], bool],
+        bson: frozenset[str],
+        *,
+        nullable: bool = False,
+        documents: tuple[type, ...] = (),
+        literal: tuple[Any, ...] | None = None,
+        sized: bool = False,
+    ) -> None:
+        self.name = name
+        self.kind = kind
+        self.check = check
+        self.accepts = accepts
+        self.bson = bson
+        self.nullable = nullable
+        self.documents = documents
+        self.literal = literal
+        self.sized = sized
+
+    def __repr__(self) -> str:
+        return f"TypeSpec({self.name})"
+
+
+def _got(value: Any) -> str:
+    return type(value).__name__
+
+
+def _check_any(value: Any) -> Any:
+    return value
+
+
+def _check_str(value: Any) -> str:
+    if type(value) is str:
+        return value
+    if isinstance(value, str):  # a StrEnum member, a str subclass: stored, and read back, as str
+        return str.__str__(value)
+    raise ValueError(f"expected str, got {_got(value)}")
+
+
+def _check_int(value: Any) -> int:
+    if type(value) is not int:
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"expected int, got {_got(value)}")
+        value = int.__index__(value)  # an IntEnum member: stored, and read back, as int
+    if not _INT64_MIN <= value <= _INT64_MAX:
+        raise ValueError("integers must fit in 64 bits (-2**63 to 2**63 - 1); store larger ones as Decimal or str")
+    return value
+
+
+def _check_float(value: Any) -> float:
+    if type(value) is float:
+        return value
+    if isinstance(value, float):
+        return float(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        try:
+            return float(value)
+        except OverflowError:
+            raise ValueError("the integer is too large for a float") from None
+    raise ValueError(f"expected float, got {_got(value)}")
+
+
+def _check_decimal(value: Any) -> Decimal:
+    if not isinstance(value, Decimal):
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"expected Decimal, got {_got(value)}")
+        value = Decimal(value)
+    if value.is_finite():
+        _, digits, exponent = value.as_tuple()
+        if len(digits) > 34 or not -6176 <= int(exponent) <= 6111:
+            raise ValueError(
+                "cannot be stored exactly as a BSON decimal128 (34 significant digits, exponents -6176 to 6111)"
+            )
+    return value
+
+
+def _check_bool(value: Any) -> bool:
+    if value is True or value is False:
+        return value
+    raise ValueError(f"expected bool, got {_got(value)}")
+
+
+def _check_bytes(value: Any) -> bytes:
+    if type(value) is bytes:
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    raise ValueError(f"expected bytes, got {_got(value)}")
+
+
+def _check_datetime(value: Any) -> _dt.datetime:
+    if not isinstance(value, _dt.datetime):
+        raise ValueError(f"expected datetime, got {_got(value)}")
+    if value.tzinfo is not UTC:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError(
+                "datetimes must be aware (have a time zone), such as datetime.now(UTC): "
+                "BSON stores UTC, and a naive datetime does not say which time it is"
+            )
+        value = value.astimezone(UTC)
+    microsecond = value.microsecond
+    if microsecond % 1000:  # BSON dates hold milliseconds: the instance holds what a read returns
+        value = value.replace(microsecond=microsecond - microsecond % 1000)
+    return value
+
+
+def _check_date(value: Any) -> _dt.date:
+    if type(value) is _dt.date:
+        return value
+    if isinstance(value, _dt.datetime):
+        raise ValueError("expected date, got datetime (store a datetime in a datetime field, or pass value.date())")
+    if isinstance(value, _dt.date):
+        return _dt.date(value.year, value.month, value.day)
+    raise ValueError(f"expected date, got {_got(value)}")
+
+
+def _check_timedelta(value: Any) -> _dt.timedelta:
+    if not isinstance(value, _dt.timedelta):
+        raise ValueError(f"expected timedelta, got {_got(value)}")
+    microseconds = value.microseconds
+    if microseconds % 1000:  # stored as milliseconds
+        value = _dt.timedelta(days=value.days, seconds=value.seconds, microseconds=microseconds - microseconds % 1000)
+    return value
+
+
+def _check_uuid(value: Any) -> uuid.UUID:
+    if isinstance(value, uuid.UUID):
+        return value
+    if isinstance(value, str):
+        try:
+            return uuid.UUID(value)
+        except ValueError:
+            raise ValueError("expected a UUID (or its text)") from None
+    raise ValueError(f"expected UUID, got {_got(value)}")
+
+
+def _check_object_id(value: Any) -> ObjectId:
+    if type(value) is ObjectId:
+        return value
+    if isinstance(value, str):
+        if ObjectId.is_valid(value):
+            return ObjectId(value)
+        raise ValueError("expected an ObjectId (or its 24 hexadecimal digits)")
+    raise ValueError(f"expected ObjectId, got {_got(value)}")
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_date(value: Any) -> bool:
+    return isinstance(value, _dt.date) and not isinstance(value, _dt.datetime)
+
+
+ANY: Final = TypeSpec("Any", "any", _check_any, lambda _: False, _ALL_BSON)
+_PRIMITIVES: Final[dict[Any, TypeSpec]] = {
+    str: TypeSpec("str", "str", _check_str, lambda value: isinstance(value, str), frozenset({"string"}), sized=True),
+    int: TypeSpec("int", "int", _check_int, _is_int, frozenset({"int", "long"})),
+    float: TypeSpec("float", "float", _check_float, lambda value: isinstance(value, float), frozenset({"double"})),
+    Decimal: TypeSpec(
+        "Decimal", "decimal", _check_decimal, lambda value: isinstance(value, Decimal), frozenset({"decimal"})
+    ),
+    bool: TypeSpec("bool", "bool", _check_bool, lambda value: isinstance(value, bool), frozenset({"bool"})),
+    bytes: TypeSpec(
+        "bytes",
+        "bytes",
+        _check_bytes,
+        lambda value: isinstance(value, (bytes, bytearray, memoryview)),
+        frozenset({"binData"}),
+        sized=True,
+    ),
+    _dt.datetime: TypeSpec(
+        "datetime", "datetime", _check_datetime, lambda value: isinstance(value, _dt.datetime), frozenset({"date"})
+    ),
+    _dt.date: TypeSpec("date", "date", _check_date, _is_date, frozenset({"date"})),
+    _dt.timedelta: TypeSpec(
+        "timedelta",
+        "timedelta",
+        _check_timedelta,
+        lambda value: isinstance(value, _dt.timedelta),
+        frozenset({"int", "long"}),
+    ),
+    uuid.UUID: TypeSpec(
+        "UUID", "uuid", _check_uuid, lambda value: isinstance(value, uuid.UUID), frozenset({"binData"})
+    ),
+    ObjectId: TypeSpec(
+        "ObjectId", "objectid", _check_object_id, lambda value: isinstance(value, ObjectId), frozenset({"objectId"})
+    ),
+}
+_NONE: Final = TypeSpec("None", "any", lambda value: value, lambda value: value is None, frozenset({"null"}))
+
+_TAG_TYPES: Final = (str, int, bool)
+_BSON_OF_TAG: Final = {str: "string", int: "int", bool: "bool"}
+
+
+def _tag_bson(values: Iterable[Any]) -> frozenset[str]:
+    found: set[str] = set()
+    for value in values:
+        if type(value) is int:
+            found.update(("int", "long"))
+        else:
+            found.add(_BSON_OF_TAG[type(value)])
+    return frozenset(found)
+
+
+def _enum_spec(cls: type[enum.Enum], where: str) -> TypeSpec:
+    stored: dict[Any, enum.Enum] = {}
+    seen: dict[tuple[type, Any], enum.Enum] = {}
+    for member in cls:
+        value = member.value
+        if type(value) not in _TAG_TYPES:
+            raise TypeError(
+                f"{where}: bsonic stores enums by their members' values, which must be str, int or bool; "
+                f"{cls.__name__}.{member.name} is a {type(value).__name__} (use codec= for other enums)"
+            )
+        if value in stored and (type(value), value) not in seen:
+            raise TypeError(f"{where}: {cls.__name__} has members whose values True and 1 (or False and 0) collide")
+        stored[value] = member
+        seen[type(value), value] = member
+    allowed = ", ".join(repr(value) for value in stored)
+
+    def check(value: Any) -> enum.Enum:
+        if type(value) is cls or isinstance(value, cls):
+            return value
+        try:
+            return cls(value)
+        except (ValueError, TypeError):
+            raise ValueError(f"expected {cls.__name__} (one of {allowed}), got another {_got(value)}") from None
+
+    return TypeSpec(
+        cls.__name__,
+        ("enum", cls.__name__, cls, stored),
+        check,
+        lambda value: isinstance(value, cls),
+        _tag_bson(stored),
+        literal=None,
+    )
+
+
+def _literal_spec(values: tuple[Any, ...], where: str) -> TypeSpec:
+    by_key: dict[tuple[type, Any], Any] = {}
+    stored: dict[Any, Any] = {}
+    for value in values:
+        tag = value.value if isinstance(value, enum.Enum) else value
+        if type(tag) not in _TAG_TYPES:
+            raise TypeError(f"{where}: Literal values must be str, int, bool or enum members, got {type(tag).__name__}")
+        if tag in stored and (type(tag), tag) not in by_key:
+            raise TypeError(f"{where}: the Literal values True and 1 (or False and 0) collide")
+        stored[tag] = value
+        by_key[type(tag), tag] = value
+    name = f"Literal[{', '.join(repr(value) for value in values)}]"
+    python_values = tuple(stored.values())
+
+    def check(value: Any) -> Any:
+        if isinstance(value, enum.Enum):
+            if any(value is known for known in python_values):
+                return value
+            value = value.value
+        kind = type(value)
+        if kind is not str and isinstance(value, str):
+            kind = str
+        found = by_key.get((kind, value), MISSING)
+        if found is MISSING:
+            raise ValueError(f"expected {name}")
+        return found
+
+    def accepts(value: Any) -> bool:
+        if isinstance(value, enum.Enum):
+            return any(value is known for known in python_values)
+        return (type(value), value) in by_key
+
+    return TypeSpec(name, ("literal", name, None, stored), check, accepts, _tag_bson(stored), literal=python_values)
+
+
+def _sequence_spec(origin: type, element: TypeSpec) -> TypeSpec:
+    name = f"tuple[{element.name}, ...]" if origin is tuple else f"{origin.__name__}[{element.name}]"
+    element_check = element.check
+    plain = element is ANY
+    build: Callable[[Any], Any] = origin
+    sets = origin in (set, frozenset)
+    accepted = (set, frozenset, list, tuple) if sets else (list, tuple)
+
+    def check(value: Any) -> Any:
+        if not isinstance(value, accepted):
+            raise ValueError(f"expected {name}, got {_got(value)}")
+        if plain:
+            return build(value)
+        try:
+            items = [element_check(item) for item in value]
+        except (ValueError, Invalid):
+            problems = None
+            for index, item in enumerate(value):
+                try:
+                    element_check(item)
+                except (ValueError, Invalid) as error:
+                    problems = _collect(problems, index, error)
+            raise Invalid(problems or []) from None
+        return items if build is list else build(items)
+
+    kinds = {list: "list", tuple: "tuple", set: "set", frozenset: "frozenset"}
+    accepts_types = (set, frozenset) if sets else (list, tuple)
+    return TypeSpec(
+        name,
+        (kinds[origin], element.kind),
+        check,
+        lambda value: isinstance(value, accepts_types),
+        frozenset({"array"}),
+        documents=element.documents,
+        sized=True,
+    )
+
+
+def check_key(key: Any) -> str | None:
+    """What is wrong with a key of a stored document, or ``None`` (api.md section 3.3)."""
+    if not isinstance(key, str):
+        return f"keys must be str, got {_got(key)}"
+    if not key:
+        return "keys must not be empty"
+    if key[0] == "$":
+        return "keys must not start with '$' (MongoDB reads them as operators)"
+    if "." in key:
+        return "keys must not contain '.' (MongoDB reads them as paths)"
+    if "\0" in key:
+        return "keys must not contain NUL characters"
+    return None
+
+
+def _dict_spec(element: TypeSpec) -> TypeSpec:
+    name = f"dict[str, {element.name}]"
+    element_check = element.check
+
+    def check(value: Any) -> dict[str, Any]:
+        if not isinstance(value, Mapping):
+            raise ValueError(f"expected {name}, got {_got(value)}")
+        items: dict[str, Any] = {}
+        problems = None
+        for key, item in value.items():
+            problem = check_key(key)
+            if problem is not None:
+                problems = _collect(problems, Key(key) if isinstance(key, str) else Key(repr(key)), ValueError(problem))
+                continue
+            try:
+                items[str.__str__(key)] = element_check(item)
+            except (ValueError, Invalid) as error:
+                problems = _collect(problems, Key(key), error)
+        if problems:
+            raise Invalid(problems)
+        return items
+
+    return TypeSpec(
+        name,
+        ("dict", element.kind),
+        check,
+        lambda value: isinstance(value, Mapping),
+        frozenset({"object"}),
+        documents=element.documents,
+        sized=True,
+    )
+
+
+def _document_spec(cls: type) -> TypeSpec:
+    name = cls.__name__
+
+    def check(value: Any) -> Any:
+        if isinstance(value, cls):
+            return value
+        raise ValueError(f"expected {name}, got {_got(value)}")
+
+    plan = type.__getattribute__(cls, "__bsonic_plan__")
+    return TypeSpec(
+        name,
+        ("document", plan),
+        check,
+        lambda value: isinstance(value, cls),
+        frozenset({"object"}),
+        documents=(cls,),
+    )
+
+
+def _optional_spec(inner: TypeSpec) -> TypeSpec:
+    inner_check = inner.check
+
+    def check(value: Any) -> Any:
+        if value is None:
+            return None
+        return inner_check(value)
+
+    return TypeSpec(
+        f"{inner.name} | None",
+        ("optional", inner.kind),
+        check,
+        lambda value: value is None or inner.accepts(value),
+        inner.bson | {"null"},
+        nullable=True,
+        documents=inner.documents,
+        literal=inner.literal,
+        sized=inner.sized,
+    )
+
+
+def _union_spec(members: list[TypeSpec], where: str) -> TypeSpec:
+    name = " | ".join(member.name for member in members)
+    seen: dict[str, str] = {}
+    for member in members:
+        if member.bson == _ALL_BSON:
+            raise TypeError(
+                f"{where}: {name}: {member.name} takes any stored value, so a stored value cannot tell the members "
+                "apart; declare the field Any, or use codec="
+            )
+        for bson in member.bson:
+            if bson in seen:
+                raise TypeError(
+                    f"{where}: {name}: {seen[bson]} and {member.name} are both stored as BSON {bson}, so a stored "
+                    "value cannot tell them apart. Give documents a discriminator (field(discriminator=...)), or "
+                    "store one of them differently (codec=)"
+                )
+            seen[bson] = member.name
+
+    def check(value: Any) -> Any:
+        for member in members:
+            if member.accepts(value):
+                return member.check(value)
+        for member in members:
+            try:
+                return member.check(value)
+            except (ValueError, Invalid):
+                continue
+        raise ValueError(f"expected {name}, got {_got(value)}")
+
+    return TypeSpec(
+        name,
+        ("union", name, [member.kind for member in members]),
+        check,
+        lambda value: any(member.accepts(value) for member in members),
+        frozenset().union(*(member.bson for member in members)),
+        documents=tuple(cls for member in members for cls in member.documents),
+    )
+
+
+def _tagged_spec(classes: list[type], discriminator: str, where: str) -> TypeSpec:
+    name = " | ".join(cls.__name__ for cls in classes)
+    plans: dict[Any, DocumentPlan] = {}
+    stored_key: str | None = None
+    for cls in classes:
+        found = _discriminator_of(cls, discriminator, where)
+        if found is None:
+            raise TypeError(
+                f"{where}: {cls.__name__} has no field {discriminator!r} declared as a Literal of one value, which "
+                f'the discriminator needs (kind: Attr[Literal["{cls.__name__.lower()}"]] = '
+                f'field(default="{cls.__name__.lower()}"))'
+            )
+        key, value = found
+        if stored_key is not None and key != stored_key:
+            raise TypeError(f"{where}: the members of {name} store {discriminator!r} under different names")
+        stored_key = key
+        if value in plans:
+            raise TypeError(f"{where}: two members of {name} have the discriminator value {value!r}")
+        plans[value] = type.__getattribute__(cls, "__bsonic_plan__")
+    accepted = tuple(classes)
+
+    def check(value: Any) -> Any:
+        if isinstance(value, accepted):
+            return value
+        raise ValueError(f"expected {name}, got {_got(value)}")
+
+    return TypeSpec(
+        name,
+        ("tagged", name, stored_key, plans),
+        check,
+        lambda value: isinstance(value, accepted),
+        frozenset({"object"}),
+        documents=accepted,
+    )
+
+
+def _discriminator_of(cls: type, name: str, where: str) -> tuple[str, Any] | None:
+    """The stored name and the ``Literal`` value of the field ``name`` of the document class ``cls``."""
+    infos: dict[str, Declared] = type.__getattribute__(cls, "__bsonic_infos__")
+    declared = infos.get(name)
+    if declared is None:
+        return None
+    assert declared.owner is not None
+    annotation = _unwrap_attr(_own_hints(declared.owner, (name,))[name])
+    while isinstance(annotation, typing.TypeAliasType):
+        annotation = annotation.__value__
+    if typing.get_origin(annotation) is not Literal or len(typing.get_args(annotation)) != 1:
+        return None
+    (value,) = typing.get_args(annotation)
+    value = value.value if isinstance(value, enum.Enum) else value
+    if type(value) not in _TAG_TYPES:
+        raise TypeError(f"{where}: discriminator values must be str, int or bool")
+    return declared.info.stored_name or name, value
+
+
+def _codec_spec(codec: Codec[Any], where: str) -> TypeSpec:
+    for method in ("validate", "encode", "decode"):
+        if not callable(getattr(codec, method, None)):
+            raise TypeError(f"{where}: a codec needs validate(), encode() and decode() (see bsonic.Codec)")
+    describe = getattr(codec, "describe", None)
+    name = describe() if callable(describe) else type(codec).__name__
+
+    def check(value: Any) -> Any:
+        return codec.validate(value)
+
+    return TypeSpec(name, ("codec", name, "any", codec), check, lambda _: False, _ALL_BSON)
+
+
+def _unwrap_attr(annotation: Any) -> Any:
+    """``Attr[X]`` → ``X``."""
+    from bsonic.expressions import Attr
+
+    if typing.get_origin(annotation) is Attr:
+        return typing.get_args(annotation)[0]
+    return annotation
+
+
+def resolve_type(
+    annotation: Any, where: str, info: FieldInfo | None = None, *, discriminator: str | None = None
+) -> TypeSpec:
+    """The :class:`TypeSpec` of a field's annotation (the ``X`` of ``Attr[X]``).
+
+    A field's ``discriminator=`` applies to the union of documents in it, at any depth of lists,
+    sets, dicts and ``| None`` (``Attr[list[Card | Invoice]]``).
+
+    Raises:
+        TypeError: bsonic cannot store the type, or a union's members are stored alike.
+    """
+    codec = info.codec if info is not None else None
+    if info is not None and discriminator is None:
+        discriminator = info.discriminator
+    while True:
+        if isinstance(annotation, typing.TypeAliasType):
+            if annotation.__name__ == "JsonValue" and annotation.__module__ == "bsonic.types":
+                return ANY
+            annotation = annotation.__value__
+        elif typing.get_origin(annotation) is typing.Annotated:
+            annotation = typing.get_args(annotation)[0]
+        elif isinstance(annotation, typing.NewType):
+            annotation = annotation.__supertype__
+        else:
+            break
+    origin = typing.get_origin(annotation)
+    if origin is types.UnionType or origin is typing.Union:
+        members = list(typing.get_args(annotation))
+        nullable = type(None) in members
+        members = [member for member in members if member is not type(None)]
+        if codec is not None:
+            if len(members) != 1:
+                raise TypeError(f"{where}: a field with codec= is one type, or one type | None")
+            inner = _codec_spec(codec, where)
+        elif discriminator is not None:
+            classes = [_document_class(member, where) for member in members]
+            inner = _tagged_spec(classes, discriminator, where)
+        elif len(members) == 1:
+            inner = resolve_type(members[0], where, discriminator=discriminator)
+        else:
+            inner = _union_spec([resolve_type(member, where) for member in members], where)
+        return _optional_spec(inner) if nullable else inner
+    if codec is not None:
+        return _codec_spec(codec, where)
+    if discriminator is not None and origin not in (list, set, frozenset, tuple, dict):
+        raise TypeError(
+            f"{where}: discriminator= is for a union of documents (Attr[Card | Invoice], or in a list or dict)"
+        )
+    if annotation is Any or annotation is object:
+        return ANY
+    primitive = _PRIMITIVES.get(annotation)
+    if primitive is not None:
+        return primitive
+    if annotation is type(None) or annotation is None:
+        raise TypeError(f"{where}: a field cannot hold only None")
+    if origin is Literal:
+        return _literal_spec(typing.get_args(annotation), where)
+    if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
+        return _enum_spec(annotation, where)
+    if origin in (list, set, frozenset):
+        (element,) = typing.get_args(annotation) or (Any,)
+        spec = resolve_type(element, where, discriminator=discriminator)
+        if origin is not list:
+            _require_hashable(spec, where)
+        return _sequence_spec(origin, spec)
+    if origin is tuple:
+        arguments = typing.get_args(annotation)
+        if len(arguments) != 2 or arguments[1] is not Ellipsis:
+            raise TypeError(f"{where}: bsonic stores tuple[X, ...]; for fixed fields, declare a bsonic.Document")
+        return _sequence_spec(tuple, resolve_type(arguments[0], where, discriminator=discriminator))
+    if origin is dict or annotation is dict:
+        key, value = typing.get_args(annotation) or (str, Any)
+        if key is not str:
+            raise TypeError(f"{where}: dict keys must be str (MongoDB's keys are strings), got {key!r}")
+        return _dict_spec(resolve_type(value, where, discriminator=discriminator))
+    if annotation in (list, set, frozenset):
+        return _sequence_spec(annotation, ANY)
+    if _is_document_class(annotation):
+        return _document_spec(annotation)
+    raise TypeError(
+        f"{where}: bsonic does not store {getattr(annotation, '__name__', annotation)!r}; use a type of the BSON "
+        "types reference, a bsonic.Document, or field(codec=...)"
+    )
+
+
+def _is_document_class(value: Any) -> bool:
+    from bsonic.models import Document, Model
+
+    return isinstance(value, type) and issubclass(value, Document) and not issubclass(value, Model)
+
+
+def _document_class(annotation: Any, where: str) -> type:
+    if not _is_document_class(annotation):
+        raise TypeError(f"{where}: discriminator= is for a union of bsonic.Document classes, got {annotation!r}")
+    return annotation
+
+
+def _require_hashable(spec: TypeSpec, where: str) -> None:
+    kind = spec.kind[0] if isinstance(spec.kind, tuple) else spec.kind
+    if kind in ("list", "set", "dict", "document", "tagged", "any"):
+        raise TypeError(f"{where}: set elements must be hashable; {spec.name} is not")
+
+
+# ---- fields --------------------------------------------------------------------------------
+
+
+class Declared:
+    """A field as a class body declares it: its options and the class whose annotation gives its type."""
+
+    __slots__ = ("info", "owner")
+
+    def __init__(self, info: FieldInfo, owner: type | None) -> None:
+        self.info = info
+        self.owner = owner
+
+
+_IMMUTABLE_DEFAULTS: Final = (
+    type(None),
+    str,
+    int,
+    float,
+    bool,
+    bytes,
+    Decimal,
+    _dt.datetime,
+    _dt.date,
+    _dt.timedelta,
+    uuid.UUID,
+    ObjectId,
+    frozenset,
+)
+
+
+def _is_immutable(value: Any) -> bool:
+    if isinstance(value, enum.Enum) or type(value) in _IMMUTABLE_DEFAULTS:
+        return True
+    if type(value) is tuple:
+        return all(_is_immutable(item) for item in value)
+    return False
+
+
+#: How the constructor fills a field it gets no value for (:attr:`FieldSpec.step`).
+REQUIRED: Final = 0
+DEFAULT: Final = 1
+COPY: Final = 2
+FACTORY: Final = 3
+
+
+class FieldSpec:
+    """A resolved field of a model or an embedded document.
+
+    Attributes:
+        name: The Python name.
+        stored: The stored name (``"_id"`` for the id of a model).
+        type: How values are checked and stored.
+        check: Validates a value: the type, then the field's constraints and validators.
+        info: The options of the field's specifier.
+        role: ``"id"``, ``"created_at"``, ``"updated_at"``, ``"version"``, ``"ttl"`` or ``None``.
+        missing: What a stored document without the field reads as (for the Rust plan).
+        init: Whether the constructor takes the field.
+        step: What the constructor does without a value: ``(name, check, how, payload)``, with
+            ``how`` one of :data:`REQUIRED`, :data:`DEFAULT` (``payload`` is the checked
+            default, immutable), :data:`COPY` (a mutable default, copied) and :data:`FACTORY`.
+    """
+
+    __slots__ = ("check", "info", "init", "missing", "name", "role", "step", "stored", "type")
+
+    def __init__(
+        self,
+        name: str,
+        stored: str,
+        spec: TypeSpec,
+        check: Callable[[Any], Any],
+        info: FieldInfo,
+        role: Role | None,
+        missing: tuple[str] | tuple[str, Any],
+    ) -> None:
+        self.name = name
+        self.stored = stored
+        self.type = spec
+        self.check = check
+        self.info = info
+        self.role: Role | None = role
+        self.missing = missing
+        self.init = info.init
+        step: tuple[str, Callable[[Any], Any], int, Any]
+        if info.default_factory is not None:
+            step = (name, check, FACTORY, info.default_factory)
+        elif info.default is MISSING:
+            step = (name, check, REQUIRED, None)
+        elif _is_immutable(info.default):
+            step = (name, check, DEFAULT, info.default)
+        else:
+            step = (name, check, COPY, info.default)
+        self.step = step
+
+    def __repr__(self) -> str:
+        return f"FieldSpec({self.name}: {self.type.name})"
+
+
+def _constrained(spec: TypeSpec, info: FieldInfo, where: str) -> Callable[[Any], Any]:
+    """The field's check: its type's, then its constraints and validators (``None`` passes them)."""
+    checks: list[Callable[[Any], Any]] = []
+    if info.min_length is not None or info.max_length is not None:
+        if not spec.sized:
+            raise TypeError(f"{where}: min_length= and max_length= are for str, bytes, lists, sets and dicts")
+        least, most = info.min_length, info.max_length
+
+        def lengths(value: Any) -> Any:
+            length = len(value)
+            if least is not None and length < least:
+                raise ValueError(f"must have a length of at least {least}")
+            if most is not None and length > most:
+                raise ValueError(f"must have a length of at most {most}")
+            return value
+
+        checks.append(lengths)
+    if info.pattern is not None:
+        if spec.name not in ("str", "str | None"):
+            raise TypeError(f"{where}: pattern= is for str fields")
+        try:
+            compiled = re.compile(info.pattern)
+        except re.error as error:
+            raise TypeError(f"{where}: pattern= is not a valid regular expression: {error}") from None
+
+        def matches(value: str) -> str:
+            if compiled.fullmatch(value) is None:
+                raise ValueError(f"must match the pattern {info.pattern!r}")
+            return value
+
+        checks.append(matches)
+    inner_check = spec.check
+    bounds = [(bound, operator) for operator, bound in _bounds(info) if bound is not None]
+    if bounds:
+        checked_bounds = []
+        for bound, operator in bounds:
+            try:
+                checked_bounds.append((inner_check(bound) if spec.kind != "any" else bound, operator))
+            except (ValueError, Invalid):
+                raise TypeError(f"{where}: the bound {operator} {bound!r} is not a {spec.name}") from None
+
+        for bound, operator in checked_bounds:
+            checks.append(_bound_check(operator, bound))
+    checks.extend(info.validators)
+    if not checks:
+        return spec.check
+    base = spec.check
+    if len(checks) == 1:
+        only = checks[0]
+
+        def check_one(value: Any) -> Any:
+            value = base(value)
+            if value is None:
+                return None
+            return only(value)
+
+        return check_one
+
+    def check(value: Any) -> Any:
+        value = base(value)
+        if value is None:
+            return None
+        for step in checks:
+            value = step(value)
+        return value
+
+    return check
+
+
+def _bound_check(operator: str, bound: Any) -> Callable[[Any], Any]:
+    """A check that values are ``operator`` ``bound``."""
+    message = f"must be {operator} {bound!r}"
+    if operator == ">=":
+
+        def at_least(value: Any) -> Any:
+            if not value >= bound:
+                raise ValueError(message)
+            return value
+
+        return at_least
+    if operator == ">":
+
+        def above(value: Any) -> Any:
+            if not value > bound:
+                raise ValueError(message)
+            return value
+
+        return above
+    if operator == "<=":
+
+        def at_most(value: Any) -> Any:
+            if not value <= bound:
+                raise ValueError(message)
+            return value
+
+        return at_most
+
+    def below(value: Any) -> Any:
+        if not value < bound:
+            raise ValueError(message)
+        return value
+
+    return below
+
+
+def _bounds(info: FieldInfo) -> list[tuple[str, Any]]:
+    return [(">=", info.ge), (">", info.gt), ("<=", info.le), ("<", info.lt)]
+
+
+# ---- schemas -------------------------------------------------------------------------------
+
+
+class Schema:
+    """The resolved fields and options of a model or embedded document class.
+
+    Attributes:
+        cls: The class.
+        fields: The fields by Python name, in declaration order (a model's id first).
+        by_stored: The fields by stored name.
+        init_fields: The fields the constructor takes.
+        init_steps: Their :attr:`FieldSpec.step`.
+        abstract: The class is abstract (no instances).
+        auto: The fields bsonic sets on writes, by role (``"created_at"``, ``"updated_at"``,
+            ``"version"``).
+        plan: The plan Rust decodes and encodes the class's documents with.
+        validators: The model validators (``@bsonic.validator`` methods), in definition order.
+        upgrades: The ``@bsonic.upgrade`` classmethods, in definition order.
+        hooks: Lifecycle hooks by kind (``"before_save"``, ...).
+    """
+
+    __slots__ = (
+        "abstract",
+        "auto",
+        "by_stored",
+        "cls",
+        "fields",
+        "hooks",
+        "init_fields",
+        "init_steps",
+        "plan",
+        "upgrades",
+        "validators",
+    )
+
+    def __init__(
+        self,
+        cls: type,
+        fields: list[FieldSpec],
+        plan: DocumentPlan,
+        validators: list[Callable[[Any], Any]],
+        upgrades: list[Callable[[dict[str, Any]], dict[str, Any]]],
+        hooks: dict[str, list[Callable[..., Any]]],
+    ) -> None:
+        self.cls = cls
+        self.fields = {spec.name: spec for spec in fields}
+        self.by_stored = {spec.stored: spec for spec in fields}
+        self.init_fields = tuple(spec for spec in fields if spec.init)
+        self.init_steps = tuple(spec.step for spec in self.init_fields)
+        self.abstract: bool = type.__getattribute__(cls, "__bsonic_options__").abstract
+        self.auto = {spec.role: spec for spec in fields if spec.role in ("created_at", "updated_at", "version")}
+        self.plan = plan
+        self.validators = tuple(validators)
+        self.upgrades = tuple(upgrades)
+        self.hooks = hooks
+
+    def __repr__(self) -> str:
+        return f"<Schema of {self.cls.__name__}: {', '.join(self.fields)}>"
+
+
+#: Classes whose schema is being built (a document that holds itself, directly or not).
+_BUILDING: set[type] = set()
+#: Held while schemas are built (by one thread at a time: a plan is defined once), re-entered for
+#: the schemas of the documents a schema embeds.
+_BUILD_LOCK: Final = threading.RLock()
+
+
+def schema_of(cls: type) -> Schema:
+    """The schema of a model or embedded document class, built on first use.
+
+    Raises:
+        TypeError: The class is not a model, or its fields break bsonic's rules.
+        NameError: An annotation names a class that does not exist (yet).
+    """
+    schema = type.__getattribute__(cls, "__dict__").get("__bsonic_schema__")
+    if schema is not None:
+        return schema
+    if not isinstance(type.__getattribute__(cls, "__dict__").get("__bsonic_infos__"), dict):
+        raise TypeError(f"{cls.__name__} is not a bsonic model or document")
+    with _BUILD_LOCK:
+        schema = type.__getattribute__(cls, "__dict__").get("__bsonic_schema__")
+        if schema is not None:  # another thread built it meanwhile
+            return schema
+        return _build(cls)
+
+
+def _own_hints(cls: type, names: Iterable[str]) -> dict[str, Any]:
+    """The evaluated annotations of the fields ``names`` that ``cls`` itself declares."""
+    namespace = type.__getattribute__(cls, "__dict__")
+    globalns: dict[str, Any] | None = namespace.get("__bsonic_globalns__")
+    if globalns is None:
+        module = sys.modules.get(cls.__module__)
+        globalns = dict(vars(module)) if module is not None else {}
+    localns: dict[str, Any] = dict(namespace.get("__bsonic_localns__") or {})
+    localns.setdefault(cls.__name__, cls)
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        try:
+            raw = annotationlib.get_annotations(cls, format=annotationlib.Format.VALUE)
+        except NameError:
+            raw = annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF)
+    else:
+        raw = namespace.get("__annotations__", {})
+    carrier = _Annotations()
+    carrier.__annotations__ = {name: raw[name] for name in names}
+    return typing.get_type_hints(carrier, globalns=globalns, localns=localns, include_extras=True)
+
+
+class _Annotations:
+    """Holds annotations for :func:`typing.get_type_hints` to evaluate."""
+
+    __annotations__: dict[str, Any]
+
+
+def _build(cls: type) -> Schema:
+    from bsonic import models
+
+    if cls in _BUILDING:
+        raise TypeError(f"{cls.__name__}: its schema is used while it is being built")
+    _BUILDING.add(cls)
+    try:
+        return _build_fields(cls, models)
+    finally:
+        _BUILDING.discard(cls)
+
+
+def _build_fields(cls: type, models: Any) -> Schema:
+    infos: dict[str, Declared] = type.__getattribute__(cls, "__bsonic_infos__")
+    options: models.ModelOptions = type.__getattribute__(cls, "__bsonic_options__")
+    is_model = options.is_model
+    name = cls.__name__
+    hints: dict[str, Any] = {}
+    by_owner: dict[type, list[str]] = {}
+    for attr, declared in infos.items():
+        assert declared.owner is not None
+        by_owner.setdefault(declared.owner, []).append(attr)
+    for owner, names in by_owner.items():
+        try:
+            hints.update(_own_hints(owner, names))
+        except NameError as error:
+            raise NameError(
+                f"{owner.__name__}: an annotation names {error.name!r}, which is not defined where the class is; "
+                "define it in the class's module (a class defined later is found when the model is first used)",
+                name=error.name,
+            ) from None
+    specs: list[FieldSpec] = []
+    stored_names: dict[str, str] = {}
+    nested: list[type] = []
+    for attr, declared in infos.items():
+        info = declared.info
+        where = f"{name}.{attr}"
+        role = info.role
+        if is_model and attr == "id":
+            role = "id"
+        elif role == "id":
+            raise TypeError(f"{where}: id_field() declares the field id; name it id")
+        annotation = _unwrap_attr(hints[attr])
+        spec = resolve_type(annotation, where, info)
+        stored = "_id" if role == "id" else (info.stored_name or attr)
+        problem = check_key(stored)
+        if problem is not None:
+            raise TypeError(f"{where}: the stored name {stored!r} is refused: {problem}")
+        if stored == "_id" and role != "id" and is_model:
+            raise TypeError(f"{where}: only the id is stored as _id")
+        for key in (stored, *info.read_names):
+            problem = check_key(key)
+            if problem is not None:
+                raise TypeError(f"{where}: the stored name {key!r} is refused: {problem}")
+            if key in stored_names:
+                raise TypeError(f"{where}: {key!r} is also the stored name of {stored_names[key]}")
+            stored_names[key] = attr
+        if role == "id":
+            if spec.nullable or spec.kind[0] in ("list", "tuple", "set", "frozenset") or spec.kind == "any":
+                raise TypeError(f"{where}: the id cannot be None, Any or an array (MongoDB refuses arrays as _id)")
+            if info.read_names:
+                raise TypeError(f"{where}: the id cannot have read_names")
+        if role in ("created_at", "updated_at") and spec.name not in ("datetime", "datetime | None"):
+            raise TypeError(f"{where}: bsonic.{role}() declares a datetime field (Attr[datetime])")
+        if role == "version" and spec.name not in ("str", "str | None"):
+            raise TypeError(f"{where}: bsonic.version() declares a str field (Attr[str])")
+        if role == "ttl" and spec.name not in ("datetime", "datetime | None"):
+            raise TypeError(
+                f"{where}: bsonic.ttl() declares a datetime field (Attr[datetime] or Attr[datetime | None])"
+            )
+        check = _constrained(spec, info, where)
+        missing: tuple[str] | tuple[str, Any]
+        if role in ("created_at", "updated_at", "version"):
+            missing = ("value", None) if spec.nullable else ("empty",)
+        elif role == "id":
+            missing = ("required",)
+        elif info.default is not MISSING:
+            try:
+                default = check(info.default)
+            except (ValueError, Invalid) as error:
+                detail = "; ".join(str(problem) for problem in field_errors(attr, error, None))
+                raise TypeError(f"{where}: the default is invalid: {detail}") from None
+            info.default = default
+            missing = (
+                ("value", default) if _is_immutable(default) else ("factory", functools.partial(copy.deepcopy, default))
+            )
+        elif info.default_factory is not None:
+            missing = ("factory", info.default_factory)
+        elif spec.nullable:
+            missing = ("value", None)
+        else:
+            missing = ("required",)
+        specs.append(FieldSpec(attr, stored, spec, check, info, role, missing))
+        nested.extend(spec.documents)
+    if is_model and (not specs or specs[0].role != "id"):
+        raise TypeError(f"{name}: a model's first field is its id")
+    entity_key = options.type_attribute or "_type"
+    if is_model and entity_key in stored_names:
+        raise TypeError(
+            f"{name}: the type attribute {entity_key!r} is also the stored name of {stored_names[entity_key]}"
+        )
+    plan: DocumentPlan = type.__getattribute__(cls, "__bsonic_plan__")
+    if not plan.defined:
+        plan.define(
+            [(spec.name, spec.stored, spec.type.kind, spec.missing, spec.info.read_names) for spec in specs],
+            undeclared=options.undeclared,
+            extra_slot="_bsonic_extra",
+            raw_slot="_bsonic_raw" if is_model else None,
+            entities=(entity_key, {}, not options.abstract) if is_model else None,
+            entity=(entity_key, options.entity) if is_model and options.entity is not None else None,
+        )
+    validators, upgrades, hooks = models.collect_methods(cls)
+    schema = Schema(cls, specs, plan, validators, upgrades, hooks)
+    type.__setattr__(cls, "__bsonic_schema__", schema)
+    for document in nested:
+        if document not in _BUILDING:
+            schema_of(document)
+    if is_model and options.entity is not None:
+        for klass in cls.__mro__:
+            klass_options = type.__getattribute__(klass, "__dict__").get("__bsonic_options__")
+            if klass_options is None or not klass_options.is_model or klass_options.collection is None:
+                continue
+            ancestor = schema_of(klass) if klass is not cls else schema
+            ancestor.plan.register_entity(options.entity, plan)
+    return schema

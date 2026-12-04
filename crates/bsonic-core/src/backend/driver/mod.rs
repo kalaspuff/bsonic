@@ -6,17 +6,19 @@
 //! (`RawBatchCursor`, `SessionRawBatchCursor`). Filters, updates and pipelines go through the
 //! driver's `Document`. Sessions are the driver's `ClientSession`s.
 
+mod change_stream;
 mod errors;
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use async_trait::async_trait;
 use bson::{Document, RawArray, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf, cstr};
 use futures_util::StreamExt;
 use mongodb::event::EventHandler;
 use mongodb::event::cmap::{CmapEvent, ConnectionCheckoutFailedReason};
-use mongodb::event::sdam::SdamEvent;
+use mongodb::event::sdam::{SdamEvent, TopologyDescription, TopologyType};
 use mongodb::options::{
     Acknowledgment as DriverAcknowledgment, AggregateOptions, ClientOptions, Collation, Compressor, CountOptions,
     DeleteOptions, FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions, ReadConcern, ReadPreference,
@@ -25,11 +27,12 @@ use mongodb::options::{
 };
 use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor, SessionRawBatchCursor};
 use mongodb::{ClientSession, Collection, IndexModel};
+use mongodb::{ServerInfo, ServerType};
 
 use super::{
-    AggregateRequest, Backend, Batch, BatchSource, CountRequest, CursorPage, CursorPort, DeleteRequest, FindRequest,
-    Hint, IndexSpec, Namespace, QueryOptions, ReplaceRequest, ServerVersion, SessionOptions, SessionPort,
-    TransactionOptions, Update, UpdateOutput, UpdateRequest,
+    AggregateRequest, Backend, Batch, BatchSource, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
+    DeleteRequest, FindRequest, Hint, IndexSpec, Namespace, QueryOptions, ReplaceRequest, ServerVersion,
+    SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget,
 };
 use crate::config::{Acknowledgment, ClientConfig, WriteConcernConfig, duration};
 use crate::error::{Error, ErrorKind, Result};
@@ -43,10 +46,55 @@ const NAMESPACE_NOT_FOUND: i32 = 26;
 /// configuration says.
 pub const DEFAULT_MAX_POOL_SIZE: u32 = 100;
 
+/// What kind of deployment the driver found, as its server monitoring last described it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Deployment {
+    /// Not known yet: no server has answered.
+    Unknown = 0,
+    /// A standalone server: no transactions, no snapshot reads and no change streams.
+    Standalone = 1,
+    /// A replica set, a sharded cluster or a load balancer in front of one.
+    Cluster = 2,
+}
+
+/// The [`Deployment`], updated by the driver's server monitoring.
+#[derive(Debug, Default)]
+struct DeploymentState(AtomicU8);
+
+impl DeploymentState {
+    fn get(&self) -> Deployment {
+        match self.0.load(Ordering::Acquire) {
+            1 => Deployment::Standalone,
+            2 => Deployment::Cluster,
+            _ => Deployment::Unknown,
+        }
+    }
+
+    fn update(&self, description: &TopologyDescription) {
+        let deployment = match description.topology_type() {
+            TopologyType::Single => {
+                let types: Vec<ServerType> = description.servers().values().map(ServerInfo::server_type).collect();
+                if types.contains(&ServerType::Standalone) {
+                    Deployment::Standalone
+                } else if types.iter().any(|kind| !matches!(kind, ServerType::Unknown)) {
+                    Deployment::Cluster
+                } else {
+                    Deployment::Unknown
+                }
+            }
+            TopologyType::Unknown => Deployment::Unknown,
+            _ => Deployment::Cluster,
+        };
+        self.0.store(deployment as u8, Ordering::Release);
+    }
+}
+
 /// A deployment reached through the official driver.
 #[derive(Debug)]
 pub struct DriverBackend {
     client: mongodb::Client,
+    deployment: Arc<DeploymentState>,
 }
 
 impl DriverBackend {
@@ -57,10 +105,11 @@ impl DriverBackend {
     /// Must run on the Tokio runtime that runs the operations (the driver starts its monitors
     /// on it).
     pub async fn connect(config: &ClientConfig, events: Arc<EventBus>) -> Result<Self> {
-        let options = client_options(config, events).await?;
+        let deployment = Arc::new(DeploymentState::default());
+        let options = client_options(config, events, Arc::clone(&deployment)).await?;
         let client =
             mongodb::Client::with_options(options).map_err(|error| errors::configuration(error, &config.uri))?;
-        Ok(Self { client })
+        Ok(Self { client, deployment })
     }
 
     fn collection(&self, namespace: &Namespace) -> Collection<RawDocumentBuf> {
@@ -68,7 +117,11 @@ impl DriverBackend {
     }
 }
 
-async fn client_options(config: &ClientConfig, events: Arc<EventBus>) -> Result<ClientOptions> {
+async fn client_options(
+    config: &ClientConfig,
+    events: Arc<EventBus>,
+    deployment: Arc<DeploymentState>,
+) -> Result<ClientOptions> {
     let mut options =
         ClientOptions::parse(&config.uri).await.map_err(|error| errors::configuration(error, &config.uri))?;
     if let Some(name) = &config.app_name {
@@ -151,7 +204,7 @@ async fn client_options(config: &ClientConfig, events: Arc<EventBus>) -> Result<
     }
     let pool_events = events.clone();
     options.cmap_event_handler = Some(EventHandler::callback(move |event| pool_event(&pool_events, event)));
-    options.sdam_event_handler = Some(EventHandler::callback(move |event| server_event(&events, event)));
+    options.sdam_event_handler = Some(EventHandler::callback(move |event| server_event(&events, &deployment, event)));
     Ok(options)
 }
 
@@ -200,6 +253,9 @@ fn transaction_options(options: &TransactionOptions) -> Result<DriverTransaction
         driver.write_concern = Some(concern);
     }
     driver.max_commit_time = options.max_commit_time;
+    // MongoDB reads in a transaction from the primary only, and the driver would otherwise give
+    // the transaction the client's read preference.
+    driver.selection_criteria = Some(SelectionCriteria::ReadPreference(ReadPreference::Primary));
     Ok(driver)
 }
 
@@ -208,6 +264,7 @@ fn transaction_options(options: &TransactionOptions) -> Result<DriverTransaction
 struct DriverSession {
     session: ClientSession,
     in_transaction: bool,
+    deployment: Arc<DeploymentState>,
 }
 
 #[async_trait]
@@ -217,16 +274,28 @@ impl SessionPort for DriverSession {
     }
 
     async fn start_transaction(&mut self, options: TransactionOptions) -> Result<()> {
+        if self.deployment.get() == Deployment::Standalone {
+            return Err(Error::standalone("transactions"));
+        }
         let options = transaction_options(&options)?;
+        // The driver waits for a server when it has none yet, so the deployment is usually known
+        // after this; when its monitoring has not said so yet, the server refuses the
+        // transaction's first operation instead (code 20, which `classify` recognizes).
         self.session.start_transaction().with_options(options).await.map_err(classify)?;
+        if self.deployment.get() == Deployment::Standalone {
+            // Nothing was sent: the abort only resets the driver's session.
+            let _ = self.session.abort_transaction().await;
+            return Err(Error::standalone("transactions"));
+        }
         self.in_transaction = true;
         Ok(())
     }
 
     async fn commit_transaction(&mut self) -> Result<()> {
-        self.session.commit_transaction().await.map_err(classify)?;
+        // Once sent, the transaction is committed as far as the driver is concerned, whatever
+        // the answer: it can be committed again, not aborted.
         self.in_transaction = false;
-        Ok(())
+        self.session.commit_transaction().await.map_err(classify)
     }
 
     async fn abort_transaction(&mut self) -> Result<()> {
@@ -285,8 +354,9 @@ fn pool_event(events: &EventBus, event: CmapEvent) {
     }
 }
 
-fn server_event(events: &EventBus, event: SdamEvent) {
+fn server_event(events: &EventBus, deployment: &DeploymentState, event: SdamEvent) {
     match event {
+        SdamEvent::TopologyDescriptionChanged(changed) => deployment.update(&changed.new_description),
         SdamEvent::ServerDescriptionChanged(changed) => {
             let previous = changed.previous_description.server_type();
             let new = changed.new_description.server_type();
@@ -516,8 +586,12 @@ impl Backend for DriverBackend {
         driver.causal_consistency = options.causal_consistency;
         driver.default_transaction_options =
             options.default_transaction.as_ref().map(transaction_options).transpose()?;
+        driver.snapshot = options.snapshot;
+        if options.snapshot == Some(true) && self.deployment.get() == Deployment::Standalone {
+            return Err(Error::standalone_snapshot());
+        }
         let session = self.client.start_session().with_options(driver).await.map_err(classify)?;
-        Ok(Box::new(DriverSession { session, in_transaction: false }))
+        Ok(Box::new(DriverSession { session, in_transaction: false, deployment: Arc::clone(&self.deployment) }))
     }
 
     async fn command(
@@ -750,6 +824,11 @@ impl Backend for DriverBackend {
 
     async fn drop_collection(&self, namespace: &Namespace) -> Result<()> {
         self.collection(namespace).drop().await.map_err(classify)
+    }
+
+    async fn watch(&self, target: WatchTarget, request: WatchRequest) -> Result<Box<dyn ChangeStreamPort>> {
+        let stream = change_stream::DriverChangeStream::open(self.client.clone(), &self.deployment, target, request);
+        Ok(Box::new(stream.await?))
     }
 
     async fn shutdown(&self) {

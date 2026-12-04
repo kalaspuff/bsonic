@@ -38,6 +38,26 @@ pub const RETRYABLE_CODES: [i32; 13] = [6, 7, 89, 91, 134, 189, 262, 9001, 10107
 /// Error labels that mark an error as retryable.
 pub const RETRYABLE_LABELS: [&str; 3] = ["RetryableWriteError", "RetryableError", "TransientTransactionError"];
 
+/// The label of errors after which a transaction can be run again from its start: MongoDB aborted
+/// it (a write conflict, a failover), and none of its writes were applied.
+pub const TRANSIENT_TRANSACTION_ERROR: &str = "TransientTransactionError";
+
+/// The label of commit errors that leave the outcome open: the commit may have been applied, and
+/// committing again is safe (it applies the transaction at most once).
+pub const UNKNOWN_TRANSACTION_COMMIT_RESULT: &str = "UnknownTransactionCommitResult";
+
+/// The server's code for an operation it does not allow (`IllegalOperation`): transactions on a
+/// standalone server, among others.
+pub const ILLEGAL_OPERATION: i32 = 20;
+
+/// The server's code for an operation that needs a replica set member (`NotAReplicaSet`): a
+/// standalone server's answer to a snapshot read.
+pub const NOT_A_REPLICA_SET: i32 = 123;
+
+/// A standalone server's answer to `$changeStream` ("The $changeStream stage is only supported on
+/// replica sets").
+pub const CHANGE_STREAMS_NEED_A_REPLICA_SET: i32 = 40573;
+
 /// What went wrong, in the small typed set the Python layer maps to exception classes.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -91,6 +111,9 @@ pub enum ErrorKind {
     Authentication,
     /// The client is closed, or the interpreter is exiting.
     Shutdown,
+    /// The deployment cannot do what was asked: transactions, snapshot reads or change streams on a standalone
+    /// server, which only replica sets and sharded clusters support.
+    UnsupportedTopology,
     /// Anything else (an incompatible server, an internal error of the driver).
     Other,
 }
@@ -112,6 +135,7 @@ impl ErrorKind {
             Self::Timeout => "timeout",
             Self::Authentication => "authentication",
             Self::Shutdown => "shutdown",
+            Self::UnsupportedTopology => "unsupported_topology",
             Self::Other => "other",
         }
     }
@@ -187,6 +211,37 @@ impl Error {
     /// The client is closed.
     pub fn shutdown() -> Self {
         Self::new(ErrorKind::Shutdown, "this bsonic client is closed; create a new Client")
+    }
+
+    /// `feature` (`"transactions"`, `"snapshot reads"`) on a standalone server, which has none:
+    /// MongoDB's `IllegalOperation` (code 20), with what to do instead.
+    pub fn standalone(feature: &str) -> Self {
+        Self::new(
+            ErrorKind::UnsupportedTopology,
+            format!(
+                "{feature} need a replica set or a sharded cluster, and this client is connected to a standalone \
+                 server; for development, run a single-node replica set (mongod --replSet rs0, then rs.initiate())"
+            ),
+        )
+        .with_code(ILLEGAL_OPERATION, Some("IllegalOperation".to_owned()))
+    }
+
+    /// Snapshot reads refused because the client is connected to a standalone server, with the
+    /// code a standalone server answers them with (123, `NotAReplicaSet`).
+    pub fn standalone_snapshot() -> Self {
+        Self::standalone("snapshot reads").with_code(NOT_A_REPLICA_SET, Some("NotAReplicaSet".to_owned()))
+    }
+
+    /// Change streams refused because the client is connected to a standalone server, with the
+    /// code a standalone server answers them with (40573).
+    pub fn standalone_change_streams() -> Self {
+        Self::standalone("change streams")
+            .with_code(CHANGE_STREAMS_NEED_A_REPLICA_SET, Some("Location40573".to_owned()))
+    }
+
+    /// `feature` is not something `backend` (a [`Backend`](crate::backend::Backend)'s name) can do.
+    pub fn unsupported_by_backend(feature: &str, backend: &str) -> Self {
+        Self::config(format!("{feature} are not supported by the {backend} backend"))
     }
 
     /// An error a server returned with `code` (or a backend that acts as one), of the kind the
@@ -282,6 +337,7 @@ impl Error {
             | ErrorKind::InvalidResponse
             | ErrorKind::Authentication
             | ErrorKind::Shutdown
+            | ErrorKind::UnsupportedTopology
             | ErrorKind::DuplicateKey { .. } => false,
             ErrorKind::BulkWrite { write_errors, write_concern_error, .. } => {
                 self.has_retryable_label()
@@ -305,7 +361,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(operation) = self.operation
-            && !matches!(self.kind, ErrorKind::Configuration | ErrorKind::Shutdown)
+            && !matches!(self.kind, ErrorKind::Configuration | ErrorKind::Shutdown | ErrorKind::UnsupportedTopology)
         {
             write!(f, "{operation}: ")?;
         }

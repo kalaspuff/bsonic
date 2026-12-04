@@ -10,6 +10,7 @@ pub mod accumulator;
 pub mod collation;
 pub mod compare;
 pub mod decimal;
+pub mod depth;
 pub mod display;
 pub mod document;
 pub mod error;

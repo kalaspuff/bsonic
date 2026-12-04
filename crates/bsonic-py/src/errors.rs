@@ -3,6 +3,7 @@
 //! ```text
 //! BsonicError                     .retryable .message .operation .code .code_name .labels .details
 //! ├── ConfigurationError          invalid client configuration or connection string
+//! │   └── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
 //! ├── ValidationError             an invalid request, refused before it is sent
 //! │   └── InvalidDocumentError    a value that cannot be stored as BSON
 //! ├── ServerError                 MongoDB refused the operation
@@ -10,10 +11,12 @@
 //! │   ├── WriteError              .index: a write was refused
 //! │   │   ├── DuplicateKeyError   .index_name .key_pattern .key_value
 //! │   │   └── BulkWriteError      .write_errors .write_concern_error .inserted (insert_many)
-//! │   └── WriteConcernError       applied, but not acknowledged as the write concern asks
+//! │   ├── WriteConcernError       applied, but not acknowledged as the write concern asks
+//! │   └── TransactionConflictError a transaction aborted by MongoDB on every attempt (retryable)
 //! ├── NetworkError                the connection failed (retryable)
 //! │   └── ServerSelectionError    no suitable server within server_selection_timeout
 //! ├── OperationTimeoutError       the server's time limit or the client's timeout
+//! ├── WriteOutcomeUnknownError    a write (a commit) whose outcome is unknown; not retryable
 //! ├── AuthenticationError         the server refused the credentials
 //! ├── InvalidResponseError        a reply bsonic cannot read
 //! └── ShutdownError               the client is closed or the interpreter is exiting
@@ -33,6 +36,12 @@ use crate::codec::decode_document;
 
 create_exception!(bsonic.errors, BsonicError, PyException, "Base class of all bsonic errors.");
 create_exception!(bsonic.errors, ConfigurationError, BsonicError, "Invalid client configuration or connection string.");
+create_exception!(
+    bsonic.errors,
+    UnsupportedTopologyError,
+    ConfigurationError,
+    "The deployment cannot do what was asked: transactions, snapshot reads and change streams need a replica set or a sharded cluster."
+);
 create_exception!(bsonic.errors, ValidationError, BsonicError, "An invalid request, refused before it is sent.");
 create_exception!(
     bsonic.errors,
@@ -61,6 +70,12 @@ create_exception!(
     ServerError,
     "The write was applied, but not acknowledged by as many members as the write concern asks for (or not in time)."
 );
+create_exception!(
+    bsonic.errors,
+    TransactionConflictError,
+    ServerError,
+    "MongoDB aborted a transaction on every attempt until its retries ran out (a write conflict, a failover): nothing was applied."
+);
 create_exception!(bsonic.errors, NetworkError, BsonicError, "The connection to the server failed.");
 create_exception!(
     bsonic.errors,
@@ -73,6 +88,12 @@ create_exception!(
     OperationTimeoutError,
     BsonicError,
     "The operation ran out of time (the server's time limit or the client's timeout); a write may have been applied."
+);
+create_exception!(
+    bsonic.errors,
+    WriteOutcomeUnknownError,
+    BsonicError,
+    "A write whose outcome is unknown (a transaction's commit that got no answer in time): it may have been applied, so it is not retried."
 );
 create_exception!(bsonic.errors, AuthenticationError, BsonicError, "The server refused the credentials.");
 create_exception!(bsonic.errors, InvalidResponseError, BsonicError, "A reply from the server that bsonic cannot read.");
@@ -93,6 +114,7 @@ fn class(kind: &ErrorKind) -> fn(String) -> PyErr {
         ErrorKind::Timeout => OperationTimeoutError::new_err,
         ErrorKind::Authentication => AuthenticationError::new_err,
         ErrorKind::Shutdown => ShutdownError::new_err,
+        ErrorKind::UnsupportedTopology => UnsupportedTopologyError::new_err,
         _ => BsonicError::new_err,
     }
 }
@@ -149,6 +171,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let classes = [
         ("BsonicError", py.get_type::<BsonicError>()),
         ("ConfigurationError", py.get_type::<ConfigurationError>()),
+        ("UnsupportedTopologyError", py.get_type::<UnsupportedTopologyError>()),
         ("ValidationError", py.get_type::<ValidationError>()),
         ("InvalidDocumentError", py.get_type::<InvalidDocumentError>()),
         ("ServerError", py.get_type::<ServerError>()),
@@ -157,9 +180,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("DuplicateKeyError", py.get_type::<DuplicateKeyError>()),
         ("BulkWriteError", py.get_type::<BulkWriteError>()),
         ("WriteConcernError", py.get_type::<WriteConcernError>()),
+        ("TransactionConflictError", py.get_type::<TransactionConflictError>()),
         ("NetworkError", py.get_type::<NetworkError>()),
         ("ServerSelectionError", py.get_type::<ServerSelectionError>()),
         ("OperationTimeoutError", py.get_type::<OperationTimeoutError>()),
+        ("WriteOutcomeUnknownError", py.get_type::<WriteOutcomeUnknownError>()),
         ("AuthenticationError", py.get_type::<AuthenticationError>()),
         ("InvalidResponseError", py.get_type::<InvalidResponseError>()),
         ("ShutdownError", py.get_type::<ShutdownError>()),
@@ -185,5 +210,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     bulk.setattr("inserted", PyTuple::empty(py))?;
     py.get_type::<NetworkError>().setattr("retryable", true)?;
     py.get_type::<OperationTimeoutError>().setattr("retryable", true)?;
+    py.get_type::<TransactionConflictError>().setattr("retryable", true)?;
     Ok(())
 }

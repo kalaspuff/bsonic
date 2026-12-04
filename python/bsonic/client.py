@@ -11,14 +11,25 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload, override
 from bsonic import _core
 from bsonic._core import CoreClient
 from bsonic._utils import LoopLocal, count, seconds
+from bsonic.change_stream import (
+    ChangeStream,
+    RawBatchChangeStream,
+    change_stream,
+    raw_batch_change_stream,
+    watch_arguments,
+)
 from bsonic.database import Database
 from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
 from bsonic.results import MetricsSnapshot, ServerVersion
+from bsonic.session import DEFAULT_TRANSACTION_TIMEOUT, Session, TransactionReadConcern
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from datetime import timedelta
     from types import TracebackType
+
+    from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
+    from bsonic.types import Timestamp
 
 __all__ = ["DEFAULT_URI", "Client", "Compressor", "ReadConcern", "ReadPreference", "WriteConcern"]
 
@@ -111,7 +122,8 @@ class Client:
             primary during a failover (default 30 s).
         timeout: Time limit of each operation, waiting for a server included (default: none).
             An operation that runs out raises :class:`~bsonic.errors.OperationTimeoutError`;
-            a write may still have been applied.
+            a write may still have been applied. A change stream's read has it beyond the
+            server's wait for changes (``max_await_time``).
         max_pool_size: Connections per server, at most (default 100).
         min_pool_size: Connections per server kept open (default 0).
         max_idle_time: How long a connection may stay idle in the pool (default: no limit).
@@ -415,6 +427,192 @@ class Client:
         core = self._core_client or await self._core()
         major, minor, patch = await self._run(core.server_version())
         return ServerVersion(major, minor, patch)
+
+    # ---- sessions and transactions -------------------------------------------------------
+
+    def start_session(self, *, causal_consistency: bool | None = None, snapshot: bool = False) -> Session:
+        """A session: operations given it (``session=``) see each other's writes, in order.
+
+        Nothing is sent until its first operation. Use it as ``async with``, which ends it (and
+        aborts a transaction still in progress); see :class:`~bsonic.Session`::
+
+            async with client.start_session() as session:
+                await users.insert_one({"email": "ada@example.com"}, session=session)
+                assert await users.find_one({"email": "ada@example.com"}, session=session)
+
+        Args:
+            causal_consistency: Whether a read sees the session's earlier writes and reads, in
+                order, whichever member serves it (default ``True``, as in MongoDB's drivers;
+                ``False`` for a snapshot session). On a standalone server every read does.
+            snapshot: A snapshot session: every read sees the data as of one point in time (the
+                time of its first read, majority-committed). It reads only: no writes, no
+                transactions. Needs a replica set or a sharded cluster.
+
+        Raises:
+            ValueError: ``snapshot`` with ``causal_consistency=True``.
+        """
+        if causal_consistency is not None and not isinstance(causal_consistency, bool):
+            raise TypeError(f"causal_consistency must be a bool, got {type(causal_consistency).__name__}")
+        if not isinstance(snapshot, bool):
+            raise TypeError(f"snapshot must be a bool, got {type(snapshot).__name__}")
+        if snapshot and causal_consistency:
+            raise ValueError(
+                "a snapshot session is not causally consistent: leave causal_consistency out with snapshot"
+            )
+        if self._closed:
+            raise _core.ShutdownError("this bsonic client is closed; create a new Client")
+        causal = not snapshot if causal_consistency is None else causal_consistency
+        return Session(self, causal_consistency=causal, snapshot=snapshot)
+
+    async def run_transaction[R](
+        self,
+        function: Callable[[Session], Awaitable[R]],
+        /,
+        *,
+        timeout: float | timedelta = DEFAULT_TRANSACTION_TIMEOUT,
+        read_concern: TransactionReadConcern = "snapshot",
+        write_concern: WriteConcern | None = None,
+        max_commit_time: float | timedelta | None = None,
+    ) -> R:
+        """Runs ``function`` in a transaction of a new session, and commits it.
+
+        It retries as MongoDB recommends, and the session ends afterwards: this is
+        :meth:`Session.run_transaction() <bsonic.Session.run_transaction>` (which says how it
+        retries) in a session of its own::
+
+            async def transfer(session: bsonic.Session) -> None:
+                await accounts.update_one({"_id": source}, {"$inc": {"balance": -amount}}, session=session)
+                await accounts.update_one({"_id": target}, {"$inc": {"balance": amount}}, session=session)
+
+
+            await client.run_transaction(transfer, timeout=30)
+
+        Transactions need a replica set or a sharded cluster (a single-node replica set will do
+        for development).
+
+        Raises:
+            TransactionConflictError: MongoDB aborted the transaction on every attempt until
+                ``timeout`` (nothing was applied).
+            WriteOutcomeUnknownError: The commit's outcome is unknown: it may have been applied.
+            UnsupportedTopologyError: The client is connected to a standalone server.
+        """
+        async with self.start_session() as session:
+            return await session.run_transaction(
+                function,
+                timeout=timeout,
+                read_concern=read_concern,
+                write_concern=write_concern,
+                max_commit_time=max_commit_time,
+            )
+
+    def watch(
+        self,
+        pipeline: Sequence[Mapping[str, Any]] = (),
+        *,
+        full_document: FullDocument | None = None,
+        full_document_before_change: FullDocumentBeforeChange | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        start_after: Mapping[str, Any] | None = None,
+        start_at_operation_time: Timestamp | None = None,
+        batch_size: int | None = None,
+        max_await_time: float | timedelta | None = None,
+        show_expanded_events: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> ChangeStream:
+        """The changes to every database of the deployment, as they happen (nothing is sent yet).
+
+        A :class:`~bsonic.ChangeStream` of every database but ``admin``, ``local`` and ``config``.
+        The stream starts on the server when it is entered, started or first read; change
+        streams need a replica set or a sharded cluster (on a standalone server, starting one
+        raises :class:`~bsonic.errors.UnsupportedTopologyError`). See
+        ``docs/guides/change-streams.md``::
+
+            async with client.watch() as stream:
+                async for change in stream:
+                    print(change["ns"], change["operationType"])
+
+        Args:
+            pipeline: Stages after ``$changeStream`` that filter or reshape the events
+                (``$match``, ``$project``, ``$addFields``, ...); they must keep ``_id``, the
+                resume token. Values from user input go in ``{"$eq": value}``.
+            full_document: What update events carry as ``fullDocument``: ``"update_lookup"``
+                (the document as it is when the event is read), ``"when_available"`` or
+                ``"required"`` (the post-image, which the collection must keep:
+                ``changeStreamPreAndPostImages``); inserts and replaces carry it anyway.
+            full_document_before_change: ``"when_available"`` or ``"required"``: events of
+                updates, replaces and deletes carry the document before the change
+                (pre-images, which the collection must keep).
+            resume_after: Start after the change of this resume token (``stream.resume_token``,
+                or a change's ``_id``).
+            start_after: As ``resume_after``, and also after an invalidation (to go on after
+                a collection was dropped and created again).
+            start_at_operation_time: Start at this cluster time (a ``Timestamp``, such as a
+                change's ``clusterTime``).
+            batch_size: Changes per batch from the server.
+            max_await_time: How long the server waits for changes before it answers a batch
+                with none (seconds or ``timedelta``; the server's default is 1 s).
+            show_expanded_events: Report DDL events too (``create``, ``createIndexes``, ...).
+            collation: Language-aware string comparison for the pipeline.
+            comment: Shown with the operation in the server's logs and profiler.
+
+        Raises:
+            TypeError: An argument of the wrong type.
+            ValueError: More than one of ``resume_after``, ``start_after`` and
+                ``start_at_operation_time``, or an unknown ``full_document``.
+        """
+        stages, options = watch_arguments(
+            pipeline,
+            full_document=full_document,
+            full_document_before_change=full_document_before_change,
+            resume_after=resume_after,
+            start_after=start_after,
+            start_at_operation_time=start_at_operation_time,
+            batch_size=batch_size,
+            max_await_time=max_await_time,
+            show_expanded_events=show_expanded_events,
+            collation=collation,
+            comment=comment,
+        )
+        return change_stream(self, None, None, stages, options)
+
+    def watch_raw_batches(
+        self,
+        pipeline: Sequence[Mapping[str, Any]] = (),
+        *,
+        full_document: FullDocument | None = None,
+        full_document_before_change: FullDocumentBeforeChange | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        start_after: Mapping[str, Any] | None = None,
+        start_at_operation_time: Timestamp | None = None,
+        batch_size: int | None = None,
+        max_await_time: float | timedelta | None = None,
+        show_expanded_events: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> RawBatchChangeStream:
+        """The changes of :meth:`watch` as the server sent them: batches of BSON change events, not decoded.
+
+        Each batch is a :class:`~bsonic.RawBatch`; the arguments are those of :meth:`watch`::
+
+            async with client.watch_raw_batches() as stream:
+                async for batch in stream:
+                    await archive.write(bytes(batch))
+        """
+        stages, options = watch_arguments(
+            pipeline,
+            full_document=full_document,
+            full_document_before_change=full_document_before_change,
+            resume_after=resume_after,
+            start_after=start_after,
+            start_at_operation_time=start_at_operation_time,
+            batch_size=batch_size,
+            max_await_time=max_await_time,
+            show_expanded_events=show_expanded_events,
+            collation=collation,
+            comment=comment,
+        )
+        return raw_batch_change_stream(self, None, None, stages, options)
 
     async def list_database_names(self) -> list[str]:
         """The names of the deployment's databases."""
