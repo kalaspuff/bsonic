@@ -214,10 +214,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `OperationTimeoutError`, which said a retry might succeed. A write cancelled (`task.cancel()`,
   `asyncio.timeout()`) after it may have been sent finishes in the background within the client's
   `timeout` and reports what it did as an `operation.cancelled` event; one not sent yet is never
-  sent. The in-memory MongoDB's lost answers and closed connections do the same. A model instance remembers such a write of it, and its next write reads the document to
-  settle it: a create, save, update or delete that was applied is not sent again, and what a read
-  cannot tell raises `WriteOutcomeUnknownError` again until `refresh()`
-  ([Unknown outcomes](docs/guides/repositories.md#unknown-outcomes-and-cancelled-writes)).
+  sent. The in-memory MongoDB's lost answers and closed connections do the same. A model instance
+  remembers such a write of it, and its next write reads the document to settle it: a create, save,
+  update or delete that was applied is not sent again, and what a read cannot tell raises
+  `WriteOutcomeUnknownError` again until `refresh()` ([Unknown
+  outcomes](docs/guides/repositories.md#unknown-outcomes-and-cancelled-writes)).
 
 ## [0.1.0] - Unreleased
 

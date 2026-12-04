@@ -105,7 +105,8 @@ pub enum ErrorKind {
     /// No server suitable for the operation was found within the server selection timeout.
     ServerSelection,
     /// The operation ran out of time: the server's time limit (`MaxTimeMSExpired`), or the
-    /// client's `timeout`. A write that ran out of time on the client may have been applied.
+    /// client's `timeout`. A write whose time ran out after it was sent fails with
+    /// [`ErrorKind::OutcomeUnknown`] instead, whose cause this is.
     Timeout,
     /// The server refused the credentials, or the authentication mechanism failed.
     Authentication,

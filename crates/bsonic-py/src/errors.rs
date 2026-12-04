@@ -89,7 +89,7 @@ create_exception!(
     bsonic.errors,
     OperationTimeoutError,
     BsonicError,
-    "The operation ran out of time (the server's time limit or the client's timeout); a write may have been applied."
+    "The operation ran out of time (the server's time limit or the client's timeout). A write whose time ran out after it was sent raises WriteOutcomeUnknownError instead."
 );
 create_exception!(
     bsonic.errors,

@@ -1319,40 +1319,43 @@ async with client.batch_writer() as batch:  # several kinds of write, several co
 - A cursor is killed, and its prefetched batch dropped ([section 5.4](#54-pages-batches-and-prefetching)).
 
 **Unknown outcomes.** A write whose request was sent but whose answer never came raises
-`WriteOutcomeUnknownError`, on every topology: when the retry of a retryable write fails too,
-when the client's `timeout=` expires after the request was sent, after a lost answer to a write
-that is not retryable (`update_many()`, `delete_many()`, every write on a standalone server), and
-when a commit's outcome is still unknown at the transaction's deadline. bsonic never sends such a
-write again by itself, and the error is not `.retryable`; its `__cause__` is the failure. Its own
-retries of retryable writes cannot apply a write twice, since the server recognizes a retry
-([retryable writes][retryable-writes]). A retryable error after a retry says nothing of the attempt
-before it (only the last error reaches bsonic), so it counts as unknown; a standalone server takes
-no retries (the driver checks a connection out for one before it finds that, which bsonic does not
-count as a send there), so its error to the one attempt says what happened. In a transaction, a write's failure is left as it is: the transaction applies its writes as it
-commits.
+`WriteOutcomeUnknownError`, on every topology: when the retry of a retryable write fails too, when
+the client's `timeout=` expires after the request was sent, after a lost answer to a write that is
+not retryable (`update_many()`, `delete_many()`, every write on a standalone server), and when a
+commit's outcome is still unknown at the transaction's deadline. bsonic never sends such a write
+again by itself, and the error is not `.retryable`; its `__cause__` is the failure. Its own retries
+of retryable writes cannot apply a write twice, since the server recognizes a retry ([retryable
+writes][retryable-writes]). A retryable error after a retry says nothing of the attempt before it
+(only the last error reaches bsonic), so it counts as unknown; a standalone server takes no retries
+(the driver checks a connection out for one before it finds that, which bsonic does not count as a
+send there), so its error to the one attempt says what happened. In a transaction, a write's failure
+is left as it is: the transaction applies its writes as it commits.
 
 **Resolving them.** An instance remembers its unresolved write: the id it wrote, and the version
 token the write set on a versioned model. The next write of the instance (any of `create()`,
 `put()`, `save()`, `update()` and `delete()`) first reads the document by id, from the primary, to
 settle it; a write that was applied leaves the instance as it would have, and its hooks after the
-write run then. `create()` succeeds without writing when the document with that id exists with that
-token, on a versioned model, or as it sent it, on an unversioned one (another document with the id
-raises `WriteOutcomeUnknownError`: another writer's, or this one changed since). `save()` and
-`update()` of a versioned instance succeed without writing when the stored version is that token
-(`save()` then writes what changed since, and `update()` with other actions sends them), and are
-sent again when it is still the version read. `delete()` writes no token and leaves nothing to
-read, so a document that is gone counts as deleted, and `delete()` returns `None`, as it does for
-a document already deleted; one still there with the version read is deleted again. That is what
-dynamoxy's write ids do ([dynamoxy ADR 0016][dynamoxy-adr-0016]), with values bsonic writes
-anyway. A request that arrives after that read (a cancelled write still on its way) makes the
-call's own write match nothing, or meet its own id: the call settles the write again then.
-Unversioned models can tell less: `put()`, `save()` (whose `$set` is the same the second time) and
-`delete()` (on the same terms) can be sent again, but an increment, a push, a write with a
+write run then (an update keeps the fields changed on the instance since, and refuses with
+`ValueError` when it changed one of them too). `create()` succeeds without writing when the document
+with that id exists with that token, on a versioned model, or as it sent it, on an unversioned one
+(another document with the id raises `WriteOutcomeUnknownError`: another writer's, or this one
+changed since). `save()` and `update()` of a versioned instance succeed without writing when the
+stored version is that token (`save()` then writes what changed since, and `update()` with other
+actions sends them), and are sent again when it is still the version read. `delete()` writes no
+token and leaves nothing to read, so a document that is gone counts as deleted, and `delete()`
+returns `None`, as it does for a document already deleted; one still there with the version read is
+deleted again. That is what dynamoxy's write ids do ([dynamoxy ADR 0016][dynamoxy-adr-0016]), with
+values bsonic writes anyway. A request that arrives after that read (a cancelled write still on its
+way) makes the call's own write match nothing, or meet its own id: the call settles the write again
+then. Unversioned models can tell less: `put()`, `save()` (whose `$set` is the same the second time)
+and `delete()` (on the same terms) can be sent again, but an increment, a push, a write with a
 condition or a write by filter cannot be told apart from another writer's, so bsonic raises
-`WriteOutcomeUnknownError` again until the instance is refreshed (as for an update of a versioned
-instance that was not read). A write that must apply once needs a version. A write of a batch whose
-outcome is unknown is remembered too; batches do not settle an instance's earlier write before
-they send theirs.
+`WriteOutcomeUnknownError` again until the instance is refreshed or its document is gone (as for an
+update of a versioned instance that was not read). A write that must apply once needs a version. A
+write of a batch whose outcome is unknown is remembered too; batches do not settle an instance's
+earlier write before they send theirs, and one that succeeds forgets it when it created, replaced or
+deleted the document, or checked the version read ([ADR
+0020](../adr/0020-unknown-write-outcomes.md)).
 
 ## 7. Transactions and sessions
 

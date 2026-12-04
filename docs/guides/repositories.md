@@ -251,12 +251,12 @@ no model validators, and the values are checked as `set_on_insert()` checks them
 ## Unknown outcomes and cancelled writes
 
 A write of an instance that raised `WriteOutcomeUnknownError`, or whose call was cancelled after it
-may have been sent, may have been applied
-([Errors and retries](errors-and-retries.md#writes-whose-outcome-is-unknown)). The instance keeps its
-state from before the call (its `after_*` hooks did not run) and remembers the write: the id it
-wrote and, on a versioned model, the version token it set. Its next write (`create()`, `put()`,
-`save()`, `update()` or `delete()`, of the repository or of the instance) first reads the document by
-id, from the primary, and settles it:
+may have been sent, may have been applied ([Errors and
+retries](errors-and-retries.md#writes-whose-outcome-is-unknown)). The instance keeps its state from
+before the call (its `after_*` hooks did not run) and remembers the write: the id it wrote and, on a
+versioned model, the version token it set. Its next write (`create()`, `put()`, `save()`, `update()`
+or `delete()`, of the repository or of the instance) first reads the document by id, from the
+primary, and settles it:
 
 | The unresolved write | Applied when the document read | Called again, it |
 | --- | --- | --- |
@@ -266,22 +266,26 @@ id, from the primary, and settles it:
 | `delete()` | is gone | returns `None` |
 
 A write that was applied leaves the instance as it would have (bound, with its automatic fields, or
-with the document an update returned), and its `after_*` hooks run then, once. A write that was not
-applied (no document for a create, the version read for a save, an update or a delete) is sent again
-by the call, as are `put()` and `save()` without a condition of a model without a version, which
-write the same values a second time. What a read cannot tell raises `WriteOutcomeUnknownError` again,
-until `refresh()` reads the document and forgets the write:
+with the document an update returned), and its `after_*` hooks run then, once. Fields changed on the
+instance since an update that was applied stay changed, for the call to write; when the update
+changed one of them too, the call raises `ValueError` rather than lose either value, and
+`refresh()` makes the instance what is stored. A write that was not applied (no document for a
+create, the version read for a save, an update or a delete) is sent again by the call, as are
+`put()` and `save()` without a condition of a model without a version, which write the same values a
+second time. What a read cannot tell raises `WriteOutcomeUnknownError` again, until `refresh()`
+reads the document and forgets the write (also when the document is gone):
 
-- an `update()`, or a `save()` with a condition, of a model without a version: an increment or a
-  push cannot be told apart from another writer's;
+- an `update()`, or a `save()` with a condition, of a model without a version, while its document
+  exists: an increment or a push cannot be told apart from another writer's;
 - an `update()` of an instance that was not read, whose version it did not check;
 - a `create()` whose id has another document (another writer's, or this one changed since).
 
 A write that must apply once needs a version (`bsonic.version()`). A request that arrives after the
 read that settled it (a cancelled write still on its way) makes the call's own write match nothing
 or meet its own id; the call then settles it again and goes on from there. A write of a batch whose
-outcome is unknown (in `BatchWriteError.failed`) is remembered in the same way, but batches send
-their writes without settling an instance's earlier one.
+outcome is unknown (in `BatchWriteError.failed`) is remembered in the same way. Batches send their
+writes without settling an instance's earlier one; one that succeeds forgets it when it created,
+replaced or deleted the document, or checked the version the instance was read with.
 
 ```python
 try:

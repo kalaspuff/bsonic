@@ -796,6 +796,7 @@ class Repository[M: Model]:
             filter.update(self._shard_of(instance))
         data = await self.collection._find_one_raw(filter, read_preference="primary")
         if data is None:
+            _forget(instance)  # gone: what a write of it whose outcome was unknown did no longer matters
             raise DocumentNotFoundError(
                 f"refresh(): the {cls.__name__} document does not exist (deleted, or never stored)",
                 model=cls,
@@ -1117,46 +1118,60 @@ class Repository[M: Model]:
 
         It reads the document by id: a version token the write set, a document as a create sent it,
         or a document gone after a delete says that the write was applied, and the instance becomes
-        what the write left it (its ``after_*`` hooks run). Writes that are the same when sent again
-        (``put()``, and ``save()`` without a condition, of a model without a version) need no read.
+        what the write left it (its ``after_*`` hooks run; an applied update keeps the fields changed
+        on the instance since, unsaved). Writes that are the same when sent again (``put()``, and
+        ``save()`` without a condition, of a model without a version) need no read, and the other
+        writes of such a model are settled only by their document being gone.
 
         Returns:
             ``None`` when there is none, or it was not applied (the call goes on and sends its
-            own write; the instance keeps it, since its request may still be applied); ``"applied"``
-            when it was; ``"done"`` when it was this call's own write (``create()``, ``delete()``, or
-            ``update()`` with the same actions, ``planned``), which is not sent again.
+            own write; the instance keeps it, since its request may still be applied), or its
+            document is gone and the model has no version; ``"applied"`` when it was applied;
+            ``"done"`` when it was this call's own write (``create()``, ``delete()``, or ``update()``
+            with the same actions, ``planned``), which is not sent again.
 
         Raises:
             WriteOutcomeUnknownError: Reading the document cannot tell whether the write was applied.
+            ValueError: An update that was applied changed fields that the instance has unsaved
+                changes of.
         """
         unresolved = _get(instance, "_bsonic_unresolved")
         if unresolved is MISSING or unresolved is None:
             return None
         info = self._kind(self._own(instance, method))
         kind = unresolved.kind
-        if info.version is None and kind in ("put", "save", "update"):
-            if kind == "put" or (kind == "save" and not unresolved.conditional):
-                _forget(instance)  # sent again, it writes the same values
-                return None
-            raise self._still_unknown(instance, unresolved, info)
+        unversioned = info.version is None and kind in ("put", "save", "update")
+        if unversioned and (kind == "put" or (kind == "save" and not unresolved.conditional)):
+            _forget(instance)  # sent again, it writes the same values
+            return None
         filter = self._id_filter(unresolved.id_value)
         if unresolved.shard:
             filter.update(unresolved.shard)
         data = await self.collection._find_one_raw(filter, read_preference="primary")
+        if unversioned:
+            if data is None:  # gone: whatever the write did, the call goes on without it
+                _forget(instance)
+                return None
+            raise self._still_unknown(instance, unresolved, info)
         applied = _applied(unresolved, info, data)
         if applied is None:
             raise self._still_unknown(instance, unresolved, info)
         if not applied:
             return None
-        _forget(instance)
         if kind == "update":
             assert data is not None
+            edits = self._edits_since(instance, info, data, method)
+            _forget(instance)
             self._refill(instance, data)
             if self._loads:
                 _after_load(instance)
+            for name, value in edits.items():  # the caller's changes since the update, still to be saved
+                object.__setattr__(instance, name, value)
         elif kind == "delete":
+            _forget(instance)
             object.__setattr__(instance, "_bsonic_raw", None)
         else:
+            _forget(instance)
             assert unresolved.document is not None
             self._written(instance, unresolved.document, unresolved.stamps)
         await _run_hooks(instance, info.schema, _AFTER_HOOKS[kind])
@@ -1165,6 +1180,40 @@ class Repository[M: Model]:
         if kind in ("create", "delete") or (planned is not None and unresolved.actions == _actions(planned)):
             return "done"
         return "applied"
+
+    def _edits_since(self, instance: Any, info: _Kind, data: bytes, method: str) -> dict[str, Any]:
+        """The fields changed on a read instance since its update whose outcome was unknown, with their values.
+
+        Settling the update, which was applied, fills the instance with the stored document
+        ``data``, and keeps these on it, unsaved.
+
+        Raises:
+            ValueError: The stored document changed one of them too, so that keeping either value
+                would lose the other.
+        """
+        raw = _get(instance, "_bsonic_raw")
+        if raw is MISSING or raw is None:
+            return {}  # not read: it takes the stored document, as an update's result
+        plan = info.schema.plan
+        fields = info.schema.fields
+        _, as_read, _, _ = self._baseline(instance, info, raw)
+        edited = [name for name in _changed_fields(_core.encode_model(plan, instance), as_read, info) if name in fields]
+        if not edited:
+            return {}
+        try:
+            stored = _core.decode_model(plan, data, keep_raw=False)
+        except DocumentDecodeError as error:
+            stored = self._upgraded(data, error)
+        if type(stored) is type(instance):  # otherwise filling the instance refuses the document
+            changed = _changed_fields(_core.encode_model(plan, stored), as_read, info)
+            both = [name for name in edited if name in changed]
+            if both:
+                raise ValueError(
+                    f"{method}() of a {type(instance).__name__}: its update() whose outcome was unknown was applied, "
+                    f"and it changed {', '.join(both)}, which the instance has unsaved changes of; refresh() the "
+                    "instance (it reads the document and forgets the update), and make the changes again"
+                )
+        return {name: value for name in edited if (value := _get(instance, name)) is not MISSING}
 
     def _still_unknown(self, instance: Any, unresolved: _Unresolved, info: _Kind) -> WriteOutcomeUnknownError:
         """The error of a write of an instance whose unresolved write a read cannot settle."""
@@ -2143,12 +2192,9 @@ def _refuse_immutable(cls: type, kind: _Kind, changes: RawDocument | None, remov
                 raise ValueError(f"{cls.__name__}.{name} is immutable: it cannot change once stored")
 
 
-def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:
-    """Refuses an update of an instance whose fields changed since it was read: its refresh would lose them."""
-    _, as_read, _, _ = repository._baseline(instance, kind, raw)  # a key read under an old name is no change
-    changes, removals = _core.diff_documents(_core.encode_model(kind.schema.plan, instance), as_read)
-    if changes is None and removals is None:
-        return
+def _changed_fields(document: RawDocument, as_read: bytes, kind: _Kind) -> list[str]:
+    """The top-level fields (by attribute name; a key that is no field by itself) that differ in ``document``."""
+    changes, removals = _core.diff_documents(document, as_read)
     by_stored = kind.schema.by_stored
     names: list[str] = []
     for changed in (changes, removals):
@@ -2160,6 +2206,15 @@ def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Reposito
             name = spec.name if spec is not None else top
             if name not in names:
                 names.append(name)
+    return names
+
+
+def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:
+    """Refuses an update of an instance whose fields changed since it was read: its refresh would lose them."""
+    _, as_read, _, _ = repository._baseline(instance, kind, raw)  # a key read under an old name is no change
+    names = _changed_fields(_core.encode_model(kind.schema.plan, instance), as_read, kind)
+    if not names:
+        return
     cls = type(instance)
     raise ValueError(
         f"update() of a {cls.__name__} with unsaved changes ({', '.join(names)}): its result replaces the "

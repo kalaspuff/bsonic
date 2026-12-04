@@ -1,6 +1,6 @@
 # 0004: An own asyncio bridge: results delivered through per-loop ports
 
-Status: Accepted
+Status: Accepted, amended by 0020
 
 ## Context
 
@@ -28,7 +28,8 @@ bsonic has the same needs, and documents larger than DynamoDB's items.
   45 (57 ms); the longest pause of the other task was 40 ms and 26 ms, and the whole read took
   341 ms and 319 ms (the runs overlap, from 296 to 360 ms). The decoding and encoding spike
   ([docs/design/performance.md](../design/performance.md)) measured the same with dataclasses.
-* Cancelling the awaitable aborts the Tokio task, or drops a result being converted. The
+* Cancelling the awaitable aborts the Tokio task, or drops a result being converted. (A write
+  that may have been sent finishes instead: [ADR 0020](0020-unknown-write-outcomes.md).) The
   runtime is reset in a forked child and stopped at interpreter exit.
 
 ## Consequences

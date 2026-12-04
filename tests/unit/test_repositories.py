@@ -387,22 +387,6 @@ def test_a_read_tells_whether_an_unresolved_write_was_applied(client: bsonic.Cli
     assert _applied(created, unversioned, encode({"_id": 1, "title": "final"})) is None
 
 
-async def test_what_a_read_cannot_settle_raises_again_before_any_request(client: bsonic.Client) -> None:
-    notes = client.model(Note)
-    note = Note(title="draft")
-    object.__setattr__(note, "_bsonic_unresolved", unresolved("update", token=None, checked=False))
-    expected = r"Note: whether its update\(\) was applied is still unknown: Note has no version"
-    with pytest.raises(bsonic.WriteOutcomeUnknownError, match=expected) as caught:
-        await notes.update(note, Note.title.set("final"))
-    assert not caught.value.retryable
-    with pytest.raises(bsonic.WriteOutcomeUnknownError, match=expected):
-        await notes.save(note)
-    conditional = unresolved("save", token=None, checked=False, conditional=True)
-    object.__setattr__(note, "_bsonic_unresolved", conditional)
-    with pytest.raises(bsonic.WriteOutcomeUnknownError, match="a write with a condition"):
-        await notes.delete(note)
-
-
 def test_an_update_sent_again_has_the_same_actions_whatever_bsonic_sets_on_it(client: bsonic.Client) -> None:
     users = client.model(User)
     user = User(email="ada@example.com", name="Ada")

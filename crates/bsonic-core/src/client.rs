@@ -254,10 +254,7 @@ impl Default for Expected {
 /// `wait`, the time it waits on the server on purpose.
 fn timed_out(limit: Duration, wait: Duration) -> Error {
     let message = if wait.is_zero() {
-        format!(
-            "the operation did not finish within the client's timeout ({} s); a write may have been applied",
-            limit.as_secs_f64()
-        )
+        format!("the operation did not finish within the client's timeout ({} s)", limit.as_secs_f64())
     } else {
         format!(
             "the operation did not finish within the client's timeout ({} s) after its wait for changes ({} s)",

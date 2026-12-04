@@ -911,6 +911,77 @@ async def test_an_unknown_update_of_an_unversioned_model_waits_for_a_refresh(
     assert note.stars == 1
     await notes.update(note, Note.stars.increment())
     assert (await stored(models, Note, note.id))["stars"] == 2
+    # A save with a condition cannot be told apart from another writer's either.
+    note.title = "final"
+    event = await cancelled_after_sending(
+        models, fail_points, "update", lambda: notes.save(note, condition=Note.stars == 2)
+    )
+    assert event.fields["outcome"] == "applied"
+    with pytest.raises(bsonic.WriteOutcomeUnknownError, match="a write with a condition"):
+        await notes.delete(note)
+
+
+async def test_an_unknown_write_of_an_unversioned_model_is_settled_by_its_document_being_gone(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    notes = models.model(Note)
+    note = await notes.create(Note(title="draft"))
+    await cancelled_after_sending(
+        models, fail_points, "findAndModify", lambda: notes.update(note, Note.stars.increment())
+    )
+    await notes.collection.delete_one({"_id": note.id})  # another writer
+    assert await notes.create(note) is note  # what the update did no longer matters
+    assert (await stored(models, Note, note.id))["stars"] == 0
+    await cancelled_after_sending(
+        models, fail_points, "findAndModify", lambda: notes.update(note, Note.stars.increment())
+    )
+    await notes.collection.delete_one({"_id": note.id})
+    with pytest.raises(bsonic.DocumentNotFoundError):
+        await notes.refresh(note)  # it forgets the write all the same
+    assert await notes.create(note) is note
+
+
+async def test_an_applied_update_keeps_the_changes_made_to_the_instance_since(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    await cancelled_after_sending(
+        models, fail_points, "findAndModify", lambda: users.update(ada, User.visits.increment())
+    )
+    ada.name = "Ada Lovelace"
+    await users.save(ada)  # settles the update, then saves the change
+    assert (ada.name, ada.visits) == ("Ada Lovelace", 1)
+    document = await stored(models, User, ada.id)
+    assert (document["name"], document["visits"], document["version"]) == ("Ada Lovelace", 1, ada.version)
+    # A change of a field that the update changed too would lose one of them.
+    await cancelled_after_sending(
+        models, fail_points, "findAndModify", lambda: users.update(ada, User.name.set("Countess"))
+    )
+    ada.name = "Ada King"
+    with pytest.raises(ValueError, match=r"changed name, which the instance has unsaved changes of; refresh\(\)"):
+        await users.save(ada)
+    assert ada.name == "Ada King"
+    assert (await stored(models, User, ada.id))["name"] == "Countess"
+    await users.refresh(ada)
+    assert ada.name == "Countess"
+    ada.name = "Ada King"
+    await users.save(ada)
+    assert (await stored(models, User, ada.id))["name"] == "Ada King"
+
+
+async def test_a_batch_write_that_succeeds_settles_an_earlier_unknown_write(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    users = models.model(User)
+    ada = User(email="ada@example.com", name="Ada")
+    async with fail_points.fail(["insert"], times=2, closeConnection=True):
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await users.create(ada)
+    await users.batch_put([ada])  # it replaces whatever the create did
+    ada.name = "Ada Lovelace"
+    await users.save(ada)
+    assert (await stored(models, User, ada.id))["name"] == "Ada Lovelace"
 
 
 async def test_a_cancelled_delete_that_was_applied_returns_none_once_settled(
