@@ -39,6 +39,8 @@ async def test_the_benchmark_measures_each_call_and_prints_the_readme_table(
     rows = [line.split("|")[1].strip() for line in readme.splitlines() if line.startswith("| ") and "---" not in line]
     assert rows == ["", "get one by id", "find 10", "find 30", "insert one", "insert 1,000 in one call"]
     assert "bsonic models" in readme
+    assert "| bsonic + pydantic |" in readme  # pydantic is installed
+    assert "bsonic + pydantic, validated" in output
     # The reads' collection stays for the next run; the inserts' does not.
     assert await database["users"].count_documents({}) == 30
     assert "writes" not in await database.list_collection_names()

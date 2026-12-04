@@ -72,7 +72,7 @@ def paths() -> None:
     assert_type(bsonic.attr(Customer.address).city, Path[Any])
     assert_type(bsonic.attr(Customer.visits).increment(), UpdateAction)
     assert_type(bsonic.attr(Customer.name).set("Ada"), UpdateAction)
-    bsonic.attr(Customer.visits) >= "1"  # type: ignore[operator]
+    _ = bsonic.attr(Customer.visits) >= "1"  # type: ignore[operator]
     bsonic.attr(Customer.name).set(1)  # type: ignore[arg-type]
     bsonic.attr(Customer.visits).increment("1")  # type: ignore[call-overload]
 

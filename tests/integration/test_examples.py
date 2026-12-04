@@ -46,6 +46,21 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
         }
     ),
     "change_streams": lambda reported: reported == ["insert 1 new", "update 1 shipped", "insert 2 resumed"],
+    "pydantic_models": lambda result: (
+        result
+        == {
+            "indexes": ["address.city_1", "email_1", "title_1"],
+            "response": {
+                "email": "ada@example.com",
+                "name": "Ada",
+                "visits": 2,
+                "address": {"street": "St James's Square", "city": "London"},
+            },
+            "londoners": 1,
+            "paid_by_card": True,
+            "events": ["Launch"],
+        }
+    ),
     "read_preference_and_concerns": lambda result: (
         result
         == {

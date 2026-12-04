@@ -122,7 +122,8 @@ async def test_create_sets_the_automatic_fields_and_reads_back_equal(models: bso
 
 async def test_save_writes_only_what_changed_and_checks_the_version(models: bsonic.Client) -> None:
     customers = models.model(Customer)
-    ada = await customers.create(Customer(email="ada@example.com", name="Ada", address=Address(street="S", city="Oslo")))
+    address = Address(street="S", city="Oslo")
+    ada = await customers.create(Customer(email="ada@example.com", name="Ada", address=address))
     await customers.collection.update_one({"_id": ada.id}, {"$set": {"legacy": "kept", "address.zip": "0150"}})
     loaded = await customers.get_or_raise(ada.id)
     loaded.nickname = "A"
