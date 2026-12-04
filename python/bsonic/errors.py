@@ -166,7 +166,7 @@ class FieldError:
     value: Any = field(default=None, repr=False, compare=False)
 
     def __str__(self) -> str:
-        return f"{self.path}: {self.message}"
+        return problem_text(self.path, self.message)
 
     def __reduce__(self) -> tuple[Any, ...]:
         # The error crosses process boundaries (multiprocessing, task queues) with its field
@@ -177,6 +177,19 @@ class FieldError:
         except Exception:  # noqa: BLE001 - whatever does not pickle
             value = None
         return (FieldError, (self.path, self.message, value))
+
+
+def problem_text(path: str, message: str) -> str:
+    """A problem as messages show it: ``path: message``, a model validator's without ``__model__``.
+
+    ``"__model__"`` (a model validator of the document itself) shows the message alone, and
+    ``"slot.__model__"`` (one of an embedded document) the document's path.
+    """
+    if path == "__model__":
+        return message
+    if path.endswith(".__model__"):
+        return f"{path.removesuffix('.__model__')}: {message}"
+    return f"{path}: {message}"
 
 
 # Model validation sets `.errors` on the errors it raises; others have none.

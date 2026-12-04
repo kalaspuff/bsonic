@@ -331,7 +331,7 @@ impl Error {
         };
         let message = format!(
             "the write was sent and {reason}, so it may have been applied; bsonic does not send it again: read the \
-             document to see whether it was"
+             document to see whether it was applied"
         );
         let (operation, code, code_name) = (cause.operation, cause.code, cause.code_name.clone());
         let mut error = Self::new(ErrorKind::OutcomeUnknown { cause: Box::new(cause) }, message);
