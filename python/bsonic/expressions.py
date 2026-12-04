@@ -1709,7 +1709,7 @@ class _Field(Condition):
     def _compile(self, context: _Context) -> dict[str, Any]:
         key = context.key(self.path)
         if context.lenient and _hides(self.path):
-            document = {name: value if isinstance(value, bool) else _SECRET for name, value in self.operators}
+            document = {name: value if name == "$exists" else _SECRET for name, value in self.operators}
         else:
             document = dict(self.operators)
         return {key: document} if key else document

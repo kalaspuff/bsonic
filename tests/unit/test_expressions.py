@@ -454,6 +454,7 @@ class Voucher(bsonic.Document):
 class Account(bsonic.Model, collection="accounts"):
     name: Attr[str] = field(default="")
     token: Attr[str] = field(default="", secret=True)
+    flagged: Attr[bool] = field(default=False, secret=True)
     tokens: Attr[list[str]] = field(default_factory=list, secret=True)
     login: Attr[Login | None] = field(default=None)
     logins: Attr[list[Login]] = field(default_factory=list)
@@ -487,6 +488,8 @@ def test_reprs_hide_the_values_of_secret_fields() -> None:
         assert "<secret>" in shown
         assert SENTINEL in repr(condition.to_filter())  # what is sent keeps the value
     assert repr(Account.token == SENTINEL) == "Condition({'token': {'$eq': <secret>}})"
+    assert repr(Account.flagged == True) == "Condition({'flagged': {'$eq': <secret>}})"  # noqa: E712
+    assert repr(Account.flagged.is_in([True])) == "Condition({'flagged': {'$in': <secret>}})"
     assert repr((Account.name == "ada") & (Account.token.exists())) == (
         "Condition({'$and': [{'name': {'$eq': 'ada'}}, {'token': {'$exists': True}}]})"
     )
