@@ -46,6 +46,13 @@ write's answer can also be lost after the server applied it.
   nothing (a stale version, a condition that does not hold) is no error to it, so in an ordered
   batch each write that may match nothing ends a request, and the next request goes only if that
   write did not fail. A batch writes each instance once.
+* **An operation per database.** Middleware and spans see what each operation acts on, never its
+  values ([ADR 0016](0016-observability.md)), and a guard of the database (`request.database`) must
+  see every write. So the writes of a batch writer to the collections of one database go in one
+  operation, which names the database, and the collection and the model when there is one of
+  each; a batch that writes to several databases sends an operation for each, one after another
+  (in an ordered batch, a request ends before a write to another database). An operation that
+  middleware refuses sends nothing: its writes are `.unsent`, and the other databases' are written.
 
 ## Consequences
 
@@ -55,4 +62,5 @@ write's answer can also be lost after the server applied it.
   `update(returning=False)` does.
 * A batch writer uses the client's write concern or its own, since its writes span collections;
   the batches of a repository use its collection's.
+* A batch writer that writes to several databases costs a round trip per database.
 * Batches in a transaction, and writes by id in a batch writer, come later.

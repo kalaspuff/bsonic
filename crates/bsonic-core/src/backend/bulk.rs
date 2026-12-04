@@ -7,6 +7,8 @@
 //! [`CONCURRENT_REQUESTS`] at a time; ordered ones, and those of a session (which runs one
 //! operation at a time), one after another, consecutive inserts into one collection together.
 
+use std::collections::HashMap;
+
 use futures_util::StreamExt;
 use futures_util::stream;
 
@@ -100,39 +102,57 @@ pub async fn write_each<B: Backend + ?Sized>(
     }
 }
 
-/// The requests of `writes`: with `in_order`, consecutive inserts into one collection go
-/// together; otherwise all the inserts into each collection.
-fn requests(writes: Vec<Write>, in_order: bool) -> Vec<Request> {
-    let mut requests: Vec<Request> = Vec::new();
-    for (position, write) in writes.into_iter().enumerate() {
-        let Write { namespace, model } = write;
-        match model {
-            WriteModel::Insert(document) => {
-                let found = if in_order {
-                    requests
-                        .last_mut()
-                        .filter(|last| matches!(last, Request::Inserts { namespace: ns, .. } if *ns == namespace))
-                } else {
-                    requests
-                        .iter_mut()
-                        .find(|request| matches!(request, Request::Inserts { namespace: ns, .. } if *ns == namespace))
-                };
-                match found {
-                    Some(Request::Inserts { positions, documents, .. }) => {
-                        positions.push(position);
-                        documents.push(document);
-                    }
-                    _ => requests.push(Request::Inserts {
-                        namespace,
-                        positions: vec![position],
-                        documents: vec![document],
-                    }),
-                }
+/// The positions of the writes of each request that [`write_each`] sends, in order: with
+/// `in_order`, consecutive inserts into one collection go together, otherwise all the inserts
+/// into each collection (in the request of the first); every other write is a request of its own.
+pub fn grouped(writes: &[Write], in_order: bool) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    // The group of the inserts into each collection (unordered), or of the last ones (in order).
+    let mut inserts: HashMap<&Namespace, usize> = HashMap::new();
+    for (position, write) in writes.iter().enumerate() {
+        if !matches!(write.model, WriteModel::Insert(_)) {
+            if in_order {
+                inserts.clear();
             }
-            model => requests.push(Request::One { position, write: Write { namespace, model } }),
+            groups.push(vec![position]);
+            continue;
+        }
+        if in_order && inserts.keys().any(|namespace| **namespace != write.namespace) {
+            inserts.clear();
+        }
+        match inserts.get(&write.namespace) {
+            Some(&group) => groups[group].push(position),
+            None => {
+                inserts.insert(&write.namespace, groups.len());
+                groups.push(vec![position]);
+            }
         }
     }
-    requests
+    groups
+}
+
+/// The requests of `writes`, as [`grouped`] groups them.
+fn requests(writes: Vec<Write>, in_order: bool) -> Vec<Request> {
+    let groups = grouped(&writes, in_order);
+    let mut writes: Vec<Option<Write>> = writes.into_iter().map(Some).collect();
+    let mut take = |position: usize| writes[position].take().expect("every write is in one group");
+    groups
+        .into_iter()
+        .map(|positions| {
+            let Write { namespace, model } = take(positions[0]);
+            let WriteModel::Insert(first) = model else {
+                return Request::One { position: positions[0], write: Write { namespace, model } };
+            };
+            let mut documents = Vec::with_capacity(positions.len());
+            documents.push(first);
+            for &position in &positions[1..] {
+                if let WriteModel::Insert(document) = take(position).model {
+                    documents.push(document);
+                }
+            }
+            Request::Inserts { namespace, positions, documents }
+        })
+        .collect()
 }
 
 /// What a request's writes did, in its order: an outcome each, and the write concern error of
@@ -526,6 +546,25 @@ mod tests {
                 WriteOutcome::Unknown => "unknown".to_owned(),
             })
             .collect()
+    }
+
+    #[test]
+    fn inserts_into_a_collection_go_together_and_every_other_write_alone() {
+        let writes = vec![
+            insert("a", 1),
+            update("a", 2),
+            insert("b", 3),
+            insert("a", 4),
+            insert("a", 5),
+            delete("b", 6),
+            insert("b", 7),
+            Write::new(Namespace::new("other", "a"), WriteModel::Insert(rawdoc! { "_id": 8 })),
+        ];
+        // Unordered, all the inserts into each collection, in the request of the first.
+        assert_eq!(grouped(&writes, false), [vec![0, 3, 4], vec![1], vec![2, 6], vec![5], vec![7]]);
+        // In order, consecutive inserts into one collection.
+        assert_eq!(grouped(&writes, true), [vec![0], vec![1], vec![2], vec![3, 4], vec![5], vec![6], vec![7]]);
+        assert!(grouped(&[], false).is_empty());
     }
 
     #[tokio::test]

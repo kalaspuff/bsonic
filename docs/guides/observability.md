@@ -126,7 +126,13 @@ around its attempts. A change stream's opening is an `aggregate` span; its batch
 changes, are traced only inside a span of the application, so that a stream does not start a trace
 every second.
 
-The commands of a repository name their model in `bsonic.model`.
+The commands of a repository name their model in `bsonic.model`. A model operation that may send
+several commands is an `INTERNAL` span named `{model}.{operation}` (`User.save`), the parent of
+their spans: `create()`, `put()`, `save()`, `update()` and `delete()` (which read why a write was
+refused), `get_or_create()`, `find_one_and_update()`, `find_one_and_delete()`, `batch_get()`, the
+batches (`User.batch_create`; a batch writer's is `batch_write`, or `User.batch_write` when it
+writes one model's instances), a query's `all()` (`User.find`), `plan_indexes()` and
+`ensure_indexes()`. With tracing off, it costs about 0.2 µs (Python 3.15 on the sandbox VM).
 
 ### Metrics
 
@@ -215,6 +221,12 @@ again to send it again (a `get_more` then fetches the next batch). It cannot cha
 sent: `call_next` takes the request it was given, else it raises `ValueError`. It returns a
 `Response`, usually the one `call_next` returned; anything else makes the operation raise
 `TypeError` that names the middleware (after the command was sent, if it called `call_next`).
+
+A [batch](repositories.md#batches) is a `bulk_write` operation for its writes to the collections of
+one database: `request.database` names the database, and `request.collection` and `request.model`
+the collection and the model when the writes are to one. A batch writer that writes to several
+databases makes an operation for each: the writes of one that middleware refuses are not sent
+(`BatchWriteError.unsent`), and the others are written.
 
 ## Metrics snapshot
 

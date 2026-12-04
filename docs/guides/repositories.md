@@ -281,9 +281,10 @@ async with client.batch_writer() as batch:  # writes of any models, sent as the 
 Each write of a batch is the write of one document that the repository's method of the same name
 makes: the same hooks, model validators, automatic fields, filters (the id, the shard key, the
 version read, `condition=`, the guards of the actions) and errors, and each instance written is
-bound. The batch goes to MongoDB in one call. On MongoDB 8.0 and later that is one `bulkWrite`
-command across collections, which reports each write's outcome, and which the driver splits at the
-server's limits (100,000 writes, 48 MB). Before 8.0, the inserts into each collection go as one
+bound. The batch goes to MongoDB in one call (a batch writer that writes to several databases
+makes one for each, so that [middleware](observability.md#middleware) sees the database of every
+write). On MongoDB 8.0 and later that is one `bulkWrite` command across collections, which reports
+each write's outcome, and which the driver splits at the server's limits (100,000 writes, 48 MB). Before 8.0, the inserts into each collection go as one
 `insert_many`, and every other write as a request of its own, up to 16 at a time: the `update` and
 `delete` commands report totals for all their writes, which cannot say which conditional write
 matched nothing ([ADR 0017](../adr/0017-batch-writes.md)). A batch of inserts alone

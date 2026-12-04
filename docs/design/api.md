@@ -1276,8 +1276,10 @@ async with client.batch_writer() as batch:  # several kinds of write, several co
   fail.
 - The driver splits a batch at MongoDB's limit of 100,000 writes per request ([limits][limits])
   and at the message size.
-- On 8.0, a batch sends one `bulkWrite` command across collections, which reports the result of
-  each write ([`bulkWrite` command][bulk-write-command]). On 7.0 there is a command per
+- On 8.0, a batch sends one `bulkWrite` command across the collections of a database, which
+  reports the result of each write ([`bulkWrite` command][bulk-write-command]); a batch writer
+  that writes to several databases sends an operation for each, so that middleware sees the
+  database of every write. On 7.0 there is a command per
   collection and kind of write, and the `update` and `delete` commands report totals for the
   request ([`update`][update-command]), which cannot say which write matched nothing. So on 7.0,
   the inserts into each collection go as one `insert_many`, which reports each refused document,

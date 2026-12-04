@@ -1146,7 +1146,6 @@ fn read_document(document: Option<&RawDocumentBuf>) {
     }
 }
 
-/// The size of an update (a document of operators, or a pipeline), for an observed call.
 /// The bytes a write of a bulk write sends to be written: its document, replacement or update.
 fn write_size(model: &WriteModel) -> usize {
     match model {
@@ -1158,33 +1157,25 @@ fn write_size(model: &WriteModel) -> usize {
 }
 
 /// The commands a bulk write sends without a retry: the `bulkWrite` commands the driver splits
-/// it into (`native`), or the requests of [`bulk::write_each`], an `insert_many` of the inserts
-/// into each collection (consecutive ones, in order), split as the driver splits it, and a
-/// command for each other write. An ordered bulk write that stops early sends fewer.
+/// it into (`native`), or the requests of [`bulk::write_each`] ([`bulk::grouped`]): the
+/// `insert` commands of each `insert_many`, split as the driver splits it, and a command for
+/// each other write. An ordered bulk write that stops early sends fewer.
 fn bulk_commands(writes: &[Write], native: bool, ordered: bool) -> u32 {
     if native {
         return insert_commands(writes.iter().map(|write| write_size(&write.model)));
     }
-    // The inserts of each request, by collection (`None`: a write of its own).
-    let mut requests: Vec<(Option<&Namespace>, Vec<usize>)> = Vec::new();
-    for write in writes {
-        let WriteModel::Insert(document) = &write.model else {
-            requests.push((None, Vec::new()));
-            continue;
+    bulk::grouped(writes, ordered).into_iter().fold(0_u32, |commands, positions| {
+        let request = match &writes[positions[0]].model {
+            WriteModel::Insert(_) => {
+                insert_commands(positions.iter().map(|&position| write_size(&writes[position].model)))
+            }
+            _ => 1,
         };
-        let size = document.as_bytes().len();
-        let same = |request: &&mut (Option<&Namespace>, Vec<usize>)| request.0 == Some(&write.namespace);
-        let found = if ordered { requests.last_mut().filter(same) } else { requests.iter_mut().find(same) };
-        match found {
-            Some((_, sizes)) => sizes.push(size),
-            None => requests.push((Some(&write.namespace), vec![size])),
-        }
-    }
-    requests.into_iter().fold(0_u32, |commands, (namespace, sizes)| {
-        commands.saturating_add(if namespace.is_some() { insert_commands(sizes) } else { 1 })
+        commands.saturating_add(request)
     })
 }
 
+/// The size of an update (a document of operators, or a pipeline), for an observed call.
 fn update_size(update: &Update) -> usize {
     match update {
         Update::Document(update) => update.as_bytes().len(),
@@ -1281,6 +1272,63 @@ mod tests {
         assert_eq!(insert_commands([large, large, large, 40, large]), 2);
         assert_eq!(insert_commands([MAX_INSERT_BYTES, 1, MAX_INSERT_BYTES - 1]), 2);
         assert_eq!(insert_commands([MAX_INSERT_BYTES, 1, MAX_INSERT_BYTES]), 3);
+    }
+
+    #[test]
+    fn bulk_writes_are_counted_in_the_commands_they_send() {
+        let insert =
+            |collection| Write::new(Namespace::new("db", collection), WriteModel::Insert(rawdoc! { "_id": 1 }));
+        let delete = |collection| {
+            let request = DeleteRequest { filter: rawdoc! { "_id": 1 }, many: false, options: Default::default() };
+            Write::new(Namespace::new("db", collection), WriteModel::Delete(request))
+        };
+        let writes = [insert("a"), delete("a"), insert("b"), insert("a"), delete("b")];
+        // One `bulkWrite` command.
+        assert_eq!(bulk_commands(&writes, true, false), 1);
+        assert_eq!(bulk_commands(&writes, true, true), 1);
+        // An `insert` for each collection, and a command for each other write.
+        assert_eq!(bulk_commands(&writes, false, false), 4);
+        // In order, only consecutive inserts into one collection go together.
+        assert_eq!(bulk_commands(&writes, false, true), 5);
+
+        // Commands are split as the driver splits them.
+        let mut many = vec![insert("a"); MAX_INSERT_DOCUMENTS + 1];
+        assert_eq!(bulk_commands(&many, true, false), 2);
+        assert_eq!(bulk_commands(&many, false, true), 2);
+        many.push(delete("a"));
+        many.push(insert("b"));
+        assert_eq!(bulk_commands(&many, true, false), 2);
+        assert_eq!(bulk_commands(&many, false, false), 4);
+    }
+
+    #[test]
+    fn the_size_of_a_write_is_what_it_sends_to_be_written() {
+        let document = rawdoc! { "_id": 1, "name": "Ada" };
+        let size = document.as_bytes().len();
+        let insert = WriteModel::Insert(document.clone());
+        assert_eq!(write_size(&insert), size);
+        let replace = WriteModel::Replace(ReplaceRequest {
+            filter: rawdoc! { "_id": 1 },
+            replacement: document.clone(),
+            upsert: false,
+            options: Default::default(),
+        });
+        assert_eq!(write_size(&replace), size);
+        let set = rawdoc! { "$set": { "name": "Ada" } };
+        let update = |update| {
+            WriteModel::Update(UpdateRequest {
+                filter: rawdoc! { "_id": 1 },
+                update,
+                many: false,
+                upsert: false,
+                array_filters: None,
+                options: Default::default(),
+            })
+        };
+        assert_eq!(write_size(&update(Update::Document(set.clone()))), set.as_bytes().len());
+        assert_eq!(write_size(&update(Update::Pipeline(vec![set.clone(), set.clone()]))), 2 * set.as_bytes().len());
+        let delete = WriteModel::Delete(DeleteRequest { filter: document, many: false, options: Default::default() });
+        assert_eq!(write_size(&delete), 0);
     }
 
     /// A backend whose shutdown takes `takes`, or never ends (`None`), as the driver's sometimes

@@ -16,6 +16,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, ObjectId, field
+from bsonic._core import encode
 from tests.integration.conftest import FailPoints
 
 
@@ -449,3 +450,89 @@ async def test_writes_whose_answer_is_lost_have_unknown_outcomes(
             await asyncio.sleep(0.1)
         else:
             pytest.fail("the writes whose answer was lost were not applied")
+
+
+# ---- middleware and usage records ------------------------------------------------------------------
+
+
+async def test_middleware_sees_the_database_of_each_write_of_a_batch_writer(
+    client: bsonic.Client, models: bsonic.Client, database: bsonic.Database
+) -> None:
+    other = client[f"{database.name}_x"]
+
+    class Entry(bsonic.Model, collection="entries", database=other.name):
+        note: Attr[str]
+
+    seen: list[tuple[str, str | None, str | None, type | None]] = []
+
+    async def tenant_guard(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
+        seen.append((request.operation, request.database, request.collection, request.model))
+        if request.database is not None and request.database != database.name:
+            raise PermissionError(f"{request.operation} on {request.database}")
+        return await call_next(request)
+
+    remove = models.use(tenant_guard)
+    try:
+        account, entry, cart = Account(owner="ada"), Entry(note="a"), Cart(items=["pen"])
+        batch = models.batch_writer()
+        batch.create(account)
+        batch.create(entry)
+        batch.create(cart)
+        with pytest.raises(bsonic.BatchWriteError) as caught:
+            await batch.flush()
+        assert isinstance(caught.value.__cause__, PermissionError)
+        assert [write.target for write in caught.value.unsent] == [entry]
+        assert caught.value.result == bsonic.BatchWriteResult(created=2)
+        assert seen == [
+            ("bulk_write", database.name, None, None),  # the database of the collections it writes to
+            ("bulk_write", other.name, "entries", Entry),
+        ]
+        assert account.is_loaded
+        assert cart.is_loaded
+        assert not entry.is_loaded
+        assert await client[other.name]["entries"].find_one({}) is None
+        # The writes to one collection name it, and their model.
+        seen.clear()
+        await models.model(Account).batch_create([Account(owner="b")])
+        async with models.batch_writer() as writer:
+            writer.create(Account(owner="c"))
+        assert seen == [("bulk_write", database.name, "accounts", Account)] * 2
+    finally:
+        remove()
+        await other.drop()
+
+
+async def test_usage_records_count_what_a_batch_wrote(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    batch = [Member(email=f"r{n}@example.com") for n in range(3)]
+    with bsonic.collect() as usage:
+        await members.batch_create(batch)
+    (record,) = usage.records
+    assert (record.operation, record.command, record.collection, record.model) == (
+        "bulk_write",
+        "bulkWrite",
+        "members",
+        "Member",
+    )
+    sizes = [len(encode(await stored(models, Member, member.id) or {})) for member in batch]
+    assert (record.documents_written, record.bytes_written) == (3, sum(sizes))
+    assert (record.attempts, record.retries, record.error) == (1, 0, None)  # one insert command
+
+    account = await models.model(Account).create(Account(owner="ada", balance=10))
+    cart = await models.model(Cart).create(Cart(items=["book"]))
+    # Known before the batch: a client asks for the server's version (a command) once, when an
+    # operation first needs it, and the operation's record counts that command too.
+    version = await models.server_version()
+    with bsonic.collect() as usage:
+        async with models.batch_writer() as writer:
+            writer.create(Cart(items=["pen"]))
+            writer.update(account, Account.balance.decrement(4))
+            writer.delete(cart)
+    (record,) = usage.records
+    assert (record.database, record.collection, record.model) == (members.collection.database.name, None, None)
+    assert record.documents_written == 3
+    assert record.bytes_written > 0
+    # One bulkWrite command on MongoDB 8.0 and later; before, an insert, an update and a delete.
+    commands = 1 if version >= (8, 0) else 3
+    assert (record.attempts, record.retries) == (commands, 0)

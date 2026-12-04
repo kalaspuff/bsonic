@@ -154,7 +154,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   'bsonic[otel]'`; `Client(telemetry=bsonic.Telemetry(...))`, recorded once the application
   configures an SDK): a `CLIENT` span per command in OpenTelemetry's database conventions for
   MongoDB (`find users`, `getMore users`, ...; never the query's values), `transaction` and
-  `run_transaction` spans, `db.client.operation.duration`, returned rows, documents written,
+  `run_transaction` spans, a `User.save` span around the commands of each model operation that may
+  send several (a write and the read that says why it was refused, a batch, a query's `all()`),
+  `db.client.operation.duration`, returned rows, documents written,
   bytes, retries and the connection pools' `db.client.connection.*` metrics.
   `bsonic.collect()` records each operation's duration, attempts, documents and bytes read and
   written, and errors (`usage.summary()`); `client.use(middleware)` runs code around every
@@ -170,9 +172,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   Each write is prepared and explained as the repository's method of the same name does it, and
   the batch goes in one call: one `bulkWrite` command on MongoDB 8.0 and later; before 8.0, an
   `insert_many` per collection and a request for each other write, so that every write still gets
-  its own outcome. Inserts alone go as an `insert_many` per collection on every version. Batches
-  are unordered unless `ordered=True`, which stops at the first write that fails, one that matched
-  nothing too. They are not atomic: they return a
+  its own outcome. Inserts alone go as an `insert_many` per collection on every version. A batch
+  writer that writes to several databases sends an operation for each, so that middleware sees
+  the database of every write. Batches are unordered unless `ordered=True`, which stops at the
+  first write that fails, one that matched nothing too. They are not atomic: they return a
   `BatchWriteResult` (`.created`, `.replaced`, `.updated`, `.deleted`), or raise `BatchWriteError`
   with each failed write and its error (`.failed`), the writes not sent (`.unsent`), what was
   written (`.result`) and a `.write_concern_error`. A write whose request lost its answer (or that

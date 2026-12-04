@@ -14,7 +14,9 @@ with the same hooks, checks, automatic fields and errors, and the writes go to M
 on MongoDB 8.0 and later as one ``bulkWrite`` command across collections (which the driver splits
 at the server's limits), before 8.0 the inserts into each collection as one ``insert_many``, and
 every other write as a request of its own (each gets its own answer), sent concurrently. Inserts
-alone go as an ``insert_many`` per collection on every version.
+alone go as an ``insert_many`` per collection on every version. A batch that writes to several
+databases sends the writes of each database as an operation of its own, so that middleware sees
+the database (``Request.database``) of every write.
 
 Batches are unordered by default: MongoDB may apply their writes in any order, and goes on after
 a write fails. With ``ordered=True`` they are applied in order, and the first that fails stops
@@ -56,7 +58,9 @@ if TYPE_CHECKING:
 
     from bsonic._core import BulkWriteOutcome, BulkWriteSpec
     from bsonic.client import Client
+    from bsonic.collection import Collection
     from bsonic.concerns import WriteConcern
+    from bsonic.database import Database
     from bsonic.expressions import Condition, RawPipeline, UpdateAction
     from bsonic.repository import _Prepared
 
@@ -76,7 +80,12 @@ _AFTER: dict[str, str] = {
 #: Outcomes of ``CoreClient.bulk_write``.
 _INSERTED, _UPDATED, _DELETED, _FAILED, _NOT_SENT, _UNKNOWN = range(6)
 
-type Send = Callable[[list[BulkWriteSpec]], Awaitable[tuple[list[BulkWriteOutcome], Any, Any]]]
+#: Writes of a batch that go in one request: all of them are to collections of one database.
+type Part = Sequence[tuple[Queued, _Prepared]]
+
+#: Sends a part of a batch: an outcome for each write, the write concern error, and the failure that
+#: left writes without an answer (``CoreClient.bulk_write``).
+type Send = Callable[[Part], Awaitable[tuple[list[BulkWriteOutcome], Any, Any]]]
 
 
 @dataclass(slots=True)
@@ -136,13 +145,19 @@ def note(error: BaseException, position: int, entry: Queued) -> None:
     error.add_note(f"(write {position} of the batch: {entry.kind}() of a {entry.model.__name__})")
 
 
+def requests(part: Part) -> list[BulkWriteSpec]:
+    """The writes of ``part`` as ``CoreClient.bulk_write`` takes them."""
+    return [write.request() for _, write in part]
+
+
 async def write_batch(
     prepared: Sequence[tuple[Queued, _Prepared]], send: Send, *, ordered: bool = False
 ) -> BatchWriteResult:
     """Sends prepared writes with ``send``, settles each with its outcome, and runs ``after_*`` hooks.
 
-    ``send`` applies the batch's order; ``ordered`` says whether it does, so that the batch
-    stops at a write that matched nothing too (:func:`_send`).
+    ``send`` sends a part of the batch, whose writes are all in one database, and applies the
+    batch's order; ``ordered`` says whether it does, so that the batch stops at a write that
+    matched nothing too (:func:`_send`).
 
     Raises:
         BatchWriteError: Writes failed, were not sent, or were not acknowledged as the write
@@ -253,37 +268,52 @@ def _may_match_nothing(write: _Prepared) -> bool:
     return write.kind == "delete" and write.conditional
 
 
+def _database(write: _Prepared) -> str:
+    return write.repository.collection.database.name
+
+
+def _ends_part(prepared: Part, index: int) -> bool:
+    """Whether a part of an ordered batch ends at the write at ``index``.
+
+    It does at a write that may match nothing, and at the last write before one to another
+    database.
+    """
+    write = prepared[index][1]
+    following = index + 1
+    return _may_match_nothing(write) or (
+        following < len(prepared) and _database(prepared[following][1]) != _database(write)
+    )
+
+
 async def _send(
-    prepared: Sequence[tuple[Queued, _Prepared]], send: Send, ordered: bool
+    prepared: Part, send: Send, ordered: bool
 ) -> tuple[list[BulkWriteOutcome], Any, Any, dict[int, Explained]]:
     """Sends the batch: an outcome for each write, and what else the answers said.
 
     It returns the outcomes, the write concern error, the failure that left writes without an
     answer, and the errors of the writes that matched nothing that it read already.
 
-    MongoDB stops an ordered bulk write only at a write it refuses: a write that matched nothing
-    (a stale version, a condition that does not hold) is an answer like any other, and the writes
-    after it are applied. So an ordered batch goes in parts that each end at a write that may
-    match nothing, and the next part goes only if that write did not fail.
+    The writes to each database go in parts of their own (an operation each, which middleware
+    sees the database of). MongoDB stops an ordered bulk write only at a write it refuses: a write
+    that matched nothing (a stale version, a condition that does not hold) is an answer like any
+    other, and the writes after it are applied. So an ordered batch goes in parts that each end at
+    a write that may match nothing (or before a write to another database), and the next part goes
+    only if that write did not fail.
 
     Raises:
-        BsonicError: The first part was not sent (nothing was written).
+        Exception: Nothing was sent: what the first part raised.
     """
     if not ordered:
-        outcomes, concern, error = await send([write.request() for _, write in prepared])
-        return outcomes, concern, error, {}
+        return await _send_unordered(prepared, send)
     outcomes: list[BulkWriteOutcome] = []
     concern: Any = None
     error: Any = None
     explained: dict[int, Explained] = {}
     while len(outcomes) < len(prepared):
         start = len(outcomes)
-        end = next(
-            (index + 1 for index in range(start, len(prepared)) if _may_match_nothing(prepared[index][1])),
-            len(prepared),
-        )
+        end = next((index + 1 for index in range(start, len(prepared)) if _ends_part(prepared, index)), len(prepared))
         try:
-            answered, part_concern, part_error = await send([write.request() for _, write in prepared[start:end]])
+            answered, part_concern, part_error = await send(prepared[start:end])
         except Exception as problem:
             if not outcomes:
                 raise
@@ -301,6 +331,36 @@ async def _send(
                 break
     outcomes.extend((_NOT_SENT, None) for _ in range(len(outcomes), len(prepared)))
     return outcomes, concern, error, explained
+
+
+async def _send_unordered(prepared: Part, send: Send) -> tuple[list[BulkWriteOutcome], Any, Any, dict[int, Explained]]:
+    """Sends an unordered batch: in one part, or a part for each database it writes to (each goes on its own)."""
+    parts: dict[str, list[int]] = {}
+    for index, (_, write) in enumerate(prepared):
+        parts.setdefault(_database(write), []).append(index)
+    if len(parts) == 1:
+        outcomes, concern, error = await send(prepared)
+        return outcomes, concern, error, {}
+    outcomes = [(_NOT_SENT, None)] * len(prepared)
+    concern: Any = None
+    error: Any = None
+    refused: Exception | None = None  # why the first part that was not sent was not
+    sent = False
+    for positions in parts.values():
+        try:
+            answered, part_concern, part_error = await send([prepared[index] for index in positions])
+        except Exception as problem:  # noqa: BLE001 - its writes were not sent; raised if no part was
+            refused = problem if refused is None else refused
+            continue
+        sent = True
+        for index, outcome in zip(positions, answered, strict=True):
+            outcomes[index] = outcome
+        concern = part_concern if concern is None else concern
+        error = part_error if error is None else error
+    if not sent:
+        assert refused is not None
+        raise refused
+    return outcomes, concern, error if error is not None else refused, {}
 
 
 def _matched_nothing(outcome: BulkWriteOutcome) -> bool:
@@ -330,6 +390,21 @@ async def _explained(reason: Awaitable[BsonicError]) -> Explained:
         return await reason, None
     except Exception as problem:  # noqa: BLE001 - the write's error says the read failed
         return None, problem
+
+
+def _target(part: Part) -> Database | Collection:
+    """What a request of a batch writer acts on, as middleware and spans see it.
+
+    The collection it writes to (named with its model, when the writes are of one model's
+    repository), or the database of the collections it writes to.
+    """
+    collection = part[0][1].repository.collection
+    collections = [write.repository.collection for _, write in part]
+    if any(other != collection for other in collections):
+        return collection.database
+    if any(other._model is not collection._model for other in collections):
+        return collection.database[collection.name]  # models that share the collection: it names none
+    return collection
 
 
 def _unknown(entry: Queued, cause: BsonicError | None) -> WriteOutcomeUnknownError:
@@ -512,6 +587,14 @@ class BatchWriter:
         """
         pending, self._pending = self._pending, []
         self._instances = set()
+        if not pending:
+            return BatchWriteResult()
+        # One span is the parent of the batch's commands: named by its model, if it has only one.
+        models = {entry.repository.model_class for entry in pending}
+        with self.client._model_span(models.pop() if len(models) == 1 else None, "batch_write"):
+            return await self._flush(pending)
+
+    async def _flush(self, pending: list[Queued]) -> BatchWriteResult:
         prepared: list[tuple[Queued, _Prepared]] = []
         for position, entry in enumerate(pending):
             try:
@@ -529,9 +612,11 @@ class BatchWriter:
 
         answered = False
 
-        async def send(requests: list[BulkWriteSpec]) -> tuple[list[BulkWriteOutcome], Any, Any]:
+        async def send(part: Part) -> tuple[list[BulkWriteOutcome], Any, Any]:
             nonlocal answered
-            outcomes = await self.client._bulk_write(requests, ordered=self.ordered, concerns=self._concerns)
+            outcomes = await self.client._bulk_write(
+                requests(part), ordered=self.ordered, concerns=self._concerns, target=_target(part)
+            )
             answered = True
             return outcomes
 

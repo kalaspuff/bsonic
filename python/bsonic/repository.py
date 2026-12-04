@@ -650,15 +650,16 @@ class Repository[M: Model]:
 
         It sends ``{"_id": {"$in": [...]}}`` for every thousand ids.
         """
-        keys = [self._id_path._encode(value) for value in ids]
-        found: dict[Any, M] = {}
-        unique = list(dict.fromkeys(keys))
-        for start in range(0, len(unique), _BATCH_GET_CHUNK):
-            chunk = unique[start : start + _BATCH_GET_CHUNK]
-            query = self.find().filter(raw_filter({"_id": {"$in": chunk}}))
-            async for instance in query:
-                found[self._id_path._encode(_get(instance, "id"))] = instance
-        return [found[key] for key in keys if key in found]
+        with self.client._model_span(self.model_class, "batch_get"):
+            keys = [self._id_path._encode(value) for value in ids]
+            found: dict[Any, M] = {}
+            unique = list(dict.fromkeys(keys))
+            for start in range(0, len(unique), _BATCH_GET_CHUNK):
+                chunk = unique[start : start + _BATCH_GET_CHUNK]
+                query = self.find().filter(raw_filter({"_id": {"$in": chunk}}))
+                async for instance in query:
+                    found[self._id_path._encode(_get(instance, "id"))] = instance
+            return [found[key] for key in keys if key in found]
 
     def find(self, *conditions: Condition | bool) -> Query[M]:
         """A query of the documents that meet every condition (none: every document); nothing is read yet.
@@ -698,7 +699,8 @@ class Repository[M: Model]:
                 fields of a unique index).
             ValidationError: A model validator refused the instance, or a value cannot be stored.
         """
-        return await self._create(await self._prepare_create(instance, "create"))
+        with self.client._model_span(self.model_class, "create"):
+            return await self._create(await self._prepare_create(instance, "create"))
 
     async def _prepare_create(self, instance: Any, method: str) -> _Prepared:
         cls = self._own(instance, method)
@@ -732,18 +734,19 @@ class Repository[M: Model]:
             ValueError: A field declared ``immutable=True`` changed since the instance was read.
             UniqueConstraintError: Another document has the value of a unique field.
         """
-        write = await self._prepare_put(instance, "put")
-        assert write.filter is not None
-        assert write.document is not None
-        try:
-            await self.collection.replace_one(
-                write.filter, typing.cast("Mapping[str, Any]", write.document), upsert=True
-            )
-        except DuplicateKeyError as error:
-            raise await self._duplicate(write.cls, write.id_value, error) from error
-        self._written(instance, write.document, write.stamps)
-        await _run_hooks(instance, write.info.schema, "after_save")
-        return instance
+        with self.client._model_span(self.model_class, "put"):
+            write = await self._prepare_put(instance, "put")
+            assert write.filter is not None
+            assert write.document is not None
+            try:
+                await self.collection.replace_one(
+                    write.filter, typing.cast("Mapping[str, Any]", write.document), upsert=True
+                )
+            except DuplicateKeyError as error:
+                raise await self._duplicate(write.cls, write.id_value, error) from error
+            self._written(instance, write.document, write.stamps)
+            await _run_hooks(instance, write.info.schema, "after_save")
+            return instance
 
     async def _prepare_put(self, instance: Any, method: str) -> _Prepared:
         cls = self._own(instance, method)
@@ -786,22 +789,23 @@ class Repository[M: Model]:
             UniqueConstraintError: Another document has the new value of a unique field.
             ValueError: The id, or a field declared ``immutable=True``, changed.
         """
-        write = await self._prepare_save(instance, condition, "save")
-        if write is None:
+        with self.client._model_span(self.model_class, "save"):
+            write = await self._prepare_save(instance, condition, "save")
+            if write is None:
+                return instance
+            if write.kind == "create":
+                return await self._create(write)
+            assert write.filter is not None
+            assert write.document is not None
+            try:
+                result = await self.collection.update_one(write.filter, write.update)
+            except DuplicateKeyError as error:
+                raise await self._duplicate(write.cls, write.id_value, error) from error
+            if result.matched_count == 0:
+                raise await write.refusal("save")
+            self._written(instance, write.document, write.stamps)
+            await _run_hooks(instance, write.info.schema, "after_save")
             return instance
-        if write.kind == "create":
-            return await self._create(write)
-        assert write.filter is not None
-        assert write.document is not None
-        try:
-            result = await self.collection.update_one(write.filter, write.update)
-        except DuplicateKeyError as error:
-            raise await self._duplicate(write.cls, write.id_value, error) from error
-        if result.matched_count == 0:
-            raise await write.refusal("save")
-        self._written(instance, write.document, write.stamps)
-        await _run_hooks(instance, write.info.schema, "after_save")
-        return instance
 
     def _check_save(self, instance: Any, condition: Condition | bool | None, method: str) -> None:
         """Refuses a condition on the save of an instance that was not read, which creates it."""
@@ -997,42 +1001,45 @@ class Repository[M: Model]:
                 upsert would leave a required field without a value, there is no action, or
                 MongoDB 7.0 would refuse the write without the shard key.
         """
-        write = await self._prepare_update(self._plan_update(target, actions, condition, upsert, shard_key, "update"))
-        instance = write.instance
-        filter = write.filter
-        assert filter is not None
-        if returning:
-            await self._check_shard_key(filter, "update", instance=instance is not None)
-        try:
+        with self.client._model_span(self.model_class, "update"):
+            write = await self._prepare_update(
+                self._plan_update(target, actions, condition, upsert, shard_key, "update")
+            )
+            instance = write.instance
+            filter = write.filter
+            assert filter is not None
             if returning:
-                data = await self.collection._find_and_modify_raw(
-                    filter, update=write.update, upsert=upsert, return_after=True, array_filters=write.array_filters
-                )
-                written = data is not None
-            else:
-                result = await self.collection.update_one(
-                    filter, write.update, upsert=upsert, array_filters=write.array_filters
-                )
-                written = result.matched_count > 0 or result.upserted_id is not None
-                data = None
-        except DuplicateKeyError as error:
-            if upsert and error.index_name == "_id_":
-                # The document exists, and the filter's other conditions do not hold.
-                raise await write.refusal("update") from error
-            raise await self._duplicate(write.cls, write.id_value, error) from error
-        if not written:
-            raise await write.refusal("update")
-        if data is None:  # returning=False: the instance is left as it was
-            if instance is not None:
-                await _run_hooks(instance, write.info.schema, "after_update")
-            return None
-        if instance is None:
-            return self._load(data)
-        self._refill(instance, data)
-        if self._loads:
-            _after_load(instance)
-        await _run_hooks(instance, write.info.schema, "after_update")
-        return instance
+                await self._check_shard_key(filter, "update", instance=instance is not None)
+            try:
+                if returning:
+                    data = await self.collection._find_and_modify_raw(
+                        filter, update=write.update, upsert=upsert, return_after=True, array_filters=write.array_filters
+                    )
+                    written = data is not None
+                else:
+                    result = await self.collection.update_one(
+                        filter, write.update, upsert=upsert, array_filters=write.array_filters
+                    )
+                    written = result.matched_count > 0 or result.upserted_id is not None
+                    data = None
+            except DuplicateKeyError as error:
+                if upsert and error.index_name == "_id_":
+                    # The document exists, and the filter's other conditions do not hold.
+                    raise await write.refusal("update") from error
+                raise await self._duplicate(write.cls, write.id_value, error) from error
+            if not written:
+                raise await write.refusal("update")
+            if data is None:  # returning=False: the instance is left as it was
+                if instance is not None:
+                    await _run_hooks(instance, write.info.schema, "after_update")
+                return None
+            if instance is None:
+                return self._load(data)
+            self._refill(instance, data)
+            if self._loads:
+                _after_load(instance)
+            await _run_hooks(instance, write.info.schema, "after_update")
+            return instance
 
     def _plan_update(
         self,
@@ -1247,70 +1254,73 @@ class Repository[M: Model]:
                 filter, or the filter compares a field with ``None``.
             UniqueConstraintError: Another unique index refused the new document.
         """
-        model = self.model_class
-        name = model.__name__
-        kind = self._kind(model)
-        document = compile_filter(_condition(filter), model)
-        equal = _equal_values(document)
-        index = self._unique_index(frozenset(equal)) if equal else None
-        if equal is None or index is None:
-            raise TypeError(
-                f"get_or_create() of {name} takes equality on the fields of one of its unique indexes "
-                f"({self._unique_choices()}): with other conditions, callers that race could create two documents"
-            )
-        for path, value in equal.items():
-            if value is None:
-                raise ValueError(
-                    f"get_or_create() of {name}: the filter compares {path} with None; a unique index tells documents "
-                    "apart by their values, so give one"
+        with self.client._model_span(self.model_class, "get_or_create"):
+            model = self.model_class
+            name = model.__name__
+            kind = self._kind(model)
+            document = compile_filter(_condition(filter), model)
+            equal = _equal_values(document)
+            index = self._unique_index(frozenset(equal)) if equal else None
+            if equal is None or index is None:
+                raise TypeError(
+                    f"get_or_create() of {name} takes equality on the fields of one of its unique indexes "
+                    f"({self._unique_choices()}): with other conditions, callers that race could create two documents"
                 )
-        paths: Mapping[str, Path[Any]] = type.__getattribute__(model, "__bsonic_paths__")
-        actions: list[UpdateAction] = []
-        for key, value in values.items():
-            path = paths.get(key)
-            if path is None:
-                close = difflib.get_close_matches(key, list(paths), n=1)
-                hint = f"; did you mean {close[0]}=?" if close else ""
-                raise TypeError(f"get_or_create() of {name} got {key}=, which is not a field{hint}")
-            if str(path).partition(".")[0] in {key.partition(".")[0] for key in equal}:
-                raise ValueError(f"get_or_create() of {name}: {key} has its value from the filter; leave out {key}=")
-            actions.append(path.set_on_insert(value))
-        update: dict[str, Any] = compile_update(actions, model).update if actions else {}
-        inserts = update.setdefault("$setOnInsert", {})
-        now = _now()
-        for spec, value in ((kind.created_at, now), (kind.updated_at, now), (kind.version, None)):
-            if spec is not None:
-                inserts[spec.stored] = _token() if value is None else value
-        given, partial = _equalities(document, kind)
-        self._complete(update, model, kind, None, given, partial)
-        query = self._scoped(document)
-        await self._check_shard_key(query, "get_or_create")
-        try:
-            data = await self.collection._find_and_modify_raw(query, update=update, upsert=True)
-        except DuplicateKeyError as error:
-            if error.index_name != index:
-                raise await self._duplicate(model, MISSING, error) from error
-            # Another caller inserted it first, and the server did not turn this upsert into an
-            # update of its document (it does only for a filter of equalities alone): again.
+            for path, value in equal.items():
+                if value is None:
+                    raise ValueError(
+                        f"get_or_create() of {name}: the filter compares {path} with None; a unique index tells "
+                        "documents apart by their values, so give one"
+                    )
+            paths: Mapping[str, Path[Any]] = type.__getattribute__(model, "__bsonic_paths__")
+            actions: list[UpdateAction] = []
+            for key, value in values.items():
+                path = paths.get(key)
+                if path is None:
+                    close = difflib.get_close_matches(key, list(paths), n=1)
+                    hint = f"; did you mean {close[0]}=?" if close else ""
+                    raise TypeError(f"get_or_create() of {name} got {key}=, which is not a field{hint}")
+                if str(path).partition(".")[0] in {key.partition(".")[0] for key in equal}:
+                    raise ValueError(
+                        f"get_or_create() of {name}: {key} has its value from the filter; leave out {key}="
+                    )
+                actions.append(path.set_on_insert(value))
+            update: dict[str, Any] = compile_update(actions, model).update if actions else {}
+            inserts = update.setdefault("$setOnInsert", {})
+            now = _now()
+            for spec, value in ((kind.created_at, now), (kind.updated_at, now), (kind.version, None)):
+                if spec is not None:
+                    inserts[spec.stored] = _token() if value is None else value
+            given, partial = _equalities(document, kind)
+            self._complete(update, model, kind, None, given, partial)
+            query = self._scoped(document)
+            await self._check_shard_key(query, "get_or_create")
             try:
                 data = await self.collection._find_and_modify_raw(query, update=update, upsert=True)
-            except DuplicateKeyError as again:
-                raise await self._duplicate(model, MISSING, again) from again
-        if data is not None:
-            return self._load(data), False
-        # The document as the server inserted it: the filter's equalities, then $setOnInsert.
-        inserted: dict[str, Any] = {}
-        if "_id" in equal:
-            inserted["_id"] = equal["_id"]
-        elif "_id" in inserts:
-            inserted["_id"] = inserts["_id"]
-        for key, value in [*equal.items(), *update["$setOnInsert"].items()]:
-            holder = inserted
-            *parents, last = key.split(".")
-            for parent in parents:
-                holder = holder.setdefault(parent, {})
-            holder[last] = value
-        return self._load(_core.encode(inserted)), True
+            except DuplicateKeyError as error:
+                if error.index_name != index:
+                    raise await self._duplicate(model, MISSING, error) from error
+                # Another caller inserted it first, and the server did not turn this upsert into an
+                # update of its document (it does only for a filter of equalities alone): again.
+                try:
+                    data = await self.collection._find_and_modify_raw(query, update=update, upsert=True)
+                except DuplicateKeyError as again:
+                    raise await self._duplicate(model, MISSING, again) from again
+            if data is not None:
+                return self._load(data), False
+            # The document as the server inserted it: the filter's equalities, then $setOnInsert.
+            inserted: dict[str, Any] = {}
+            if "_id" in equal:
+                inserted["_id"] = equal["_id"]
+            elif "_id" in inserts:
+                inserted["_id"] = inserts["_id"]
+            for key, value in [*equal.items(), *update["$setOnInsert"].items()]:
+                holder = inserted
+                *parents, last = key.split(".")
+                for parent in parents:
+                    holder = holder.setdefault(parent, {})
+                holder[last] = value
+            return self._load(_core.encode(inserted)), True
 
     def _unique_index(self, paths: frozenset[str]) -> str | None:
         """The name of a unique index of the model's documents on exactly these stored paths."""
@@ -1354,21 +1364,22 @@ class Repository[M: Model]:
             DocumentDecodeError: The deleted document does not fit the model (it is deleted).
             ValueError: MongoDB 7.0 would refuse the delete without the shard key.
         """
-        write = await self._prepare_delete(self._plan_delete(target, condition, shard_key, "delete"))
-        instance = write.instance
-        assert write.filter is not None
-        await self._check_shard_key(write.filter, "delete", instance=instance is not None)
-        data = await self.collection._find_and_modify_raw(write.filter)
-        if data is None:
-            refusal = await write.refusal("delete")
-            if not isinstance(refusal, DocumentNotFoundError):
-                raise refusal
-            return None
-        deleted = self._deleted(data)
-        if instance is not None:
-            object.__setattr__(instance, "_bsonic_raw", None)
-            await _run_hooks(instance, write.info.schema, "after_delete")
-        return deleted
+        with self.client._model_span(self.model_class, "delete"):
+            write = await self._prepare_delete(self._plan_delete(target, condition, shard_key, "delete"))
+            instance = write.instance
+            assert write.filter is not None
+            await self._check_shard_key(write.filter, "delete", instance=instance is not None)
+            data = await self.collection._find_and_modify_raw(write.filter)
+            if data is None:
+                refusal = await write.refusal("delete")
+                if not isinstance(refusal, DocumentNotFoundError):
+                    raise refusal
+                return None
+            deleted = self._deleted(data)
+            if instance is not None:
+                object.__setattr__(instance, "_bsonic_raw", None)
+                await _run_hooks(instance, write.info.schema, "after_delete")
+            return deleted
 
     def _plan_delete(
         self, target: Any, condition: Condition | bool | None, shard_key: Mapping[str, Any], method: str
@@ -1440,30 +1451,31 @@ class Repository[M: Model]:
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
                 equality on the whole shard key.
         """
-        if return_document not in ("before", "after"):
-            raise ValueError(f'return_document is "before" or "after", got {return_document!r}')
-        model = self.model_class
-        kind = self._kind(model)
-        update, array_filters, guards = self._compile_update(actions, model, kind)
-        document = compile_filter(_condition(filter), model)
-        guard_filters = [compile_filter(guard, model) for guard, _ in guards]
-        query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
-        if upsert:
-            given, partial = _equalities(document, kind)
-            self._complete(update, model, kind, None, given, partial)
-        await self._check_shard_key(query, "find_one_and_update")
-        try:
-            data = await self.collection._find_and_modify_raw(
-                query,
-                update=update,
-                sort=_sort(sort, model),
-                upsert=upsert,
-                return_after=return_document == "after",
-                array_filters=array_filters or None,
-            )
-        except DuplicateKeyError as error:
-            raise await self._duplicate(model, MISSING, error) from error
-        return None if data is None else self._load(data)
+        with self.client._model_span(self.model_class, "find_one_and_update"):
+            if return_document not in ("before", "after"):
+                raise ValueError(f'return_document is "before" or "after", got {return_document!r}')
+            model = self.model_class
+            kind = self._kind(model)
+            update, array_filters, guards = self._compile_update(actions, model, kind)
+            document = compile_filter(_condition(filter), model)
+            guard_filters = [compile_filter(guard, model) for guard, _ in guards]
+            query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
+            if upsert:
+                given, partial = _equalities(document, kind)
+                self._complete(update, model, kind, None, given, partial)
+            await self._check_shard_key(query, "find_one_and_update")
+            try:
+                data = await self.collection._find_and_modify_raw(
+                    query,
+                    update=update,
+                    sort=_sort(sort, model),
+                    upsert=upsert,
+                    return_after=return_document == "after",
+                    array_filters=array_filters or None,
+                )
+            except DuplicateKeyError as error:
+                raise await self._duplicate(model, MISSING, error) from error
+            return None if data is None else self._load(data)
 
     async def find_one_and_delete(
         self, filter: Condition | bool, /, *, sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None = None
@@ -1475,11 +1487,12 @@ class Repository[M: Model]:
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
                 equality on the whole shard key.
         """
-        model = self.model_class
-        query = self._scoped(compile_filter(_condition(filter), model))
-        await self._check_shard_key(query, "find_one_and_delete")
-        data = await self.collection._find_and_modify_raw(query, sort=_sort(sort, model))
-        return None if data is None else self._deleted(data)
+        with self.client._model_span(self.model_class, "find_one_and_delete"):
+            model = self.model_class
+            query = self._scoped(compile_filter(_condition(filter), model))
+            await self._check_shard_key(query, "find_one_and_delete")
+            data = await self.collection._find_and_modify_raw(query, sort=_sort(sort, model))
+            return None if data is None else self._deleted(data)
 
     async def update_many(self, filter: Condition | bool, /, *actions: UpdateAction) -> UpdateResult:
         """Applies update actions to every document that meets ``filter`` (no instance hooks).
@@ -1592,32 +1605,33 @@ class Repository[M: Model]:
     async def _batch(
         self, kind: Literal["create", "put", "delete"], targets: Iterable[Any], ordered: bool, method: str
     ) -> BatchWriteResult:
-        from bsonic.batch import Queued, prepare, write_batch
+        with self.client._model_span(self.model_class, method):
+            from bsonic.batch import Queued, prepare, requests, write_batch
 
-        if isinstance(targets, (str, bytes, Mapping, Model)) or not isinstance(targets, Iterable):
-            raise TypeError(f"{method}() takes an iterable of instances, got {type(targets).__name__}")
-        if not isinstance(ordered, bool):
-            raise TypeError(f"ordered must be a bool, got {type(ordered).__name__}")
-        queued: list[Queued] = []
-        seen: set[int] = set()
-        for target in targets:
-            if kind == "delete":
-                queued.append(Queued(kind, self, target, plan=self._plan_delete(target, None, {}, method)))
-            else:
-                self._own(target, method)
-                queued.append(Queued(kind, self, target))
-            if isinstance(target, Model):
-                if id(target) in seen:
-                    raise ValueError(
-                        f"{method}(): a {type(target).__name__} instance is given twice; a batch writes each instance "
-                        "once (MongoDB may apply the writes of a batch in any order)"
-                    )
-                seen.add(id(target))
-        prepared = await prepare(queued)
-        collection = self.collection
-        return await write_batch(
-            prepared, lambda requests: collection._bulk_write(requests, ordered=ordered), ordered=ordered
-        )
+            if isinstance(targets, (str, bytes, Mapping, Model)) or not isinstance(targets, Iterable):
+                raise TypeError(f"{method}() takes an iterable of instances, got {type(targets).__name__}")
+            if not isinstance(ordered, bool):
+                raise TypeError(f"ordered must be a bool, got {type(ordered).__name__}")
+            queued: list[Queued] = []
+            seen: set[int] = set()
+            for target in targets:
+                if kind == "delete":
+                    queued.append(Queued(kind, self, target, plan=self._plan_delete(target, None, {}, method)))
+                else:
+                    self._own(target, method)
+                    queued.append(Queued(kind, self, target))
+                if isinstance(target, Model):
+                    if id(target) in seen:
+                        raise ValueError(
+                            f"{method}(): a {type(target).__name__} instance is given twice; a batch writes each "
+                            "instance once (MongoDB may apply the writes of a batch in any order)"
+                        )
+                    seen.add(id(target))
+            prepared = await prepare(queued)
+            collection = self.collection
+            return await write_batch(
+                prepared, lambda part: collection._bulk_write(requests(part), ordered=ordered), ordered=ordered
+            )
 
     # ---- why a write was refused ------------------------------------------------------------------
 
