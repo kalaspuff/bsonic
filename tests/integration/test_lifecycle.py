@@ -111,7 +111,12 @@ def test_a_forked_child_creates_its_own_client(mongodb_uri: str) -> None:
             await client.ping()
             return "pinged"
 
-        print(asyncio.run(ping(inherited)), flush=True)
+        async def enter_and_ping(client):
+            await client.__aenter__()  # its event task runs on this loop, left open over the fork
+            return await ping(client)
+
+        loop = asyncio.new_event_loop()
+        print(loop.run_until_complete(enter_and_ping(inherited)), flush=True)
         pid = os.fork()
         if pid == 0:
             try:
@@ -126,7 +131,9 @@ def test_a_forked_child_creates_its_own_client(mongodb_uri: str) -> None:
             os._exit(0)
         _, status = os.waitpid(pid, 0)
         print("child exit", os.waitstatus_to_exitcode(status))
-        print(asyncio.run(ping(inherited)))
+        print(loop.run_until_complete(ping(inherited)))
+        loop.run_until_complete(inherited.__aexit__(None, None, None))
+        loop.close()
         """,
         mongodb_uri,
     )
@@ -179,6 +186,31 @@ def test_one_client_serves_several_event_loops_and_threads(mongodb_uri: str) -> 
     for number, found in results.items():
         assert [document["thread"] for document in found] == [number] * 3
     assert len(connected) == 1
+
+
+def test_a_client_entered_on_one_loop_closes_from_another(mongodb_uri: str) -> None:
+    """``close()`` from another thread's loop: the event task of the loop that entered the client
+    cannot be awaited there, and stops by itself."""
+    client = bsonic.Client(mongodb_uri)
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever)
+    thread.start()
+    try:
+        asyncio.run_coroutine_threadsafe(client.__aenter__(), loop).result(timeout=30)
+        pump = client._pump_task
+        assert pump is not None
+
+        async def stopped() -> bool:
+            await pump
+            return True
+
+        asyncio.run(asyncio.wait_for(client.close(), 30))
+        assert client.closed
+        assert asyncio.run_coroutine_threadsafe(stopped(), loop).result(timeout=30)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=30)
+        loop.close()
 
 
 async def test_server_events_reach_hooks(mongodb_uri: str) -> None:
