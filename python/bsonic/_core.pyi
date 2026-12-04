@@ -63,7 +63,7 @@ type Hint = str | Mapping[str, Any]
 #: ``("replace", database, collection, filter, replacement, upsert)`` or
 #: ``("delete", database, collection, filter, many)``.
 type BulkWriteSpec = (
-    tuple[Literal["insert"], str, str, Mapping[str, Any]]
+    tuple[Literal["insert"], str, str, Mapping[str, Any] | RawDocument]
     | tuple[
         Literal["update"],
         str,
@@ -74,7 +74,7 @@ type BulkWriteSpec = (
         Sequence[Mapping[str, Any]] | None,
         bool,
     ]
-    | tuple[Literal["replace"], str, str, Mapping[str, Any], Mapping[str, Any], bool]
+    | tuple[Literal["replace"], str, str, Mapping[str, Any], Mapping[str, Any] | RawDocument, bool]
     | tuple[Literal["delete"], str, str, Mapping[str, Any], bool]
 )
 #: What one write of a bulk write did: ``(0, None)`` inserted, ``(1, (matched, modified,
@@ -172,7 +172,9 @@ class CoreClient:
     ) -> Awaitable[list[Any]]: ...
     def bulk_write(
         self, writes: Iterable[BulkWriteSpec], *, ordered: bool = False, session: CoreSession | None = None
-    ) -> Awaitable[tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]]: ...
+    ) -> Awaitable[tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]]:
+        """Writes on any collections: an outcome each, the write concern error, and the failure
+        that left writes without an answer. It raises only when no write was sent."""
     @overload
     def find(
         self,

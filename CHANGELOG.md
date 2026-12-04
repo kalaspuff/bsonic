@@ -150,6 +150,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   collection on test clusters. `query.hint()` takes a declared index
   ([Indexes](docs/guides/modeling.md#indexes), [ADR
   0015](docs/adr/0015-indexes-declared-on-models.md)).
+- Batches: `batch_create()`, `batch_put()` and `batch_delete()` of a repository, and
+  `client.batch_writer()`, which collects `create()`, `put()`, `save()`, `update()` and `delete()`
+  of instances of any models and sends them when its `async with` block ends (or at `flush()`).
+  Each write is prepared and explained as the repository's method of the same name does it, and
+  the batch goes in one call: one `bulkWrite` command on MongoDB 8.0 and later; before 8.0, an
+  `insert_many` per collection and a request for each other write, so that every write still gets
+  its own outcome. Batches are unordered unless `ordered=True`, and not atomic: they return a
+  `BatchWriteResult` (`.created`, `.replaced`, `.updated`, `.deleted`), or raise `BatchWriteError`
+  with each failed write and its error (`.failed`), the writes not sent (`.unsent`), what was
+  written (`.result`) and a `.write_concern_error`. A write whose request lost its answer (or that
+  the client's timeout cut short) fails with `WriteOutcomeUnknownError` and is not sent again
+  ([Batches](docs/guides/repositories.md#batches), [ADR 0016](docs/adr/0016-batch-writes.md)).
 - An in-memory query engine in the Rust core (`bsonic_core::mql`), for the in-memory backend to
   come: filters, update operators, replacements and upserts, the sorts, skips and limits of
   finds, and find projections with the aggregation expressions they compute, answering as

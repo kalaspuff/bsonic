@@ -115,7 +115,11 @@ polymorphic subclass (`_scoped`) and refusing misuse before any I/O; the instanc
 `python/bsonic/models.py` if instances get one (it raises `RuntimeError` when unbound); refusals in
 `tests/unit/test_repositories.py`, what it does on a real server in
 `tests/integration/test_repositories.py`, the typing suite (`tests/typecheck/check_repositories.py`),
-and `docs/guides/repositories.md`.
+and `docs/guides/repositories.md`. A write of one document builds its request in a `_prepare_*`
+method (a `_Prepared`: hooks, validators, the filter) and explains a failure through it
+(`refusal()`, `duplicate()`), so that batches (`python/bsonic/batch.py`, `BatchWriter`) send and
+explain it the same way; a write that batches take gets a method of `BatchWriter` and tests in
+`tests/unit/test_batches.py` and `tests/integration/test_batches.py`.
 
 **New field type**: a `Kind` in `crates/bsonic-py/src/plan.rs` (`Kind::parse`, `describe`,
 `bson_types`), its decoding in `decoder.rs` (exact: refuse what does not convert losslessly)

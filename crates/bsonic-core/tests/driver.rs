@@ -222,8 +222,10 @@ async fn bulk_writes_answer_each_write() {
         assert_eq!(client.count_documents(&items, count_all(), None).await.unwrap(), 4);
         assert_eq!(client.count_documents(&others, count_all(), None).await.unwrap(), 2);
     }
+    // A call each (the transaction's too); the invalid ones were refused before any call.
+    let calls = if topology().as_deref() == Some("standalone") { 2 } else { 3 };
     let metrics = client.metrics().snapshot();
-    assert!(metrics.operations.iter().any(|(name, counters)| *name == "bulk_write" && counters.calls >= 3));
+    assert!(metrics.operations.iter().any(|(name, counters)| *name == "bulk_write" && counters.calls == calls));
     client.drop_database(&items.database).await.unwrap();
 }
 

@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from bsonic import _core
 
 __all__ = [
+    "BatchWriteResult",
     "DeleteResult",
     "InsertManyResult",
     "InsertOneResult",
@@ -93,6 +94,43 @@ class DeleteResult:
     """
 
     deleted_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class BatchWriteResult:
+    """What a batch of writes did: the documents it wrote, by what happened to them.
+
+    A write that changed nothing still counts (a ``put()`` of a document as stored is a
+    replacement). Failed writes, and deletes of documents that were gone already, do not.
+
+    Attributes:
+        created: Documents created: by ``create()``, and by ``put()`` or ``update(upsert=True)``
+            where none had the id.
+        replaced: Documents that ``put()`` replaced.
+        updated: Documents that ``save()`` or ``update()`` changed.
+        deleted: Documents deleted.
+    """
+
+    created: int = 0
+    replaced: int = 0
+    updated: int = 0
+    deleted: int = 0
+
+    def __add__(self, other: BatchWriteResult) -> BatchWriteResult:
+        """Both results counted together (a batch writer's flushes)."""
+        if not isinstance(other, BatchWriteResult):
+            return NotImplemented
+        return BatchWriteResult(
+            self.created + other.created,
+            self.replaced + other.replaced,
+            self.updated + other.updated,
+            self.deleted + other.deleted,
+        )
+
+    @property
+    def written(self) -> int:
+        """Documents written, of every kind."""
+        return self.created + self.replaced + self.updated + self.deleted
 
 
 @dataclass(frozen=True, slots=True)

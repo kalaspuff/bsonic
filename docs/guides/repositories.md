@@ -264,6 +264,62 @@ an action would take out of its bounds is not matched. `delete_many()` needs a c
 `bsonic.raw_filter({})` deletes every document of the model. `update_many()` and `delete_many()`
 are not retryable writes.
 
+## Batches
+
+```python
+result = await users.batch_create(new_users)  # one call: result.created
+await users.batch_put(users_to_write)  # each created, or replaced by id: .created, .replaced
+await users.batch_delete([user, other_id])  # by instance or by id: .deleted
+
+async with client.batch_writer() as batch:  # writes of any models, sent as the block ends
+    batch.create(order)
+    batch.update(account, Account.balance.decrement(amount))
+    batch.save(cart)  # what changed, if anything
+    batch.delete(old_cart)
+```
+
+Each write of a batch is the write of one document that the repository's method of the same name
+makes: the same hooks, model validators, automatic fields, filters (the id, the shard key, the
+version read, `condition=`, the guards of the actions) and errors, and each instance written is
+bound. The batch goes to MongoDB in one call. On MongoDB 8.0 and later that is one `bulkWrite`
+command across collections, which reports each write's outcome, and which the driver splits at the
+server's limits (100,000 writes, 48 MB). Before 8.0, the inserts into each collection go as one
+`insert_many`, and every other write as a request of its own, up to 16 at a time: the `update` and
+`delete` commands report totals for all their writes, which cannot say which conditional write
+matched nothing ([ADR 0016](../adr/0016-batch-writes.md)).
+
+- **Unordered by default.** MongoDB may apply the writes in any order, and goes on after one fails.
+  With `ordered=True` (`client.batch_writer(ordered=True)`, `users.batch_create(..., ordered=True)`)
+  it applies them in order and stops at the first that fails. A batch writes each instance once:
+  an instance queued twice raises `ValueError`.
+- **Not atomic.** A write that fails leaves the others written. `BatchWriteError` lists each failed
+  write with the error its method raises (`.failed`, in the batch's order: `UniqueConstraintError`,
+  `VersionConflictError`, `DocumentNotFoundError`, ...), the writes an ordered batch did not send
+  (`.unsent`, safe to send again), and what was written (`.result`). The writes that succeeded
+  bound their instances and ran their `after_*` hooks. Writes that must all happen or none belong
+  in a [transaction](transactions-and-sessions.md).
+- **Prepared before anything is sent.** The hooks before the writes, the model validators and the
+  encodings run in the batch's order as it is sent; one that raises stops the batch with its error,
+  which notes the write's place in the batch, and nothing is sent.
+- **Unknown outcomes.** A write whose request was sent and lost its answer (a broken connection
+  after the driver's retry, or the client's `timeout`) fails with `WriteOutcomeUnknownError`: it
+  may have been applied, and bsonic does not send it again.
+- **Updates** send `updateOne`, as `update(returning=False)` does: the instance is left as it was
+  (`refresh()` it before saving it). A delete of a document that is gone already is no error, and
+  counts as no delete.
+- **Write concern.** `batch_create()`, `batch_put()` and `batch_delete()` use the write concern of
+  the repository's collection (`users.with_options(write_concern=...)`); a batch writer, whose
+  writes span collections, the client's or its own (`client.batch_writer(write_concern=...)`).
+  Writes applied without the acknowledgement it asks for are bound and counted, and
+  `BatchWriteError.write_concern_error` says so.
+
+A batch writer sends its writes when the `async with` block ends, or at `await batch.flush()`,
+which returns a `BatchWriteResult` (`.created`, `.replaced`, `.updated`, `.deleted`); `batch.result`
+adds up its flushes. A block that raises sends nothing: the writes stay queued (`len(batch)`) for
+`flush()`. So do the writes of a flush that found no server, or whose writes could not be prepared
+(but the one that raised). The writer writes each instance through the repository that last read
+or wrote it, or `client.model()` of its class.
+
 ## Instances write themselves
 
 ```python

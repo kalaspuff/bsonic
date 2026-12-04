@@ -38,8 +38,11 @@ if TYPE_CHECKING:
     from datetime import timedelta
     from types import TracebackType
 
+    from bsonic._core import BsonicError, BulkWriteOutcome, BulkWriteSpec
+    from bsonic.batch import BatchWriter
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
     from bsonic.collection import Collection
+    from bsonic.concerns import Concerns
     from bsonic.indexes import IndexReport
     from bsonic.models import Model
     from bsonic.repository import Repository
@@ -588,6 +591,44 @@ class Client:
         core = self._core_client or await self._core()
         major, minor, patch = await self._run(core.server_version())
         return ServerVersion(major, minor, patch)
+
+    # ---- batches -------------------------------------------------------------------------
+
+    def batch_writer(self, *, ordered: bool = False, write_concern: WriteConcern | None = None) -> BatchWriter:
+        """Collects writes of instances, of any models, and sends them together (``async with``).
+
+        The writes are sent when the block ends (or by ``await batch.flush()``): on MongoDB 8.0
+        and later as one ``bulkWrite`` command, which reports each write's outcome; before 8.0,
+        the inserts into each collection as one request and every other write as one of its own.
+        See :class:`~bsonic.BatchWriter`::
+
+            async with client.batch_writer() as batch:
+                batch.create(order)
+                batch.update(account, Account.balance.decrement(amount))
+                batch.delete(cart)
+
+        Args:
+            ordered: Apply the writes in order, and stop at the first that fails (by default
+                MongoDB may apply them in any order, and goes on after a failed write).
+            write_concern: How the writes are acknowledged (default: the client's). The writes of
+                a batch span collections, so the write concerns of databases and collections do
+                not apply.
+
+        Raises:
+            TypeError: An argument of the wrong type.
+        """
+        from bsonic.batch import BatchWriter
+
+        return BatchWriter(self, ordered=ordered, write_concern=write_concern)
+
+    async def _bulk_write(
+        self, writes: Sequence[BulkWriteSpec], *, ordered: bool, concerns: Concerns
+    ) -> tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]:
+        """Writes on any collections, an outcome each (``CoreClient.bulk_write``; raises only when nothing was sent)."""
+        from bsonic.concerns import scoped_core
+
+        core = await scoped_core(self, concerns)
+        return await self._run(core.bulk_write(writes, ordered=ordered))
 
     # ---- sessions and transactions -------------------------------------------------------
 

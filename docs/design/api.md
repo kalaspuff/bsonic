@@ -1260,26 +1260,39 @@ await users.batch_delete([user, other_id])
 async with client.batch_writer() as batch:  # several kinds of write, several collections
     batch.create(order)
     batch.update(account, Account.balance.decrement(amount))
+    batch.save(profile)  # what changed, if anything
     batch.delete(cart)
 ```
 
+- Each write of a batch is the write of one document that the repository's method of the same
+  name makes (`create`, `put`, `save`, `update`, `delete`): the same hooks, model validators,
+  automatic fields, filters and errors. Every write is prepared (hooks before the write,
+  validators, encodings) before the first is sent: one that raises stops the batch, and nothing
+  is sent. A batch writes each instance once.
 - Batches are unordered by default: MongoDB may run their writes in any order, and goes on
   after an error ([`bulkWrite` command][bulk-write-command]). `ordered=True` stops at the first
   error.
-- bsonic splits a batch at MongoDB's limit of 100,000 writes per request ([limits][limits]) and
-  at the message size.
-- On 8.0, a batch writer sends one `bulkWrite` command across collections, which reports the
-  result of each write ([`bulkWrite` command][bulk-write-command]). On 7.0, it sends a request per
+- The driver splits a batch at MongoDB's limit of 100,000 writes per request ([limits][limits])
+  and at the message size.
+- On 8.0, a batch sends one `bulkWrite` command across collections, which reports the result of
+  each write ([`bulkWrite` command][bulk-write-command]). On 7.0 there is a command per
   collection and kind of write, and the `update` and `delete` commands report totals for the
   request ([`update`][update-command]), which cannot say which write matched nothing. So on 7.0,
-  each conditional write (versioned, or with `condition=`) goes as a request of its own, sent
-  concurrently (one after another with `ordered=True`): every write still gets its own answer, at
-  the cost of more requests.
+  the inserts into each collection go as one `insert_many`, which reports each refused document,
+  and every other write as a request of its own, sent concurrently (one after another with
+  `ordered=True`): every write still gets its own answer, at the cost of more requests
+  ([ADR 0016](../adr/0016-batch-writes.md)).
 - A failed write does not fail the batch silently: `BatchWriteError.failed` lists each failed
-  write with its specific error (`UniqueConstraintError`, ...), and `.result` counts what was
-  done. The writes that succeeded bind their instances and run their `after_*` hooks. This is
-  dynamoxy's `UnprocessedItemsError`, renamed because MongoDB reports an error for each failed
-  write rather than leaving items unprocessed.
+  write with its specific error (`UniqueConstraintError`, ...), `.unsent` the writes an ordered
+  batch did not send, and `.result` counts what was done (a `BatchWriteResult`, which batches
+  return when every write succeeded). The writes that succeeded bind their instances and run
+  their `after_*` hooks. This is dynamoxy's `UnprocessedItemsError`, renamed because MongoDB
+  reports an error for each failed write rather than leaving items unprocessed. A write whose
+  request lost its answer fails with `WriteOutcomeUnknownError`, and is not sent again.
+- Updates in a batch send `updateOne`, as `update(returning=False)` does: the instance is left as
+  it was. A batch writer uses the client's write concern, or its own
+  (`client.batch_writer(write_concern=...)`), since its writes span collections; a repository's
+  batches use its collection's.
 - Batches are not atomic; transactions are.
 
 ### 6.7 Cancellation and unknown outcomes
@@ -1607,7 +1620,7 @@ BsonicError
 │   ├── IndexConflictError                .index
 │   ├── CursorNotFoundError, ExecutionTimeoutError
 │   └── AuthenticationError, AuthorizationError
-├── BatchWriteError                       .failed, .result
+├── BatchWriteError                       .failed, .unsent, .result, .write_concern_error
 ├── ChangeStreamInvalidatedError          .resume_token
 ├── TransportError                        network failures, server selection and timeouts
 │   └── WriteOutcomeUnknownError          .document; not retryable (section 6.7)
@@ -1892,7 +1905,8 @@ Each has a recommendation, which this document assumes until someone decides oth
     a key that other readers see. **Recommendation:** refuse it, and point at `version()`.
 13. **Conditional writes in batches on 7.0.** One request each gives every write its own answer;
     one request per collection is faster but can only report how many matched nothing.
-    **Recommendation:** one request each, sent concurrently, until 7.0 is dropped.
+    **Decided:** one request for each write other than an insert, sent concurrently, until 7.0 is
+    dropped ([ADR 0016](../adr/0016-batch-writes.md)).
 14. **Index names.** MongoDB's key-based names let bsonic recognize indexes made by hand, but
     collide when partial filters or collations differ. **Recommendation:** key-based names for
     plain indexes, and a hash suffix for those with a partial filter or a collation

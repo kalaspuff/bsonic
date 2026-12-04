@@ -25,3 +25,4 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0013](0013-read-preference-and-concerns.md) | Read preference, read concern and write concern per client, database, collection and call, checked before anything is sent | Accepted |
 | [0014](0014-repositories.md) | Repositories read and write models, with conditional writes of one document explained on failure | Accepted |
 | [0015](0015-indexes-declared-on-models.md) | Indexes and shard keys declared on models, named as MongoDB names them, created and never dropped by `ensure_indexes()` | Accepted |
+| [0016](0016-batch-writes.md) | Batches give each write its own outcome on every MongoDB version: one `bulkWrite` on 8.0, a request per conditional write before | Accepted |

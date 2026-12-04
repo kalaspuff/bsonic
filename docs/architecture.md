@@ -17,6 +17,7 @@ recorded in [docs/adr](adr/README.md).
 │                sort keys and updates, compiled against the model's schema    │
 │  _schema.py    each field's type and checks, and the class's plan            │
 │  repository.py Repository: a model's reads and writes, conditional by id     │
+│  batch.py      BatchWriter: many writes in one call, an outcome each         │
 │  query.py      Query, QueryCursor, Page: typed finds, read-ahead, pages      │
 │  indexes.py    ShardKey, the indexes a model declares, ensure_indexes()      │
 │  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
@@ -48,6 +49,7 @@ recorded in [docs/adr](adr/README.md).
 │ Core  crates/bsonic-core (no Python)                                         │
 │  client.rs     Client, Session: validation, timeouts, metrics, slow ops      │
 │  backend/      the Backend port; driver/ implements it on the official driver│
+│                (bulk.rs: bulk writes before MongoDB 8.0, a request per write)│
 │  mql/          the query engine: filters, updates, sorts over BSON documents │
 │  validate.rs   updates, pipelines and replacements checked before sending    │
 │  error.rs      Error, ErrorKind: a small typed set of failures               │

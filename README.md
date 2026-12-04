@@ -6,8 +6,8 @@
 
 > Status: **pre-alpha**. What exists: an async client of databases, collections and cursors on
 > the official MongoDB Rust driver, BSON conversion in Rust, typed errors, events and metrics,
-> typed models, and repositories that read and write them. Indexes declared on models and batch
-> writes of models come next. Nothing is published to PyPI yet.
+> typed models with the indexes they declare, and repositories that read and write them, one
+> document or a batch at a time. Nothing is published to PyPI yet.
 
 ```python
 import asyncio
@@ -69,7 +69,8 @@ asyncio.run(main())
   creates, reads and finds instances with typed conditions ([queries](docs/guides/queries.md)),
   iterates with the next batch read ahead, pages with keyset cursors, saves only what changed with
   a version check, and applies typed updates whose guards keep fields within their bounds;
-  instances it read write themselves (`await user.save()`).
+  instances it read write themselves (`await user.save()`). Batches of writes, of any models, go
+  in one request, and each write gets its own outcome (`client.batch_writer()`).
 - **Typed** for pyright, mypy and pyrefly, and **no required dependencies**.
 - **CPython 3.12 to 3.15, and free-threaded 3.14t and 3.15t** without the GIL: the native module
   is built for each interpreter, which encodes in less than half the time the stable ABI takes

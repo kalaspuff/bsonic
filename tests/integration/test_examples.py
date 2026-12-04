@@ -33,6 +33,7 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
             "removed": 2,
             "ada": ("Ada Lovelace", 37, 1, []),
             "indexes": ["age_1_created_at_-1", "email_1"],
+            "batched": (4, 1, ["create: UniqueConstraintError"]),
         }
     ),
     "change_streams": lambda reported: reported == ["insert 1 new", "update 1 shipped", "insert 2 resumed"],
