@@ -204,6 +204,15 @@ pub fn encode(value: &Bound<'_, PyAny>, what: &str, add_id: bool) -> PyResult<Ra
         .map_err(|error| InvalidDocumentError::new_err(format!("{what}: invalid BSON: {error}")))
 }
 
+/// Encodes `value` (a mapping, not raw BSON) as a BSON document, refusing keys that MongoDB would
+/// read as operators or paths at every level; `what` names it in messages.
+pub fn encode_strict(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<u8>> {
+    let py = value.py();
+    let mut encoder = Encoder::new(py, true)?;
+    encoder.document(value, 1, false).map_err(|error| error.into_py(py, what))?;
+    Ok(encoder.buffer)
+}
+
 impl<'py> Encoder<'py> {
     /// An encoder with an empty buffer; `strict` refuses keys that MongoDB reads as operators or
     /// paths.

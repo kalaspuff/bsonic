@@ -538,6 +538,23 @@ def test_extra_allow_keeps_undeclared_keys_in_model_extra() -> None:
         stored(profile)
 
 
+def test_documents_given_to_from_document_cannot_hold_operators_or_paths() -> None:
+    class Profile(bsonic.PydanticModel, collection="profiles"):
+        model_config = ConfigDict(extra="allow")
+        name: str
+
+    class Plain(bsonic.PydanticModel, collection="plain"):
+        name: str
+        address: Address | None = None
+
+    base = {"_id": ObjectId(), "name": "Ada"}
+    for cls in (Profile, Plain):
+        for extra in ({"$where": "1"}, {"a.b": 1}, {"legacy": {"$gt": 1}}, {"address": {"street": "s", "$ne": 1}}):
+            with pytest.raises(InvalidDocumentError, match=r"keys must not (start with '\$'|contain '\.')"):
+                cls.from_document({**base, **extra})
+    assert Profile.from_document({**base, "plan": "$where"}).model_extra == {"plan": "$where"}
+
+
 def test_an_extra_value_cannot_pass_for_the_undeclared_keys_bsonic_keeps() -> None:
     # An extra value of a request named as bsonic's own state is an extra value like the others.
     forged = {"$set": {"x": 1}, "a.b": 2, "": 3}
