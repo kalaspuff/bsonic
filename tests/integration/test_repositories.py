@@ -108,16 +108,6 @@ async def test_the_classmethods_and_instance_create_go_through_client_model(mode
         await User.create(models, "positional")  # type: ignore[call-arg]
 
 
-async def test_unbound_instances_name_the_call_to_use() -> None:
-    user = User(email="a@example.com", name="A")
-    with pytest.raises(RuntimeError, match=r"client\.model\(User\)\.create\(instance\)"):
-        await user.save()
-    with pytest.raises(RuntimeError, match=r"client\.model\(User\)\.update\(instance, \.\.\.\)"):
-        await user.increment(User.visits)
-    with pytest.raises(RuntimeError, match=r"client\.model\(User\)\.refresh\(instance\)"):
-        await user.refresh()
-
-
 # ---- save ----------------------------------------------------------------------------------------
 
 

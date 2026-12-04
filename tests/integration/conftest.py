@@ -94,7 +94,7 @@ def with_database(uri: str, name: str) -> str:
 @pytest.fixture
 async def models(mongodb_uri: str, app_name: str, database: bsonic.Database) -> AsyncIterator[bsonic.Client]:
     """A client whose default database is the test's ``database``: the models' collections are there."""
-    async with bsonic.Client(with_database(mongodb_uri, database.name), app_name=app_name) as client:
+    async with bsonic.Client(mongodb_uri, app_name=app_name, default_database=database.name) as client:
         yield client
 
 

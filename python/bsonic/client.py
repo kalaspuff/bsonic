@@ -28,6 +28,7 @@ from bsonic.concerns import (
     write_concern_argument,
 )
 from bsonic.database import Database
+from bsonic.database import _check_name as _check_database_name
 from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
 from bsonic.results import MetricsSnapshot, ServerVersion
 from bsonic.session import DEFAULT_TRANSACTION_TIMEOUT, Session, TransactionReadConcern
@@ -107,6 +108,8 @@ class Client:
             (default: none do).
         logging: How events are logged (default: every event to ``bsonic.*`` loggers).
         event_buffer: Core events buffered for hooks and logging before new ones are dropped.
+        default_database: The database of models whose class names none, and of
+            :meth:`collection` (default: the connection string's, ``mongodb://host/app``).
         collection_prefix: Put before the collection name of every model and of
             :meth:`collection` (``"dev_"``), to keep environments that share a deployment apart.
         collection_names: Physical names of logical collection names (``{"users": "users_v2"}``);
@@ -137,6 +140,7 @@ class Client:
         slow_operation_threshold: float | timedelta | None = None,
         logging: LoggingConfig | None = None,
         event_buffer: int = 10_000,
+        default_database: str | None = None,
         collection_prefix: str = "",
         collection_names: Mapping[str, str] | None = None,
     ) -> None:
@@ -150,7 +154,9 @@ class Client:
                 raise TypeError(f"collection_names maps names (str) to names (str), got {logical!r}: {physical!r}")
         self._collection_prefix = collection_prefix
         self._collection_names = names
-        self._default_database = _uri_database(uri)
+        self._default_database = (
+            _uri_database(uri) if default_database is None else _check_database_name(default_database)
+        )
         self._repositories: dict[type, Repository[Any]] = {}
         # A mode's name and a level are checked with the other settings (ConfigurationError).
         if isinstance(read_preference, ReadPreference):
@@ -437,9 +443,10 @@ class Client:
 
     @property
     def default_database(self) -> str | None:
-        """The database of the connection string's path (``mongodb://host/app``: ``"app"``), if it has one.
+        """The database of models without ``database=`` and of :meth:`collection`, if there is one.
 
-        Models without ``database=`` and :meth:`collection` use it.
+        It is ``Client(default_database=...)``, else the database of the connection string's path
+        (``mongodb://host/app``: ``"app"``).
         """
         return self._default_database
 
@@ -492,8 +499,8 @@ class Client:
         name = name or self._default_database
         if name is None:
             raise _core.ConfigurationError(
-                f"{what} has no database: name one in the connection string (mongodb://host/app), or on the "
-                'model (database="app")'
+                f"{what} has no database: name one in the connection string (mongodb://host/app), with "
+                'Client(default_database="app"), or on the model (database="app")'
             )
         return Database(self, name)
 
