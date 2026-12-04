@@ -388,6 +388,28 @@ fn variables() -> Vec<Case> {
         computed("read-of-an-upper-case-name", &values, doc! {"$let": {"vars": {"x": 1}, "in": "$$X"}}),
         computed("let-missing-in", &values, doc! {"$let": {"vars": {}}}),
         computed("current", &values, doc! {"$ifNull": ["$$CURRENT.o.x", "none"]}),
+        computed(
+            "let-may-rebind-current-which-field-paths-read",
+            &values,
+            doc! {"$let": {"vars": {"CURRENT": "$o"}, "in": ["$x", "$$CURRENT.x", "$$ROOT.a", "$$CURRENT"]}},
+        ),
+        computed(
+            "let-binds-current-after-reading-its-values",
+            &values,
+            doc! {"$let": {"vars": {"CURRENT": "$o", "y": "$a"}, "in": {"$let": {"vars": {"CURRENT": "$$ROOT"}, "in": ["$a", "$$y"]}}}},
+        ),
+        computed("let-may-rebind-current-to-a-number", &values, doc! {"$let": {"vars": {"CURRENT": 5}, "in": "$x"}}),
+        computed(
+            "map-may-name-its-variable-current",
+            &values,
+            doc! {"$map": {"input": [{"x": 1}, {"x": 2}], "as": "CURRENT", "in": {"$add": ["$x", 1]}}},
+        ),
+        computed(
+            "filter-may-name-its-variable-current",
+            &values,
+            doc! {"$filter": {"input": "$arr", "as": "CURRENT", "cond": {"$eq": ["$x", 2]}}},
+        ),
+        computed("let-may-not-rebind-root", &values, doc! {"$let": {"vars": {"ROOT": 1}, "in": 1}}),
         computed("root-path", &values, "$$ROOT.s"),
         computed("now-is-a-date", &values, doc! {"$type": "$$NOW"}),
         computed("remove-in-an-array", &values, doc! {"$literal": 1}),

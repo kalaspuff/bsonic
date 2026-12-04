@@ -295,7 +295,7 @@ impl Parser<'_> {
         }
         let path = &raw[1..];
         field_path::validate(&format!("CURRENT.{path}"), self.options.version)?;
-        Ok(Node::Path(Variable::Current, path.split('.').map(str::to_owned).collect()))
+        Ok(Node::Path(self.variable("CURRENT")?, path.split('.').map(str::to_owned).collect()))
     }
 
     fn variable(&self, name: &str) -> Result<Variable> {
@@ -315,9 +315,10 @@ impl Parser<'_> {
     }
 
     fn define(&mut self, name: &str) -> Result<usize> {
-        validate_variable_name(name, true)?;
-        if name == "CURRENT" {
-            return Err(Error::not_implemented("redefining $$CURRENT"));
+        // CURRENT is the one system variable that users may bind (`validateNameForUserWrite`):
+        // field paths read it.
+        if name != "CURRENT" {
+            validate_variable_name(name, true)?;
         }
         let slot = self.slots;
         self.slots += 1;
