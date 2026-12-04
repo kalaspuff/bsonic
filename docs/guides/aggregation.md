@@ -281,6 +281,10 @@ async with aggregation.batch_size(500).cursor() as cursor:   # closes the server
 `all()` runs in one `User.aggregate` span, the parent of its `aggregate` and `getMore` commands
 ([Observability](observability.md)).
 
+Every read follows `on_decode_error()`: `first()` returns the first result that `all()` would, and
+`one()` counts the results the policy keeps. With `"skip"` or a function, they send the pipeline
+without the `$limit`, and read until the policy has kept enough.
+
 ## In tests
 
 The in-memory MongoDB ([Testing](testing.md)) runs every stage and accumulator the builder
