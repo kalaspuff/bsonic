@@ -12,8 +12,9 @@ license-files = ["LICENSE"]
 authors = [{ name = "Carl Oscar Aaro", email = "hello@carloscar.com" }]
 keywords = ["mongodb", "bson", "orm", "asyncio", "pydantic", "rust", "opentelemetry"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 3 - Alpha",
     "Framework :: AsyncIO",
+    "Framework :: Pydantic :: 2",
     "Intended Audience :: Developers",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
@@ -42,7 +43,7 @@ all = ["pydantic>=2.11", "opentelemetry-api>=1.25"]
 
 [project.urls]
 Homepage = "https://github.com/kalaspuff/bsonic"
-Documentation = "https://github.com/kalaspuff/bsonic/tree/main/docs"
+Documentation = "https://github.com/kalaspuff/bsonic/blob/main/docs/index.md"
 Repository = "https://github.com/kalaspuff/bsonic"
 Issues = "https://github.com/kalaspuff/bsonic/issues"
 Changelog = "https://github.com/kalaspuff/bsonic/blob/main/CHANGELOG.md"

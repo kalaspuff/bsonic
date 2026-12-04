@@ -18,3 +18,31 @@ test-memory` on bsonic's in-memory MongoDB, and `python scripts/mongodb.py serve
 replset` starts a deployment to try things on.
 
 Bug reports are most useful with a failing test or a small script that reproduces the problem.
+
+## Releasing
+
+Releases are cut by the maintainer, from GitHub Actions; the
+[release skill](.claude/skills/bsonic-release/SKILL.md) has the details.
+
+Once, before the first release:
+
+1. On PyPI, add a pending trusted publisher (GitHub): project `bsonic`, owner `kalaspuff`,
+   repository `bsonic`, workflow `release.yml`, environment `pypi`.
+2. On GitHub, create the environment `pypi` (optionally limited to tags `v*.*.*`, with yourself
+   as a required reviewer) and the repository variable `PUBLISH_TO_PYPI=true`.
+3. Let release PRs be opened: allow GitHub Actions to create pull requests (Settings → Actions →
+   General), or add a `RELEASE_TOKEN` secret (contents and pull requests write), which also runs
+   CI on them.
+
+Each release:
+
+1. With main green, run a dry run of the release workflow on it and wait for it to pass:
+   `gh workflow run release.yml --ref main -f dry_run=true`.
+2. Run "Prepare release" with the version (`gh workflow run prepare-release.yml -f
+   version=0.1.0` for the first release; later `patch`, `minor` or an exact version). It opens
+   the PR `chore(release): vX.Y.Z` with the version bump and the CHANGELOG section.
+3. Polish the CHANGELOG section in that PR (it becomes the release notes), let CI pass (close and
+   reopen the PR if it has no checks) and squash-merge it with its title unchanged.
+4. Merging tags `vX.Y.Z` and runs `release.yml`: wheels for every platform and interpreter, the
+   sdist, smoke tests, the GitHub release, and the upload to PyPI (approve the `pypi`
+   deployment if it asks).

@@ -295,7 +295,7 @@ def _own_annotations(cls: type) -> Mapping[str, Any]:
 
 
 def _takes_data(field: PydanticFieldInfo) -> bool:
-    return bool(getattr(field, "default_factory_takes_data", False))
+    return bool(field.default_factory_takes_validated_data)  # None without a factory
 
 
 def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: bool) -> FieldInfo:

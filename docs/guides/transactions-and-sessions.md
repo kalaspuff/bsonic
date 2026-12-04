@@ -301,7 +301,8 @@ async with client.start_session(snapshot=True) as session:
 
 A session runs one operation at a time. Await each operation, and each batch of a cursor opened
 in the session, before the next one; an operation given a session that another one is using
-raises `ValidationError` at once rather than waiting. Tasks that run at the same time
+raises `ValidationError` at once rather than waiting. (A cursor read that was cancelled, by a
+timeout around it, leaves its batch on its way: the session's next operation waits for it.) Tasks that run at the same time
 (`asyncio.gather`, a `TaskGroup`) each need a session of their own:
 
 ```python

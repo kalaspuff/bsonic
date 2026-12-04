@@ -1,7 +1,7 @@
 # Development tasks. All Python commands run through uv, which rebuilds the native
 # extension when Rust sources change.
 
-.PHONY: help sync check lint fmt typecheck test test-rust test-parity test-memory test-topologies test-versions docs-check wheels sdist clean
+.PHONY: help sync check lint fmt typecheck test test-rust test-parity test-memory test-topologies test-versions docs-check wheels sdist check-dist clean
 
 help:  ## List targets
 	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -86,6 +86,9 @@ wheels:  ## Release wheels (dist profile) for x86_64/aarch64 × glibc/musl × PY
 
 sdist:  ## Source distribution
 	maturin sdist --out target/wheels
+
+check-dist:  ## What the wheels and the sdist in target/wheels hold, and their metadata (as the release checks them)
+	python3 scripts/check_dist.py target/wheels --pythons "$(PYTHONS)"
 
 clean:  ## Remove build artifacts (the native modules that editable installs put in python/bsonic too)
 	cargo clean

@@ -6,12 +6,12 @@ import asyncio
 import math
 import weakref
 from datetime import timedelta
-from typing import TYPE_CHECKING, overload
+from typing import TYPE_CHECKING, Any, overload
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine
 
-__all__ = ["MAX_COUNT", "LoopLocal", "count", "seconds"]
+__all__ = ["MAX_COUNT", "FetchLostError", "InFlight", "LoopLocal", "count", "seconds"]
 
 
 class LoopLocal[T]:
@@ -85,3 +85,73 @@ def count(value: int | None, name: str, *, minimum: int = 1, maximum: int = MAX_
     if not minimum <= value <= maximum:
         raise ValueError(f"{name} must be from {minimum} to {maximum}, got {value}")
     return value
+
+
+class FetchLostError(RuntimeError):
+    """The fetch a cancelled read left for the next one was cancelled itself: its answer is lost."""
+
+
+class InFlight[T]:
+    """The fetch of a cursor's or a stream's next batch, which a cancelled read leaves to the next.
+
+    A read waits for the fetch's task (``asyncio.wait()``, which leaves it alone when the read is
+    cancelled). Cancelling the read (a timeout around it) leaves the fetch running, and the next
+    read takes its batch, or its error: awaiting the native call directly would abort it, and its
+    batch, which the server has moved past, would be lost. (``asyncio.shield()`` would also log
+    the error of a fetch that fails after its read was cancelled, which the next read raises.)
+    """
+
+    __slots__ = ("_lost", "_task")
+
+    def __init__(self) -> None:
+        self._task: asyncio.Task[T] | None = None
+        self._lost = False
+
+    @property
+    def pending(self) -> bool:
+        """Whether a fetch waits for a read to take its answer."""
+        return self._task is not None
+
+    @property
+    def task(self) -> asyncio.Task[T] | None:
+        """The fetch in flight, if there is one."""
+        return self._task
+
+    async def run(self, fetch: Callable[[], Coroutine[Any, Any, T]]) -> T:
+        """The answer of the fetch in flight, or of ``fetch()``, started now.
+
+        Raises:
+            FetchLostError: The fetch was cancelled (by :meth:`cancel`, or as its event loop
+                closed) rather than a read, now or before: what it fetched is lost.
+        """
+        if self._lost:
+            raise FetchLostError("a fetch was cancelled before a read took its answer")
+        loop = asyncio.get_running_loop()
+        task = self._task
+        if task is None:
+            task = self._task = loop.create_task(fetch())
+            task.add_done_callback(_retrieve)
+        elif task.get_loop() is not loop:  # left by a read in an event loop that has stopped
+            self._task = None
+            if task.done() and not task.cancelled():
+                return task.result()
+            self._lost = True
+            raise FetchLostError("a read in another event loop was cancelled while it fetched")
+        await asyncio.wait((task,))  # a cancelled read leaves the fetch running, for the next read
+        self._task = None
+        if task.cancelled():
+            self._lost = True
+            raise FetchLostError("the fetch was cancelled")
+        return task.result()
+
+    def cancel(self) -> None:
+        """Cancels the fetch in flight, if there is one (its answer is not wanted)."""
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+
+
+def _retrieve(task: asyncio.Task[Any]) -> None:
+    """Takes a fetch's exception, so that one no read takes is not reported as never retrieved."""
+    if not task.cancelled():
+        task.exception()

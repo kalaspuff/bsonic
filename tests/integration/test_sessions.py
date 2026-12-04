@@ -62,6 +62,31 @@ async def test_a_session_runs_one_operation_at_a_time(
         assert await collection.count_documents({}, session=session) == 1
 
 
+async def test_a_cancelled_read_leaves_its_batch_and_the_session_waits_for_it(
+    client: bsonic.Client, collection: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    await collection.insert_many([{"_id": index} for index in range(20)])
+    async with client.start_session() as session:
+        cursor = collection.find({}, sort={"_id": 1}, batch_size=5, session=session)
+        other = collection.find({}, sort={"_id": 1}, batch_size=5, session=session)
+        assert len(await cursor.to_list(5)) == 5
+        assert len(await other.to_list(5)) == 5
+        for start, after in (
+            (5, lambda: collection.count_documents({}, session=session)),  # an operation
+            (10, lambda: other.to_list(5)),  # another cursor's batch
+        ):
+            # The server keeps the batch waiting; the read is cancelled meanwhile.
+            async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=200):
+                with pytest.raises(TimeoutError):
+                    async with asyncio.timeout(0.05):
+                        await anext(cursor)
+                # The batch on its way holds the session: what comes next waits for it.
+                assert await after() in (20, [{"_id": index} for index in range(5, 10)])
+            # The next read takes the batch.
+            assert [document["_id"] for document in await cursor.to_list(5)] == list(range(start, start + 5))
+        assert [document["_id"] async for document in cursor] == list(range(15, 20))
+
+
 async def test_an_ended_session_is_refused(client: bsonic.Client, collection: bsonic.Collection) -> None:
     session = client.start_session()
     await collection.insert_one({"_id": 1}, session=session)

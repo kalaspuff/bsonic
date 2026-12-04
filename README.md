@@ -99,26 +99,26 @@ ada.model_dump_json()  # '{"id":"…","email":"ada@example.com","name":"Ada","vi
   usage records per request (`bsonic.collect()`), middleware around every operation, and events
   for retries, slow operations, connection pools and topology changes, logged to `bsonic.*`
   loggers and delivered to hooks; never document contents.
-- **Typed models** ([modeling guide](docs/guides/modeling.md)): fields annotated `Attr[T]`,
+- **Typed models** ([modeling guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/modeling.md)): fields annotated `Attr[T]`,
   validated on construction and assignment, stored as their annotations say, embedded documents,
   unions, enums, polymorphic models and codecs; a Rust plan per class reads documents straight
   into instances.
-- **Pydantic models** ([pydantic guide](docs/guides/pydantic.md)): `bsonic.PydanticModel` is a
+- **Pydantic models** ([pydantic guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/pydantic.md)): `bsonic.PydanticModel` is a
   pydantic model and a bsonic model, with field options as `Annotated` markers
   (`bsonic.Unique()`, `bsonic.StoredName(...)`, ...); reads build instances in Rust as
   `model_construct()` does, or have pydantic validate them when the model's validators must run.
-- **Repositories** ([reading and writing models](docs/guides/repositories.md)): `client.model(User)`
-  creates, reads and finds instances with typed conditions ([queries](docs/guides/queries.md)),
+- **Repositories** ([reading and writing models](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/repositories.md)): `client.model(User)`
+  creates, reads and finds instances with typed conditions ([queries](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md)),
   iterates with the next batch read ahead, pages with keyset cursors, saves only what changed with
   a version check, and applies typed updates whose guards keep fields within their bounds;
   instances it read write themselves (`await user.save()`). Batches of writes, of any models, go
   in one request, and each write gets its own outcome (`client.batch_writer()`).
-- **Typed aggregations** ([aggregation guide](docs/guides/aggregation.md)):
+- **Typed aggregations** ([aggregation guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/aggregation.md)):
   `User.aggregate(client).match(...).group(User.address.city, users=bsonic.count()).into(CityStats)`
   builds a pipeline with typed paths and accumulators, checks before sending that the groups fill
   the result model, and decodes the results into it in Rust; lookups between models, unwinds,
   projections, and raw stages for the rest.
-- **An in-memory MongoDB for tests** ([testing guide](docs/guides/testing.md)):
+- **An in-memory MongoDB for tests** ([testing guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/testing.md)):
   `bsonic.testing.memory_client()` runs what bsonic sends in the process, answered as MongoDB 7.0
   or 8.0 answers it (errors included) by a query engine that differential tests hold to real
   servers: documents, models, unique and partial indexes, cursors, sessions and transactions,
@@ -129,7 +129,7 @@ ada.model_dump_json()  # '{"id":"…","email":"ada@example.com","name":"Ada","vi
 - **Typed** for pyright, mypy and pyrefly, and **no required dependencies**.
 - **CPython 3.12 to 3.15, and free-threaded 3.14t and 3.15t** without the GIL: the native module
   is built for each interpreter, which encodes in less than half the time the stable ABI takes
-  ([ADR 0006](docs/adr/0006-version-specific-wheels.md)).
+  ([ADR 0006](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0006-version-specific-wheels.md)).
 
 ## Performance
 
@@ -149,19 +149,19 @@ Writes include building the objects, which bsonic's models and pydantic's check 
 "bsonic + pydantic" reads `bsonic.PydanticModel`s that bsonic builds as `model_construct()` does;
 those that pydantic validates on reads take 470 ms for 100,000.
 Python 3.15, MongoDB 9.0, bsonic built as it is published, on a VM on Apple silicon with 4 CPUs.
-The [performance guide](docs/guides/performance.md) says how it is measured, and how to measure
+The [performance guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/performance.md) says how it is measured, and how to measure
 it again.
 
 ## Documentation
 
 | | |
 | --- | --- |
-| [Getting started](docs/guides/getting-started.md) | Connecting, the first documents |
-| [Guides](docs/index.md) | Modeling, queries and updates, reading and writing models and documents, transactions and sessions, change streams, read preference and concerns, errors and retries, observability, performance, testing |
-| [Examples](examples/README.md) | Runnable programs |
-| [Reference](docs/reference/configuration.md) | Configuration, [errors](docs/reference/errors.md), [events](docs/reference/events.md), [BSON types](docs/reference/bson-types.md) |
-| [Architecture](docs/architecture.md) | How it works, invariants, [decisions](docs/adr/README.md) |
-| [Changelog](CHANGELOG.md) | Release notes |
+| [Getting started](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/getting-started.md) | Connecting, the first documents |
+| [Guides](https://github.com/kalaspuff/bsonic/blob/main/docs/index.md) | Modeling, queries and updates, reading and writing models and documents, transactions and sessions, change streams, read preference and concerns, errors and retries, observability, performance, testing |
+| [Examples](https://github.com/kalaspuff/bsonic/blob/main/examples/README.md) | Runnable programs |
+| [Reference](https://github.com/kalaspuff/bsonic/blob/main/docs/reference/configuration.md) | Configuration, [errors](https://github.com/kalaspuff/bsonic/blob/main/docs/reference/errors.md), [events](https://github.com/kalaspuff/bsonic/blob/main/docs/reference/events.md), [BSON types](https://github.com/kalaspuff/bsonic/blob/main/docs/reference/bson-types.md) |
+| [Architecture](https://github.com/kalaspuff/bsonic/blob/main/docs/architecture.md) | How it works, invariants, [decisions](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/README.md) |
+| [Changelog](https://github.com/kalaspuff/bsonic/blob/main/CHANGELOG.md) | Release notes |
 
 ## Development
 
@@ -175,8 +175,8 @@ python scripts/mongodb.py run --topology replset -- uv run pytest tests/integrat
 python scripts/mongodb.py run --server-version 7.0 -- uv run pytest tests/integration
 ```
 
-[AGENTS.md](AGENTS.md) is the guide to working on bsonic, for humans and agents alike, and
-[CONTRIBUTING.md](CONTRIBUTING.md) the short version.
+[AGENTS.md](https://github.com/kalaspuff/bsonic/blob/main/AGENTS.md) is the guide to working on bsonic, for humans and agents alike, and
+[CONTRIBUTING.md](https://github.com/kalaspuff/bsonic/blob/main/CONTRIBUTING.md) the short version.
 
 ## License
 

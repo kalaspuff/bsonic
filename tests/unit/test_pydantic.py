@@ -506,6 +506,10 @@ def test_what_makes_a_model_validated_on_reads() -> None:
     class Extra(bsonic.PydanticModel, collection="extra"):
         model_config = ConfigDict(extra="allow")
 
+    class Derived(bsonic.PydanticModel, collection="derived"):
+        price: int
+        total: int = Field(default_factory=lambda data: data["price"] * 2)
+
     def reasons(model: type) -> tuple[str, ...]:
         schema = schema_of(model).pydantic
         assert schema is not None
@@ -516,6 +520,17 @@ def test_what_makes_a_model_validated_on_reads() -> None:
     assert reasons(Transformed) == ("name: AfterValidator", "code: StringConstraints(to_upper=True)")
     assert reasons(Private) == ("model_post_init() or private attributes",)
     assert reasons(Extra) == ('extra="allow"',)
+    assert reasons(Derived) == ("total: a default_factory that takes the validated data",)
+
+
+def test_a_default_factory_that_takes_the_validated_data_runs_on_reads() -> None:
+    class Priced(bsonic.PydanticModel, collection="priced"):
+        price: int
+        total: int = Field(default_factory=lambda data: data["price"] * 2)
+
+    # A read without the field has pydantic validate the document, which calls the factory with it.
+    assert Priced.from_document({"_id": ObjectId(), "price": 5}).total == 10
+    assert Priced.from_document({"_id": ObjectId(), "price": 5, "total": 7}).total == 7
 
 
 def test_extra_allow_keeps_undeclared_keys_in_model_extra() -> None:
@@ -536,6 +551,31 @@ def test_extra_allow_keeps_undeclared_keys_in_model_extra() -> None:
     profile.__pydantic_extra__["customer_name"] = "Eve"  # pyright: ignore[reportOptionalSubscript]
     with pytest.raises(InvalidDocumentError, match='the undeclared key "customer_name" is a field\'s stored name'):
         stored(profile)
+
+
+def test_secret_str_values_stay_out_of_reprs_cursors_and_allowed_paths() -> None:
+    class Credentials(BaseModel):
+        login: str = ""
+        key: SecretStr = SecretStr("")
+
+    class Account(bsonic.PydanticModel, collection="accounts"):
+        token: SecretStr = SecretStr("")
+        credentials: Credentials | None = None
+
+    secret = SecretStr("S3NTINEL")
+    for shown in (
+        repr(Account.token == secret),  # pyright: ignore[reportAttributeAccessIssue]
+        repr(Account.credentials.key == secret),  # pyright: ignore[reportAttributeAccessIssue]
+        repr(Account.credentials == Credentials(login="a", key=secret)),  # pyright: ignore[reportAttributeAccessIssue]
+        repr(Account.token.set(secret)),  # pyright: ignore[reportAttributeAccessIssue]
+    ):
+        assert "S3NTINEL" not in shown
+        assert "<secret>" in shown
+    with pytest.raises(ValueError, match=r"holds a secret field \(Credentials.key\)"):
+        bsonic.path(Account, "credentials", allow=(Account.credentials,))  # pyright: ignore[reportAttributeAccessIssue]
+    users = bsonic.Client("mongodb://127.0.0.1:1/app").model(Account)
+    with pytest.raises(TypeError, match=r"Credentials\.key, a secret field"):
+        users.find().sort(Account.credentials)._keyset()  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def test_documents_given_to_from_document_cannot_hold_operators_or_paths() -> None:

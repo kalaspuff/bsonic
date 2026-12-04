@@ -191,7 +191,8 @@ that lasts longer), the read raises that error (`.retryable`), and the stream st
 read tries again from the same token. Other errors (a missing post-image with `"required"`, a
 pipeline that removes `_id`) are raised, and end the stream: open a new one with
 `resume_after=stream.resume_token`. Cancelling a read (`asyncio.timeout`) leaves the stream
-usable.
+usable and loses no change: the batch on its way goes to the next read, and the resume token
+moves past its changes only as they are read.
 
 The client's `timeout` limits each read beyond the server's wait: a read may take
 `max_await_time` (1 second when it is not set) plus `timeout`.

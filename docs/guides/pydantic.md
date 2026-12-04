@@ -117,7 +117,8 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   read back is aware. After a write, the instance holds its datetimes as they were stored.
 - **Secrets:** `SecretStr` and `SecretBytes` are stored as their values (their JSON form masks
   them), and a field of them is secret as `field(secret=True)` makes a native one: pages refuse
-  to sort by it, since their cursors would show its values.
+  to sort by it (or by a document that holds it), since their cursors would show its values, and
+  reprs of conditions, updates and queries show `<secret>` for its values.
 - **Enums** are stored by their values. With `use_enum_values=True` the fields hold the values,
   which must then be `str`, `int` or `bool`.
 
