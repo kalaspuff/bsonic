@@ -952,7 +952,6 @@ pub fn slots() -> Vec<Case> {
         one("concat-arrays-is-null-before-it-checks-types", doc! {"$concatArrays": ["$a", "$n"]}),
         one("arguments-evaluate-last-first", doc! {"$add": [{"$divide": [1, "$z"]}, {"$mod": [1, "$z"]}]}),
         one("concat-arguments-evaluate-last-first", doc! {"$concat": [{"$toUpper": "$arr"}, {"$divide": [1, "$z"]}]}),
-        one("subtract-evaluates-in-order", doc! {"$subtract": [{"$divide": [1, "$z"]}, {"$mod": [1, "$z"]}]}),
         one("add-widens-at-each-step", doc! {"$add": ["$imin", -1, 1]}),
         one("multiply-widens-at-each-step", doc! {"$multiply": ["$imin", -1, -1]}),
         one("dates-that-differ-by-more-than-a-long-overflow", doc! {"$subtract": ["$latest", "$before"]}),

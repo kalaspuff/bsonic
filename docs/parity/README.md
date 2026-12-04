@@ -31,7 +31,7 @@ each against each release.
 | `stage` | 68 | Each stage's specification and its errors, and what it does: `$match`, `$sort`, `$skip`, `$limit`, `$project`, `$unset`, `$set`/`$addFields`, `$replaceRoot`/`$replaceWith`, `$unwind` (`includeArrayIndex`, `preserveNullAndEmptyArrays`, nested paths) and `$count` |
 | `group` | 36 | `$group`: its specification and errors, single and compound `_id`s (missing values, numbers of every type as one key), and the accumulators `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$mergeObjects` with their types and errors |
 | `lookup` | 29 | `$lookup` by `localField` and `foreignField`: arrays, `null`, missing values and regular expressions on either side, paths through arrays and positions in them, `as` paths, the `$unwind` it takes in, and the errors of its specification |
-| `slots` | 59 | Where MongoDB 8.0 runs `$group` and `$lookup` in its slot-based engine and what that engine answers differently (below): arithmetic, errors of its own, accumulators, and what keeps a pipeline in the classic engine |
+| `slots` | 58 | Where MongoDB 8.0 runs `$group` and `$lookup` in its slot-based engine and what that engine answers differently (below): arithmetic, errors of its own, accumulators, and what keeps a pipeline in the classic engine |
 | `generated-filter` | 300 locally, 1,000 in CI | Random filters over random documents |
 | `generated-update` | 300 locally, 1,000 in CI | Random updates (a quarter of them upserts) over random documents |
 
@@ -122,6 +122,10 @@ What the engine does not reproduce, on purpose or not yet:
   works out the fields a `$replaceRoot` reads from its expression before it optimizes it, which
   shows in the document its error (40228) prints. The engine does neither: a pipeline that fails
   may report another error, or print other fields.
+- **Which of two failing arguments fails first.** The classic engine evaluates the two arguments
+  of `$subtract` and `$divide` in the order the server's compiler chose (they are the arguments
+  of one C++ call): x86-64 builds report the error of the second argument when both fail, arm64
+  builds that of the first. The engine reports the first's.
 - **Timestamps as strings.** The classic engine's `$toUpper` and `$toLower` print a timestamp as
   the date of its seconds in the server's time zone; the engine prints it in UTC, the time zone
   servers usually run in.
