@@ -286,7 +286,8 @@ These are relied upon across layers; tests cover each of them.
 4. **Everything is bounded.** The event buffer (`event_buffer`), the connection pool
    (`max_pool_size`), each operation (`timeout`, `server_selection_timeout`), closing a client
    (5 s for the backend to stop, `SHUTDOWN_WAIT`), nesting (100 levels) and the key cache of a
-   batch (4096 keys) have limits; overflow is reported (`events.dropped`), never silent.
+   batch (4096 keys) have limits; overflow is reported (`events.dropped`, and
+   `client.close_timed_out` for a backend still stopping), never silent.
 5. **Writes are acknowledged.** `w=0` is refused: every write's outcome is reported.
    `OperationTimeoutError` says that a write may have been applied.
 6. **Errors are actionable and keep the server's code.** Errors carry `.code`, `.code_name`,

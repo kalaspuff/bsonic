@@ -50,6 +50,7 @@ class EventKind(StrEnum):
     SERVER_CHANGED = "server.changed"
     SERVER_HEARTBEAT_FAILED = "server.heartbeat_failed"
     CHANGE_STREAM_RESUMED = "change_stream.resumed"
+    CLIENT_CLOSE_TIMED_OUT = "client.close_timed_out"
     # Emitted by the Python layer:
     CLIENT_CONNECTED = "client.connected"
     CLIENT_CLOSED = "client.closed"
