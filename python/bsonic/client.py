@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Final, Literal, Self, overload, override
+from typing import TYPE_CHECKING, Any, Final, Literal, Self, Unpack, overload, override
 from urllib.parse import unquote
 
 from bsonic import _core
@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from bsonic._core import BsonicError, BulkWriteOutcome, BulkWriteSpec, CallStats
     from bsonic.batch import BatchWriter
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
+    from bsonic.changes import ModelChangeStream, ModelWatchOptions
     from bsonic.collection import Collection
     from bsonic.concerns import Concerns
     from bsonic.indexes import IndexReport
@@ -817,6 +818,10 @@ class Client:
         indexes that no model declares are left alone (``report.undeclared``). The classes of a
         polymorphic model share a collection: any of them stands for all.
 
+        The collections of models declared with ``change_stream_images=True`` are made to keep
+        pre- and post-images for change streams (``changeStreamPreAndPostImages``), first
+        created if they do not exist (``report.change_stream_images``).
+
         Raises:
             IndexConflictError: An index exists with other keys or options than declared.
             TypeError: A model declares an index that MongoDB would refuse.
@@ -829,7 +834,8 @@ class Client:
         """What :meth:`ensure_indexes` would do, without changing anything.
 
         Indexes whose TTL or ``hidden`` differ are listed in ``modified`` (``modify=True`` changes
-        them).
+        them), and collections that would be made to keep change stream images in
+        ``change_stream_images``.
 
         Raises:
             IndexConflictError: An index exists with other keys or options than declared.
@@ -1036,6 +1042,7 @@ class Client:
                 max_commit_time=max_commit_time,
             )
 
+    @overload
     def watch(
         self,
         pipeline: Sequence[Mapping[str, Any]] = (),
@@ -1050,20 +1057,70 @@ class Client:
         show_expanded_events: bool | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
-    ) -> ChangeStream:
-        """The changes to every database of the deployment, as they happen (nothing is sent yet).
+    ) -> ChangeStream: ...
+    @overload
+    def watch[A: _Persistence](self, a: type[A], /, **options: Unpack[ModelWatchOptions]) -> ModelChangeStream[A]: ...
+    @overload
+    def watch[A: _Persistence, B: _Persistence](
+        self, a: type[A], b: type[B], /, **options: Unpack[ModelWatchOptions]
+    ) -> ModelChangeStream[A | B]: ...
+    @overload
+    def watch[A: _Persistence, B: _Persistence, C: _Persistence](
+        self, a: type[A], b: type[B], c: type[C], /, **options: Unpack[ModelWatchOptions]
+    ) -> ModelChangeStream[A | B | C]: ...
+    @overload
+    def watch[A: _Persistence, B: _Persistence, C: _Persistence, D: _Persistence](
+        self, a: type[A], b: type[B], c: type[C], d: type[D], /, **options: Unpack[ModelWatchOptions]
+    ) -> ModelChangeStream[A | B | C | D]: ...
+    @overload
+    def watch[A: _Persistence, B: _Persistence, C: _Persistence, D: _Persistence, E: _Persistence](
+        self, a: type[A], b: type[B], c: type[C], d: type[D], e: type[E], /, **options: Unpack[ModelWatchOptions]
+    ) -> ModelChangeStream[A | B | C | D | E]: ...
+    @overload
+    def watch[A: _Persistence, B: _Persistence, C: _Persistence, D: _Persistence, E: _Persistence, F: _Persistence](
+        self,
+        a: type[A],
+        b: type[B],
+        c: type[C],
+        d: type[D],
+        e: type[E],
+        f: type[F],
+        /,
+        **options: Unpack[ModelWatchOptions],
+    ) -> ModelChangeStream[A | B | C | D | E | F]: ...
+    @overload
+    def watch[M: _Persistence](
+        self, first: type[M], /, *models: type[M], **options: Unpack[ModelWatchOptions]
+    ) -> ModelChangeStream[M]: ...
+    def watch(self, *args: Any, **options: Any) -> ChangeStream | ModelChangeStream[Any]:
+        """The changes to every database of the deployment, or to the documents of models, as they happen.
 
-        A :class:`~bsonic.ChangeStream` of every database but ``admin``, ``local`` and ``config``.
-        The stream starts on the server when it is entered, started or first read; change
-        streams need a replica set or a sharded cluster (on a standalone server, starting one
-        raises :class:`~bsonic.errors.UnsupportedTopologyError`). See
-        ``docs/guides/change-streams.md``::
+        Nothing is sent yet: the stream starts on the server when it is entered, started or first
+        read. Change streams need a replica set or a sharded cluster (on a standalone server,
+        starting one raises :class:`~bsonic.errors.UnsupportedTopologyError`). See
+        ``docs/guides/change-streams.md``.
+
+        ``client.watch(Order, Payment)`` watches the documents of models in one
+        :class:`~bsonic.ModelChangeStream` of :class:`~bsonic.Change` objects, with the keyword
+        arguments of :meth:`Repository.watch() <bsonic.Repository.watch>`; ``change.model`` says
+        which model a change is of::
+
+            async with client.watch(Order, Payment, full_document="update_lookup") as stream:
+                async for change in stream:
+                    if change.model is Order:
+                        await ship(change.new)
+
+        ``client.watch()`` and ``client.watch(pipeline)`` watch every database but ``admin``,
+        ``local`` and ``config``, as change events (dicts) of a :class:`~bsonic.ChangeStream`::
 
             async with client.watch() as stream:
                 async for change in stream:
                     print(change["ns"], change["operationType"])
 
         Args:
+            *args: The models (``Order, Payment``), or ``pipeline``.
+            **options: For models, the keyword arguments of :meth:`Repository.watch()
+                <bsonic.Repository.watch>`; else those below.
             pipeline: Stages after ``$changeStream`` that filter or reshape the events
                 (``$match``, ``$project``, ``$addFields``, ...); they must keep ``_id``, the
                 resume token. Values from user input go in ``{"$eq": value}``.
@@ -1088,10 +1145,34 @@ class Client:
             comment: Shown with the operation in the server's logs and profiler.
 
         Raises:
-            TypeError: An argument of the wrong type.
+            TypeError: An argument of the wrong type; models whose documents overlap (a model and
+                its subclass).
             ValueError: More than one of ``resume_after``, ``start_after`` and
                 ``start_at_operation_time``, or an unknown ``full_document``.
+            ConfigurationError: For models: what :meth:`Repository.watch()
+                <bsonic.Repository.watch>` raises.
         """
+        if args and isinstance(args[0], type):
+            from bsonic.changes import watch
+
+            return watch(self, [self.model(model) for model in args], **_model_watch_options(options))
+        return self._watch_events(*args, **options)
+
+    def _watch_events(
+        self,
+        pipeline: Sequence[Mapping[str, Any]] = (),
+        *,
+        full_document: FullDocument | None = None,
+        full_document_before_change: FullDocumentBeforeChange | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        start_after: Mapping[str, Any] | None = None,
+        start_at_operation_time: Timestamp | None = None,
+        batch_size: int | None = None,
+        max_await_time: float | timedelta | None = None,
+        show_expanded_events: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> ChangeStream:
         stages, options = watch_arguments(
             pipeline,
             full_document=full_document,
@@ -1186,3 +1267,25 @@ def _uri_database(uri: str) -> str | None:
     if start < 0:
         return None
     return unquote(rest[start + 1 :].split("?", 1)[0]) or None
+
+
+def _model_watch_options(options: dict[str, Any]) -> dict[str, Any]:
+    """The keyword arguments of ``client.watch(Model, ...)``, with the defaults of ``Repository.watch()``."""
+    from bsonic.changes import OPERATIONS
+
+    known = {
+        "operations": OPERATIONS,
+        "full_document": None,
+        "full_document_before_change": None,
+        "resume_after": None,
+        "start_after": None,
+        "start_at": None,
+        "raw_pipeline": (),
+        "batch_size": None,
+        "max_await_time": None,
+        "comment": None,
+    }
+    for name in options:
+        if name not in known:
+            raise TypeError(f"watch() of models got an unexpected keyword argument {name!r}")
+    return {**known, **options}

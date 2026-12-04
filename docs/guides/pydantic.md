@@ -85,7 +85,7 @@ class Country(bsonic.PydanticModel, collection="countries"):
 
 The class keywords are the native models' (`collection=`, `database=`, `abstract=`, `entity=` and
 `type_attribute=` for [polymorphic models](modeling.md#polymorphic-models), `undeclared=`,
-`on_decode_error=` and `validate_reads=`), and so are index declarations (`bsonic.Index(...)` and
+`on_decode_error=`, `validate_reads=` and `change_stream_images=`), and so are index declarations (`bsonic.Index(...)` and
 `bsonic.ShardKey(...)` class attributes). `model_config` is pydantic's; `PydanticModel` sets
 `validate_assignment=True`. Fields cannot be named as a method of the model API (`save`, `find`,
 `update`, ...): keep such a key with `bsonic.StoredName("save")` on a field of another name.

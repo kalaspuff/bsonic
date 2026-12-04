@@ -1022,3 +1022,58 @@ pub fn decode_models<'py>(
     }
     Ok(list)
 }
+
+/// Decodes the top-level fields of the BSON document `data`, each with the kind (a
+/// `ValueKind`) that `kind_of(key)` returns for its key, or as bsonic decodes documents without
+/// a model when it returns `None`: the fields of a change event's document key and of its
+/// update, whose paths a model's fields declare or not.
+///
+/// A value that does not fit its kind is left out of the result, and `(path, message)` appended
+/// to `errors` for it (the path starts with its key; messages name types, never values).
+#[pyfunction]
+pub fn decode_fields<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    kind_of: &Bound<'py, PyAny>,
+    errors: &Bound<'py, PyList>,
+) -> PyResult<Bound<'py, PyDict>> {
+    reader::check_document(data).map_err(|error| InvalidResponseError::new_err(format!("invalid BSON: {error}")))?;
+    let mut decoder = Decoder::new(py)?;
+    let fields = PyDict::new(py);
+    let mut elements = Elements::new(data);
+    while let Some(element) =
+        elements.next().map_err(|error| InvalidResponseError::new_err(format!("invalid BSON: {error}")))?
+    {
+        let key = std::str::from_utf8(element.key)
+            .map_err(|_| InvalidResponseError::new_err("invalid BSON: a key is not UTF-8"))?;
+        let name = PyString::new(py, key);
+        let kind = kind_of.call1((&name,))?;
+        let decoded = if kind.is_none() {
+            decoder.any(element.tag, element.value, 1)
+        } else {
+            let kind = kind.cast::<crate::encoder::PyValueKind>()?;
+            decoder.value(&kind.get().kind, element.tag, element.value, 1)
+        };
+        match decoded {
+            Ok(value) => fields.set_item(name, value)?,
+            Err(Problem::Fatal(error)) => return Err(error),
+            Err(Problem::Fields(problems)) => {
+                let repr = |key: &str| {
+                    PyString::new(py, key).repr().map_or_else(|_| format!("{key:?}"), |text| text.to_string())
+                };
+                for problem in &problems {
+                    let inner = problem.render(repr);
+                    let path = if inner.is_empty() {
+                        key.to_owned()
+                    } else if inner.starts_with('[') {
+                        format!("{key}{inner}")
+                    } else {
+                        format!("{key}.{inner}")
+                    };
+                    errors.append((path, problem.message.as_str()))?;
+                }
+            }
+        }
+    }
+    Ok(fields)
+}

@@ -146,22 +146,29 @@ pub(super) async fn run(
         }
         "collMod" => {
             let namespace = collection_namespace(namespace.as_ref(), name)?;
-            check_fields(command, &["collMod", "index"])?;
+            check_fields(command, &["collMod", "index", IMAGES])?;
             let change = match command.get("index") {
                 Ok(Some(RawBsonRef::Document(change))) => Some(change.to_owned()),
                 Ok(None) => None,
                 _ => return Err(bad_value("collMod's index must be a document")),
             };
+            let images = images_option(command)?;
             let write = Command::write(name, Some(namespace), Retry::Never);
-            backend.run(write, session, |state, _| Step::Done(coll_mod(state, namespace, change.as_deref()))).await
+            backend
+                .run(write, session, |state, _| Step::Done(coll_mod(state, namespace, change.as_deref(), images)))
+                .await
         }
         "create" => {
             let namespace = collection_namespace(namespace.as_ref(), name)?;
-            check_fields(command, &["create"])?;
+            check_fields(command, &["create", IMAGES])?;
+            let images = images_option(command)?;
             let write = Command::write(name, Some(namespace), Retry::Never);
             backend
                 .run(write, session, |state, _| {
-                    state.collection_mut(namespace);
+                    let collection = state.collection_mut(namespace);
+                    if let Some(images) = images {
+                        collection.images = images;
+                    }
                     Step::Done(Ok(ok()))
                 })
                 .await
@@ -205,14 +212,19 @@ pub(super) async fn run(
                 .run(call(Retry::Never), session, |state, _| {
                     let mut batch = RawArrayBuf::new();
                     if let Some(collections) = state.databases.get(database) {
-                        for name in collections.collections.keys() {
+                        for (name, collection) in &collections.collections {
                             let entry = if name_only {
                                 rawdoc! { "name": name.as_str(), "type": "collection" }
                             } else {
+                                let options = if collection.images {
+                                    rawdoc! { "changeStreamPreAndPostImages": { "enabled": true } }
+                                } else {
+                                    rawdoc! {}
+                                };
                                 rawdoc! {
                                     "name": name.as_str(),
                                     "type": "collection",
-                                    "options": {},
+                                    "options": options,
                                     "info": { "readOnly": false },
                                     "idIndex": { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
                                 }
@@ -417,6 +429,40 @@ fn collection_namespace<'n>(namespace: Option<&'n Namespace>, command: &str) -> 
 }
 
 /// Refuses the fields of a command that the in-memory deployment does not implement.
+/// The option of `create` and `collMod` that makes a collection keep pre- and post-images.
+const IMAGES: &str = "changeStreamPreAndPostImages";
+
+/// `changeStreamPreAndPostImages: {enabled: <bool>}` of a `create` or `collMod`, if it has one.
+fn images_option(command: &RawDocument) -> Result<Option<bool>> {
+    match command.get(IMAGES) {
+        Ok(None) => Ok(None),
+        Ok(Some(RawBsonRef::Document(option))) => {
+            for element in option.iter() {
+                let (key, _) = element.map_err(|error| bad_value(format!("invalid {IMAGES}: {error}")))?;
+                if key.as_str() != "enabled" {
+                    return Err(Error::server(
+                        40415,
+                        Some("Location40415".to_owned()),
+                        format!("BSON field '{IMAGES}.{}' is an unknown field.", key.as_str()),
+                    ));
+                }
+            }
+            match option.get("enabled") {
+                Ok(Some(RawBsonRef::Boolean(enabled))) => Ok(Some(enabled)),
+                Ok(None) => Err(Error::server(
+                    40414,
+                    Some("Location40414".to_owned()),
+                    "BSON field 'changeStreamPreAndPostImages.enabled' is missing but a required field",
+                )),
+                _ => Err(type_mismatch(
+                    "BSON field 'changeStreamPreAndPostImages.enabled' is the wrong type, expected type 'bool'",
+                )),
+            }
+        }
+        _ => Err(type_mismatch("BSON field 'changeStreamPreAndPostImages' is the wrong type, expected type 'object'")),
+    }
+}
+
 fn check_fields(command: &RawDocument, known: &[&str]) -> Result<()> {
     for element in command.iter() {
         let (key, _) = element.map_err(|error| bad_value(format!("invalid command: {error}")))?;
@@ -479,10 +525,18 @@ fn hint_of(command: &RawDocument) -> Option<crate::backend::Hint> {
 }
 
 /// `collMod` of an index: hides it (or shows it), or sets its TTL.
-fn coll_mod(state: &mut State, namespace: &Namespace, change: Option<&RawDocument>) -> Result<RawDocumentBuf> {
+fn coll_mod(
+    state: &mut State,
+    namespace: &Namespace,
+    change: Option<&RawDocument>,
+    images: Option<bool>,
+) -> Result<RawDocumentBuf> {
     let Some(collection) = state.existing_mut(namespace) else {
         return Err(Error::server(26, Some("NamespaceNotFound".to_owned()), "ns does not exist"));
     };
+    if let Some(images) = images {
+        collection.images = images;
+    }
     let Some(change) = change else { return Ok(ok()) };
     let mut name = None;
     let mut keys = None;

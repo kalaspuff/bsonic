@@ -181,8 +181,10 @@ The shard key of a model, a class attribute of the class that declares its colle
 
 It returns an `IndexReport`: `created`, `adopted` (the declared keys and options under another
 name), `modified`, `unchanged` and `undeclared` (left alone), each a tuple of `IndexEntry`
-(`.collection`, `.name`, `.keys`). `client.plan_indexes(*models)` returns the report of what it
-would do, and changes nothing.
+(`.collection`, `.name`, `.keys`), and `change_stream_images`, the collections (full names) it
+made keep pre- and post-images for change streams, as models declared with
+`change_stream_images=True` ask (creating them first if they did not exist).
+`client.plan_indexes(*models)` returns the report of what it would do, and changes nothing.
 
 ## `Collection.find(...)`
 
@@ -274,3 +276,28 @@ A change stream of the collection: a `ChangeStream` of change events (dicts).
 | `comment` | `None` | Shown with the operation in the server's logs and profiler |
 
 At most one of `resume_after`, `start_after` and `start_at_operation_time`.
+
+## `Repository.watch(...)`
+
+A change stream of the model's documents: a `ModelChangeStream` of `Change` objects.
+`client.watch(Order, Payment, ...)` takes the same keyword arguments for several models. See
+[change streams](../guides/change-streams.md#models).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `operations` | all four | The operations reported: `"insert"`, `"update"`, `"replace"`, `"delete"` |
+| `full_document` | `None` | What an update's `change.new` holds: `"update_lookup"` (the document when the change is read), `"when_available"` or `"required"` (the post-image; the model needs `change_stream_images=True`) |
+| `full_document_before_change` | `None` | `"when_available"` or `"required"`: `change.old` holds the pre-image of updates, replaces and deletes (the model needs `change_stream_images=True`) |
+| `resume_after` | `None` | A `ResumeToken` (`change.resume_token`, `stream.resume_token`): start after its change |
+| `start_after` | `None` | As `resume_after`, and also after an invalidation (`ChangeStreamInvalidatedError.resume_token`) |
+| `start_at` | `None` | A `Timestamp` (`change.cluster_time`): start at that cluster time |
+| `raw_pipeline` | `()` | Stages after bsonic's `$match`, raw MongoDB (values from user input go in `{"$eq": value}`); they must keep `_id` |
+| `batch_size` | `None` (the server's) | Changes per batch |
+| `max_await_time` | `None` (the server's: 1 s) | How long the server waits for changes before it answers with none; `try_next()` returns `None` then |
+| `comment` | `None` | Shown with the operation in the server's logs and profiler |
+
+At most one of `resume_after`, `start_after` and `start_at`. A subclass of a polymorphic model
+needs `full_document=` or `full_document_before_change=` for updates, and
+`full_document_before_change=` for deletes (or leaves them out of `operations`); otherwise, and
+for images asked of a model without `change_stream_images=True`, `watch()` raises
+`ConfigurationError` before anything is sent.
