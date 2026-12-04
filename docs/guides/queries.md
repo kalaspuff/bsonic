@@ -34,8 +34,9 @@ adults_in_oslo.to_filter()
 # {"$and": [{"age": {"$gte": 18}}, {"address.city": {"$eq": "Oslo"}}]}
 ```
 
-Repositories, which take conditions, sort keys and update actions, come in the next release.
-Until then, `condition.to_filter()` gives the filter for a `Collection`'s methods:
+Repositories take conditions, sort keys and update actions
+([Reading and writing models](repositories.md)): `client.model(User).find(adults_in_oslo)`.
+`condition.to_filter()` gives the filter for a `Collection`'s methods:
 `users.find(adults_in_oslo.to_filter())`.
 
 ## Conditions

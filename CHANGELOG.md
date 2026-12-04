@@ -103,6 +103,32 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   stored value. `bsonic.F()` names undeclared keys, `bsonic.path()` takes a path an API client
   chooses through an allowlist, and `raw_filter()`, `raw_update()` and `raw_pipeline()` mark raw
   MongoDB ([Queries and updates](docs/guides/queries.md)).
+- Repositories: `client.model(User)` reads and writes a model's documents, in the database its
+  class names or the client's default (`Client(default_database=...)`, else the connection
+  string's), under `Client(collection_prefix=..., collection_names=...)`.
+  `get()`, `get_or_raise()`, `exists()`, `refresh()` and `batch_get()` read by id; `find()` builds
+  an immutable `Query` (`filter`, `sort`, `limit`, `skip`, `batch_size`, `prefetch`, `hint`,
+  `comment`, `timeout`) that iterates with the next batch read ahead, closes its server cursor
+  when a read is cancelled or `async with query.cursor()` ends, and has `first()`, `one()`,
+  `all()`, `count()` and `exists()`. `page()` and `after()` page with keyset cursors that follow
+  MongoDB's sort order (nulls included) and refuse sorts whose order no range condition can
+  follow. `create()` never overwrites a document (`DocumentAlreadyExistsError`), `put()` replaces
+  one, `save()` sends `$set` and `$unset` of what changed, filtered on the version read
+  (`VersionConflictError`), `update()` applies typed actions with their guards and returns the
+  stored result (`returning=False` sends `updateOne`), upserts complete the documents they create,
+  `delete()` returns what it deleted, and every write of one document takes `condition=`
+  (`ConditionalCheckFailedError`, with the stored document). `find_one_and_update()`,
+  `find_one_and_delete()`, `update_many()` and `delete_many()` write by filter. Automatic fields
+  (`created_at()`, `updated_at()`, `version()`) are set on each write, `immutable=True` fields
+  cannot change once stored, hooks (`before_save`, `after_load`, ...) run around reads and
+  writes, `on_decode_error=` (`"raise"`, `"skip"` with a `document.skipped` event, or a function)
+  says what a query does with a document that does not fit, and the repository of a polymorphic
+  subclass sees only its entities' documents. Instances that a repository read or wrote write
+  themselves (`await user.save()`, `user.increment(User.visits)`), and `User.get(client, id)`,
+  `User.find(client, ...)` and `User.create(client, **values)` reach the repository through the
+  class. `bsonic.Repository[User]` subclasses hold the queries of an aggregate
+  ([Reading and writing models](docs/guides/repositories.md),
+  [ADR 0014](docs/adr/0014-repositories.md)).
 - An in-memory query engine in the Rust core (`bsonic_core::mql`), for the in-memory backend to
   come: filters, update operators, replacements and upserts, the sorts, skips and limits of
   finds, and find projections with the aggregation expressions they compute, answering as

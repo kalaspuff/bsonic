@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, override
+from typing import TYPE_CHECKING, Any, Literal, override
 
 from bsonic._utils import count, seconds
 from bsonic.change_stream import (
@@ -663,6 +663,265 @@ class Collection:
             )
         )
 
+    async def _find_one_raw(
+        self,
+        filter: Filter,
+        *,
+        projection: Projection | None = None,
+        sort: Sort | None = None,
+        skip: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | None = None,
+        comment: str | None = None,
+        session: Session | None = None,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+    ) -> bytes | None:
+        """The first document the filter matches, as its bytes (for the model layer; arguments checked)."""
+        client = self._client
+        if read_preference is None:
+            core = self._core_view or await self._core()
+        else:
+            core = await self._call_core(session, "find_one", read_preference)
+        native = await _native(client, session)
+        return await client._run(
+            core.find_one(
+                self._database.name,
+                self._name,
+                filter,
+                projection=_projection(projection),
+                sort=_sort(sort),
+                skip=skip,
+                hint=_hint(hint),
+                max_time=max_time,
+                comment=comment,
+                raw=True,
+                session=native,
+            )
+        )
+
+    async def find_one_and_update(
+        self,
+        filter: Filter,
+        update: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        *,
+        sort: Sort | None = None,
+        projection: Projection | None = None,
+        upsert: bool = False,
+        return_document: Literal["before", "after"] = "before",
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        hint: Hint | None = None,
+        max_time: float | timedelta | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        session: Session | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> Document | None:
+        """Updates the first document the filter matches (in ``sort`` order) and returns it.
+
+        One atomic step (MongoDB's ``findAndModify``): no other writer changes the document
+        between the match and the update.
+
+        Example::
+
+            job = await jobs.find_one_and_update(
+                {"state": {"$eq": "queued"}},
+                {"$set": {"state": "running"}},
+                sort={"queued_at": 1},
+                return_document="after",
+            )
+
+        Args:
+            filter: Which document to update.
+            update: Update operators, or an aggregation pipeline (as for :meth:`update_one`).
+            sort: Which document to take when several match (the first in this order).
+            projection: Which fields to return (default: all).
+            upsert: Insert a document when none matches.
+            return_document: Return the document as it was ``"before"`` the update (the default,
+                ``None`` for an upsert that inserted) or as it is ``"after"``.
+            array_filters: Filters of the ``$[<identifier>]`` positional operators.
+            hint: The index to use (its name or keys).
+            max_time: Time limit on the server.
+            collation: Language-aware string comparison for the filter and the sort.
+            comment: Shown with the operation in the server's logs and profiler.
+            session: Run it in this session (and its transaction, if one is in progress).
+            write_concern: How the write is acknowledged (default: the collection's); not in a
+                transaction, which has its own.
+
+        Returns:
+            The document, or ``None`` when none matched (and none was inserted, or
+            ``return_document="before"``).
+
+        Raises:
+            ValidationError: ``update`` is not made of update operators.
+        """
+        return await self._find_and_modify(
+            "find_one_and_update",
+            filter,
+            update=_update(update),
+            sort=sort,
+            projection=projection,
+            upsert=upsert,
+            return_after=_return_after(return_document),
+            array_filters=array_filters,
+            hint=hint,
+            max_time=max_time,
+            collation=collation,
+            comment=comment,
+            session=session,
+            write_concern=write_concern,
+        )
+
+    async def find_one_and_replace(
+        self,
+        filter: Filter,
+        replacement: Mapping[str, Any],
+        *,
+        sort: Sort | None = None,
+        projection: Projection | None = None,
+        upsert: bool = False,
+        return_document: Literal["before", "after"] = "before",
+        hint: Hint | None = None,
+        max_time: float | timedelta | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        session: Session | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> Document | None:
+        """Replaces the first document the filter matches (in ``sort`` order) and returns it.
+
+        The arguments are those of :meth:`find_one_and_update`; the replacement keeps the
+        document's ``_id``.
+
+        Raises:
+            ValidationError: ``replacement`` has update operators (``$set``): use
+                :meth:`find_one_and_update`.
+        """
+        return await self._find_and_modify(
+            "find_one_and_replace",
+            filter,
+            replacement=replacement,
+            sort=sort,
+            projection=projection,
+            upsert=upsert,
+            return_after=_return_after(return_document),
+            hint=hint,
+            max_time=max_time,
+            collation=collation,
+            comment=comment,
+            session=session,
+            write_concern=write_concern,
+        )
+
+    async def find_one_and_delete(
+        self,
+        filter: Filter,
+        *,
+        sort: Sort | None = None,
+        projection: Projection | None = None,
+        hint: Hint | None = None,
+        max_time: float | timedelta | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        session: Session | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> Document | None:
+        """Deletes the first document the filter matches (in ``sort`` order) and returns it.
+
+        The arguments are those of :meth:`find_one_and_update`.
+
+        Returns:
+            The deleted document, or ``None`` when none matched.
+        """
+        return await self._find_and_modify(
+            "find_one_and_delete",
+            filter,
+            sort=sort,
+            projection=projection,
+            hint=hint,
+            max_time=max_time,
+            collation=collation,
+            comment=comment,
+            session=session,
+            write_concern=write_concern,
+        )
+
+    async def _find_and_modify(
+        self,
+        operation: str,
+        filter: Filter,
+        *,
+        update: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        replacement: Mapping[str, Any] | None = None,
+        sort: Sort | None = None,
+        projection: Projection | None = None,
+        upsert: bool = False,
+        return_after: bool = False,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        hint: Hint | None = None,
+        max_time: float | timedelta | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        session: Session | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> Document | None:
+        client = self._client
+        if write_concern is None:
+            core = self._core_view or await self._core()
+        else:
+            core = await self._call_core(session, operation, write_concern=write_concern)
+        native = await _native(client, session)
+        return await client._run(
+            core.find_and_modify(
+                self._database.name,
+                self._name,
+                filter,
+                update=update,
+                replacement=replacement,
+                sort=_sort(sort),
+                projection=_projection(projection),
+                upsert=upsert,
+                return_after=return_after,
+                array_filters=None if array_filters is None else list(array_filters),
+                max_time=seconds(max_time, "max_time"),
+                hint=_hint(hint),
+                collation=collation,
+                comment=comment,
+                session=native,
+            )
+        )
+
+    async def _find_and_modify_raw(
+        self,
+        filter: Filter,
+        *,
+        update: Mapping[str, Any] | None = None,
+        replacement: Mapping[str, Any] | None = None,
+        sort: Sort | None = None,
+        upsert: bool = False,
+        return_after: bool = False,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        session: Session | None = None,
+    ) -> bytes | None:
+        """:meth:`_find_and_modify`, returning the document's bytes (for the model layer)."""
+        client = self._client
+        core = self._core_view or await self._core()
+        native = await _native(client, session)
+        return await client._run(
+            core.find_and_modify(
+                self._database.name,
+                self._name,
+                filter,
+                update=update,
+                replacement=replacement,
+                sort=_sort(sort),
+                upsert=upsert,
+                return_after=return_after,
+                array_filters=None if array_filters is None else list(array_filters),
+                raw=True,
+                session=native,
+            )
+        )
+
     def find(
         self,
         filter: Filter | None = None,
@@ -1159,3 +1418,9 @@ class Collection:
         """Deletes the collection, its documents and its indexes (nothing happens if it does not exist)."""
         core = self._core_view or await self._core()  # with the collection's write concern
         await self._client._run(core.drop_collection(self._database.name, self._name))
+
+
+def _return_after(return_document: str) -> bool:
+    if return_document not in ("before", "after"):
+        raise ValueError(f'return_document must be "before" or "after", got {return_document!r}')
+    return return_document == "after"

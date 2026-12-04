@@ -23,3 +23,4 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0011](0011-change-streams.md) | Change streams read as raw batches, resumed by bsonic as MongoDB's drivers resume them | Accepted |
 | [0012](0012-typed-paths-compiled-against-the-schema.md) | Typed paths build conditions and updates, compiled against the model's schema | Accepted |
 | [0013](0013-read-preference-and-concerns.md) | Read preference, read concern and write concern per client, database, collection and call, checked before anything is sent | Accepted |
+| [0014](0014-repositories.md) | Repositories read and write models, with conditional writes of one document explained on failure | Accepted |

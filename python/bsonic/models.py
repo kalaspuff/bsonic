@@ -12,10 +12,11 @@ import contextlib
 import copy as _copy
 import re
 import sys
+import types
 import typing
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, dataclass_transform, override
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, dataclass_transform, overload, override
 
 from bsonic import _core
 from bsonic._schema import (
@@ -32,11 +33,22 @@ from bsonic._schema import (
 )
 from bsonic.attributes import MISSING, FieldInfo, created_at, field, id_field, ttl, updated_at, version
 from bsonic.errors import DocumentDecodeError, FieldError, FieldNotLoadedError
-from bsonic.expressions import Attr
+from bsonic.expressions import Attr, Path, _unwrap
 from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
+    from collections.abc import Set as AbstractSet
+    from datetime import timedelta
+    from decimal import Decimal
+
     from bsonic._core import DocumentPlan
+    from bsonic.client import Client
+    from bsonic.expressions import Condition, RawPipeline, UpdateAction, _Sequence, _Set, _Value
+    from bsonic.query import DecodeErrorPolicy, Query
+    from bsonic.repository import Repository
+
+#: The ``condition=`` of the persistence methods.
+type _Condition = Condition | bool | None
 
 __all__ = [
     "Document",
@@ -74,6 +86,8 @@ class ModelOptions:
         entity: The name stored in the type attribute for this class's documents.
         type_attribute: The stored name of the entity (``"_type"`` by default).
         undeclared: ``"keep"`` or ``"forbid"`` keys that no field declares.
+        on_decode_error: What reads of several documents do with one that does not fit
+            (``None``: ``"raise"``).
     """
 
     is_model: bool
@@ -83,6 +97,7 @@ class ModelOptions:
     entity: str | None = None
     type_attribute: str | None = None
     undeclared: Literal["keep", "forbid"] = "keep"
+    on_decode_error: Any = None
 
 
 # ---- decorators ------------------------------------------------------------------------------
@@ -308,6 +323,7 @@ class ModelMeta(type):
         entity: str | None = None,
         type_attribute: str | None = None,
         undeclared: Literal["keep", "forbid"] | None = None,
+        on_decode_error: Any = None,
         **kwargs: Any,
     ) -> ModelMeta:
         library = bool(namespace.pop("__bsonic_library__", False))
@@ -339,6 +355,14 @@ class ModelMeta(type):
             raise TypeError(f"{where}: entity must be a non-empty str, got {entity!r}")
         if undeclared is not None and undeclared not in ("keep", "forbid"):
             raise TypeError(f'{where}: undeclared must be "keep" or "forbid", got {undeclared!r}')
+        if on_decode_error is not None:
+            if not is_model:
+                raise TypeError(f"{where}: on_decode_error= is for models")
+            if on_decode_error not in ("raise", "skip") and not callable(on_decode_error):
+                raise TypeError(
+                    f'{where}: on_decode_error must be "raise", "skip" or a function of the error, got '
+                    f"{on_decode_error!r}"
+                )
         options = ModelOptions(
             is_model=is_model,
             abstract=abstract,
@@ -347,6 +371,9 @@ class ModelMeta(type):
             entity=entity,
             type_attribute=type_attribute or base_type_attribute,
             undeclared=undeclared or next((options.undeclared for options in inherited), "keep"),
+            on_decode_error=on_decode_error
+            if on_decode_error is not None
+            else next((options.on_decode_error for options in inherited if options.on_decode_error), None),
         )
         if is_model and not abstract and not library and options.collection is None:
             raise TypeError(f'{where}: a model needs a collection (class {name}(bsonic.Model, collection="..."))')
@@ -826,6 +853,107 @@ def undeclared(instance: Document) -> dict[str, Any]:
     return {} if extra is MISSING or extra is None else dict(extra)
 
 
+# ---- how the persistence methods find their repository ----------------------------------------
+
+#: How the classmethods of models are called, for the messages of wrong calls.
+_USAGE: Final = {
+    "create": "`await {name}.create(client, field=value, ...)`; to write an instance, `await instance.create(client)`",
+    "get": "`await {name}.get(client, id)`",
+    "find": "`{name}.find(client, {name}.field == value, ...)`",
+}
+
+
+def _model_on[M: Model](model: type[M], client: object, method: str) -> Repository[M]:
+    """``client.model(model)``, for the classmethod ``method`` of ``model``.
+
+    Raises:
+        TypeError: ``client`` is not a ``bsonic.Client``.
+    """
+    from bsonic.client import Client
+
+    if not isinstance(client, Client):
+        usage = _USAGE[method].format(name=model.__name__)
+        raise TypeError(
+            f"{model.__name__}.{method}() takes a bsonic.Client first, got {type(client).__name__}: {usage}"
+        )
+    return client.model(model)
+
+
+def _repository_of(instance: Model, method: str) -> Repository[Any]:
+    """The repository that last read or wrote ``instance``.
+
+    Raises:
+        RuntimeError: No repository read or wrote it.
+    """
+    repository = _get(instance, "_bsonic_repo")
+    if repository is MISSING or repository is None:
+        name = type(instance).__name__
+        call = (
+            "update(instance, ...)" if method in ("increment", "decrement", "add", "update") else f"{method}(instance)"
+        )
+        if method == "save":
+            call = "create(instance)"
+        raise RuntimeError(
+            f"{name}.{method}(): this instance is not bound to a repository (none read or wrote it; new instances, "
+            f"copies and unpickled instances are not): use `await client.model({name}).{call}` once, which binds it"
+        )
+    return repository
+
+
+def _path_of(instance: Model, path: object, method: str) -> Path[Any]:
+    if not isinstance(path, Path):
+        raise TypeError(
+            f"{type(instance).__name__}.{method}() takes a path of the model ({type(instance).__name__}.field), got "
+            f"{type(path).__name__}"
+        )
+    return path
+
+
+async def _create_from_values(model: Any, client: Client, /, *args: Any, **kwargs: Any) -> Any:
+    """``Model.create(client, **values)``: builds an instance and inserts it as a new document.
+
+    It is ``await client.model(Model).create(Model(**values))``: the values are validated as
+    constructor arguments, the insert fails when the id is taken, and the instance returned is
+    bound to ``client.model(Model)``. The client comes first and positionally, so a field may be
+    named ``client``.
+
+    Raises:
+        DocumentAlreadyExistsError: A document has the id.
+        ValidationError: A value is invalid, before any I/O.
+        TypeError: ``client`` is not a ``bsonic.Client``, or a value is positional.
+    """
+    repository = _model_on(model, client, "create")
+    if args:
+        usage = _USAGE["create"].format(name=model.__name__)
+        raise TypeError(f"{model.__name__}.create() takes field values as keyword arguments: {usage}")
+    return await repository.create(model(**kwargs))
+
+
+async def _create_instance(instance: Any, client: Client, /) -> Any:
+    """``instance.create(client)``: inserts this instance as a new document and binds it.
+
+    Raises:
+        DocumentAlreadyExistsError: A document has the id.
+        TypeError: ``client`` is not a ``bsonic.Client``.
+    """
+    return await _model_on(type(instance), client, "create").create(instance)
+
+
+class _CreateMethod:
+    """``create`` of models: ``Model.create(client, **values)`` on the class, ``instance.create(client)``.
+
+    Type checkers see the overloads in :class:`Model` instead (they type the class form with the
+    model's constructor, which a descriptor's ``__get__`` cannot do for mypy).
+    """
+
+    __slots__ = ()
+
+    def __get__(self, instance: Any, owner: Any = None, /) -> Any:
+        if instance is None:
+            return types.MethodType(_create_from_values, owner)
+        return types.MethodType(_create_instance, instance)
+
+
 class Model(Document, abstract=True):
     """A model: documents of one collection, typed.
 
@@ -842,6 +970,15 @@ class Model(Document, abstract=True):
             collection is.
         undeclared: ``"keep"`` (the default) keeps the keys that no field declares and writes them
             back; ``"forbid"`` makes reading a document with one raise ``DocumentDecodeError``.
+        on_decode_error: What reads of several documents (queries) do with one that does not fit:
+            ``"raise"`` (the default) :class:`~bsonic.DocumentDecodeError`, ``"skip"`` it (with a
+            ``document.skipped`` event), or call a function with the error, which returns an
+            instance in its place or ``None``. ``get()`` and ``refresh()`` always raise.
+
+    Instances that a repository read or wrote are bound to it and write themselves through it:
+    ``save()``, ``update()``, ``increment()``, ``add()``, ``refresh()`` and ``delete()`` call
+    ``client.model(Model)``'s methods. ``Model.get(client, id)``, ``Model.find(client, ...)`` and
+    ``Model.create(client, **values)`` take the client first.
 
     Example::
 
@@ -877,5 +1014,181 @@ class Model(Document, abstract=True):
             entity: str | None = None,
             type_attribute: str | None = None,
             undeclared: Literal["keep", "forbid"] = ...,
+            on_decode_error: DecodeErrorPolicy | None = None,
         ) -> None:
             """The class keywords (see the class's documentation)."""
+
+    # ---- persistence: through client.model(Model) ------------------------------------------
+
+    if TYPE_CHECKING:
+        # `cls` is typed as the constructor, so type checkers check the field values of
+        # `Model.create(client, ...)` like those of `Model(...)`. The second form is
+        # `instance.create(client)`, which takes no values.
+        @overload
+        @classmethod
+        async def create[**P, M](cls: Callable[P, M], client: Client, /, *args: P.args, **kwargs: P.kwargs) -> M: ...
+        @overload
+        @classmethod
+        async def create[M](cls: type[M], client: Client, /) -> M: ...
+        @classmethod
+        async def create(cls, client: Client, /, *args: Any, **kwargs: Any) -> Any:
+            """``Model.create(client, **values)`` or ``instance.create(client)``: inserts a new document."""
+    else:
+        create = _CreateMethod()
+
+    @classmethod
+    async def get(cls, client: Client, id: Any, /) -> Self | None:
+        """The document with this id, or ``None`` (``client.model(Model).get(id)``).
+
+        The instance returned is bound to ``client.model(Model)``.
+
+        Raises:
+            TypeError: ``client`` is not a ``bsonic.Client``.
+        """
+        return await _model_on(cls, client, "get").get(id)
+
+    @classmethod
+    def find(cls, client: Client, /, *conditions: Condition | bool) -> Query[Self]:
+        """A query of the documents that meet every condition (``client.model(Model).find(...)``).
+
+        Example::
+
+            adults = await User.find(client, User.age >= 18).sort(User.name).all()
+
+        Raises:
+            TypeError: ``client`` is not a ``bsonic.Client``, or a condition uses a path of another
+                model.
+        """
+        return _model_on(cls, client, "find").find(*conditions)
+
+    @property
+    def is_loaded(self) -> bool:
+        """Whether a repository read or wrote this instance (``save()`` then writes its changes)."""
+        raw = _get(self, "_bsonic_raw")
+        return raw is not MISSING and raw is not None
+
+    async def save(self, *, condition: Condition | bool | None = None) -> Self:
+        """Writes what changed since the instance was read (``repository.save``).
+
+        Raises:
+            RuntimeError: No repository read or wrote the instance (``create(client)`` it).
+        """
+        return await _repository_of(self, "save").save(self, condition=condition)
+
+    async def delete(self, *, condition: Condition | bool | None = None) -> Self | None:
+        """Deletes the document (``repository.delete``) and returns it as it was, or ``None``.
+
+        Raises:
+            RuntimeError: No repository read or wrote the instance.
+        """
+        return await _repository_of(self, "delete").delete(self, condition=condition)
+
+    async def update(
+        self, *actions: UpdateAction | RawPipeline, condition: Condition | bool | None = None, upsert: bool = False
+    ) -> Self:
+        """Applies update actions atomically and refreshes the instance with the result (``repository.update``).
+
+        Example::
+
+            await user.update(User.visits.increment(), User.tags.append(["vip"]))
+
+        Raises:
+            RuntimeError: No repository read or wrote the instance.
+        """
+        return await _repository_of(self, "update").update(self, *actions, condition=condition, upsert=upsert)
+
+    async def refresh(self) -> Self:
+        """Reads the document again, in place, from the primary (``repository.refresh``).
+
+        Raises:
+            RuntimeError: No repository read or wrote the instance.
+            DocumentNotFoundError: The document is gone.
+        """
+        return await _repository_of(self, "refresh").refresh(self)
+
+    @overload
+    async def increment(self, path: _Value[int], amount: int = 1, /, *, condition: _Condition = None) -> Self: ...
+    @overload
+    async def increment(self, path: _Value[float], amount: float = 1, /, *, condition: _Condition = None) -> Self: ...
+    @overload
+    async def increment(
+        self, path: _Value[Decimal], amount: Decimal | int = 1, /, *, condition: _Condition = None
+    ) -> Self: ...
+    @overload
+    async def increment(
+        self, path: _Value[timedelta], amount: timedelta, /, *, condition: _Condition = None
+    ) -> Self: ...
+    async def increment(self, path: Any, amount: Any = 1, /, *, condition: _Condition = None) -> Self:
+        """Adds ``amount`` (default 1) to a number atomically: ``update(path.increment(amount))``.
+
+        Example::
+
+            await page.increment(Page.views)
+
+        Raises:
+            RuntimeError: No repository read or wrote the instance.
+        """
+        repository = _repository_of(self, "increment")
+        return await repository.update(self, _path_of(self, path, "increment").increment(amount), condition=condition)
+
+    @overload
+    async def decrement(self, path: _Value[int], amount: int = 1, /, *, condition: _Condition = None) -> Self: ...
+    @overload
+    async def decrement(self, path: _Value[float], amount: float = 1, /, *, condition: _Condition = None) -> Self: ...
+    @overload
+    async def decrement(
+        self, path: _Value[Decimal], amount: Decimal | int = 1, /, *, condition: _Condition = None
+    ) -> Self: ...
+    @overload
+    async def decrement(
+        self, path: _Value[timedelta], amount: timedelta, /, *, condition: _Condition = None
+    ) -> Self: ...
+    async def decrement(self, path: Any, amount: Any = 1, /, *, condition: _Condition = None) -> Self:
+        """Subtracts ``amount`` (default 1) from a number atomically: ``update(path.decrement(amount))``.
+
+        A bound (``ge=0``) is checked by a guard: a decrement that would cross it raises
+        ``ValidationError`` and changes nothing.
+
+        Raises:
+            RuntimeError: No repository read or wrote the instance.
+        """
+        repository = _repository_of(self, "decrement")
+        return await repository.update(self, _path_of(self, path, "decrement").decrement(amount), condition=condition)
+
+    @overload
+    async def add[E](self, path: _Set[E], value: E | AbstractSet[E], /, *, condition: _Condition = None) -> Self: ...
+    @overload
+    async def add[E](self, path: _Sequence[E], value: E, /, *, condition: _Condition = None) -> Self: ...
+    @overload
+    async def add(self, path: _Value[int], value: int, /, *, condition: _Condition = None) -> Self: ...
+    @overload
+    async def add(self, path: _Value[float], value: float, /, *, condition: _Condition = None) -> Self: ...
+    @overload
+    async def add(self, path: _Value[Decimal], value: Decimal | int, /, *, condition: _Condition = None) -> Self: ...
+    @overload
+    async def add(self, path: _Value[timedelta], value: timedelta, /, *, condition: _Condition = None) -> Self: ...
+    async def add(self, path: Any, value: Any, /, *, condition: _Condition = None) -> Self:
+        """Adds ``value`` atomically: an element to a set, an element at the end of a list, or to a number.
+
+        Example::
+
+            await user.add(User.roles, "admin")  # $addToSet
+            await user.add(User.history, "login")  # $push
+            await account.add(Account.balance, Decimal("2.50"))  # $inc
+
+        Raises:
+            TypeError: ``path`` holds neither numbers, sets nor lists.
+            RuntimeError: No repository read or wrote the instance.
+        """
+        repository = _repository_of(self, "add")
+        target = _path_of(self, path, "add")
+        base = _unwrap(target._type())
+        form = base.form if base is not None else "any"
+        if form in ("set", "frozenset"):
+            elements = value if isinstance(value, (set, frozenset)) else {value}
+            action = target.add(elements)
+        elif form in ("list", "tuple"):
+            action = target.append([value])
+        else:
+            action = target.add(value)
+        return await repository.update(self, action, condition=condition)

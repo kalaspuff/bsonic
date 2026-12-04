@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import threading
 from typing import TYPE_CHECKING, Any, Literal, Self, overload, override
+from urllib.parse import unquote
 
 from bsonic import _core
 from bsonic._core import CoreClient
@@ -27,6 +28,7 @@ from bsonic.concerns import (
     write_concern_argument,
 )
 from bsonic.database import Database
+from bsonic.database import _check_name as _check_database_name
 from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
 from bsonic.results import MetricsSnapshot, ServerVersion
 from bsonic.session import DEFAULT_TRANSACTION_TIMEOUT, Session, TransactionReadConcern
@@ -37,6 +39,9 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
+    from bsonic.collection import Collection
+    from bsonic.models import Model
+    from bsonic.repository import Repository
     from bsonic.types import Timestamp
 
 __all__ = ["DEFAULT_URI", "Client", "Compressor"]
@@ -103,6 +108,12 @@ class Client:
             (default: none do).
         logging: How events are logged (default: every event to ``bsonic.*`` loggers).
         event_buffer: Core events buffered for hooks and logging before new ones are dropped.
+        default_database: The database of models whose class names none, and of
+            :meth:`collection` (default: the connection string's, ``mongodb://host/app``).
+        collection_prefix: Put before the collection name of every model and of
+            :meth:`collection` (``"dev_"``), to keep environments that share a deployment apart.
+        collection_names: Physical names of logical collection names (``{"users": "users_v2"}``);
+            they take no prefix.
     """
 
     def __init__(
@@ -129,9 +140,24 @@ class Client:
         slow_operation_threshold: float | timedelta | None = None,
         logging: LoggingConfig | None = None,
         event_buffer: int = 10_000,
+        default_database: str | None = None,
+        collection_prefix: str = "",
+        collection_names: Mapping[str, str] | None = None,
     ) -> None:
         if not isinstance(uri, str):
             raise TypeError(f"uri must be a str, got {type(uri).__name__}")
+        if not isinstance(collection_prefix, str):
+            raise TypeError(f"collection_prefix must be a str, got {type(collection_prefix).__name__}")
+        names = dict(collection_names or {})
+        for logical, physical in names.items():
+            if not isinstance(logical, str) or not isinstance(physical, str) or not physical:
+                raise TypeError(f"collection_names maps names (str) to names (str), got {logical!r}: {physical!r}")
+        self._collection_prefix = collection_prefix
+        self._collection_names = names
+        self._default_database = (
+            _uri_database(uri) if default_database is None else _check_database_name(default_database)
+        )
+        self._repositories: dict[type, Repository[Any]] = {}
         # A mode's name and a level are checked with the other settings (ConfigurationError).
         if isinstance(read_preference, ReadPreference):
             preference: dict[str, Any] | None = dict(read_preference.to_core())
@@ -415,6 +441,69 @@ class Client:
     def __getitem__(self, name: str) -> Database:
         return Database(self, name)
 
+    @property
+    def default_database(self) -> str | None:
+        """The database of models without ``database=`` and of :meth:`collection`, if there is one.
+
+        It is ``Client(default_database=...)``, else the database of the connection string's path
+        (``mongodb://host/app``: ``"app"``).
+        """
+        return self._default_database
+
+    def collection(self, name: str) -> Collection:
+        """The collection of the logical name ``name`` in the default database, with dicts for documents.
+
+        For data without a model (migrations, admin tools): ``collection_prefix`` and
+        ``collection_names`` apply, as they do to models' collections.
+
+        Raises:
+            ConfigurationError: The connection string names no database (``mongodb://host/app``).
+        """
+        return self._database_of(None, f"client.collection({name!r})").collection(self._physical_name(name))
+
+    def model[M: Model](self, model: type[M], /) -> Repository[M]:
+        """The typed operations of a model on this client: a :class:`~bsonic.Repository`.
+
+        ``client.model(User)`` reads, finds and writes ``User`` documents. The client builds it on
+        first use, without I/O, and returns the same one afterwards. ``User.get(client, ...)``,
+        ``User.find(client, ...)`` and ``User.create(client, ...)`` go through it.
+
+        Example::
+
+            users = client.model(User)
+            ada = await users.get(user_id)
+            adults = await users.find(User.age >= 18).sort(User.name).all()
+
+        Raises:
+            TypeError: ``model`` is not a model class with a collection (an embedded document, an
+                abstract model).
+            ConfigurationError: The model declares no database, and the connection string names
+                none.
+        """
+        try:
+            return self._repositories[model]
+        except (KeyError, TypeError):  # not built yet, or not a class (instances are unhashable)
+            pass
+        from bsonic.repository import Repository
+
+        built = Repository(self, model)
+        with self._lock:
+            return self._repositories.setdefault(model, built)
+
+    def _physical_name(self, logical: str) -> str:
+        """The collection name of a logical one (``collection_names``, else ``collection_prefix``)."""
+        physical = self._collection_names.get(logical)
+        return physical if physical is not None else f"{self._collection_prefix}{logical}"
+
+    def _database_of(self, name: str | None, what: str) -> Database:
+        name = name or self._default_database
+        if name is None:
+            raise _core.ConfigurationError(
+                f"{what} has no database: name one in the connection string (mongodb://host/app), with "
+                'Client(default_database="app"), or on the model (database="app")'
+            )
+        return Database(self, name)
+
     async def ping(self) -> None:
         """Checks that a server answers (waits up to ``server_selection_timeout`` for one)."""
         core = self._core_client or await self._core()
@@ -632,3 +721,18 @@ class Client:
     async def drop_database(self, name: str) -> None:
         """Deletes the database ``name`` and everything in it (nothing happens if it does not exist)."""
         await self.database(name).drop()
+
+
+def _uri_database(uri: str) -> str | None:
+    """The database of a connection string's path, ``None`` without one.
+
+    The path follows the hosts, which cannot hold a ``/`` (a socket's path is percent-encoded), and
+    precedes the options.
+    """
+    _, separator, rest = uri.partition("://")
+    if not separator:
+        return None
+    start = rest.find("/")
+    if start < 0:
+        return None
+    return unquote(rest[start + 1 :].split("?", 1)[0]) or None

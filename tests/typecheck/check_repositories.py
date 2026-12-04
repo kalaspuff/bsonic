@@ -1,0 +1,117 @@
+"""What type checkers infer for repositories, queries and models' persistence methods (``scripts/check_typing.py``)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Any, assert_type
+
+import bsonic
+from bsonic import Attr, Page, Query, QueryCursor, Repository, UpdateResult, field
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str]
+    name: Attr[str] = field(default="")
+    age: Attr[int | None] = field(default=None)
+    visits: Attr[int] = field(default=0)
+    score: Attr[float] = field(default=0.0)
+    balance: Attr[Decimal] = field(default=Decimal(0))
+    online: Attr[timedelta] = field(default=timedelta(0))
+    tags: Attr[list[str]] = field(default_factory=list)
+    roles: Attr[set[str]] = field(default_factory=set)
+    created_at: Attr[datetime] = bsonic.created_at()
+    version: Attr[str] = bsonic.version()
+
+
+class Note(bsonic.Model, collection="notes"):
+    title: Attr[str]
+
+
+class UserRepository(Repository[User]):
+    async def by_email(self, email: str) -> User | None:
+        return await self.find(User.email == email).first()
+
+
+async def repositories(client: bsonic.Client, user_id: bsonic.ObjectId) -> None:
+    users = client.model(User)
+    assert_type(users, Repository[User])
+    assert_type(users.model_class, type[User])
+    assert_type(users.collection, bsonic.Collection)
+    assert_type(await users.get(user_id), User | None)
+    assert_type(await users.get_or_raise(user_id), User)
+    assert_type(await users.exists(user_id), bool)
+    assert_type(await users.batch_get([user_id]), list[User])
+    assert_type(await users.estimated_count(), int)
+    user = await users.get_or_raise(user_id)
+    assert_type(await users.refresh(user), User)
+    assert_type(await users.create(User(email="a@example.com")), User)
+    assert_type(await users.put(user), User)
+    assert_type(await users.save(user, condition=User.age >= 18), User)
+    assert_type(await users.update(user, User.visits.increment()), User)
+    assert_type(await users.update(user_id, User.name.set("A"), upsert=True), User)
+    assert_type(await users.update(user_id, User.name.set("A"), returning=False), None)
+    assert_type(await users.update(user, bsonic.raw_pipeline([{"$set": {"a": 1}}])), User)
+    assert_type(await users.delete(user), User | None)
+    assert_type(await users.delete(user_id, condition=User.age == 1), User | None)
+    assert_type(await users.find_one_and_update(User.age == 1, User.name.set("A"), sort=User.name), User | None)
+    assert_type(await users.find_one_and_delete(User.age == 1, sort=[User.name, User.age.desc()]), User | None)
+    assert_type(await users.update_many(User.age == 1, User.visits.increment()), UpdateResult)
+    assert_type(await users.delete_many(User.age == 1), int)
+    assert_type(users.with_options(read_preference="nearest"), Repository[User])
+    assert_type(await UserRepository(client).by_email("a@example.com"), User | None)
+    await users.create(Note(title="a"))  # type: ignore[arg-type]
+    await users.save(Note(title="a"))  # type: ignore[arg-type]
+    client.model(bsonic.Document)  # type: ignore[type-var]
+
+
+async def queries(client: bsonic.Client) -> None:
+    query = client.model(User).find(User.age >= 18)
+    assert_type(query, Query[User])
+    built = query.filter(User.name == "a").sort(User.name, User.age.desc()).limit(5).skip(1).batch_size(10)
+    assert_type(built.prefetch(2).hint("age_1").comment("why").timeout(2.5).page_size(20).after(None), Query[User])
+    assert_type(built.on_decode_error("skip").on_decode_error(lambda error: None), Query[User])
+    assert_type(await query.first(), User | None)
+    assert_type(await query.one(), User)
+    assert_type(await query.all(), list[User])
+    assert_type(await query.count(), int)
+    assert_type(await query.exists(), bool)
+    page = await query.page()
+    assert_type(page, Page[User])
+    assert_type(page.items, list[User])
+    assert_type(page.cursor, str | None)
+    async for user in query:
+        assert_type(user, User)
+    async with query.cursor() as cursor:
+        assert_type(cursor, QueryCursor[User])
+        async for user in cursor:
+            assert_type(user, User)
+    query.limit("5")  # type: ignore[arg-type]
+    query.on_decode_error("ignore")  # type: ignore[arg-type]
+    query.sort("name")  # type: ignore[arg-type]
+
+
+async def models(client: bsonic.Client, user_id: Any) -> None:
+    assert_type(await User.get(client, user_id), User | None)
+    assert_type(User.find(client, User.age >= 18), Query[User])
+    assert_type(await User.create(client, email="a@example.com", age=3), User)
+    assert_type(await User(email="a@example.com").create(client), User)
+    await User.create(client, email=3)  # type: ignore[call-overload]
+    await User.create(client, unknown=1)  # type: ignore[call-overload]
+    user = await User.create(client, email="a@example.com")
+    assert_type(user.is_loaded, bool)
+    assert_type(await user.save(), User)
+    assert_type(await user.update(User.tags.append(["x"])), User)
+    assert_type(await user.refresh(), User)
+    assert_type(await user.delete(), User | None)
+    assert_type(await user.increment(User.visits), User)
+    assert_type(await user.increment(User.score, 0.5), User)
+    assert_type(await user.decrement(User.balance, Decimal("1.5")), User)
+    assert_type(await user.increment(User.online, timedelta(seconds=3)), User)
+    assert_type(await user.add(User.roles, "admin"), User)
+    assert_type(await user.add(User.roles, {"admin", "owner"}), User)
+    assert_type(await user.add(User.tags, "x"), User)
+    assert_type(await user.add(User.visits, 2), User)
+    await user.increment(User.name)  # type: ignore[arg-type]
+    await user.add(User.tags, 3)  # type: ignore[arg-type]
+    await user.add(User.roles, 3)  # type: ignore[misc]

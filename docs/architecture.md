@@ -16,6 +16,8 @@ recorded in [docs/adr](adr/README.md).
 │  expressions.py Path, Attr, Condition, UpdateAction: typed paths, filters,   │
 │                sort keys and updates, compiled against the model's schema    │
 │  _schema.py    each field's type and checks, and the class's plan            │
+│  repository.py Repository: a model's reads and writes, conditional by id     │
+│  query.py      Query, QueryCursor, Page: typed finds, read-ahead, pages      │
 │  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
 │  client.py     Client: settings, lazy connection, event pump, metrics        │
 │  database.py   Database: collections, commands                               │
@@ -239,6 +241,23 @@ into the update document, its `arrayFilters` (one per `where()`, named `l0`, `l1
 *guards*: conditions that keep a field within bounds that depend on the stored value, which the
 update adds to its filter.
 
+### Repositories
+
+`client.model(User)` (`repository.py`) is the repository of a model on a client. It resolves the
+collection once and reads and writes through the `Collection`'s methods, so what applies to
+collections (concerns, events, metrics, and sessions later) applies to models too
+([ADR 0014](adr/0014-repositories.md)).
+
+* **Reads** fetch raw BSON (`find_raw_batches()`, `find_one` of raw bytes) and decode it with the
+  class's plan, which binds each instance to the repository and keeps the document's bytes in
+  slots. A query (`query.py`) compiles its conditions into one filter when it is read; its cursor
+  keeps the next batch in flight in a task of its own (`_ReadAhead`).
+* **Writes of one document** run the hooks and validators, set the automatic fields, encode the
+  instance in Rust and send one command, whose filter holds the id, the version read, the
+  condition and the guards. `save()` sends the difference that `diff_documents()` (`encoder.rs`)
+  computes between the new encoding and the stored bytes. When a filter matches nothing, one
+  read by id from the primary tells which error to raise.
+
 ### Events
 
 The core records events in a bounded buffer (`EventBus`), only of the kinds some hook or logger
@@ -258,7 +277,7 @@ These are relied upon across layers; tests cover each of them.
    go in `{"$eq": value}` (filters) or `{"$literal": value}` (expressions), as the guides and
    examples show. Models refuse keys that start with `$` or contain `.` in every value they
    write, and typed paths build their filters and updates themselves, with every value checked
-   by its field.
+   by its field. The keyset cursors of pages, which API clients hand back, supply operands only.
 2. **Fail fast before I/O.** Arguments (types, ranges, names of databases and collections),
    documents (BSON types, NUL characters, nesting, 64-bit integers) and settings are checked
    locally, with messages that say what to change.
@@ -332,5 +351,6 @@ These are relied upon across layers; tests cover each of them.
 | Model classes, fields and validation | `python/bsonic/models.py`, `python/bsonic/attributes.py`, `python/bsonic/_schema.py` |
 | Model documents ⇄ instances | `crates/bsonic-py/src/{plan,decoder,encoder,instance}.rs` |
 | Typed paths, conditions, sort keys and update actions | `python/bsonic/expressions.py` |
+| Repositories, queries and pages | `python/bsonic/repository.py`, `python/bsonic/query.py` |
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |

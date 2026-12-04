@@ -13,8 +13,9 @@ use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 use crate::backend::driver::DriverBackend;
 use crate::backend::{
     AggregateRequest, Backend, Batch, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
-    DeleteRequest, FindRequest, IndexSpec, Namespace, ReplaceRequest, ServerVersion, SessionOptions, SessionPort,
-    TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget,
+    DeleteRequest, FindAndModifyRequest, FindRequest, IndexSpec, Modification, Namespace, ReplaceRequest,
+    ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest,
+    WatchTarget,
 };
 use crate::config::{ClientConfig, Concerns};
 use crate::error::{Error, ErrorKind, Result, UNKNOWN_TRANSACTION_COMMIT_RESULT};
@@ -684,6 +685,35 @@ impl Client {
         self.call(Operation::ReplaceOne, Some(namespace), async {
             let mut turn = self.lock_for_write(session).await?;
             self.backend.replace_one(namespace, request, port(&mut turn)).await
+        })
+        .await
+    }
+
+    /// Changes one document atomically and returns it, before or after the change as the request
+    /// asks (`None`: nothing matched, and nothing was inserted).
+    pub async fn find_and_modify(
+        &self,
+        namespace: &Namespace,
+        request: FindAndModifyRequest,
+        session: Option<&Session>,
+    ) -> Result<Option<RawDocumentBuf>> {
+        let operation = match &request.modification {
+            Modification::Update { .. } => Operation::FindOneAndUpdate,
+            Modification::Replace(_) => Operation::FindOneAndReplace,
+            Modification::Delete => Operation::FindOneAndDelete,
+        };
+        match &request.modification {
+            Modification::Update { update: Update::Document(update), .. } => validate::update(update),
+            Modification::Update { update: Update::Pipeline(stages), .. } => {
+                validate::pipeline(stages.iter().map(AsRef::as_ref))
+            }
+            Modification::Replace(replacement) => validate::replacement(replacement),
+            Modification::Delete => Ok(()),
+        }
+        .map_err(|error| error.with_operation(operation.as_str()))?;
+        self.call(operation, Some(namespace), async {
+            let mut turn = self.lock_for_write(session).await?;
+            self.inner.backend.find_and_modify(namespace, request, port(&mut turn)).await
         })
         .await
     }

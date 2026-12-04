@@ -120,6 +120,50 @@ async def test_replace_one_keeps_the_id(collection: bsonic.Collection) -> None:
     assert await collection.find_one({}) == {"_id": inserted.inserted_id, "name": "Ada", "new": True}
 
 
+async def test_find_one_and_update_returns_the_document_before_or_after(collection: bsonic.Collection) -> None:
+    await collection.insert_many([{"_id": 1, "state": "queued", "n": 1}, {"_id": 2, "state": "queued", "n": 2}])
+    before = await collection.find_one_and_update(
+        {"state": {"$eq": "queued"}}, {"$set": {"state": "running"}}, sort={"n": -1}
+    )
+    assert before == {"_id": 2, "state": "queued", "n": 2}
+    after = await collection.find_one_and_update(
+        {"state": {"$eq": "queued"}}, {"$inc": {"n": 10}}, return_document="after", projection={"n": 1}
+    )
+    assert after == {"_id": 1, "n": 11}
+    assert await collection.find_one_and_update({"state": {"$eq": "gone"}}, {"$set": {"n": 0}}) is None
+    upserted = await collection.find_one_and_update(
+        {"_id": {"$eq": 3}}, {"$set": {"state": "new"}}, upsert=True, return_document="after"
+    )
+    assert upserted == {"_id": 3, "state": "new"}
+    await collection.insert_one({"_id": 4, "lines": [{"sku": "x", "qty": 1}, {"sku": "y", "qty": 1}]})
+    lines = await collection.find_one_and_update(
+        {"_id": {"$eq": 4}},
+        {"$inc": {"lines.$[line].qty": 5}},
+        array_filters=[{"line.sku": {"$eq": "y"}}],
+        return_document="after",
+    )
+    assert lines is not None
+    assert lines["lines"] == [{"sku": "x", "qty": 1}, {"sku": "y", "qty": 6}]
+    with pytest.raises(bsonic.ValidationError, match="update operators"):
+        await collection.find_one_and_update({}, {"n": 1})
+    with pytest.raises(ValueError, match='return_document must be "before" or "after"'):
+        await collection.find_one_and_update({}, {"$set": {"n": 1}}, return_document="later")  # type: ignore[arg-type]
+
+
+async def test_find_one_and_replace_and_find_one_and_delete(collection: bsonic.Collection) -> None:
+    await collection.insert_many([{"_id": 1, "n": 1}, {"_id": 2, "n": 2}])
+    replaced = await collection.find_one_and_replace(
+        {"n": {"$gte": 1}}, {"n": 5}, sort={"n": 1}, return_document="after"
+    )
+    assert replaced == {"_id": 1, "n": 5}
+    with pytest.raises(bsonic.ValidationError):
+        await collection.find_one_and_replace({}, {"$set": {"n": 1}})
+    deleted = await collection.find_one_and_delete({}, sort={"n": -1})
+    assert deleted == {"_id": 1, "n": 5}
+    assert await collection.find_one_and_delete({"_id": {"$eq": 1}}) is None
+    assert await collection.count_documents({}) == 1
+
+
 async def test_delete_one_and_delete_many(collection: bsonic.Collection) -> None:
     await collection.insert_many([{"n": n} for n in range(5)])
     assert (await collection.delete_one({"n": {"$gte": 3}})).deleted_count == 1
