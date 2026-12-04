@@ -969,7 +969,11 @@ class Aggregation[R]:
         return cast("Self", self._replace(_batch_size=None if size is None else _count(size, "batch_size")))
 
     def prefetch(self, batches: int = 1) -> Self:
-        """Batches to read ahead while iterating (default 1; ``0`` reads each when it is needed)."""
+        """Batches to read ahead while iterating (default 1; ``0`` reads each when it is needed).
+
+        Aggregations of a session's repository read no batch ahead: a session runs one operation
+        at a time.
+        """
         return cast("Self", self._replace(_prefetch=_count(batches, "prefetch", minimum=0)))
 
     def hint(self, index: Index | str | dict[str, Any]) -> Self:
@@ -1315,7 +1319,10 @@ class AggregationCursor[R]:
             raw = self._raw
             if raw is None:
                 raw = self._raw = self._aggregation._raw_cursor()
-            depth = self._aggregation._prefetch
+            # A session runs one operation at a time: a batch read ahead would hold it while the
+            # caller reads or writes in it, so a session's aggregations read each batch when it is needed.
+            aggregation = self._aggregation
+            depth = aggregation._prefetch if aggregation._repository.session is None else 0
             if depth:
                 ahead = self._ahead
                 if ahead is None:

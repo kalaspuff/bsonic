@@ -253,6 +253,11 @@ indexes are checked so that MongoDB never reads them as operators or paths.
 A subclass of a polymorphic model aggregates its own entities: its pipeline starts with a
 `$match` of their entity names.
 
+The aggregation of a session's repository (`User.aggregate(session)`,
+`session.model(User).aggregate()`) reads in the session, and in its transaction, where it takes
+no read preference or read concern of its own. It reads no batch ahead: a session runs one
+operation at a time ([Transactions and sessions](transactions-and-sessions.md)).
+
 ## Reading the results
 
 ```python

@@ -150,9 +150,10 @@ async def transfer(session: bsonic.Session) -> Account:
 source = await client.run_transaction(transfer, timeout=30)
 ```
 
-`Account.get(session, ...)`, `Account.find(session, ...)`, `Account.create(session, ...)`,
-`session.model(Account)` and `Repository(session, Account)` give the session's repository of the
-model: its reads and writes run in the session, and in its transaction. Instances it reads or
+`Account.get(session, ...)`, `Account.find(session, ...)`, `Account.aggregate(session)`,
+`Account.create(session, ...)`, `session.model(Account)` and `Repository(session, Account)` give
+the session's repository of the model: its reads, aggregations and writes run in the session,
+and in its transaction. Instances it reads or
 writes are bound to it, so that `await source.update(...)` above runs in the transaction too,
 until the session ends; then they write themselves through the client's repository. A
 repository of a session raises `ValueError` for batches in a transaction (`batch_create()`; a

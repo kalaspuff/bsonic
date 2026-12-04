@@ -1355,8 +1355,10 @@ class _Persistence:
         return _model_on(cls, client, "find").find(*conditions)
 
     @classmethod
-    def aggregate(cls, client: Client, /, pipeline: RawPipeline | None = None) -> Aggregation[dict[str, Any]]:
+    def aggregate(cls, client: Client | Session, /, pipeline: RawPipeline | None = None) -> Aggregation[dict[str, Any]]:
         """An aggregation of the model's documents (``client.model(Model).aggregate(...)``); nothing is read yet.
+
+        Given a session, it reads in the session and its transaction.
 
         Example::
 
@@ -1369,7 +1371,7 @@ class _Persistence:
             )
 
         Raises:
-            TypeError: ``client`` is not a ``bsonic.Client``.
+            TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``.
         """
         return _model_on(cls, client, "aggregate").aggregate(pipeline)
 

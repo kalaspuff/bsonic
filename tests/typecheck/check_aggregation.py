@@ -62,10 +62,12 @@ def accumulators() -> None:
     bsonic.add_to_set(User)  # type: ignore[arg-type]
 
 
-async def aggregations(client: bsonic.Client, name: str) -> None:
+async def aggregations(client: bsonic.Client, session: bsonic.Session, name: str) -> None:
     users = client.model(User).aggregate()
     assert_type(users, Aggregation[dict[str, Any]])
     assert_type(User.aggregate(client), Aggregation[dict[str, Any]])
+    assert_type(User.aggregate(session), Aggregation[dict[str, Any]])
+    assert_type(session.model(User).aggregate(), Aggregation[dict[str, Any]])
     assert_type(User.aggregate(client, bsonic.raw_pipeline([{"$sample": {"size": 1}}])), Aggregation[dict[str, Any]])
     matched = users.match(User.age >= 18).sort(User.age.desc(), User.name).skip(1).limit(10)
     assert_type(matched, Aggregation[dict[str, Any]])

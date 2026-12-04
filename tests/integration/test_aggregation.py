@@ -345,6 +345,33 @@ async def test_polymorphic_models_aggregate_and_look_up_their_own_entities(model
     assert [type(animal) for animal in animals] == [Animal, Dog, Cat]
 
 
+async def test_aggregations_read_in_sessions_and_their_transactions(models: bsonic.Client, topology: str) -> None:
+    if topology == "standalone":
+        pytest.skip("transactions need a replica set or a sharded cluster")
+    created = await people(models)
+    users = models.model(User)
+
+    async def count(session: bsonic.Session) -> list[int]:
+        await User.create(session, name="Barbara", address=Address(city="Oslo"))
+        counts = [
+            (await User.aggregate(session).group(None, n=bsonic.count()).one())["n"],  # sees the transaction's write
+            (await users.aggregate().group(None, n=bsonic.count()).one())["n"],  # outside: not yet
+        ]
+        # Batch by batch, with reads in the session between them: no batch is read ahead, which
+        # would hold the session meanwhile.
+        async for row in session.model(User).aggregate().sort(User.name).batch_size(2):
+            found = await User.get(session, row["_id"])
+            assert found is not None
+            counts.append(len(found.name))
+        return counts
+
+    assert await models.run_transaction(count) == [len(created) + 1, len(created), 3, 4, 7, 6, 5]
+    async with models.start_session() as session:
+        barbara = User.aggregate(session).match(User.name == "Barbara")
+        stats = await barbara.project(CityStats, city=User.address.city, users=1).all()
+        assert stats == [CityStats(city="Oslo", users=1)]
+
+
 async def test_results_decode_into_pydantic_models(models: bsonic.Client) -> None:
     await people(models)
     lines = await (
