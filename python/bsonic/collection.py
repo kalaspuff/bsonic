@@ -14,6 +14,7 @@ from bsonic.change_stream import (
     raw_batch_change_stream,
     watch_arguments,
 )
+from bsonic.concerns import call_concerns, scoped_core
 from bsonic.cursor import Cursor, RawBatchCursor
 from bsonic.results import DeleteResult, InsertManyResult, InsertOneResult, UpdateResult
 from bsonic.session import Session
@@ -21,9 +22,10 @@ from bsonic.session import Session
 if TYPE_CHECKING:
     from datetime import timedelta
 
-    from bsonic._core import CoreCursor, CoreSession, IndexDict, RawBatch
+    from bsonic._core import CoreClient, CoreCursor, CoreSession, IndexDict, RawBatch
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
     from bsonic.client import Client
+    from bsonic.concerns import Concerns, ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
     from bsonic.database import Database
     from bsonic.types import Timestamp
 
@@ -236,14 +238,83 @@ class Collection:
     filters and as ``{"$literal": value}`` in pipeline expressions (see the guide). Updates must
     consist of update operators and replacements must not contain any: both are checked before
     anything is sent.
+
+    Its read preference, read concern and write concern are its database's, unless
+    :meth:`with_options` (or ``database.collection(name, ...)``) sets its own; a call can set its
+    own too (``read_preference=`` and ``read_concern=`` on reads, ``write_concern=`` on writes),
+    except in a transaction, which uses the transaction's.
     """
 
-    __slots__ = ("_client", "_database", "_name")
+    __slots__ = ("_client", "_concerns", "_core_view", "_database", "_name")
 
     def __init__(self, database: Database, name: str) -> None:
         self._database = database
         self._client: Client = database.client
         self._name = _check_name(name)
+        self._concerns: Concerns = database._concerns
+        self._core_view: CoreClient | None = None
+
+    async def _core(self) -> CoreClient:
+        """The core client of the collection's operations (with its settings)."""
+        core = await scoped_core(self._client, self._concerns)
+        self._core_view = core
+        return core
+
+    async def _call_core(
+        self,
+        session: Session | None,
+        what: str,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> CoreClient:
+        """The core client of a call that gives its own settings (checked first)."""
+        checked = _session(self._client, session)
+        concerns = call_concerns(self._concerns, checked, what, read_preference, read_concern, write_concern)
+        return await scoped_core(self._client, concerns)
+
+    def with_options(
+        self,
+        *,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> Collection:
+        """This collection with other settings (those not given stay as they are); nothing is sent.
+
+        Example::
+
+            audit = client["app"]["audit"].with_options(write_concern=bsonic.WriteConcern.majority(journal=True))
+            nearby = users.with_options(read_preference=bsonic.ReadPreference.nearest(tags=[{"region": "eu"}]))
+
+        Args:
+            read_preference: Which members serve its reads: a :class:`~bsonic.ReadPreference` or
+                a mode's name.
+            read_concern: The read concern level of its reads.
+            write_concern: How its writes are acknowledged.
+
+        Raises:
+            TypeError: A setting of the wrong type.
+            ValueError: An invalid setting.
+        """
+        collection = Collection(self._database, self._name)
+        collection._concerns = self._concerns.replaced(read_preference, read_concern, write_concern)
+        return collection
+
+    @property
+    def read_preference(self) -> ReadPreference | None:
+        """The read preference of its reads: its own, its database's or the client's (``None``: primary)."""
+        return self._concerns.read_preference or self._client.read_preference
+
+    @property
+    def read_concern(self) -> ReadConcern | None:
+        """The read concern level of its reads: its own, its database's or the client's (``None``: the server's)."""
+        return self._concerns.read_concern or self._client.read_concern
+
+    @property
+    def write_concern(self) -> WriteConcern | None:
+        """How its writes are acknowledged: its own, its database's or the client's (``None``: the server's)."""
+        return self._concerns.write_concern or self._client.write_concern
 
     @property
     def name(self) -> str:
@@ -276,7 +347,13 @@ class Collection:
 
     # ---- writes ---------------------------------------------------------------------------
 
-    async def insert_one(self, document: Mapping[str, Any], *, session: Session | None = None) -> InsertOneResult:
+    async def insert_one(
+        self,
+        document: Mapping[str, Any],
+        *,
+        session: Session | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> InsertOneResult:
         """Inserts a document.
 
         A document without ``_id`` is stored with a new :class:`~bsonic.ObjectId` (the mapping
@@ -285,6 +362,8 @@ class Collection:
         Args:
             document: The document.
             session: Run it in this session (and its transaction, if one is in progress).
+            write_concern: How the write is acknowledged (default: the collection's); not in a
+                transaction, which has its own.
 
         Returns:
             The ``_id`` of the document.
@@ -294,13 +373,21 @@ class Collection:
             InvalidDocumentError: A value BSON cannot store.
         """
         client = self._client
-        core = client._core_client or await client._core()
+        if write_concern is None:
+            core = self._core_view or await self._core()
+        else:
+            core = await self._call_core(session, "insert_one", write_concern=write_concern)
         native = await _native(client, session)
         inserted_id = await client._run(core.insert_one(self._database.name, self._name, document, session=native))
         return InsertOneResult(inserted_id)
 
     async def insert_many(
-        self, documents: Iterable[Mapping[str, Any]], *, ordered: bool = True, session: Session | None = None
+        self,
+        documents: Iterable[Mapping[str, Any]],
+        *,
+        ordered: bool = True,
+        session: Session | None = None,
+        write_concern: WriteConcern | None = None,
     ) -> InsertManyResult:
         """Inserts documents, in as few round trips as MongoDB allows.
 
@@ -309,6 +396,8 @@ class Collection:
             ordered: Stop at the first document refused (the ones before it stay inserted).
                 With ``False``, every document is tried, which is faster on sharded clusters.
             session: Run it in this session (and its transaction, if one is in progress).
+            write_concern: How the write is acknowledged (default: the collection's); not in a
+                transaction, which has its own.
 
         Returns:
             The ``_id`` of each document, in order.
@@ -318,7 +407,10 @@ class Collection:
                 (``.index``), ``.inserted`` the positions of the documents inserted.
         """
         client = self._client
-        core = client._core_client or await client._core()
+        if write_concern is None:
+            core = self._core_view or await self._core()
+        else:
+            core = await self._call_core(session, "insert_many", write_concern=write_concern)
         native = await _native(client, session)
         ids = await client._run(
             core.insert_many(self._database.name, self._name, documents, ordered=ordered, session=native)
@@ -336,6 +428,7 @@ class Collection:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
+        write_concern: WriteConcern | None = None,
     ) -> UpdateResult:
         """Updates the first document the filter matches.
 
@@ -350,12 +443,16 @@ class Collection:
             collation: Language-aware string comparison for the filter.
             comment: Shown with the operation in the server's logs and profiler.
             session: Run it in this session (and its transaction, if one is in progress).
+            write_concern: How the write is acknowledged (default: the collection's); not in a
+                transaction, which has its own.
 
         Raises:
             ValidationError: ``update`` is not made of update operators (to replace a whole
                 document, use :meth:`replace_one`).
         """
-        return await self._update(filter, update, False, upsert, array_filters, hint, collation, comment, session)
+        return await self._update(
+            filter, update, False, upsert, array_filters, hint, collation, comment, session, write_concern
+        )
 
     async def update_many(
         self,
@@ -368,9 +465,12 @@ class Collection:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
+        write_concern: WriteConcern | None = None,
     ) -> UpdateResult:
         """Updates every document the filter matches (``{}`` for all); see :meth:`update_one`."""
-        return await self._update(filter, update, True, upsert, array_filters, hint, collation, comment, session)
+        return await self._update(
+            filter, update, True, upsert, array_filters, hint, collation, comment, session, write_concern
+        )
 
     async def _update(
         self,
@@ -383,9 +483,13 @@ class Collection:
         collation: Mapping[str, Any] | None,
         comment: str | None,
         session: Session | None,
+        write_concern: WriteConcern | None,
     ) -> UpdateResult:
         client = self._client
-        core = client._core_client or await client._core()
+        if write_concern is None:
+            core = self._core_view or await self._core()
+        else:
+            core = await self._call_core(session, "update_many" if many else "update_one", write_concern=write_concern)
         native = await _native(client, session)
         matched, modified, upserted_id = await client._run(
             core.update(
@@ -414,6 +518,7 @@ class Collection:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
+        write_concern: WriteConcern | None = None,
     ) -> UpdateResult:
         """Replaces the first document the filter matches (its ``_id`` stays).
 
@@ -425,12 +530,17 @@ class Collection:
             collation: Language-aware string comparison for the filter.
             comment: Shown with the operation in the server's logs and profiler.
             session: Run it in this session (and its transaction, if one is in progress).
+            write_concern: How the write is acknowledged (default: the collection's); not in a
+                transaction, which has its own.
 
         Raises:
             ValidationError: ``replacement`` contains update operators (use :meth:`update_one`).
         """
         client = self._client
-        core = client._core_client or await client._core()
+        if write_concern is None:
+            core = self._core_view or await self._core()
+        else:
+            core = await self._call_core(session, "replace_one", write_concern=write_concern)
         native = await _native(client, session)
         matched, modified, upserted_id = await client._run(
             core.replace_one(
@@ -455,9 +565,13 @@ class Collection:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
+        write_concern: WriteConcern | None = None,
     ) -> DeleteResult:
-        """Deletes the first document the filter matches (``session``: run it in this session)."""
-        return await self._delete(filter, False, hint, collation, comment, session)
+        """Deletes the first document the filter matches (``session``: run it in this session).
+
+        ``write_concern``: how the delete is acknowledged (default: the collection's).
+        """
+        return await self._delete(filter, False, hint, collation, comment, session, write_concern)
 
     async def delete_many(
         self,
@@ -467,9 +581,13 @@ class Collection:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
+        write_concern: WriteConcern | None = None,
     ) -> DeleteResult:
-        """Deletes every document the filter matches (``{}`` for all: the filter is required)."""
-        return await self._delete(filter, True, hint, collation, comment, session)
+        """Deletes every document the filter matches (``{}`` for all: the filter is required).
+
+        ``write_concern``: how the delete is acknowledged (default: the collection's).
+        """
+        return await self._delete(filter, True, hint, collation, comment, session, write_concern)
 
     async def _delete(
         self,
@@ -479,9 +597,13 @@ class Collection:
         collation: Mapping[str, Any] | None,
         comment: str | None,
         session: Session | None,
+        write_concern: WriteConcern | None,
     ) -> DeleteResult:
         client = self._client
-        core = client._core_client or await client._core()
+        if write_concern is None:
+            core = self._core_view or await self._core()
+        else:
+            core = await self._call_core(session, "delete_many" if many else "delete_one", write_concern=write_concern)
         native = await _native(client, session)
         deleted = await client._run(
             core.delete(
@@ -511,13 +633,18 @@ class Collection:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
     ) -> Document | None:
         """The first document the filter matches (in ``sort`` order), or ``None``.
 
         Arguments are those of :meth:`find`.
         """
         client = self._client
-        core = client._core_client or await client._core()
+        if read_preference is None and read_concern is None:
+            core = self._core_view or await self._core()
+        else:
+            core = await self._call_core(session, "find_one", read_preference, read_concern)
         native = await _native(client, session)
         return await client._run(
             core.find_one(
@@ -550,6 +677,8 @@ class Collection:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
     ) -> Cursor:
         """The documents the filter matches, as a :class:`~bsonic.Cursor` (nothing is sent yet).
 
@@ -574,6 +703,10 @@ class Collection:
             session: Run the query, and read every batch, in this session (and its transaction, if
                 one is in progress). Each batch is read in the session's turn: await one before
                 using the session for something else.
+            read_preference: Which members serve the read (default: the collection's); not in a
+                transaction, which reads from the primary.
+            read_concern: The read concern level of the read (default: the collection's); not in a
+                transaction, which has its own.
 
         Raises:
             TypeError: An argument of the wrong type.
@@ -587,9 +720,12 @@ class Collection:
         )
         query = {} if filter is None else filter
         checked = _session(client, session)
+        given = None
+        if read_preference is not None or read_concern is not None:
+            given = call_concerns(self._concerns, checked, "find", read_preference, read_concern)
 
         async def start() -> tuple[list[Document], CoreCursor[list[Document]] | None]:
-            core = client._core_client or await client._core()
+            core = (self._core_view or await self._core()) if given is None else await scoped_core(client, given)
             native = await _native(client, checked)
             return await client._run(core.find(database, name, query, session=native, **arguments))
 
@@ -610,6 +746,8 @@ class Collection:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
     ) -> RawBatchCursor:
         """The batches of :meth:`find` as the server sent them, not decoded (nothing is sent yet).
 
@@ -633,6 +771,8 @@ class Collection:
             collation: Language-aware string comparison for the filter and the sort.
             comment: Shown with the query in the server's logs and profiler.
             session: Run the query, and read every batch, in this session (see :meth:`find`).
+            read_preference: Which members serve the read (default: the collection's).
+            read_concern: The read concern level of the read (default: the collection's).
 
         Raises:
             TypeError: An argument of the wrong type.
@@ -646,9 +786,12 @@ class Collection:
         )
         query = {} if filter is None else filter
         checked = _session(client, session)
+        given = None
+        if read_preference is not None or read_concern is not None:
+            given = call_concerns(self._concerns, checked, "find", read_preference, read_concern)
 
         async def start() -> tuple[RawBatch, CoreCursor[RawBatch] | None]:
-            core = client._core_client or await client._core()
+            core = (self._core_view or await self._core()) if given is None else await scoped_core(client, given)
             native = await _native(client, checked)
             return await client._run(core.find(database, name, query, raw=True, session=native, **arguments))
 
@@ -665,6 +808,8 @@ class Collection:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
     ) -> int:
         """How many documents the filter matches (exact: the server counts them).
 
@@ -677,9 +822,16 @@ class Collection:
             collation: Language-aware string comparison for the filter.
             comment: Shown with the operation in the server's logs and profiler.
             session: Run it in this session (and its transaction, if one is in progress).
+            read_preference: Which members serve the read (default: the collection's); not in a
+                transaction, which reads from the primary.
+            read_concern: The read concern level of the read (default: the collection's); not in a
+                transaction, which has its own.
         """
         client = self._client
-        core = client._core_client or await client._core()
+        if read_preference is None and read_concern is None:
+            core = self._core_view or await self._core()
+        else:
+            core = await self._call_core(session, "count_documents", read_preference, read_concern)
         native = await _native(client, session)
         return await client._run(
             core.count_documents(
@@ -708,6 +860,9 @@ class Collection:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
     ) -> Cursor:
         """Runs an aggregation pipeline; its results are a :class:`~bsonic.Cursor` (nothing is sent yet).
 
@@ -728,6 +883,11 @@ class Collection:
             collation: Language-aware string comparison.
             comment: Shown with the operation in the server's logs and profiler.
             session: Run the pipeline, and read every batch, in this session (see :meth:`find`).
+            read_preference: Which members serve the read (default: the collection's; a pipeline
+                with ``$out`` or ``$merge`` runs on the primary, or on a secondary from 5.0).
+            read_concern: The read concern level of the read (default: the collection's).
+            write_concern: How the writes of ``$out`` or ``$merge`` are acknowledged (default: the
+                collection's).
 
         Raises:
             TypeError: ``pipeline`` is not a list of stages.
@@ -738,9 +898,12 @@ class Collection:
         stages = _stages(pipeline)
         arguments = _aggregate_arguments(batch_size, max_time, allow_disk_use, let, hint, collation, comment)
         checked = _session(client, session)
+        given = None
+        if read_preference is not None or read_concern is not None or write_concern is not None:
+            given = call_concerns(self._concerns, checked, "aggregate", read_preference, read_concern, write_concern)
 
         async def start() -> tuple[list[Document], CoreCursor[list[Document]] | None]:
-            core = client._core_client or await client._core()
+            core = (self._core_view or await self._core()) if given is None else await scoped_core(client, given)
             native = await _native(client, checked)
             return await client._run(core.aggregate(database, name, stages, session=native, **arguments))
 
@@ -758,6 +921,9 @@ class Collection:
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
     ) -> RawBatchCursor:
         """The batches of :meth:`aggregate` as the server sent them, not decoded (nothing is sent yet).
 
@@ -775,6 +941,11 @@ class Collection:
             collation: Language-aware string comparison.
             comment: Shown with the operation in the server's logs and profiler.
             session: Run the pipeline, and read every batch, in this session (see :meth:`find`).
+            read_preference: Which members serve the read (default: the collection's; a pipeline
+                with ``$out`` or ``$merge`` runs on the primary, or on a secondary from 5.0).
+            read_concern: The read concern level of the read (default: the collection's).
+            write_concern: How the writes of ``$out`` or ``$merge`` are acknowledged (default: the
+                collection's).
 
         Raises:
             TypeError: ``pipeline`` is not a list of stages.
@@ -785,9 +956,12 @@ class Collection:
         stages = _stages(pipeline)
         arguments = _aggregate_arguments(batch_size, max_time, allow_disk_use, let, hint, collation, comment)
         checked = _session(client, session)
+        given = None
+        if read_preference is not None or read_concern is not None or write_concern is not None:
+            given = call_concerns(self._concerns, checked, "aggregate", read_preference, read_concern, write_concern)
 
         async def start() -> tuple[RawBatch, CoreCursor[RawBatch] | None]:
-            core = client._core_client or await client._core()
+            core = (self._core_view or await self._core()) if given is None else await scoped_core(client, given)
             native = await _native(client, checked)
             return await client._run(core.aggregate(database, name, stages, raw=True, session=native, **arguments))
 
@@ -847,9 +1021,8 @@ class Collection:
             if not isinstance(index, Index):
                 raise TypeError(f"indexes[{position}] must be a bsonic.Index, got {type(index).__name__}")
             specs.append(index.to_core())
-        client = self._client
-        core = client._core_client or await client._core()
-        return await client._run(core.create_indexes(self._database.name, self._name, specs))
+        core = self._core_view or await self._core()  # with the collection's write concern
+        return await self._client._run(core.create_indexes(self._database.name, self._name, specs))
 
     async def list_indexes(self) -> list[Document]:
         """The collection's indexes, as the server describes them (``[]`` if it does not exist)."""
@@ -931,7 +1104,7 @@ class Collection:
             collation=collation,
             comment=comment,
         )
-        return change_stream(self._client, self._database.name, self._name, stages, options)
+        return change_stream(self._client, self._database.name, self._name, stages, options, self._concerns)
 
     def watch_raw_batches(
         self,
@@ -969,16 +1142,14 @@ class Collection:
             collation=collation,
             comment=comment,
         )
-        return raw_batch_change_stream(self._client, self._database.name, self._name, stages, options)
+        return raw_batch_change_stream(self._client, self._database.name, self._name, stages, options, self._concerns)
 
     async def drop_index(self, name: str) -> None:
         """Deletes the index ``name`` (``"_id_"``, the index of ``_id``, cannot be dropped)."""
-        client = self._client
-        core = client._core_client or await client._core()
-        await client._run(core.drop_index(self._database.name, self._name, name))
+        core = self._core_view or await self._core()  # with the collection's write concern
+        await self._client._run(core.drop_index(self._database.name, self._name, name))
 
     async def drop(self) -> None:
         """Deletes the collection, its documents and its indexes (nothing happens if it does not exist)."""
-        client = self._client
-        core = client._core_client or await client._core()
-        await client._run(core.drop_collection(self._database.name, self._name))
+        core = self._core_view or await self._core()  # with the collection's write concern
+        await self._client._run(core.drop_collection(self._database.name, self._name))

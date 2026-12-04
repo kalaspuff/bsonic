@@ -35,6 +35,7 @@ from bsonic import change_stream as change_stream
 from bsonic import client as client
 from bsonic import codecs as codecs
 from bsonic import collection as collection
+from bsonic import concerns as concerns
 from bsonic import cursor as cursor
 from bsonic import database as database
 from bsonic import errors as errors
@@ -53,10 +54,11 @@ from bsonic.change_stream import (
     RawBatchChangeStream,
     ResumeToken,
 )
-from bsonic.client import Client, Compressor, ReadConcern, ReadPreference, WriteConcern
+from bsonic.client import Client, Compressor
 from bsonic.codecs import Codec, UUIDCodec
 from bsonic.collection import Collection, Filter, Index, IndexKeys, Projection, Sort
 from bsonic.collection import Document as DocumentDict
+from bsonic.concerns import ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
 from bsonic.cursor import Cursor, RawBatch, RawBatchCursor
 from bsonic.database import Database
 from bsonic.errors import (
@@ -164,6 +166,7 @@ __all__ = [
     "RawBatchCursor",
     "ReadConcern",
     "ReadPreference",
+    "ReadPreferenceMode",
     "Regex",
     "ResumeToken",
     "ServerError",
