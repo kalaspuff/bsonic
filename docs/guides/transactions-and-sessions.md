@@ -77,8 +77,9 @@ await client.run_transaction(
 
 * The default read concern is `"snapshot"`: every read of the transaction sees the data as of
   one point in time (majority-committed), the strongest guarantee.
-* Operations in a transaction take no read or write concern of their own: the transaction's
-  apply to all of them.
+* Operations in a transaction take no read preference, read concern or write concern of their
+  own: the transaction's apply to all of them, a collection's give way, and a call's raise
+  `ValueError` ([read preference and concerns](read-preference-and-concerns.md#in-a-transaction)).
 * A transaction reads from the primary.
 
 ### Cancellation

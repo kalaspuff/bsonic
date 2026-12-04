@@ -884,7 +884,7 @@ class Collection:
             comment: Shown with the operation in the server's logs and profiler.
             session: Run the pipeline, and read every batch, in this session (see :meth:`find`).
             read_preference: Which members serve the read (default: the collection's; a pipeline
-                with ``$out`` or ``$merge`` runs on the primary, or on a secondary from 5.0).
+                with ``$out`` or ``$merge`` may read from a secondary, and writes on the primary).
             read_concern: The read concern level of the read (default: the collection's).
             write_concern: How the writes of ``$out`` or ``$merge`` are acknowledged (default: the
                 collection's).
@@ -942,7 +942,7 @@ class Collection:
             comment: Shown with the operation in the server's logs and profiler.
             session: Run the pipeline, and read every batch, in this session (see :meth:`find`).
             read_preference: Which members serve the read (default: the collection's; a pipeline
-                with ``$out`` or ``$merge`` runs on the primary, or on a secondary from 5.0).
+                with ``$out`` or ``$merge`` may read from a secondary, and writes on the primary).
             read_concern: The read concern level of the read (default: the collection's).
             write_concern: How the writes of ``$out`` or ``$merge`` are acknowledged (default: the
                 collection's).

@@ -44,6 +44,32 @@ def settings() -> None:
     WriteConcern(w=1.5)  # type: ignore[arg-type]
 
 
+async def read_preference_and_concerns(client: Client, users: Collection, session: Session) -> None:
+    nearby = bsonic.ReadPreference.secondary(tags=[{"region": "eu"}, {}], max_staleness=timedelta(minutes=2))
+    assert_type(nearby, bsonic.ReadPreference)
+    assert_type(nearby.mode, bsonic.ReadPreferenceMode)
+    Client(read_preference=nearby, read_concern="majority")
+    reports = client.database("app", read_preference="secondaryPreferred", read_concern="majority")
+    assert_type(reports.with_options(write_concern=WriteConcern(w=2)), Database)
+    assert_type(reports.collection("users", read_preference=nearby), Collection)
+    assert_type(users.with_options(read_concern="local"), Collection)
+    assert_type(users.read_preference, bsonic.ReadPreference | None)
+    assert_type(users.read_concern, bsonic.ReadConcern | None)
+    assert_type(users.write_concern, WriteConcern | None)
+    assert_type(await users.find_one({}, read_preference=nearby, read_concern="majority"), dict[str, Any] | None)
+    assert_type(users.find({}, read_preference="nearest", session=session), Cursor)
+    assert_type(users.aggregate([], read_concern="majority", write_concern=WriteConcern.majority()), Cursor)
+    assert_type(await users.insert_one({}, write_concern=WriteConcern(w=1)), bsonic.InsertOneResult)
+    assert_type(await users.count_documents({}, read_preference=bsonic.ReadPreference.nearest()), int)
+    bsonic.ReadPreference("secondaries")  # type: ignore[arg-type]
+    bsonic.ReadPreference.primary(max_staleness=90)  # type: ignore[call-arg]
+    users.with_options(read_concern="strong")  # type: ignore[arg-type]
+    users.find({}, write_concern=WriteConcern(w=1))  # type: ignore[call-arg]
+    await users.insert_one({}, write_concern="majority")  # type: ignore[arg-type]
+    await users.find_one({}, read_preference="any")  # type: ignore[arg-type]
+    nearby.mode = "primary"  # type: ignore[misc]
+
+
 async def database_api(database: Database) -> None:
     assert_type(database["users"], Collection)
     assert_type(await database.command({"ping": 1}), dict[str, Any])
