@@ -154,9 +154,11 @@ users.aggregate().group(User.address.city, users=bsonic.avg(User.age)).into(City
 # bsonic.avg(User.age): declare it as float
 ```
 
-A group's `_id` is `None` for the documents whose path to it holds `None` or nothing: the users
-without an address group under `None` when grouped by `User.address.city`, and `group(None)`
-makes one group whose `_id` is `None`. A field that takes such an `_id` must hold `None`:
+A group's `_id` is `None` for the documents whose path to it holds `None` or nothing (a field
+that is `None` or missing, a dict without the key, an array that `unwind(preserve_empty=True)`
+kept empty): the users without an address group under `None` when grouped by
+`User.address.city`, and `group(None)` makes one group whose `_id` is `None`. A field that takes
+such an `_id` must hold `None`:
 
 ```python
 class City(bsonic.Document):
@@ -165,7 +167,7 @@ class City(bsonic.Document):
 
 users.aggregate().group(User.address.city).into(City)
 # TypeError: into(City): City.name is str, which cannot hold None, and the _id of group() is None
-# for the documents whose User.address is None or missing: declare it as str | None
+# for the documents where User.address is None or missing: declare it as str | None
 ```
 
 `project()` checks the paths it is given the same way: a path that can be `None` needs a field

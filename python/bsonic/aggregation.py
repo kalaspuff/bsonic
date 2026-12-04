@@ -579,19 +579,55 @@ def _holds_none(spec: TypeSpec) -> bool:
     return spec.nullable or spec.form in _UNJUDGED
 
 
-def _optional_on(path: Path[Any]) -> str | None:
-    """The optional field that ``path`` is or goes through (``"User.address"``), whose ``None`` makes its value null.
+def _optional_on(path: Path[Any], context: _Shape, preserved: frozenset[str]) -> tuple[str, bool] | None:
+    """Where an expression reads ``path`` as null, or ``None`` when it never does.
 
-    An expression reads a path through a field that is ``None`` or missing as null.
+    An expression reads a path as null where a field it is or goes through is ``None`` or
+    missing, where a dict it goes through has no such key, and where an unwound array kept a
+    document without elements (``preserve_empty=True``). An array that ``unwind()`` dropped such
+    documents of has one element in its place, which is null only where the elements can be.
+
+    Returns:
+        The documents it is null for (``"User.address is None or missing"``), and whether the
+        value itself can be ``None`` (``False``: only fields it goes through, so that a
+        ``$project`` of it leaves the field out rather than set it to ``None``).
     """
     stored = path._stored
+    parts = context.key(path).split(".")
+    joined = len(parts) - len(stored)
     names = path._python.split(".")
+    preserved = preserved & context.unwound  # stages since may have replaced them
+    owner = path._model
+
+    def name(depth: int) -> str:
+        """How messages name the path's first ``depth`` segments (its Python names when they align)."""
+        if owner is None or path._root != _ABSOLUTE:
+            return repr(path)
+        if len(names) != len(stored):  # keys of dicts are written labels['de']
+            return repr(path) if depth == len(stored) else f"{owner.__name__}.{'.'.join(map(str, stored[:depth]))}"
+        return f"{owner.__name__}.{'.'.join(names[:depth])}"
+
+    if joined > 0 and ".".join(parts[:joined]) in preserved:
+        field = ".".join(parts[:joined])
+        return f"the list {field!r} that lookup() added is empty (unwind() with preserve_empty=True)", False
     for depth in range(1, len(stored) + 1):
+        last = depth == len(stored)
         spec = _type_at(path, stored[:depth])
+        key = ".".join(parts[: joined + depth])
+        if key in context.unwound:
+            if key in preserved:
+                return f"{name(depth)} is empty, None or missing (unwind() with preserve_empty=True)", False
+            base = _unwrap(spec)
+            element = base.element if base is not None else None
+            if element is not None and element.nullable:
+                return f"an element of {name(depth)} is None", last
+            continue
+        if depth > 1:
+            parent = _unwrap(_type_at(path, stored[: depth - 1]))
+            if parent is not None and parent.form == "dict":
+                return f"{name(depth - 1)} has no key {stored[depth - 1]!r}", False
         if spec is not None and spec.nullable:
-            if path._model is None or len(names) != len(stored):
-                return repr(path)
-            return f"{path._model.__name__}.{'.'.join(names[:depth])}"
+            return f"{name(depth)} is None or missing", last
     return None
 
 
@@ -662,6 +698,7 @@ class Aggregation[R]:
         "_max_time",
         "_on_decode_error",
         "_prefetch",
+        "_preserved",
         "_read_concern",
         "_read_preference",
         "_repository",
@@ -678,8 +715,10 @@ class Aggregation[R]:
         self._shape: type | None = model
         # The models that lookups added to the documents, and the fields they are in.
         self._joined: tuple[tuple[type, str | None], ...] = ()
-        # The keys of the arrays that unwind() made one element each.
+        # The keys of the arrays that unwind() made one element each, and of those it kept
+        # documents without elements of (preserve_empty=True), where the element is missing.
         self._unwound: frozenset[str] = frozenset()
+        self._preserved: frozenset[str] = frozenset()
         self._fields: _Fields | None = _class_fields(model, f"{model.__name__}'s collection", exact=False)
         self._result: type | None = None
         self._batch_size: int | None = None
@@ -789,9 +828,9 @@ class Aggregation[R]:
         elif isinstance(by, Path):
             key = _expression_path(by, context, what)
             names["_id"] = by._type()
-            optional = _optional_on(by)
-            if optional is not None:
-                nulls["_id"] = f"the _id of group() is None for the documents whose {optional} is None or missing"
+            null = _optional_on(by, context, self._preserved)
+            if null is not None:
+                nulls["_id"] = f"the _id of group() is None for the documents where {null[0]}"
         elif isinstance(by, Mapping):
             if not by:
                 raise TypeError("group(): a mapping of names to paths groups by their combination; it is empty")
@@ -851,7 +890,7 @@ class Aggregation[R]:
         _check_fit(cls, self._fields, fields, f"project({cls.__name__})", keeps=False)
         for spec in schema.fields.values():
             if spec.name in fields:
-                document[spec.stored] = _projected(spec, fields[spec.name], context, cls)
+                document[spec.stored] = _projected(spec, fields[spec.name], context, cls, self._preserved)
             else:
                 for key in (spec.stored, *spec.info.read_names):
                     document[key] = 1
@@ -896,6 +935,7 @@ class Aggregation[R]:
             stage["preserveNullAndEmptyArrays"] = True
         key = field[1:]
         unwound = {*self._unwound, key}
+        preserved = {*self._preserved, key} if preserve_empty else self._preserved - {key}
         fields = self._fields
         names = dict(fields.names) if fields is not None else None
         if names is not None:
@@ -912,7 +952,13 @@ class Aggregation[R]:
             if fields is None or names is None
             else _Fields(names, f"unwind({path!r})", exact=fields.exact, nulls=fields.nulls)
         )
-        return self._then({"$unwind": stage}, _fields=made, _result=None, _unwound=frozenset(unwound))
+        return self._then(
+            {"$unwind": stage},
+            _fields=made,
+            _result=None,
+            _unwound=frozenset(unwound),
+            _preserved=frozenset(preserved & unwound),
+        )
 
     def lookup(
         self, model: type[_Persistence], /, *, local: Path[Any], foreign: Path[Any], into: LiteralString
@@ -1212,26 +1258,25 @@ class Aggregation[R]:
         return self._decode(_core.RawBatch.from_documents(documents[:limit]))
 
 
-def _projected(spec: FieldSpec, value: Any, context: _Shape, cls: type) -> Any:
+def _projected(spec: FieldSpec, value: Any, context: _Shape, cls: type, preserved: frozenset[str]) -> Any:
     """What ``$project`` computes for a field of the result model: a path's value, or a constant."""
     what = f"project({cls.__name__}, {spec.name}=...)"
     if isinstance(value, Path):
         operand = _expression_path(value, context, what)
-        optional = _optional_on(value)
-        if optional is not None and not _holds_none(spec.type):
-            leaf = value._type()
-            # $project leaves the field out when a field the path goes through is missing or None
-            # (the model's default then applies), and keeps a None the path itself holds.
-            if leaf is not None and leaf.nullable:
+        null = _optional_on(value, context, preserved)
+        if null is not None and not _holds_none(spec.type):
+            where, itself = null
+            # $project leaves the field out where the path's value is missing (the model's
+            # default then applies), and keeps a None the path itself holds.
+            if itself:
                 raise TypeError(
                     f"{what}: {cls.__name__}.{spec.name} is {spec.type.name}, which cannot hold None, and {value!r} "
-                    f"can be None: declare it as {spec.type.name} | None"
+                    f"is None where {where}: declare it as {spec.type.name} | None"
                 )
             if spec.missing == ("required",):
                 raise TypeError(
-                    f"{what}: {cls.__name__}.{spec.name} is required, and {value!r} is missing for the documents "
-                    f"whose {optional} is None or missing: declare it as {spec.type.name} | None, or give it a "
-                    "default"
+                    f"{what}: {cls.__name__}.{spec.name} is required, and {value!r} is missing where {where}: "
+                    f"declare it as {spec.type.name} | None, or give it a default"
                 )
         return operand
     if isinstance(value, (Condition, SortKey, Accumulator)):
