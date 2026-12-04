@@ -103,6 +103,25 @@ jobs:
       - name: Tests
         run: uv run pytest -n auto --dist worksteal --durations=15
 
+  integration:
+    name: Integration on ${{ matrix.topology }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        topology: [standalone, replset, sharded]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache MongoDB
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/bsonic/mongodb
+          key: mongodb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/mongodb.py') }}
+      - name: Rust driver tests
+        run: python3 scripts/mongodb.py run --topology ${{ matrix.topology }} -- cargo test -p bsonic-core --test driver
+
   package:
     name: Packaging (sdist + cross-built wheel)
     runs-on: ubuntu-latest

@@ -1,0 +1,432 @@
+//! The backend port: what the [`Client`](crate::Client) needs from a MongoDB deployment.
+//!
+//! [`driver::DriverBackend`] implements it on the official MongoDB driver. Requests and
+//! documents are raw BSON ([`RawDocumentBuf`]); the client has checked them already (operators,
+//! `_id`), so a backend only carries them out. Another backend (an in-memory one for tests) plugs
+//! in by implementing [`Backend`], [`CursorPort`] and [`SessionPort`]:
+//!
+//! * cursors hand over whole batches, as the server's replies do;
+//! * operations on documents, commands and the batches of their cursors run in a session when
+//!   they are given one, and a session may run a transaction;
+//! * failures are [`Error`](crate::Error)s with MongoDB's codes, labels and kinds
+//!   ([`Error::server`](crate::Error::server), [`Error::duplicate_key`](crate::Error::duplicate_key)),
+//!   so that callers see the same errors from every backend.
+
+pub mod driver;
+
+use std::any::Any;
+use std::fmt;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bson::{RawArray, RawArrayBuf, RawBson, RawDocumentBuf};
+
+use crate::config::WriteConcernConfig;
+use crate::error::Result;
+
+/// A collection: the name of its database and its own.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Namespace {
+    /// The database.
+    pub database: String,
+    /// The collection.
+    pub collection: String,
+}
+
+impl Namespace {
+    /// The collection `collection` of the database `database`.
+    pub fn new(database: impl Into<String>, collection: impl Into<String>) -> Self {
+        Self { database: database.into(), collection: collection.into() }
+    }
+}
+
+impl fmt::Display for Namespace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.database, self.collection)
+    }
+}
+
+/// The index a query uses.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hint {
+    /// The index's name.
+    Name(String),
+    /// The index's key pattern.
+    Keys(RawDocumentBuf),
+}
+
+/// Options shared by the operations that read or write documents matching a filter.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueryOptions {
+    /// The index to use.
+    pub hint: Option<Hint>,
+    /// The collation (string comparison rules), as MongoDB's collation document.
+    pub collation: Option<RawDocumentBuf>,
+    /// A comment that shows up in the server's logs, profiler and `currentOp`.
+    pub comment: Option<String>,
+}
+
+/// A `find` or `find_one`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FindRequest {
+    /// The filter (`{}` matches every document).
+    pub filter: RawDocumentBuf,
+    /// The fields to return (`{"name": 1}`) or leave out (`{"secret": 0}`).
+    pub projection: Option<RawDocumentBuf>,
+    /// The order (`{"age": -1, "_id": 1}`).
+    pub sort: Option<RawDocumentBuf>,
+    /// Documents to skip.
+    pub skip: Option<u64>,
+    /// The largest number of documents to return (0: no limit).
+    pub limit: Option<i64>,
+    /// Documents per batch (the server's default when `None`).
+    pub batch_size: Option<u32>,
+    /// Time limit on the server.
+    pub max_time: Option<Duration>,
+    /// Whether the server may write temporary files for large sorts.
+    pub allow_disk_use: Option<bool>,
+    /// Hint, collation and comment.
+    pub options: QueryOptions,
+}
+
+/// An update: a document of update operators, or a pipeline.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Update {
+    /// `{"$set": {...}, "$inc": {...}}`.
+    Document(RawDocumentBuf),
+    /// An aggregation pipeline (`[{"$set": {...}}]`).
+    Pipeline(Vec<RawDocumentBuf>),
+}
+
+/// An `update_one` or `update_many`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdateRequest {
+    /// Which documents to update.
+    pub filter: RawDocumentBuf,
+    /// What to change.
+    pub update: Update,
+    /// Update every matching document (`update_many`) rather than the first.
+    pub many: bool,
+    /// Insert a document when none matches.
+    pub upsert: bool,
+    /// Which array elements the filtered positional operator `$[name]` updates.
+    pub array_filters: Option<Vec<RawDocumentBuf>>,
+    /// Hint, collation and comment.
+    pub options: QueryOptions,
+}
+
+/// A `replace_one`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplaceRequest {
+    /// Which document to replace.
+    pub filter: RawDocumentBuf,
+    /// The new document (its `_id` stays).
+    pub replacement: RawDocumentBuf,
+    /// Insert the replacement when no document matches.
+    pub upsert: bool,
+    /// Hint, collation and comment.
+    pub options: QueryOptions,
+}
+
+/// A `delete_one` or `delete_many`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeleteRequest {
+    /// Which documents to delete.
+    pub filter: RawDocumentBuf,
+    /// Delete every matching document (`delete_many`) rather than the first.
+    pub many: bool,
+    /// Hint, collation and comment.
+    pub options: QueryOptions,
+}
+
+/// A `count_documents`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CountRequest {
+    /// Which documents to count.
+    pub filter: RawDocumentBuf,
+    /// Matching documents to skip.
+    pub skip: Option<u64>,
+    /// The largest count to return.
+    pub limit: Option<u64>,
+    /// Time limit on the server.
+    pub max_time: Option<Duration>,
+    /// Hint, collation and comment.
+    pub options: QueryOptions,
+}
+
+/// An `aggregate` on a collection.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AggregateRequest {
+    /// The stages.
+    pub pipeline: Vec<RawDocumentBuf>,
+    /// Documents per batch (the server's default when `None`).
+    pub batch_size: Option<u32>,
+    /// Time limit on the server.
+    pub max_time: Option<Duration>,
+    /// Whether stages may write temporary files.
+    pub allow_disk_use: Option<bool>,
+    /// Variables the pipeline reads as `$$name`.
+    pub let_vars: Option<RawDocumentBuf>,
+    /// Hint, collation and comment.
+    pub options: QueryOptions,
+}
+
+/// An index to create.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IndexSpec {
+    /// The key pattern (`{"email": 1}`, `{"location": "2dsphere"}`).
+    pub keys: RawDocumentBuf,
+    /// The name (MongoDB derives one from the keys when `None`: `email_1`).
+    pub name: Option<String>,
+    /// Refuse a second document with the same key.
+    pub unique: Option<bool>,
+    /// Leave out documents without the indexed fields.
+    pub sparse: Option<bool>,
+    /// Delete documents this long after the time in the indexed date field (a TTL index).
+    pub expire_after: Option<Duration>,
+    /// Index only the documents that match this filter.
+    pub partial_filter: Option<RawDocumentBuf>,
+    /// Hide the index from the query planner (it is still maintained).
+    pub hidden: Option<bool>,
+    /// The collation of the index.
+    pub collation: Option<RawDocumentBuf>,
+}
+
+/// The outcome of an update or a replacement.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdateOutput {
+    /// Documents that matched the filter.
+    pub matched_count: u64,
+    /// Documents that were changed.
+    pub modified_count: u64,
+    /// The `_id` of the document an upsert inserted.
+    pub upserted_id: Option<RawBson>,
+}
+
+/// The documents of one batch of a cursor, as the server sent them: a BSON array whose values are
+/// the documents.
+pub struct Batch {
+    source: Box<dyn BatchSource>,
+}
+
+impl Batch {
+    /// A batch of the documents of `source`.
+    pub fn new(source: impl BatchSource) -> Self {
+        Self { source: Box::new(source) }
+    }
+
+    /// The documents.
+    pub fn documents(&self) -> Result<&RawArray> {
+        self.source.documents()
+    }
+}
+
+impl fmt::Debug for Batch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Batch").finish_non_exhaustive()
+    }
+}
+
+/// Where the documents of a [`Batch`] are: the reply of the server (decoded without copying), or
+/// an array a backend built.
+pub trait BatchSource: Send + Sync + 'static {
+    /// The documents, as a BSON array.
+    fn documents(&self) -> Result<&RawArray>;
+}
+
+impl BatchSource for RawArrayBuf {
+    fn documents(&self) -> Result<&RawArray> {
+        Ok(self)
+    }
+}
+
+/// The first batch of a cursor, and the cursor when the server has more.
+#[derive(Debug)]
+pub struct CursorPage {
+    /// The first batch.
+    pub batch: Batch,
+    /// The rest, or `None` when the first batch was the last.
+    pub cursor: Option<Box<dyn CursorPort>>,
+}
+
+/// A cursor on the server that has more batches.
+///
+/// Dropping it closes the cursor on the server (in the background) if it has more batches.
+#[async_trait]
+pub trait CursorPort: Send + fmt::Debug {
+    /// The next batch, or `None` when there are no more. `session` is the session the cursor was
+    /// opened in (the caller passes it again for each batch), or `None`.
+    async fn next_batch(&mut self, session: Option<&mut dyn SessionPort>) -> Result<Option<Batch>>;
+
+    /// Whether the server has no more batches (the last one closed the cursor): calling
+    /// [`Self::next_batch`] again would return `None`.
+    fn is_exhausted(&self) -> bool;
+}
+
+/// Options of a session.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionOptions {
+    /// Whether the session's reads see its earlier writes, in order, whichever member they read
+    /// from (causal consistency; on unless this says otherwise).
+    pub causal_consistency: Option<bool>,
+    /// The options of the session's transactions, where a transaction's own options leave a
+    /// value out.
+    pub default_transaction: Option<TransactionOptions>,
+}
+
+/// Options of a transaction.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TransactionOptions {
+    /// The read concern of the transaction's reads (`"snapshot"`, `"majority"`, `"local"`).
+    pub read_concern: Option<String>,
+    /// The write concern of the commit.
+    pub write_concern: Option<WriteConcernConfig>,
+    /// The time limit of the commit on the server.
+    pub max_commit_time: Option<Duration>,
+}
+
+/// A session of a backend ([`Backend::start_session`]): operations given the session see each
+/// other's writes in order, and the session may run one transaction at a time.
+///
+/// One operation at a time uses a session (the [`Client`](crate::Client) sees to it). Dropping a
+/// session aborts its transaction, if one is in progress, and ends the session.
+#[async_trait]
+pub trait SessionPort: Send + fmt::Debug + 'static {
+    /// Whether a transaction is in progress: started, and neither committed nor aborted.
+    fn in_transaction(&self) -> bool;
+
+    /// Starts a transaction: the operations given the session until the commit (or the abort)
+    /// are applied together, or not at all.
+    async fn start_transaction(&mut self, options: TransactionOptions) -> Result<()>;
+
+    /// Commits the transaction. An error labelled `UnknownTransactionCommitResult` leaves the
+    /// outcome open: committing again is safe.
+    async fn commit_transaction(&mut self) -> Result<()>;
+
+    /// Aborts the transaction: its writes are discarded.
+    async fn abort_transaction(&mut self) -> Result<()>;
+
+    /// The session as [`Any`], so that a backend reaches its own type of session in the
+    /// operations it is given one.
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+/// What a deployment does for the client.
+///
+/// Operations that take a `session` run in it when it is `Some`; a backend refuses a session
+/// it did not start.
+#[async_trait]
+pub trait Backend: Send + Sync + fmt::Debug + 'static {
+    /// A short name of the backend (`"mongodb"`).
+    fn name(&self) -> &'static str;
+
+    /// Starts a session.
+    async fn start_session(&self, options: SessionOptions) -> Result<Box<dyn SessionPort>>;
+
+    /// Runs a database command and returns the server's reply.
+    async fn command(
+        &self,
+        database: &str,
+        command: RawDocumentBuf,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<RawDocumentBuf>;
+
+    /// The names of the databases.
+    async fn list_database_names(&self) -> Result<Vec<String>>;
+
+    /// Drops a database.
+    async fn drop_database(&self, database: &str) -> Result<()>;
+
+    /// The names of the collections of a database.
+    async fn list_collection_names(&self, database: &str) -> Result<Vec<String>>;
+
+    /// Inserts one document (it has an `_id`).
+    async fn insert_one(
+        &self,
+        namespace: &Namespace,
+        document: RawDocumentBuf,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<()>;
+
+    /// Inserts documents (each has an `_id`), in order when `ordered` (stopping at the first
+    /// refused document).
+    async fn insert_many(
+        &self,
+        namespace: &Namespace,
+        documents: Vec<RawDocumentBuf>,
+        ordered: bool,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<()>;
+
+    /// Finds documents. The cursor reads its batches in `session`, if one is given.
+    async fn find(
+        &self,
+        namespace: &Namespace,
+        request: FindRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<CursorPage>;
+
+    /// Finds the first document that matches (`request.limit` is ignored).
+    async fn find_one(
+        &self,
+        namespace: &Namespace,
+        request: FindRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<Option<RawDocumentBuf>>;
+
+    /// Updates one or every matching document.
+    async fn update(
+        &self,
+        namespace: &Namespace,
+        request: UpdateRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<UpdateOutput>;
+
+    /// Replaces one document.
+    async fn replace_one(
+        &self,
+        namespace: &Namespace,
+        request: ReplaceRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<UpdateOutput>;
+
+    /// Deletes one or every matching document and returns how many were deleted.
+    async fn delete(
+        &self,
+        namespace: &Namespace,
+        request: DeleteRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<u64>;
+
+    /// Counts the matching documents.
+    async fn count_documents(
+        &self,
+        namespace: &Namespace,
+        request: CountRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<u64>;
+
+    /// Runs an aggregation pipeline on a collection. The cursor reads its batches in `session`,
+    /// if one is given.
+    async fn aggregate(
+        &self,
+        namespace: &Namespace,
+        request: AggregateRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<CursorPage>;
+
+    /// Creates indexes and returns their names.
+    async fn create_indexes(&self, namespace: &Namespace, indexes: Vec<IndexSpec>) -> Result<Vec<String>>;
+
+    /// The indexes of a collection, as MongoDB describes them.
+    async fn list_indexes(&self, namespace: &Namespace) -> Result<CursorPage>;
+
+    /// Drops an index by name.
+    async fn drop_index(&self, namespace: &Namespace, name: &str) -> Result<()>;
+
+    /// Drops a collection with its indexes (no error when it does not exist).
+    async fn drop_collection(&self, namespace: &Namespace) -> Result<()>;
+
+    /// Closes the connections; calls in progress fail.
+    async fn shutdown(&self);
+}
