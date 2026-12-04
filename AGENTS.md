@@ -86,6 +86,20 @@ names and methods), Python wrapper, tests.
 
 **Bug fix**: reproduce with a failing test first, fix, keep the test.
 
+**New field option** (`field(...)`): the parameter in `python/bsonic/attributes.py` (`FieldInfo`,
+`field()`, and the specifiers that take it), its check in `python/bsonic/_schema.py` (refuse
+combinations that make no sense when the class is created), the plan if Rust needs it
+(`DocumentPlan.define` in `crates/bsonic-py/src/plan.rs` and `_core.pyi`), tests in
+`tests/unit/test_models.py`, the typing suite (`tests/typecheck/check_models.py`) and the table
+in `docs/guides/modeling.md`.
+
+**New field type**: a `Kind` in `crates/bsonic-py/src/plan.rs` (`Kind::parse`, `describe`,
+`bson_types`), its decoding in `decoder.rs` (exact: refuse what does not convert losslessly)
+and encoding in `encoder.rs` (`expected`, `typed`), its `TypeSpec` and check in
+`python/bsonic/_schema.py` (`resolve_type`; the check normalizes values to what a read returns),
+round trips and refusals in `tests/unit/test_model_types.py`, and the tables in
+`docs/guides/modeling.md`. A type that needs no Rust is a codec (`bsonic.Codec`), not a kind.
+
 ## Testing guidance
 
 * Rust unit tests live next to the code (`#[tokio::test(start_paused = true)]` for timing).

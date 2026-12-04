@@ -32,6 +32,18 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year_of_era + era * 400 + i64::from(month <= 2), month, day)
 }
 
+/// The number of days from 1970-01-01 to a civil date (Howard Hinnant's `days_from_civil`; negative
+/// before 1970). `month` is 1 to 12 and `day` 1 to 31.
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month = i64::from(month);
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 /// The date and time `millis` milliseconds after 1970-01-01 00:00 UTC.
 pub fn civil_from_millis(millis: i64) -> Civil {
     let (year, month, day) = civil_from_days(millis.div_euclid(86_400_000));
@@ -59,6 +71,16 @@ mod tests {
         assert_eq!(civil_from_days(-719_162), (1, 1, 1));
         assert_eq!(civil_from_days(2_932_896), (9999, 12, 31));
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn days_of_civil_dates() {
+        for days in [-719_162, -1, 0, 1, 11_016, 19_723, 2_932_896, -100_000, 123_456] {
+            let (year, month, day) = civil_from_days(days);
+            assert_eq!(days_from_civil(year, month, day), days, "{year}-{month}-{day}");
+        }
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
     }
 
     #[test]

@@ -49,6 +49,15 @@ keep the server's reply for them). Messages never quote the key: it may be perso
 acknowledgments the write concern asks for in time. The write stays applied: do not insert it
 again blindly. bsonic refuses `w=0` (unacknowledged writes), so every write's outcome is known.
 
+## Transactions
+
+`run_transaction` retries what MongoDB says is safe to retry in a transaction: the whole
+transaction after `TransientTransactionError` (a write conflict, a failover; nothing was
+applied), and only the commit after `UnknownTransactionCommitResult`. When it gives up, it
+raises `TransactionConflictError` (nothing was applied; `.retryable`) or
+`WriteOutcomeUnknownError` (the transaction may have been applied; check before running it
+again). See [transactions and sessions](transactions-and-sessions.md#retries).
+
 ## Errors as values
 
 Errors pickle and copy with their attributes, so they cross `multiprocessing` and task queues
