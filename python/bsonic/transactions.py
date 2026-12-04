@@ -1,0 +1,645 @@
+"""Transactions of model writes: registered in a block, applied together (docs/design/api.md section 7).
+
+::
+
+    async with client.transaction() as tx:
+        tx.update(source, Account.balance.decrement(amount), condition=Account.balance >= amount)
+        tx.update(target, Account.balance.increment(amount))
+        tx.check(fees, Account.status == "active")  # a write: it replaces the version of fees
+        tx.create(order)
+
+The block registers writes, and sends nothing: they go in one transaction when it ends without an
+exception (or by :meth:`Transaction.commit`). Each is the write of one document that the
+repository's method of the same name makes, with its hooks, checks, automatic fields and errors:
+``before_*`` hooks and model validators run once, in the order of the transaction, as it commits.
+When MongoDB aborts the transaction (``TransientTransactionError``: a write conflict, a failover),
+bsonic sends the same writes again in a new one, and never runs the block's code again; it retries
+for ``timeout`` seconds, as :meth:`Session.run_transaction() <bsonic.Session.run_transaction>` does.
+
+A write whose condition or version does not hold, whose document is gone, or that a unique index
+refuses aborts the transaction, and nothing is applied: :class:`~bsonic.errors.TransactionCanceledError`
+says what each write did (``.cancellation_reasons``), with the error the same write of one
+document raises (``.errors``). Once the transaction committed, every instance it wrote is bound
+and holds what the write left it (an updated instance is read in the transaction, after its
+writes), and its ``after_*`` hooks run.
+
+The writes go in as few requests as MongoDB allows: on MongoDB 8.0 and later one ``bulkWrite``
+command for the writes to each database, before 8.0 the inserts into each collection as one
+request and every other write as one of its own, and one read per collection of the updated
+instances.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, Self, override
+
+from bsonic import _core
+from bsonic._utils import seconds
+from bsonic.batch import _DELETED, _FAILED, _INSERTED, _NOT_SENT, _UPDATED, _may_match_nothing, target_of
+from bsonic.concerns import NONE
+from bsonic.errors import (
+    BsonicError,
+    CancellationReason,
+    ConditionalCheckFailedError,
+    DocumentNotFoundError,
+    DuplicateKeyError,
+    InvalidResponseError,
+    TransactionCanceledError,
+    WriteOutcomeUnknownError,
+)
+from bsonic.models import _get, _Persistence
+from bsonic.repository import (
+    _AFTER_HOOKS,
+    _UNCHECKED,
+    Repository,
+    _after_load,
+    _compiled,
+    _forget,
+    _remember,
+    _run_hooks,
+)
+from bsonic.session import _TRANSACTION_READ_CONCERNS, _TRANSIENT, DEFAULT_TRANSACTION_TIMEOUT
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Sequence
+    from datetime import timedelta
+    from types import TracebackType
+
+    from bsonic._core import BulkWriteOutcome
+    from bsonic.client import Client
+    from bsonic.concerns import WriteConcern
+    from bsonic.expressions import Condition, RawPipeline, UpdateAction
+    from bsonic.repository import _Prepared
+    from bsonic.session import Session, TransactionReadConcern
+
+__all__ = ["Transaction"]
+
+#: What a write of a transaction does: the repository's method of the same name, or a check.
+type StepKind = Literal["create", "put", "save", "update", "delete", "check"]
+
+
+@dataclass(slots=True)
+class _Step:
+    """A write of a transaction as it was registered: checked, but not yet prepared (hooks run at the commit)."""
+
+    kind: StepKind
+    repository: Repository[Any]
+    target: Any
+    condition: Condition | bool | None = None
+    #: An update, a delete or a check, planned when it was registered.
+    plan: _Prepared | None = None
+
+    @property
+    def model(self) -> type:
+        return type(self.target) if isinstance(self.target, _Persistence) else self.repository.model_class
+
+    @property
+    def operation(self) -> str:
+        return f"{self.kind} {self.model.__name__}"
+
+    async def prepared(self) -> _Prepared | None:
+        """The write, prepared as its repository prepares it (``None``: a save of an unchanged instance)."""
+        repository = self.repository
+        if self.kind == "create":
+            return await repository._prepare_create(self.target, "create")
+        if self.kind == "put":
+            return await repository._prepare_put(self.target, "put")
+        if self.kind == "save":
+            return await repository._prepare_save(self.target, self.condition, "save")
+        assert self.plan is not None
+        if self.kind == "update":
+            return await repository._prepare_update(self.plan)
+        if self.kind == "delete":
+            return await repository._prepare_delete(self.plan)
+        return self.plan  # a check runs no hooks
+
+
+#: A prepared write of a transaction: its position among the writes registered, the write as
+#: registered, and its request.
+type _Planned = tuple[int, _Step, _Prepared]
+
+
+class Transaction:
+    """Writes of model instances, and checks, that MongoDB applies together or not at all.
+
+    Get one from :meth:`Client.transaction() <bsonic.Client.transaction>`, and register writes in
+    its ``async with`` block: they are sent, in one transaction, when the block ends without an
+    exception (a block that raises sends nothing), or by :meth:`commit`. Registering sends
+    nothing: it checks the update actions and conditions, and each method returns the
+    transaction, so that calls chain. Hooks, model validators and encodings run as it commits,
+    once, in the order the writes were registered.
+
+    A transaction writes each instance once, through the repository that last read or wrote it
+    (or ``client.model()`` of its class). Writes by id take the model as ``model=``.
+
+    Example::
+
+        async with client.transaction() as tx:
+            tx.update(source, Account.balance.decrement(amount), condition=Account.balance >= amount)
+            tx.update(target, Account.balance.increment(amount))
+            tx.check(fees, Account.status == "active")
+            tx.create(Transfer(source=source.id, target=target.id, amount=amount))
+
+    Transactions need a replica set or a sharded cluster.
+
+    Attributes:
+        client: The client.
+    """
+
+    def __init__(
+        self,
+        client: Client,
+        *,
+        timeout: float | timedelta = DEFAULT_TRANSACTION_TIMEOUT,
+        read_concern: TransactionReadConcern = "snapshot",
+        write_concern: WriteConcern | None = None,
+        max_commit_time: float | timedelta | None = None,
+    ) -> None:
+        from bsonic.concerns import WriteConcern
+
+        seconds(timeout, "timeout")
+        seconds(max_commit_time, "max_commit_time")
+        if read_concern not in _TRANSACTION_READ_CONCERNS:
+            raise ValueError(
+                f"a transaction's read_concern is one of {', '.join(map(repr, _TRANSACTION_READ_CONCERNS))}, "
+                f"got {read_concern!r}"
+            )
+        if write_concern is not None and not isinstance(write_concern, WriteConcern):
+            raise TypeError(f"write_concern must be a WriteConcern, got {type(write_concern).__name__}")
+        self.client = client
+        self._timeout = timeout
+        self._read_concern: TransactionReadConcern = read_concern
+        self._write_concern = write_concern
+        self._max_commit_time = max_commit_time
+        self._steps: list[_Step] = []
+        self._instances: set[int] = set()
+        self._state: Literal["open", "committing", "done"] = "open"
+
+    def __len__(self) -> int:
+        return len(self._steps)
+
+    @override
+    def __repr__(self) -> str:
+        state = {"open": "", "committing": ", committing", "done": ", done"}[self._state]
+        return f"<bsonic.Transaction of {len(self._steps)} writes{state}>"
+
+    # ---- registering writes --------------------------------------------------------------------
+
+    def _open(self, method: str) -> None:
+        if self._state != "open":
+            raise RuntimeError(
+                f"tx.{method}(): this transaction was committed already (or is committing); start a new one with "
+                "client.transaction()"
+            )
+
+    def _repository(self, instance: object, method: str) -> Repository[Any]:
+        """The repository that writes ``instance``: the one that last read or wrote it, if of this client.
+
+        Raises:
+            TypeError: ``instance`` is not an instance of a model with a collection.
+            ValueError: The transaction writes ``instance`` already.
+        """
+        self._open(method)
+        if not isinstance(instance, _Persistence):
+            raise TypeError(f"tx.{method}() takes an instance of a model, got {type(instance).__name__}")
+        if id(instance) in self._instances:
+            raise ValueError(
+                f"tx.{method}(): the transaction writes this {type(instance).__name__} instance already, and writes "
+                "each instance once (combine the changes into one write)"
+            )
+        bound = _get(instance, "_bsonic_repo")
+        if isinstance(bound, Repository) and bound.client is self.client:
+            repository = bound._outside()
+        else:
+            repository = self.client.model(type(instance))
+        repository._own(instance, method)
+        return repository
+
+    def _target(self, target: Any, model: type[_Persistence] | None, method: str) -> Repository[Any]:
+        """The repository that writes ``target``: an instance's, or that of ``model`` for an id."""
+        if isinstance(target, _Persistence):
+            if model is not None and not isinstance(target, model):
+                raise TypeError(f"tx.{method}() of a {type(target).__name__} instance got model={model.__name__}")
+            return self._repository(target, method)
+        self._open(method)
+        if model is None:
+            raise TypeError(
+                f"tx.{method}() of an id needs its model: tx.{method}(id, ..., model=Account), or pass the instance"
+            )
+        if not isinstance(model, type) or not issubclass(model, _Persistence):
+            raise TypeError(f"model= takes a model class, got {model!r}")
+        return self.client.model(model)
+
+    def _add(self, step: _Step) -> Self:
+        self._steps.append(step)
+        if isinstance(step.target, _Persistence):
+            self._instances.add(id(step.target))
+        return self
+
+    def create(self, instance: _Persistence, /) -> Self:
+        """Registers the creation of the instance's document, as :meth:`Repository.create` makes it.
+
+        Raises:
+            TypeError: ``instance`` is not an instance of a model with a collection.
+            ValueError: The transaction writes the instance already.
+        """
+        return self._add(_Step("create", self._repository(instance, "create"), instance))
+
+    def put(self, instance: _Persistence, /) -> Self:
+        """Registers the write of the whole instance, as :meth:`Repository.put` makes it.
+
+        Raises:
+            TypeError: ``instance`` is not an instance of a model with a collection.
+            ValueError: The transaction writes the instance already.
+        """
+        return self._add(_Step("put", self._repository(instance, "put"), instance))
+
+    def save(self, instance: _Persistence, /, *, condition: Condition | bool | None = None) -> Self:
+        """Registers the write of what changed in the instance, as :meth:`Repository.save` makes it.
+
+        An instance that changed nothing (as the transaction commits) is not sent; one that was
+        never read is created.
+
+        Raises:
+            TypeError: ``instance`` is not an instance of a model with a collection, or the
+                condition is not one or is of another model.
+            ValueError: The transaction writes the instance already, or there is a condition and
+                the instance was not read from MongoDB (its save creates it).
+        """
+        repository = self._repository(instance, "save")
+        _compiled(condition, repository.model_class)
+        repository._check_save(instance, condition, "save")
+        return self._add(_Step("save", repository, instance, condition))
+
+    def update(
+        self,
+        target: Any,
+        /,
+        *actions: UpdateAction | RawPipeline,
+        condition: Condition | bool | None = None,
+        upsert: bool = False,
+        model: type[_Persistence] | None = None,
+        **shard_key: Any,
+    ) -> Self:
+        """Registers update actions of a document, as :meth:`Repository.update` makes them.
+
+        ``target`` is an instance (its version is checked when it was read; once the transaction
+        committed it holds the document as the transaction left it), or an id with ``model=`` and
+        the values of the model's shard key fields as keywords.
+
+        Raises:
+            TypeError: An action or the condition is not one, or is of another model; or an id
+                without ``model=``.
+            ValueError: The transaction writes the instance already, there is no action and the
+                model has no automatic field to set, or an action sets an automatic field.
+        """
+        repository = self._target(target, model, "update")
+        plan = repository._plan_update(target, actions, condition, upsert, shard_key, "update")
+        return self._add(_Step("update", repository, target, condition, plan))
+
+    def delete(
+        self,
+        target: Any,
+        /,
+        *,
+        condition: Condition | bool | None = None,
+        model: type[_Persistence] | None = None,
+        **shard_key: Any,
+    ) -> Self:
+        """Registers the delete of a document, as :meth:`Repository.delete` makes it.
+
+        ``target`` is an instance (its version is checked when it was read), or an id with
+        ``model=`` and the values of the model's shard key fields as keywords. A document that is
+        gone already is no error, as with ``delete()``.
+
+        Raises:
+            TypeError: The condition is not one, or is of another model; or an id without ``model=``.
+            ValueError: The transaction writes the instance already.
+        """
+        repository = self._target(target, model, "delete")
+        plan = repository._plan_delete(target, condition, shard_key, "delete")
+        return self._add(_Step("delete", repository, target, condition, plan))
+
+    def check(
+        self,
+        target: Any,
+        condition: Condition | bool | None = None,
+        /,
+        *,
+        model: type[_Persistence] | None = None,
+        **shard_key: Any,
+    ) -> Self:
+        """Registers a check: the transaction commits only if the document exists and meets ``condition``.
+
+        A transaction reads a snapshot, and MongoDB aborts it only when another writer changes a
+        document that it writes too: a document it only read may change before the commit, and
+        both commit. So a check is a write: an update of the document's version alone, whose
+        filter is the id, the version the instance was read with and ``condition``. A writer that
+        changes the document meanwhile then conflicts with the transaction (one of them is
+        retried, and sees the other's write). The model needs a version (``bsonic.version()``);
+        the instance gets the new version once the transaction committed, and its other fields
+        stay as they were (``updated_at`` too).
+
+        Example::
+
+            tx.check(account, Account.status == "active")  # the instance as read, and active
+            tx.check(account_id, Account.status == "active", model=Account)
+
+        Raises:
+            TypeError: The model has no version field, the condition is not one or is of
+                another model, or an id without ``model=``.
+            ValueError: The transaction writes the instance already.
+        """
+        repository = self._target(target, model, "check")
+        plan = repository._plan_check(target, condition, shard_key, "check")
+        return self._add(_Step("check", repository, target, condition, plan))
+
+    # ---- the commit ----------------------------------------------------------------------------
+
+    async def commit(self) -> None:
+        """Runs the hooks of the writes, sends them in a transaction, and commits it.
+
+        A transaction without writes sends nothing.
+
+        Raises:
+            TransactionCanceledError: A write failed (a condition, a version, a document gone, a
+                unique index): the transaction was aborted, and nothing was applied.
+            TransactionConflictError: MongoDB aborted the transaction on every attempt until the
+                ``timeout`` (nothing was applied; ``.retryable``).
+            WriteOutcomeUnknownError: The commit's outcome is unknown: the writes may have been
+                applied. Each instance remembers its write, and its next write settles it.
+            UnsupportedTopologyError: The client is connected to a standalone server.
+            RuntimeError: The transaction was committed already.
+            Exception: A hook or a model validator raised (nothing was sent), or an ``after_*``
+                hook raised (the transaction committed, and every instance holds its write).
+        """
+        self._open("commit")
+        self._state = "committing"
+        try:
+            if not self._steps:
+                return
+            models = {step.repository.model_class for step in self._steps}
+            with self.client._model_span(models.pop() if len(models) == 1 else None, "transaction"):
+                await self._commit()
+        finally:
+            self._state = "done"
+
+    async def _commit(self) -> None:
+        planned: list[_Planned] | None = None
+        documents: dict[int, bytes] = {}
+        sent = False  # every write of the attempt was sent, and the commit may have been
+
+        async def attempt(session: Session) -> None:
+            nonlocal planned, documents, sent
+            sent = False
+            if planned is None:
+                planned = await _prepare(self._steps)  # once: the writes are sent again as they are
+            documents = await _write(session, planned)
+            sent = True
+
+        try:
+            await self.client.run_transaction(
+                attempt,
+                timeout=self._timeout,
+                read_concern=self._read_concern,
+                write_concern=self._write_concern,
+                max_commit_time=self._max_commit_time,
+            )
+        except (WriteOutcomeUnknownError, asyncio.CancelledError):
+            # The commit was sent (and is not sent again): each instance's next write settles it.
+            if sent and planned is not None:
+                for _, _, write in planned:
+                    _remember(write)
+            raise
+        assert planned is not None
+        await _settle(planned, documents)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        if exc_type is None:
+            await self.commit()
+
+
+async def _prepare(steps: Sequence[_Step]) -> list[_Planned]:
+    """Prepares the writes in order: hooks before the write, validators, encodings.
+
+    Raises:
+        Exception: What the first write that cannot be prepared raised, with a note of its place.
+    """
+    planned: list[_Planned] = []
+    for position, step in enumerate(steps):
+        try:
+            write = await step.prepared()
+        except Exception as error:
+            error.add_note(f"(write {position} of the transaction: {step.kind}() of a {step.model.__name__})")
+            raise
+        if write is not None:
+            planned.append((position, step, write))
+    return planned
+
+
+async def _write(session: Session, planned: Sequence[_Planned]) -> dict[int, bytes]:
+    """Sends the writes in the session's transaction: the documents of the updated instances after them.
+
+    The writes to each database go in one request, in order. MongoDB stops at a write it
+    refuses, and aborts the transaction; a write that matched nothing is no error to it, so bsonic
+    reads why (in the transaction, which is still in progress) and stops.
+
+    Raises:
+        TransactionCanceledError: A write failed; the transaction is to be aborted.
+        BsonicError: MongoDB aborted the transaction (``TransientTransactionError``: it runs
+            again), or a request got no answer.
+    """
+    client = session.client
+    outcomes: list[BulkWriteOutcome] = []
+    errors: dict[int, tuple[str, BsonicError]] = {}
+    while len(outcomes) < len(planned) and not errors:
+        start = len(outcomes)
+        database = _database(planned[start][2])
+        end = next(
+            (index for index in range(start, len(planned)) if _database(planned[index][2]) != database), len(planned)
+        )
+        writes = [write for _, _, write in planned[start:end]]
+        answered, _, failure = await client._bulk_write(
+            [write.request() for write in writes],
+            ordered=True,
+            concerns=NONE,
+            target=target_of(writes),
+            session=session,
+        )
+        outcomes.extend(answered)
+        for code, payload in answered:
+            if code == _FAILED and isinstance(payload, BsonicError) and _TRANSIENT in payload.labels:
+                raise payload  # MongoDB aborted the transaction: it runs again
+            if code not in (_INSERTED, _UPDATED, _DELETED, _FAILED, _NOT_SENT):  # no answer
+                if isinstance(failure, BaseException):
+                    raise failure
+                message = "a write of the transaction got no answer, so the transaction is aborted"
+                raise InvalidResponseError(message)
+        # A write MongoDB refused aborted the transaction: why the others matched nothing is read
+        # outside it, as committed.
+        aborted = any(code == _FAILED for code, _ in answered)
+        for index in range(start, end):
+            _, step, write = planned[index]
+            code, payload = outcomes[index]
+            if code == _FAILED:
+                if isinstance(payload, DuplicateKeyError):
+                    errors[index] = ("DuplicateKey", await _explained(write.duplicate(payload, step.kind), step))
+                else:
+                    errors[index] = (_code_name(payload), payload)
+            elif _may_match_nothing(write) and _matched_nothing(outcomes[index]):
+                reading = write if aborted else dataclasses.replace(write, repository=write.repository._within(session))
+                reason = await _explained(reading.refusal(step.kind, refused=aborted), step)
+                if not (write.kind == "delete" and isinstance(reason, DocumentNotFoundError)):
+                    errors[index] = ("ConditionalCheckFailed", reason)  # a delete of a document gone is none
+    if errors:
+        outcomes.extend((_NOT_SENT, None) for _ in range(len(outcomes), len(planned)))
+        raise _canceled(planned, outcomes, errors)
+    return await _read_updated(session, planned)
+
+
+def _database(write: _Prepared) -> str:
+    return write.repository.collection.database.name
+
+
+def _matched_nothing(outcome: BulkWriteOutcome) -> bool:
+    code, payload = outcome
+    if code == _UPDATED:
+        matched, _, upserted = payload
+        return not matched and upserted is None
+    return code == _DELETED and not payload
+
+
+def _code_name(error: Any) -> str:
+    if isinstance(error, BsonicError):
+        return error.code_name or (f"code {error.code}" if error.code is not None else type(error).__name__)
+    return type(error).__name__
+
+
+async def _explained(reason: Awaitable[BsonicError], step: _Step) -> BsonicError:
+    """The error that says why a write failed, or one that says that reading why failed."""
+    try:
+        return await reason
+    except BsonicError as problem:
+        error = ConditionalCheckFailedError(
+            f"{step.kind}(): the {step.model.__name__} write failed, and reading why failed too "
+            f"({type(problem).__name__}); read the document to see"
+        )
+        error.__cause__ = problem
+        return error
+
+
+def _canceled(
+    planned: Sequence[_Planned], outcomes: Sequence[BulkWriteOutcome], errors: dict[int, tuple[str, BsonicError]]
+) -> TransactionCanceledError:
+    """The error of a transaction that a failed write aborted: what each write did."""
+    reasons: list[CancellationReason] = []
+    for index, (position, step, _) in enumerate(planned):
+        failed = errors.get(index)
+        if failed is not None:
+            code, error = failed
+            reasons.append(CancellationReason(position, step.operation, code, error, step.target))
+        else:
+            code = "NotSent" if outcomes[index][0] == _NOT_SENT else "None"
+            reasons.append(CancellationReason(position, step.operation, code, None, step.target))
+    failures = [reason for reason in reasons if reason.error is not None]
+    first = failures[0]
+    assert first.error is not None
+    more = f" ({len(failures) - 1} more failed: see .cancellation_reasons)" if len(failures) > 1 else ""
+    message = (
+        f"transaction: its {first.operation} (write {first.index}) failed, so the transaction was aborted and "
+        f"nothing was applied{more}: {first.error.message or first.error}"
+    )
+    canceled = TransactionCanceledError(
+        message, cancellation_reasons=reasons, errors=[reason.error for reason in failures if reason.error]
+    )
+    canceled.operation = "transaction"
+    if first.code != "ConditionalCheckFailed":  # MongoDB refused it: its code
+        canceled.code = first.error.code
+        canceled.code_name = first.error.code_name or ("DuplicateKey" if first.code == "DuplicateKey" else None)
+    canceled.__cause__ = first.error
+    return canceled
+
+
+async def _read_updated(session: Session, planned: Sequence[_Planned]) -> dict[int, bytes]:
+    """The documents of the instances updated, as the transaction leaves them: a read per collection.
+
+    Read in the transaction, after its writes, so that they are what the commit applies.
+    """
+    groups: dict[tuple[str, str], list[int]] = {}
+    for index, (_, step, write) in enumerate(planned):
+        if step.kind == "update" and write.instance is not None:
+            collection = write.repository.collection
+            groups.setdefault((collection.database.name, collection.name), []).append(index)
+    documents: dict[int, bytes] = {}
+    for indices in groups.values():
+        writes = [planned[index][2] for index in indices]
+        repository = writes[0].repository._within(session)
+        if len(writes) == 1:
+            write = writes[0]
+            filter = repository._id_filter(write.id_value)
+            if write.shard:
+                filter.update(write.shard)
+            data = await repository.collection._find_one_raw(filter)
+            if data is not None:
+                documents[indices[0]] = data
+            continue
+        ids = [repository._id_filter(write.id_value)["_id"]["$eq"] for write in writes]
+        keys = _core.decode(_core.encode({"ids": ids}))["ids"]  # as a read returns them
+        async for batch in repository.collection.find_raw_batches({"_id": {"$in": ids}}):
+            for data in batch.documents():
+                stored = _core.decode(data).get("_id")
+                for index, key in zip(indices, keys, strict=True):
+                    if key == stored:
+                        documents[index] = data
+    return documents
+
+
+async def _settle(planned: Sequence[_Planned], documents: dict[int, bytes]) -> None:
+    """Settles the instances of a committed transaction, then runs their ``after_*`` hooks.
+
+    Raises:
+        Exception: The first ``after_*`` hook that raised, once every hook ran.
+    """
+    done: list[_Prepared] = []
+    for index, (_, step, write) in enumerate(planned):
+        instance = write.instance
+        if instance is None:
+            continue
+        repository = write.repository
+        data = documents.get(index)
+        if write.kind in ("create", "put", "delete") or write.expected is not _UNCHECKED or data is not None:
+            # It replaced, removed or created the document, matched the version read, or was read
+            # back: an earlier write of the instance whose outcome was unknown no longer matters.
+            _forget(instance)
+        if step.kind == "check":
+            repository._checked(write)
+            continue
+        if write.kind == "delete":
+            if _get(instance, "_bsonic_raw") is None:
+                continue
+            object.__setattr__(instance, "_bsonic_raw", None)
+        elif write.kind == "update":
+            if data is not None:
+                repository._refill(instance, data)
+                if repository._loads:
+                    _after_load(instance)
+        else:
+            assert write.document is not None
+            repository._written(instance, write.document, write.stamps)
+        done.append(write)
+    hook_errors: list[Exception] = []
+    for write in done:  # every instance is final before the first hook runs
+        try:
+            await _run_hooks(write.instance, write.info.schema, _AFTER_HOOKS[write.kind])
+        except Exception as problem:  # noqa: BLE001 - raised once every hook ran
+            hook_errors.append(problem)
+    if hook_errors:
+        raise hook_errors[0]

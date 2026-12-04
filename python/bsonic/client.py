@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from bsonic.models import _Persistence
     from bsonic.repository import Repository
     from bsonic.results import OperationRecord
+    from bsonic.transactions import Transaction
     from bsonic.types import Timestamp
 
 __all__ = ["DEFAULT_URI", "Client", "Compressor"]
@@ -1000,6 +1001,52 @@ class Client:
             raise _core.ShutdownError("this bsonic client is closed; create a new Client")
         causal = not snapshot if causal_consistency is None else causal_consistency
         return Session(self, causal_consistency=causal, snapshot=snapshot)
+
+    def transaction(
+        self,
+        *,
+        timeout: float | timedelta = DEFAULT_TRANSACTION_TIMEOUT,
+        read_concern: TransactionReadConcern = "snapshot",
+        write_concern: WriteConcern | None = None,
+        max_commit_time: float | timedelta | None = None,
+    ) -> Transaction:
+        """Writes of model instances, and checks, applied together when the ``async with`` block ends.
+
+        The block registers writes and sends nothing; they go in one transaction when it ends
+        without an exception, and when MongoDB aborts the transaction (a write conflict), bsonic
+        sends the same writes again without running the block again. See
+        :class:`~bsonic.Transaction`::
+
+            async with client.transaction() as tx:
+                tx.update(source, Account.balance.decrement(amount), condition=Account.balance >= amount)
+                tx.update(target, Account.balance.increment(amount))
+                tx.check(fees, Account.status == "active")  # a write: it replaces the version of fees
+                tx.create(order)
+
+        Transactions need a replica set or a sharded cluster (a single-node replica set will do
+        for development). To read in a transaction and decide what to write, use
+        :meth:`run_transaction` with a function of the session.
+
+        Args:
+            timeout: How long to retry, in seconds or as a ``timedelta`` (default 120), as
+                :meth:`run_transaction` does.
+            read_concern: The transaction's read concern (default ``"snapshot"``).
+            write_concern: The commit's write concern (default: the client's).
+            max_commit_time: The server's time limit for each commit.
+
+        Raises:
+            TypeError: An argument of the wrong type.
+            ValueError: A read concern a transaction cannot have.
+        """
+        from bsonic.transactions import Transaction
+
+        return Transaction(
+            self,
+            timeout=timeout,
+            read_concern=read_concern,
+            write_concern=write_concern,
+            max_commit_time=max_commit_time,
+        )
 
     async def run_transaction[R](
         self,

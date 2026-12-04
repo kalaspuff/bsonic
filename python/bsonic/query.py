@@ -185,7 +185,11 @@ class Query[M: _Persistence]:
         return self._replace(_batch_size=None if size is None else count(size, "batch_size", minimum=1))
 
     def prefetch(self, batches: int = 1) -> Self:
-        """Batches to read ahead while iterating (default 1; ``0`` reads each when it is needed)."""
+        """Batches to read ahead while iterating (default 1; ``0`` reads each when it is needed).
+
+        Queries of a session's repository read no batch ahead: a session runs one operation at a
+        time.
+        """
         return self._replace(_prefetch=count(batches, "prefetch", minimum=0))
 
     def hint(self, index: Index | str | dict[str, Any]) -> Self:
@@ -446,7 +450,9 @@ class QueryCursor[M: _Persistence]:
             raw = self._raw
             if raw is None:
                 raw = self._raw = self._query._raw_cursor()
-            depth = self._query._prefetch
+            # A session runs one operation at a time: a batch read ahead would hold it while the
+            # caller reads or writes in it, so a session's queries read each batch when it is needed.
+            depth = self._query._prefetch if self._query._repository.session is None else 0
             if depth:
                 ahead = self._ahead
                 if ahead is None:

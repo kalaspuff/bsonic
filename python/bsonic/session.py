@@ -38,6 +38,8 @@ if TYPE_CHECKING:
     from bsonic._core import CoreSession
     from bsonic.client import Client
     from bsonic.concerns import WriteConcern
+    from bsonic.models import _Persistence
+    from bsonic.repository import Repository
 
 __all__ = ["DEFAULT_TRANSACTION_TIMEOUT", "Session", "TransactionReadConcern"]
 
@@ -121,6 +123,7 @@ class Session:
         "_client",
         "_ended",
         "_native",
+        "_repositories",
         "_snapshot",
         "_transaction_outer",
         "_transaction_span",
@@ -136,6 +139,8 @@ class Session:
         # current when it started (see `bsonic.client._transaction_parent`).
         self._transaction_span: Any = None
         self._transaction_outer: Any = None
+        # Its repositories (`model()`), built on first use.
+        self._repositories: dict[type, Repository[Any]] = {}
 
     @override
     def __repr__(self) -> str:
@@ -175,6 +180,33 @@ class Session:
     def ended(self) -> bool:
         """Whether the session has ended."""
         return self._ended
+
+    def model[M: _Persistence](self, model: type[M], /) -> Repository[M]:
+        """The typed operations of a model in this session: a :class:`~bsonic.Repository`.
+
+        Its reads and writes run in the session, and in its transaction when one is in
+        progress; the instances it reads or writes are bound to it until the session ends, and
+        to the client's repository afterwards. Built on first use, without I/O::
+
+            async def transfer(session: bsonic.Session) -> None:
+                source = await session.model(Account).get(source_id)  # in the transaction
+                ...
+                await source.update(Account.balance.decrement(amount))  # in the transaction too
+
+        Raises:
+            TypeError: ``model`` is not a model class with a collection.
+            ValueError: The session has ended.
+        """
+        if self._ended:
+            raise ValueError(f"model({getattr(model, '__name__', model)!r}): the session has ended; start another one")
+        try:
+            return self._repositories[model]
+        except (KeyError, TypeError):  # not built yet, or not a class
+            pass
+        from bsonic.repository import Repository
+
+        built = Repository(self, model)
+        return self._repositories.setdefault(model, built)
 
     async def _core_session(self, client: Client) -> CoreSession:
         """The native session, started on first use. Refuses another client's session."""
@@ -549,6 +581,7 @@ class Session:
         if self._ended:
             return
         self._ended = True
+        self._repositories.clear()  # instances bound to them go through the client's now
         native = self._native
         if native is not None:
             if native.in_transaction:
