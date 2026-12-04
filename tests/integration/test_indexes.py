@@ -41,6 +41,23 @@ class Iban(Payment, entity="iban"):
     last4: Attr[str] = field(default="")
 
 
+class Address(bsonic.Document):
+    city: Attr[str]
+
+
+class Author(bsonic.Document):
+    name: Attr[str]
+
+
+class Profile(bsonic.Model, collection="profiles"):
+    work: Attr[Address | None] = field(default=None)
+    authors: Attr[list[Author]] = field(default_factory=list)
+    aliases: Attr[list[str]] = field(default_factory=list, unique=True)
+
+    by_work_city = bsonic.Index("work.city", unique=True)
+    by_author = bsonic.Index("authors.name", unique=True)
+
+
 class Order(bsonic.Model, collection="orders"):
     customer_id: Attr[ObjectId]
     total: Attr[int] = field(default=0)
@@ -235,6 +252,35 @@ async def test_an_optional_unique_field_is_unique_among_documents_with_a_value(m
     assert raised.value.field == "handle"
     assert raised.value.index is not None
     assert raised.value.index.startswith("handle_1_")
+
+
+async def test_unique_keys_under_optional_documents_and_arrays_are_unique_among_documents_with_a_value(
+    models: bsonic.Client,
+) -> None:
+    report = await models.ensure_indexes(Profile)
+    profiles = models.model(Profile)
+    for _ in range(3):  # no work address, no authors and no aliases: none of them in the indexes
+        await profiles.create(Profile())
+    await profiles.create(Profile(work=Address(city="Oslo"), authors=[Author(name="Ada")], aliases=["ada"]))
+    cases = [
+        (Profile(work=Address(city="Oslo")), "work.city"),
+        (Profile(authors=[Author(name="Ada")]), "authors.name"),
+        (Profile(aliases=["bob", "ada"]), "aliases"),
+    ]
+    for profile, field_name in cases:
+        with pytest.raises(bsonic.UniqueConstraintError) as raised:
+            await profiles.create(profile)
+        assert raised.value.field == field_name
+    (by_city,) = [name for name in names(report.created) if name.startswith("work.city_1_")]
+    condition = Profile.work.city == "Oslo"
+    collection = profiles.collection
+    explained = await collection.database.command(
+        {"explain": {"find": collection.name, "filter": condition.to_filter()}, "verbosity": "queryPlanner"}
+    )
+    assert by_city in scanned(explained["queryPlanner"])
+    assert len(await profiles.find(condition).all()) == 1
+    assert len(await profiles.find(Profile.aliases.contains("ada")).all()) == 1
+    assert len(await profiles.find(Profile.aliases == []).all()) == 3
 
 
 def scanned(explained: Any) -> set[str]:

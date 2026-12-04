@@ -22,8 +22,9 @@ starts with the shard key, and before MongoDB 7.1 `findAndModify` needs the whol
   `bsonic.ShardKey(...)` on the class that declares the collection. Keys are field names or dotted
   paths, translated to stored names; what MongoDB would refuse (limits, TTL rules, partial filter
   operators, hashed unique indexes, unique indexes that a sharded collection cannot enforce) raises
-  `TypeError` then, not at deployment. Models take no `sparse=`. Text and geospatial indexes stay
-  on `Collection.create_indexes()` until text search and geo queries exist.
+  `TypeError` then, not at deployment, and so do index options on fields of embedded documents,
+  which the models that embed them declare with paths. Models take no `sparse=`. Text and geospatial
+  indexes stay on `Collection.create_indexes()` until text search and geo queries exist.
 * **MongoDB's names**, so that indexes created by hand or by other tools are recognized: an index
   with a partial filter or a collation (bsonic's own included) adds 8 hex digits of a BLAKE2b hash
   of their BSON, since indexes on the same keys with other options need other names. A `name=` is
@@ -38,11 +39,13 @@ starts with the shard key, and before MongoDB 7.1 `findAndModify` needs the whol
   model's fields, from the declaration of the index it names, else from the key pattern the server
   reports (or, for an insert, which does not report it, from the collection's indexes). The value
   is an attribute, never in the message.
-* **Optional unique fields are unique among documents with a value**: their index has a partial
-  filter on the field's BSON types, and equality conditions on the field carry the same `$type`,
-  which changes no result for documents that fit the model and lets the planner use the index
-  (measured on 7.0 and 9.0: without it, a lookup scans the collection). A subclass's indexes cover
-  its entities, through a partial filter on the type attribute.
+* **Optional unique fields are unique among documents with a value**, and so is every unique key
+  that a document can lack (under an optional embedded document, through an array, or an array
+  field, whose empty arrays a unique index also takes for null): their index has a partial filter on
+  the BSON types of the values, and equality conditions on the key carry the same `$type`, which
+  changes no result for documents that fit the model and lets the planner use the index (measured on
+  7.0 and 9.0: without it, a lookup scans the collection). A subclass's indexes cover its entities,
+  through a partial filter on the type attribute.
 * **Shard key fields are immutable**, every write of an instance filters on them as stored, calls
   by id take their values as keywords, and on servers before 7.1 a `findAndModify` without the
   whole shard key is refused with `ValueError` before any request, whatever the topology, so that a
