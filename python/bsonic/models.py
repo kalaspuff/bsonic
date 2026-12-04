@@ -489,12 +489,17 @@ class ModelMeta(type):
             if isinstance(value, ShardKey):
                 # MongoDB moves a document whose shard key changes between shards: the fields stay.
                 for key, _ in value.keys:
-                    declared_field = infos.get(key.split(".", 1)[0])
+                    top = key.split(".", 1)[0]
+                    declared_field = infos.get(top)
                     if declared_field is None:
-                        close = difflib.get_close_matches(key.split(".", 1)[0], list(infos), n=1)
+                        close = difflib.get_close_matches(top, list(infos), n=1)
                         hint = f"; did you mean {close[0]!r}?" if close else ""
                         raise TypeError(f"{where}: the shard key names {key!r}, which is not a field{hint}")
-                    declared_field.info.immutable = True
+                    if not declared_field.info.immutable:
+                        # A copy: a base's field stays as it is for its other subclasses.
+                        info = _copy.copy(declared_field.info)
+                        info.immutable = True
+                        infos[top] = Declared(info, declared_field.owner)
         if not library:
             # An annotation that names a class defined later: the schema is built on first use.
             with contextlib.suppress(NameError):
@@ -547,7 +552,7 @@ def _run_validators(instance: Any, schema: Schema) -> None:
 
 # Type checkers recognize `dataclass_transform` only when it decorates the class itself.
 @dataclass_transform(
-    kw_only_default=True, field_specifiers=(field, id_field, created_at, updated_at, version, ttl, FieldInfo)
+    kw_only_default=True, field_specifiers=(field, id_field, created_at, updated_at, version, ttl)
 )
 class Document(metaclass=ModelMeta, abstract=True):
     """An embedded document: fields like a model's, stored inside another document.
@@ -1052,15 +1057,18 @@ class Model(Document, abstract=True):
         create = _CreateMethod()
 
     @classmethod
-    async def get(cls, client: Client, id: Any, /) -> Self | None:
+    async def get(cls, client: Client, id: Any, /, **shard_key: Any) -> Self | None:
         """The document with this id, or ``None`` (``client.model(Model).get(id)``).
 
-        The instance returned is bound to ``client.model(Model)``.
+        The instance returned is bound to ``client.model(Model)``. A sharded model takes the
+        values of its shard key fields as keywords, so that the read goes to one shard
+        (``Order.get(client, order_id, customer_id=...)``).
 
         Raises:
-            TypeError: ``client`` is not a ``bsonic.Client``.
+            TypeError: ``client`` is not a ``bsonic.Client``, or a keyword is not a field of the
+                shard key.
         """
-        return await _model_on(cls, client, "get").get(id)
+        return await _model_on(cls, client, "get").get(id, **shard_key)
 
     @classmethod
     def find(cls, client: Client, /, *conditions: Condition | bool) -> Query[Self]:

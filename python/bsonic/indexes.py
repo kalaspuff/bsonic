@@ -135,6 +135,7 @@ class DeclaredIndex:
         collation: The collation.
         hidden: Hidden from the query planner.
         declared_by: Where it is declared (``"Member.number_per_org"``, ``"Member.email"``).
+        model: The class whose documents it covers (a subclass's indexes cover its entities only).
     """
 
     name: str
@@ -146,6 +147,7 @@ class DeclaredIndex:
     collation: Mapping[str, Any] | None = None
     hidden: bool = False
     declared_by: str = ""
+    model: type | None = dc_field(default=None, compare=False, repr=False)
     source: Index | None = dc_field(default=None, compare=False, repr=False)
 
     def to_index(self) -> Index:
@@ -259,8 +261,8 @@ def shard_key_of(cls: type) -> ShardKey | None:
     return None
 
 
-def shard_key_fields(cls: type) -> tuple[tuple[str, str], ...]:
-    """The shard key of a model as (Python name, stored path) pairs; empty when it has none.
+def shard_key_fields(cls: type) -> tuple[tuple[str, str, Any], ...]:
+    """The shard key of a model as (Python name, stored path, path) triples; empty when it has none.
 
     Raises:
         TypeError: A shard key field that the model does not have.
@@ -269,7 +271,7 @@ def shard_key_fields(cls: type) -> tuple[tuple[str, str], ...]:
     if key is None:
         return ()
     where = f"{collection_root(cls).__name__}.shard_key"
-    return tuple((field, _stored(cls, field, where)[0]) for field, _ in key.keys)
+    return tuple((field, *_stored(cls, field, where)) for field, _ in key.keys)
 
 
 def model_indexes(cls: type) -> tuple[DeclaredIndex, ...]:
@@ -280,7 +282,7 @@ def model_indexes(cls: type) -> tuple[DeclaredIndex, ...]:
             with one name, more indexes than MongoDB allows, or a unique index that a sharded
             collection cannot enforce.
     """
-    from bsonic.models import schema_of  # noqa: PLC0415 - models imports this module
+    from bsonic.models import schema_of
 
     root = collection_root(cls)
     classes = [root, *(klass for klass in _subclasses(root) if not _abstract(klass))]
@@ -354,7 +356,7 @@ def _stored(cls: type, dotted: str, where: str) -> tuple[str, Any]:
 
 
 def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | None) -> DeclaredIndex:
-    from bsonic.expressions import Condition, compile_filter  # noqa: PLC0415 - expressions imports models
+    from bsonic.expressions import Condition, compile_filter
 
     _check_index(index, where)
     keys: list[tuple[str, int | str]] = []
@@ -375,7 +377,7 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
         given = compile_filter(given, cls)
     if given is not None:
         _check_partial(given, where)
-    parts = [part for part in (dict(given) if given else None, partial or None, scope) if part]
+    parts: list[dict[str, Any]] = [dict(part) for part in (given, partial, scope) if part]
     merged: dict[str, Any] | None = None
     if len(parts) == 1:
         merged = parts[0]
@@ -399,16 +401,19 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
         collation=collation,
         hidden=bool(index.hidden),
         declared_by=where,
+        model=cls,
         source=index,
     )
 
 
-def _name(keys: list[tuple[str, int | str]], partial: Mapping[str, Any] | None, collation: Mapping[str, Any] | None) -> str:
+def _name(
+    keys: list[tuple[str, int | str]], partial: Mapping[str, Any] | None, collation: Mapping[str, Any] | None
+) -> str:
     """MongoDB's name of the keys, and 8 hex digits of a hash of the partial filter and collation, if any."""
     base = "_".join(f"{field}_{kind}" for field, kind in keys)
     if partial is None and collation is None:
         return base
-    options = bytes(_core.encode({"partialFilterExpression": partial, "collation": collation}))
+    options = _core.encode({"partialFilterExpression": partial, "collation": collation})
     return f"{base}_{hashlib.blake2b(options, digest_size=4).hexdigest()}"
 
 
@@ -444,7 +449,8 @@ def _shard_key_index(root: type, key: ShardKey, declared: list[DeclaredIndex]) -
         if index.partial_filter is None and index.collation is None and index.keys[: len(stored)] == stored:
             return []
     fields = tuple(field for field, _ in key.keys)
-    return [DeclaredIndex(name=_name(list(stored), None, None), keys=stored, fields=fields, declared_by=where)]
+    name = _name(list(stored), None, None)
+    return [DeclaredIndex(name=name, keys=stored, fields=fields, declared_by=where, model=root)]
 
 
 def _check_collection(root: type, declared: list[DeclaredIndex]) -> None:
@@ -466,17 +472,17 @@ def _check_collection(root: type, declared: list[DeclaredIndex]) -> None:
     if key is None:
         return
     shard = [_stored(root, field, f"{root.__name__}.shard_key")[0] for field, _ in key.keys]
-    hashed_key = any(kind == "hashed" for _, kind in key.keys)
     for index in declared:
         if not index.unique:
             continue
+        # A unique index whose fields start with the shard key's (hashed or not) keeps each key on one shard.
         prefix = [field for field, _ in index.keys[: len(shard)]]
-        if hashed_key or prefix != shard:
+        if prefix != shard:
+            fields = ", ".join(field for field, _ in key.keys)
             raise TypeError(
                 f"{index.declared_by}: MongoDB cannot enforce the unique index {index.name} across shards; a unique "
-                f"index must start with the shard key ({', '.join(field for field, _ in key.keys)}), which must not "
-                "be hashed. Declare the index with the shard key's fields first, or drop unique=True and enforce it "
-                "elsewhere"
+                f"index must start with the shard key ({fields}). Declare the index with the shard key's fields "
+                "first, or drop unique=True and enforce it elsewhere"
             )
 
 
@@ -487,6 +493,15 @@ def index_named(cls: type, name: str) -> DeclaredIndex | None:
     except TypeError:
         return None
     return next((index for index in indexes if index.name == name), None)
+
+
+def declared_index(cls: type, index: Index) -> DeclaredIndex | None:
+    """How an :class:`~bsonic.Index` declared on a model (``Place.by_kind_rating``) is created, if it is one."""
+    try:
+        indexes = model_indexes(cls)
+    except TypeError:
+        return None
+    return next((declared for declared in indexes if declared.source is index), None)
 
 
 # ---- comparing with the collections ---------------------------------------------------------
@@ -513,7 +528,7 @@ def _same_keys(declared: Sequence[tuple[str, int | str]], existing: Mapping[str,
 def _same_document(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
     if declared is None or existing is None:
         return declared is None and existing is None
-    return bytes(_core.encode(declared)) == bytes(_core.encode(existing))
+    return _core.encode(declared) == _core.encode(existing)
 
 
 def _same_collation(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
@@ -566,7 +581,7 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
         IndexConflictError: An index exists with other keys or options than declared, before
             anything is changed.
     """
-    from bsonic.errors import IndexConflictError  # noqa: PLC0415 - a cycle with models
+    from bsonic.errors import IndexConflictError
 
     seen: set[str] = set()
     plans: list[_CollectionPlan] = []
@@ -602,11 +617,12 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
                     )
                 plan.modify.append((index, differ))
                 continue
+            names = {item.name for item in declared}
             same = next(
                 (
                     name
                     for name, other in existing.items()
-                    if name not in claimed and name not in {item.name for item in declared} and not differences(index, other)
+                    if name not in claimed and name not in names and not differences(index, other)
                 ),
                 None,
             )
@@ -644,7 +660,7 @@ async def ensure_indexes(client: Client, models: Sequence[type], *, modify: bool
         IndexConflictError: An index exists with other keys or options than declared (before
             anything is changed), or MongoDB refuses one beside an existing index.
     """
-    from bsonic.errors import CommandError, IndexConflictError  # noqa: PLC0415 - a cycle with models
+    from bsonic.errors import CommandError, IndexConflictError
 
     plans = await _plans(client, models, modify=modify)
     for plan in plans:

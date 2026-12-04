@@ -513,7 +513,7 @@ class Client:
             IndexConflictError: An index exists with other keys or options than declared.
             TypeError: A model declares an index that MongoDB would refuse.
         """
-        from bsonic.indexes import ensure_indexes  # noqa: PLC0415 - indexes imports the models
+        from bsonic.indexes import ensure_indexes
 
         return await ensure_indexes(self, models, modify=modify)
 
@@ -526,7 +526,7 @@ class Client:
         Raises:
             IndexConflictError: An index exists with other keys or options than declared.
         """
-        from bsonic.indexes import plan_indexes  # noqa: PLC0415 - indexes imports the models
+        from bsonic.indexes import plan_indexes
 
         return await plan_indexes(self, models)
 
@@ -541,12 +541,12 @@ class Client:
             TypeError: The model declares no shard key.
             CommandError: The deployment is not a sharded cluster, or refused the key.
         """
-        from bsonic.indexes import shard_key_fields, shard_key_of  # noqa: PLC0415 - indexes imports the models
+        from bsonic.indexes import shard_key_fields, shard_key_of
 
         key = shard_key_of(model)
         if key is None:
             raise TypeError(f"{model.__name__} declares no shard key (shard_key = bsonic.ShardKey(...))")
-        stored = {path: kind for (_, path), (_, kind) in zip(shard_key_fields(model), key.keys, strict=True)}
+        stored = {path: kind for (_, path, _), (_, kind) in zip(shard_key_fields(model), key.keys, strict=True)}
         collection = self.model(model).collection
         await self.database("admin").command({"shardCollection": collection.full_name, "key": stored})
 

@@ -274,17 +274,25 @@ class UniqueConstraintError(ConditionalCheckFailedError):
     ``.value``. It keeps the server's error code (``11000``) and labels; ``.document`` is ``None``.
 
     Attributes:
+        model: The model class.
         field: The field of a single-field index (``"email"``), else ``None``.
-        fields: The fields of the index, as the model names them, in order.
+        fields: The fields of the index, as the model names them (``"address.city"``), in order.
         index: The index's name.
-        value: The duplicate key as the server reported it (``{"email": ...}``), ``None`` when it
-            did not (inserts).
+        value: The value that is taken, as the server reported it: of the field for a
+            single-field index, else a dict by field; ``None`` when the server did not report it.
     """
 
     def __init__(
-        self, message: str, *, fields: tuple[str, ...] = (), index: str | None = None, value: Any = None
+        self,
+        message: str,
+        *,
+        model: type | None = None,
+        fields: tuple[str, ...] = (),
+        index: str | None = None,
+        value: Any = None,
     ) -> None:
         super().__init__(message)
+        self.model = model
         self.fields = tuple(fields)
         self.field = self.fields[0] if len(self.fields) == 1 else None
         self.index = index

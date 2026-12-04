@@ -1,98 +1,376 @@
-"""Indexes, and the duplicate key errors of unique ones."""
+"""Indexes declared on models, unique errors, get_or_create and shard keys, on a real server."""
 
 from __future__ import annotations
 
-from datetime import timedelta
+import asyncio
+from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 
 import bsonic
-from bsonic import Index
+from bsonic import Attr, F, ObjectId, field
 
 
-async def test_create_index_returns_its_name_and_is_idempotent(collection: bsonic.Collection) -> None:
-    assert await collection.create_index("email", unique=True) == "email_1"
-    assert await collection.create_index("email", unique=True) == "email_1"
-    assert await collection.create_index([("last", 1), ("first", -1)]) == "last_1_first_-1"
-    assert await collection.create_index({"location": "2dsphere"}, name="where") == "where"
-    names = [index["name"] for index in await collection.list_indexes()]
-    assert names == ["_id_", "email_1", "last_1_first_-1", "where"]
+class Member(bsonic.Model, collection="members"):
+    email: Attr[str] = field(unique=True)
+    org_id: Attr[ObjectId]
+    number: Attr[int]
+    handle: Attr[str | None] = field(default=None, unique=True)
+    name: Attr[str] = field(default="", index=True)
+    expires: Attr[datetime | None] = bsonic.ttl(default=None)
+    created_at: Attr[datetime] = bsonic.created_at()
+    updated_at: Attr[datetime] = bsonic.updated_at()
+    version: Attr[str] = bsonic.version()
+
+    number_per_org = bsonic.Index("org_id", "number", unique=True)
+    newest_per_org = bsonic.Index("org_id", bsonic.desc("created_at"))
+    positive = bsonic.Index("number", partial_filter=F("number") > 0)
+    by_name_folded = bsonic.Index("name", collation={"locale": "en", "strength": 2})
 
 
-async def test_index_options_reach_the_server(collection: bsonic.Collection) -> None:
-    names = await collection.create_indexes(
-        [
-            Index("created_at", expire_after=timedelta(days=1)),
-            Index("code", unique=True, sparse=True),
-            Index("status", partial_filter={"status": {"$exists": True}}, hidden=True),
-            Index("title", collation={"locale": "en", "strength": 2}),
-        ]
-    )
-    assert names == ["created_at_1", "code_1", "status_1", "title_1"]
-    indexes = {index["name"]: index for index in await collection.list_indexes()}
-    assert indexes["created_at_1"]["expireAfterSeconds"] == 86400
-    assert indexes["code_1"]["unique"] is True
-    assert indexes["code_1"]["sparse"] is True
-    assert indexes["status_1"]["partialFilterExpression"] == {"status": {"$exists": True}}
-    assert indexes["status_1"]["hidden"] is True
-    assert indexes["title_1"]["collation"]["locale"] == "en"
+class Payment(bsonic.Model, collection="payments", type_attribute="kind"):
+    amount: Attr[int]
 
 
-async def test_conflicting_indexes_are_refused(collection: bsonic.Collection) -> None:
-    await collection.create_index("email")
-    with pytest.raises(bsonic.CommandError) as caught:
-        await collection.create_index("email", unique=True)
-    assert caught.value.code in (85, 86)  # IndexOptionsConflict, IndexKeySpecsConflict
+class Card(Payment, entity="card"):
+    last4: Attr[str] = field(unique=True)
 
 
-async def test_drop_index(collection: bsonic.Collection) -> None:
-    await collection.create_index("email")
-    await collection.drop_index("email_1")
-    assert [index["name"] for index in await collection.list_indexes()] == ["_id_"]
-    with pytest.raises(bsonic.CommandError) as caught:
-        await collection.drop_index("_id_")
-    assert caught.value.code == 72  # InvalidOptions: the _id index cannot be dropped
-    with pytest.raises(bsonic.ValidationError, match=r"\*"):
-        await collection.drop_index("*")
+class Iban(Payment, entity="iban"):
+    last4: Attr[str] = field(default="")
 
 
-async def test_the_indexes_of_a_missing_collection_are_none(database: bsonic.Database) -> None:
-    assert await database["missing"].list_indexes() == []
+class Order(bsonic.Model, collection="orders"):
+    customer_id: Attr[ObjectId]
+    total: Attr[int] = field(default=0)
+    status: Attr[str] = field(default="placed")
+    version: Attr[str] = bsonic.version()
+
+    shard_key = bsonic.ShardKey("customer_id", "id")
 
 
-async def test_duplicate_keys_name_the_index_but_not_the_value(collection: bsonic.Collection) -> None:
-    await collection.create_index("email", unique=True)
-    await collection.insert_one({"email": "ada@example.com"})
-    with pytest.raises(bsonic.DuplicateKeyError) as caught:
-        await collection.insert_one({"email": "ada@example.com"})
-    error = caught.value
-    assert error.index_name == "email_1"
+async def indexes(client: bsonic.Client, model: type[bsonic.Model]) -> dict[str, dict[str, Any]]:
+    return {index["name"]: index for index in await client.model(model).collection.list_indexes()}
+
+
+def names(entries: tuple[bsonic.IndexEntry, ...]) -> set[str]:
+    return {entry.name for entry in entries}
+
+
+# ---- ensure_indexes ------------------------------------------------------------------------------
+
+
+async def test_ensure_indexes_creates_the_declared_indexes_under_their_names(models: bsonic.Client) -> None:
+    report = await models.ensure_indexes(Member)
+    created = names(report.created)
+    assert {"email_1", "name_1", "expires_1", "org_id_1_number_1", "org_id_1_created_at_-1"} <= created
+    handle = next(name for name in created if name.startswith("handle_1_"))
+    positive = next(name for name in created if name.startswith("number_1_"))
+    folded = next(name for name in created if name.startswith("name_1_"))
+    assert len(created) == 8
+    assert all(entry.collection == models.model(Member).collection.full_name for entry in report.created)
+    found = await indexes(models, Member)
+    assert found["email_1"]["unique"] is True
+    assert found[handle]["partialFilterExpression"] == {"handle": {"$type": "string"}}
+    assert found[handle]["unique"] is True
+    assert found["expires_1"]["expireAfterSeconds"] == 0
+    assert found["org_id_1_created_at_-1"]["key"] == {"org_id": 1, "created_at": -1}
+    assert found[positive]["partialFilterExpression"] == {"number": {"$gt": 0}}
+    assert found[folded]["collation"]["locale"] == "en"
+    assert found[folded]["collation"]["strength"] == 2
+
+    again = await models.ensure_indexes(Member)
+    assert again.created == ()
+    assert names(again.unchanged) == created
+    assert again.undeclared == ()
+    assert (await models.plan_indexes(Member)).created == ()
+
+
+async def test_plan_indexes_changes_nothing(models: bsonic.Client) -> None:
+    report = await models.plan_indexes(Member)
+    assert "email_1" in names(report.created)
+    assert await models.model(Member).collection.list_indexes() == []  # not even the collection exists
+
+
+async def test_an_index_with_the_declared_keys_and_options_under_another_name_is_adopted(
+    models: bsonic.Client,
+) -> None:
+    collection = models.model(Member).collection
+    await collection.create_indexes([bsonic.Index("email", name="by_email", unique=True)])
+    report = await models.ensure_indexes(Member)
+    assert names(report.adopted) == {"by_email"}
+    assert "email_1" not in names(report.created)
+    assert "email_1" not in await indexes(models, Member)
+
+    # A unique error of the adopted index names its field from the key pattern the server reports.
+    members = models.model(Member)
+    org = ObjectId()
+    await members.create(Member(email="ada@example.com", org_id=org, number=1))
+    with pytest.raises(bsonic.UniqueConstraintError) as raised:
+        await members.create(Member(email="ada@example.com", org_id=org, number=2))
+    assert raised.value.index == "by_email"
+    assert raised.value.fields == ("email",)
+
+
+async def test_an_index_with_other_options_is_a_conflict_raised_before_any_change(models: bsonic.Client) -> None:
+    collection = models.model(Member).collection
+    await collection.create_indexes([bsonic.Index("email")])  # email_1, not unique
+    with pytest.raises(
+        bsonic.IndexConflictError, match=r"the index email_1 \(Member.email\) exists with other unique"
+    ) as raised:
+        await models.ensure_indexes(Member)
+    assert raised.value.index == "email_1"
+    assert raised.value.collection == collection.full_name
+    assert set(await indexes(models, Member)) == {"_id_", "email_1"}  # nothing else was created
+    with pytest.raises(bsonic.IndexConflictError):
+        await models.plan_indexes(Member)
+
+
+async def test_modify_changes_a_ttl_and_hidden_in_place(models: bsonic.Client) -> None:
+    collection = models.model(Member).collection
+    await collection.create_indexes([bsonic.Index("expires", expire_after=3600, hidden=True)])
+    with pytest.raises(bsonic.IndexConflictError, match=r"ensure_indexes\(modify=True\) changes it in place"):
+        await models.ensure_indexes(Member)
+    assert names((await models.plan_indexes(Member)).modified) == {"expires_1"}
+    report = await models.ensure_indexes(Member, modify=True)
+    assert names(report.modified) == {"expires_1"}
+    found = (await indexes(models, Member))["expires_1"]
+    assert found["expireAfterSeconds"] == 0
+    assert not found.get("hidden", False)
+    assert (await models.ensure_indexes(Member)).modified == ()
+
+
+async def test_indexes_no_model_declares_are_left_alone(models: bsonic.Client) -> None:
+    collection = models.model(Member).collection
+    await collection.create_indexes([bsonic.Index("number", bsonic.desc("name"))])
+    report = await models.ensure_indexes(Member)
+    assert names(report.undeclared) == {"number_1_name_-1"}
+    assert report.undeclared[0].keys == {"number": 1, "name": -1}
+    assert "number_1_name_-1" in await indexes(models, Member)
+
+
+async def test_the_indexes_of_subclasses_cover_their_entities(models: bsonic.Client) -> None:
+    report = await models.ensure_indexes(Iban)  # any class of the collection stands for all
+    (last4,) = [name for name in names(report.created) if name.startswith("last4_1_")]
+    found = (await indexes(models, Payment))[last4]
+    assert found["partialFilterExpression"] == {"kind": {"$in": ["card"]}}
+    cards = models.model(Card)
+    await cards.create(Card(amount=1, last4="4242"))
+    with pytest.raises(bsonic.UniqueConstraintError) as raised:
+        await cards.create(Card(amount=2, last4="4242"))
+    assert raised.value.fields == ("last4",)
+    ibans = models.model(Iban)
+    await ibans.create(Iban(amount=1, last4="4242"))
+    await ibans.create(Iban(amount=2, last4="4242"))  # the index leaves other entities out
+
+
+async def test_a_declared_index_is_a_hint(models: bsonic.Client) -> None:
+    members = models.model(Member)
+    await members.create(Member(email="ada@example.com", org_id=ObjectId(), number=1))
+    query = members.find(Member.org_id == ObjectId()).hint(Member.number_per_org)
+    with pytest.raises(bsonic.ServerError):
+        await query.all()  # the index does not exist yet
+    await models.ensure_indexes(Member)
+    assert await query.all() == []
+
+
+# ---- unique errors -------------------------------------------------------------------------------
+
+
+async def test_every_write_raises_unique_constraint_error_naming_the_field(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Member)
+    members = models.model(Member)
+    org = ObjectId()
+    ada = await members.create(Member(email="ada@example.com", org_id=org, number=1))
+    bob = await members.create(Member(email="bob@example.com", org_id=org, number=2))
+
+    with pytest.raises(bsonic.UniqueConstraintError) as raised:
+        await members.create(Member(email="ada@example.com", org_id=org, number=3))
+    error = raised.value
+    assert str(error) == "Member.email is taken (unique index email_1; the value is in .value)"
+    assert (error.field, error.fields, error.index, error.value) == ("email", ("email",), "email_1", "ada@example.com")
+    assert error.model is Member
     assert error.code == 11000
-    assert error.operation == "insert_one"
-    assert not error.retryable
-    assert "email_1" in str(error)
-    assert "ada@example.com" not in str(error)
+    assert error.document is None
+    assert isinstance(error, bsonic.ConditionalCheckFailedError)
+
+    bob.email = "ada@example.com"
+    with pytest.raises(bsonic.UniqueConstraintError, match=r"Member\.email is taken"):
+        await members.save(bob)
+    await members.refresh(bob)
+    with pytest.raises(bsonic.UniqueConstraintError, match=r"Member\.email is taken"):
+        await members.update(bob, Member.email.set("ada@example.com"))
+    with pytest.raises(bsonic.UniqueConstraintError, match=r"Member\.email is taken"):
+        await members.update(bob.id, Member.email.set("ada@example.com"), returning=False)
+    with pytest.raises(bsonic.UniqueConstraintError, match=r"Member\.email is taken"):
+        await members.put(Member(email="ada@example.com", org_id=org, number=4))
+    with pytest.raises(bsonic.UniqueConstraintError, match=r"Member\.email is taken"):
+        await members.find_one_and_update(Member.id == bob.id, Member.email.set("ada@example.com"))
+    with pytest.raises(bsonic.UniqueConstraintError, match=r"Member\.email is taken"):
+        await members.update_many(Member.org_id == org, Member.email.set("same@example.com"))
+
+    with pytest.raises(bsonic.UniqueConstraintError) as compound:
+        await members.create(Member(email="cy@example.com", org_id=org, number=1))
+    assert str(compound.value) == (
+        "another Member has the same org_id, number (unique index org_id_1_number_1; the values are in .value)"
+    )
+    assert compound.value.field is None
+    assert compound.value.fields == ("org_id", "number")
+    assert compound.value.value == {"org_id": org, "number": 1}
+    # update_many() is not atomic: the document it updated before the refusal keeps its change.
+    emails = {member.email for member in await members.find(Member.org_id == org).all()}
+    assert "same@example.com" in emails
 
 
-async def test_duplicate_keys_of_updates_carry_the_key(collection: bsonic.Collection) -> None:
-    await collection.create_index("email", unique=True)
-    await collection.insert_many([{"_id": 1, "email": "ada@example.com"}, {"_id": 2, "email": "grace@example.com"}])
-    with pytest.raises(bsonic.DuplicateKeyError) as caught:
-        await collection.update_one({"_id": 2}, {"$set": {"email": "ada@example.com"}})
-    assert caught.value.key_pattern == {"email": 1}
-    assert caught.value.key_value == {"email": "ada@example.com"}
-    assert "ada@example.com" not in str(caught.value)
+async def test_an_optional_unique_field_is_unique_among_documents_with_a_value(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Member)
+    members = models.model(Member)
+    org = ObjectId()
+    for number in range(3):  # any number of members without a handle
+        await members.create(Member(email=f"{number}@example.com", org_id=org, number=number))
+    await members.create(Member(email="ada@example.com", org_id=org, number=10, handle="ada"))
+    with pytest.raises(bsonic.UniqueConstraintError) as raised:
+        await members.create(Member(email="bob@example.com", org_id=org, number=11, handle="ada"))
+    assert raised.value.field == "handle"
+    assert raised.value.index is not None
+    assert raised.value.index.startswith("handle_1_")
 
 
-async def test_insert_many_reports_what_was_inserted(collection: bsonic.Collection) -> None:
-    await collection.insert_one({"_id": 2})
-    with pytest.raises(bsonic.BulkWriteError) as ordered:
-        await collection.insert_many([{"_id": 1}, {"_id": 2}, {"_id": 3}])
-    assert ordered.value.inserted == (0,)
-    assert [error.index for error in ordered.value.write_errors] == [1]
-    assert isinstance(ordered.value.write_errors[0], bsonic.DuplicateKeyError)
-    with pytest.raises(bsonic.BulkWriteError) as unordered:
-        await collection.insert_many([{"_id": 2}, {"_id": 4}, {"_id": 1}], ordered=False)
-    assert unordered.value.inserted == (1,)
-    assert sorted(error.index for error in unordered.value.write_errors if error.index is not None) == [0, 2]
-    assert await collection.count_documents() == 3
+async def test_create_of_a_taken_id_is_still_document_already_exists(models: bsonic.Client) -> None:
+    members = models.model(Member)
+    ada = await members.create(Member(email="ada@example.com", org_id=ObjectId(), number=1))
+    with pytest.raises(bsonic.DocumentAlreadyExistsError):
+        await members.create(Member(id=ada.id, email="other@example.com", org_id=ObjectId(), number=2))
+
+
+# ---- get_or_create -------------------------------------------------------------------------------
+
+
+async def test_get_or_create_creates_a_document_once_and_then_finds_it(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Member)
+    members = models.model(Member)
+    org = ObjectId()
+    before = datetime.now(UTC).replace(microsecond=0)
+    ada, created = await members.get_or_create(Member.email == "ada@example.com", org_id=org, number=1, name="Ada")
+    assert created is True
+    assert (ada.email, ada.org_id, ada.number, ada.name, ada.handle) == ("ada@example.com", org, 1, "Ada", None)
+    assert ada.is_loaded
+    assert ada.created_at == ada.updated_at
+    assert ada.created_at >= before
+    stored = await members.collection.find_one({"_id": ada.id})
+    assert stored is not None
+    assert {key: stored[key] for key in ("email", "org_id", "number", "name", "version")} == {
+        "email": "ada@example.com",
+        "org_id": org,
+        "number": 1,
+        "name": "Ada",
+        "version": ada.version,
+    }
+    again, created = await members.get_or_create(Member.email == "ada@example.com", org_id=org, number=2)
+    assert created is False
+    assert (again.id, again.number, again.version) == (ada.id, 1, ada.version)  # left as it was
+    ada.name = "Ada Lovelace"
+    await ada.save()  # bound, with the version it was created with
+
+    by_org, created = await members.get_or_create(
+        (Member.org_id == org) & (Member.number == 1), email="other@example.com"
+    )
+    assert (created, by_org.id) == (False, ada.id)
+    other, created = await members.get_or_create((Member.org_id == org) & (Member.number == 2), email="bob@example.com")
+    assert created is True
+    assert (other.org_id, other.number) == (org, 2)
+    by_id, created = await members.get_or_create(Member.id == other.id, email="x@example.com", org_id=org, number=9)
+    assert (created, by_id.email) == (False, "bob@example.com")
+
+
+async def test_callers_that_race_create_one_document(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Member, Card)
+    members = models.model(Member)
+    org = ObjectId()
+    results = await asyncio.gather(
+        *(members.get_or_create(Member.email == "race@example.com", org_id=org, number=n) for n in range(8))
+    )
+    assert sum(created for _, created in results) == 1
+    assert len({member.id for member, _ in results}) == 1
+    assert await members.find(Member.email == "race@example.com").count() == 1
+
+    # A subclass's filter has its scope too, so the server does not retry the losing insert: bsonic does.
+    cards = models.model(Card)
+    found = await asyncio.gather(*(cards.get_or_create(Card.last4 == "4242", amount=n) for n in range(8)))
+    assert sum(created for _, created in found) == 1
+    assert len({card.id for card, _ in found}) == 1
+    assert isinstance(found[0][0], Card)
+
+
+async def test_get_or_create_raises_unique_constraint_error_for_another_index(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Member)
+    members = models.model(Member)
+    org = ObjectId()
+    await members.create(Member(email="ada@example.com", org_id=org, number=1))
+    with pytest.raises(bsonic.UniqueConstraintError) as raised:
+        await members.get_or_create(Member.email == "bob@example.com", org_id=org, number=1)
+    assert raised.value.fields == ("org_id", "number")
+
+
+# ---- shard keys ----------------------------------------------------------------------------------
+
+
+async def test_shard_key_fields_target_writes_and_are_immutable(models: bsonic.Client, topology: str) -> None:
+    orders = models.model(Order)
+    if topology == "sharded":
+        await models.shard_collection(Order)
+        found = await models["config"]["collections"].find_one({"_id": orders.collection.full_name})
+        assert found is not None
+        assert found["key"] == {"customer_id": 1, "_id": 1}
+    else:
+        with pytest.raises(bsonic.ServerError):
+            await models.shard_collection(Order)
+    customer = ObjectId()
+    order = await orders.create(Order(customer_id=customer, total=10))
+    assert (await orders.get(order.id, customer_id=customer)) == order
+    assert await orders.get(order.id, customer_id=ObjectId()) is None
+    assert await orders.exists(order.id, customer_id=customer)
+    order.total = 20
+    await order.save()
+    await orders.update(order, Order.total.increment(5))
+    assert order.total == 25
+    await orders.update(order.id, Order.status.set("paid"), customer_id=customer)
+    await orders.update(order.id, Order.total.increment(1), returning=False)  # updateOne by _id needs no shard key
+    with pytest.raises(bsonic.DocumentNotFoundError, match="with this id and shard key"):
+        await orders.update(order.id, Order.status.set("lost"), customer_id=ObjectId())
+    order.customer_id = ObjectId()
+    with pytest.raises(ValueError, match=r"Order\.customer_id is immutable"):
+        await order.save()
+    await orders.refresh(order)
+    deleted = await orders.delete(order.id, customer_id=customer)
+    assert deleted is not None
+    assert (deleted.status, deleted.total) == ("paid", 26)
+
+
+async def test_mongodb_7_0_needs_the_shard_key_for_find_and_modify(models: bsonic.Client) -> None:
+    orders = models.model(Order)
+    customer = ObjectId()
+    order = await orders.create(Order(customer_id=customer))
+    if await models.server_version() >= (7, 1):
+        await orders.update(order.id, Order.total.increment())  # the id alone does
+        await orders.find_one_and_update(Order.id == order.id, Order.total.increment())
+        assert (await orders.get_or_raise(order.id)).total == 2
+        return
+    with pytest.raises(ValueError, match=r"before MongoDB 7\.1, findAndModify on a sharded collection") as raised:
+        await orders.update(order.id, Order.total.increment())
+    assert "customer_id=..." in str(raised.value)
+    with pytest.raises(ValueError, match="customer_id"):
+        await orders.delete(order.id)
+    with pytest.raises(ValueError, match="customer_id"):
+        await orders.find_one_and_update(Order.id == order.id, Order.total.increment())
+    with pytest.raises(ValueError, match="customer_id"):
+        await orders.find_one_and_delete(Order.id == order.id)
+    await orders.update(order, Order.total.increment())  # an instance gives its shard key
+    assert order.total == 1
+    await orders.update(order.id, Order.total.increment(), customer_id=customer)
+    assert (await orders.get_or_raise(order.id, customer_id=customer)).total == 2
+    claimed = await orders.find_one_and_update(
+        (Order.customer_id == customer) & (Order.id == order.id), Order.status.set("packing")
+    )
+    assert claimed is not None

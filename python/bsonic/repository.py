@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import contextlib
 import copy as _copy
+import difflib
 import inspect
 import secrets
 import types
 import typing
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload, override
@@ -38,6 +40,7 @@ from bsonic.errors import (
     DocumentNotFoundError,
     DuplicateKeyError,
     FieldError,
+    UniqueConstraintError,
     VersionConflictError,
     validation_error,
 )
@@ -55,11 +58,12 @@ from bsonic.expressions import (
     compile_update,
     raw_filter,
 )
+from bsonic.indexes import index_named, model_indexes, shard_key_fields
 from bsonic.models import Model, _get, _run_validators, _schema
 from bsonic.query import DecodeErrorPolicy, Query
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Iterable, Sequence
 
     from bsonic._core import RawBatch, RawDocument
     from bsonic._schema import FieldSpec, Schema
@@ -223,6 +227,10 @@ class Repository[M: Model]:
         schemas = [schema_of(klass) for klass in hierarchy if _options(klass).is_model]
         self._upgrades = any(item.upgrades for item in schemas)
         self._loads = any(item.hooks.get("after_load") for item in schemas)
+        # The shard key's fields: (name, stored path, path). Writes of an instance filter on those
+        # other than the id, so that they go to one shard.
+        self._shard_key: tuple[tuple[str, str, Path[Any]], ...] = shard_key_fields(resolved)
+        self._shard = tuple(entry for entry in self._shard_key if entry[1] != "_id")
 
     @override
     def __repr__(self) -> str:
@@ -292,6 +300,76 @@ class Repository[M: Model]:
 
     def _id_filter(self, id_value: Any) -> dict[str, Any]:
         return {"_id": {"$eq": self._id_path._encode(id_value)}}
+
+    # ---- shard keys ------------------------------------------------------------------------------
+
+    def _shard_of(self, instance: Any) -> dict[str, Any]:
+        """Equalities on the shard key of an instance's document: as stored when it was read, else its values."""
+        if not self._shard:
+            return {}
+        found: dict[str, Any] = {}
+        raw = _get(instance, "_bsonic_raw")
+        if raw is not MISSING and raw is not None:
+            stored: Any = _core.decode(raw)
+            for _, path, _ in self._shard:
+                value = stored
+                for key in path.split("."):
+                    value = value.get(key) if isinstance(value, dict) else None
+                found[path] = {"$eq": value}  # a missing shard key field is null to MongoDB
+            return found
+        for name, path, typed in self._shard:
+            value = instance
+            for attribute in name.split("."):
+                value = _get(value, attribute) if isinstance(value, Model) else getattr(value, attribute, MISSING)
+                if value is MISSING or value is None:
+                    break
+            if value is not MISSING:
+                found[path] = {"$eq": None if value is None else typed._encode(value)}
+        return found
+
+    def _shard_given(self, values: Mapping[str, Any], method: str) -> dict[str, Any]:
+        """Equalities on the shard key values given to a call by id (``get(order_id, customer_id=...)``)."""
+        if not values:
+            return {}
+        known = {name: (path, typed) for name, path, typed in self._shard}
+        name = self.model_class.__name__
+        found: dict[str, Any] = {}
+        for key, value in values.items():
+            entry = known.get(key)
+            if entry is None:
+                if not known:
+                    raise TypeError(f"{method}() of {name} got {key}=, but {name} declares no shard key")
+                close = difflib.get_close_matches(key, list(known), n=1)
+                hint = f"; did you mean {close[0]}=?" if close else ""
+                raise TypeError(
+                    f"{method}() of {name} takes the fields of its shard key as keywords ({', '.join(known)}), "
+                    f"not {key}={hint}"
+                )
+            path, typed = entry
+            found[path] = {"$eq": None if value is None else typed._encode(value)}
+        return found
+
+    async def _check_shard_key(self, document: Mapping[str, Any], method: str) -> None:
+        """Refuses a ``findAndModify`` without an equality on the whole shard key on a server before 7.1.
+
+        MongoDB 7.0 needs one on a sharded collection: the id alone does not do.
+        """
+        if not self._shard_key:
+            return
+        equal = _equal_values(document, only=False) or {}
+        missing = [name for name, path, _ in self._shard_key if path not in equal]
+        if not missing:
+            return
+        version = await self.client.server_version()
+        if version >= (7, 1):
+            return
+        name = self.model_class.__name__
+        keywords = ", ".join(f"{field}=..." for field in missing)
+        raise ValueError(
+            f"{method}() of {name}: before MongoDB 7.1, findAndModify on a sharded collection needs an equality on "
+            f"the whole shard key, and the server is {version}; give {keywords} (or a condition "
+            f"{name}.{missing[0]} == ...)"
+        )
 
     # ---- decoding ------------------------------------------------------------------------------
 
@@ -424,35 +502,48 @@ class Repository[M: Model]:
 
     # ---- reads -----------------------------------------------------------------------------------
 
-    async def get(self, id: Any, /) -> M | None:
+    async def get(self, id: Any, /, **shard_key: Any) -> M | None:
         """The document with this id, or ``None``.
 
         Example::
 
             user = await users.get(user_id)
+            order = await orders.get(order_id, customer_id=customer_id)  # read from one shard
+
+        Args:
+            id: The id.
+            shard_key: The values of the model's shard key fields: the read then goes to the shard
+                that holds the document, rather than to every shard.
 
         Raises:
             ValidationError: ``id`` is not of the id's type.
             DocumentDecodeError: The document does not fit the model.
+            TypeError: A keyword is not a field of the shard key.
         """
-        data = await self.collection._find_one_raw(self._scoped(self._id_filter(id)))
+        filter = self._id_filter(id)
+        if shard_key:
+            filter.update(self._shard_given(shard_key, "get"))
+        data = await self.collection._find_one_raw(self._scoped(filter))
         return None if data is None else self._load(data)
 
-    async def get_or_raise(self, id: Any, /) -> M:
-        """The document with this id.
+    async def get_or_raise(self, id: Any, /, **shard_key: Any) -> M:
+        """The document with this id (``shard_key`` as in :meth:`get`).
 
         Raises:
             DocumentNotFoundError: No document of the model has the id (it is in ``.id``).
         """
-        found = await self.get(id)
+        found = await self.get(id, **shard_key)
         if found is None:
             name = self.model_class.__name__
             raise DocumentNotFoundError(f"no {name} document has the id (it is in .id)", model=self.model_class, id=id)
         return found
 
-    async def exists(self, id: Any, /) -> bool:
-        """Whether a document of the model has this id (reads only its ``_id``)."""
-        data = await self.collection._find_one_raw(self._scoped(self._id_filter(id)), projection={"_id": 1})
+    async def exists(self, id: Any, /, **shard_key: Any) -> bool:
+        """Whether a document of the model has this id (reads only its ``_id``; ``shard_key`` as in :meth:`get`)."""
+        filter = self._id_filter(id)
+        if shard_key:
+            filter.update(self._shard_given(shard_key, "exists"))
+        data = await self.collection._find_one_raw(self._scoped(filter), projection={"_id": 1})
         return data is not None
 
     async def refresh(self, instance: M, /) -> M:
@@ -465,7 +556,10 @@ class Repository[M: Model]:
         """
         cls = self._own(instance, "refresh")
         id_value = _get(instance, "id")
-        data = await self.collection._find_one_raw(self._id_filter(id_value), read_preference="primary")
+        filter = self._id_filter(id_value)
+        if self._shard:
+            filter.update(self._shard_of(instance))
+        data = await self.collection._find_one_raw(filter, read_preference="primary")
         if data is None:
             raise DocumentNotFoundError(
                 f"refresh(): the {cls.__name__} document does not exist (deleted, or never stored)",
@@ -526,7 +620,8 @@ class Repository[M: Model]:
 
         Raises:
             DocumentAlreadyExistsError: A document has the instance's id (``put()`` replaces it).
-            DuplicateKeyError: Another unique index has the instance's values.
+            UniqueConstraintError: Another document has the value of a unique field (or of the
+                fields of a unique index).
             ValidationError: A model validator refused the instance, or a value cannot be stored.
         """
         cls = self._own(instance, "create")
@@ -540,9 +635,7 @@ class Repository[M: Model]:
         try:
             await self.collection.insert_one(typing.cast("Mapping[str, Any]", document))
         except DuplicateKeyError as error:
-            if error.index_name != "_id_":
-                raise
-            raise _already_exists(cls, _get(instance, "id"), error) from error
+            raise await self._duplicate(cls, _get(instance, "id"), error, document) from error
         self._written(instance, document, stamps)
         await _run_hooks(instance, kind.schema, "after_save")
         return instance
@@ -555,7 +648,7 @@ class Repository[M: Model]:
 
         Raises:
             ValueError: A field declared ``immutable=True`` changed since the instance was read.
-            DuplicateKeyError: Another unique index has the instance's values.
+            UniqueConstraintError: Another document has the value of a unique field.
         """
         cls = self._own(instance, "put")
         kind = self._kind(cls)
@@ -572,9 +665,14 @@ class Repository[M: Model]:
             created = _get(instance, kind.created_at.name)
         stamps = _stamps(kind, now, created=now if created is MISSING or created is None else created)
         document = _core.encode_model(kind.schema.plan, instance, stamps or None)
-        await self.collection.replace_one(
-            self._id_filter(_get(instance, "id")), typing.cast("Mapping[str, Any]", document), upsert=True
-        )
+        id_value = _get(instance, "id")
+        filter = self._id_filter(id_value)
+        if self._shard:
+            filter.update(self._shard_of(instance))
+        try:
+            await self.collection.replace_one(filter, typing.cast("Mapping[str, Any]", document), upsert=True)
+        except DuplicateKeyError as error:
+            raise await self._duplicate(cls, id_value, error) from error
         self._written(instance, document, stamps)
         await _run_hooks(instance, kind.schema, "after_save")
         return instance
@@ -593,6 +691,7 @@ class Repository[M: Model]:
             DocumentNotFoundError: The document is gone (``put()`` writes it again).
             VersionConflictError: Another writer changed the document since it was read.
             ConditionalCheckFailedError: ``condition`` does not hold.
+            UniqueConstraintError: Another document has the new value of a unique field.
             ValueError: The id, or a field declared ``immutable=True``, changed.
         """
         cls = self._own(instance, "save")
@@ -632,9 +731,15 @@ class Repository[M: Model]:
         id_value = _get(source, "id")
         expected = _version_of(source, kind)
         conditions = _compiled(condition, self.model_class)
-        result = await self.collection.update_one(self._write_filter(id_value, kind, expected, conditions), update)
+        shard = self._shard_of(instance) if self._shard else None
+        try:
+            result = await self.collection.update_one(
+                self._write_filter(id_value, kind, expected, conditions, shard), update
+            )
+        except DuplicateKeyError as error:
+            raise await self._duplicate(cls, id_value, error) from error
         if result.matched_count == 0:
-            raise await self._refusal(cls, id_value, kind, expected, conditions, [], "save")
+            raise await self._refusal(cls, id_value, kind, expected, conditions, [], "save", shard)
         self._written(instance, current, stamps)
         await _run_hooks(instance, schema, "after_save")
         return instance
@@ -679,10 +784,17 @@ class Repository[M: Model]:
         return loaded, as_read, bytes(_core.encode_model(plan, moved)), old_keys
 
     def _write_filter(
-        self, id_value: Any, kind: _Kind, expected: Any, conditions: list[dict[str, Any]]
+        self,
+        id_value: Any,
+        kind: _Kind,
+        expected: Any,
+        conditions: list[dict[str, Any]],
+        shard: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """The filter of a write of one document: its id, the version read, and conditions."""
+        """The filter of a write of one document: its id, its shard key, the version read, and conditions."""
         document: dict[str, Any] = self._id_filter(id_value)
+        if shard:
+            document.update(shard)
         if expected is not _UNCHECKED and kind.version is not None:
             document[kind.version.stored] = {"$eq": expected}
         if conditions:
@@ -707,6 +819,7 @@ class Repository[M: Model]:
         condition: Condition | bool | None = None,
         upsert: bool = False,
         returning: Literal[True] = True,
+        **shard_key: Any,
     ) -> M: ...
     @overload
     async def update(
@@ -717,6 +830,7 @@ class Repository[M: Model]:
         condition: Condition | bool | None = None,
         upsert: bool = False,
         returning: Literal[False],
+        **shard_key: Any,
     ) -> None: ...
     async def update(
         self,
@@ -726,6 +840,7 @@ class Repository[M: Model]:
         condition: Condition | bool | None = None,
         upsert: bool = False,
         returning: bool = True,
+        **shard_key: Any,
     ) -> M | None:
         """Applies update actions to one document atomically, and returns it as stored after them.
 
@@ -748,14 +863,19 @@ class Repository[M: Model]:
                 the instance's values (or their defaults for an id) through ``$setOnInsert``.
             returning: ``False`` sends ``updateOne``, which costs the server less, and returns
                 ``None``; an instance is left as it was then (``refresh()`` it before saving it).
+            shard_key: With an id, the values of the model's shard key fields, so that the write
+                goes to one shard (an instance gives its own). MongoDB 7.0 needs them unless
+                ``returning=False``.
 
         Raises:
             DocumentNotFoundError: No document has the id (without ``upsert``).
             VersionConflictError: Another writer changed the instance's document since it was read.
             ConditionalCheckFailedError: ``condition`` does not hold.
+            UniqueConstraintError: Another document has the new value of a unique field.
             ValidationError: A guard failed: the change would take a field out of its bounds.
             ValueError: The instance has unsaved changes (``save()`` or ``refresh()`` it first), an
-                upsert would leave a required field without a value, or there is no action.
+                upsert would leave a required field without a value, there is no action, or
+                MongoDB 7.0 would refuse the write without the shard key.
         """
         model = self.model_class
         instance: Any = target if isinstance(target, model) else None
@@ -770,24 +890,30 @@ class Repository[M: Model]:
                 _refuse_unsaved(instance, kind, raw, self)
             id_value = _get(instance, "id")
             expected = _version_of(instance, kind) if loaded else _UNCHECKED
+            if shard_key:
+                raise TypeError(f"update() of a {cls.__name__} instance takes its shard key from the instance")
+            shard = self._shard_of(instance)
         else:
             if isinstance(target, Model):
                 raise TypeError(f"update() of {model.__name__} got a {type(target).__name__}: use client.model() of it")
             id_value = target
             expected = _UNCHECKED
+            shard = self._shard_given(shard_key, "update")
         conditions = _compiled(condition, model)
         guard_filters = [compile_filter(guard, model) for guard, _ in guards]
-        filter = self._write_filter(id_value, kind, expected, [*conditions, *guard_filters])
+        filter = self._write_filter(id_value, kind, expected, [*conditions, *guard_filters], shard)
         if instance is None:
             filter = self._scoped(filter)
         if upsert:
             given: set[str] = {"_id"}
             partial: dict[str, str] = {}
-            for part in conditions:
+            for part in (*conditions, shard):
                 whole, parts = _equalities(part, kind)
                 given |= whole
                 partial.update(parts)
             self._complete(update, cls, kind, instance, frozenset(given), partial)
+        if returning:
+            await self._check_shard_key(filter, "update")
         try:
             if returning:
                 data = await self.collection._find_and_modify_raw(
@@ -801,12 +927,12 @@ class Repository[M: Model]:
                 written = result.matched_count > 0 or result.upserted_id is not None
                 data = None
         except DuplicateKeyError as error:
-            if not upsert or error.index_name != "_id_":
-                raise
-            # The document exists, and the filter's other conditions do not hold.
-            raise await self._refusal(cls, id_value, kind, expected, conditions, guards, "update") from error
+            if upsert and error.index_name == "_id_":
+                # The document exists, and the filter's other conditions do not hold.
+                raise await self._refusal(cls, id_value, kind, expected, conditions, guards, "update", shard) from error
+            raise await self._duplicate(cls, id_value, error) from error
         if not written:
-            raise await self._refusal(cls, id_value, kind, expected, conditions, guards, "update")
+            raise await self._refusal(cls, id_value, kind, expected, conditions, guards, "update", shard)
         if data is None:  # returning=False: the instance is left as it was
             if instance is not None:
                 await _run_hooks(instance, kind.schema, "after_update")
@@ -935,18 +1061,142 @@ class Repository[M: Model]:
             for key, value in inserts.items():
                 existing.setdefault(key, value)
 
+    async def get_or_create(self, filter: Condition | bool, /, **values: Any) -> tuple[M, bool]:
+        """The document that meets ``filter``, or a new one made of its equalities and ``values``.
+
+        It sends one ``findOneAndUpdate`` with ``upsert``, which inserts the document when none
+        meets the filter. The filter must be equality on exactly the fields of a unique index of
+        the model, or on its id: then callers that race create one document, because the index
+        refuses a second one and the losing insert reads the winner's document instead. The new
+        document's other fields get ``values`` and their defaults, with its automatic fields.
+        Like other upserts, it runs no hooks and no model validators.
+
+        Example::
+
+            user, created = await users.get_or_create(User.email == email, name="Ada")
+
+        Args:
+            filter: Equality on the fields of a unique index (``User.email == email``, or
+                ``(Member.org_id == org) & (Member.number == 7)``).
+            values: Values of other fields for a new document, by field name, checked as
+                ``set_on_insert()`` checks them.
+
+        Returns:
+            The instance, bound to this repository, and whether this call created it.
+
+        Raises:
+            TypeError: The filter is not equality on the fields of a unique index of the model, or
+                a keyword names no field.
+            ValueError: A field without a default has no value, a value is for a field of the
+                filter, or the filter compares a field with ``None``.
+            UniqueConstraintError: Another unique index refused the new document.
+        """
+        model = self.model_class
+        name = model.__name__
+        kind = self._kind(model)
+        document = compile_filter(_condition(filter), model)
+        equal = _equal_values(document)
+        index = self._unique_index(frozenset(equal)) if equal else None
+        if equal is None or index is None:
+            raise TypeError(
+                f"get_or_create() of {name} takes equality on the fields of one of its unique indexes "
+                f"({self._unique_choices()}): with other conditions, callers that race could create two documents"
+            )
+        for path, value in equal.items():
+            if value is None:
+                raise ValueError(
+                    f"get_or_create() of {name}: the filter compares {path} with None; a unique index tells documents "
+                    "apart by their values, so give one"
+                )
+        paths: Mapping[str, Path[Any]] = type.__getattribute__(model, "__bsonic_paths__")
+        actions: list[UpdateAction] = []
+        for key, value in values.items():
+            path = paths.get(key)
+            if path is None:
+                close = difflib.get_close_matches(key, list(paths), n=1)
+                hint = f"; did you mean {close[0]}=?" if close else ""
+                raise TypeError(f"get_or_create() of {name} got {key}=, which is not a field{hint}")
+            if str(path).partition(".")[0] in {key.partition(".")[0] for key in equal}:
+                raise ValueError(f"get_or_create() of {name}: {key} has its value from the filter; leave out {key}=")
+            actions.append(path.set_on_insert(value))
+        update: dict[str, Any] = compile_update(actions, model).update if actions else {}
+        inserts = update.setdefault("$setOnInsert", {})
+        now = _now()
+        for spec, value in ((kind.created_at, now), (kind.updated_at, now), (kind.version, None)):
+            if spec is not None:
+                inserts[spec.stored] = _token() if value is None else value
+        given, partial = _equalities(document, kind)
+        self._complete(update, model, kind, None, given | {"_id"} if "_id" in equal else given, partial)
+        query = self._scoped({key: {"$eq": value} for key, value in equal.items()})
+        await self._check_shard_key(query, "get_or_create")
+        try:
+            data = await self.collection._find_and_modify_raw(query, update=update, upsert=True)
+        except DuplicateKeyError as error:
+            if error.index_name != index:
+                raise await self._duplicate(model, MISSING, error) from error
+            # Another caller inserted it first, and the server did not turn this upsert into an
+            # update of its document (it does only for a filter of equalities alone): again.
+            try:
+                data = await self.collection._find_and_modify_raw(query, update=update, upsert=True)
+            except DuplicateKeyError as again:
+                raise await self._duplicate(model, MISSING, again) from again
+        if data is not None:
+            return self._load(data), False
+        # The document as the server inserted it: the filter's equalities, then $setOnInsert.
+        inserted: dict[str, Any] = {}
+        if "_id" in equal:
+            inserted["_id"] = equal["_id"]
+        elif "_id" in inserts:
+            inserted["_id"] = inserts["_id"]
+        for key, value in [*equal.items(), *update["$setOnInsert"].items()]:
+            holder = inserted
+            *parents, last = key.split(".")
+            for parent in parents:
+                holder = holder.setdefault(parent, {})
+            holder[last] = value
+        return self._load(_core.encode(inserted)), True
+
+    def _unique_index(self, paths: frozenset[str]) -> str | None:
+        """The name of a unique index of the model's documents on exactly these stored paths."""
+        if paths == {"_id"}:
+            return "_id_"
+        model = self.model_class
+        for index in model_indexes(model):
+            if (
+                index.unique
+                and frozenset(path for path, _ in index.keys) == paths
+                and (index.model is None or issubclass(model, index.model))
+                and (index.source is None or index.source.partial_filter is None)
+            ):
+                return index.name
+        return None
+
+    def _unique_choices(self) -> str:
+        model = self.model_class
+        found = [
+            " and ".join(index.fields)
+            for index in model_indexes(model)
+            if index.unique
+            and (index.model is None or issubclass(model, index.model))
+            and (index.source is None or index.source.partial_filter is None)
+        ]
+        return "; ".join([*found, "id"])
+
     # ---- deletes ---------------------------------------------------------------------------------
 
-    async def delete(self, target: Any, /, *, condition: Condition | bool | None = None) -> M | None:
+    async def delete(self, target: Any, /, *, condition: Condition | bool | None = None, **shard_key: Any) -> M | None:
         """Deletes one document and returns it as it was, or ``None`` when it was gone already.
 
         ``target`` is an instance of the model (its version is checked when it was read; it is no
-        longer loaded afterwards, so ``save()`` would create it again) or an id.
+        longer loaded afterwards, so ``save()`` would create it again) or an id, with the values of
+        the model's shard key fields as keywords (``delete(order_id, customer_id=...)``), which
+        MongoDB 7.0 needs.
 
         Raises:
             VersionConflictError: Another writer changed the instance's document since it was read.
             ConditionalCheckFailedError: ``condition`` does not hold.
             DocumentDecodeError: The deleted document does not fit the model (it is deleted).
+            ValueError: MongoDB 7.0 would refuse the delete without the shard key.
         """
         model = self.model_class
         instance: Any = target if isinstance(target, model) else None
@@ -957,18 +1207,23 @@ class Repository[M: Model]:
             raw = _get(instance, "_bsonic_raw")
             id_value = _get(instance, "id")
             expected = _version_of(instance, kind) if raw is not MISSING and raw is not None else _UNCHECKED
+            if shard_key:
+                raise TypeError(f"delete() of a {cls.__name__} instance takes its shard key from the instance")
+            shard = self._shard_of(instance)
         else:
             if isinstance(target, Model):
                 raise TypeError(f"delete() of {model.__name__} got a {type(target).__name__}: use client.model() of it")
             id_value = target
             expected = _UNCHECKED
+            shard = self._shard_given(shard_key, "delete")
         conditions = _compiled(condition, model)
-        filter = self._write_filter(id_value, kind, expected, conditions)
+        filter = self._write_filter(id_value, kind, expected, conditions, shard)
         if instance is None:
             filter = self._scoped(filter)
+        await self._check_shard_key(filter, "delete")
         data = await self.collection._find_and_modify_raw(filter)
         if data is None:
-            refusal = await self._refusal(cls, id_value, kind, expected, conditions, [], "delete")
+            refusal = await self._refusal(cls, id_value, kind, expected, conditions, [], "delete", shard)
             if not isinstance(refusal, DocumentNotFoundError):
                 raise refusal
             return None
@@ -1010,6 +1265,11 @@ class Repository[M: Model]:
 
         Returns:
             The document, or ``None`` when none matches (``"before"``: also after an upsert).
+
+        Raises:
+            UniqueConstraintError: Another document has the new value of a unique field.
+            ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
+                equality on the whole shard key.
         """
         if return_document not in ("before", "after"):
             raise ValueError(f'return_document is "before" or "after", got {return_document!r}')
@@ -1022,14 +1282,18 @@ class Repository[M: Model]:
         if upsert:
             given, partial = _equalities(document, kind)
             self._complete(update, model, kind, None, given, partial)
-        data = await self.collection._find_and_modify_raw(
-            query,
-            update=update,
-            sort=_sort(sort, model),
-            upsert=upsert,
-            return_after=return_document == "after",
-            array_filters=array_filters or None,
-        )
+        await self._check_shard_key(query, "find_one_and_update")
+        try:
+            data = await self.collection._find_and_modify_raw(
+                query,
+                update=update,
+                sort=_sort(sort, model),
+                upsert=upsert,
+                return_after=return_document == "after",
+                array_filters=array_filters or None,
+            )
+        except DuplicateKeyError as error:
+            raise await self._duplicate(model, MISSING, error) from error
         return None if data is None else self._load(data)
 
     async def find_one_and_delete(
@@ -1039,9 +1303,12 @@ class Repository[M: Model]:
 
         Raises:
             DocumentDecodeError: The deleted document does not fit the model (it is deleted).
+            ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
+                equality on the whole shard key.
         """
         model = self.model_class
         query = self._scoped(compile_filter(_condition(filter), model))
+        await self._check_shard_key(query, "find_one_and_delete")
         data = await self.collection._find_and_modify_raw(query, sort=_sort(sort, model))
         return None if data is None else self._deleted(data)
 
@@ -1053,6 +1320,10 @@ class Repository[M: Model]:
 
         Returns:
             How many documents matched and how many changed.
+
+        Raises:
+            UniqueConstraintError: A unique index refused a document's new value (the documents
+                updated before it keep their change).
         """
         model = self.model_class
         kind = self._kind(model)
@@ -1060,7 +1331,10 @@ class Repository[M: Model]:
         document = compile_filter(_condition(filter), model)
         guard_filters = [compile_filter(guard, model) for guard, _ in guards]
         query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
-        return await self.collection.update_many(query, update, array_filters=array_filters or None)
+        try:
+            return await self.collection.update_many(query, update, array_filters=array_filters or None)
+        except DuplicateKeyError as error:
+            raise await self._duplicate(model, MISSING, error) from error
 
     async def delete_many(self, filter: Condition | bool, /) -> int:
         """Deletes every document that meets ``filter`` (no instance hooks) and returns how many.
@@ -1071,6 +1345,52 @@ class Repository[M: Model]:
         query = self._scoped(compile_filter(_condition(filter), self.model_class))
         result = await self.collection.delete_many(query)
         return result.deleted_count
+
+    # ---- why a write was refused ------------------------------------------------------------------
+
+    async def _duplicate(
+        self, cls: type, id_value: Any, error: DuplicateKeyError, sent: RawDocument | None = None
+    ) -> ConditionalCheckFailedError:
+        """The error of a write that a unique index refused: the id's, or another's, which names its fields.
+
+        The server reports the index's key pattern and the key, except to inserts: then the
+        declaration (or the collection's indexes, for an index bsonic did not name) gives the
+        pattern, and the document ``sent`` the key.
+        """
+        refused: ConditionalCheckFailedError
+        if error.index_name == "_id_":
+            if id_value is MISSING:
+                id_value = (error.key_value or {}).get("_id")
+            refused = DocumentAlreadyExistsError(
+                f"a {cls.__name__} document has this id already (it is in .id); put() replaces it, get() reads it",
+                id=id_value,
+            )
+        else:
+            pattern: Mapping[str, Any] | None = error.key_pattern
+            key_value: Mapping[str, Any] | None = error.key_value
+            if pattern is None and error.index_name is not None:
+                declared = index_named(cls, error.index_name)
+                if declared is not None:
+                    pattern = dict(declared.keys)
+                else:
+                    with contextlib.suppress(BsonicError):
+                        for index in await self.collection.list_indexes():
+                            if index.get("name") == error.index_name:
+                                pattern = index.get("key")
+                                break
+            if key_value is None and pattern and sent is not None:
+                document = sent.decode()
+                key_value = {}
+                for path in pattern:
+                    value: Any = document
+                    for key in path.split("."):
+                        value = value.get(key) if isinstance(value, dict) else None
+                    key_value[path] = value
+            refused = _unique_error(cls, error, pattern, key_value)
+        refused.code = error.code
+        refused.code_name = error.code_name
+        refused.labels = error.labels
+        return refused
 
     # ---- why a write matched nothing -------------------------------------------------------------
 
@@ -1083,18 +1403,19 @@ class Repository[M: Model]:
         conditions: list[dict[str, Any]],
         guards: list[tuple[Condition, FieldError]],
         what: str,
+        shard: Mapping[str, Any] | None = None,
     ) -> BsonicError:
         """The error of a write of one document whose filter matched nothing: one read by id tells why."""
         name = cls.__name__
         by_id = self._id_filter(id_value)
+        if shard:
+            by_id.update(shard)
         collection = self.collection
         data = await collection._find_one_raw(by_id, read_preference="primary")
         if data is None:
-            return DocumentNotFoundError(
-                f"{what}(): the {name} document does not exist (deleted, or never stored; the id is in .id)",
-                model=cls,
-                id=id_value,
-            )
+            where = "with this id and shard key" if shard else "(deleted, or never stored; the id is in .id)"
+            message = f"{what}(): the {name} document does not exist {where}"
+            return DocumentNotFoundError(message, model=cls, id=id_value)
         stored = _decoded(self._root_plan if self._scope is not None else self._plan, data)
         if stored is not None and not isinstance(stored, self.model_class):
             return DocumentNotFoundError(
@@ -1202,14 +1523,41 @@ def _compiled(condition: Condition | bool | None, model: type) -> list[dict[str,
     return [compile_filter(_condition(condition), model)]
 
 
-def _already_exists(cls: type, id_value: Any, error: DuplicateKeyError) -> DocumentAlreadyExistsError:
-    refused = DocumentAlreadyExistsError(
-        f"a {cls.__name__} document has this id already (it is in .id); put() replaces it, get() reads it", id=id_value
-    )
-    refused.code = error.code
-    refused.code_name = error.code_name
-    refused.labels = error.labels
-    return refused
+def _unique_error(
+    cls: type, error: DuplicateKeyError, pattern: Mapping[str, Any] | None, key_value: Mapping[str, Any] | None
+) -> UniqueConstraintError:
+    """A unique index refused a value: the fields from its declaration, else from its key pattern."""
+    name = cls.__name__
+    index = error.index_name
+    declared = index_named(cls, index) if index is not None else None
+    fields: tuple[str, ...] = ()
+    if declared is not None:
+        fields = declared.fields
+    elif pattern:
+        by_stored = schema_of(cls).by_stored
+        named: list[str] = []
+        for key in pattern:
+            top, dot, rest = key.partition(".")
+            spec = by_stored.get(top)
+            named.append(f"{spec.name if spec is not None else top}{dot}{rest}")
+        fields = tuple(named)
+    value: Any = None
+    if key_value is not None:
+        values = list(key_value.values())
+        if len(fields) == 1 and len(values) == 1:
+            value = values[0]
+        elif len(fields) == len(values):
+            value = dict(zip(fields, values, strict=True))
+        else:
+            value = dict(key_value)
+    which = f"unique index {index}" if index else "a unique index"
+    if len(fields) == 1:
+        message = f"{name}.{fields[0]} is taken ({which}; the value is in .value)"
+    elif fields:
+        message = f"another {name} has the same {', '.join(fields)} ({which}; the values are in .value)"
+    else:
+        message = f"{name}: {which} refused the write; another document has the same key (it is in .value)"
+    return UniqueConstraintError(message, model=cls, fields=fields, index=index, value=value)
 
 
 def _refuse_immutable(cls: type, kind: _Kind, changes: RawDocument | None, removals: RawDocument | None) -> None:
@@ -1280,6 +1628,30 @@ def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], 
             else:
                 whole.add(top)
     return frozenset(whole), partial
+
+
+def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str, Any] | None:
+    """The values of a filter's equalities (``$eq``, at its top level or in a top-level ``$and``), by path.
+
+    With ``only``, ``None`` when the filter has anything else, or two equalities on one path.
+    """
+    found: dict[str, Any] = {}
+    for key, value in document.items():
+        if key == "$and" and isinstance(value, list):
+            for part in value:
+                inner = _equal_values(part, only=only) if isinstance(part, Mapping) else None
+                if inner is None or (only and inner.keys() & found.keys()):
+                    if only:
+                        return None
+                    continue
+                found.update(inner)
+        elif not key.startswith("$") and isinstance(value, Mapping) and "$eq" in value:
+            if only and (len(value) != 1 or key in found):
+                return None
+            found[key] = value["$eq"]
+        elif only:
+            return None
+    return found
 
 
 def _sort(sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None, model: type) -> dict[str, int] | None:

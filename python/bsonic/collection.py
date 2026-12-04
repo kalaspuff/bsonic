@@ -279,7 +279,7 @@ class Index:
         for option, value in (("unique", unique), ("sparse", sparse), ("hidden", hidden)):
             if value is not None and not isinstance(value, bool):
                 raise TypeError(f"{option} must be a bool, got {type(value).__name__}")
-        if partial_filter is not None and not isinstance(partial_filter, Mapping) and not isinstance(partial_filter, Condition):
+        if partial_filter is not None and not isinstance(partial_filter, (Mapping, Condition)):
             raise TypeError(f"partial_filter must be a filter or a condition, got {type(partial_filter).__name__}")
         if collation is not None and not isinstance(collation, Mapping):
             raise TypeError(f"collation must be a mapping, got {type(collation).__name__}")
