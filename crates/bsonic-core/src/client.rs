@@ -22,6 +22,10 @@ use crate::events::{Event, EventBus, EventKind};
 use crate::metrics::{Metrics, Operation};
 use crate::{oid, validate};
 
+/// How long the server waits for changes before it answers a change stream's `getMore` with an
+/// empty batch, when the stream sets no `max_await_time`.
+const DEFAULT_MAX_AWAIT_TIME: Duration = Duration::from_secs(1);
+
 #[derive(Debug)]
 struct Inner {
     backend: Arc<dyn Backend>,
@@ -375,12 +379,24 @@ impl Client {
         namespace: Option<&Namespace>,
         future: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        self.call_waiting(operation, namespace, Duration::ZERO, future).await
+    }
+
+    /// [`Client::call`] for an operation that waits on the server for `wait` on purpose (a change
+    /// stream's batch): the client's `timeout` counts the time beyond it.
+    async fn call_waiting<T>(
+        &self,
+        operation: Operation,
+        namespace: Option<&Namespace>,
+        wait: Duration,
+        future: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         if self.is_closed() {
             return Err(Error::shutdown());
         }
         let _in_flight = self.inner.metrics.start();
         let started = Instant::now();
-        let result = match self.inner.timeout {
+        let result = match self.inner.timeout.map(|limit| limit.saturating_add(wait)) {
             Some(limit) => tokio::time::timeout(limit, future).await.unwrap_or_else(|_| {
                 Err(Error::new(
                     ErrorKind::Timeout,
@@ -705,8 +721,16 @@ impl Client {
     /// The next batch of a change stream (possibly empty: nothing changed within the server's
     /// wait), or `None` once it has ended. Emits [`EventKind::ChangeStreamResumed`] for each
     /// error the stream resumed after.
-    pub async fn next_changes(&self, stream: &mut dyn ChangeStreamPort) -> Result<Option<ChangeBatch>> {
-        let batch = self.call(Operation::WatchGetMore, None, stream.next_batch()).await?;
+    ///
+    /// `max_await_time` is the stream's (`WatchRequest::max_await_time`; `None`: the server's
+    /// default, 1 s): the client's `timeout` limits the time a batch takes beyond that wait.
+    pub async fn next_changes(
+        &self,
+        stream: &mut dyn ChangeStreamPort,
+        max_await_time: Option<Duration>,
+    ) -> Result<Option<ChangeBatch>> {
+        let wait = max_await_time.unwrap_or(DEFAULT_MAX_AWAIT_TIME);
+        let batch = self.call_waiting(Operation::WatchGetMore, None, wait, stream.next_batch()).await?;
         for error in batch.iter().flat_map(|batch| &batch.resumed_after) {
             self.inner.events.emit(EventKind::ChangeStreamResumed, || {
                 let mut event = Event::new(

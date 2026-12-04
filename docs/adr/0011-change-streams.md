@@ -31,7 +31,8 @@ whether a stream can run in a session, and whether a standalone server is refuse
   returned no change, else `resumeAfter`), or from the cluster time it started at. The token is the
   server's `postBatchResumeToken` of each batch, else the `_id` of its last change. A read
   cancelled midway leaves the stream usable: a resume that did not finish is done by the next
-  read.
+  read. So does a resume that fails with a resumable error (no server to select yet): the read
+  raises it, and the next read tries again, where the drivers end the stream.
 * **The port is additive.** `Backend::watch` returns a `ChangeStreamPort`; its default refuses
   with "change streams are not supported by the ... backend", so that the in-memory backend and
   other backends need no code until they have change streams. Each `ChangeBatch` carries the
@@ -56,8 +57,9 @@ whether a stream can run in a session, and whether a standalone server is refuse
 * **Standalone servers are refused** with `UnsupportedTopologyError` and the code a standalone
   server answers `$changeStream` with (40573), before I/O when the driver's monitoring has said
   so, else as the server refuses.
-* **Waiting is not slow.** A batch waits for changes up to `max_await_time`, so `watch_get_more`
-  is measured, but never reported as `operation.slow`.
+* **Waiting is neither slow nor late.** A batch waits for changes up to `max_await_time`, so
+  `watch_get_more` is measured, but never reported as `operation.slow`, and the client's `timeout`
+  limits the time a batch takes beyond that wait (the server's 1 s when it is not set).
 
 ## Consequences
 

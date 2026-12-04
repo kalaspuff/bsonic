@@ -6,7 +6,8 @@
 //! is not the server's, `CursorNotFound`, or one labelled `ResumableChangeStreamError`), the
 //! stream is opened again once, from the last resume token (`startAfter` while the stream was
 //! started with it and has returned no event, else `resumeAfter`), or from the operation time
-//! it started at.
+//! it started at. When opening it again fails with such an error too (no server to select
+//! within the timeout), the error is returned and the next call tries again.
 //!
 //! [change streams specification]: https://specifications.readthedocs.io/en/latest/change-streams/change-streams/
 
@@ -62,7 +63,7 @@ impl DriverChangeStream {
         if deployment.get() == Deployment::Standalone {
             return Err(Error::standalone_change_streams());
         }
-        let (cursor, first) = aggregate(&client, &target, &request, request.start.as_ref()).await?;
+        let (cursor, first) = aggregate(&client, &target, &request, request.start.as_ref()).await?.map_err(classify)?;
         let initial_operation_time = match &request.start {
             None if first_batch_is_empty(&first) && post_batch_resume_token(&first).is_none() => operation_time(&first),
             _ => None,
@@ -148,11 +149,15 @@ impl ChangeStreamPort for DriverChangeStream {
             self.cursor = None;
             let point = self.resume_point();
             return match aggregate(&self.client, &self.target, &self.request, point.as_ref()).await {
-                Ok((cursor, first)) => {
+                Ok(Ok((cursor, first))) => {
                     self.resuming = false;
                     self.cursor = Some(cursor);
                     self.deliver(first).map(Some)
                 }
+                // No server to open it on yet (a failover that outlasts server selection): the
+                // error is returned, and the next call tries again from the same point.
+                Ok(Err(error)) if resumable(&error) => Err(classify(error)),
+                Ok(Err(error)) => self.fail(classify(error)),
                 Err(error) => self.fail(error),
             };
         }
@@ -199,13 +204,14 @@ fn resumable(error: &mongodb::error::Error) -> bool {
 }
 
 /// Runs the `aggregate` that opens a change stream (from `start`), and returns its cursor with the
-/// first batch.
+/// first batch: the outer error is refused before I/O, the inner one is the driver's (which
+/// [`resumable`] tells about).
 async fn aggregate(
     client: &mongodb::Client,
     target: &WatchTarget,
     request: &WatchRequest,
     start: Option<&StartPoint>,
-) -> Result<(RawBatchCursor, RawBatch)> {
+) -> Result<std::result::Result<(RawBatchCursor, RawBatch), mongodb::error::Error>> {
     let mut pipeline = Vec::with_capacity(request.pipeline.len() + 1);
     pipeline.push(change_stream_stage(target, request, start)?);
     for stage in &request.pipeline {
@@ -224,10 +230,13 @@ async fn aggregate(
         WatchTarget::Database(name) => client.database(name).aggregate(pipeline).with_options(options).batch().await,
         WatchTarget::Deployment => client.database("admin").aggregate(pipeline).with_options(options).batch().await,
     };
-    let mut cursor = opened.map_err(classify)?;
+    let mut cursor = match opened {
+        Ok(cursor) => cursor,
+        Err(error) => return Ok(Err(error)),
+    };
     match cursor.next().await {
-        Some(Ok(first)) => Ok((cursor, first)),
-        Some(Err(error)) => Err(classify(error)),
+        Some(Ok(first)) => Ok(Ok((cursor, first))),
+        Some(Err(error)) => Ok(Err(error)),
         None => Err(Error::new(crate::error::ErrorKind::InvalidResponse, "the server's reply had no first batch")),
     }
 }

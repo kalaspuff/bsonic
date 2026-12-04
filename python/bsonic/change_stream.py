@@ -327,7 +327,8 @@ class RawBatchChangeStream(_Stream[RawBatch]):
 
     def __init__(self, client: Client, open_stream: Open[RawBatch]) -> None:
         super().__init__(client, open_stream)
-        self._pending: RawBatch | None = None
+        # The opening's batch, with its token, until the first read returns it.
+        self._pending: tuple[RawBatch, ResumeToken | None] | None = None
 
     @override
     def __repr__(self) -> str:
@@ -335,9 +336,14 @@ class RawBatchChangeStream(_Stream[RawBatch]):
 
     @override
     async def _prime(self) -> None:
-        batch = await self._fetch()
-        if batch is not None and len(batch):
-            self._pending = batch
+        fetched = await self._batch()
+        if fetched is None:
+            return
+        batch, token = fetched
+        if len(batch):
+            self._pending = fetched  # the token moves past it once it is returned
+        elif token is not None:
+            self._resume_token = token
 
     @override
     async def close(self) -> None:
@@ -346,15 +352,18 @@ class RawBatchChangeStream(_Stream[RawBatch]):
 
     @property
     def alive(self) -> bool:
-        """Whether changes may still come: the stream is open, or not started."""
-        return not self._closed and (self._open is not None or self._core is not None)
+        """Whether changes may still come: the stream is open (or not started), or a batch is waiting."""
+        return not self._closed and (self._pending is not None or self._open is not None or self._core is not None)
 
     async def _next(self) -> RawBatch | None:
         """The next batch, empty when none came within the server's wait; ``None`` at the end."""
         async with self._lock:
             pending, self._pending = self._pending, None
             if pending is not None and not self._closed:
-                return pending
+                batch, token = pending
+                if token is not None:
+                    self._resume_token = token
+                return batch
             return await self._fetch()
 
     async def _fetch(self) -> RawBatch | None:

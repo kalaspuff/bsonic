@@ -103,9 +103,15 @@ A token is usable as long as the oplog still holds its change; an older one fail
 
 **Failovers and network errors** do not reach you: the stream opens again from its last token, as
 MongoDB's drivers do, without losing or repeating a change, and emits a `change_stream.resumed`
-event. Other errors (a missing post-image with `"required"`, a pipeline that removes `_id`) are
-raised, and end the stream: open a new one with `resume_after=stream.resume_token`. Cancelling a
-read (`asyncio.timeout`) leaves the stream usable.
+event. When it cannot be opened again yet (no server within `server_selection_timeout`, a failover
+that lasts longer), the read raises that error (`.retryable`), and the stream stays open: the next
+read tries again from the same token. Other errors (a missing post-image with `"required"`, a
+pipeline that removes `_id`) are raised, and end the stream: open a new one with
+`resume_after=stream.resume_token`. Cancelling a read (`asyncio.timeout`) leaves the stream
+usable.
+
+The client's `timeout` limits each read beyond the server's wait: a read may take
+`max_await_time` (1 second when it is not set) plus `timeout`.
 
 ## The end of a stream
 

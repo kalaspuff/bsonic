@@ -498,7 +498,7 @@ async fn a_session_runs_one_operation_at_a_time_and_ends() {
 async fn changes(client: &Client, stream: &mut dyn ChangeStreamPort, count: usize) -> Vec<(String, Option<i32>)> {
     let mut seen = Vec::new();
     for _ in 0..50 {
-        let Some(batch) = client.next_changes(stream).await.expect("next_changes") else { break };
+        let Some(batch) = client.next_changes(stream, None).await.expect("next_changes") else { break };
         for event in batch.batch.documents().unwrap() {
             let event = event.unwrap().as_document().unwrap();
             let kind = event.get_str("operationType").unwrap().to_owned();
@@ -530,7 +530,7 @@ async fn change_streams_report_changes_resume_and_end() {
     }
     let mut stream = opened.unwrap();
     // The first batch is the opening's: no events yet, and a token to resume from.
-    let first = client.next_changes(stream.as_mut()).await.unwrap().unwrap();
+    let first = client.next_changes(stream.as_mut(), None).await.unwrap().unwrap();
     assert_eq!(first.batch.documents().unwrap().into_iter().count(), 0);
     let start = first.resume_token.clone().expect("a resume token");
     assert_eq!(stream.resume_token(), Some(start.clone()));
@@ -553,7 +553,7 @@ async fn change_streams_report_changes_resume_and_end() {
     let ended = changes(&client, stream.as_mut(), 2).await;
     assert_eq!(ended.iter().map(|(kind, _)| kind.as_str()).collect::<Vec<_>>(), ["drop", "invalidate"]);
     assert!(stream.is_exhausted());
-    assert!(client.next_changes(stream.as_mut()).await.unwrap().is_none());
+    assert!(client.next_changes(stream.as_mut(), None).await.unwrap().is_none());
     let dropped = changes(&client, database.as_mut(), 1).await;
     assert_eq!(dropped.first().map(|(kind, _)| kind.as_str()), Some("drop"));
     client.drop_database(&namespace.database).await.unwrap();

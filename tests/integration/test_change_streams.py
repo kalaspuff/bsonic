@@ -207,6 +207,38 @@ async def test_resumable_errors_are_resumed_without_losing_changes(
 
 
 @pytest.mark.usefixtures("replicated")
+async def test_a_stream_that_cannot_be_opened_again_yet_raises_and_tries_again(
+    items: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    async with items.watch(max_await_time=WAIT) as stream:
+        await items.insert_one({"_id": 1})
+        assert kinds(await changes(stream, 1)) == [("insert", 1)]
+        await items.insert_one({"_id": 2})
+        # The read fails, and so does opening the stream again (a failover that outlasts it): the
+        # getMore, the aggregate and the driver's retry of it (a retryable read).
+        resumable = {"errorCode": 6, "errorLabels": ["ResumableChangeStreamError"]}
+        async with fail_points.fail(["getMore", "aggregate"], times=3, **resumable):
+            with pytest.raises(bsonic.BsonicError) as caught:
+                await stream.try_next()
+        assert caught.value.code == 6
+        assert stream.alive
+        # The next read opens it again where it was.
+        assert kinds(await changes(stream, 1)) == [("insert", 2)]
+
+
+async def test_the_client_timeout_leaves_out_the_wait_for_changes(
+    mongodb_uri: str, items: bsonic.Collection, topology: str
+) -> None:
+    if topology == "standalone":
+        pytest.skip("change streams need a replica set or a sharded cluster")
+    # The timeout leaves room for a new client's first command on a loaded machine.
+    async with bsonic.Client(mongodb_uri, timeout=1) as client:
+        collection = client[items.database.name][items.name]
+        async with collection.watch(max_await_time=1.5) as stream:
+            assert await stream.try_next() is None  # waited 1.5 s for changes, beyond the timeout
+
+
+@pytest.mark.usefixtures("replicated")
 async def test_other_errors_end_the_stream(items: bsonic.Collection, fail_points: FailPoints) -> None:
     async with items.watch(max_await_time=WAIT) as stream:
         await items.insert_one({"_id": 1})

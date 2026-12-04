@@ -840,10 +840,11 @@ impl PyCoreClient {
         };
         let pid = self.pid;
         let output = Output::of(raw);
+        let max_await_time = request.max_await_time;
         self.run(py, async move {
             match client.watch(target, request).await {
                 Ok(port) => Deferred::new(move |py| {
-                    Ok(Py::new(py, PyCoreChangeStream::new(client, pid, port, output))?.into_any())
+                    Ok(Py::new(py, PyCoreChangeStream::new(client, pid, port, max_await_time, output))?.into_any())
                 }),
                 Err(error) => Deferred::new(move |py| Err(error_in(py, error))),
             }
@@ -1063,17 +1064,26 @@ pub struct PyCoreChangeStream {
     client: Client,
     pid: u32,
     port: Arc<tokio::sync::Mutex<Option<Box<dyn ChangeStreamPort>>>>,
+    /// The server's wait for changes, which the client's timeout does not count.
+    max_await_time: Option<Duration>,
     exhausted: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     output: Output,
 }
 
 impl PyCoreChangeStream {
-    fn new(client: Client, pid: u32, port: Box<dyn ChangeStreamPort>, output: Output) -> Self {
+    fn new(
+        client: Client,
+        pid: u32,
+        port: Box<dyn ChangeStreamPort>,
+        max_await_time: Option<Duration>,
+        output: Output,
+    ) -> Self {
         Self {
             client,
             pid,
             port: Arc::new(tokio::sync::Mutex::new(Some(port))),
+            max_await_time,
             exhausted: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
             output,
@@ -1104,10 +1114,11 @@ impl PyCoreChangeStream {
         let exhausted = Arc::clone(&self.exhausted);
         let closed = Arc::clone(&self.closed);
         let output = self.output;
+        let max_await_time = self.max_await_time;
         future_into_py_in(py, self.pid, async move {
             let mut guard = port.lock().await;
             let Some(stream) = guard.as_mut() else { return finish_changes(Ok(None), output) };
-            let batch = client.next_changes(stream.as_mut()).await;
+            let batch = client.next_changes(stream.as_mut(), max_await_time).await;
             if stream.is_exhausted() || closed.load(Ordering::Acquire) {
                 exhausted.store(true, Ordering::Release);
                 // Closes the stream on the server (in the background).

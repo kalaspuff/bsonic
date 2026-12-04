@@ -122,7 +122,8 @@ class Client:
             primary during a failover (default 30 s).
         timeout: Time limit of each operation, waiting for a server included (default: none).
             An operation that runs out raises :class:`~bsonic.errors.OperationTimeoutError`;
-            a write may still have been applied.
+            a write may still have been applied. A change stream's read has it beyond the
+            server's wait for changes (``max_await_time``).
         max_pool_size: Connections per server, at most (default 100).
         min_pool_size: Connections per server kept open (default 0).
         max_idle_time: How long a connection may stay idle in the pool (default: no limit).

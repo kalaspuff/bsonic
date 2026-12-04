@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 import bsonic
+from bsonic import _core
 
 #: Nothing listens on port 1: nothing in these tests connects.
 UNREACHABLE = "mongodb://127.0.0.1:1/"
@@ -72,6 +73,30 @@ async def test_the_resume_token_follows_each_change_returned() -> None:
     assert stream.resume_token == {"_data": "after-3"}
     assert not stream.alive
     assert repr(stream) == "<bsonic.ChangeStream ended>"
+
+
+async def test_a_raw_stream_moves_its_token_past_a_batch_once_it_returned_it() -> None:
+    def batch(*numbers: int) -> bsonic.RawBatch:
+        return bsonic.RawBatch.from_documents([_core.encode(event(number)) for number in numbers])
+
+    client = bsonic.Client(UNREACHABLE)
+    # A start in the past: the opening's batch holds changes, the last of them an invalidation.
+    native = ScriptedStream((batch(1, 2), {"_data": "after-2"}))  # type: ignore[arg-type]
+
+    async def open_stream() -> Any:
+        return native
+
+    stream = bsonic.RawBatchChangeStream(client, open_stream)
+    await stream.start()
+    assert native.exhausted
+    assert stream.resume_token is None  # not past changes it has not returned
+    assert stream.alive  # the opening's batch is waiting
+    first = await stream.try_next()
+    assert first is not None
+    assert [change["documentKey"]["_id"] for change in first.decode()] == [1, 2]
+    assert stream.resume_token == {"_data": "after-2"}
+    assert not stream.alive
+    assert await stream.try_next() is None
 
 
 async def test_closing_drops_what_is_buffered_and_closes_the_native_stream() -> None:
