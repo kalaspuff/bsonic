@@ -619,11 +619,14 @@ def _optional_on(path: Path[Any], context: _Shape, preserved: frozenset[str]) ->
         spec = _type_at(path, stored[:depth])
         key = ".".join(parts[: joined + depth])
         if key in context.unwound:
-            if key in preserved:
-                found.append((f"{name(depth)} is empty, None or missing (unwind() with preserve_empty=True)", False))
-                continue
             base = _unwrap(spec)
             element = base.element if base is not None else None
+            if key in preserved:
+                # $unwind keeps a None array as None, and leaves an empty or missing one out.
+                none = spec is not None and spec.nullable
+                found.append(
+                    (f"{name(depth)} is empty, None or missing (unwind() with preserve_empty=True)", last and none)
+                )
             if element is not None and element.nullable:
                 found.append((f"an element of {name(depth)} is None", last))
             continue

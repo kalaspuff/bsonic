@@ -420,9 +420,14 @@ def test_unwound_arrays_and_dict_keys_can_make_a_value_none(client: bsonic.Clien
     # ...unless it keeps them, or the elements can be None.
     with pytest.raises(TypeError, match=re.escape("where Listed.tags is empty, None or missing (unwind() with")):
         listed.unwind(Listed.tags, preserve_empty=True).group(Listed.tags).into(Named)
-    with pytest.raises(TypeError, match=re.escape("Named.key is required, and Listed.tags is missing where")):
+    with pytest.raises(
+        TypeError, match=re.escape("Named.key is str, which cannot hold None, and Listed.tags is None where")
+    ):
         listed.unwind(Listed.tags, preserve_empty=True).project(Named, key=Listed.tags)
     listed.unwind(Listed.tags, preserve_empty=True).unwind(Listed.tags).group(Listed.tags).into(Named)
+    # It keeps a None array as None: into a field with a default too.
+    with pytest.raises(TypeError, match=re.escape("Card.kind is str, which cannot hold None, and Listed.tags is None")):
+        listed.unwind(Listed.tags, preserve_empty=True).project(Card, name=F("name"), kind=Listed.tags)
     with pytest.raises(TypeError, match=re.escape("where an element of Listed.maybe is None")):
         listed.unwind(Listed.maybe).group(Listed.maybe).into(Named)
     with pytest.raises(
