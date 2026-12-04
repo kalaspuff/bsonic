@@ -983,7 +983,15 @@ fn read_batch(batch: &Batch) {
     if metrics::observed()
         && let Ok(documents) = batch.documents()
     {
-        metrics::read(documents.into_iter().count() as u64, documents.as_bytes().len());
+        // The documents' own sizes, not the array's (its keys and framing are no data).
+        let (mut count, mut size) = (0_u64, 0_usize);
+        for document in documents.into_iter().flatten() {
+            count += 1;
+            if let Some(document) = document.as_document() {
+                size += document.as_bytes().len();
+            }
+        }
+        metrics::read(count, size);
     }
 }
 

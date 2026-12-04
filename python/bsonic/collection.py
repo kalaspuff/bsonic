@@ -1500,7 +1500,7 @@ class Collection:
         """Deletes the collection, its documents and its indexes (nothing happens if it does not exist)."""
         core = self._core_view or await self._core()  # with the collection's write concern
         await self._client._call(
-            "drop_collection", self, lambda stats: core.drop_collection(self._database.name, self._name, stats=stats)
+            "drop", self, lambda stats: core.drop_collection(self._database.name, self._name, stats=stats)
         )
 
 
