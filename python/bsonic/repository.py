@@ -245,8 +245,9 @@ class _Unresolved:
     shard: dict[str, Any] | None
     #: The version the write set (``None``: the model has none, or a delete).
     token: Any
-    #: The version its filter checked, or ``_UNCHECKED``.
-    expected: Any
+    #: Its filter checked the version the instance was read with (a flag rather than that version
+    #: or ``_UNCHECKED``, whose identity copies and pickles of the instance would not keep).
+    checked: bool
     #: The document as the write leaves it (create, put, save), and the automatic fields it set.
     document: bytes | None
     stamps: dict[str, Any]
@@ -295,7 +296,7 @@ def _remember(write: _Prepared) -> None:
         write.id_value,
         write.shard,
         token,
-        write.expected,
+        write.expected is not _UNCHECKED,
         bytes(write.document) if write.document is not None and write.kind != "update" else None,
         dict(write.stamps),
         _actions(write) if write.kind == "update" else None,
@@ -370,7 +371,7 @@ def _applied(unresolved: _Unresolved, info: _Kind, data: bytes | None) -> bool |
     stored = document.get(info.version.stored)
     if stored == unresolved.token:
         return True
-    if kind == "create" or (kind == "update" and unresolved.expected is _UNCHECKED):
+    if kind == "create" or (kind == "update" and not unresolved.checked):
         # Another version: this write, changed since by another writer, or that writer's write alone.
         return None
     return False  # the version read (not applied), or another writer's: the call goes on, and refuses it
