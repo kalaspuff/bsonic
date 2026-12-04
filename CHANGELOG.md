@@ -208,6 +208,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`Client(store=...)`); `capture_events()` collects a client's events. An insert takes about 66 µs,
   against 315 µs on a local `mongod` ([Testing](docs/guides/testing.md), [ADR
   0019](docs/adr/0019-in-memory-mongodb.md)).
+- Writes whose outcome is unknown: a write whose request was sent and got no answer (the connection
+  failed, the client's `timeout` expired, a retry failed too) raises `WriteOutcomeUnknownError`, not
+  retryable, with that failure as its `__cause__`, on every topology; it was a `NetworkError` or an
+  `OperationTimeoutError`, which said a retry might succeed. A write cancelled (`task.cancel()`,
+  `asyncio.timeout()`) after it may have been sent finishes in the background within the client's
+  `timeout` and reports what it did as an `operation.cancelled` event; one not sent yet is never
+  sent. The in-memory MongoDB's lost answers and closed connections do the same. A model instance
+  remembers such a write of it, and its next write reads the document to settle it: a create, save,
+  update or delete that was applied is not sent again, and what a read cannot tell raises
+  `WriteOutcomeUnknownError` again until `refresh()` ([Unknown
+  outcomes](docs/guides/repositories.md#unknown-outcomes-and-cancelled-writes)). A
+  `WriteConcernError`, and the `BulkWriteError` of an `insert_many()` that inserted documents, are
+  no longer `.retryable`, whatever their code and labels say: their writes were applied.
 - Pydantic models (`bsonic[pydantic]`): `bsonic.PydanticModel` is a pydantic model that is also a
   bsonic model, with repositories, typed paths, saves of what changed with a version check, update
   actions, unique errors, indexes, polymorphic subclasses and batches. Field options are

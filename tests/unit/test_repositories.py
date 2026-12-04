@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import copy
+import pickle
 from datetime import datetime
 from typing import Any
 
@@ -13,6 +15,7 @@ from bsonic import Attr, F, ObjectId, field
 from bsonic._core import encode
 from bsonic.client import _uri_database
 from bsonic.query import _after_filter, _fingerprint
+from bsonic.repository import _actions, _applied, _Unresolved
 
 URI = "mongodb://127.0.0.1:9/app"  # nothing listens: every test here fails if it sends a request
 
@@ -337,3 +340,72 @@ async def test_upserts_refuse_filters_that_make_part_of_a_field(client: bsonic.C
             await users.find_one_and_update(condition, *required, upsert=True)
         with pytest.raises(ValueError, match="as part of its value"):
             await users.update(ObjectId(), *required, condition=condition, upsert=True)
+
+
+# ---- writes whose outcome is unknown (design section 6.7) ----------------------------------------
+
+
+def unresolved(kind: str, **values: Any) -> _Unresolved:
+    """An unresolved write of document 1 that checked the version it was read with and set ``"new"``."""
+    fields: dict[str, Any] = {
+        "id_value": 1,
+        "shard": None,
+        "token": "new",
+        "checked": True,
+        "document": None,
+        "stamps": {},
+        "actions": None,
+        "conditional": False,
+    }
+    return _Unresolved(kind, **{**fields, **values})
+
+
+def test_a_read_tells_whether_an_unresolved_write_was_applied(client: bsonic.Client) -> None:
+    versioned = client.model(User)._kind(User)
+
+    def stored(version: str) -> bytes:
+        return encode({"_id": 1, "version": version})
+
+    created = unresolved("create", checked=False, document=stored("new"))
+    assert _applied(created, versioned, None) is False
+    assert _applied(created, versioned, stored("new")) is True
+    assert _applied(created, versioned, stored("other")) is None  # changed since, or another writer's
+    for kind in ("put", "save", "update"):
+        assert _applied(unresolved(kind), versioned, stored("new")) is True
+        assert _applied(unresolved(kind), versioned, stored("read")) is False
+        assert _applied(unresolved(kind), versioned, stored("other")) is False  # the call goes on, and refuses it
+        assert _applied(unresolved(kind), versioned, None) is False  # gone, and the write with it
+    assert _applied(unresolved("update", checked=False), versioned, stored("other")) is None
+    assert _applied(unresolved("delete", token=None), versioned, None) is True
+    assert _applied(unresolved("delete", token=None), versioned, stored("read")) is False
+
+    unversioned = client.model(Note)._kind(Note)
+    sent = encode({"_id": 1, "title": "draft"})
+    created = unresolved("create", token=None, checked=False, document=sent)
+    assert _applied(created, unversioned, None) is False
+    assert _applied(created, unversioned, encode({"title": "draft", "_id": 1})) is True  # the same, in any order
+    assert _applied(created, unversioned, encode({"_id": 1, "title": "final"})) is None
+
+
+def test_an_update_sent_again_has_the_same_actions_whatever_bsonic_sets_on_it(client: bsonic.Client) -> None:
+    users = client.model(User)
+    user = User(email="ada@example.com", name="Ada")
+    first = users._plan_update(user, [User.age.set(36)], None, False, {}, "update")
+    again = users._plan_update(user, [User.age.set(36)], None, False, {}, "update")
+    other = users._plan_update(user, [User.age.set(37)], None, False, {}, "update")
+    assert first.update != again.update  # each sets a new version
+    assert _actions(first) == _actions(again)
+    assert _actions(first) != _actions(other)
+
+
+def test_duplicates_of_an_instance_keep_its_unresolved_write_and_copies_do_not(client: bsonic.Client) -> None:
+    user = User(email="ada@example.com", name="Ada")
+    remembered = unresolved("update", checked=False)  # of an instance that was not read
+    object.__setattr__(user, "_bsonic_unresolved", remembered)
+    info = client.model(User)._kind(User)
+    changed = encode({"_id": 1, "version": "other"})
+    for duplicate in (copy.copy(user), copy.deepcopy(user), pickle.loads(pickle.dumps(user))):
+        kept = duplicate._bsonic_unresolved  # pyright: ignore[reportAttributeAccessIssue]
+        assert kept == remembered
+        assert _applied(kept, info, changed) is None  # still unchecked: a read cannot tell
+    assert not hasattr(user.copy(), "_bsonic_unresolved")  # a new instance

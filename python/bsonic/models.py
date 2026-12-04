@@ -74,7 +74,7 @@ __all__ = [
 #: The slots bsonic keeps on instances besides the fields: undeclared keys of a stored document
 #: (models and documents), and for models the document's bytes as read and the repository.
 _DOCUMENT_SLOTS: Final = ("_bsonic_extra",)
-_MODEL_SLOTS: Final = ("_bsonic_extra", "_bsonic_raw", "_bsonic_repo")
+_MODEL_SLOTS: Final = ("_bsonic_extra", "_bsonic_raw", "_bsonic_repo", "_bsonic_unresolved")
 _AUTOMATIC: Final = frozenset({"created_at", "updated_at", "version"})
 
 

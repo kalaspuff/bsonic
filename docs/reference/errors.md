@@ -5,12 +5,13 @@ exported from `bsonic` (and `bsonic.errors`). `scripts/check_consistency.py` ver
 name in `bsonic.errors.__all__` is documented here. Invalid arguments of Python calls (a negative
 `limit`, a `str` where a number goes) raise `TypeError` and `ValueError` as usual.
 
-Every error has `.retryable` (whether the same call may succeed when made again: network
-failures, failovers, time limits; the driver has already retried a retryable read or write
-once), `.message` and `.operation` (`"insert_one"`, which the message starts with). Errors the
-server returned also carry `.code` (`11000`), `.code_name` (`"DuplicateKey"`), `.labels`
-(error labels such as `"RetryableWriteError"`) and `.details` (the server's `errInfo`, such as
-the reasons of a schema validation failure).
+Every error has `.retryable` (whether the same call may succeed when made again: network failures,
+failovers, time limits; the driver has already retried a retryable read or write once; never an
+error that says that a write was applied, such as a `WriteConcernError`), `.message` and
+`.operation` (`"insert_one"`, which the message starts with). Errors the server returned also carry
+`.code` (`11000`), `.code_name` (`"DuplicateKey"`), `.labels` (error labels such as
+`"RetryableWriteError"`) and `.details` (the server's `errInfo`, such as the reasons of a schema
+validation failure).
 
 Messages never quote document values (they may hold personal data and end up in logs). Errors
 carry them as attributes: `DuplicateKeyError.key_value`.
@@ -40,7 +41,7 @@ BsonicError
 │   └── ServerSelectionError    no suitable server within server_selection_timeout
 ├── OperationTimeoutError       the server's time limit or the client's timeout (retryable)
 ├── BatchWriteError             writes of a batch failed, each with its error  .failed .unsent .result .write_concern_error
-├── WriteOutcomeUnknownError    a write of a batch, or a commit, whose outcome is unknown (not retryable)
+├── WriteOutcomeUnknownError    a write sent without an answer, or a commit, whose outcome is unknown (not retryable)
 ├── AuthenticationError         the server refused the credentials
 ├── InvalidResponseError        a reply bsonic cannot read
 ├── ShutdownError               the client is closed, or used in a forked child, or the interpreter is exiting
@@ -61,8 +62,8 @@ BsonicError
 | `CommandError` | A command failed (an unknown index name in a hint, a conflicting index, a bad operator, `shard_collection()` off a sharded cluster) | Fix the command; `.code` says why |
 | `WriteError` | A write was refused (document validation, say); `.index` is the position in an `insert_many` | Check `.code` and `.details` |
 | `DuplicateKeyError` | A write would store a second document with the same key in a unique index (`_id` included) | `.index_name` names the index; `.key_value` has the key for updates and replacements (inserts and batches only name the index) |
-| `BulkWriteError` | Some documents of an `insert_many` were refused | `.write_errors` says which (`.index`) and why; `.inserted` lists the positions inserted |
-| `WriteConcernError` | The write was applied but not acknowledged by enough members in time | The write stays applied: check before writing again |
+| `BulkWriteError` | Some documents of an `insert_many` were refused | `.write_errors` says which (`.index`) and why; `.inserted` lists the positions inserted. It is `.retryable` only when nothing was inserted and it has no `.write_concern_error` |
+| `WriteConcernError` | The write was applied but not acknowledged by enough members in time | The write stays applied: check before writing again (it is not `.retryable`, whatever its code and labels say) |
 | `ConditionalCheckFailedError` | `condition=` of `save()`, `update()` or `delete()` did not hold, so nothing was written; its subclasses are the version and the id | `.document` is the document as stored then: decide again from it |
 | `VersionConflictError` | `save()`, `update()` or `delete()` of an instance of a versioned model (`bsonic.version()`) that another writer changed since it was read | `refresh()` the instance, apply the change again and write it; `.document` is the stored one, `.expected_version` the version read |
 | `DocumentAlreadyExistsError` | `create()`, or `save()` of a new instance, of an id that another document has; it keeps the server's code (11000) | Use another id, or `put()` to replace the document |
@@ -70,10 +71,10 @@ BsonicError
 | `IndexConflictError` | `client.ensure_indexes()` (or `plan_indexes()`) found an index with a declared index's name but other keys or options, or MongoDB refused to build one beside an existing index (codes 85 and 86); nothing was changed | Declare the index under another name, build it, then drop the old one; a TTL or `hidden` changes in place with `ensure_indexes(modify=True)` |
 | `TransactionConflictError` | `run_transaction` gave up: MongoDB aborted the transaction (`TransientTransactionError`: a write conflict, a failover) on every attempt until its `timeout`, or after a commit whose outcome was unknown; nothing was applied. `.code` and `.labels` are the last error's | Run it again later, or make transactions conflict less |
 | `BatchWriteError` | Writes of a batch (`batch_create()`, `batch_put()`, `batch_delete()`, a batch writer) failed, were not sent (after the first failure of an ordered batch), or were applied without the acknowledgement the write concern asks for; the others were written, bound their instances and ran their hooks | `.failed` lists each failed write with its own error (`UniqueConstraintError`, `VersionConflictError`, ...), `.unsent` the writes that are safe to send again, `.result` counts what was written, `.write_concern_error` is the `WriteConcernError` |
-| `WriteOutcomeUnknownError` | A write of a batch whose request was sent and lost its answer (a broken connection after the driver's retry, the client's `timeout`), in `BatchWriteError.failed`, with the cause as `__cause__`; or `run_transaction` could not find out whether the commit was applied (`UnknownTransactionCommitResult` until its `timeout`, or another error after it), with `.code` and `.labels` of the last error | The write may have been applied, and bsonic does not send it again: read the document (or the transaction's writes) back before writing again |
-| `NetworkError` | The connection failed (after the driver's one retry of retryable operations) | Retry later; a write may have been applied |
+| `WriteOutcomeUnknownError` | A write whose request was sent and got no answer (a broken connection after the driver's retry, the client's `timeout`, a retry that failed with a retryable error), with the failure as `__cause__`: of one document or by filter, or of a batch, in `BatchWriteError.failed`; or `run_transaction` could not find out whether the commit was applied (`UnknownTransactionCommitResult` until its `timeout`, or another error after it), with `.code` and `.labels` of the last error | The write may have been applied, and bsonic does not send it again: read the document (or the transaction's writes) back before writing again. A model instance remembers its write, and its next write settles it ([Unknown outcomes](../guides/repositories.md#unknown-outcomes-and-cancelled-writes)) |
+| `NetworkError` | The connection failed (after the driver's one retry of retryable operations) during a read, or before a write was sent; a write sent without an answer raises `WriteOutcomeUnknownError` instead | Retry later (a write was not applied) |
 | `ServerSelectionError` | No suitable server within `server_selection_timeout` (none reachable, no primary) | Check the deployment and the connection string |
-| `OperationTimeoutError` | The client's `timeout` or the server's `max_time` (code 50) ran out | Retry, or give it more time; a write may have been applied |
+| `OperationTimeoutError` | The client's `timeout` or the server's `max_time` (code 50) ran out; a write whose time ran out after it was sent raises `WriteOutcomeUnknownError` instead | Retry, or give it more time (a write was not applied) |
 | `AuthenticationError` | The server refused the credentials (code 18) | Check the user, password and `auth_source` |
 | `InvalidResponseError` | A reply bsonic cannot read (a datetime outside years 1-9999, a DBPointer) | Convert the stored value, or report a bug |
 | `ShutdownError` | The client is closed, was created before `fork()`, or the interpreter is exiting | Create a new `Client` |

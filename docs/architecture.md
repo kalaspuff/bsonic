@@ -90,10 +90,10 @@ are plain Rust types and raw BSON (`RawDocumentBuf`):
   the session to one operation at a time: an operation that finds it in use is refused at once
   (`InvalidArgument`) rather than queued, so that two tasks sharing a session fail instead of
   waiting on each other. An operation dropped or cancelled midway gives the session back when
-  its Tokio task stops; `abort_transaction` and `end_session` wait for that, and
-  `commit_transaction` runs on a task of its own, so that a commit once sent always finishes. It
-  refuses a session of another client, and writes in a snapshot session
-  ([ADR 0009](adr/0009-sessions-and-transactions.md)).
+  its Tokio task stops (a write that may have been sent, when it finishes); `abort_transaction`
+  and `end_session` wait for that, and `commit_transaction` runs on a task of its own, so that a
+  commit once sent always finishes. It refuses a session of another client, and writes in a
+  snapshot session ([ADR 0009](adr/0009-sessions-and-transactions.md)).
 * **Change streams** are `ChangeStreamPort`s (`Backend::watch`, which refuses by default, so
   that a backend without them needs no code). They hand over whole batches with the token to
   resume after each, and resume by themselves after resumable errors; the core counts each batch
@@ -346,8 +346,10 @@ These are relied upon across layers; tests cover each of them.
    (5 s for the backend to stop, `SHUTDOWN_WAIT`), nesting (100 levels) and the key cache of a
    batch (4096 keys) have limits; overflow is reported (`events.dropped`, and
    `client.close_timed_out` for a backend still stopping), never silent.
-5. **Writes are acknowledged.** `w=0` is refused: every write's outcome is reported.
-   `OperationTimeoutError` says that a write may have been applied.
+5. **Writes are acknowledged.** `w=0` is refused: every write's outcome is reported. A write
+   that was sent and got no answer (a broken connection, the client's `timeout`, a retry that
+   failed too) raises `WriteOutcomeUnknownError`, and bsonic never sends it again by itself
+   ([ADR 0021](adr/0021-unknown-write-outcomes.md)).
 6. **Errors are actionable and keep the server's code.** Errors carry `.code`, `.code_name`,
    `.labels` and `.retryable`; messages name the operation and the index of a duplicate key,
    never document values (`.key_value` carries the key).
@@ -388,8 +390,10 @@ These are relied upon across layers; tests cover each of them.
   threads share is behind locks and atomics, so loops on several threads run in parallel. The
   native module is built for each interpreter, not for the stable ABI, under which encoding took
   2.3 times as long and decoding batches a quarter longer.
-* Cancelling an awaitable aborts its Tokio task; a cursor read by several tasks fetches one
-  batch at a time and hands each document to one task.
+* Cancelling an awaitable aborts its Tokio task, except a write that may have been sent: that one
+  finishes on a task of its own, within the client's `timeout`, and reports its outcome as an
+  `operation.cancelled` event ([ADR 0021](adr/0021-unknown-write-outcomes.md)). A cursor read by
+  several tasks fetches one batch at a time and hands each document to one task.
 
 ## Extension points
 

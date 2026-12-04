@@ -105,7 +105,8 @@ pub enum ErrorKind {
     /// No server suitable for the operation was found within the server selection timeout.
     ServerSelection,
     /// The operation ran out of time: the server's time limit (`MaxTimeMSExpired`), or the
-    /// client's `timeout`. A write that ran out of time on the client may have been applied.
+    /// client's `timeout`. A write whose time ran out after it was sent fails with
+    /// [`ErrorKind::OutcomeUnknown`] instead, whose cause this is.
     Timeout,
     /// The server refused the credentials, or the authentication mechanism failed.
     Authentication,
@@ -114,6 +115,13 @@ pub enum ErrorKind {
     /// The deployment cannot do what was asked: transactions, snapshot reads or change streams on a standalone
     /// server, which only replica sets and sharded clusters support.
     UnsupportedTopology,
+    /// A write whose request was sent and got no answer that says what happened to it (the
+    /// connection failed, the client's `timeout` expired, a retry failed too): it may have been
+    /// applied, and it is not sent again.
+    OutcomeUnknown {
+        /// The failure that left the write without an answer.
+        cause: Box<Error>,
+    },
     /// The backend does not implement what was asked, which a MongoDB server does: the message names the
     /// operator, stage, option or feature (bsonic's in-memory MongoDB refuses what it does not implement rather
     /// than guess at an answer).
@@ -140,6 +148,7 @@ impl ErrorKind {
             Self::Authentication => "authentication",
             Self::Shutdown => "shutdown",
             Self::UnsupportedTopology => "unsupported_topology",
+            Self::OutcomeUnknown { .. } => "outcome_unknown",
             Self::Unsupported => "unsupported",
             Self::Other => "other",
         }
@@ -306,6 +315,32 @@ impl Error {
             .with_code(DUPLICATE_KEY_CODES[0], Some("DuplicateKey".to_owned()))
     }
 
+    /// A write that failed with `cause` after its request was sent, without an answer that says
+    /// what happened to it ([`ErrorKind::OutcomeUnknown`]): it keeps the operation and the
+    /// server's code of `cause`, and is not retryable, since sending the write again might apply
+    /// it twice.
+    pub fn outcome_unknown(cause: Error) -> Self {
+        let reason = match cause.kind {
+            ErrorKind::Network => "the connection failed before its answer came",
+            ErrorKind::Timeout if cause.code.is_none() => "the client's timeout expired before its answer came",
+            ErrorKind::Shutdown => "the client was closed before its answer came",
+            _ if cause.is_retryable() => {
+                "the retryable error that ended it does not say whether an earlier attempt was applied"
+            }
+            _ => "its answer was lost",
+        };
+        let message = format!(
+            "the write was sent and {reason}, so it may have been applied; bsonic does not send it again: read the \
+             document to see whether it was"
+        );
+        let (operation, code, code_name) = (cause.operation, cause.code, cause.code_name.clone());
+        let mut error = Self::new(ErrorKind::OutcomeUnknown { cause: Box::new(cause) }, message);
+        error.operation = operation;
+        error.code = code;
+        error.code_name = code_name;
+        error
+    }
+
     /// The error with the error labels `labels` added (`"TransientTransactionError"`, ...).
     #[must_use]
     pub fn with_labels<L: Into<String>>(mut self, labels: impl IntoIterator<Item = L>) -> Self {
@@ -346,7 +381,10 @@ impl Error {
     /// Whether trying the same operation again may succeed: network failures, server selection
     /// failures, time limits, and server errors that are retryable by their code or labels. The
     /// driver already retried a retryable read or write once (when `retry_reads` and
-    /// `retry_writes` are on, as by default) before such an error is returned.
+    /// `retry_writes` are on, as by default) before such an error is returned. An error that says
+    /// that writes were applied is not, whatever its code and labels say: a write concern error,
+    /// or that of an `insert_many` that inserted documents, since the same call would apply them
+    /// a second time.
     pub fn is_retryable(&self) -> bool {
         match &self.kind {
             ErrorKind::Network | ErrorKind::ServerSelection | ErrorKind::Timeout => true,
@@ -356,12 +394,15 @@ impl Error {
             | ErrorKind::Authentication
             | ErrorKind::Shutdown
             | ErrorKind::UnsupportedTopology
+            | ErrorKind::OutcomeUnknown { .. }
             | ErrorKind::Unsupported
+            | ErrorKind::WriteConcern
             | ErrorKind::DuplicateKey { .. } => false,
-            ErrorKind::BulkWrite { write_errors, write_concern_error, .. } => {
-                self.has_retryable_label()
-                    || write_concern_error.as_ref().is_some_and(|error| error.is_retryable())
-                    || (!write_errors.is_empty() && write_errors.iter().all(Error::is_retryable))
+            ErrorKind::BulkWrite { write_errors, write_concern_error, inserted } => {
+                write_concern_error.is_none()
+                    && inserted.is_empty()
+                    && (self.has_retryable_label()
+                        || (!write_errors.is_empty() && write_errors.iter().all(Error::is_retryable)))
             }
             _ => self.has_retryable_label() || self.code.is_some_and(|code| RETRYABLE_CODES.contains(&code)),
         }
@@ -430,6 +471,27 @@ mod tests {
             "duplicate key in unique index \"email_1\" on email: a document with the same key exists already"
         );
         assert!(!duplicate.message.contains("ada@"));
+    }
+
+    #[test]
+    fn errors_that_say_writes_were_applied_are_not_retryable() {
+        // A primary that stepped down as it waited for the write concern: the driver retries the
+        // write on such an error (the server knows a retry), but a new call would apply it again.
+        let concern = || {
+            Error::new(ErrorKind::WriteConcern, "not acknowledged")
+                .with_code(189, Some("PrimarySteppedDown".into()))
+                .with_labels(["RetryableWriteError"])
+        };
+        assert!(!concern().is_retryable());
+        let refused = || Error::new(ErrorKind::Write { index: Some(1) }, "stepped down").with_code(189, None);
+        assert!(refused().is_retryable());
+        let bulk = |write_concern_error: Option<Error>, inserted: Vec<usize>| {
+            let write_concern_error = write_concern_error.map(Box::new);
+            Error::new(ErrorKind::BulkWrite { write_errors: vec![refused()], write_concern_error, inserted }, "refused")
+        };
+        assert!(bulk(None, vec![]).is_retryable(), "nothing was applied");
+        assert!(!bulk(None, vec![0]).is_retryable(), "a document was inserted");
+        assert!(!bulk(Some(concern()), vec![]).is_retryable(), "writes were applied without their acknowledgement");
     }
 
     #[test]

@@ -33,7 +33,7 @@ formatters can emit structured logs.
 
 | Category | Kinds | Why you care |
 | --- | --- | --- |
-| `operation` | `succeeded` (debug), `failed` (info), `retried`, `slow` (warning) | every operation, with its duration, attempts, documents and bytes; retries after network errors and failovers; latency |
+| `operation` | `succeeded` (debug), `failed` (info), `retried`, `slow`, `cancelled` (warning) | every operation, with its duration, attempts, documents and bytes; retries after network errors and failovers; latency; a write cancelled after it was sent, and what it did |
 | `server`, `topology` | `server.changed`, `server.heartbeat_failed`, `topology.changed` | a new primary, a member that stopped answering, a replica set that lost its primary |
 | `pool` | `cleared`, `checkout_failed` | connections dropped after errors, a pool that cannot give a connection |
 | `transaction`, `change_stream` | `transaction.retry`, `change_stream.resumed` | transactions run again, streams that resumed after a failover |

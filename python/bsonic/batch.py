@@ -50,7 +50,7 @@ from bsonic.errors import (
     WriteOutcomeUnknownError,
 )
 from bsonic.models import _get, _Persistence
-from bsonic.repository import Repository, _compiled, _run_hooks
+from bsonic.repository import _UNCHECKED, Repository, _compiled, _forget, _remember, _run_hooks
 from bsonic.results import BatchWriteResult
 
 if TYPE_CHECKING:
@@ -225,6 +225,7 @@ async def write_batch(
             unsent.append(entry.described())
         else:
             failed[index] = _unknown(entry, error)
+            _remember(write)  # the instance's next write settles it
     reads = [index for index in explain if index not in explained]
     answers = await asyncio.gather(*(_explained(_reason(*prepared[index], outcomes[index])) for index in reads))
     explained.update(zip(reads, answers, strict=True))
@@ -239,7 +240,13 @@ async def write_batch(
             failed[index] = reason
     for write in done:
         instance = write.instance
-        if instance is None or write.kind == "update":  # an update leaves the instance as it was
+        if instance is None:
+            continue
+        if write.kind in ("create", "put", "delete") or write.expected is not _UNCHECKED:
+            # It replaced, removed or created the document, or matched the version read: an earlier
+            # write of the instance whose outcome was unknown no longer matters, or was not applied.
+            _forget(instance)
+        if write.kind == "update":  # an update leaves the instance as it was
             continue
         if write.kind == "delete":
             object.__setattr__(instance, "_bsonic_raw", None)

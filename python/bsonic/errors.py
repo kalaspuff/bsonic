@@ -4,7 +4,8 @@ The classes are defined in the native module and re-exported here, so tracebacks
 ``bsonic.errors.DuplicateKeyError`` and :mod:`pickle` finds them.
 
 Every error has ``.retryable`` (whether the same call may succeed when made again: network
-failures, failovers, time limits; the driver already retried a retryable read or write once),
+failures, failovers, time limits; the driver already retried a retryable read or write once;
+never an error that says that a write was applied, such as a :class:`WriteConcernError`),
 ``.message`` and, when it comes from a call, ``.operation`` (``"insert_one"``). Errors the server
 returned also carry ``.code`` (``11000``), ``.code_name`` (``"DuplicateKey"``), ``.labels`` (error
 labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errInfo``).

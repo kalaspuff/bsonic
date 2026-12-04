@@ -644,6 +644,16 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
         Ok(None)
     }
 
+    /// Whether a write may be sent again after a retryable error (a retryable write, which a
+    /// standalone server does not support). The client counts no more attempts than commands
+    /// for a write of a backend that says no, whatever connections it checked out
+    /// ([`metrics::sending`](crate::metrics::sending)): the driver checks one out for a retry
+    /// before it finds that it cannot send one. The default says yes, right for a backend that
+    /// counts only the attempts it sends.
+    fn retries_writes(&self) -> bool {
+        true
+    }
+
     /// The version of the deployment's servers: of the primary (or, during an election, of
     /// another member), or of the router of a sharded cluster. A backend that is not a MongoDB
     /// server reports the version whose behaviour it follows.

@@ -419,6 +419,9 @@ impl MemoryBackend {
         loop {
             attempts_left -= 1;
             metrics::attempt_started();
+            // From here, as once a driver has its connection, a write may be applied (a fault's
+            // latency and lost answer included) whatever becomes of its caller.
+            metrics::sending();
             let fault = self.take_fault(&command);
             // Whether the attempt reached the data (a fault fails it before).
             let mut ran = false;

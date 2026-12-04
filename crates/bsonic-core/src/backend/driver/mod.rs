@@ -408,7 +408,9 @@ fn pool_event(events: &EventBus, pools: &Pools, event: CmapEvent) {
                 pool.checkout_started();
             }
         }
+        // Called in the task of the operation, which sends its command on the connection next.
         CmapEvent::ConnectionCheckedOut(checked_out) => {
+            metrics::sending();
             if let Some(pool) = pools.of(&checked_out.address) {
                 pool.checked_out(checked_out.duration);
             }
@@ -849,6 +851,11 @@ fn page(
 impl Backend for DriverBackend {
     fn name(&self) -> &'static str {
         "mongodb"
+    }
+
+    fn retries_writes(&self) -> bool {
+        // With `retryWrites=false` the driver does not check a connection out for a retry.
+        self.deployment.get() != Deployment::Standalone
     }
 
     fn with_concerns(&self, concerns: &Concerns) -> Result<Option<Arc<dyn Backend>>> {
