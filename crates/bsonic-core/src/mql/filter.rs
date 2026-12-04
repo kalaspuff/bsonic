@@ -16,7 +16,7 @@ use super::display::{self, Length};
 use super::error::{Error, Result};
 use super::path::{Leaf, Path, any_value};
 use super::regex::Regex;
-use super::value::{Doc, Value, type_from_name, type_from_number};
+use super::value::{Arr, Doc, Value, type_from_name, type_from_number};
 use super::{Options, Version};
 
 /// The most parts MongoDB accepts in a path (`BSONDepth::getMaxDepthForUserStorage`).
@@ -57,6 +57,22 @@ impl Filter {
     /// The collator.
     pub fn collator(&self) -> &Collator {
         &self.collator
+    }
+
+    /// The position of the first element of an array that the filter's `$elemMatch` matches, when
+    /// the filter is a single `{field: {$elemMatch: ...}}` (a find's `$elemMatch` projection; the
+    /// server's `elemMatchKey`).
+    pub(crate) fn elem_match_position(&self, items: Arr<'_>) -> Option<usize> {
+        let Node::Leaf { test, .. } = &self.root else { return None };
+        match test {
+            Test::ElemMatchObject(filter) => items.iter().position(|element| {
+                matches!(element, Value::Document(_) | Value::Array(_)) && filter.matches(element, &self.collator)
+            }),
+            Test::ElemMatchValue(conditions) => items.iter().position(|element| {
+                conditions.iter().all(|condition| condition.matches_single(Some(element), &self.collator))
+            }),
+            _ => None,
+        }
     }
 
     /// The tree of conditions.

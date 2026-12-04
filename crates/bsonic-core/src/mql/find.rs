@@ -2,19 +2,22 @@
 //! projection, checked in the order the server checks them and run the way it runs them.
 //!
 //! The server checks `$natural` in the sort first, then parses the filter, the projection and
-//! the sort, so that a find with several mistakes reports the same one. Sorting can still fail
-//! while the find runs (two sort fields that both go through arrays), and the server reports
-//! such errors inside an "Executor error". A find on `_id` equality alone, without a skip and
-//! with the collection's collation, reads the document by its `_id` and sorts nothing (the
-//! server's `IDHACK` plan), so its sort never fails.
+//! the sort, and then folds the constant parts of the projection's expressions, so that a find
+//! with several mistakes reports the same one. Sorting and projecting can still fail while the
+//! find runs (two sort fields that both go through arrays, an expression on a value of the wrong
+//! type), and the server reports such errors inside an "Executor error". A find on `_id`
+//! equality alone, without a skip and with the collection's collation, reads the document by its
+//! `_id` and sorts nothing (the server's `IDHACK` plan), so its sort never fails.
 
 use bson::Document;
 
 use super::collation::Collator;
 use super::compare::compare;
 use super::error::{Error, Result};
+use super::expression::Context;
 use super::filter::Filter;
 use super::order::{SortSource, SortSpec};
+use super::projection::{Policy, Projection};
 use super::value::{Doc, Value};
 use super::{Options, Version};
 
@@ -37,6 +40,7 @@ pub struct FindSpec<'a> {
 #[derive(Clone, Debug)]
 pub struct Find {
     filter: Filter,
+    projection: Option<Projection>,
     order: Order,
     skip: u64,
     limit: Option<u64>,
@@ -65,22 +69,26 @@ impl Find {
         let empty = Document::new();
         let filter_document = spec.filter.unwrap_or(Doc::Owned(&empty));
         let filter = Filter::parse(filter_document, options)?;
-        if let Some(projection) = spec.projection
-            && !projection.is_empty()
-        {
-            return Err(Error::not_implemented("projections"));
-        }
+        let mut projection = match spec.projection {
+            Some(projection) if !projection.is_empty() => Some(Projection::parse(projection, Policy::Find, options)?),
+            _ => None,
+        };
         let order = match (natural, spec.sort) {
             (Some(forward), _) => Order::Natural { forward },
             (None, Some(sort)) if !sort.is_empty() => Order::Sort(SortSpec::parse(sort, SortSource::Find, options)?),
             (None, _) => Order::Natural { forward: true },
         };
+        // The server optimizes the projection as it makes the canonical query, after the sort.
+        if let Some(projection) = &mut projection {
+            projection.optimize()?;
+        }
         let id_lookup = natural.is_none()
             && spec.skip.unwrap_or(0) == 0
             && options.collator.is_simple()
             && is_simple_id_query(filter_document, options.version);
         Ok(Find {
             filter,
+            projection,
             order,
             skip: spec.skip.unwrap_or(0),
             limit: spec.limit.filter(|limit| *limit > 0),
@@ -92,6 +100,22 @@ impl Find {
     /// The filter.
     pub fn filter(&self) -> &Filter {
         &self.filter
+    }
+
+    /// The projection, if the find has one (an empty projection is none).
+    pub fn projection(&self) -> Option<&Projection> {
+        self.projection.as_ref()
+    }
+
+    /// What the find returns of a document it found: the document, projected. `namespace`
+    /// (`database.collection`) goes into the messages of errors.
+    pub fn project(&self, document: Doc<'_>, context: &Context, namespace: &str) -> Result<Document> {
+        match &self.projection {
+            None => Ok(document.to_document()),
+            Some(projection) => {
+                projection.apply_find(document, context).map_err(|error| executor_error(error, namespace, self.version))
+            }
+        }
     }
 
     /// Whether the find reads one document by its `_id` (the filter is `_id` equality alone):

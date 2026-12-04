@@ -25,11 +25,17 @@ mod filters;
 mod finds;
 mod generated;
 mod harness;
+mod projections;
 mod updates;
 
 fn main() {
     harness::main(
-        &[("filter", filters::cases), ("find", finds::cases), ("update", updates::cases)],
+        &[
+            ("filter", filters::cases),
+            ("find", finds::cases),
+            ("projection", projections::cases),
+            ("update", updates::cases),
+        ],
         &[("generated-filter", generated::filters), ("generated-update", generated::updates)],
     );
 }

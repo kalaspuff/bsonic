@@ -693,7 +693,10 @@ fn engine_find(documents: &[Document], find: &Find, options: &mql::Options) -> R
     let parsed = mql::find::Find::parse(spec, options)?;
     let docs: Vec<mql::value::Doc<'_>> = documents.iter().map(Into::into).collect();
     let found = parsed.select(&docs, NAMESPACE)?;
-    Ok(Answer::Documents(found.into_iter().map(|index| documents[index].clone()).collect()))
+    let context = mql::expression::Context::default();
+    let projected: Result<Vec<Document>, mql::Error> =
+        found.into_iter().map(|index| parsed.project(docs[index], &context, NAMESPACE)).collect();
+    Ok(Answer::Documents(projected?))
 }
 
 fn engine_update(documents: &[Document], update: &Update, options: &mql::Options) -> Answer {

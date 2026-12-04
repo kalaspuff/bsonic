@@ -6,16 +6,20 @@
 //! the operator: it never answers with a guess. docs/parity records what the differential tests
 //! asked real servers and what they answered.
 
+pub mod accumulator;
 pub mod collation;
 pub mod compare;
 pub mod decimal;
 pub mod display;
+pub mod document;
 pub mod error;
+pub mod expression;
 pub mod field_path;
 pub mod filter;
 pub mod find;
 pub mod order;
 pub mod path;
+pub mod projection;
 pub mod regex;
 mod sort;
 pub mod update;
