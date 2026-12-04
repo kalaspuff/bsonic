@@ -1231,12 +1231,17 @@ class Aggregation[R]:
         return AggregationCursor(self)
 
     async def first(self) -> R | None:
-        """The first result, or ``None`` (the pipeline with ``{"$limit": 1}``)."""
+        """The first result, or ``None`` (the pipeline with ``{"$limit": 1}``): the first that :meth:`all` would return.
+
+        A result that does not fit :meth:`into`'s model is handled by :meth:`on_decode_error`:
+        with ``"skip"`` or a function, the pipeline is then read again without its ``$limit``
+        until the policy keeps a result.
+        """
         found = await self._read(1)
         return found[0] if found else None
 
     async def one(self) -> R:
-        """The only result.
+        """The only result (those that :meth:`on_decode_error` leaves out do not count).
 
         Raises:
             DocumentNotFoundError: There is none.
@@ -1247,7 +1252,10 @@ class Aggregation[R]:
         if not found:
             raise DocumentNotFoundError(f"the aggregation of {model.__name__} has no result", model=model)
         if len(found) > 1:
-            raise ValueError(f"the aggregation of {model.__name__} has several results, which one() expects one of")
+            raise ValueError(
+                f"one() expects a single result, and the aggregation of {model.__name__} has several: narrow it, add "
+                "limit(1), or use first()"
+            )
         return found[0]
 
     async def all(self) -> list[R]:
@@ -1258,15 +1266,43 @@ class Aggregation[R]:
                 return [result async for result in cursor]
 
     async def _read(self, limit: int) -> list[R]:
+        """The first ``limit`` results, after the policy of :meth:`on_decode_error` left out those it does.
+
+        The pipeline goes with ``{"$limit": limit}``. Only when one of those results does not fit
+        and the policy is not ``"raise"``, it is read again without the limit, the policy deciding
+        on each result once, until it kept ``limit`` (a read on with ``$skip`` could miss or
+        repeat results whose order the pipeline does not fix).
+        """
+        documents = await self._documents(limit)
+        if not documents:
+            return []
+        batch = _core.RawBatch.from_documents(documents)
+        result = self._result
+        if result is None:
+            return cast("list[R]", batch.decode())
+        policy = self._policy()
+        try:
+            return cast("list[R]", _decode_batch(self._repository, result, batch, "raise"))
+        except DocumentDecodeError:
+            if policy == "raise":
+                raise
+        kept: list[R] = []
+        async with self._raw_cursor() as raw:
+            async for each in raw:
+                kept.extend(self._decode(each))
+                if len(kept) >= limit:
+                    break
+        return kept[:limit]
+
+    async def _documents(self, limit: int) -> list[bytes]:
+        """The first ``limit`` results as raw BSON (the pipeline with ``{"$limit": limit}``)."""
         documents: list[bytes] = []
         async with self._raw_cursor(limit=limit) as raw:
             async for batch in raw:
                 documents.extend(batch.documents())
                 if len(documents) >= limit:
                     break
-        if not documents:
-            return []
-        return self._decode(_core.RawBatch.from_documents(documents[:limit]))
+        return documents[:limit]
 
 
 def _projected(spec: FieldSpec, value: Any, context: _Shape, cls: type, preserved: frozenset[str]) -> Any:

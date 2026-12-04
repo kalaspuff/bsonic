@@ -156,11 +156,12 @@ does with the documents they cannot fix is its `on_decode_error`, or the model's
 | `"skip"` | Leaves it out and emits `document.skipped`, which names the model, the collection and the fields (never the id or the values) |
 | a function | Receives the error and returns an instance in its place, or `None` to leave it out |
 
-Iteration, `all()`, `one()`, `page()` and `batch_get()` follow the policy. The calls that return
-one document ignore it and always raise: `query.first()` (whatever the query's or the class's
-policy), `get()` and `refresh()`, deletes (once the document is deleted), and the writes that
-return a document, `update()`, `find_one_and_update()` and `get_or_create()` (once the write is
-applied). A document read through an upgrade keeps its stored bytes, so `save()` writes what the
+The reads of a query follow the policy, and so does `batch_get()`: iteration, `all()`, `page()`,
+`first()`, which returns the first instance that `all()` would (with `"skip"`, the first document
+that fits), and `one()`, which counts the instances the policy keeps. The calls that read one
+document by its id or by a write ignore it and always raise: `get()` and `refresh()`, deletes
+(once the document is deleted), and the writes that return a document, `update()`,
+`find_one_and_update()` and `get_or_create()` (once the write is applied). A document read through an upgrade keeps its stored bytes, so `save()` writes what the
 upgrade changed: a job that saves each document migrates a collection.
 
 ## Writes of one document
