@@ -181,7 +181,10 @@ when the action is built, before any I/O:
 * **Actions whose paths overlap are refused**, since MongoDB refuses such an update.
 * **`pull()` of a value removes the elements equal to it** (`$eq`), also for a document, which
   MongoDB would otherwise read as a query of its fields. `pull()` of a condition removes the
-  elements that match it.
+  elements that match it. MongoDB tests fields and indexes there only of elements that are
+  documents, so for an array of arrays, conditions on the elements' indexes (`row[0] == 5`,
+  `row.size() > 1`) raise `TypeError`: compare whole elements, `size()` with `==` or `!=`, or
+  what they `contain()`.
 * **Bounds that depend on the stored value are guarded.** An action whose result depends on the
   stored value comes with a condition that the document must meet, which repositories add to the
   update's filter: `User.age.increment(10)` with `le=150` needs `{"age": {"$lte": 140}}`,

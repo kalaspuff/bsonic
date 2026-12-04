@@ -829,7 +829,14 @@ class Path[T]:
         if isinstance(value, Condition) or (callable(value) and not isinstance(value, type)):
             condition = _matching(element, value, "pull")
             documents = _documents_of(element._type())
-            _compile(condition, _Context(None, documents=documents))  # refuse bad paths now
+            compiled = _compile(condition, _Context(None, documents=documents))  # refuse bad paths now
+            base = _unwrap(element._type())
+            if base is not None and base.form in _ARRAYS and not _is_operators(compiled):
+                # $pull tests the fields of document elements only: one of an array's indexes never matches.
+                raise TypeError(
+                    f"{path!r}.pull(): MongoDB tests indexes of elements that are documents only, and these are "
+                    "arrays; compare whole elements, their size() with == or !=, or what they contain()"
+                )
             return UpdateAction("$pull", path, _Pull(condition, documents), path._parent_guard())
         return UpdateAction("$pull", path, {"$eq": element._encode(value)}, path._parent_guard())
 
@@ -1242,7 +1249,7 @@ class Size:
         if length == 0:
             return _Field(self._path, (("$size", 0),))
         if not self._documents():
-            return _And((self._is_array(), self._at(length).not_exists()))
+            return _Shorter(self._path, length)
         if self._flat():
             return _SizeExpression(self._path, "$lte", length)
         raise self._ambiguous(comparison, through=False)
@@ -1673,6 +1680,25 @@ class _Raw(Condition):
         return dict(self.document)
 
 
+class _Shorter(Condition):
+    """An array of at most ``length`` elements (that are not documents): none at index ``length``."""
+
+    __slots__ = ("length", "path")
+
+    def __init__(self, path: Path[Any], length: int) -> None:
+        self.path = path
+        self.length = length
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        key = context.key(self.path)
+        if not key:
+            # The element itself, inside elem_match(): its fields' form considers the elements that are
+            # arrays (as these are) or documents only, so no $type, which could not stand beside it.
+            return {str(self.length): {"$exists": False}}
+        return {key: {"$type": "array"}, f"{key}.{self.length}": {"$exists": False}}
+
+
 class _SizeExpression(Condition):
     """A bound of an array's length, counted by ``$expr`` (elements that may be documents)."""
 
@@ -1788,7 +1814,7 @@ class _PushSort:
     __slots__ = ("documents", "path", "sort")
 
     def __init__(self, sort: Any, documents: tuple[type, ...], path: Path[Any]) -> None:
-        if sort in (1, -1) and not isinstance(sort, bool):
+        if type(sort) is int and sort in (1, -1):  # not `sort in (1, -1)` first: a path's == is a condition
             pass
         elif isinstance(sort, (SortKey, Path)):
             sort = (sort,)
