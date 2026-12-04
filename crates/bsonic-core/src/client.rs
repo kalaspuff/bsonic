@@ -289,17 +289,36 @@ impl Client {
     /// interrupted, and the connections are closed. Waits for the backend up to
     /// [`SHUTDOWN_WAIT`]: the client is closed even when the backend has not stopped by then, and
     /// the backend goes on stopping in the background.
+    ///
+    /// A backend that has not stopped within the wait is reported as
+    /// [`EventKind::ClientCloseTimedOut`] (when that kind is enabled as the shutdown starts).
     pub async fn shutdown(&self) {
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
+            let events = &self.inner.events;
+            let report = events.is_enabled(EventKind::ClientCloseTimedOut);
             // The driver's monitors and pools report their own shutdown as failures (a heartbeat
             // that got no answer): those are not events of the deployment.
-            self.inner.events.set_enabled(&[]);
+            events.set_enabled(&[]);
             // In a task of its own, so that it is not cut short when the wait for it ends: the
             // driver ends its sessions (a command) before it stops its monitors and pools, and
             // the calls in progress with them.
             let backend = Arc::clone(&self.inner.backend);
             let stopping = tokio::spawn(async move { backend.shutdown().await });
-            let _ = tokio::time::timeout(SHUTDOWN_WAIT, stopping).await;
+            if tokio::time::timeout(SHUTDOWN_WAIT, stopping).await.is_err() && report {
+                events.record(
+                    Event::new(
+                        EventKind::ClientCloseTimedOut,
+                        format!(
+                            "the {} backend did not stop within {} s of close(); its tasks are left behind, with the \
+                             connections they hold, until they stop or the process exits",
+                            self.inner.backend.name(),
+                            SHUTDOWN_WAIT.as_secs()
+                        ),
+                    )
+                    .field("backend", self.inner.backend.name())
+                    .field("wait", SHUTDOWN_WAIT.as_secs_f64()),
+                );
+            }
         }
     }
 
@@ -1131,7 +1150,40 @@ mod tests {
     }
 
     fn client_of(backend: &Arc<SlowToStop>) -> Client {
-        Client::with_backend(&ClientConfig::default(), Arc::clone(backend) as _, Arc::new(EventBus::new(16)))
+        let events = Arc::new(EventBus::new(16));
+        events.set_enabled(EventKind::ALL);
+        Client::with_backend(&ClientConfig::default(), Arc::clone(backend) as _, events)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backend_that_does_not_stop_in_time_is_reported() {
+        let client = client_of(&Arc::new(SlowToStop::default()));
+        client.shutdown().await;
+        let events = client.events().drain(10);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(event.kind, EventKind::ClientCloseTimedOut);
+        assert_eq!(event.kind.default_level(), crate::events::Level::Warning);
+        assert!(event.message.contains("did not stop within 5 s of close()"), "{}", event.message);
+        assert_eq!(event.fields, [("backend", "slow-to-stop".to_owned()), ("wait", "5".to_owned())]);
+
+        // Closing again reports nothing.
+        client.shutdown().await;
+        assert!(client.events().drain(10).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backend_that_stops_in_time_or_an_unwanted_report_emits_nothing() {
+        let backend = Arc::new(SlowToStop { takes: Some(SHUTDOWN_WAIT / 2), ..SlowToStop::default() });
+        let client = client_of(&backend);
+        client.shutdown().await;
+        assert!(backend.stopped.load(Ordering::Acquire));
+        assert!(client.events().drain(10).is_empty());
+
+        let client = client_of(&Arc::new(SlowToStop::default()));
+        client.events().set_enabled(&[EventKind::OperationSlow]);
+        client.shutdown().await;
+        assert!(client.events().drain(10).is_empty(), "the kind was not enabled");
     }
 
     #[tokio::test(start_paused = true)]
