@@ -126,8 +126,8 @@ uv add 'bsonic[pydantic]'   # pydantic models
 uv add 'bsonic[otel]'       # OpenTelemetry
 ```
 
-Wheels for CPython 3.12 to 3.15, and the free-threaded 3.14t and 3.15t, on Linux (x86_64 and
-aarch64, glibc and musl), macOS and Windows. bsonic supports MongoDB 7.0 and later, and is tested
+Wheels for CPython 3.12 to 3.15, and the free-threaded 3.14t and 3.15t (beta), on Linux (x86_64
+and aarch64, glibc and musl), macOS and Windows. bsonic supports MongoDB 7.0 and later, and is tested
 on 7.0, 8.0 and 9.0: standalone servers, replica sets and sharded clusters.
 
 ## Documentation

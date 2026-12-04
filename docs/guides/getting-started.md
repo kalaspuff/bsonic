@@ -14,6 +14,12 @@ pip install bsonic        # or: uv add bsonic
 Wheels need no other package: no pymongo, no driver to install. Python 3.12 or newer, and
 MongoDB 7.0 and later: bsonic is tested on 7.0, 8.0 and 9.0.
 
+There are wheels for CPython 3.12 to 3.15 on Linux (glibc and musl, x86_64 and aarch64), macOS and
+Windows, and for the free-threaded 3.14t and 3.15t, on which bsonic runs without the GIL. Treat
+free-threaded Python as beta: the test suite passes on it, but it has seen less use. bsonic is
+alpha (0.x): minor versions may change the API, and the [changelog](../../CHANGELOG.md) says how.
+What this release does not do yet is listed in the [documentation's index](../index.md#what-010-does-not-do).
+
 ## Connect
 
 ```python
