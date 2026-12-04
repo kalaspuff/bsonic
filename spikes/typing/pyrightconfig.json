@@ -1,0 +1,5 @@
+{
+  "include": ["slotmodel.py", "cases.py"],
+  "pythonVersion": "3.12",
+  "reportUnnecessaryTypeIgnoreComment": "error"
+}

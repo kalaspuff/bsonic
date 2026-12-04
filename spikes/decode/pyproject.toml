@@ -1,0 +1,19 @@
+# A throwaway prototype, not part of bsonic: see docs/design/performance.md.
+[build-system]
+requires = ["maturin>=1.15,<2"]
+build-backend = "maturin"
+
+[project]
+name = "bsonic-spike-decode"
+version = "0.0.0"
+description = "Prototype: fetching, decoding and encoding MongoDB documents for bsonic, with numbers."
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+bench = ["pymongo>=4.16", "motor>=3.7", "pydantic>=2.12"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "spike_decode._native"
+features = ["pyo3/extension-module"]

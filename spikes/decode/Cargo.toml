@@ -1,0 +1,38 @@
+# A throwaway prototype: how bsonic should fetch, decode and encode documents fastest.
+# Its own Cargo workspace (the empty [workspace] table below), so that the repository's
+# workspace, lints and CI leave it alone. See docs/design/performance.md.
+[package]
+name = "bsonic-spike-decode"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license = "MIT"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+# Build against the stable ABI (one wheel for 3.12+), to measure what it costs:
+# `maturin develop --release --features abi3`. The default is a version-specific build.
+abi3 = ["pyo3/abi3-py312"]
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+libc = "0.2"
+mongodb = { version = "3.10", default-features = false, features = ["compat-3-3-0", "bson-3", "rustls-tls", "dns-resolver"] }
+parking_lot = "0.12"
+pyo3 = "0.30"
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[build-dependencies]
+pyo3-build-config = "0.30"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[workspace]

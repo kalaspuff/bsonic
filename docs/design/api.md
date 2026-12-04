@@ -36,7 +36,8 @@ write concern · 11 errors · 12 events and observability · 13 testing · 14 co
    clusters. Where a feature needs more than a standalone server, it says so before sending
    anything.
 8. **Features you do not use cost nothing.** Hooks, events, telemetry and validation of reads run
-   only when something asks for them.
+   only when something asks for them, such as `validate_reads=True` or a pydantic model's own
+   validators.
 
 What each topology supports, by MongoDB's rules:
 
@@ -113,11 +114,34 @@ Later sections use these models, and those they declare.
 
 ### 3.1 Fields
 
-A model is a class with `collection=`; its fields are annotated `Attr[T]`. `Attr` is a descriptor:
-the value on an instance, a typed path on the class, and validation on assignment. `Model` uses
-`typing.dataclass_transform` with field specifier functions, so type checkers know the
-constructor: which fields are required, and of what type. This is dynamoxy's design
-([dynamoxy ADR 0006][dynamoxy-adr-0006]) unchanged.
+A model is a class with `collection=`; its fields are annotated `Attr[T]`. To type checkers,
+`Attr[T]` is a descriptor: the value on an instance is a `T`, the class attribute is a typed path,
+and assignment takes a `T`. `Model` uses `typing.dataclass_transform` with field specifier
+functions, so type checkers know the constructor: which fields are required, and of what type.
+This is dynamoxy's API ([dynamoxy ADR 0006][dynamoxy-adr-0006]).
+
+At runtime, `Attr` is not a descriptor on the class, as it is in dynamoxy. A Python descriptor
+per field made each read ten times slower than a slot ([performance.md](performance.md)). So:
+
+- **Values live in `__slots__`.** The model's metaclass declares a slot for each field. Reading
+  `ada.age` runs no Python code and costs what it costs on any slots class. Instances have no
+  `__dict__`: assigning an attribute that is not a field raises `AttributeError`.
+- **Paths come from the metaclass.** Each concrete model gets a metaclass of its own, whose
+  properties answer `User.age` with the field's path. From Python 3.14 on, other class
+  attributes (`User.find`) are looked up as fast as on any class. 3.12 and 3.13 take about 9 ns
+  more per class attribute lookup, as for any class with a metaclass
+  ([performance.md](performance.md#typing-slots-behind-attrt)).
+- **Validation on assignment is the model's `__setattr__`.** Construction and assignment
+  validate. Decoding fills the slots directly and bypasses it ([section 15](#15-performance)).
+- **Abstract models** (`abstract=True`) declare fields without slots, and the first concrete
+  subclass makes them. So a model can combine several abstract bases. Two concrete models cannot
+  be combined, since CPython refuses a class whose bases both have slots.
+
+A prototype ([spikes/typing](../../spikes/typing/README.md)) checked this design with pyright,
+mypy and pyrefly:
+
+- `User.age` is `Attr[int]`, and `ada.age` is `int`;
+- `User(age="3")`, `User.age > "3"` and `ada.age = "3"` are refused.
 
 ```python
 from decimal import Decimal
@@ -353,14 +377,17 @@ These are dynamoxy's, unchanged:
   `before_delete`, `after_delete` and `after_load` (sync), as model methods or as client hooks
   (`client.hook("after_save", User)`).
 
-Reads do not validate by default. What a model reads was validated when it was written, and
-decoding checks every type exactly ([section 3.4](#34-types-and-how-they-are-stored)).
-Constraints and validators that refine a type (`ge=`, `validators=`, pydantic's `EmailStr` or
-`AfterValidator`) are skipped: the value is decoded as its type (`str`, `int`) and kept as
-stored. For collections that other writers produce, `validate_reads=True`, on native and pydantic
-models alike, runs them on every document read, one Python call per document. Pydantic models
-validate in strict mode: a stored `"3"` in an `int` field stays an error, as the decoder makes
-it, rather than becoming `3`. Every model also has `after_load` hooks.
+Reads of native models and of exact pydantic models ([section 3.14](#314-pydantic-models)) do
+not validate by default. What a model reads was validated when it was written, and decoding
+checks every type exactly ([section 3.4](#34-types-and-how-they-are-stored)). Constraints and
+validators that refine a type (`ge=`, `validators=`) are skipped: the value is decoded as its
+type (`str`, `int`) and kept as stored. Pydantic models that are not exact are always validated
+by pydantic, since only validation builds them as `model_validate()` would: their validators and
+`model_post_init()` run on every read. For collections that other writers produce,
+`validate_reads=True` validates the rest too: native models with one Python call per document,
+and exact pydantic models as the others are. Pydantic models validate in strict mode: a stored
+`"3"` in an `int` field stays an error, as the decoder makes it, rather than becoming `3`. Every
+model also has `after_load` hooks.
 
 ### 3.8 Undeclared keys and changing shapes
 
@@ -662,13 +689,20 @@ async def read_customer(customer_id: bsonic.ObjectId) -> Customer:  # malformed 
 - **Typed paths:** at runtime `Customer.name == "Ada"` builds a condition. Type checkers see
   pydantic's field types instead, so `bsonic.attr(Customer.name) == "Ada"` is typed, as in
   dynamoxy.
-- **Reads build instances without running pydantic's validation**
-  ([section 3.7](#37-validation-and-hooks)). Rust decodes every type exactly, then sets the
-  instance's `__dict__` and fields-set as `model_construct()` does ([section 15](#15-performance)).
-  Fields of types Rust does not know (`HttpUrl`, a custom type) are validated by pydantic one
-  value at a time, in strict mode. `model_construct()` calls `model_post_init()`, and so does
-  bsonic, once per document, for models that define it; private attributes get their defaults
-  either way.
+- **Reads build exact models without running pydantic's validation**
+  ([section 3.7](#37-validation-and-hooks)). A model is exact when building it as
+  `model_construct()` does gives what `model_validate()` would. That excludes:
+  - validators and `model_post_init()`;
+  - private attributes and `extra="allow"`;
+  - `Field` constraints and default factories;
+  - types that Rust does not decode (`EmailStr`, `HttpUrl`, a custom type).
+
+  For an exact model, Rust decodes every type exactly. Then it sets the instance's `__dict__`
+  (where pydantic keeps values) and the `__pydantic_fields_set__`, `__pydantic_extra__` and
+  `__pydantic_private__` slots, as `model_construct()` does ([section 15](#15-performance)).
+  Pydantic validates the other models, in strict mode, with one
+  `TypeAdapter(list[Model]).validate_python()` call per batch of Rust-decoded dicts. That path
+  runs their validators and `model_post_init()`.
 - **Partial reads:** `only()` and `exclude()` are refused on pydantic models, since a partial
   instance breaks `model_dump()` and FastAPI responses. `project(Model)` with a smaller model
   reads part of a document ([section 5.5](#55-partial-and-lazy-loading)).
@@ -973,7 +1007,8 @@ async for raw in User.find(client).raw():  # bsonic.RawDocument: bytes, decoded 
 - `only()` and `exclude()` return partial instances of the model. They always read the id, the
   version, the shard key and the type attribute, so `save()` still checks the version and
   targets one shard. A field that was not read raises `FieldNotLoadedError`, an
-  `AttributeError`. `save()` of a partial instance writes only the changes to fields it read,
+  `AttributeError`: its slot is empty, and the model's `__getattr__`, which runs only then,
+  names the field. `save()` of a partial instance writes only the changes to fields it read,
   which is safe because saves send a diff ([section 6.1](#61-create-put-save-and-delete)).
   `put()`, `create()` and `copy()` refuse a partial instance, since they would store defaults for
   what was not read. Pydantic models refuse `only()` and `exclude()`
@@ -1665,21 +1700,34 @@ Python. bsonic does that work once, in Rust, from the bytes the server sent.
    first, with one comparison of bytes, before a lookup in the plan's table. A value is converted
    straight from its bytes to the Python object (`datetime` through the C API, with a cached UTC
    `tzinfo`). Undeclared keys are skipped. Missing fields take the plan's default without a call.
-4. **Instances without constructors.** For a native model, Rust allocates the instance, builds
-   its `__dict__` with the field values and the persistence state, and installs it: no
-   `__init__`, no descriptor `__set__`, no validation. The values have the declared types by
-   construction. For a pydantic model, Rust sets `__dict__`, `__pydantic_fields_set__`,
-   `__pydantic_extra__` and `__pydantic_private__` as `model_construct()` does, without a Python
-   call per document. `validate_reads=True` adds one call to pydantic's validator (pydantic-core,
-   also Rust) per document.
+4. **Instances without constructors.** For a native model, Rust creates an empty instance and
+   fills its slots with the field values and the persistence state. It runs no `__init__`, no
+   `__setattr__` and no validation, since the values have the declared types by construction.
+   For an exact pydantic model ([section 3.14](#314-pydantic-models)), Rust sets `__dict__`,
+   `__pydantic_fields_set__`, `__pydantic_extra__` and `__pydantic_private__`, as
+   `model_construct()` does. Pydantic validates the other pydantic models with one
+   `TypeAdapter` call per batch (pydantic-core, also Rust), and `validate_reads=True` sends exact
+   models that way too.
+
+   Instance building sits behind one narrow interface in the binding: create an instance, set a
+   field, set a pydantic model's state, and read a field for encoding. Both crates keep
+   `forbid(unsafe_code)`, so for now these four functions are safe PyO3 calls (`object.__new__`,
+   `object.__setattr__`, `getattr`). In the spike, they decoded 2 to 4.4 times faster than
+   PyMongo plus Python. They took 21 to 61% longer than a contained `unsafe` module would, with
+   the class's `tp_alloc` and slot writes at offsets into new instances. Whether to allow that
+   module is the maintainer's decision. If it is allowed, it replaces those four functions and
+   nothing else ([performance.md](performance.md#unsafe-in-the-binding)).
 5. **The loop stays responsive.** A batch is converted on the event loop's thread, which holds
    the GIL anyway, in steps bounded by a time budget. Between steps, other tasks run, as in
-   dynamoxy's asyncio bridge ([dynamoxy ADR 0010][dynamoxy-adr-0010]), whose budget is set to
-   1 ms; bsonic's budget is set once the benchmark measures what a step costs. Outside sessions,
-   the next `getMore` is already in flight ([section 5.4](#54-pages-batches-and-prefetching)).
-6. **Writes in reverse.** An encode plan writes BSON straight from the instance's `__dict__`.
-   Validation already happened on assignment (native models) or in pydantic, and model
-   validators run once before the write. `save()` computes its diff in Rust
+   dynamoxy's asyncio bridge ([dynamoxy ADR 0010][dynamoxy-adr-0010]). bsonic's budget is about
+   5 ms rather than dynamoxy's 1 ms: garbage collections run between steps, and 1 ms steps made
+   building 26% slower
+   ([performance.md](performance.md#the-asyncio-bridge-and-where-conversion-runs)). Outside
+   sessions, the next `getMore` is already in flight
+   ([section 5.4](#54-pages-batches-and-prefetching)).
+6. **Writes in reverse.** An encode plan writes BSON straight from the instance's slots (a
+   pydantic model's `__dict__`). Validation already happened on assignment (native models) or in
+   pydantic, and model validators run once before the write. `save()` computes its diff in Rust
    ([section 6.1](#61-create-put-save-and-delete)).
 7. **What instances cost in memory:** each loaded instance keeps a copy of its document's raw
    bytes for `save()`'s diff and for its undeclared keys, about the size of the document. Reads
@@ -1693,14 +1741,17 @@ objects that Python needs anyway.
 **Partial and lazy reads** cut decoding where documents are larger than what a request needs:
 `only()`, `exclude()`, `project()` and `raw()` ([section 5.5](#55-partial-and-lazy-loading)).
 
+The spike behind these choices, with its numbers and how to reproduce them, is in
+[performance.md](performance.md).
+
 **Measuring.** `scripts/benchmark.py` will compare bsonic with PyMongo's async client
 (`AsyncMongoClient`) on the same server. It measures CPU per call and per document, for `get`
 of one document, `find` of 100 and of 10,000 documents of a 10-field model with an embedded
 document, `insert` of one, and a batch insert of 1,000. Each is measured as native models,
 pydantic models, PyMongo's dicts, and pydantic's `model_validate()` of those dicts. These are
 targets, not results: building instances should cost no more CPU than PyMongo spends building
-dicts of the same documents, and pydantic models read without `validate_reads` should cost a
-fraction of `model_validate()`. Performance claims in docs and pull requests come from this
+dicts of the same documents, and exact pydantic models read without `validate_reads` should
+cost a fraction of `model_validate()`. Performance claims in docs and pull requests come from this
 benchmark, with how it was run.
 
 ## 16. Left out on purpose
@@ -1727,16 +1778,19 @@ Each has a recommendation, which this document assumes until someone decides oth
 1. **Transport: the official MongoDB Rust driver, or bsonic's own implementation of the wire
    protocol?** The driver brings server discovery, authentication (SCRAM, X.509, OIDC, AWS),
    TLS, compression, retryable reads and writes, sessions and transactions, all large and
-   security-sensitive specifications. **Recommendation:** the driver, reading raw documents.
-   Revisit only if the benchmark shows that its cursor path costs more than decoding does.
+   security-sensitive specifications. **Decided:** the driver, reading raw batches. In the
+   spike, its raw batches of 100,000 documents took 43 ms. Fetching and building them into
+   models took 242 ms, against 1.12 s through PyMongo ([performance.md](performance.md)).
 2. **Static typing of nested paths.** Python's type system cannot turn `Address`'s attributes
    into paths, so `User.address.city` is `Path[Any]` for type checkers, and checked at runtime.
    The alternatives are a mypy plugin, which pyright and pyrefly would not run, or a verbose form
    such as `User.address / Address.city`. **Recommendation:** the runtime check, with typed
    top-level paths, and no plugin. Add the verbose form only if users ask for it.
-3. **Validation on reads.** **Recommendation:** off by default, since the documents were
-   validated when written and decoding is exact. Offer `validate_reads=True`, strict for pydantic
-   models, for collections that other services write.
+3. **Validation on reads.** **Recommendation:** off by default for native models and exact
+   pydantic models, since the documents were validated when written and decoding is exact.
+   Pydantic models that are not exact are validated on every read, since only validation builds
+   them right ([section 3.14](#314-pydantic-models)). Offer `validate_reads=True`, strict for
+   pydantic models, for collections that other services write.
 4. **`save()` of an unchanged instance sends nothing.** It skips the version check and leaves
    `updated_at` alone. **Recommendation:** keep it. A save that should prove the version is
    current uses `update(instance)` with no actions, which checks the version and returns the
@@ -1756,10 +1810,10 @@ Each has a recommendation, which this document assumes until someone decides oth
    `NotImplementedError` naming anything else. Grow it as the builder grows.
 9. **`all()` or `to_list()`.** PyMongo's async cursors have `to_list()`; dynamoxy has `all()`.
    **Recommendation:** `all()`, for dynamoxy users, without an alias.
-10. **Lazy fields in the first version.** `field(lazy=True)` needs a native descriptor, so it
-    cannot work for pydantic models, and it complicates the diff. **Recommendation:** leave it
-    out until the benchmark shows large, rarely read fields dominating reads that projections do
-    not fix.
+10. **Lazy fields in the first version.** `field(lazy=True)` would leave the field's slot empty
+    and decode it in the model's `__getattr__`, which runs only for empty slots. It cannot work
+    for pydantic models, and it complicates the diff. **Recommendation:** leave it out until the
+    benchmark shows large, rarely read fields dominating reads that projections do not fix.
 11. **Default read concern of transactions.** **Recommendation:** `"snapshot"`, as
     [section 7](#7-transactions-and-sessions) explains, rather than inheriting the client's
     (usually `"local"`).

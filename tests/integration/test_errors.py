@@ -79,11 +79,13 @@ async def test_server_time_limits_raise_operation_timeouts(
 async def test_the_client_timeout_interrupts_a_blocked_command(
     mongodb_uri: str, app_name: str, fail_points: FailPoints, database: bsonic.Database
 ) -> None:
-    async with bsonic.Client(mongodb_uri, app_name=app_name, timeout=0.2) as client:
+    # Set up without the timeout: a new client's first write (discovering the server, creating
+    # the collection) may take longer than it on a loaded machine.
+    await database["items"].insert_one({"_id": 1})
+    async with bsonic.Client(mongodb_uri, app_name=app_name, timeout=0.5) as client:
         collection = client[database.name]["items"]
-        await collection.insert_one({"_id": 1})
-        # Turning the fail point off waits for the blocked command: block it briefly.
-        async with fail_points.fail(["find"], blockConnection=True, blockTimeMS=600):
+        # Turning the fail point off waits for the blocked command: block it no longer than needed.
+        async with fail_points.fail(["find"], blockConnection=True, blockTimeMS=1500):
             with pytest.raises(bsonic.OperationTimeoutError, match="client's timeout"):
                 await collection.find_one({"_id": 1})
         assert await collection.find_one({"_id": 1}) == {"_id": 1}
