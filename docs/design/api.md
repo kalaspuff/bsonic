@@ -36,7 +36,8 @@ write concern · 11 errors · 12 events and observability · 13 testing · 14 co
    clusters. Where a feature needs more than a standalone server, it says so before sending
    anything.
 8. **Features you do not use cost nothing.** Hooks, events, telemetry and validation of reads run
-   only when something asks for them.
+   only when something asks for them, such as `validate_reads=True` or a pydantic model's own
+   validators.
 
 What each topology supports, by MongoDB's rules:
 
@@ -126,8 +127,10 @@ per field made each read ten times slower than a slot ([performance.md](performa
   `ada.age` runs no Python code and costs what it costs on any slots class. Instances have no
   `__dict__`: assigning an attribute that is not a field raises `AttributeError`.
 - **Paths come from the metaclass.** Each concrete model gets a metaclass of its own, whose
-  properties answer `User.age` with the field's path. Other class attributes (`User.find`) are
-  looked up as on any class.
+  properties answer `User.age` with the field's path. From Python 3.14 on, other class
+  attributes (`User.find`) are looked up as fast as on any class. 3.12 and 3.13 take about 9 ns
+  more per class attribute lookup, as for any class with a metaclass
+  ([performance.md](performance.md#typing-slots-behind-attrt)).
 - **Validation on assignment is the model's `__setattr__`.** Construction and assignment
   validate. Decoding fills the slots directly and bypasses it ([section 15](#15-performance)).
 - **Abstract models** (`abstract=True`) declare fields without slots, and the first concrete
@@ -374,16 +377,17 @@ These are dynamoxy's, unchanged:
   `before_delete`, `after_delete` and `after_load` (sync), as model methods or as client hooks
   (`client.hook("after_save", User)`).
 
-Reads do not validate by default. What a model reads was validated when it was written, and
-decoding checks every type exactly ([section 3.4](#34-types-and-how-they-are-stored)).
-Constraints and validators that refine a type (`ge=`, `validators=`) are skipped: the value is
-decoded as its type (`str`, `int`) and kept as stored. Pydantic models skip validation only when
-building them without it gives what validation would. Pydantic validates the others
-([section 3.14](#314-pydantic-models)). For collections that other writers produce,
-`validate_reads=True`, on native and pydantic models alike, runs them on every document read,
-one Python call per document. Pydantic models
-validate in strict mode: a stored `"3"` in an `int` field stays an error, as the decoder makes
-it, rather than becoming `3`. Every model also has `after_load` hooks.
+Reads of native models and of exact pydantic models ([section 3.14](#314-pydantic-models)) do
+not validate by default. What a model reads was validated when it was written, and decoding
+checks every type exactly ([section 3.4](#34-types-and-how-they-are-stored)). Constraints and
+validators that refine a type (`ge=`, `validators=`) are skipped: the value is decoded as its
+type (`str`, `int`) and kept as stored. Pydantic models that are not exact are always validated
+by pydantic, since only validation builds them as `model_validate()` would: their validators and
+`model_post_init()` run on every read. For collections that other writers produce,
+`validate_reads=True` validates the rest too: native models with one Python call per document,
+and exact pydantic models as the others are. Pydantic models validate in strict mode: a stored
+`"3"` in an `int` field stays an error, as the decoder makes it, rather than becoming `3`. Every
+model also has `after_load` hooks.
 
 ### 3.8 Undeclared keys and changing shapes
 
@@ -1702,8 +1706,8 @@ Python. bsonic does that work once, in Rust, from the bytes the server sent.
    For an exact pydantic model ([section 3.14](#314-pydantic-models)), Rust sets `__dict__`,
    `__pydantic_fields_set__`, `__pydantic_extra__` and `__pydantic_private__`, as
    `model_construct()` does. Pydantic validates the other pydantic models with one
-   `TypeAdapter` call per batch. `validate_reads=True` adds one call to pydantic's validator
-   (pydantic-core, also Rust) per document.
+   `TypeAdapter` call per batch (pydantic-core, also Rust), and `validate_reads=True` sends exact
+   models that way too.
 
    Instance building sits behind one narrow interface in the binding: create an instance, set a
    field, set a pydantic model's state, and read a field for encoding. Both crates keep
@@ -1746,8 +1750,8 @@ of one document, `find` of 100 and of 10,000 documents of a 10-field model with 
 document, `insert` of one, and a batch insert of 1,000. Each is measured as native models,
 pydantic models, PyMongo's dicts, and pydantic's `model_validate()` of those dicts. These are
 targets, not results: building instances should cost no more CPU than PyMongo spends building
-dicts of the same documents, and pydantic models read without `validate_reads` should cost a
-fraction of `model_validate()`. Performance claims in docs and pull requests come from this
+dicts of the same documents, and exact pydantic models read without `validate_reads` should
+cost a fraction of `model_validate()`. Performance claims in docs and pull requests come from this
 benchmark, with how it was run.
 
 ## 16. Left out on purpose
@@ -1782,9 +1786,11 @@ Each has a recommendation, which this document assumes until someone decides oth
    The alternatives are a mypy plugin, which pyright and pyrefly would not run, or a verbose form
    such as `User.address / Address.city`. **Recommendation:** the runtime check, with typed
    top-level paths, and no plugin. Add the verbose form only if users ask for it.
-3. **Validation on reads.** **Recommendation:** off by default, since the documents were
-   validated when written and decoding is exact. Offer `validate_reads=True`, strict for pydantic
-   models, for collections that other services write.
+3. **Validation on reads.** **Recommendation:** off by default for native models and exact
+   pydantic models, since the documents were validated when written and decoding is exact.
+   Pydantic models that are not exact are validated on every read, since only validation builds
+   them right ([section 3.14](#314-pydantic-models)). Offer `validate_reads=True`, strict for
+   pydantic models, for collections that other services write.
 4. **`save()` of an unchanged instance sends nothing.** It skips the version check and leaves
    `updated_at` alone. **Recommendation:** keep it. A save that should prove the version is
    current uses `update(instance)` with no actions, which checks the version and returns the

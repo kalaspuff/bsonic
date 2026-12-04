@@ -392,7 +392,6 @@ At runtime (CPython 3.15, ns per operation, without the loop's own cost):
 | --- | ---: | ---: |
 | read a field (`ada.age`) | 2.7 | 2.7 |
 | look up a method on an instance (`ada.greeting`) | 18.1 | 22.8 |
-| look up an attribute on the class (`User.greeting`) | 2.6 | 2.9 |
 | the path (`User.age`) | | 94 |
 
 * **Field reads cost the same as in a slots dataclass.**
@@ -401,8 +400,20 @@ At runtime (CPython 3.15, ns per operation, without the loop's own cost):
 * **A metaclass `__getattribute__` was tried first.** It made every class attribute lookup cost
   171 ns, `User.find` included, and the per-class metaclass removed that cost.
 
-The prototype ran on CPython 3.13 and 3.15, with annotations evaluated eagerly (`from __future__
-import annotations`, and 3.13) and deferred (3.14 and later).
+Other class attribute lookups (`User.greeting`, `User.find`) cost what they cost on any class from
+Python 3.14 on, but about 9 ns more on 3.12 and 3.13. Those versions don't specialize an attribute
+load on a class whose metaclass is not `type`: `dis` shows a generic `LOAD_ATTR` where a plain
+class gets `LOAD_ATTR_CLASS`. 3.14 added `LOAD_ATTR_CLASS_WITH_METACLASS_CHECK`. Any metaclass
+costs this, a bare `class M(type): pass` too, so it is not the price of one per model. One run on
+each version, in ns per lookup:
+
+| `User.greeting` | 3.12 | 3.13 | 3.14 | 3.15 |
+| --- | ---: | ---: | ---: | ---: |
+| slots dataclass | 3.9 | 2.8 | 4.4 | 2.3 |
+| prototype model | 12.4 | 12.1 | 4.5 | 2.5 |
+
+The prototype ran on CPython 3.12 to 3.15, with annotations evaluated eagerly (`from __future__
+import annotations`, and 3.12 and 3.13) and deferred (3.14 and later).
 
 ### `unsafe` in the binding
 

@@ -9,7 +9,8 @@ What runs: ``ModelMeta`` turns the fields into ``__slots__``, whose C member des
 write the values without running Python. Each concrete model gets a metaclass of its own, whose
 properties answer ``User.age`` with the field's path: a metaclass's data descriptors come before
 the class's own attributes in class attribute lookups, and instance attribute lookups never see
-them. Other class attribute lookups (``User.find``) stay as fast as on any class. The model's
+them. Other class attribute lookups (``User.find``) stay as fast as on any class from Python 3.14
+on, which specializes them on classes with a metaclass (3.12 and 3.13 don't). The model's
 ``__setattr__`` validates assignments. No ``Attr`` sits on instances or in class dictionaries.
 
 Abstract models (``abstract=True``) declare fields without slots or a metaclass of their own, and
