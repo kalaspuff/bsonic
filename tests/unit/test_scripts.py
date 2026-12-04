@@ -496,3 +496,25 @@ def test_best_effort_spares_a_platform_named_by_its_second_tag(
     status, output = _check_release(directory, *arguments, capsys=capsys)
     assert status == 1
     assert f"✗ {aarch64}: no wheel for Python 3.13t" in output
+
+
+def test_the_guides_check_builds_a_program_of_each_page() -> None:
+    guides = load("check_guides")
+    readme = guides.ROOT / "README.md"
+    programs = guides.collect(readme)
+    assert [program.script for program in programs] == [False, True]  # the pydantic block; the first example
+    page = guides.Program(
+        readme,
+        [
+            guides.Part("import bsonic\n\n\nclass Note(bsonic.Model):\n    title: str\n\n\nnote = await f()", 10),
+            guides.Part("def helper() -> int:\n    return 1\n\n\nprint(note, helper())", 20),
+        ],
+    )
+    source = guides.source(page)
+    compile(source, "page.py", "exec")
+    top, body = source.split("async def _guide(client: bsonic.Client) -> None:")
+    assert "class Note(bsonic.Model):" in top
+    assert "# README.md:13" in top  # where each statement is on the page
+    # Statements and functions run in the async function, where `await` works.
+    assert "    note = await f()" in body
+    assert "    def helper() -> int:" in body
