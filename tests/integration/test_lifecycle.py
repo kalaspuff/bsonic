@@ -139,15 +139,23 @@ def test_a_forked_child_creates_its_own_client(mongodb_uri: str) -> None:
 
 
 def test_one_client_serves_several_event_loops_and_threads(mongodb_uri: str) -> None:
+    """Threads with an event loop each share a client that none of them connected yet: they
+    connect at the same moment (in parallel on free-threaded Python) and get one native client."""
     client = bsonic.Client(mongodb_uri)
-    results: dict[int, int] = {}
+    connected: list[bsonic.Event] = []
+    client.on("client.connected", connected.append)
+    database = f"bsonic_loops_{bsonic.ObjectId()}"
+    start = threading.Barrier(4)
+    results: dict[int, list[dict[str, object]]] = {}
 
-    async def work(number: int) -> int:
-        collection = client["bsonic_loops"][f"items_{number}"]
-        await collection.insert_many([{"n": n} for n in range(50)])
-        found = len(await collection.find({}, batch_size=7).to_list())
-        await collection.drop()
-        return found
+    async def work(number: int) -> list[dict[str, object]]:
+        collection = client[database][f"items_{number}"]
+        start.wait(timeout=30)
+        documents = [{"_id": n, "thread": number, "tags": [f"t{n % 3}"] * 3, "at": {"n": float(n)}} for n in range(200)]
+        await collection.insert_many(documents)
+        for _ in range(5):
+            assert await collection.find({}, sort={"_id": 1}, batch_size=7).to_list() == documents
+        return await collection.find({"_id": {"$lt": 3}}, sort={"_id": 1}).to_list()
 
     def run(number: int) -> None:
         results[number] = asyncio.run(work(number))
@@ -157,8 +165,16 @@ def test_one_client_serves_several_event_loops_and_threads(mongodb_uri: str) -> 
         thread.start()
     for thread in threads:
         thread.join(timeout=60)
-    assert results == dict.fromkeys(range(4), 50)
-    asyncio.run(client.close())
+
+    async def drop() -> None:
+        await client.drop_database(database)
+        await client.close()
+
+    asyncio.run(drop())
+    assert sorted(results) == [0, 1, 2, 3]
+    for number, found in results.items():
+        assert [document["thread"] for document in found] == [number] * 3
+    assert len(connected) == 1
 
 
 async def test_server_events_reach_hooks(mongodb_uri: str) -> None:

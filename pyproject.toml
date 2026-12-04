@@ -24,6 +24,8 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
+    "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
     "Topic :: Database",
     "Topic :: Software Development :: Libraries",
@@ -166,11 +168,9 @@ asyncio_default_fixture_loop_scope = "function"
 asyncio_default_test_loop_scope = "function"
 timeout = 180
 addopts = ["-ra", "--strict-markers", "--strict-config"]
-filterwarnings = [
-    "error",
-    # Free-threaded interpreters turn the GIL on when they import bsonic._core.
-    "ignore:The global interpreter lock \\(GIL\\) has been enabled to load module 'bsonic._core':RuntimeWarning",
-]
+# Errors include the warning of a free-threaded interpreter that turns the GIL on to import a
+# module that needs it: the suite runs without the GIL on 3.14t and 3.15t.
+filterwarnings = ["error"]
 
 [tool.coverage.run]
 source = ["bsonic"]

@@ -26,6 +26,10 @@ env:
   # Build tools, pinned to the versions the dev container uses (update together).
   MATURIN_VERSION: "1.15.0"
   ZIG_VERSION: "0.17.0"
+  # One wheel per interpreter and platform: version-specific, free-threaded ones included
+  # (docs/adr/0006-version-specific-wheels.md). The same list as ci.yml's
+  # (scripts/check_consistency.py).
+  PYTHONS: "3.12 3.13 3.14 3.15 3.14t 3.15t"
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
@@ -65,29 +69,47 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: astral-sh/setup-uv@v10.3.3
-      - run: uvx --from "maturin==$MATURIN_VERSION" --with "ziglang==$ZIG_VERSION" maturin build --locked --profile dist --zig --target ${{ matrix.target }} --compatibility ${{ matrix.compatibility }} --out dist
+      - name: Build a wheel for each interpreter
+        # Interpreters that are not installed (all of them, for other targets) come from
+        # maturin's bundled sysconfig: zig links without them.
+        run: |
+          interpreters=()
+          for python in $PYTHONS; do interpreters+=("python$python"); done
+          uvx --from "maturin==$MATURIN_VERSION" --with "ziglang==$ZIG_VERSION" maturin build --locked --profile dist --zig --target ${{ matrix.target }} --compatibility ${{ matrix.compatibility }} --out dist -i "${interpreters[@]}"
       - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.target }}
           path: dist/*.whl
 
+  # macOS and Windows wheels are built natively, with the interpreters installed by uv (Windows
+  # links against each interpreter's import library). CI's release-wheels job runs these commands
+  # for two interpreters on every pull request.
   macos:
     name: Wheel ${{ matrix.target }}
     needs: verify
-    runs-on: macos-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-latest }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - uses: astral-sh/setup-uv@v10.3.3
-      - run: uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --target ${{ matrix.target }} --out dist
+      - name: Build a wheel for each interpreter
+        run: |
+          read -ra pythons <<< "$PYTHONS"
+          uv python install "${pythons[@]}"
+          interpreters=()
+          for python in "${pythons[@]}"; do
+            case $python in *t) request=$python ;; *) request=$python+gil ;; esac
+            interpreters+=("$(uv python find --no-project "$request")")
+          done
+          uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --target ${{ matrix.target }} --out dist -i "${interpreters[@]}"
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
       - uses: actions/upload-artifact@v7
@@ -106,15 +128,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v10.3.3
       # bash, not the Windows default (PowerShell), so that $MATURIN_VERSION reads the env var.
-      - shell: bash
-        run: uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist
+      - name: Build a wheel for each interpreter
+        shell: bash
+        run: |
+          read -ra pythons <<< "$PYTHONS"
+          uv python install "${pythons[@]}"
+          interpreters=()
+          for python in "${pythons[@]}"; do
+            case $python in *t) request=$python ;; *) request=$python+gil ;; esac
+            interpreters+=("$(uv python find --no-project "$request")")
+          done
+          uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist -i "${interpreters[@]}"
       - uses: actions/upload-artifact@v7
         with:
           name: wheel-x86_64-pc-windows-msvc
           path: dist/*.whl
 
-  # Windows on Arm is best effort: when this job fails the release goes ahead without that wheel
-  # (users on that platform build from the sdist). It builds and smoke-tests natively.
+  # Windows on Arm is best effort: when this job fails the release goes ahead without its wheels
+  # (users on that platform build from the sdist), and it builds for the interpreters uv can
+  # install there. It builds and smoke-tests natively.
   windows-arm:
     name: Wheel aarch64-pc-windows-msvc (best effort)
     needs: verify
@@ -127,14 +159,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v10.3.3
       # bash, not the Windows default (PowerShell), so that $MATURIN_VERSION reads the env var.
-      - shell: bash
-        run: uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist
+      - name: Build a wheel for each interpreter uv can install
+        shell: bash
+        run: |
+          interpreters=()
+          for python in $PYTHONS; do
+            uv python install "$python" || { echo "::warning::no Python $python for Windows on Arm"; continue; }
+            case $python in *t) request=$python ;; *) request=$python+gil ;; esac
+            interpreters+=("$(uv python find --no-project "$request")")
+          done
+          uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist -i "${interpreters[@]}"
       - name: Smoke test
         shell: bash
         run: |
           for python in 3.12 3.15; do
             uv venv --python "$python" "smoke-$python"
-            uv pip install --python "smoke-$python" dist/*.whl
+            uv pip install --python "smoke-$python" --no-index --find-links dist bsonic
             "smoke-$python/Scripts/python.exe" -I scripts/smoke_test.py
           done
       - uses: actions/upload-artifact@v7
@@ -170,7 +210,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.15"]
+        python: ["3.12", "3.15", "3.15t"]
         platform:
           - { runner: ubuntu-latest, wheel: x86_64-unknown-linux-gnu }
           - { runner: ubuntu-24.04-arm, wheel: aarch64-unknown-linux-gnu }
@@ -191,7 +231,7 @@ jobs:
         shell: bash
         run: |
           uv venv --python ${{ matrix.python }} smoke
-          uv pip install --python smoke dist/*.whl
+          uv pip install --python smoke --no-index --find-links dist bsonic
           if [ -x smoke/bin/python ]; then py=smoke/bin/python; else py=smoke/Scripts/python.exe; fi
           $py -I scripts/smoke_test.py
 
@@ -219,7 +259,7 @@ jobs:
           path: dist
       - run: >-
           docker run --rm -v "$PWD:/work:ro" -w /work python:${{ matrix.python }}-alpine
-          sh -c 'pip install --quiet --root-user-action=ignore dist/*.whl && python -I scripts/smoke_test.py'
+          sh -c 'pip install --quiet --root-user-action=ignore --no-index --find-links dist bsonic && python -I scripts/smoke_test.py'
 
   github-release:
     name: GitHub release

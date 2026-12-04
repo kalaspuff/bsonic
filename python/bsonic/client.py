@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
@@ -186,6 +187,9 @@ class Client:
         self.events.on_change(self._update_event_filter)
         self._core_client: CoreClient | None = None
         self._connect_lock = LoopLocal(asyncio.Lock)
+        # Event loops of several threads may use the client at once (on free-threaded Python, in
+        # parallel): this lock orders what they change together, and is never held across an await.
+        self._lock = threading.Lock()
         self._pump_task: asyncio.Task[None] | None = None
         self._entered = 0
         self._closed = False
@@ -218,16 +222,26 @@ class Client:
             if self._core_client is None:
                 # The kinds hooks and logging want are recorded from the start: the first events
                 # of server monitoring come before connect() returns.
-                core = await CoreClient.connect(self._config, [kind.value for kind in self.events.wanted()])
-                self._core_client = core
-                self._update_event_filter()
-                self.events.emit(
-                    EventKind.CLIENT_CONNECTED,
-                    "client created",
-                    {"backend": core.backend, "uri": _core.redact_uri(self._config["uri"])},
-                )
-        assert self._core_client is not None
-        return self._core_client
+                created = await CoreClient.connect(self._config, [kind.value for kind in self.events.wanted()])
+                # The loop of another thread may have connected meanwhile (each loop has its own
+                # connect lock): the first native client stored is the client's, and the others close.
+                with self._lock:
+                    stored = self._core_client is None and not self._closed
+                    if stored:
+                        self._core_client = created
+                if not stored:
+                    await created.close()
+                else:
+                    self._update_event_filter()
+                    self.events.emit(
+                        EventKind.CLIENT_CONNECTED,
+                        "client created",
+                        {"backend": created.backend, "uri": _core.redact_uri(self._config["uri"])},
+                    )
+        core = self._core_client
+        if core is None:  # closed by another thread while connecting
+            raise _core.ShutdownError("this bsonic client is closed; create a new Client")
+        return core
 
     async def _run[T](self, call: Awaitable[T]) -> T:
         """Awaits a native call, then delivers the events it caused (before the call returns)."""
@@ -239,12 +253,17 @@ class Client:
                 self._dispatch_buffered(core)
 
     def _update_event_filter(self) -> None:
-        if self._core_client is not None:
-            self._core_client.enable_events([kind.value for kind in self.events.wanted()])
+        # Under the lock: hooks subscribed from two threads at once must not leave the kinds of
+        # the first one (computed before the second hook) as the last word.
+        with self._lock:
+            core = self._core_client
+            if core is not None:
+                core.enable_events([kind.value for kind in self.events.wanted()])
 
     async def __aenter__(self) -> Self:
         core = await self._core()
-        self._entered += 1
+        with self._lock:
+            self._entered += 1
         if self._pump_task is None:
             self._pump_task = asyncio.get_running_loop().create_task(self._pump(core), name="bsonic-events")
         return self
@@ -252,8 +271,10 @@ class Client:
     async def __aexit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
     ) -> None:
-        self._entered -= 1
-        if self._entered <= 0:
+        with self._lock:
+            self._entered -= 1
+            last = self._entered <= 0
+        if last:
             await self.close()
 
     async def close(self) -> None:
@@ -277,7 +298,8 @@ class Client:
                 await asyncio.wait(pending)
         finally:
             self._closing = False
-        self._closed = True
+        with self._lock:  # see _core(): a client stored after this is closed by its creator
+            self._closed = True
         task, self._pump_task = self._pump_task, None
         if task is not None:
             task.cancel()

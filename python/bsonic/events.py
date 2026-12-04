@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import logging
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -177,6 +178,9 @@ class EventDispatcher:
         self._routes: dict[EventKind, _Route] = {}
         self._routes_logging: LoggingConfig | None = None
         self._routes_levels: dict[str, str] = {}
+        # Routes are built and cleared under this lock, so that a route built from the hooks of
+        # before a subscription on another thread is never cached after it.
+        self._routes_lock = threading.Lock()
 
     def on_change(self, callback: Callable[[], None]) -> None:
         """Calls ``callback`` whenever the set of wanted kinds may have changed."""
@@ -207,24 +211,30 @@ class EventDispatcher:
         return unsubscribe
 
     def _changed(self) -> None:
-        self._routes.clear()
+        with self._routes_lock:
+            self._routes.clear()
         if self._on_change is not None:
             self._on_change()
 
     def _route(self, kind: EventKind) -> _Route:
         config = self.logging
         # The configuration is frozen, but its `levels` mapping could still be changed in place.
-        if self._routes_logging is not config or self._routes_levels != config.levels:
-            self._routes.clear()
-            self._routes_logging = config
-            self._routes_levels = dict(config.levels)
-        route = self._routes.get(kind)
-        if route is None:
-            hooks = tuple(hook for pattern, hook in self._hooks if fnmatch.fnmatchcase(kind.value, pattern))
-            level = self.logging.level_for(kind, self.level(kind))
-            logger = None if level is None else logging.getLogger(f"bsonic.{kind.value.split('.', 1)[0]}")
-            route = self._routes[kind] = _Route(hooks, logger, _LEVELS[level] if level is not None else 0)
-        return route
+        if self._routes_logging is config and self._routes_levels == config.levels:
+            route = self._routes.get(kind)
+            if route is not None:
+                return route
+        with self._routes_lock:
+            if self._routes_logging is not config or self._routes_levels != config.levels:
+                self._routes.clear()
+                self._routes_logging = config
+                self._routes_levels = dict(config.levels)
+            route = self._routes.get(kind)
+            if route is None:
+                hooks = tuple(hook for pattern, hook in self._hooks if fnmatch.fnmatchcase(kind.value, pattern))
+                level = config.level_for(kind, self.level(kind))
+                logger = None if level is None else logging.getLogger(f"bsonic.{kind.value.split('.', 1)[0]}")
+                route = self._routes[kind] = _Route(hooks, logger, _LEVELS[level] if level is not None else 0)
+            return route
 
     def level(self, kind: EventKind) -> str:
         """The default level of ``kind``."""

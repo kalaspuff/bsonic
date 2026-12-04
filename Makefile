@@ -44,17 +44,20 @@ docs-check:  ## Code/docs consistency checks
 	uv run python scripts/check_consistency.py
 
 WHEEL_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+# One wheel per interpreter (docs/adr/0006-version-specific-wheels.md): the list in ci.yml and release.yml.
+PYTHONS ?= 3.12 3.13 3.14 3.15 3.14t 3.15t
 
-wheels:  ## Release wheels (dist profile) for x86_64/aarch64 × glibc/musl, built like release.yml (needs zig)
+wheels:  ## Release wheels (dist profile) for x86_64/aarch64 × glibc/musl × PYTHONS, built like release.yml (needs zig)
 	@for target in $(WHEEL_TARGETS); do \
 		case $$target in *-musl) compat=musllinux_1_2 ;; *) compat=manylinux2014 ;; esac; \
 		echo "==> $$target ($$compat)"; \
-		maturin build --locked --profile dist --zig --target $$target --compatibility $$compat --out target/wheels || exit 1; \
+		maturin build --locked --profile dist --zig --target $$target --compatibility $$compat --out target/wheels \
+			-i $(addprefix python,$(PYTHONS)) || exit 1; \
 	done
 
 sdist:  ## Source distribution
 	maturin sdist --out target/wheels
 
-clean:  ## Remove build artifacts
+clean:  ## Remove build artifacts (the native modules that editable installs put in python/bsonic too)
 	cargo clean
-	rm -rf target/wheels .pytest_cache .ruff_cache
+	rm -rf target/wheels .pytest_cache .ruff_cache python/bsonic/_core.*.so python/bsonic/_core.*.pyd

@@ -265,6 +265,44 @@ def versions_agree() -> Iterator[str]:
         yield f"CHANGELOG.md has no section for the current version {version}"
 
 
+def listed_pythons(path: str, pattern: str) -> list[str] | None:
+    """The interpreters a ``PYTHONS`` list names (``None`` without one)."""
+    match = re.search(pattern, read(path), re.MULTILINE)
+    return match.group(1).split() if match else None
+
+
+@check
+def wheel_interpreters_agree() -> Iterator[str]:
+    """One wheel per interpreter (ADR 0006): the same list everywhere, tested and classified."""
+    lists = {
+        ".github/workflows/release.yml": listed_pythons(".github/workflows/release.yml", r'^  PYTHONS: "([^"]+)"$'),
+        ".github/workflows/ci.yml": listed_pythons(".github/workflows/ci.yml", r'^  PYTHONS: "([^"]+)"$'),
+        "Makefile": listed_pythons("Makefile", r"^PYTHONS \?= (.+)$"),
+    }
+    pythons = lists[".github/workflows/release.yml"] or []
+    for path, found in lists.items():
+        if found is None:
+            yield f"{path} has no PYTHONS list (the interpreters wheels are built for)"
+        elif found != pythons:
+            yield f"{path} builds wheels for {' '.join(found)}, release.yml for {' '.join(pythons)}"
+    tested = re.search(r"^ +python: \[([^\]]+)\]$", read(".github/workflows/ci.yml"), re.MULTILINE)
+    tested_pythons = re.findall(r'"([^"]+)"', tested.group(1)) if tested else []
+    for python in pythons:
+        if python not in tested_pythons:
+            yield f".github/workflows/ci.yml: the python job does not test {python}, which has wheels"
+    project = tomllib.loads(read("pyproject.toml"))["project"]
+    classifiers = project["classifiers"]
+    gil_pythons = [python for python in pythons if not python.endswith("t")]
+    for python in gil_pythons:
+        if f"Programming Language :: Python :: {python}" not in classifiers:
+            yield f"pyproject.toml lacks the classifier 'Programming Language :: Python :: {python}'"
+    free_threading = any(classifier.startswith("Programming Language :: Python :: Free Threading") for classifier in classifiers)
+    if free_threading != any(python.endswith("t") for python in pythons):
+        yield "pyproject.toml: a Free Threading classifier goes with free-threaded wheels (3.14t, ...), and only with them"
+    if gil_pythons and project["requires-python"] != f">={gil_pythons[0]}":
+        yield f"pyproject.toml: requires-python must be '>={gil_pythons[0]}', the oldest interpreter with wheels"
+
+
 @check
 def skills_have_frontmatter() -> Iterator[str]:
     for path in sorted((ROOT / ".claude" / "skills").glob("*/SKILL.md")):
