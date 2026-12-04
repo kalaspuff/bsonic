@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, override
 
 from bsonic import _core
 from bsonic._utils import count, seconds
-from bsonic.errors import BsonicError, DocumentNotFoundError
+from bsonic.errors import BsonicError, DocumentDecodeError, DocumentNotFoundError
 from bsonic.expressions import (
     _ABSOLUTE,
     _ARRAYS,
@@ -45,7 +45,6 @@ if TYPE_CHECKING:
 
     from bsonic._core import RawBatch
     from bsonic.cursor import RawBatchCursor
-    from bsonic.errors import DocumentDecodeError
     from bsonic.models import _Persistence
     from bsonic.repository import Repository
 
@@ -344,7 +343,12 @@ class Query[M: _Persistence]:
         return QueryCursor(self)
 
     async def first(self) -> M | None:
-        """The first instance in the query's order, or ``None``."""
+        """The first instance in the query's order, or ``None``: the first that :meth:`all` would return.
+
+        A document that does not fit the model is handled by :meth:`on_decode_error`, as
+        :meth:`all` handles it: ``"skip"`` (or a function that returns ``None``) goes on to the
+        next document.
+        """
         repository = self._repository
         data = await repository.collection._find_one_raw(
             self._filter(),
@@ -356,21 +360,51 @@ class Query[M: _Persistence]:
         )
         if data is None:
             return None
-        return repository._load(data)
+        try:
+            return repository._load(data)
+        except DocumentDecodeError:
+            if self._policy() == "raise":
+                raise
+        # The first document does not fit: read on, as all() would, with the policy deciding.
+        async with self._replace(_prefetch=0).cursor() as cursor:
+            async for instance in cursor:
+                return instance
+        return None
 
     async def one(self) -> M:
-        """The only instance the query finds.
+        """The only instance the query finds (documents that :meth:`on_decode_error` leaves out do not count).
 
         Raises:
             DocumentNotFoundError: None matches.
             ValueError: Several match.
         """
-        found = await self._replace(_limit=2, _prefetch=0).all()
-        model = self._repository.model_class
+        repository = self._repository
+        model = repository.model_class
+        with repository.client._model_span(model, "find"):
+            documents: list[bytes] = []
+            async with self._raw_cursor(limit=2, batch_size=2) as raw:
+                async for batch in raw:
+                    documents.extend(batch.documents())
+            try:
+                found = repository._load_batch(_core.RawBatch.from_documents(documents), "raise") if documents else []
+            except DocumentDecodeError:
+                if self._policy() == "raise":
+                    raise
+                # One does not fit: read again without the limit, as all() would, the policy
+                # deciding on each document once, until it kept two.
+                found = []
+                async with self._replace(_limit=None, _prefetch=0).cursor() as cursor:
+                    async for instance in cursor:
+                        found.append(instance)
+                        if len(found) > 1:
+                            break
         if not found:
             raise DocumentNotFoundError(f"no {model.__name__} matches the query", model=model)
         if len(found) > 1:
-            raise ValueError(f"several {model.__name__} documents match the query, which one() expects one of")
+            raise ValueError(
+                f"one() expects a single {model.__name__} document, and several match the query: narrow the query, "
+                "or use first()"
+            )
         return found[0]
 
     async def all(self) -> list[M]:

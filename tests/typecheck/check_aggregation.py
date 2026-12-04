@@ -32,7 +32,7 @@ class Order(bsonic.Model, collection="orders"):
 
 
 class CityStats(bsonic.Document):
-    city: Attr[str] = field(stored_name="_id")
+    city: Attr[str | None] = field(stored_name="_id")
     users: Attr[int]
 
 

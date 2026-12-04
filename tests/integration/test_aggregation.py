@@ -81,8 +81,13 @@ class Shop(Place, entity="shop"):
     pass
 
 
+class Named(bsonic.Document):
+    name: Attr[str] = field(stored_name="_id")
+    users: Attr[int]
+
+
 class CityStats(bsonic.Document):
-    city: Attr[str] = field(stored_name="_id")
+    city: Attr[str | None] = field(stored_name="_id")
     users: Attr[int]
     average_age: Attr[float | None] = field(default=None)
     total_score: Attr[float] = field(default=0.0)
@@ -202,7 +207,7 @@ async def test_first_one_and_all(models: bsonic.Client) -> None:
     assert await User.aggregate(models).match(User.name == "Nobody").first() is None
     with pytest.raises(bsonic.DocumentNotFoundError, match="has no result"):
         await User.aggregate(models).match(User.name == "Nobody").one()
-    with pytest.raises(ValueError, match="several results"):
+    with pytest.raises(ValueError, match="has several: narrow it"):
         await by_age.one()
     assert await by_age.limit(1).one() == Card(name="Grace")
 
@@ -256,8 +261,8 @@ async def test_projections_send_constants_as_literals(models: bsonic.Client) -> 
     await people(models)
     cards = await User.aggregate(models).sort(User.name).project(Card, label="$name").limit(2).all()
     assert cards == [Card(name="Ada", label="$name"), Card(name="Alan", label="$name")]
-    renamed = await User.aggregate(models).sort(User.name).project(Card, name=User.address.city).first()
-    assert renamed == Card(name="London")
+    renamed = await User.aggregate(models).sort(User.name).project(Card, label=User.address.city).first()
+    assert renamed == Card(name="Ada", label="London")
     # The documents can hold what MongoDB would read as an operator or a path: values stay values.
     await models.model(User).create(User(name="$age"))
     found = await User.aggregate(models).match(User.name == "$age").project(Card, label="{'$gt': 1}").all()
@@ -437,6 +442,28 @@ async def test_results_that_do_not_fit_follow_the_decode_error_policy(models: bs
     assert skipped[0].fields["fields"] == ["users"]
     replaced = await mixed.on_decode_error(lambda error: CityStats(city="?", users=0)).all()
     assert replaced == [CityStats(city="?", users=0)] * 3
+    # first() and one() too: the first result the policy keeps, and the only one.
+    with pytest.raises(bsonic.DocumentDecodeError):
+        await mixed.first()
+    some = (
+        User.aggregate(models)
+        .stage(raw)
+        .stage(bsonic.raw_pipeline([{"$set": {"users": {"$cond": [{"$eq": ["$_id", "Rotterdam"]}, 1, "$users"]}}}]))
+    )
+    kept = some.into(CityStats).on_decode_error("skip")
+    assert await kept.first() == CityStats(city="Rotterdam", users=1)
+    assert await kept.one() == CityStats(city="Rotterdam", users=1)
+    assert await mixed.on_decode_error("skip").first() is None
+    # When the results fit, the policy costs nothing: the pipeline keeps its $limit.
+    fitting = User.aggregate(models).group(User.name, users=bsonic.count()).into(Named).on_decode_error("skip")
+    with bsonic.collect() as usage:
+        assert await fitting.sort(Named.name).first() == Named(name="Ada", users=1)
+    assert usage.documents_read == 1
+    with bsonic.collect() as usage, pytest.raises(ValueError, match="has several"):
+        await fitting.one()
+    assert usage.documents_read == 2
+    with pytest.raises(ValueError, match=r"one\(\) expects a single result, and the aggregation of User has several"):
+        await mixed.on_decode_error(lambda error: CityStats(city="?", users=0)).one()
 
 
 async def test_raw_stages_and_options_reach_the_server(models: bsonic.Client) -> None:
