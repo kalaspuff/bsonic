@@ -1,0 +1,106 @@
+# Performance
+
+bsonic reads documents into models in Rust: the driver hands over each batch as raw BSON, and a
+plan made once per model class builds the instances from it, with no dict in between. Writes run
+the other way, from the instance's fields straight to BSON. This page says what that costs the
+client, measured against PyMongo, and how to measure it again.
+
+## What a call costs the client
+
+The CPU time that the client's process spends per call, in bsonic and in PyMongo's
+`AsyncMongoClient` with the same documents as dicts, as slots dataclasses an application builds
+from them, and as pydantic models (`model_validate()` of each dict, and `model_dump()` to write):
+
+| | bsonic models | bsonic dicts | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| get one by id | 99 µs | 95 µs | 138 µs | 140 µs | 142 µs |
+| find 100 | 284 µs | 263 µs | 341 µs | 462 µs | 526 µs |
+| find 10,000 | 20.5 ms | 19.6 ms | 26.0 ms | 41.5 ms | 62.1 ms |
+| find 100,000 | 241 ms | 234 ms | 365 ms | 520 ms | 1,051 ms |
+| insert one | 98 µs | 87 µs | 127 µs | 145 µs | 136 µs |
+| insert 1,000 in one call | 7.8 ms | 1.4 ms | 3.9 ms | 12.0 ms | 7.6 ms |
+
+**Reads.** bsonic builds 100,000 models with 241 ms of the client's CPU: a third less than PyMongo
+spends on dicts of the same documents (365 ms), less than half of what dataclasses built from them
+take (520 ms), and under a quarter of what pydantic's `model_validate()` takes (1,051 ms). A model
+costs bsonic about what a dict does (234 ms): what is left per document is allocating the objects
+Python needs anyway. A read decodes exactly, refusing what does not fit the model, rather than
+validating the values again: they were checked when they were written.
+
+**Writes** build their objects first, as an application does: bsonic's models and pydantic's
+check every value as they are made, and a dataclass becomes a dict with `asdict()`. Of the 7.8 ms
+that 1,000 bsonic models took, building and checking the instances took 3.3 ms and
+`batch_create()` 4.3 ms (measured apart, with the same documents): it runs each instance's hooks
+and model validators, sets its automatic fields, encodes it, and binds it to the document it
+stored, which an `insert_many()` of dicts (1.4 ms) does not.
+
+The documents have 10 fields, one of them an embedded document of four (about 310 bytes of BSON
+each), and the reads come from a collection of 100,000 of them; `find 10,000` reads 10,000 in one
+query. The figure is the client's CPU time per call (`time.process_time()`, every thread of the
+process, bsonic's Rust threads included; the server runs in another process): the median over 7
+rounds of the mean of each round, with the garbage collector on and the results freed. The time
+per call, round trips to a server on the same machine included, follows the same order:
+
+| | bsonic models | bsonic dicts | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| get one by id | 155 µs | 154 µs | 187 µs | 189 µs | 190 µs |
+| find 100 | 364 µs | 356 µs | 411 µs | 532 µs | 594 µs |
+| find 10,000 | 22.4 ms | 21.1 ms | 27.9 ms | 43.4 ms | 64.0 ms |
+| find 100,000 | 260 ms | 252 ms | 383 ms | 539 ms | 1,070 ms |
+| insert one | 158 µs | 152 µs | 178 µs | 196 µs | 186 µs |
+| insert 1,000 in one call | 9.6 ms | 3.1 ms | 5.6 ms | 13.7 ms | 9.2 ms |
+
+Measured with bsonic 0.1.0, PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15.0, against a
+standalone MongoDB 9.0.8 on the same machine, a VM on Apple silicon with 4 CPUs, with bsonic built
+as it is published (`--profile dist`). Numbers on other machines differ; the ratios are what to
+compare.
+
+## Why
+
+- **Instances are built in Rust.** A cursor's batch arrives as raw BSON, and the model's plan
+  turns each document into an instance, without a dict in between or Python code run per field
+  ([architecture](../architecture.md)). PyMongo builds dicts in C, and an application then builds
+  its objects from them in Python.
+- **No second validation.** A model checks a value when it is set, so a read decodes exactly
+  (each BSON type to the field's type) instead of validating the document again, and a write
+  encodes the values as the instance holds them, once its model validators have run.
+- **The event loop stays free.** Large batches are converted in steps of about 5 ms, between which
+  other tasks run, and the next batch of a query is read ahead while the application handles this
+  one.
+- **Safe code only.** Both crates forbid `unsafe` code: a bug in bsonic raises an exception rather
+  than corrupting memory, for a cost that the numbers above include
+  ([ADR 0018](../adr/0018-no-unsafe-code.md)).
+
+[docs/design/performance.md](../design/performance.md) has the measurements behind these
+choices: the decoders, the encoders, the GIL and free-threaded Python, and the garbage collector.
+
+## Reading less
+
+When a read needs no model, a collection reads dicts (`client["app"]["users"].find(...)`), and
+`find_raw_batches()` hands over the server's batches as BSON, not decoded
+([reading and writing documents](reading-and-writing.md)). A query's `batch_size()` sets how many
+documents each round trip brings.
+
+## Measuring again
+
+`scripts/benchmark.py` measures all of the above. It needs a deployment (`scripts/mongodb.py`
+starts one), and measures PyMongo and pydantic when they are installed:
+
+```sh
+python scripts/mongodb.py run -- uv run --with pymongo --with pydantic python scripts/benchmark.py
+```
+
+`uv run` builds a quicker, less optimized extension than the published one. For numbers to
+compare with these, build the wheel as it is published, for the interpreter of the environment it
+goes into (wheels are made for one Python version each), and measure on an otherwise idle machine:
+
+```sh
+rm -rf target/benchmark
+uv venv -p 3.15 target/benchmark/venv
+uv run maturin build --locked --profile dist --out target/benchmark -i target/benchmark/venv/bin/python
+uv pip install --python target/benchmark/venv target/benchmark/bsonic-*.whl pymongo pydantic
+python scripts/mongodb.py run -- target/benchmark/venv/bin/python scripts/benchmark.py
+```
+
+It prints each measurement as it goes, then the tables above. `--documents`, `--sizes`,
+`--rounds` and `--seconds` change what it measures, and `--uri` points it at another deployment.

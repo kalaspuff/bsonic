@@ -20,8 +20,9 @@ tests/typecheck/                 Typing suite: what pyright, mypy and pyrefly in
 examples/                        Runnable examples
 docs/                            Architecture, ADRs, guides, reference
 .claude/skills/                  Skills for agents developing bsonic (this repository)
-scripts/                         benchmark_telemetry.py, check_consistency.py, check_typing.py, generate_reference.py,
-                                 mongodb.py (test deployments), release.py, release_notes.py, smoke_test.py
+scripts/                         benchmark.py (against PyMongo), benchmark_telemetry.py, check_consistency.py,
+                                 check_typing.py, generate_reference.py, mongodb.py (test deployments), release.py,
+                                 release_notes.py, smoke_test.py
 .github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml
 ```
 
@@ -52,6 +53,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Docs drift checks | `uv run python scripts/check_consistency.py` |
 | Release wheels for all Linux targets | `make wheels` |
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
+| Benchmark against PyMongo (the numbers of the README and [docs/guides/performance.md](docs/guides/performance.md)) | `python scripts/mongodb.py run -- uv run --with pymongo --with pydantic python scripts/benchmark.py` (the published numbers come from the wheel built with `--profile dist`; see the script's docstring) |
 | Lint GitHub workflows | `uvx --from actionlint-py actionlint` (part of `make lint`) |
 
 `uv run ...` rebuilds the native extension automatically when Rust sources change (`[tool.uv]
@@ -121,7 +123,11 @@ polymorphic subclass (`_scoped`) and refusing misuse before any I/O; the instanc
 `tests/unit/test_repositories.py`, what it does on a real server in
 `tests/integration/test_repositories.py`, the typing suite (`tests/typecheck/check_repositories.py`),
 and `docs/guides/repositories.md`. An operation that sends several commands runs them in
-`with self.client._model_span(Model, "name"):`, their parent span.
+`with self.client._model_span(Model, "name"):`, their parent span. A write of one document builds
+its request in a `_prepare_*` method (a `_Prepared`: hooks, validators, the filter) and explains a
+failure through it (`refusal()`, `duplicate()`), so that batches (`python/bsonic/batch.py`,
+`BatchWriter`) send and explain it the same way; a write that batches take gets a method of
+`BatchWriter` and tests in `tests/unit/test_batches.py` and `tests/integration/test_batches.py`.
 
 **New field type**: a `Kind` in `crates/bsonic-py/src/plan.rs` (`Kind::parse`, `describe`,
 `bson_types`), its decoding in `decoder.rs` (exact: refuse what does not convert losslessly)
@@ -129,6 +135,12 @@ and encoding in `encoder.rs` (`expected`, `typed`), its `TypeSpec` and check in
 `python/bsonic/_schema.py` (`resolve_type`; the check normalizes values to what a read returns),
 round trips and refusals in `tests/unit/test_model_types.py`, and the tables in
 `docs/guides/modeling.md`. A type that needs no Rust is a codec (`bsonic.Codec`), not a kind.
+
+**A change that may move the numbers** (decoding, encoding, the bridge, the hot paths of
+repositories and batches): run `scripts/benchmark.py` on the wheel built with `--profile dist`
+before and after (the script's docstring says how), and update the tables in `README.md` and
+`docs/guides/performance.md` when they move; give the numbers and how they were taken in the pull
+request.
 
 ## Testing guidance
 
@@ -168,7 +180,7 @@ round trips and refusals in `tests/unit/test_model_types.py`, and the tables in
   operation waits for a heartbeat (seconds): prefer codes that are not state changes in fail
   points.
 * The integration tests run on the in-memory MongoDB too (`BSONIC_TEST_BACKEND=memory`,
-  [ADR 0017](docs/adr/0017-in-memory-mongodb.md)): what bsonic sends works there, or is refused
+  [ADR 0019](docs/adr/0019-in-memory-mongodb.md)): what bsonic sends works there, or is refused
   there by name (`ErrorKind::Unsupported`). A test that needs what it refuses is marked
   `@pytest.mark.server("reason")`, and one that needs a server's connection string takes the
   `mongodb_uri` fixture; check what differs between the two with the `backend` fixture.

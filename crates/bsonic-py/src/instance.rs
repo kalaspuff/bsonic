@@ -9,10 +9,10 @@
 //! * [`get_field`]: reads a field for encoding, and [`Builder::get_slot`] one of bsonic's own
 //!   slots (without the class's `__getattr__`, which runs for empty slots).
 //!
-//! The crate forbids `unsafe` code, so for now they are safe PyO3 calls: `object.__new__`,
-//! `object.__setattr__` and `getattr`. If the maintainer allows a contained `unsafe` module, it
-//! replaces these functions (the class's `tp_alloc`, slot writes and reads at offsets) and nothing
-//! else.
+//! The crate forbids `unsafe` code, so they are safe PyO3 calls: `object.__new__`,
+//! `object.__setattr__` and `getattr`. A contained `unsafe` module that would replace them (the
+//! class's `tp_alloc`, slot writes and reads at offsets) was declined: a bug there would crash the
+//! process rather than raise (docs/adr/0018-no-unsafe-code.md).
 
 use pyo3::exceptions::PyAttributeError;
 use pyo3::intern;

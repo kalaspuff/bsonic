@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bsonic_core::backend::{
-    AggregateRequest, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage, CursorPort, DeleteRequest,
-    FindAndModifyRequest, FindRequest, FullDocument, FullDocumentBeforeChange, Hint, IndexSpec, Modification,
-    QueryOptions, ReplaceRequest, SessionOptions, StartPoint, TransactionOptions, Update, UpdateRequest, WatchRequest,
-    WatchTarget,
+    AggregateRequest, BulkWriteOutput, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
+    DeleteRequest, FindAndModifyRequest, FindRequest, FullDocument, FullDocumentBeforeChange, Hint, IndexSpec,
+    Modification, QueryOptions, ReplaceRequest, SessionOptions, StartPoint, TransactionOptions, Update, UpdateRequest,
+    WatchRequest, WatchTarget, Write, WriteModel, WriteOutcome,
 };
 use bsonic_core::bson::{RawDocumentBuf, Timestamp};
 use bsonic_core::config::WriteConcernConfig;
@@ -363,6 +363,82 @@ fn update_output(py: Python<'_>, output: bsonic_core::backend::UpdateOutput) -> 
     (output.matched_count, output.modified_count, upserted).into_py_any(py)
 }
 
+/// An update document, or a pipeline (a list or tuple of stages).
+fn update_of(update: &Bound<'_, PyAny>, what: &str) -> PyResult<Update> {
+    if update.is_instance_of::<PyList>() || update.is_instance_of::<PyTuple>() {
+        Ok(Update::Pipeline(documents(update, what)?))
+    } else {
+        Ok(Update::Document(encode(update, what, false)?))
+    }
+}
+
+/// A write of a bulk write, as `bsonic` passes it: `("insert", database, collection, document)`,
+/// `("update", database, collection, filter, update, upsert, array_filters, many)`,
+/// `("replace", database, collection, filter, replacement, upsert)` or
+/// `("delete", database, collection, filter, many)`.
+fn bulk_write_of(item: &Bound<'_, PyAny>, position: usize) -> PyResult<Write> {
+    let write = item.cast::<PyTuple>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "writes[{position}] must be a tuple such as (\"insert\", database, collection, document)"
+        ))
+    })?;
+    let what = |name: &str| format!("writes[{position}].{name}");
+    let kind: String = write.get_item(0)?.extract()?;
+    let namespace = Namespace::new(write.get_item(1)?.extract::<String>()?, write.get_item(2)?.extract::<String>()?);
+    let model = match (kind.as_str(), write.len()) {
+        ("insert", 4) => WriteModel::Insert(encode(&write.get_item(3)?, &what("document"), true)?),
+        ("update", 8) => {
+            let filters = write.get_item(6)?;
+            WriteModel::Update(UpdateRequest {
+                filter: encode(&write.get_item(3)?, &what("filter"), false)?,
+                update: update_of(&write.get_item(4)?, &what("update"))?,
+                upsert: write.get_item(5)?.extract()?,
+                array_filters: (!filters.is_none()).then(|| documents(&filters, &what("array_filters"))).transpose()?,
+                many: write.get_item(7)?.extract()?,
+                options: QueryOptions::default(),
+            })
+        }
+        ("replace", 6) => WriteModel::Replace(ReplaceRequest {
+            filter: encode(&write.get_item(3)?, &what("filter"), false)?,
+            replacement: encode(&write.get_item(4)?, &what("replacement"), false)?,
+            upsert: write.get_item(5)?.extract()?,
+            options: QueryOptions::default(),
+        }),
+        ("delete", 5) => WriteModel::Delete(DeleteRequest {
+            filter: encode(&write.get_item(3)?, &what("filter"), false)?,
+            many: write.get_item(4)?.extract()?,
+            options: QueryOptions::default(),
+        }),
+        (kind, size) => {
+            return Err(PyValueError::new_err(format!(
+                "writes[{position}]: no write is ({kind:?}, ...) with {size} items"
+            )));
+        }
+    };
+    Ok(Write::new(namespace, model))
+}
+
+/// What a bulk write did: `(outcomes, write concern error, error)`, an outcome for each write:
+/// `(0, None)` inserted, `(1, (matched, modified, upserted id))` updated or replaced,
+/// `(2, count)` deleted, `(3, error)` refused, `(4, None)` not sent, `(5, None)` unknown.
+fn bulk_write_output(py: Python<'_>, output: BulkWriteOutput) -> PyResult<Py<PyAny>> {
+    let outcomes = PyList::empty(py);
+    for outcome in output.outcomes {
+        let item = match outcome {
+            WriteOutcome::Inserted => (0, py.None()).into_py_any(py)?,
+            WriteOutcome::Updated(update) => (1, update_output(py, update)?).into_py_any(py)?,
+            WriteOutcome::Deleted(count) => (2, count).into_py_any(py)?,
+            WriteOutcome::Failed(error) => (3, error_in(py, error).into_value(py)).into_py_any(py)?,
+            WriteOutcome::NotSent => (4, py.None()).into_py_any(py)?,
+            WriteOutcome::Unknown => (5, py.None()).into_py_any(py)?,
+        };
+        outcomes.append(item)?;
+    }
+    let concern = output.write_concern_error.map(|error| error_in(py, error).into_value(py));
+    let error = output.error.map(|error| error_in(py, error).into_value(py));
+    (outcomes, concern, error).into_py_any(py)
+}
+
 /// An index to create, as `bsonic.Collection.create_index` passes it.
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
@@ -689,6 +765,28 @@ impl PyCoreClient {
                 }
                 Ok(list.into_any().unbind())
             })
+        })
+    }
+
+    /// Runs writes on any collections, each with an outcome of its own (awaitable): see
+    /// `bulk_write_of` for the writes and `bulk_write_output` for what it returns.
+    #[pyo3(signature = (writes, *, ordered = false, session = None, stats = None))]
+    fn bulk_write<'py>(
+        &self,
+        py: Python<'py>,
+        writes: &Bound<'py, PyAny>,
+        ordered: bool,
+        session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client()?;
+        let session = session_of(session)?;
+        let mut parsed = Vec::new();
+        for (position, write) in writes.try_iter()?.enumerate() {
+            parsed.push(bulk_write_of(&write?, position)?);
+        }
+        self.observe(py, stats, async move {
+            finish(client.bulk_write(parsed, ordered, session.as_ref()).await, bulk_write_output)
         })
     }
 

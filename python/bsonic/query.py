@@ -361,8 +361,10 @@ class Query[M: Model]:
 
     async def all(self) -> list[M]:
         """Every instance the query finds, in its order."""
-        async with self.cursor() as cursor:
-            return [instance async for instance in cursor]
+        repository = self._repository
+        with repository.client._model_span(repository.model_class, "find"):
+            async with self.cursor() as cursor:
+                return [instance async for instance in cursor]
 
     async def count(self) -> int:
         """How many documents match (``countDocuments``: exact; ``skip`` and ``limit`` apply)."""

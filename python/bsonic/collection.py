@@ -23,7 +23,16 @@ from bsonic.session import Session
 if TYPE_CHECKING:
     from datetime import timedelta
 
-    from bsonic._core import CoreClient, CoreCursor, CoreSession, IndexDict, RawBatch
+    from bsonic._core import (
+        BsonicError,
+        BulkWriteOutcome,
+        BulkWriteSpec,
+        CoreClient,
+        CoreCursor,
+        CoreSession,
+        IndexDict,
+        RawBatch,
+    )
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
     from bsonic.client import Client
     from bsonic.concerns import Concerns, ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
@@ -1009,6 +1018,23 @@ class Collection:
                 session=native,
                 stats=stats,
             ),
+            session=session,
+        )
+
+    async def _bulk_write(
+        self, writes: Sequence[BulkWriteSpec], *, ordered: bool, session: Session | None = None
+    ) -> tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]:
+        """Writes of documents, an outcome each, with the collection's write concern (for batches).
+
+        See ``CoreClient.bulk_write``: it raises only when nothing was sent.
+        """
+        client = self._client
+        core = self._core_view or await self._core()
+        native = await _native(client, session)
+        return await client._call(
+            "bulk_write",
+            self,
+            lambda stats: core.bulk_write(writes, ordered=ordered, session=native, stats=stats),
             session=session,
         )
 

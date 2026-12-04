@@ -12,10 +12,10 @@ use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 
 use crate::backend::driver::DriverBackend;
 use crate::backend::{
-    AggregateRequest, Backend, Batch, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
-    DeleteRequest, FindAndModifyRequest, FindRequest, IndexSpec, Modification, Namespace, ReplaceRequest,
+    AggregateRequest, Backend, Batch, BulkWriteOutput, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage,
+    CursorPort, DeleteRequest, FindAndModifyRequest, FindRequest, IndexSpec, Modification, Namespace, ReplaceRequest,
     ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest,
-    WatchTarget,
+    WatchTarget, Write, WriteModel, WriteOutcome, bulk,
 };
 use crate::config::{ClientConfig, Concerns};
 use crate::error::{Error, ErrorKind, Result, UNKNOWN_TRANSACTION_COMMIT_RESULT};
@@ -751,6 +751,99 @@ impl Client {
         }
     }
 
+    /// Runs writes on any collections, each with an outcome of its own, in order when `ordered`
+    /// (stopping at the first that fails; otherwise MongoDB may apply them in any order). On
+    /// MongoDB 8.0 and later it is one `bulkWrite` command, which the driver splits at the
+    /// server's limits; before, the inserts into each collection go as one `insert_many`, and
+    /// every other write as a request of its own, so that each still gets its own answer
+    /// ([`bulk::write_each`]). Inserts alone go as `insert_many`s on every version, which
+    /// answer each document too, for a quarter of the client's CPU. Documents to insert without
+    /// an `_id` get one.
+    ///
+    /// # Errors
+    ///
+    /// An invalid write (an update without operators, a replacement with them) before anything is
+    /// sent, and a failure that left every write unsent: an error means that no write was
+    /// applied. A refused write is its outcome ([`WriteOutcome::Failed`]), and a failure after
+    /// writes were sent (the client's timeout included) is [`BulkWriteOutput::error`], with the
+    /// writes it left without an answer [`WriteOutcome::Unknown`].
+    pub async fn bulk_write(
+        &self,
+        writes: Vec<Write>,
+        ordered: bool,
+        session: Option<&Session>,
+    ) -> Result<BulkWriteOutput> {
+        const OPERATION: &str = "bulk_write";
+        if writes.is_empty() {
+            return Err(Error::invalid_argument("a bulk write needs at least one write").with_operation(OPERATION));
+        }
+        let writes = writes
+            .into_iter()
+            .map(|Write { namespace, model }| {
+                let model = match model {
+                    WriteModel::Insert(document) => WriteModel::Insert(with_id(document)?.0),
+                    WriteModel::Update(request) => {
+                        match &request.update {
+                            Update::Document(update) => validate::update(update),
+                            Update::Pipeline(stages) => validate::pipeline(stages.iter().map(AsRef::as_ref)),
+                        }?;
+                        WriteModel::Update(request)
+                    }
+                    WriteModel::Replace(request) => {
+                        validate::replacement(&request.replacement)?;
+                        WriteModel::Replace(request)
+                    }
+                    model @ WriteModel::Delete(_) => model,
+                };
+                Ok(Write { namespace, model })
+            })
+            .collect::<Result<Vec<_>>>()
+            .map_err(|error| error.with_operation(OPERATION))?;
+        let count = writes.len();
+        // Inserts alone go as `insert_many`s on every version: the same outcomes, for a quarter
+        // of the CPU that the driver spends on a `bulkWrite` command and its verbose results.
+        let only_inserts = writes.iter().all(|write| matches!(write.model, WriteModel::Insert(_)));
+        let native = !only_inserts && self.server_version().await? >= ServerVersion::new(8, 0, 0);
+        metrics::sent(writes.iter().map(|write| write_size(&write.model)).sum());
+        let expected = Expected { commands: bulk_commands(&writes, native, ordered), ..Expected::default() };
+        let answered = self
+            .call_as(Operation::BulkWrite, None, expected, async {
+                let mut turn = self.lock_for_write(session).await?;
+                if native {
+                    self.backend.bulk_write(writes, ordered, port(&mut turn)).await
+                } else {
+                    bulk::write_each(&*self.backend, writes, ordered, port(&mut turn)).await
+                }
+            })
+            .await;
+        // The backends fail only when no write was sent. The client's timeout may cut the call
+        // short after its requests were sent: whether those writes were applied is unknown.
+        let mut output = match answered {
+            Ok(output) => output,
+            Err(error) if error.kind == ErrorKind::Timeout => BulkWriteOutput {
+                outcomes: vec![WriteOutcome::Unknown; count],
+                write_concern_error: None,
+                error: Some(error),
+            },
+            Err(error) => return Err(error),
+        };
+        for outcome in &mut output.outcomes {
+            match outcome {
+                WriteOutcome::Inserted => metrics::written(1),
+                WriteOutcome::Updated(updated) => wrote(updated),
+                WriteOutcome::Deleted(deleted) => metrics::written(*deleted),
+                WriteOutcome::Failed(error) => {
+                    error.operation.get_or_insert(OPERATION);
+                }
+                WriteOutcome::NotSent | WriteOutcome::Unknown => {}
+            }
+        }
+        for error in output.write_concern_error.iter_mut().chain(output.error.iter_mut()) {
+            error.operation.get_or_insert(OPERATION);
+        }
+        Ok(output)
+    }
+
     /// Finds documents: the first batch, and the cursor when the server has more. A cursor of a
     /// session reads its batches in that session: pass it to [`Self::get_more`] too.
     pub async fn find(
@@ -1053,6 +1146,35 @@ fn read_document(document: Option<&RawDocumentBuf>) {
     }
 }
 
+/// The bytes a write of a bulk write sends to be written: its document, replacement or update.
+fn write_size(model: &WriteModel) -> usize {
+    match model {
+        WriteModel::Insert(document) => document.as_bytes().len(),
+        WriteModel::Update(request) => update_size(&request.update),
+        WriteModel::Replace(request) => request.replacement.as_bytes().len(),
+        WriteModel::Delete(_) => 0,
+    }
+}
+
+/// The commands a bulk write sends without a retry: the `bulkWrite` commands the driver splits
+/// it into (`native`), or the requests of [`bulk::write_each`] ([`bulk::grouped`]): the
+/// `insert` commands of each `insert_many`, split as the driver splits it, and a command for
+/// each other write. An ordered bulk write that stops early sends fewer.
+fn bulk_commands(writes: &[Write], native: bool, ordered: bool) -> u32 {
+    if native {
+        return insert_commands(writes.iter().map(|write| write_size(&write.model)));
+    }
+    bulk::grouped(writes, ordered).into_iter().fold(0_u32, |commands, positions| {
+        let request = match &writes[positions[0]].model {
+            WriteModel::Insert(_) => {
+                insert_commands(positions.iter().map(|&position| write_size(&writes[position].model)))
+            }
+            _ => 1,
+        };
+        commands.saturating_add(request)
+    })
+}
+
 /// The size of an update (a document of operators, or a pipeline), for an observed call.
 fn update_size(update: &Update) -> usize {
     match update {
@@ -1152,8 +1274,66 @@ mod tests {
         assert_eq!(insert_commands([MAX_INSERT_BYTES, 1, MAX_INSERT_BYTES]), 3);
     }
 
+    #[test]
+    fn bulk_writes_are_counted_in_the_commands_they_send() {
+        let insert =
+            |collection| Write::new(Namespace::new("db", collection), WriteModel::Insert(rawdoc! { "_id": 1 }));
+        let delete = |collection| {
+            let request = DeleteRequest { filter: rawdoc! { "_id": 1 }, many: false, options: Default::default() };
+            Write::new(Namespace::new("db", collection), WriteModel::Delete(request))
+        };
+        let writes = [insert("a"), delete("a"), insert("b"), insert("a"), delete("b")];
+        // One `bulkWrite` command.
+        assert_eq!(bulk_commands(&writes, true, false), 1);
+        assert_eq!(bulk_commands(&writes, true, true), 1);
+        // An `insert` for each collection, and a command for each other write.
+        assert_eq!(bulk_commands(&writes, false, false), 4);
+        // In order, only consecutive inserts into one collection go together.
+        assert_eq!(bulk_commands(&writes, false, true), 5);
+
+        // Commands are split as the driver splits them.
+        let mut many = vec![insert("a"); MAX_INSERT_DOCUMENTS + 1];
+        assert_eq!(bulk_commands(&many, true, false), 2);
+        assert_eq!(bulk_commands(&many, false, true), 2);
+        many.push(delete("a"));
+        many.push(insert("b"));
+        assert_eq!(bulk_commands(&many, true, false), 2);
+        assert_eq!(bulk_commands(&many, false, false), 4);
+    }
+
+    #[test]
+    fn the_size_of_a_write_is_what_it_sends_to_be_written() {
+        let document = rawdoc! { "_id": 1, "name": "Ada" };
+        let size = document.as_bytes().len();
+        let insert = WriteModel::Insert(document.clone());
+        assert_eq!(write_size(&insert), size);
+        let replace = WriteModel::Replace(ReplaceRequest {
+            filter: rawdoc! { "_id": 1 },
+            replacement: document.clone(),
+            upsert: false,
+            options: Default::default(),
+        });
+        assert_eq!(write_size(&replace), size);
+        let set = rawdoc! { "$set": { "name": "Ada" } };
+        let update = |update| {
+            WriteModel::Update(UpdateRequest {
+                filter: rawdoc! { "_id": 1 },
+                update,
+                many: false,
+                upsert: false,
+                array_filters: None,
+                options: Default::default(),
+            })
+        };
+        assert_eq!(write_size(&update(Update::Document(set.clone()))), set.as_bytes().len());
+        assert_eq!(write_size(&update(Update::Pipeline(vec![set.clone(), set.clone()]))), 2 * set.as_bytes().len());
+        let delete = WriteModel::Delete(DeleteRequest { filter: document, many: false, options: Default::default() });
+        assert_eq!(write_size(&delete), 0);
+    }
+
     /// A backend whose shutdown takes `takes`, or never ends (`None`), as the driver's sometimes
-    /// does; it is asked nothing else.
+    /// does; it is a MongoDB 7.0 server whose updates never get an answer, and it is asked nothing
+    /// else.
     #[derive(Debug, Default)]
     struct SlowToStop {
         takes: Option<Duration>,
@@ -1167,7 +1347,7 @@ mod tests {
         }
 
         async fn server_version(&self) -> Result<ServerVersion> {
-            unreachable!()
+            Ok(ServerVersion::new(7, 0, 0))
         }
 
         async fn start_session(&self, _: SessionOptions) -> Result<Box<dyn SessionPort>> {
@@ -1223,7 +1403,7 @@ mod tests {
             _: UpdateRequest,
             _: Option<&mut dyn SessionPort>,
         ) -> Result<UpdateOutput> {
-            unreachable!()
+            std::future::pending().await
         }
 
         async fn replace_one(
@@ -1333,6 +1513,36 @@ mod tests {
         // Closing again returns at once.
         client.shutdown().await;
         assert_eq!(started.elapsed(), SHUTDOWN_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bulk_write_cut_short_by_the_timeout_leaves_its_writes_unknown() {
+        let config = ClientConfig { timeout: Some(1.0), ..ClientConfig::default() };
+        let events = Arc::new(EventBus::new(16));
+        let client = Client::with_backend(&config, Arc::new(SlowToStop::default()) as _, events);
+        let update = |id: i32| {
+            Write::new(
+                Namespace::new("db", "c"),
+                WriteModel::Update(UpdateRequest {
+                    filter: rawdoc! { "_id": id },
+                    update: Update::Document(rawdoc! { "$set": { "x": 1 } }),
+                    many: false,
+                    upsert: false,
+                    array_filters: None,
+                    options: Default::default(),
+                }),
+            )
+        };
+        let output = client.bulk_write(vec![update(1), update(2)], false, None).await.unwrap();
+        assert_eq!(output.outcomes, [WriteOutcome::Unknown, WriteOutcome::Unknown]);
+        let error = output.error.unwrap();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert_eq!(error.operation, Some("bulk_write"));
+
+        // A closed client sends nothing: that is an error.
+        client.shutdown().await;
+        let error = client.bulk_write(vec![update(1)], false, None).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Shutdown);
     }
 
     #[tokio::test(start_paused = true)]

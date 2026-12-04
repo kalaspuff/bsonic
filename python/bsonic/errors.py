@@ -33,7 +33,8 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     ├── NetworkError                the connection failed
     │   └── ServerSelectionError    no suitable server within server_selection_timeout
     ├── OperationTimeoutError       the server's time limit or the client's timeout
-    ├── WriteOutcomeUnknownError    a commit whose outcome is unknown (not retryable)
+    ├── BatchWriteError             writes of a batch failed, each with its error (.failed, .unsent, .result)
+    ├── WriteOutcomeUnknownError    a write or a commit whose outcome is unknown (not retryable)
     ├── AuthenticationError         the server refused the credentials
     ├── InvalidResponseError        a reply bsonic cannot read
     ├── ShutdownError               the client is closed or the interpreter is exiting
@@ -53,7 +54,7 @@ from __future__ import annotations
 import copyreg
 import pickle
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from bsonic._core import (
     AuthenticationError,
@@ -77,12 +78,15 @@ from bsonic._core import (
     WriteError,
     WriteOutcomeUnknownError,
 )
+from bsonic.results import BatchWriteResult
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 __all__ = [
     "AuthenticationError",
+    "BatchWrite",
+    "BatchWriteError",
     "BsonicError",
     "BulkWriteError",
     "CommandError",
@@ -92,6 +96,7 @@ __all__ = [
     "DocumentDecodeError",
     "DocumentNotFoundError",
     "DuplicateKeyError",
+    "FailedWrite",
     "FieldError",
     "FieldNotLoadedError",
     "IndexConflictError",
@@ -318,3 +323,64 @@ class IndexConflictError(ServerError):
         self.message = message
         self.collection = collection
         self.index = index
+
+
+@dataclass(frozen=True, slots=True)
+class BatchWrite:
+    """One write of a batch: what it does, and to which instance or id.
+
+    Attributes:
+        kind: ``"create"``, ``"put"``, ``"save"``, ``"update"`` or ``"delete"``: the method that
+            queued it.
+        target: The instance, or the id of a delete by id.
+        model: The model class.
+    """
+
+    kind: Literal["create", "put", "save", "update", "delete"]
+    target: Any
+    model: type
+
+
+@dataclass(frozen=True, slots=True)
+class FailedWrite(BatchWrite):
+    """A write of a batch that failed, and why.
+
+    Attributes:
+        error: Its error, as the same write of one document raises it
+            (:class:`UniqueConstraintError`, :class:`VersionConflictError`, ...), or
+            :class:`WriteOutcomeUnknownError` when its request was sent and its answer lost.
+    """
+
+    error: BsonicError
+
+
+class BatchWriteError(BsonicError):
+    """Writes of a batch failed; the others were made.
+
+    Batches are not atomic: the writes that succeeded stay written, and bound their instances
+    and ran their ``after_*`` hooks. Nothing is sent again by itself.
+
+    Attributes:
+        failed: Each write that failed, with its error, in the order of the batch.
+        unsent: The writes an ordered batch did not send after the first that failed, or that
+            no server could be found for: sending them again is safe.
+        result: What the batch wrote.
+        write_concern_error: A :class:`WriteConcernError` when the writes were applied but not
+            acknowledged as the write concern asks, else ``None``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failed: Sequence[FailedWrite] = (),
+        unsent: Sequence[BatchWrite] = (),
+        result: BatchWriteResult | None = None,
+        write_concern_error: WriteConcernError | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.failed = tuple(failed)
+        self.unsent = tuple(unsent)
+        self.result = result if result is not None else BatchWriteResult()
+        self.write_concern_error = write_concern_error

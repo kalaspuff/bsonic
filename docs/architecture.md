@@ -17,6 +17,7 @@ recorded in [docs/adr](adr/README.md).
 │                sort keys and updates, compiled against the model's schema    │
 │  _schema.py    each field's type and checks, and the class's plan            │
 │  repository.py Repository: a model's reads and writes, conditional by id     │
+│  batch.py      BatchWriter: many writes in one call, an outcome each         │
 │  query.py      Query, QueryCursor, Page: typed finds, read-ahead, pages      │
 │  indexes.py    ShardKey, the indexes a model declares, ensure_indexes()      │
 │  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
@@ -53,6 +54,7 @@ recorded in [docs/adr](adr/README.md).
 │ Core  crates/bsonic-core (no Python)                                         │
 │  client.rs     Client, Session: validation, timeouts, metrics, slow ops      │
 │  backend/      the Backend port; driver/ implements it on the official driver│
+│                (bulk.rs: bulk writes before MongoDB 8.0, a request per write)│
 │                and memory/ in memory, on the query engine (for tests)        │
 │  mql/          the query engine: finds, updates, pipelines over BSON         │
 │  validate.rs   updates, pipelines and replacements checked before sending    │
@@ -125,7 +127,7 @@ the resume rules of MongoDB's drivers implemented there, since the driver's own 
 hands over one event at a time ([ADR 0011](adr/0011-change-streams.md)).
 
 `MemoryBackend` (`backend/memory/`) implements the port in memory, for tests
-(`bsonic.testing.memory_client()`; [ADR 0017](adr/0017-in-memory-mongodb.md)). A `MemoryStore`
+(`bsonic.testing.memory_client()`; [ADR 0019](adr/0019-in-memory-mongodb.md)). A `MemoryStore`
 is a deployment that follows a MongoDB release (7.0 or 8.0) and a topology (a replica set of one
 member, or a standalone server); each client gets a backend of it, and `Client(store=...)` in
 Python connects to one. It runs each command on the query engine under one lock of the store's
@@ -261,7 +263,7 @@ defaults, and the plans of the documents it embeds ([ADR 0010](adr/0010-models-i
   keys that MongoDB would read as operators or paths.
 * **Instances** are built and read through `instance.rs` only: `object.__new__`,
   `object.__setattr__` and `object.__delattr__` on the instance's slots, and attribute reads. No
-  `unsafe` code touches objects.
+  `unsafe` code touches objects: both crates forbid it ([ADR 0018](adr/0018-no-unsafe-code.md)).
 
 ### Queries and updates
 

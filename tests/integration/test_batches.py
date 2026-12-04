@@ -1,0 +1,538 @@
+"""Batches on a real server: batch_create, batch_put, batch_delete and the batch writer.
+
+Each batch is one ``bulk_write`` call: one ``bulkWrite`` command on MongoDB 8.0 and later, and
+before 8.0 an ``insert`` per collection and a request for every other write (inserts alone, an
+``insert`` per collection on every version). Either way each write gets its own outcome, which
+these tests check on every version and topology.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from typing import Any
+
+import pytest
+
+import bsonic
+from bsonic import Attr, ObjectId, field
+from bsonic._core import encode
+from tests.integration.conftest import FailPoints
+
+
+class Member(bsonic.Model, collection="members"):
+    email: Attr[str] = field(unique=True)
+    name: Attr[str] = field(default="")
+    visits: Attr[int] = field(default=0, ge=0, le=10)
+    created_at: Attr[datetime] = bsonic.created_at()
+    updated_at: Attr[datetime] = bsonic.updated_at()
+    version: Attr[str] = bsonic.version()
+
+    __slots__ = ("events",)
+
+    def _log(self, event: str) -> None:
+        self.events = [*getattr(self, "events", []), event]
+
+    @bsonic.before_save
+    def saving(self) -> None:
+        self._log("before_save")
+
+    @bsonic.after_save
+    async def saved(self) -> None:
+        await asyncio.sleep(0)
+        self._log("after_save")
+
+    @bsonic.before_update
+    def updating(self) -> None:
+        self._log("before_update")
+
+    @bsonic.after_update
+    def updated(self) -> None:
+        self._log("after_update")
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        self._log("before_delete")
+
+    @bsonic.after_delete
+    def deleted(self) -> None:
+        self._log("after_delete")
+
+
+class Account(bsonic.Model, collection="accounts"):
+    """An unversioned model."""
+
+    owner: Attr[str]
+    balance: Attr[int] = field(default=0, ge=0)
+
+
+class Cart(bsonic.Model, collection="carts"):
+    items: Attr[list[str]] = field(default_factory=list)
+
+
+def calls(client: bsonic.Client, operation: str) -> int:
+    found = client.metrics().operations.get(operation)
+    return found.calls if found is not None else 0
+
+
+async def stored(client: bsonic.Client, model: type[bsonic.Model], id: Any) -> dict[str, Any] | None:
+    return await client.model(model).collection.find_one({"_id": id})
+
+
+@pytest.fixture
+async def members(models: bsonic.Client) -> bsonic.Repository[Member]:
+    await models.ensure_indexes(Member)
+    return models.model(Member)
+
+
+# ---- batch_create ----------------------------------------------------------------------------------
+
+
+async def test_batch_create_creates_each_instance_in_one_call(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    batch = [Member(email=f"m{n}@example.com", name=f"M{n}") for n in range(3)]
+    result = await members.batch_create(batch)
+    assert result == bsonic.BatchWriteResult(created=3)
+    assert result.written == 3
+    assert calls(models, "bulk_write") == 1
+    for member in batch:
+        assert member.is_loaded
+        assert member.events == ["before_save", "after_save"]
+        assert member.created_at == member.updated_at
+        assert len(member.version) == 16
+        assert await members.get(member.id) == member
+    assert await members.batch_create([]) == bsonic.BatchWriteResult()
+    assert calls(models, "bulk_write") == 1  # nothing to send
+
+
+async def test_batch_create_reports_each_refused_instance_and_creates_the_others(
+    members: bsonic.Repository[Member],
+) -> None:
+    ada = await members.create(Member(email="ada@example.com"))
+    same_id = Member(id=ada.id, email="other@example.com")
+    same_email = Member(email="ada@example.com")
+    fresh = Member(email="bob@example.com")
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await members.batch_create([same_id, same_email, fresh])
+    error = caught.value
+    assert error.result == bsonic.BatchWriteResult(created=1)
+    assert error.unsent == ()
+    assert error.write_concern_error is None
+    assert [(failed.kind, failed.target, failed.model) for failed in error.failed] == [
+        ("create", same_id, Member),
+        ("create", same_email, Member),
+    ]
+    taken = error.failed[0].error
+    assert isinstance(taken, bsonic.DocumentAlreadyExistsError)
+    assert taken.id == ada.id
+    unique = error.failed[1].error
+    assert isinstance(unique, bsonic.UniqueConstraintError)
+    assert unique.fields == ("email",)
+    assert unique.index == "email_1"
+    assert unique.value == "ada@example.com"
+    assert unique.code == 11000
+    assert "ada@example.com" not in str(error)
+    assert "2 of the batch's 3 writes failed" in str(error)
+    assert fresh.is_loaded
+    assert fresh.events == ["before_save", "after_save"]
+    assert not same_id.is_loaded
+    assert same_id.events == ["before_save"]
+    assert not same_email.is_loaded
+    assert (await members.get_or_raise(ada.id)).email == "ada@example.com"
+    assert await members.get(fresh.id) is not None
+
+
+async def test_an_ordered_batch_stops_at_the_first_failed_write(members: bsonic.Repository[Member]) -> None:
+    ada = await members.create(Member(email="ada@example.com"))
+    first, second, third = Member(email="a@example.com"), Member(id=ada.id, email="b@example.com"), Member(email="c")
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await members.batch_create([first, second, third], ordered=True)
+    error = caught.value
+    assert error.result == bsonic.BatchWriteResult(created=1)
+    assert [failed.target for failed in error.failed] == [second]
+    assert [(unsent.kind, unsent.target, unsent.model) for unsent in error.unsent] == [("create", third, Member)]
+    assert "1 was not sent" in str(error)
+    assert first.is_loaded
+    assert not third.is_loaded
+    assert await members.get(third.id) is None
+
+
+# ---- batch_put and batch_delete --------------------------------------------------------------------
+
+
+async def test_batch_put_creates_and_replaces(members: bsonic.Repository[Member]) -> None:
+    old = await members.create(Member(email="old@example.com", name="Old"))
+    old.name = "Renamed"
+    new = Member(email="new@example.com")
+    result = await members.batch_put([old, new])
+    assert result == bsonic.BatchWriteResult(created=1, replaced=1)
+    read = await members.get_or_raise(old.id)
+    assert read.name == "Renamed"
+    assert read.created_at == old.created_at  # kept
+    assert read.version == old.version
+    assert new.is_loaded
+    assert old.events == ["before_save", "after_save", "before_save", "after_save"]
+
+
+async def test_batch_delete_deletes_by_instance_and_by_id(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    one, two, three = [await members.create(Member(email=f"{n}@example.com")) for n in range(3)]
+    result = await members.batch_delete([one, two.id, ObjectId()])  # a missing id is no error
+    assert result == bsonic.BatchWriteResult(deleted=2)
+    assert not one.is_loaded
+    assert one.events == ["before_save", "after_save", "before_delete", "after_delete"]
+    assert await members.get(one.id) is None
+    assert await members.get(two.id) is None
+    # A versioned instance that another writer changed is not deleted.
+    await members.collection.update_one({"_id": three.id}, {"$set": {"version": "another"}})
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await members.batch_delete([three])
+    error = caught.value
+    assert isinstance(error.failed[0].error, bsonic.VersionConflictError)
+    assert error.result == bsonic.BatchWriteResult()
+    assert three.is_loaded
+    assert await stored(models, Member, three.id) is not None
+    # An instance whose document is gone is no error either.
+    await members.collection.delete_one({"_id": three.id})
+    assert await members.batch_delete([three]) == bsonic.BatchWriteResult()
+
+
+# ---- the batch writer ------------------------------------------------------------------------------
+
+
+async def test_a_batch_writer_writes_several_models_in_one_call(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    account = await models.model(Account).create(Account(owner="ada", balance=10))
+    cart = await models.model(Cart).create(Cart(items=["book"]))
+    changed = await members.create(Member(email="changed@example.com"))
+    unchanged = await members.create(Member(email="unchanged@example.com"))
+    changed.name = "Changed"
+    new = Member(email="new@example.com")
+    async with models.batch_writer() as batch:
+        batch.create(order := Cart(items=["pen"]))
+        batch.update(account, Account.balance.decrement(4))
+        batch.delete(cart)
+        batch.save(changed)
+        batch.save(unchanged)  # nothing to send
+        batch.save(new)  # created
+        assert len(batch) == 6
+        assert repr(batch) == "<bsonic.BatchWriter of 6 writes>"
+    assert len(batch) == 0
+    assert batch.result == bsonic.BatchWriteResult(created=2, updated=2, deleted=1)
+    assert calls(models, "bulk_write") == 1
+    assert order.is_loaded
+    assert account.balance == 10  # an update leaves the instance as it was
+    assert (await models.model(Account).get_or_raise(account.id)).balance == 6
+    assert await models.model(Cart).get(cart.id) is None
+    assert not cart.is_loaded
+    assert (await members.get_or_raise(changed.id)).name == "Changed"
+    assert changed.events == ["before_save", "after_save", "before_save", "after_save"]
+    assert unchanged.events == ["before_save", "after_save", "before_save"]
+    assert new.is_loaded
+    # The instance's version is the one stored: it saves again.
+    changed.name = "Again"
+    await changed.save()
+    # A flush with nothing queued sends nothing.
+    assert await batch.flush() == bsonic.BatchWriteResult()
+    assert calls(models, "bulk_write") == 1
+
+
+async def test_each_write_of_a_batch_fails_with_the_error_of_its_method(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    taken = await members.create(Member(email="taken@example.com"))
+    stale = await members.create(Member(email="stale@example.com"))
+    gone = await members.create(Member(email="gone@example.com"))
+    full = await members.create(Member(email="full@example.com", visits=9))
+    guarded = await members.create(Member(email="guarded@example.com", name="Ada"))
+    renamed = await members.create(Member(email="renamed@example.com"))
+    await members.collection.update_one({"_id": stale.id}, {"$set": {"version": "another"}})
+    await members.collection.delete_one({"_id": gone.id})
+    renamed.email = "taken@example.com"
+    stale.name = "Stale"
+    batch = models.batch_writer()
+    batch.save(stale)
+    batch.update(gone, Member.visits.increment())
+    batch.update(full, Member.visits.increment(5))
+    batch.delete(guarded, condition=Member.name == "Bob")
+    batch.save(renamed)
+    batch.update(taken, Member.visits.increment())
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await batch.flush()
+    error = caught.value
+    assert [failed.target for failed in error.failed] == [stale, gone, full, guarded, renamed]
+    errors = [failed.error for failed in error.failed]
+    assert isinstance(errors[0], bsonic.VersionConflictError)
+    assert isinstance(errors[1], bsonic.DocumentNotFoundError)
+    assert isinstance(errors[2], bsonic.ValidationError)
+    assert "visits" in str(errors[2])
+    assert type(errors[3]) is bsonic.ConditionalCheckFailedError
+    assert isinstance(errors[4], bsonic.UniqueConstraintError)
+    assert errors[4].fields == ("email",)
+    assert error.result == bsonic.BatchWriteResult(updated=1)
+    assert batch.result == error.result
+    assert len(batch) == 0  # what was sent is no longer queued
+    assert (await members.get_or_raise(taken.id)).visits == 1
+    assert (await members.get_or_raise(full.id)).visits == 9
+    assert await members.get(guarded.id) is not None
+    assert stale.events == ["before_save", "after_save", "before_save"]  # no after_save
+
+
+async def queue_and_raise(batch: bsonic.BatchWriter, member: bsonic.Model) -> None:
+    async with batch:
+        batch.create(member)
+        raise RuntimeError("stop")
+
+
+async def test_a_batch_writer_sends_nothing_when_its_block_raises(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    member = Member(email="ada@example.com")
+    batch = models.batch_writer()
+    with pytest.raises(RuntimeError, match="stop"):
+        await queue_and_raise(batch, member)
+    assert len(batch) == 1
+    assert await members.get(member.id) is None
+    assert await batch.flush() == bsonic.BatchWriteResult(created=1)
+    assert await members.get(member.id) is not None
+
+
+async def test_a_batch_writer_upserts_an_instance(models: bsonic.Client, members: bsonic.Repository[Member]) -> None:
+    member = Member(email="upserted@example.com", name="Ada")
+    async with models.batch_writer() as batch:
+        batch.update(member, Member.visits.increment(2), upsert=True)
+    assert batch.result == bsonic.BatchWriteResult(created=1)
+    read = await members.get_or_raise(member.id)
+    assert (read.email, read.name, read.visits) == ("upserted@example.com", "Ada", 2)
+
+
+async def test_an_ordered_batch_writer_applies_its_writes_in_order(models: bsonic.Client) -> None:
+    carts = models.model(Cart)
+    cart = Cart(items=["a"])
+    other = await carts.create(Cart())
+    async with models.batch_writer(ordered=True) as batch:
+        batch.create(cart)
+        batch.update(other, Cart.items.append(["b"]))
+        batch.put(cart2 := Cart(items=["c"]))
+    assert batch.result == bsonic.BatchWriteResult(created=2, updated=1)
+    assert (await carts.get_or_raise(other.id)).items == ["b"]
+    assert cart2.is_loaded
+
+
+async def test_an_ordered_batch_stops_at_a_write_that_matched_nothing(models: bsonic.Client) -> None:
+    # MongoDB goes on after a write that matched nothing, which is no error to it: the batch sends
+    # the writes after one only once it knows that it did not fail.
+    accounts, carts = models.model(Account), models.model(Cart)
+    account = await accounts.create(Account(owner="ada", balance=5))
+    transfer = Cart(items=["transfer"])
+    batch = models.batch_writer(ordered=True)
+    batch.update(account, Account.balance.decrement(1), condition=Account.owner == "bob")
+    batch.create(transfer)
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await batch.flush()
+    error = caught.value
+    assert [(failed.kind, failed.target) for failed in error.failed] == [("update", account)]
+    assert type(error.failed[0].error) is bsonic.ConditionalCheckFailedError
+    assert [(unsent.kind, unsent.target) for unsent in error.unsent] == [("create", transfer)]
+    assert error.result == bsonic.BatchWriteResult()
+    assert await carts.get(transfer.id) is None
+    assert (await accounts.get_or_raise(account.id)).balance == 5
+
+
+async def test_an_ordered_batch_goes_on_after_a_delete_of_a_document_that_is_gone(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    gone = await members.create(Member(email="gone@example.com"))
+    await members.collection.delete_one({"_id": gone.id})
+    stale = await members.create(Member(email="stale@example.com"))
+    other = await members.get_or_raise(stale.id)
+    other.name = "Other"
+    await other.save()
+    stale.name = "Stale"
+    later = Member(email="later@example.com")
+    before = calls(models, "bulk_write")
+    batch = models.batch_writer(ordered=True)
+    batch.delete(gone)  # checks the version read: its document is gone, which is no error
+    batch.save(stale)  # the version read is stale: the batch stops here
+    batch.create(later)
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await batch.flush()
+    error = caught.value
+    assert calls(models, "bulk_write") - before == 2  # a part ends at each write that may match nothing
+    assert [(failed.kind, failed.target) for failed in error.failed] == [("save", stale)]
+    assert isinstance(error.failed[0].error, bsonic.VersionConflictError)
+    assert [unsent.target for unsent in error.unsent] == [later]
+    assert error.result == bsonic.BatchWriteResult()
+    assert await members.get(later.id) is None
+    assert (await members.get_or_raise(stale.id)).name == "Other"
+
+
+# ---- failures of the request ----------------------------------------------------------------------
+
+
+async def test_writes_applied_without_the_write_concern_acknowledgement(
+    models: bsonic.Client, members: bsonic.Repository[Member], fail_points: FailPoints
+) -> None:
+    await members.create(Member(email="first@example.com"))  # the collection exists
+    batch = [Member(email="a@example.com"), Member(email="b@example.com")]
+    concern = {"code": 64, "codeName": "WriteConcernFailed", "errmsg": "waiting for replication timed out"}
+    async with fail_points.fail(["insert", "bulkWrite"], writeConcernError=concern):
+        with pytest.raises(bsonic.BatchWriteError) as caught:
+            await members.batch_create(batch)
+    error = caught.value
+    assert error.failed == ()
+    assert isinstance(error.write_concern_error, bsonic.WriteConcernError)
+    assert error.write_concern_error.code == 64
+    assert error.result == bsonic.BatchWriteResult(created=2)
+    assert "not acknowledged as the write concern asks" in str(error)
+    for member in batch:  # applied: bound, and their hooks ran
+        assert member.is_loaded
+        assert member.events == ["before_save", "after_save"]
+        assert await members.get(member.id) is not None
+
+
+async def test_writes_of_several_kinds_applied_without_the_write_concern_acknowledgement(
+    models: bsonic.Client, members: bsonic.Repository[Member], fail_points: FailPoints
+) -> None:
+    # Not inserts alone: one bulkWrite command on 8.0 and later; on 7.0 the insert is refused
+    # the acknowledgement, and the delete is a request of its own.
+    old = await members.create(Member(email="old@example.com"))
+    new = Member(email="new@example.com")
+    concern = {"code": 64, "codeName": "WriteConcernFailed", "errmsg": "waiting for replication timed out"}
+    batch = models.batch_writer()
+    batch.create(new)
+    batch.delete(old)
+    async with fail_points.fail(["insert", "bulkWrite"], writeConcernError=concern):
+        with pytest.raises(bsonic.BatchWriteError) as caught:
+            await batch.flush()
+    error = caught.value
+    assert error.failed == ()
+    assert isinstance(error.write_concern_error, bsonic.WriteConcernError)
+    assert error.write_concern_error.code == 64
+    assert error.result == bsonic.BatchWriteResult(created=1, deleted=1)
+    assert new.is_loaded
+    assert not old.is_loaded
+    assert await members.get(new.id) is not None
+    assert await members.get(old.id) is None
+
+
+async def test_writes_whose_answer_is_lost_have_unknown_outcomes(
+    mongodb_uri: str, app_name: str, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    # Set up without the timeout: a new client's first write (discovering the server, creating
+    # the collection) may take longer than it on a loaded machine.
+    await database["members"].insert_one({"_id": 0, "email": "first@example.com"})
+    async with bsonic.Client(mongodb_uri, app_name=app_name, default_database=database.name, timeout=0.5) as client:
+        members = client.model(Member)
+        assert await members.collection.find_one({"_id": 0}) is not None
+        await client.server_version()
+        batch = [Member(email="a@example.com"), Member(email="b@example.com")]
+        # Turning the fail point off waits for the blocked command: block it no longer than needed.
+        async with fail_points.fail(["insert", "bulkWrite"], blockConnection=True, blockTimeMS=1500):
+            with pytest.raises(bsonic.BatchWriteError) as caught:
+                await members.batch_create(batch)
+        error = caught.value
+        assert [failed.target for failed in error.failed] == batch
+        for failed in error.failed:
+            assert isinstance(failed.error, bsonic.WriteOutcomeUnknownError)
+            assert not failed.error.retryable
+            assert isinstance(failed.error.__cause__, bsonic.OperationTimeoutError)
+        assert error.result == bsonic.BatchWriteResult()
+        assert not batch[0].is_loaded
+        assert batch[0].events == ["before_save"]
+        # The server applied them after all: "unknown" means "maybe applied".
+        for _ in range(50):
+            if await members.collection.count_documents({"_id": {"$in": [member.id for member in batch]}}) == 2:
+                break
+            await asyncio.sleep(0.1)
+        else:
+            pytest.fail("the writes whose answer was lost were not applied")
+
+
+# ---- middleware and usage records ------------------------------------------------------------------
+
+
+async def test_middleware_sees_the_database_of_each_write_of_a_batch_writer(
+    client: bsonic.Client, models: bsonic.Client, database: bsonic.Database
+) -> None:
+    other = client[f"{database.name}_x"]
+
+    class Entry(bsonic.Model, collection="entries", database=other.name):
+        note: Attr[str]
+
+    seen: list[tuple[str, str | None, str | None, type | None]] = []
+
+    async def tenant_guard(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
+        seen.append((request.operation, request.database, request.collection, request.model))
+        if request.database is not None and request.database != database.name:
+            raise PermissionError(f"{request.operation} on {request.database}")
+        return await call_next(request)
+
+    remove = models.use(tenant_guard)
+    try:
+        account, entry, cart = Account(owner="ada"), Entry(note="a"), Cart(items=["pen"])
+        batch = models.batch_writer()
+        batch.create(account)
+        batch.create(entry)
+        batch.create(cart)
+        with pytest.raises(bsonic.BatchWriteError) as caught:
+            await batch.flush()
+        assert isinstance(caught.value.__cause__, PermissionError)
+        assert [write.target for write in caught.value.unsent] == [entry]
+        assert caught.value.result == bsonic.BatchWriteResult(created=2)
+        assert seen == [
+            ("bulk_write", database.name, None, None),  # the database of the collections it writes to
+            ("bulk_write", other.name, "entries", Entry),
+        ]
+        assert account.is_loaded
+        assert cart.is_loaded
+        assert not entry.is_loaded
+        assert await client[other.name]["entries"].find_one({}) is None
+        # The writes to one collection name it, and their model.
+        seen.clear()
+        await models.model(Account).batch_create([Account(owner="b")])
+        async with models.batch_writer() as writer:
+            writer.create(Account(owner="c"))
+        assert seen == [("bulk_write", database.name, "accounts", Account)] * 2
+    finally:
+        remove()
+        await other.drop()
+
+
+async def test_usage_records_count_what_a_batch_wrote(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    batch = [Member(email=f"r{n}@example.com") for n in range(3)]
+    with bsonic.collect() as usage:
+        await members.batch_create(batch)
+    (record,) = usage.records
+    assert (record.operation, record.command, record.collection, record.model) == (
+        "bulk_write",
+        "bulkWrite",
+        "members",
+        "Member",
+    )
+    sizes = [len(encode(await stored(models, Member, member.id) or {})) for member in batch]
+    assert (record.documents_written, record.bytes_written) == (3, sum(sizes))
+    assert (record.attempts, record.retries, record.error) == (1, 0, None)  # one insert command
+
+    account = await models.model(Account).create(Account(owner="ada", balance=10))
+    cart = await models.model(Cart).create(Cart(items=["book"]))
+    # Known before the batch: a client asks for the server's version (a command) once, when an
+    # operation first needs it, and the operation's record counts that command too.
+    version = await models.server_version()
+    with bsonic.collect() as usage:
+        async with models.batch_writer() as writer:
+            writer.create(Cart(items=["pen"]))
+            writer.update(account, Account.balance.decrement(4))
+            writer.delete(cart)
+    (record,) = usage.records
+    assert (record.database, record.collection, record.model) == (members.collection.database.name, None, None)
+    assert record.documents_written == 3
+    assert record.bytes_written > 0
+    # One bulkWrite command on MongoDB 8.0 and later; before, an insert, an update and a delete.
+    commands = 1 if version >= (8, 0) else 3
+    assert (record.attempts, record.retries) == (commands, 0)

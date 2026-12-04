@@ -55,6 +55,7 @@ operations! {
     ListCollectionNames => "list_collection_names",
     InsertOne => "insert_one",
     InsertMany => "insert_many",
+    BulkWrite => "bulk_write",
     FindOne => "find_one",
     Find => "find",
     GetMore => "get_more",

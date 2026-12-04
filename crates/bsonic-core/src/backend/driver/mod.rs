@@ -21,23 +21,25 @@ use mongodb::event::cmap::{CmapEvent, ConnectionCheckoutFailedReason};
 use mongodb::event::sdam::{SdamEvent, TopologyDescription, TopologyType};
 use mongodb::options::ServerAddress;
 use mongodb::options::{
-    Acknowledgment as DriverAcknowledgment, AggregateOptions, ClientOptions, Collation, CollectionOptions, Compressor,
-    CountOptions, DatabaseOptions, DeleteOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions,
-    FindOneAndUpdateOptions, FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions, ReadConcern,
-    ReadPreference, ReadPreferenceOptions, ReplaceOptions, ReturnDocument, SelectionCriteria,
-    SessionOptions as DriverSessionOptions, TransactionOptions as DriverTransactionOptions, UpdateModifications,
-    UpdateOptions, WriteConcern,
+    Acknowledgment as DriverAcknowledgment, AggregateOptions, BulkWriteOptions, ClientOptions, Collation,
+    CollectionOptions, Compressor, CountOptions, DatabaseOptions, DeleteManyModel, DeleteOneModel, DeleteOptions,
+    FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions, FindOneOptions, FindOptions,
+    Hint as DriverHint, IndexOptions, InsertOneModel, ReadConcern, ReadPreference, ReadPreferenceOptions,
+    ReplaceOneModel, ReplaceOptions, ReturnDocument, SelectionCriteria, SessionOptions as DriverSessionOptions,
+    TransactionOptions as DriverTransactionOptions, UpdateManyModel, UpdateModifications, UpdateOneModel,
+    UpdateOptions, WriteConcern, WriteModel as DriverWriteModel,
 };
 use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor, SessionRawBatchCursor};
+use mongodb::results::VerboseBulkWriteResult;
 use mongodb::{ClientSession, Collection, IndexModel};
 use mongodb::{ServerInfo, ServerType};
 use parking_lot::RwLock;
 
 use super::{
-    AggregateRequest, Backend, Batch, BatchSource, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
-    DeleteRequest, FindAndModifyRequest, FindRequest, Hint, IndexSpec, Modification, Namespace, QueryOptions,
-    ReplaceRequest, ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput,
-    UpdateRequest, WatchRequest, WatchTarget,
+    AggregateRequest, Backend, Batch, BatchSource, BulkWriteOutput, ChangeStreamPort, CountRequest, CursorPage,
+    CursorPort, DeleteRequest, FindAndModifyRequest, FindRequest, Hint, IndexSpec, Modification, Namespace,
+    QueryOptions, ReplaceRequest, ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput,
+    UpdateRequest, WatchRequest, WatchTarget, Write, WriteModel, WriteOutcome, bulk,
 };
 use crate::config::{Acknowledgment, ClientConfig, Concerns, ReadPreferenceConfig, WriteConcernConfig, duration};
 use crate::error::{Error, ErrorKind, Result};
@@ -567,6 +569,173 @@ fn update_options(
     Ok(options)
 }
 
+/// A hint as the driver's write models take it.
+fn hint_value(hint: Option<&Hint>) -> Result<Option<bson::Bson>> {
+    Ok(match hint {
+        None => None,
+        Some(Hint::Name(name)) => Some(bson::Bson::String(name.clone())),
+        Some(Hint::Keys(keys)) => Some(bson::Bson::Document(document(keys)?)),
+    })
+}
+
+fn modifications(update: &Update) -> Result<UpdateModifications> {
+    Ok(match update {
+        Update::Document(update) => UpdateModifications::Document(document(update)?),
+        Update::Pipeline(stages) => {
+            UpdateModifications::Pipeline(stages.iter().map(|stage| document(stage)).collect::<Result<_>>()?)
+        }
+    })
+}
+
+/// A write of a bulk write as the driver's model of it.
+fn write_model(write: &Write) -> Result<DriverWriteModel> {
+    let namespace = mongodb::Namespace::new(&write.namespace.database, &write.namespace.collection);
+    Ok(match &write.model {
+        WriteModel::Insert(inserted) => {
+            InsertOneModel::builder().namespace(namespace).document(document(inserted)?).build().into()
+        }
+        WriteModel::Update(request) => {
+            let array_filters = request
+                .array_filters
+                .as_ref()
+                .map(|filters| filters.iter().map(|filter| document(filter).map(bson::Bson::Document)).collect())
+                .transpose()?;
+            let filter = document(&request.filter)?;
+            let update = modifications(&request.update)?;
+            let collation = optional_document(request.options.collation.as_ref())?;
+            let hint = hint_value(request.options.hint.as_ref())?;
+            if request.many {
+                UpdateManyModel::builder()
+                    .namespace(namespace)
+                    .filter(filter)
+                    .update(update)
+                    .array_filters(array_filters)
+                    .collation(collation)
+                    .hint(hint)
+                    .upsert(Some(request.upsert))
+                    .build()
+                    .into()
+            } else {
+                UpdateOneModel::builder()
+                    .namespace(namespace)
+                    .filter(filter)
+                    .update(update)
+                    .array_filters(array_filters)
+                    .collation(collation)
+                    .hint(hint)
+                    .upsert(Some(request.upsert))
+                    .build()
+                    .into()
+            }
+        }
+        WriteModel::Replace(request) => ReplaceOneModel::builder()
+            .namespace(namespace)
+            .filter(document(&request.filter)?)
+            .replacement(document(&request.replacement)?)
+            .collation(optional_document(request.options.collation.as_ref())?)
+            .hint(hint_value(request.options.hint.as_ref())?)
+            .upsert(Some(request.upsert))
+            .build()
+            .into(),
+        WriteModel::Delete(request) => {
+            let filter = document(&request.filter)?;
+            let collation = optional_document(request.options.collation.as_ref())?;
+            let hint = hint_value(request.options.hint.as_ref())?;
+            if request.many {
+                DeleteManyModel::builder()
+                    .namespace(namespace)
+                    .filter(filter)
+                    .collation(collation)
+                    .hint(hint)
+                    .build()
+                    .into()
+            } else {
+                DeleteOneModel::builder()
+                    .namespace(namespace)
+                    .filter(filter)
+                    .collation(collation)
+                    .hint(hint)
+                    .build()
+                    .into()
+            }
+        }
+    })
+}
+
+/// What each write did, from the verbose results of a bulk write; the writes without a result are
+/// [`WriteOutcome::NotSent`] (the caller decides otherwise when a failure left them without one).
+fn bulk_outcomes(count: usize, results: Option<&VerboseBulkWriteResult>) -> Result<Vec<WriteOutcome>> {
+    let mut outcomes = vec![WriteOutcome::NotSent; count];
+    let Some(results) = results else {
+        return Ok(outcomes);
+    };
+    for &index in results.insert_results.keys() {
+        if let Some(outcome) = outcomes.get_mut(index) {
+            *outcome = WriteOutcome::Inserted;
+        }
+    }
+    for (&index, result) in &results.update_results {
+        if let Some(outcome) = outcomes.get_mut(index) {
+            let mut output = update_output(result.clone())?;
+            if output.upserted_id.is_some() {
+                // bulkWrite counts the inserted document in `n`, which the driver reports as
+                // matched; the update command, as update_one() reports it, does not.
+                output.matched_count = output.matched_count.saturating_sub(1);
+            }
+            *outcome = WriteOutcome::Updated(output);
+        }
+    }
+    for (&index, result) in &results.delete_results {
+        if let Some(outcome) = outcomes.get_mut(index) {
+            *outcome = WriteOutcome::Deleted(result.deleted_count);
+        }
+    }
+    Ok(outcomes)
+}
+
+/// The output of a bulk write that failed: the outcomes of the writes it reports, each refused
+/// write's error, and the failure that left the others without an answer, if one did.
+fn bulk_failure(error: mongodb::error::Error, count: usize) -> Result<BulkWriteOutput> {
+    let source = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<mongodb::error::Error>())
+        .cloned()
+        .map(classify);
+    let mongodb::error::ErrorKind::BulkWrite(failure) = *error.kind else {
+        let error = classify(error);
+        if bulk::never_sent(&error) {
+            return Err(error);
+        }
+        return Ok(BulkWriteOutput {
+            outcomes: vec![WriteOutcome::Unknown; count],
+            write_concern_error: None,
+            error: Some(error),
+        });
+    };
+    let verbose = match failure.partial_result {
+        Some(mongodb::error::PartialBulkWriteResult::Verbose(results)) => Some(results),
+        _ => None,
+    };
+    let mut outcomes = bulk_outcomes(count, verbose.as_ref())?;
+    let answered: Vec<bool> = (0..count).map(|index| outcomes[index] != WriteOutcome::NotSent).collect();
+    let mut refused = vec![false; count];
+    for (index, write) in failure.write_errors {
+        if index < count {
+            outcomes[index] = WriteOutcome::Failed(errors::bulk_write_error(index, write));
+            refused[index] = true;
+        }
+    }
+    if let Some(source) = &source {
+        let outcome = bulk::unanswered(source);
+        for index in 0..count {
+            if !answered[index] && !refused[index] {
+                outcomes[index] = outcome.clone();
+            }
+        }
+    }
+    let write_concern_error = failure.write_concern_errors.into_iter().next().map(errors::bulk_write_concern_error);
+    Ok(BulkWriteOutput { outcomes, write_concern_error, error: source })
+}
+
 fn update_output(result: mongodb::results::UpdateResult) -> Result<UpdateOutput> {
     let upserted_id = result
         .upserted_id
@@ -878,6 +1047,33 @@ impl Backend for DriverBackend {
             run!(collection.delete_one(filter).with_options(options), session)
         };
         Ok(result.map_err(classify)?.deleted_count)
+    }
+
+    async fn bulk_write(
+        &self,
+        writes: Vec<Write>,
+        ordered: bool,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<BulkWriteOutput> {
+        let count = writes.len();
+        let models = writes.iter().map(write_model).collect::<Result<Vec<_>>>()?;
+        let in_transaction = session.as_ref().is_some_and(|session| session.in_transaction());
+        let session = driver_session(session)?;
+        let mut options = BulkWriteOptions::default();
+        options.ordered = Some(ordered);
+        // In a transaction, the transaction's write concern applies (the driver refuses another).
+        if !in_transaction {
+            options.write_concern = self.options.as_ref().and_then(|options| options.write_concern.clone());
+        }
+        let action = self.client.bulk_write(models).with_options(options).verbose_results();
+        match run!(action, session) {
+            Ok(results) => Ok(BulkWriteOutput {
+                outcomes: bulk_outcomes(count, Some(&results))?,
+                write_concern_error: None,
+                error: None,
+            }),
+            Err(error) => bulk_failure(error, count),
+        }
     }
 
     async fn find_and_modify(

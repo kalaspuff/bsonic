@@ -1,10 +1,10 @@
 # bsonic documentation
 
 bsonic is a typed, async MongoDB ORM for Python with a Rust core. This release has the client,
-databases, collections, cursors, sessions, transactions and change streams, typed models, the
-typed paths that build their conditions, sort keys and update actions, the repositories that read
-and write models, indexes declared on models, and an in-memory MongoDB for tests. See the
-[README](../README.md) for what exists so far.
+databases, collections, cursors, sessions, transactions and change streams, typed models and the
+indexes they declare, the typed paths that build their conditions, sort keys and update actions,
+the repositories that read and write models, one document or a batch at a time, and an in-memory
+MongoDB for tests. See the [README](../README.md) for what exists so far.
 
 ## Guides
 
@@ -14,7 +14,8 @@ and write models, indexes declared on models, and an in-memory MongoDB for tests
 - [Queries and updates](guides/queries.md): typed paths, conditions, sort keys and update
   actions, and values from user input.
 - [Reading and writing models](guides/repositories.md): repositories, reads by id, queries and
-  keyset pages, saves of what changed, version checks, updates, upserts, deletes and hooks.
+  keyset pages, saves of what changed, version checks, updates, upserts, deletes, batches and
+  hooks.
 - [Reading and writing documents](guides/reading-and-writing.md): collections of dicts: queries,
   cursors, updates, aggregation, indexes, and values from user input.
 - [Transactions and sessions](guides/transactions-and-sessions.md): transactions and their
@@ -23,7 +24,10 @@ and write models, indexes declared on models, and an in-memory MongoDB for tests
 - [Read preference and concerns](guides/read-preference-and-concerns.md): which members serve
   reads, what data they see, how writes are acknowledged, per database, collection and call.
 - [Errors and retries](guides/errors-and-retries.md): what fails, and what to do about it.
-- [Observability](guides/observability.md): events, logging and metrics.
+- [Observability](guides/observability.md): events and logging, OpenTelemetry spans and
+  metrics, usage records per request, middleware.
+- [Performance](guides/performance.md): what reads and writes cost the client, against PyMongo,
+  and how to measure it again.
 - [Testing](guides/testing.md): the in-memory MongoDB, what it covers and refuses, faults,
   time to live, events and costs in tests.
 

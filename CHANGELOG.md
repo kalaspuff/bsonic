@@ -154,7 +154,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   'bsonic[otel]'`; `Client(telemetry=bsonic.Telemetry(...))`, recorded once the application
   configures an SDK): a `CLIENT` span per command in OpenTelemetry's database conventions for
   MongoDB (`find users`, `getMore users`, ...; never the query's values), `transaction` and
-  `run_transaction` spans, `db.client.operation.duration`, returned rows, documents written,
+  `run_transaction` spans, a `User.save` span around the commands of each model operation that may
+  send several (a write and the read that says why it was refused, a batch, a query's `all()`),
+  `db.client.operation.duration`, returned rows, documents written,
   bytes, retries and the connection pools' `db.client.connection.*` metrics.
   `bsonic.collect()` records each operation's duration, attempts, documents and bytes read and
   written, and errors (`usage.summary()`); `client.use(middleware)` runs code around every
@@ -164,6 +166,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   filter values, the server's error messages or credentials. With telemetry off an operation
   costs about 0.45 µs more Python (2.6 µs end to end on a 150 µs round trip on the sandbox VM;
   `scripts/benchmark_telemetry.py`, [ADR 0016](docs/adr/0016-observability.md)).
+- Batches: `batch_create()`, `batch_put()` and `batch_delete()` of a repository, and
+  `client.batch_writer()`, which collects `create()`, `put()`, `save()`, `update()` and `delete()`
+  of instances of any models and sends them when its `async with` block ends (or at `flush()`).
+  Each write is prepared and explained as the repository's method of the same name does it, and
+  the batch goes in one call: one `bulkWrite` command on MongoDB 8.0 and later; before 8.0, an
+  `insert_many` per collection and a request for each other write, so that every write still gets
+  its own outcome. Inserts alone go as an `insert_many` per collection on every version. A batch
+  writer that writes to several databases sends an operation for each, so that middleware sees
+  the database of every write. Batches are unordered unless `ordered=True`, which stops at the
+  first write that fails, one that matched nothing too. They are not atomic: they return a
+  `BatchWriteResult` (`.created`, `.replaced`, `.updated`, `.deleted`), or raise `BatchWriteError`
+  with each failed write and its error (`.failed`), the writes not sent (`.unsent`), what was
+  written (`.result`) and a `.write_concern_error`. A write whose request lost its answer (or that
+  the client's timeout cut short) fails with `WriteOutcomeUnknownError` and is not sent again
+  ([Batches](docs/guides/repositories.md#batches), [ADR 0017](docs/adr/0017-batch-writes.md)).
 - An in-memory query engine in the Rust core (`bsonic_core::mql`), on which the in-memory MongoDB
   runs: filters (`$expr` included), update operators, replacements and upserts, the sorts, skips
   and limits of finds, find projections with the aggregation expressions they compute, and aggregation
@@ -172,6 +189,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   MongoDB 7.0 or 8.0 does (errors included, and 8.0's slot-based engine where 8.0 uses it) and
   refusing what it does not implement. Differential tests hold it to real servers of both
   releases ([docs/parity](docs/parity/README.md)).
+- `scripts/benchmark.py` measures the client's CPU per call against PyMongo's async client, with
+  dicts, dataclasses and pydantic models: reading 100,000 documents into models took 241 ms of
+  CPU, against 365 ms for PyMongo's dicts and 1.05 s with pydantic's `model_validate()`
+  ([Performance](docs/guides/performance.md)). Both crates forbid `unsafe` code, and a contained
+  `unsafe` module for building instances was declined ([ADR 0018](docs/adr/0018-no-unsafe-code.md)).
 - An in-memory MongoDB for tests: `bsonic.testing.memory_client()` returns a client of a
   deployment that runs in the process on the query engine and answers what bsonic sends as a
   MongoDB 7.0 or 8.0 replica set of one member (or a standalone server) answers it: documents,
@@ -185,7 +207,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `purge_expired()` deletes what TTL indexes say expired; clients share a `MemoryStore`
   (`Client(store=...)`); `capture_events()` collects a client's events. An insert takes about
   66 µs, against 315 µs on a local `mongod` ([Testing](docs/guides/testing.md),
-  [ADR 0017](docs/adr/0017-in-memory-mongodb.md)).
+  [ADR 0019](docs/adr/0019-in-memory-mongodb.md)).
 
 ## [0.1.0] - Unreleased
 

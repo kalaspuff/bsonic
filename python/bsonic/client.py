@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Literal, Self, overload, override
+from typing import TYPE_CHECKING, Any, Final, Literal, Self, overload, override
 from urllib.parse import unquote
 
 from bsonic import _core
@@ -51,9 +51,11 @@ if TYPE_CHECKING:
     from datetime import timedelta
     from types import TracebackType
 
-    from bsonic._core import CallStats
+    from bsonic._core import BsonicError, BulkWriteOutcome, BulkWriteSpec, CallStats
+    from bsonic.batch import BatchWriter
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
     from bsonic.collection import Collection
+    from bsonic.concerns import Concerns
     from bsonic.indexes import IndexReport
     from bsonic.middleware import Middleware
     from bsonic.models import Model
@@ -62,6 +64,9 @@ if TYPE_CHECKING:
     from bsonic.types import Timestamp
 
 __all__ = ["DEFAULT_URI", "Client", "Compressor"]
+
+#: The context of a model-level operation that no span traces (``Client._model_span``).
+_NO_SPAN: Final = contextlib.nullcontext()
 
 #: The connection string of a client created without one: a server on this machine.
 DEFAULT_URI = "mongodb://localhost:27017"
@@ -657,27 +662,33 @@ class Client:
 
         return remove
 
-    @contextlib.contextmanager
-    def _model_span(self, model: type, operation: str) -> Generator[None]:
+    def _model_span(self, model: type | None, operation: str) -> contextlib.AbstractContextManager[None]:
         """A span around a model-level operation, for the model layer: ``with client._model_span(User, "save"):``.
 
         An ``INTERNAL`` span named ``User.save`` (attributes ``bsonic.model``,
-        ``bsonic.operation``), current in the block, so that the spans of the commands the block
-        sends are its children; it fails with the block's exception (its class, never its
-        message). Without tracing it costs one check. Commands of a repository's collection name
-        their model already (``Collection._model``), with or without this span.
+        ``bsonic.operation``; ``model=None``, for writes of several models: named and
+        attributed by the operation alone), current in the block, so that the spans of the
+        commands the block sends are its children; it fails with the block's exception (its
+        class, never its message). Without tracing it costs one check and a shared no-op context.
+        Commands of a repository's collection name their model already (``Collection._model``),
+        with or without this span.
         """
         recorder = self._recorder
-        span = (
-            None
-            if recorder.off
-            else recorder.start_internal(
-                f"{model.__name__}.{operation}", {"bsonic.model": model.__name__, "bsonic.operation": operation}
-            )
-        )
+        if recorder.off:
+            return _NO_SPAN
+        if model is None:
+            span = recorder.start_internal(operation, {"bsonic.operation": operation})
+        else:
+            name = model.__name__
+            span = recorder.start_internal(f"{name}.{operation}", {"bsonic.model": name, "bsonic.operation": operation})
         if span is None:
-            yield
-            return
+            return _NO_SPAN
+        return self._in_span(span, operation)
+
+    @contextlib.contextmanager
+    def _in_span(self, span: Any, operation: str) -> Generator[None]:
+        """Makes ``span`` current in the block, fails it with the block's exception, and ends it."""
+        recorder = self._recorder
         try:
             with recorder.use(span):
                 yield
@@ -879,6 +890,65 @@ class Client:
         core = self._core_client or await self._core()
         major, minor, patch = await self._call("server_version", None, lambda stats: core.server_version(stats=stats))
         return ServerVersion(major, minor, patch)
+
+    # ---- batches -------------------------------------------------------------------------
+
+    def batch_writer(self, *, ordered: bool = False, write_concern: WriteConcern | None = None) -> BatchWriter:
+        """Collects writes of instances, of any models, and sends them together (``async with``).
+
+        The writes are sent when the block ends (or by ``await batch.flush()``): on MongoDB 8.0
+        and later as one ``bulkWrite`` command, which reports each write's outcome; before 8.0,
+        the inserts into each collection as one request and every other write as one of its own.
+        The writes to each database are an operation of their own, which middleware sees. See
+        :class:`~bsonic.BatchWriter`::
+
+            async with client.batch_writer() as batch:
+                batch.create(order)
+                batch.update(account, Account.balance.decrement(amount))
+                batch.delete(cart)
+
+        Args:
+            ordered: Apply the writes in order, and stop at the first that fails (by default
+                MongoDB may apply them in any order, and goes on after a failed write).
+            write_concern: How the writes are acknowledged (default: the client's). The writes of
+                a batch span collections, so the write concerns of databases and collections do
+                not apply.
+
+        Raises:
+            TypeError: An argument of the wrong type.
+        """
+        from bsonic.batch import BatchWriter
+
+        return BatchWriter(self, ordered=ordered, write_concern=write_concern)
+
+    async def _bulk_write(
+        self,
+        writes: Sequence[BulkWriteSpec],
+        *,
+        ordered: bool,
+        concerns: Concerns,
+        target: Database | Collection,
+        session: Session | None = None,
+    ) -> tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]:
+        """Writes on collections, an outcome each, in ``session`` (and its transaction) if given.
+
+        ``target`` is what middleware and spans see the writes act on: their collection, or the
+        database of their collections (a call writes to one database, so that guards of the
+        database see every write).
+
+        See ``CoreClient.bulk_write``: it raises only when nothing was sent.
+        """
+        from bsonic.collection import _native
+        from bsonic.concerns import scoped_core
+
+        core = await scoped_core(self, concerns)
+        native = await _native(self, session)
+        return await self._call(
+            "bulk_write",
+            target,
+            lambda stats: core.bulk_write(writes, ordered=ordered, session=native, stats=stats),
+            session=session,
+        )
 
     # ---- sessions and transactions -------------------------------------------------------
 

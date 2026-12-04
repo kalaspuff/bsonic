@@ -13,6 +13,7 @@
 //!   ([`Error::server`](crate::Error::server), [`Error::duplicate_key`](crate::Error::duplicate_key)),
 //!   so that callers see the same errors from every backend.
 
+pub mod bulk;
 pub mod driver;
 pub mod memory;
 
@@ -312,6 +313,69 @@ pub struct UpdateOutput {
     pub modified_count: u64,
     /// The `_id` of the document an upsert inserted.
     pub upserted_id: Option<RawBson>,
+}
+
+/// What one write of a bulk write does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WriteModel {
+    /// Inserts a document (it has an `_id`).
+    Insert(RawDocumentBuf),
+    /// Updates one or every matching document.
+    Update(UpdateRequest),
+    /// Replaces one document.
+    Replace(ReplaceRequest),
+    /// Deletes one or every matching document.
+    Delete(DeleteRequest),
+}
+
+/// One write of a bulk write: the collection it writes to, and what it does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Write {
+    /// The collection.
+    pub namespace: Namespace,
+    /// What it does.
+    pub model: WriteModel,
+}
+
+impl Write {
+    /// A write of `model` to `namespace`.
+    pub fn new(namespace: Namespace, model: WriteModel) -> Self {
+        Self { namespace, model }
+    }
+}
+
+/// What one write of a bulk write did.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WriteOutcome {
+    /// The document was inserted.
+    Inserted,
+    /// An update or a replacement: what it matched, changed or inserted.
+    Updated(UpdateOutput),
+    /// A deletion: how many documents it deleted.
+    Deleted(u64),
+    /// The server refused it: a [`ErrorKind::Write`] or [`ErrorKind::DuplicateKey`] error with
+    /// the write's position in the bulk write.
+    Failed(Error),
+    /// It was not sent: an ordered bulk write stopped at an earlier write that failed, or the
+    /// request that would have carried it failed before it was sent.
+    NotSent,
+    /// Its request was sent, and no answer came ([`BulkWriteOutput::error`] says why): it may
+    /// have been applied or not.
+    Unknown,
+}
+
+/// What a bulk write did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BulkWriteOutput {
+    /// What each write did, in the order of the writes.
+    pub outcomes: Vec<WriteOutcome>,
+    /// A write concern error: writes were applied but not acknowledged as the write concern
+    /// asks.
+    pub write_concern_error: Option<Error>,
+    /// What stopped a request before every write in it had an answer (a network failure, a
+    /// time limit): the writes it left without one are [`WriteOutcome::Unknown`] or
+    /// [`WriteOutcome::NotSent`].
+    pub error: Option<Error>,
 }
 
 /// The documents of one batch of a cursor, as the server sent them: a BSON array whose values are
@@ -662,6 +726,22 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
         request: DeleteRequest,
         session: Option<&mut dyn SessionPort>,
     ) -> Result<u64>;
+
+    /// Runs writes on any collections, each with an outcome of its own, in order when `ordered`
+    /// (stopping at the first that fails). Only failures that leave writes without an answer
+    /// (the connection, a time limit) are an `Err`, and only when no write has an outcome yet;
+    /// later ones are [`BulkWriteOutput::error`]. The default sends the inserts into each
+    /// collection as one `insert_many` and every other write as a request of its own
+    /// ([`bulk::write_each`]), as for servers before MongoDB 8.0, which have no `bulkWrite`
+    /// command.
+    async fn bulk_write(
+        &self,
+        writes: Vec<Write>,
+        ordered: bool,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<BulkWriteOutput> {
+        bulk::write_each(self, writes, ordered, session).await
+    }
 
     /// Changes one document atomically and returns it (before or after the change, as the
     /// request asks), or `None` when nothing matched and nothing was inserted. The default

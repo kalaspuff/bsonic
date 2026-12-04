@@ -1260,26 +1260,45 @@ await users.batch_delete([user, other_id])
 async with client.batch_writer() as batch:  # several kinds of write, several collections
     batch.create(order)
     batch.update(account, Account.balance.decrement(amount))
+    batch.save(profile)  # what changed, if anything
     batch.delete(cart)
 ```
 
+- Each write of a batch is the write of one document that the repository's method of the same
+  name makes (`create`, `put`, `save`, `update`, `delete`): the same hooks, model validators,
+  automatic fields, filters and errors. Every write is prepared (hooks before the write,
+  validators, encodings) before the first is sent: one that raises stops the batch, and nothing
+  is sent. A batch writes each instance once.
 - Batches are unordered by default: MongoDB may run their writes in any order, and goes on
   after an error ([`bulkWrite` command][bulk-write-command]). `ordered=True` stops at the first
-  error.
-- bsonic splits a batch at MongoDB's limit of 100,000 writes per request ([limits][limits]) and
-  at the message size.
-- On 8.0, a batch writer sends one `bulkWrite` command across collections, which reports the
-  result of each write ([`bulkWrite` command][bulk-write-command]). On 7.0, it sends a request per
+  error, a write that matched nothing too: MongoDB goes on after those, so each write that may
+  match nothing ends a request of an ordered batch, and the next request goes only if it did not
+  fail.
+- The driver splits a batch at MongoDB's limit of 100,000 writes per request ([limits][limits])
+  and at the message size.
+- On 8.0, a batch sends one `bulkWrite` command across the collections of a database, which
+  reports the result of each write ([`bulkWrite` command][bulk-write-command]); a batch writer
+  that writes to several databases sends an operation for each, so that middleware sees the
+  database of every write. On 7.0 there is a command per
   collection and kind of write, and the `update` and `delete` commands report totals for the
   request ([`update`][update-command]), which cannot say which write matched nothing. So on 7.0,
-  each conditional write (versioned, or with `condition=`) goes as a request of its own, sent
-  concurrently (one after another with `ordered=True`): every write still gets its own answer, at
-  the cost of more requests.
+  the inserts into each collection go as one `insert_many`, which reports each refused document,
+  and every other write as a request of its own, sent concurrently (one after another with
+  `ordered=True`): every write still gets its own answer, at the cost of more requests
+  ([ADR 0017](../adr/0017-batch-writes.md)). A batch of inserts alone goes as one `insert_many`
+  per collection on 8.0 too: the driver spends four times the client's CPU on a `bulkWrite`
+  command of inserts and its verbose results.
 - A failed write does not fail the batch silently: `BatchWriteError.failed` lists each failed
-  write with its specific error (`UniqueConstraintError`, ...), and `.result` counts what was
-  done. The writes that succeeded bind their instances and run their `after_*` hooks. This is
-  dynamoxy's `UnprocessedItemsError`, renamed because MongoDB reports an error for each failed
-  write rather than leaving items unprocessed.
+  write with its specific error (`UniqueConstraintError`, ...), `.unsent` the writes an ordered
+  batch did not send, and `.result` counts what was done (a `BatchWriteResult`, which batches
+  return when every write succeeded). The writes that succeeded bind their instances and run
+  their `after_*` hooks. This is dynamoxy's `UnprocessedItemsError`, renamed because MongoDB
+  reports an error for each failed write rather than leaving items unprocessed. A write whose
+  request lost its answer fails with `WriteOutcomeUnknownError`, and is not sent again.
+- Updates in a batch send `updateOne`, as `update(returning=False)` does: the instance is left as
+  it was. A batch writer uses the client's write concern, or its own
+  (`client.batch_writer(write_concern=...)`), since its writes span collections; a repository's
+  batches use its collection's.
 - Batches are not atomic; transactions are.
 
 ### 6.7 Cancellation and unknown outcomes
@@ -1607,7 +1626,7 @@ BsonicError
 │   ├── IndexConflictError                .index
 │   ├── CursorNotFoundError, ExecutionTimeoutError
 │   └── AuthenticationError, AuthorizationError
-├── BatchWriteError                       .failed, .result
+├── BatchWriteError                       .failed, .unsent, .result, .write_concern_error
 ├── ChangeStreamInvalidatedError          .resume_token
 ├── TransportError                        network failures, server selection and timeouts
 │   └── WriteOutcomeUnknownError          .document; not retryable (section 6.7)
@@ -1788,12 +1807,12 @@ Python. bsonic does that work once, in Rust, from the bytes the server sent.
 
    Instance building sits behind one narrow interface in the binding: create an instance, set a
    field, set a pydantic model's state, and read a field for encoding. Both crates keep
-   `forbid(unsafe_code)`, so for now these four functions are safe PyO3 calls (`object.__new__`,
+   `forbid(unsafe_code)`, so these four functions are safe PyO3 calls (`object.__new__`,
    `object.__setattr__`, `getattr`). In the spike, they decoded 2 to 4.4 times faster than
-   PyMongo plus Python. They took 21 to 61% longer than a contained `unsafe` module would, with
-   the class's `tp_alloc` and slot writes at offsets into new instances. Whether to allow that
-   module is the maintainer's decision. If it is allowed, it replaces those four functions and
-   nothing else ([performance.md](performance.md#unsafe-in-the-binding)).
+   PyMongo plus Python. They took 21 to 61% longer than a contained `unsafe` module would have,
+   with the class's `tp_alloc` and slot writes at offsets into new instances; that module was
+   declined, since a bug in it would crash the process rather than raise
+   ([ADR 0018](../adr/0018-no-unsafe-code.md), [performance.md](performance.md#unsafe-in-the-binding)).
 5. **The loop stays responsive.** A batch is converted on the event loop's thread, which holds
    the GIL anyway, in steps bounded by a time budget. Between steps, other tasks run, as in
    dynamoxy's asyncio bridge ([dynamoxy ADR 0010][dynamoxy-adr-0010]). bsonic's budget is about
@@ -1821,15 +1840,17 @@ objects that Python needs anyway.
 The spike behind these choices, with its numbers and how to reproduce them, is in
 [performance.md](performance.md).
 
-**Measuring.** `scripts/benchmark.py` will compare bsonic with PyMongo's async client
-(`AsyncMongoClient`) on the same server. It measures CPU per call and per document, for `get`
-of one document, `find` of 100 and of 10,000 documents of a 10-field model with an embedded
-document, `insert` of one, and a batch insert of 1,000. Each is measured as native models,
-pydantic models, PyMongo's dicts, and pydantic's `model_validate()` of those dicts. These are
-targets, not results: building instances should cost no more CPU than PyMongo spends building
-dicts of the same documents, and exact pydantic models read without `validate_reads` should
-cost a fraction of `model_validate()`. Performance claims in docs and pull requests come from this
-benchmark, with how it was run.
+**Measuring.** `scripts/benchmark.py` compares bsonic with PyMongo's async client
+(`AsyncMongoClient`) on the same server. It measures the client's CPU per call for `get` of one
+document, `find` of 100, 10,000 and 100,000 documents of a 10-field model with an embedded
+document, `insert` of one, and a batch insert of 1,000, as native models and dicts in bsonic, and
+as PyMongo's dicts, dataclasses built from them, and pydantic's `model_validate()` of them. The
+target was that building instances should cost no more CPU than PyMongo spends building dicts of
+the same documents: native models read 100,000 documents with 241 ms of CPU, against 365 ms for
+PyMongo's dicts and 1.05 s for `model_validate()`
+([the performance guide](../guides/performance.md)). The target for exact pydantic models that
+bsonic's plans read without `validate_reads` is a fraction of `model_validate()`'s CPU.
+Performance claims in docs and pull requests come from this benchmark, with how it was run.
 
 ## 16. Left out on purpose
 
@@ -1900,12 +1921,14 @@ Each has a recommendation, which this document assumes until someone decides oth
     a key that other readers see. **Recommendation:** refuse it, and point at `version()`.
 13. **Conditional writes in batches on 7.0.** One request each gives every write its own answer;
     one request per collection is faster but can only report how many matched nothing.
-    **Recommendation:** one request each, sent concurrently, until 7.0 is dropped.
+    **Decided:** one request for each write other than an insert, sent concurrently, until 7.0 is
+    dropped ([ADR 0017](../adr/0017-batch-writes.md)).
 14. **Index names.** MongoDB's key-based names let bsonic recognize indexes made by hand, but
-    collide when partial filters or collations differ. **Recommendation:** key-based names for
-    plain indexes, and a hash suffix for those with a partial filter or a collation
-    ([section 3.11](#311-indexes-declared-on-the-model)), rather than bsonic's own names for every
-    index.
+    collide when partial filters or collations differ. **Decided:** key-based names for plain
+    indexes, and a hash suffix for those with a partial filter or a collation
+    ([section 3.11](#311-indexes-declared-on-the-model),
+    [ADR 0015](../adr/0015-indexes-declared-on-models.md)), rather than bsonic's own names for
+    every index.
 
 ## 18. Names: dynamoxy and bsonic
 

@@ -184,6 +184,12 @@ impl std::ops::DerefMut for Error {
     }
 }
 
+impl From<ErrorInfo> for Error {
+    fn from(info: ErrorInfo) -> Self {
+        Self(Box::new(info))
+    }
+}
+
 impl Error {
     /// An error of `kind` with `message`, without a code.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {

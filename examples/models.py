@@ -1,4 +1,4 @@
-"""Models: indexes, create, read, query, page, save with a version check, and update atomically.
+"""Models: indexes, create, read, query, page, save with a version check, update atomically, batches.
 
 Run against a local server: uv run python examples/models.py
 (``python scripts/mongodb.py run -- uv run python examples/models.py`` starts one for it).
@@ -54,8 +54,18 @@ async def main(client: bsonic.Client | None = None, database: str = "bsonic_exam
         grace, created = await users.get_or_create(User.email == "grace@example.com", name="Grace", age=85)
         assert created
         await grace.update(User.tags.append(["navy"]))
-        for number in range(4):
-            await users.create(User(email=f"user{number}@example.com", name=f"User {number}", age=20 + number))
+        # Batches: one request, and an outcome for each write.
+        batched = await users.batch_create(
+            [User(email=f"user{number}@example.com", name=f"User {number}", age=20 + number) for number in range(4)]
+        )
+        failures: list[str] = []
+        try:
+            async with app.batch_writer() as batch:  # writes of any models, sent as the block ends
+                batch.update(grace, User.visits.increment())
+                batch.create(User(email="grace@example.com", name="Grace again"))
+        except bsonic.BatchWriteError as error:  # not atomic: the update was made
+            failures.extend(f"{failed.kind}: {type(failed.error).__name__}" for failed in error.failed)
+            batched += error.result
 
         # Instances that a repository read or wrote write themselves. save() sends $set and $unset
         # of what changed, and only if nobody wrote the document since it was read.
@@ -110,6 +120,7 @@ async def main(client: bsonic.Client | None = None, database: str = "bsonic_exam
             "removed": removed,
             "ada": (stored.name, stored.age, stored.visits, stored.tags),
             "indexes": sorted(entry.name for entry in report.created),
+            "batched": (batched.created, batched.updated, failures),
         }
 
 
