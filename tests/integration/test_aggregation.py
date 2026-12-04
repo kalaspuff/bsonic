@@ -1,0 +1,445 @@
+"""Aggregations of models on a real server and the in-memory MongoDB: stages, results, options and cursors."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind
+from pydantic import BaseModel
+
+import bsonic
+from bsonic import Attr, F, ObjectId, field
+
+
+class Address(bsonic.Document):
+    city: Attr[str]
+
+
+class User(bsonic.Model, collection="users"):
+    name: Attr[str]
+    age: Attr[int | None] = field(default=None)
+    score: Attr[float] = field(default=0.0)
+    balance: Attr[Decimal] = field(default=Decimal(0))
+    online: Attr[timedelta] = field(default=timedelta(0))
+    tags: Attr[list[str]] = field(default_factory=list)
+    address: Attr[Address | None] = field(default=None)
+    active: Attr[bool] = field(default=True)
+
+    by_age = bsonic.Index("age")
+
+
+class Order(bsonic.Model, collection="orders"):
+    customer_id: Attr[ObjectId]
+    total: Attr[float]
+    placed: Attr[datetime]
+
+
+class Customer(bsonic.Model, collection="customers"):
+    name: Attr[str]
+
+    shard_key = bsonic.ShardKey(bsonic.hashed("id"))
+
+
+class Purchase(bsonic.Model, collection="purchases"):
+    customer_id: Attr[ObjectId]
+    total: Attr[float]
+
+    shard_key = bsonic.ShardKey("customer_id", "id")
+
+
+class Animal(bsonic.Model, collection="animals"):
+    name: Attr[str]
+    owner_id: Attr[ObjectId | None] = field(default=None)
+
+
+class Dog(Animal, entity="dog"):
+    pass
+
+
+class Cat(Animal, entity="cat"):
+    pass
+
+
+class CityStats(bsonic.Document):
+    city: Attr[str] = field(stored_name="_id")
+    users: Attr[int]
+    average_age: Attr[float | None] = field(default=None)
+    total_score: Attr[float] = field(default=0.0)
+    total_balance: Attr[Decimal] = field(default=Decimal(0))
+    online: Attr[timedelta] = field(default=timedelta(0))
+    youngest: Attr[int | None] = field(default=None)
+    oldest: Attr[int | None] = field(default=None)
+    names: Attr[list[str]] = field(default_factory=list)
+    ages: Attr[set[int | None]] = field(default_factory=set)
+
+
+class Card(bsonic.Document):
+    name: Attr[str]
+    label: Attr[str] = field(default="")
+
+
+class Spender(bsonic.Document):
+    id: Attr[ObjectId] = field(stored_name="_id")
+    name: Attr[str]
+    spent: Attr[float]
+    orders: Attr[int]
+
+
+class Latest(bsonic.Model, collection="latest_orders"):
+    """A model as a result: the id is the group's key."""
+
+    total: Attr[float]
+
+
+class Line(BaseModel):
+    city: str
+    users: int
+
+
+CITIES = [("Ada", "London", 36), ("Grace", "New York", 85), ("Edsger", "Rotterdam", 72), ("Alan", "London", None)]
+
+
+async def people(client: bsonic.Client) -> list[User]:
+    users = client.model(User)
+    created = []
+    for position, (name, city, age) in enumerate(CITIES):
+        user = User(
+            name=name,
+            age=age,
+            score=position + 0.5,
+            balance=Decimal(position),
+            online=timedelta(minutes=position),
+            tags=["user", name.lower()],
+            address=Address(city=city),
+        )
+        created.append(await users.create(user))
+    return created
+
+
+async def test_groups_decode_into_a_result_model(models: bsonic.Client) -> None:
+    await people(models)
+    stats = await (
+        User.aggregate(models)
+        .match(User.active == True)  # noqa: E712 - a condition, not a comparison
+        .sort(User.name)
+        .group(
+            User.address.city,
+            users=bsonic.count(),
+            average_age=bsonic.avg(User.age),
+            total_score=bsonic.sum(User.score),
+            total_balance=bsonic.sum(User.balance),
+            online=bsonic.sum(User.online),
+            youngest=bsonic.min(User.age),
+            oldest=bsonic.max(User.age),
+            names=bsonic.push(User.name),
+            ages=bsonic.add_to_set(User.age),
+        )
+        .into(CityStats)
+        .sort(CityStats.users.desc(), CityStats.city)
+        .all()
+    )
+    assert [type(item) for item in stats] == [CityStats] * 3
+    london, new_york, _ = stats
+    assert london == CityStats(
+        city="London",
+        users=2,
+        average_age=36.0,
+        total_score=4.0,
+        total_balance=Decimal(3),
+        online=timedelta(minutes=3),
+        youngest=36,
+        oldest=36,
+        names=["Ada", "Alan"],
+        ages={36, None},  # null is a value; a missing field adds nothing
+    )
+    assert new_york.city == "New York"
+    assert new_york.users == 1
+    assert new_york.average_age == 85.0
+
+
+async def test_results_without_a_model_are_dicts(models: bsonic.Client) -> None:
+    await people(models)
+    rows = await (
+        User.aggregate(models)
+        .group({"city": User.address.city}, users=bsonic.count())
+        .sort(F("users").desc(), F("_id.city"))
+        .all()
+    )
+    assert rows == [
+        {"_id": {"city": "London"}, "users": 2},
+        {"_id": {"city": "New York"}, "users": 1},
+        {"_id": {"city": "Rotterdam"}, "users": 1},
+    ]
+    assert await User.aggregate(models).group(None, users=bsonic.count()).one() == {"_id": None, "users": 4}
+
+
+async def test_first_one_and_all(models: bsonic.Client) -> None:
+    await people(models)
+    by_age = User.aggregate(models).match(User.age != None).sort(User.age.desc()).project(Card)  # noqa: E711
+    assert await by_age.first() == Card(name="Grace")
+    assert [card.name for card in await by_age.all()] == ["Grace", "Edsger", "Ada"]
+    assert await User.aggregate(models).match(User.name == "Nobody").first() is None
+    with pytest.raises(bsonic.DocumentNotFoundError, match="has no result"):
+        await User.aggregate(models).match(User.name == "Nobody").one()
+    with pytest.raises(ValueError, match="several results"):
+        await by_age.one()
+    assert await by_age.limit(1).one() == Card(name="Grace")
+
+
+async def test_cursors_read_batches_with_the_next_in_flight(models: bsonic.Client) -> None:
+    users = models.model(User)
+    await users.collection.insert_many({"name": f"User {number:03}", "age": number} for number in range(250))
+    ordered = User.aggregate(models).sort(User.age).project(Card).batch_size(100)
+    assert [card.name for card in await ordered.all()] == [f"User {number:03}" for number in range(250)]
+    async with ordered.cursor() as cursor:
+        sizes = [len(batch) async for batch in cursor.batches()]
+    assert sizes == [100, 100, 50]
+    async with ordered.prefetch(0).cursor() as cursor:
+        first = await anext(cursor)
+        assert first.name == "User 000"
+        rest = [len(batch) async for batch in cursor.batches()]
+    assert rest == [99, 100, 50]
+    seen = []
+    async for card in ordered:
+        seen.append(card.name)
+        if len(seen) == 150:
+            break
+    assert seen[-1] == "User 149"
+    async with ordered.cursor() as cursor:
+        async for _ in cursor:
+            break
+    assert [card.name async for card in ordered.limit(3)] == ["User 000", "User 001", "User 002"]
+
+
+async def test_projections_send_constants_as_literals(models: bsonic.Client) -> None:
+    await people(models)
+    cards = await User.aggregate(models).sort(User.name).project(Card, label="$name").limit(2).all()
+    assert cards == [Card(name="Ada", label="$name"), Card(name="Alan", label="$name")]
+    renamed = await User.aggregate(models).sort(User.name).project(Card, name=User.address.city).first()
+    assert renamed == Card(name="London")
+    # The documents can hold what MongoDB would read as an operator or a path: values stay values.
+    await models.model(User).create(User(name="$age"))
+    found = await User.aggregate(models).match(User.name == "$age").project(Card, label="{'$gt': 1}").all()
+    assert found == [Card(name="$age", label="{'$gt': 1}")]
+
+
+async def test_unwind_gives_a_document_per_element(models: bsonic.Client) -> None:
+    await people(models)
+    await models.model(User).create(User(name="Nobody", tags=[]))
+    tags = await (
+        User.aggregate(models)
+        .unwind(User.tags)
+        .group(User.tags, users=bsonic.count())
+        .sort(F("users").desc(), F("_id"))
+        .limit(2)
+        .all()
+    )
+    assert tags == [{"_id": "user", "users": 4}, {"_id": "ada", "users": 1}]
+    kept = await (
+        User.aggregate(models)
+        .match(User.name.is_in(["Nobody", "Ada"]))
+        .unwind(User.tags, preserve_empty=True, include_index="position")
+        .sort(User.name, F("position"))
+        .project(Card, label=F("tags"))
+        .all()
+    )
+    assert kept == [Card(name="Ada", label="user"), Card(name="Ada", label="ada"), Card(name="Nobody", label="")]
+
+
+async def test_lookups_add_the_documents_of_another_model(models: bsonic.Client) -> None:
+    ada, grace, *_ = await people(models)
+    orders = models.model(Order)
+    placed = datetime(2026, 12, 1, tzinfo=UTC)
+    for number, (customer, total) in enumerate([(ada, 10.0), (ada, 20.0), (grace, 5.0)]):
+        await orders.create(Order(customer_id=customer.id, total=total, placed=placed + timedelta(days=number)))
+    spenders = await (
+        User.aggregate(models)
+        .lookup(Order, local=User.id, foreign=Order.customer_id, into="orders")
+        .unwind(F("orders"))
+        .match(Order.total >= 5)  # the paths of Order name the documents the lookup added
+        .group(User.id, name=bsonic.first(User.name), spent=bsonic.sum(Order.total), orders=bsonic.count())
+        .into(Spender)
+        .sort(Spender.spent.desc())
+        .all()
+    )
+    assert spenders == [
+        Spender(id=ada.id, name="Ada", spent=30.0, orders=2),
+        Spender(id=grace.id, name="Grace", spent=5.0, orders=1),
+    ]
+    # A model as the result: the latest order of each customer, its id the customer's.
+    latest = await (
+        Order.aggregate(models)
+        .sort(Order.placed.desc())
+        .group(Order.customer_id, total=bsonic.first(Order.total))
+        .into(Latest)
+        .sort(Latest.total)
+        .all()
+    )
+    assert [(item.id, item.total) for item in latest] == [(grace.id, 5.0), (ada.id, 20.0)]
+    assert not latest[0].is_loaded  # results, not stored documents: not bound to a repository
+    with pytest.raises(RuntimeError, match="not bound"):
+        await latest[0].save()
+    everyone = await (
+        User.aggregate(models)
+        .lookup(Order, local=User.id, foreign=Order.customer_id, into="orders")
+        .sort(User.name)
+        .all()
+    )
+    assert [(row["name"], len(row["orders"])) for row in everyone] == [
+        ("Ada", 2),
+        ("Alan", 0),
+        ("Edsger", 0),
+        ("Grace", 1),
+    ]
+
+
+async def test_sharded_collections_group_and_look_up_across_shards(models: bsonic.Client, topology: str) -> None:
+    if topology == "sharded":
+        await models.shard_collection(Customer)
+        await models.shard_collection(Purchase)
+    customers = [await models.model(Customer).create(Customer(name=f"c{number}")) for number in range(20)]
+    for number, customer in enumerate(customers):
+        for total in range(number % 3):
+            await models.model(Purchase).create(Purchase(customer_id=customer.id, total=float(total + 1)))
+    totals = await (
+        Customer.aggregate(models)
+        .lookup(Purchase, local=Customer.id, foreign=Purchase.customer_id, into="purchases")
+        .unwind(F("purchases"), preserve_empty=True)
+        .group(Customer.name, spent=bsonic.sum(Purchase.total))
+        .sort(F("spent").desc(), F("_id"))
+        .all()
+    )
+    assert len(totals) == 20
+    assert totals[0] == {"_id": "c11", "spent": 3.0}
+    assert totals[-1] == {"_id": "c9", "spent": 0}
+    assert await Purchase.aggregate(models).group(None, spent=bsonic.sum(Purchase.total)).one() == {
+        "_id": None,
+        "spent": 7 * 1.0 + 6 * 3.0,
+    }
+
+
+async def test_polymorphic_models_aggregate_and_look_up_their_own_entities(models: bsonic.Client) -> None:
+    ada, *_ = await people(models)
+    await models.model(Dog).create(Dog(name="Rex", owner_id=ada.id))
+    await models.model(Cat).create(Cat(name="Tom", owner_id=ada.id))
+    await models.model(Animal).create(Animal(name="Plain", owner_id=ada.id))
+    assert await Dog.aggregate(models).group(None, n=bsonic.count()).one() == {"_id": None, "n": 1}
+    assert await Animal.aggregate(models).group(None, n=bsonic.count()).one() == {"_id": None, "n": 3}
+    row = await (
+        User.aggregate(models)
+        .match(User.id == ada.id)
+        .lookup(Dog, local=User.id, foreign=Dog.owner_id, into="dogs")
+        .lookup(Animal, local=User.id, foreign=Animal.owner_id, into="animals")
+        .one()
+    )
+    assert [dog["name"] for dog in row["dogs"]] == ["Rex"]
+    assert sorted(animal["name"] for animal in row["animals"]) == ["Plain", "Rex", "Tom"]
+    # The type attribute picks the class each result decodes into.
+    animals = await Animal.aggregate(models).sort(Animal.name).project(Animal).all()
+    assert [type(animal) for animal in animals] == [Animal, Dog, Cat]
+
+
+async def test_results_decode_into_pydantic_models(models: bsonic.Client) -> None:
+    await people(models)
+    lines = await (
+        User.aggregate(models)
+        .group(User.address.city, users=bsonic.count())
+        .project(Line, city=F("_id"), users=F("users"))
+        .all()
+    )
+    assert sorted(lines, key=lambda line: line.city) == [
+        Line(city="London", users=2),
+        Line(city="New York", users=1),
+        Line(city="Rotterdam", users=1),
+    ]
+
+
+async def test_results_that_do_not_fit_follow_the_decode_error_policy(models: bsonic.Client) -> None:
+    await people(models)
+    skipped: list[bsonic.Event] = []
+    models.on(bsonic.EventKind.DOCUMENT_SKIPPED, skipped.append)
+    # Raw stages are not checked: a group whose users are text does not fit CityStats.
+    raw = bsonic.raw_pipeline([{"$group": {"_id": "$address.city", "users": {"$first": "$name"}}}])
+    mixed = User.aggregate(models).stage(raw).into(CityStats)
+    with pytest.raises(bsonic.DocumentDecodeError, match="users"):
+        await mixed.all()
+    assert await mixed.on_decode_error("skip").all() == []
+    assert len(skipped) == 3
+    assert skipped[0].fields["fields"] == ["users"]
+    replaced = await mixed.on_decode_error(lambda error: CityStats(city="?", users=0)).all()
+    assert replaced == [CityStats(city="?", users=0)] * 3
+
+
+async def test_raw_stages_and_options_reach_the_server(models: bsonic.Client) -> None:
+    await models.ensure_indexes(User)
+    await people(models)
+    sample = (
+        User.aggregate(models, bsonic.raw_pipeline([{"$match": {"age": {"$gte": 50}}}]))
+        .sort(User.age)
+        .hint(User.by_age)
+        .allow_disk_use()
+        .timeout(timedelta(seconds=10))
+        .comment("a report")
+        .read_concern("majority")
+        .read_preference("primaryPreferred")
+        .project(Card)
+    )
+    assert [card.name for card in await sample.all()] == ["Edsger", "Grace"]
+    with pytest.raises(bsonic.ServerError):
+        await User.aggregate(models).hint("no_such_index").all()
+
+
+@pytest.mark.server("the in-memory MongoDB refuses aggregate's let variables")
+async def test_let_variables_pass_values_to_raw_stages(models: bsonic.Client) -> None:
+    await people(models)
+    minimum = 70
+    label = "$name"  # imagine this came from a request
+    stage = bsonic.raw_pipeline(
+        [{"$match": {"$expr": {"$gte": ["$age", "$$minimum"]}}}, {"$set": {"label": "$$label"}}]
+    )
+    found = await User.aggregate(models).let(minimum=minimum, label=label).stage(stage).sort(User.age).into(Card).all()
+    assert found == [Card(name="Edsger", label="$name"), Card(name="Grace", label="$name")]
+
+
+@pytest.mark.server("the in-memory MongoDB compares strings by their bytes only (the simple collation)")
+async def test_collations_order_and_group_by_language(models: bsonic.Client) -> None:
+    users = models.model(User)
+    for name in ("b", "A", "a", "B"):
+        await users.create(User(name=name))
+    rows = await (
+        User.aggregate(models)
+        .collation({"locale": "en", "strength": 2})
+        .group(User.name, users=bsonic.count())
+        .sort(F("_id"))
+        .all()
+    )
+    assert [(row["_id"].lower(), row["users"]) for row in rows] == [("a", 2), ("b", 2)]
+
+
+async def test_aggregations_are_spans_of_the_model(
+    connect: Callable[..., bsonic.Client], app_name: str, database: bsonic.Database
+) -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    telemetry = bsonic.Telemetry(tracer_provider=provider, metrics=False)
+    async with connect(app_name=app_name, default_database=database.name, telemetry=telemetry) as client:
+        await client.model(User).collection.insert_many({"name": f"u{number}"} for number in range(5))
+        with bsonic.collect() as usage:
+            assert len(await User.aggregate(client).project(Card).batch_size(2).all()) == 5
+    provider.shutdown()
+    spans = exporter.get_finished_spans()
+    (parent,) = [span for span in spans if span.name == "User.aggregate"]
+    assert parent.kind is SpanKind.INTERNAL
+    parent_id = parent.context.span_id if parent.context is not None else None
+    first, *more = [span.name for span in spans if span.parent is not None and span.parent.span_id == parent_id]
+    assert (first, set(more)) == ("aggregate users", {"getMore users"})
+    operations = {record.operation for record in usage.records}
+    assert operations == {"aggregate", "get_more"}
+    assert {record.model for record in usage.records} == {"User"}
