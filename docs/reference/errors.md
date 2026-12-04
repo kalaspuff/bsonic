@@ -18,8 +18,10 @@ carry them as attributes: `DuplicateKeyError.key_value`.
 ```text
 BsonicError
 ├── ConfigurationError          invalid settings or connection string
-├── ValidationError             an invalid request, refused before it is sent
-│   └── InvalidDocumentError    a value that cannot be stored as BSON
+├── ValidationError             an invalid request or value, refused before it is sent  .errors
+│   ├── InvalidDocumentError    a value that cannot be stored as BSON
+│   └── DocumentDecodeError     a stored document that does not fit its model     .model .id .errors
+├── FieldNotLoadedError         a field without a value (also an AttributeError)
 ├── ServerError                 MongoDB refused the operation
 │   ├── CommandError            a command failed
 │   ├── WriteError              a write was refused                  .index
@@ -38,7 +40,9 @@ BsonicError
 | --- | --- | --- |
 | `BsonicError` | Base class | Catch it to handle every bsonic failure |
 | `ConfigurationError` | `Client(...)` with invalid settings, or a connection string that does not parse (the password is hidden in the message) | Fix the setting the message names |
-| `ValidationError` | An update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many` | Fix the request; to replace a document use `replace_one`, to change fields `update_one` |
+| `ValidationError` | A value that a model's field refuses (`.errors` lists each problem), an update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many` | Fix the value or the request; to replace a document use `replace_one`, to change fields `update_one` |
+| `DocumentDecodeError` | A stored document does not fit its model: a value of another type, a required field missing, a key that an `undeclared="forbid"` model does not declare. The message names the model, the fields and the stored BSON types, never the values | `.errors` lists the fields, `.id` is the document's `_id`: fix the document, or read it with an `@bsonic.upgrade` method |
+| `FieldNotLoadedError` | A field without a value was read: a projection left it out, or bsonic sets it on the first write (`created_at`). It is an `AttributeError`, so `getattr(user, "email", None)` and `hasattr()` work | Read the document with the field, or write it first |
 | `InvalidDocumentError` | A value BSON cannot store (a naive datetime, a set, an int over 64 bits, a key with NUL), named by its path (`document.tags[1]`) | Convert the value as the message says |
 | `ServerError` | Base class of the server's refusals | Check `.code` and `.code_name` |
 | `CommandError` | A command failed (an unknown index name in a hint, a conflicting index, a bad operator) | Fix the command; `.code` says why |
@@ -52,6 +56,16 @@ BsonicError
 | `AuthenticationError` | The server refused the credentials (code 18) | Check the user, password and `auth_source` |
 | `InvalidResponseError` | A reply bsonic cannot read (a datetime outside years 1-9999, a DBPointer) | Convert the stored value, or report a bug |
 | `ShutdownError` | The client is closed, was created before `fork()`, or the interpreter is exiting | Create a new `Client` |
+
+Validation errors of models list their problems in `.errors`, one `FieldError` each:
+
+| `FieldError` | |
+| --- | --- |
+| `.path` | Where: a field (`"email"`), a path into it (`"address.city"`, `"tags[2]"`, `"labels['de']"`), or `"__model__"` for a `@bsonic.validator` |
+| `.message` | What is wrong and what is allowed |
+| `.value` | The offending value, when known (left out of `str()` and `repr()`) |
+
+Messages mask the keys of dicts (`labels[…]`), which may be data; `.path` keeps them.
 
 Errors pickle and copy with their attributes, so they cross process boundaries
 (`multiprocessing`, task queues) intact.

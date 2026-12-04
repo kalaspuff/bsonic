@@ -8,6 +8,8 @@ from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final, Literal, Self, TypedDict, final, overload
 
+from bsonic.errors import FieldError
+
 __version__: Final[str]
 CORE_VERSION: Final[str]
 
@@ -21,7 +23,10 @@ class BsonicError(Exception):
     details: dict[str, Any] | None
 
 class ConfigurationError(BsonicError): ...
-class ValidationError(BsonicError): ...
+
+class ValidationError(BsonicError):
+    errors: tuple[FieldError, ...]
+
 class InvalidDocumentError(ValidationError): ...
 class ServerError(BsonicError): ...
 class CommandError(ServerError): ...
@@ -271,6 +276,8 @@ class CoreCursor[T]:
 class RawBatch:
     """The documents of one batch of a cursor, as the server sent them (BSON, not decoded)."""
 
+    @staticmethod
+    def from_documents(documents: Sequence[bytes]) -> RawBatch: ...
     @property
     def nbytes(self) -> int: ...
     def __len__(self) -> int: ...
@@ -278,6 +285,65 @@ class RawBatch:
     def documents(self) -> list[bytes]: ...
     def decode(self) -> list[Document]: ...
 
+#: How a field's values are read and written (``python/bsonic/schema.py`` builds them): a name
+#: (``"str"``) or a tuple whose first item says what it is (``("list", kind)``, ...).
+type Kind = str | tuple[Any, ...]
+
+#: What a missing key reads as: ``("required",)``, ``("empty",)``, ``("value", v)``, ``("factory", f)``.
+type Missing = tuple[str] | tuple[str, Any]
+
+@final
+class DocumentPlan:
+    """How the documents of one model class are read and written (defined once, by its schema)."""
+
+    def __new__(cls, model: type, name: str) -> Self: ...
+    def define(
+        self,
+        fields: Sequence[tuple[str, str, Kind, Missing, Sequence[str]]],
+        *,
+        undeclared: str = "keep",
+        extra_slot: str | None = None,
+        raw_slot: str | None = None,
+        entities: tuple[str, Mapping[str, DocumentPlan], bool] | None = None,
+        entity: tuple[str, Any] | None = None,
+    ) -> None: ...
+    def register_entity(self, name: str, plan: DocumentPlan) -> None: ...
+    @property
+    def defined(self) -> bool: ...
+    @property
+    def cls(self) -> type: ...
+
+@final
+class RawDocument:
+    """One BSON document as bytes, written as it is wherever a document or a value goes."""
+
+    def __new__(cls, data: bytes) -> Self: ...
+    def __bytes__(self) -> bytes: ...
+    @property
+    def nbytes(self) -> int: ...
+    def decode(self) -> Document: ...
+
+def decode_model(
+    plan: DocumentPlan,
+    data: bytes,
+    *,
+    keep_raw: bool = True,
+    partial: bool = False,
+    bind: Sequence[tuple[str, Any]] | None = None,
+    target: object | None = None,
+) -> Any: ...
+def decode_models(
+    plan: DocumentPlan,
+    batch: RawBatch,
+    *,
+    keep_raw: bool = True,
+    partial: bool = False,
+    bind: Sequence[tuple[str, Any]] | None = None,
+    errors: list[tuple[int, BaseException]] | None = None,
+) -> list[Any]: ...
+def encode_model(plan: DocumentPlan, instance: object, overrides: dict[str, Any] | None = None) -> RawDocument: ...
+def encode_field_value(plan: DocumentPlan, name: str, value: object) -> RawDocument: ...
+def diff_documents(new: RawDocument, old: bytes) -> tuple[RawDocument | None, RawDocument | None]: ...
 def event_kinds() -> list[tuple[str, str, str]]: ...
 def operation_names() -> list[str]: ...
 def validate_config(config: Mapping[str, Any]) -> None: ...

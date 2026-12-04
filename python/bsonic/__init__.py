@@ -13,7 +13,16 @@ Quick start::
             async for user in users.find({"name": {"$eq": "Ada"}}, sort={"email": 1}):
                 print(user["_id"], user["email"])
 
-This release has the client, databases, collections and cursors; the model layer comes next.
+Models declare a collection's documents, typed::
+
+    from bsonic import Attr, field
+
+
+    class User(bsonic.Model, collection="users"):
+        email: Attr[str] = field(unique=True)
+        name: Attr[str]
+        age: Attr[int | None] = field(default=None, ge=0)
+
 See the README and ``docs/`` for what exists so far.
 """
 
@@ -21,17 +30,24 @@ from __future__ import annotations
 
 # Public submodules: `from x import m as m` makes type checkers see `bsonic.errors` and the
 # others after `import bsonic`; `from bsonic.errors import ...` alone does not.
+from bsonic import attributes as attributes
 from bsonic import client as client
+from bsonic import codecs as codecs
 from bsonic import collection as collection
 from bsonic import cursor as cursor
 from bsonic import database as database
 from bsonic import errors as errors
 from bsonic import events as events
+from bsonic import expressions as expressions
+from bsonic import models as models
 from bsonic import results as results
 from bsonic import types as types
 from bsonic._core import __version__ as __version__
+from bsonic.attributes import created_at, field, id_field, ttl, updated_at, version
 from bsonic.client import Client, Compressor, ReadConcern, ReadPreference, WriteConcern
-from bsonic.collection import Collection, Document, Filter, Index, IndexKeys, Projection, Sort
+from bsonic.codecs import Codec, UUIDCodec
+from bsonic.collection import Collection, Filter, Index, IndexKeys, Projection, Sort
+from bsonic.collection import Document as DocumentDict
 from bsonic.cursor import Cursor, RawBatch, RawBatchCursor
 from bsonic.database import Database
 from bsonic.errors import (
@@ -40,7 +56,10 @@ from bsonic.errors import (
     BulkWriteError,
     CommandError,
     ConfigurationError,
+    DocumentDecodeError,
     DuplicateKeyError,
+    FieldError,
+    FieldNotLoadedError,
     InvalidDocumentError,
     InvalidResponseError,
     NetworkError,
@@ -53,6 +72,21 @@ from bsonic.errors import (
     WriteError,
 )
 from bsonic.events import Event, EventHook, EventKind, LoggingConfig
+from bsonic.expressions import Attr, Path
+from bsonic.models import (
+    Document,
+    Model,
+    after_delete,
+    after_load,
+    after_save,
+    after_update,
+    before_delete,
+    before_save,
+    before_update,
+    undeclared,
+    upgrade,
+    validator,
+)
 from bsonic.results import (
     DeleteResult,
     InsertManyResult,
@@ -62,15 +96,17 @@ from bsonic.results import (
     ServerVersion,
     UpdateResult,
 )
-from bsonic.types import Binary, Code, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
+from bsonic.types import Binary, Code, Int64, JsonValue, MaxKey, MinKey, ObjectId, Regex, Timestamp
 
 __all__ = [
+    "Attr",
     "AuthenticationError",
     "Binary",
     "BsonicError",
     "BulkWriteError",
     "Client",
     "Code",
+    "Codec",
     "Collection",
     "CommandError",
     "Compressor",
@@ -79,10 +115,14 @@ __all__ = [
     "Database",
     "DeleteResult",
     "Document",
+    "DocumentDecodeError",
+    "DocumentDict",
     "DuplicateKeyError",
     "Event",
     "EventHook",
     "EventKind",
+    "FieldError",
+    "FieldNotLoadedError",
     "Filter",
     "Index",
     "IndexKeys",
@@ -91,14 +131,17 @@ __all__ = [
     "Int64",
     "InvalidDocumentError",
     "InvalidResponseError",
+    "JsonValue",
     "LoggingConfig",
     "MaxKey",
     "MetricsSnapshot",
     "MinKey",
+    "Model",
     "NetworkError",
     "ObjectId",
     "OperationMetrics",
     "OperationTimeoutError",
+    "Path",
     "Projection",
     "RawBatch",
     "RawBatchCursor",
@@ -111,10 +154,27 @@ __all__ = [
     "ShutdownError",
     "Sort",
     "Timestamp",
+    "UUIDCodec",
     "UpdateResult",
     "ValidationError",
     "WriteConcern",
     "WriteConcernError",
     "WriteError",
     "__version__",
+    "after_delete",
+    "after_load",
+    "after_save",
+    "after_update",
+    "before_delete",
+    "before_save",
+    "before_update",
+    "created_at",
+    "field",
+    "id_field",
+    "ttl",
+    "undeclared",
+    "updated_at",
+    "upgrade",
+    "validator",
+    "version",
 ]

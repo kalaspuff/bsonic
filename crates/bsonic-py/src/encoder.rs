@@ -1,0 +1,798 @@
+//! Model instances to BSON, through [`DocumentPlan`]s, and what `save()` sends.
+//!
+//! Each field is written by its [`Kind`]: the value must be of the field's type (assignment
+//! validated it, but a list can be appended to after), and it is stored as the type says
+//! (api.md section 3.4). Fields are written in declaration order, the id first, and the entity of
+//! a polymorphic model right after it. The keys of `dict` fields and of values of `Any` fields
+//! must not be empty, start with `$` or contain `.`: MongoDB would read them as operators or paths.
+//!
+//! [`diff`] compares a document as encoded now with the document as it was read, and gives the
+//! `$set` and `$unset` that turn one into the other: only what changed is sent.
+
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::intern;
+use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{
+    PyBool, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet,
+    PyString, PyTuple,
+};
+
+use crate::codec::{At, Encoded, Encoder, MAX_DEPTH, Segment, micros_of, python, refuse, type_name};
+use crate::errors::{InvalidDocumentError, InvalidResponseError};
+use crate::instance::{Builder, get_field};
+use crate::plan::{DocumentPlan, Kind, Tag};
+use crate::reader::{self, Element, Elements};
+use crate::types::PyObjectId;
+
+/// Refuses a key that MongoDB would read as an operator or a path, or that it cannot store.
+pub(crate) fn check_key(key: &str) -> Encoded {
+    if key.is_empty() {
+        return Err(refuse("keys must not be empty"));
+    }
+    if key.starts_with('$') {
+        return Err(refuse("keys must not start with '$' (MongoDB reads them as operators)"));
+    }
+    if key.contains('.') {
+        return Err(refuse("keys must not contain '.' (MongoDB reads them as paths)"));
+    }
+    Ok(())
+}
+
+/// The class attribute that holds a model's plan.
+static PLAN_ATTRIBUTE: PyOnceLock<Py<PyString>> = PyOnceLock::new();
+
+/// The plan of a model instance's class, or `None` for a value that is not a model instance.
+pub(crate) fn plan_of<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, DocumentPlan>>> {
+    let py = value.py();
+    let name = PLAN_ATTRIBUTE.get_or_init(py, || PyString::intern(py, "__bsonic_plan__").unbind());
+    match value.get_type().getattr(name.bind(py)) {
+        Ok(plan) => Ok(plan.cast_into::<DocumentPlan>().ok()),
+        Err(_) => Ok(None),
+    }
+}
+
+fn expected(kind: &Kind, value: &Bound<'_, PyAny>) -> Box<crate::codec::EncodeError> {
+    refuse(format!("expected {}, got {}", kind.describe(), type_name(value)))
+}
+
+fn is_int(value: &Bound<'_, PyAny>) -> bool {
+    value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>()
+}
+
+impl<'py> Encoder<'py> {
+    /// Reads bsonic's own slots of instances.
+    fn slots(&mut self) -> Encoded<&Builder<'py>> {
+        if self.builder.is_none() {
+            self.builder = Some(Builder::new(self.py).map_err(python)?);
+        }
+        Ok(self.builder.as_ref().expect("set above"))
+    }
+
+    /// Writes `instance` as a document of `plan` (the plan of its class); `overrides` gives values
+    /// to write in place of some fields' (by attribute name: the automatic fields of a write).
+    pub(crate) fn instance(
+        &mut self,
+        plan: &Bound<'py, DocumentPlan>,
+        instance: &Bound<'py, PyAny>,
+        depth: usize,
+        overrides: Option<&Bound<'py, PyDict>>,
+    ) -> Encoded {
+        if depth > MAX_DEPTH {
+            return Err(refuse(format!("documents and arrays nest more than {MAX_DEPTH} levels deep")));
+        }
+        let py = self.py;
+        let plan_ref = plan.get();
+        let body = plan_ref.body().map_err(python)?;
+        let start = self.buffer.len();
+        self.buffer.extend_from_slice(&[0; 4]);
+        let id_first = body.fields.first().is_some_and(|field| &*field.key == b"_id");
+        if !id_first {
+            self.entity(body)?;
+        }
+        for (position, field) in body.fields.iter().enumerate() {
+            let name = field.name.bind(py);
+            let value = match overrides.map(|overrides| overrides.get_item(name)).transpose().map_err(python)?.flatten()
+            {
+                Some(value) => Some(value),
+                None => get_field(instance, name).map_err(python)?,
+            };
+            // An empty slot: a field that a partial read left out (and that a write leaves alone).
+            if let Some(value) = value {
+                let tag_at = self.buffer.len();
+                self.buffer.push(0);
+                self.buffer.extend_from_slice(&field.key);
+                self.buffer.push(0);
+                let tag = self.typed(&field.kind, &value, depth).at(|| Segment::Key(field.label.clone()))?;
+                self.buffer[tag_at] = tag;
+            }
+            if position == 0 && id_first {
+                self.entity(body)?;
+            }
+        }
+        if let Some(slot) = &body.extra_slot
+            && let Some(extra) = self.slots()?.get_slot(instance, slot.bind(py)).map_err(python)?
+            && !extra.is_none()
+        {
+            let extra = extra.cast::<PyDict>().map_err(|_| refuse("undeclared keys must be a dict"))?;
+            // Undeclared keys come from the stored document: they are written back as they were.
+            let strict = std::mem::replace(&mut self.strict, false);
+            let result = self.extras(body, extra, depth);
+            self.strict = strict;
+            result?;
+        }
+        self.buffer.push(0);
+        self.patch_length(start)
+    }
+
+    fn extras(&mut self, body: &crate::plan::Body, extra: &Bound<'py, PyDict>, depth: usize) -> Encoded {
+        for (key, value) in extra.iter() {
+            let text = key.cast::<PyString>().map_err(|_| refuse("undeclared keys must be str"))?;
+            let text = text.to_str().map_err(python)?;
+            if body.by_key.contains_key(text.as_bytes())
+                || body.entity.as_ref().is_some_and(|(entity, _)| **entity == *text.as_bytes())
+            {
+                return Err(refuse(format!("the undeclared key {text:?} is a field's stored name")));
+            }
+            self.element(&key, &value, depth)?;
+        }
+        Ok(())
+    }
+
+    fn entity(&mut self, body: &crate::plan::Body) -> Encoded {
+        if let Some((key, value)) = &body.entity {
+            let tag_at = self.buffer.len();
+            self.buffer.push(0);
+            self.buffer.extend_from_slice(key);
+            self.buffer.push(0);
+            let tag = self.value(value.bind(self.py), 1)?;
+            self.buffer[tag_at] = tag;
+        }
+        Ok(())
+    }
+
+    /// Writes a value stored as `tag`: a string, an integer or a boolean.
+    fn tag(&mut self, tag: &Tag) -> u8 {
+        match tag {
+            Tag::Str(text) => {
+                self.cstring_or_string(text);
+                reader::STRING
+            }
+            Tag::Int(number) => match i32::try_from(*number) {
+                Ok(small) => {
+                    self.buffer.extend_from_slice(&small.to_le_bytes());
+                    reader::INT32
+                }
+                Err(_) => {
+                    self.buffer.extend_from_slice(&number.to_le_bytes());
+                    reader::INT64
+                }
+            },
+            Tag::Bool(flag) => {
+                self.buffer.push(u8::from(*flag));
+                reader::BOOLEAN
+            }
+        }
+    }
+
+    /// Writes the elements of an array, each as `kind`.
+    fn typed_array(&mut self, items: impl Iterator<Item = Bound<'py, PyAny>>, kind: &Kind, depth: usize) -> Encoded {
+        if depth > MAX_DEPTH {
+            return Err(refuse(format!("documents and arrays nest more than {MAX_DEPTH} levels deep")));
+        }
+        let start = self.buffer.len();
+        self.buffer.extend_from_slice(&[0; 4]);
+        for (index, item) in items.enumerate() {
+            let tag_at = self.buffer.len();
+            self.buffer.push(0);
+            write_index(&mut self.buffer, index);
+            self.buffer.push(0);
+            let tag = self.typed(kind, &item, depth).at(|| Segment::Index(index))?;
+            self.buffer[tag_at] = tag;
+        }
+        self.buffer.push(0);
+        self.patch_length(start)
+    }
+
+    /// Writes a set as an array without duplicates, sorted (by value when they compare, else by
+    /// their BSON), so that one set is always stored the same way.
+    fn typed_set(&mut self, value: &Bound<'py, PyAny>, kind: &Kind, depth: usize) -> Encoded {
+        let py = self.py;
+        let sorted = py.import(intern!(py, "builtins")).and_then(|builtins| builtins.getattr(intern!(py, "sorted")));
+        let sorted = sorted.map_err(python)?;
+        match sorted.call1((value,)) {
+            Ok(items) => {
+                let items = items.cast_into::<PyList>().map_err(|error| python(error.into()))?;
+                self.typed_array(items.iter(), kind, depth)
+            }
+            Err(error) if error.is_instance_of::<PyTypeError>(py) => {
+                let mut encoded = Vec::new();
+                for item in value.try_iter().map_err(python)? {
+                    let item = item.map_err(python)?;
+                    let start = self.buffer.len();
+                    let tag = self.typed(kind, &item, depth + 1)?;
+                    encoded.push((tag, self.buffer.split_off(start)));
+                }
+                encoded.sort_unstable();
+                encoded.dedup();
+                let start = self.buffer.len();
+                self.buffer.extend_from_slice(&[0; 4]);
+                for (index, (tag, bytes)) in encoded.into_iter().enumerate() {
+                    self.buffer.push(tag);
+                    write_index(&mut self.buffer, index);
+                    self.buffer.push(0);
+                    self.buffer.extend_from_slice(&bytes);
+                }
+                self.buffer.push(0);
+                self.patch_length(start)
+            }
+            Err(error) => Err(python(error)),
+        }
+    }
+
+    /// Writes a dict field: a document whose values are `kind`, with strict keys.
+    fn typed_dict(&mut self, value: &Bound<'py, PyAny>, kind: &Kind, depth: usize) -> Encoded {
+        if depth > MAX_DEPTH {
+            return Err(refuse(format!("documents and arrays nest more than {MAX_DEPTH} levels deep")));
+        }
+        let start = self.buffer.len();
+        self.buffer.extend_from_slice(&[0; 4]);
+        let write = |encoder: &mut Self, key: &Bound<'py, PyAny>, item: &Bound<'py, PyAny>| -> Encoded {
+            let Ok(text) = key.cast::<PyString>() else {
+                return Err(refuse(format!("dict keys must be str, got {}", type_name(key))));
+            };
+            let text = text.to_str().map_err(python)?;
+            if text.as_bytes().contains(&0) {
+                return Err(refuse("keys must not contain NUL characters"));
+            }
+            check_key(text)?;
+            let tag_at = encoder.buffer.len();
+            encoder.buffer.push(0);
+            encoder.buffer.extend_from_slice(text.as_bytes());
+            encoder.buffer.push(0);
+            let tag = encoder.typed(kind, item, depth).at(|| Segment::Key(text.to_owned()))?;
+            encoder.buffer[tag_at] = tag;
+            Ok(())
+        };
+        if let Ok(dict) = value.cast::<PyDict>() {
+            for (key, item) in dict.iter() {
+                write(self, &key, &item)?;
+            }
+        } else {
+            let items = value.call_method0(intern!(self.py, "items")).map_err(python)?;
+            for pair in items.try_iter().map_err(python)? {
+                let (key, item): (Bound<'py, PyAny>, Bound<'py, PyAny>) =
+                    pair.and_then(|pair| pair.extract()).map_err(python)?;
+                write(self, &key, &item)?;
+            }
+        }
+        self.buffer.push(0);
+        self.patch_length(start)
+    }
+
+    /// Writes `value` as `kind` says, and returns its BSON type.
+    pub(crate) fn typed(&mut self, kind: &Kind, value: &Bound<'py, PyAny>, depth: usize) -> Encoded<u8> {
+        let py = self.py;
+        let types = self.types;
+        match kind {
+            Kind::Any => self.value(value, depth),
+            Kind::Str => match value.cast::<PyString>() {
+                Ok(text) => {
+                    self.string(text)?;
+                    Ok(reader::STRING)
+                }
+                Err(_) => Err(expected(kind, value)),
+            },
+            Kind::Int if is_int(value) => self.int(value),
+            Kind::Float => {
+                if let Ok(float) = value.cast::<PyFloat>() {
+                    self.buffer.extend_from_slice(&float.value().to_le_bytes());
+                    Ok(reader::DOUBLE)
+                } else if is_int(value) {
+                    let number: f64 = value.extract().map_err(python)?;
+                    self.buffer.extend_from_slice(&number.to_le_bytes());
+                    Ok(reader::DOUBLE)
+                } else {
+                    Err(expected(kind, value))
+                }
+            }
+            Kind::Decimal => {
+                if value.is_instance(types.decimal.bind(py)).map_err(python)? {
+                    self.decimal(value)
+                } else if is_int(value) {
+                    let decimal = types.decimal.bind(py).call1((value,)).map_err(python)?;
+                    self.decimal(&decimal)
+                } else {
+                    Err(expected(kind, value))
+                }
+            }
+            Kind::Bool => match value.cast::<PyBool>() {
+                Ok(flag) => {
+                    self.buffer.push(u8::from(flag.is_true()));
+                    Ok(reader::BOOLEAN)
+                }
+                Err(_) => Err(expected(kind, value)),
+            },
+            Kind::Bytes => match value.cast::<PyBytes>() {
+                Ok(bytes) => self.binary(bytes.as_bytes(), 0),
+                Err(_) => Err(expected(kind, value)),
+            },
+            Kind::DateTime if value.is_instance_of::<PyDateTime>() => self.datetime(value),
+            Kind::Date if value.is_instance_of::<PyDate>() && !value.is_instance_of::<PyDateTime>() => {
+                let date = value.cast::<PyDate>().map_err(|error| python(error.into()))?;
+                let days = bsonic_core::datetime::days_from_civil(
+                    i64::from(date.get_year()),
+                    u32::from(date.get_month()),
+                    u32::from(date.get_day()),
+                );
+                self.buffer.extend_from_slice(&(days * 86_400_000).to_le_bytes());
+                Ok(reader::DATETIME)
+            }
+            Kind::TimeDelta => match value.cast::<PyDelta>() {
+                Ok(delta) => {
+                    let millis = micros_of(delta).div_euclid(1000);
+                    self.buffer.extend_from_slice(&millis.to_le_bytes());
+                    Ok(reader::INT64)
+                }
+                Err(_) => Err(expected(kind, value)),
+            },
+            Kind::Uuid if value.is_instance(types.uuid.bind(py)).map_err(python)? => {
+                let bytes = value.getattr(intern!(py, "bytes")).map_err(python)?;
+                let bytes = bytes.cast::<PyBytes>().map_err(|error| python(error.into()))?;
+                self.binary(bytes.as_bytes(), 4)
+            }
+            Kind::ObjectId => match value.cast::<PyObjectId>() {
+                Ok(id) => {
+                    self.buffer.extend_from_slice(&id.get().bytes);
+                    Ok(reader::OBJECT_ID)
+                }
+                Err(_) => Err(expected(kind, value)),
+            },
+            Kind::Enum(choices) => {
+                let member_of = match &choices.class {
+                    Some(class) => value.is_instance(class.bind(py)).map_err(python)?,
+                    None => false,
+                };
+                if !member_of {
+                    return Err(expected(kind, value));
+                }
+                let stored = value.getattr(intern!(py, "value")).map_err(python)?;
+                match Tag::of(&stored).map_err(python)? {
+                    Some(tag) if choices.by_tag.contains_key(&tag) => Ok(self.tag(&tag)),
+                    _ => Err(refuse(format!("{} has a member whose value cannot be stored", choices.name))),
+                }
+            }
+            Kind::Literal(choices) => match Tag::of(value).map_err(python)? {
+                Some(tag) if choices.by_tag.contains_key(&tag) => Ok(self.tag(&tag)),
+                _ => Err(refuse(format!("expected one of {}", choices.name))),
+            },
+            Kind::List(inner) | Kind::Tuple(inner) => {
+                if let Ok(list) = value.cast::<PyList>() {
+                    self.typed_array(list.iter(), inner, depth + 1)?;
+                } else if let Ok(tuple) = value.cast::<PyTuple>() {
+                    self.typed_array(tuple.iter(), inner, depth + 1)?;
+                } else {
+                    return Err(expected(kind, value));
+                }
+                Ok(reader::ARRAY)
+            }
+            Kind::Set(inner) | Kind::FrozenSet(inner) => {
+                if !value.is_instance_of::<PySet>() && !value.is_instance_of::<PyFrozenSet>() {
+                    return Err(expected(kind, value));
+                }
+                self.typed_set(value, inner, depth + 1)?;
+                Ok(reader::ARRAY)
+            }
+            Kind::Dict(inner) => {
+                if !value.is_instance_of::<PyDict>() && !value.is_instance(types.mapping.bind(py)).map_err(python)? {
+                    return Err(expected(kind, value));
+                }
+                self.typed_dict(value, inner, depth + 1)?;
+                Ok(reader::DOCUMENT)
+            }
+            Kind::Document(plan) => {
+                let plan = plan.bind(py);
+                let class = plan.get().cls.bind(py);
+                if value.get_type().is(class) {
+                    self.instance(plan, value, depth + 1, None)?;
+                } else if value.is_instance(class).map_err(python)? {
+                    let own = plan_of(value).map_err(python)?.ok_or_else(|| expected(kind, value))?;
+                    self.instance(&own, value, depth + 1, None)?;
+                } else {
+                    return Err(expected(kind, value));
+                }
+                Ok(reader::DOCUMENT)
+            }
+            Kind::Optional(inner) => {
+                if value.is_none() {
+                    Ok(reader::NULL)
+                } else {
+                    self.typed(inner, value, depth)
+                }
+            }
+            Kind::Union(union) => {
+                // Each type its own member first (an int is an `int` member's, not a `float`'s).
+                for strict in [true, false] {
+                    for member in &union.members {
+                        if accepts(py, member, value, strict).map_err(python)? {
+                            return self.typed(member, value, depth);
+                        }
+                    }
+                }
+                if let Some(codec) = union.members.iter().find(|member| matches!(member, Kind::Codec(_))) {
+                    return self.typed(codec, value, depth);
+                }
+                Err(expected(kind, value))
+            }
+            Kind::Tagged(tagged) => {
+                let Some(own) = plan_of(value).map_err(python)? else {
+                    return Err(expected(kind, value));
+                };
+                if !tagged.plans.values().any(|plan| plan.bind(py).is(&own)) {
+                    return Err(expected(kind, value));
+                }
+                self.instance(&own, value, depth + 1, None)?;
+                Ok(reader::DOCUMENT)
+            }
+            Kind::Codec(codec) => {
+                let stored = codec.codec.bind(py).call_method1(intern!(py, "encode"), (value,)).map_err(python)?;
+                self.typed(&codec.inner, &stored, depth)
+            }
+            _ => Err(expected(kind, value)),
+        }
+    }
+}
+
+/// Whether a union's member takes `value`: `strict` takes only its own type (an int is not a
+/// float's), else ints are taken by floats and decimals too.
+fn accepts(py: Python<'_>, kind: &Kind, value: &Bound<'_, PyAny>, strict: bool) -> PyResult<bool> {
+    let types = crate::codec::types(py)?;
+    Ok(match kind {
+        Kind::Any => !strict,
+        Kind::Str => value.is_instance_of::<PyString>(),
+        Kind::Int => is_int(value),
+        Kind::TimeDelta => value.is_instance_of::<PyDelta>(),
+        Kind::Float => value.is_instance_of::<PyFloat>() || (!strict && is_int(value)),
+        Kind::Decimal => value.is_instance(types.decimal.bind(py))? || (!strict && is_int(value)),
+        Kind::Bool => value.is_instance_of::<PyBool>(),
+        Kind::Bytes => value.is_instance_of::<PyBytes>(),
+        Kind::DateTime => value.is_instance_of::<PyDateTime>(),
+        Kind::Date => value.is_instance_of::<PyDate>() && !value.is_instance_of::<PyDateTime>(),
+        Kind::Uuid => value.is_instance(types.uuid.bind(py))?,
+        Kind::ObjectId => value.is_instance_of::<PyObjectId>(),
+        Kind::Enum(choices) => match &choices.class {
+            Some(class) => value.is_instance(class.bind(py))?,
+            None => false,
+        },
+        Kind::Literal(choices) => Tag::of(value)?.is_some_and(|tag| choices.by_tag.contains_key(&tag)),
+        Kind::List(_) | Kind::Tuple(_) => value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>(),
+        Kind::Set(_) | Kind::FrozenSet(_) => value.is_instance_of::<PySet>() || value.is_instance_of::<PyFrozenSet>(),
+        Kind::Dict(_) => value.is_instance_of::<PyDict>() || value.is_instance(types.mapping.bind(py))?,
+        Kind::Document(plan) => value.is_instance(plan.get().cls.bind(py))?,
+        Kind::Tagged(tagged) => match plan_of(value)? {
+            Some(own) => tagged.plans.values().any(|plan| plan.bind(py).is(&own)),
+            None => false,
+        },
+        Kind::Optional(inner) => value.is_none() || accepts(py, inner, value, strict)?,
+        Kind::Union(union) => {
+            let mut any = false;
+            for member in &union.members {
+                if accepts(py, member, value, strict)? {
+                    any = true;
+                    break;
+                }
+            }
+            any
+        }
+        Kind::Codec(_) => false,
+    })
+}
+
+/// Writes the decimal digits of an array index (the keys of BSON arrays).
+fn write_index(buffer: &mut Vec<u8>, index: usize) {
+    let mut digits = [0u8; 20];
+    let mut position = digits.len();
+    let mut rest = index;
+    loop {
+        position -= 1;
+        digits[position] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    buffer.extend_from_slice(&digits[position..]);
+}
+
+// ---- RawDocument ----------------------------------------------------------------------------
+
+/// One BSON document, as bytes: encoded once (by a model's plan), and written as it is wherever
+/// a document or a value goes (a filter, an update, an insert).
+#[pyclass(name = "RawDocument", module = "bsonic._core", frozen)]
+pub struct PyRawDocument {
+    bytes: Vec<u8>,
+}
+
+impl PyRawDocument {
+    /// A raw document of bytes that are known to be one valid document.
+    pub(crate) fn of(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+
+    /// The document's bytes.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The document's bytes, with a new ObjectId as `_id` first when `add_id` and it has none.
+    pub(crate) fn with_id(&self, add_id: bool) -> Vec<u8> {
+        if !add_id || matches!(reader::find(&self.bytes, b"_id"), Ok(Some(_))) {
+            return self.bytes.clone();
+        }
+        let mut bytes = Vec::with_capacity(self.bytes.len() + 17);
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.push(reader::OBJECT_ID);
+        bytes.extend_from_slice(b"_id\0");
+        bytes.extend_from_slice(&bsonic_core::oid::generate());
+        bytes.extend_from_slice(&self.bytes[4..]);
+        let length = bytes.len() as i32;
+        bytes[..4].copy_from_slice(&length.to_le_bytes());
+        bytes
+    }
+}
+
+#[pymethods]
+impl PyRawDocument {
+    /// A raw document of `data`, which must be one valid BSON document.
+    #[new]
+    fn new(data: &[u8]) -> PyResult<Self> {
+        let invalid = |error: reader::Invalid| InvalidDocumentError::new_err(format!("invalid BSON: {error}"));
+        reader::check_document(data).map_err(invalid)?;
+        let mut elements = Elements::new(data);
+        while elements.next().map_err(invalid)?.is_some() {}
+        Ok(Self { bytes: data.to_vec() })
+    }
+
+    /// The document's bytes.
+    fn __bytes__<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.bytes)
+    }
+
+    /// The size of the document, in bytes.
+    #[getter]
+    fn nbytes(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// The document as a dict.
+    fn decode<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let document = bsonic_core::bson::RawDocument::from_bytes(&self.bytes)
+            .map_err(|error| InvalidResponseError::new_err(format!("invalid BSON: {error}")))?;
+        crate::codec::decode_document(py, document)
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other.cast::<PyRawDocument>().is_ok_and(|other| other.get().bytes == self.bytes)
+    }
+
+    fn __hash__(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.bytes.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<bsonic.RawDocument of {} bytes>", self.bytes.len())
+    }
+}
+
+// ---- the functions plans offer Python -------------------------------------------------------
+
+/// Encodes `instance` as a document of `plan` (its class's): fields in declaration order, the id
+/// first; `overrides` gives values written in place of some fields' (by attribute name).
+///
+/// Raises `InvalidDocumentError` (a `ValidationError`) naming the field whose value is not of its
+/// type or cannot be stored.
+#[pyfunction]
+#[pyo3(signature = (plan, instance, overrides = None))]
+pub fn encode_model(
+    plan: &Bound<'_, DocumentPlan>,
+    instance: &Bound<'_, PyAny>,
+    overrides: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyRawDocument> {
+    let py = plan.py();
+    let mut encoder = Encoder::new(py, true)?;
+    encoder.instance(plan, instance, 1, overrides).map_err(|error| error.into_py(py, &plan.get().name))?;
+    Ok(PyRawDocument::of(encoder.buffer))
+}
+
+/// Encodes `value` as `plan`'s field `name` stores it, checked against the field's type, as the
+/// document `{"v": value}` (for the values of filters and updates).
+#[pyfunction]
+pub fn encode_field_value(
+    plan: &Bound<'_, DocumentPlan>,
+    name: &str,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<PyRawDocument> {
+    let py = plan.py();
+    let body = plan.get().body()?;
+    let Some(field) = body.fields.iter().find(|field| field.label == name) else {
+        return Err(PyValueError::new_err(format!("{} has no field {name:?}", plan.get().name)));
+    };
+    let mut encoder = Encoder::new(py, true)?;
+    encoder.buffer.extend_from_slice(&[0; 4]);
+    encoder.buffer.push(0);
+    encoder.buffer.extend_from_slice(b"v\0");
+    let tag = encoder
+        .typed(&field.kind, value, 1)
+        .map_err(|error| error.into_py(py, &format!("{}.{name}", plan.get().name)))?;
+    encoder.buffer[4] = tag;
+    encoder.buffer.push(0);
+    encoder.patch_length(0).map_err(|error| error.into_py(py, name))?;
+    Ok(PyRawDocument::of(encoder.buffer))
+}
+
+/// The `$set` and `$unset` documents that turn `old` (a document as read) into `new` (as encoded
+/// now), each `None` when empty: changed values of embedded documents whose keys did not change
+/// are set by path (`address.city`), anything else whole.
+///
+/// Raises `ValueError` for a change of `_id`, or of a key that a path cannot name (one with a
+/// `.` or a leading `$`, which other writers may store).
+#[pyfunction]
+pub fn diff_documents(new: &PyRawDocument, old: &[u8]) -> PyResult<(Option<PyRawDocument>, Option<PyRawDocument>)> {
+    reader::check_document(old).map_err(|error| InvalidResponseError::new_err(format!("invalid BSON: {error}")))?;
+    let mut set = DocWriter::new();
+    let mut unset = DocWriter::new();
+    let mut prefix = Vec::new();
+    diff(&mut prefix, new.as_bytes(), old, &mut set, &mut unset, true)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok((set.finish(), unset.finish()))
+}
+
+/// A document written element by element.
+struct DocWriter {
+    buffer: Vec<u8>,
+}
+
+impl DocWriter {
+    fn new() -> Self {
+        Self { buffer: vec![0; 4] }
+    }
+
+    fn element(&mut self, key: &[u8], tag: u8, value: &[u8]) {
+        self.buffer.push(tag);
+        self.buffer.extend_from_slice(key);
+        self.buffer.push(0);
+        self.buffer.extend_from_slice(value);
+    }
+
+    fn finish(mut self) -> Option<PyRawDocument> {
+        if self.buffer.len() == 4 {
+            return None;
+        }
+        self.buffer.push(0);
+        let length = self.buffer.len() as i32;
+        self.buffer[..4].copy_from_slice(&length.to_le_bytes());
+        Some(PyRawDocument::of(self.buffer))
+    }
+}
+
+/// Why two documents cannot be told apart by `$set` and `$unset`.
+#[derive(Debug)]
+enum DiffError {
+    Invalid(reader::Invalid),
+    Id,
+    Key(String),
+}
+
+impl std::fmt::Display for DiffError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(error) => write!(f, "invalid BSON: {error}"),
+            Self::Id => f.write_str("the id cannot change once stored"),
+            Self::Key(key) => write!(
+                f,
+                "the key {key:?} changed, and an update cannot name it (it has a '.' or starts with '$'): use put()"
+            ),
+        }
+    }
+}
+
+impl From<reader::Invalid> for DiffError {
+    fn from(error: reader::Invalid) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+/// Whether a key can be part of an update's path.
+fn pathable(key: &[u8]) -> bool {
+    !key.is_empty() && key[0] != b'$' && !key.contains(&b'.')
+}
+
+/// Whether two documents have the same keys, in the same order.
+fn same_keys(first: &[u8], second: &[u8]) -> Result<bool, DiffError> {
+    let mut left = Elements::new(first);
+    let mut right = Elements::new(second);
+    loop {
+        match (left.next()?, right.next()?) {
+            (None, None) => return Ok(true),
+            (Some(a), Some(b)) if a.key == b.key => {}
+            _ => return Ok(false),
+        }
+    }
+}
+
+fn path(prefix: &[u8], key: &[u8]) -> Vec<u8> {
+    let mut path = Vec::with_capacity(prefix.len() + key.len());
+    path.extend_from_slice(prefix);
+    path.extend_from_slice(key);
+    path
+}
+
+fn diff(
+    prefix: &mut Vec<u8>,
+    new: &[u8],
+    old: &[u8],
+    set: &mut DocWriter,
+    unset: &mut DocWriter,
+    top: bool,
+) -> Result<(), DiffError> {
+    let mut old_elements: Vec<Option<Element<'_>>> = Vec::new();
+    let mut elements = Elements::new(old);
+    while let Some(element) = elements.next()? {
+        old_elements.push(Some(element));
+    }
+    let mut elements = Elements::new(new);
+    let mut position = 0;
+    while let Some(element) = elements.next()? {
+        // Documents keep their order mostly: look where the last match was first.
+        let found = if old_elements.get(position).and_then(|old| old.as_ref()).is_some_and(|old| old.key == element.key)
+        {
+            Some(position)
+        } else {
+            old_elements.iter().position(|old| old.as_ref().is_some_and(|old| old.key == element.key))
+        };
+        let old = found.and_then(|index| old_elements[index].take());
+        if let Some(index) = found {
+            position = index + 1;
+        }
+        if let Some(old) = &old
+            && old.tag == element.tag
+            && old.value == element.value
+        {
+            continue;
+        }
+        if top && element.key == b"_id" {
+            return Err(DiffError::Id);
+        }
+        if !pathable(element.key) {
+            return Err(DiffError::Key(String::from_utf8_lossy(element.key).into_owned()));
+        }
+        if let Some(old) = &old
+            && old.tag == reader::DOCUMENT
+            && element.tag == reader::DOCUMENT
+            && same_keys(element.value, old.value)?
+        {
+            let length = prefix.len();
+            prefix.extend_from_slice(element.key);
+            prefix.push(b'.');
+            let result = diff(prefix, element.value, old.value, set, unset, false);
+            prefix.truncate(length);
+            result?;
+            continue;
+        }
+        set.element(&path(prefix, element.key), element.tag, element.value);
+    }
+    for old in old_elements.into_iter().flatten() {
+        if top && old.key == b"_id" {
+            return Err(DiffError::Id);
+        }
+        if !pathable(old.key) {
+            return Err(DiffError::Key(String::from_utf8_lossy(old.key).into_owned()));
+        }
+        // `{$unset: {key: ""}}`: the value is ignored.
+        unset.element(&path(prefix, old.key), reader::STRING, b"\x01\x00\x00\x00\x00");
+    }
+    Ok(())
+}

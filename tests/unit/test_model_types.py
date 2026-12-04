@@ -1,0 +1,387 @@
+"""Field types: what assignment accepts, how values are stored, and what reads give back."""
+
+from __future__ import annotations
+
+import enum
+import struct
+import uuid
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Literal
+
+import pytest
+
+import bsonic
+from bsonic import Attr, Binary, DocumentDecodeError, InvalidDocumentError, ObjectId, ValidationError, _core, field
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class Level(enum.IntEnum):
+    LOW = 1
+    HIGH = 2
+
+
+class Everything(bsonic.Document):
+    text: Attr[str] = field(default="")
+    number: Attr[int] = field(default=0)
+    ratio: Attr[float] = field(default=0.0)
+    amount: Attr[Decimal] = field(default=Decimal(0))
+    flag: Attr[bool] = field(default=False)
+    data: Attr[bytes] = field(default=b"")
+    moment: Attr[datetime] = field(default=datetime(2000, 1, 1, tzinfo=UTC))
+    day: Attr[date] = field(default=date(2000, 1, 1))
+    span: Attr[timedelta] = field(default=timedelta(0))
+    key: Attr[uuid.UUID] = field(default=uuid.UUID(int=0))
+    ref: Attr[ObjectId] = field(default=ObjectId("0" * 24))
+    color: Attr[Color] = field(default=Color.RED)
+    level: Attr[Level] = field(default=Level.LOW)
+    mode: Attr[Literal["fast", "safe"]] = field(default="safe")
+    anything: Attr[Any] = field(default=None)
+    names: Attr[list[str]] = field(default_factory=list)
+    pair: Attr[tuple[int, ...]] = field(default=())
+    unique: Attr[set[str]] = field(default_factory=set)
+    frozen: Attr[frozenset[int]] = field(default=frozenset())
+    labels: Attr[dict[str, str]] = field(default_factory=dict)
+    maybe: Attr[int | None] = field(default=None)
+    either: Attr[int | str] = field(default=0)
+
+
+def round_trip[T: bsonic.Document](instance: T) -> T:
+    return instance.from_document(instance.to_document())
+
+
+def stored(instance: bsonic.Document) -> dict[str, Any]:
+    return instance.to_document()
+
+
+def test_every_type_round_trips() -> None:
+    value = Everything(
+        text="ünï ✓",
+        number=-(2**63),
+        ratio=1.5,
+        amount=Decimal("12.30"),
+        flag=True,
+        data=b"\x00\x01",
+        moment=datetime(2026, 12, 4, 10, 30, 15, 123000, tzinfo=UTC),
+        day=date(2026, 12, 4),
+        span=timedelta(days=-1, milliseconds=5),
+        key=uuid.uuid4(),
+        ref=ObjectId(),
+        color=Color.BLUE,
+        level=Level.HIGH,
+        mode="fast",
+        anything={"nested": [1, "two"]},
+        names=["a", "b"],
+        pair=(1, 2),
+        unique={"x", "y"},
+        frozen=frozenset({3}),
+        labels={"de": "Hallo"},
+        maybe=5,
+        either="five",
+    )
+    back = round_trip(value)
+    assert back == value
+    assert type(back.pair) is tuple
+    assert type(back.unique) is set
+    assert type(back.frozen) is frozenset
+    assert back.color is Color.BLUE
+    assert back.level is Level.HIGH
+    assert back.moment.tzinfo is UTC
+
+
+def test_values_are_stored_as_their_bson_types() -> None:
+    document = stored(Everything(color=Color.BLUE, level=Level.HIGH, day=date(2026, 1, 2), span=timedelta(seconds=2)))
+    assert document["color"] == "blue"
+    assert type(document["color"]) is str
+    assert document["level"] == 2
+    assert type(document["level"]) is int
+    assert document["day"] == datetime(2026, 1, 2, tzinfo=UTC)
+    assert document["span"] == 2000
+    assert document["amount"] == Decimal(0)
+    assert document["key"] == uuid.UUID(int=0)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "expected"),
+    [
+        ("text", Color.RED, "red"),
+        ("number", Level.HIGH, 2),
+        ("ratio", 3, 3.0),
+        ("amount", 7, Decimal(7)),
+        ("data", bytearray(b"ab"), b"ab"),
+        ("key", "12345678-1234-5678-1234-567812345678", uuid.UUID("12345678-1234-5678-1234-567812345678")),
+        ("ref", "5f1d7f1b2c3a4b5c6d7e8f90", ObjectId("5f1d7f1b2c3a4b5c6d7e8f90")),
+        ("color", "blue", Color.BLUE),
+        ("level", 2, Level.HIGH),
+        ("pair", [1, 2], (1, 2)),
+        ("unique", ["a", "a"], {"a"}),
+        ("names", ("a", "b"), ["a", "b"]),
+        ("either", Level.LOW, 1),
+    ],
+)
+def test_assignment_converts_what_is_stored_the_same(name: str, value: Any, expected: Any) -> None:
+    instance = Everything()
+    setattr(instance, name, value)
+    assert getattr(instance, name) == expected
+    assert type(getattr(instance, name)) is type(expected)
+
+
+def test_datetimes_are_aware_utc_milliseconds() -> None:
+    instance = Everything()
+    instance.moment = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone(timedelta(hours=2)))
+    assert instance.moment == datetime(2026, 1, 1, 10, 0, 0, 123000, tzinfo=UTC)
+    assert instance.moment.tzinfo is UTC
+    with pytest.raises(ValidationError, match="datetimes must be aware"):
+        instance.moment = datetime(2026, 1, 1)
+    instance.span = timedelta(microseconds=1500)
+    assert instance.span == timedelta(milliseconds=1)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("text", 1, "expected str, got int"),
+        ("number", True, "expected int, got bool"),
+        ("number", 2**63, "integers must fit in 64 bits"),
+        ("number", 1.0, "expected int, got float"),
+        ("ratio", "1", "expected float, got str"),
+        ("amount", 1.5, "expected Decimal, got float"),
+        ("amount", Decimal("1" * 35), "cannot be stored exactly as a BSON decimal128"),
+        ("flag", 1, "expected bool, got int"),
+        ("data", "x", "expected bytes, got str"),
+        ("day", datetime(2026, 1, 1, tzinfo=UTC), "expected date, got datetime"),
+        ("key", "nope", "expected a UUID"),
+        ("ref", "nope", "expected an ObjectId"),
+        ("color", "green", r"expected Color \(one of 'red', 'blue'\)"),
+        ("mode", "slow", r"expected Literal\['fast', 'safe'\]"),
+        ("names", "ab", r"expected list\[str\], got str"),
+        ("labels", {"$where": "x"}, "keys must not start with '\\$'"),
+        ("labels", {"a.b": "x"}, "keys must not contain '.'"),
+        ("labels", {1: "x"}, "keys must be str"),
+        ("either", 1.5, "expected int | str, got float"),
+    ],
+)
+def test_assignment_refuses_other_types(name: str, value: Any, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        setattr(Everything(), name, value)
+
+
+def test_problems_inside_values_name_their_paths_and_mask_keys() -> None:
+    with pytest.raises(ValidationError) as caught:
+        Everything(labels={"secret-key": 1, "ok": "x"}, names=["a", 1])  # type: ignore[dict-item, list-item]
+    paths = [problem.path for problem in caught.value.errors]
+    assert paths == ["names[1]", "labels['secret-key']"]
+    assert "secret-key" not in str(caught.value)
+    assert "labels[…]: expected str, got int" in str(caught.value)
+
+
+def test_constraints_apply_to_each_kind() -> None:
+    class Limits(bsonic.Document):
+        code: Attr[str] = field(default="AB", pattern=r"[A-Z]{2}")
+        items: Attr[list[int]] = field(default_factory=list, max_length=2)
+        score: Attr[float] = field(default=0.5, gt=0, le=1)
+        when: Attr[datetime | None] = field(default=None, ge=datetime(2000, 1, 1, tzinfo=UTC))
+
+    limits = Limits()
+    with pytest.raises(ValidationError, match="must match the pattern"):
+        limits.code = "ABC"  # fullmatch
+    with pytest.raises(ValidationError, match="must have a length of at most 2"):
+        limits.items = [1, 2, 3]
+    with pytest.raises(ValidationError, match="must be > 0"):
+        limits.score = 0
+    limits.when = None  # constraints skip None
+    with pytest.raises(ValidationError, match="must be >= "):
+        limits.when = datetime(1999, 1, 1, tzinfo=UTC)
+
+
+# ---- reading stored documents ---------------------------------------------------------------
+
+
+def decode(cls: type[bsonic.Document], document: dict[str, Any]) -> Any:
+    return cls.from_document(document)
+
+
+def test_reads_check_each_value_against_its_field() -> None:
+    with pytest.raises(DocumentDecodeError) as caught:
+        decode(Everything, {"text": 1, "names": ["a", 2], "labels": {"x": 1}, "color": "green"})
+    error = caught.value
+    assert error.model is Everything
+    assert [(problem.path, problem.message) for problem in error.errors] == [
+        ("text", "expected str, got BSON int"),
+        ("names[1]", "expected str, got BSON int"),
+        ("labels['x']", "expected str, got BSON int"),
+        ("color", "a value that Color does not declare"),
+    ]
+    assert "labels[…]: expected str" in str(error)
+    assert str(error).startswith("Everything: a stored document does not fit the model: text: expected str")
+
+
+def test_reads_accept_what_other_writers_store() -> None:
+    instance = decode(Everything, {"number": 3.0, "ratio": 2, "amount": 5, "maybe": None})
+    assert instance.number == 3
+    assert type(instance.number) is int
+    assert instance.ratio == 2.0
+    assert type(instance.ratio) is float
+    assert instance.amount == Decimal(5)
+    assert instance.maybe is None
+    with pytest.raises(DocumentDecodeError, match="a double that is not a whole number"):
+        decode(Everything, {"number": 3.5})
+
+
+def test_a_date_must_be_midnight() -> None:
+    assert decode(Everything, {"day": datetime(2026, 1, 2, tzinfo=UTC)}).day == date(2026, 1, 2)
+    with pytest.raises(DocumentDecodeError, match="not at midnight UTC"):
+        decode(Everything, {"day": datetime(2026, 1, 2, 3, tzinfo=UTC)})
+
+
+def test_uuids_and_bytes_check_their_binary_subtypes() -> None:
+    with pytest.raises(DocumentDecodeError, match="expected UUID \\(binary subtype 4\\), got binary subtype 3"):
+        decode(Everything, {"key": Binary(b"\x00" * 16, 3)})
+    with pytest.raises(DocumentDecodeError, match="expected bytes \\(binary subtype 0\\), got binary subtype 4"):
+        decode(Everything, {"data": uuid.uuid4()})
+
+
+def test_sets_refuse_duplicates_on_read() -> None:
+    with pytest.raises(DocumentDecodeError, match="an array with duplicates"):
+        decode(Everything, {"unique": ["a", "a"]})
+
+
+def test_unions_read_by_the_stored_type() -> None:
+    assert decode(Everything, {"either": "x"}).either == "x"
+    assert decode(Everything, {"either": 3}).either == 3
+    with pytest.raises(DocumentDecodeError, match=r"either: expected int \| str, got BSON double"):
+        decode(Everything, {"either": 1.5})
+
+
+def test_encoding_refuses_operator_keys_inside_any_values() -> None:
+    instance = Everything(anything={"ok": {"$where": "1"}})
+    with pytest.raises(InvalidDocumentError, match=r"Everything\.anything\.ok: keys must not start with '\$'"):
+        instance.to_document()
+    instance.anything = {"a.b": 1}
+    with pytest.raises(InvalidDocumentError, match=r"Everything\.anything: keys must not contain '\.'"):
+        instance.to_document()
+
+
+def test_encoding_checks_values_changed_after_validation() -> None:
+    instance = Everything()
+    instance.names.append(1)  # type: ignore[arg-type]  # bypasses validation
+    with pytest.raises(InvalidDocumentError, match=r"names\[0\]"):
+        instance.to_document()
+
+
+# ---- codecs --------------------------------------------------------------------------------
+
+
+class Money:
+    def __init__(self, cents: int, currency: str) -> None:
+        self.cents = cents
+        self.currency = currency
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Money) and (self.cents, self.currency) == (other.cents, other.currency)
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class MoneyCodec(bsonic.Codec[Money]):
+    def validate(self, value: object) -> Money:
+        if not isinstance(value, Money):
+            raise ValueError(f"expected Money, got {type(value).__name__}")
+        return value
+
+    def encode(self, value: Money) -> dict[str, object]:
+        return {"cents": value.cents, "currency": value.currency}
+
+    def decode(self, value: object) -> Money:
+        if not isinstance(value, dict):
+            raise ValueError("expected a document")
+        return Money(value["cents"], value["currency"])
+
+
+class Invoice(bsonic.Model, collection="invoices"):
+    total: Attr[Money] = field(codec=MoneyCodec())
+    legacy: Attr[uuid.UUID | None] = field(default=None, codec=bsonic.UUIDCodec(legacy="java"))
+
+
+def test_codecs_convert_values() -> None:
+    key = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+    invoice = Invoice(total=Money(500, "SEK"), legacy=key)
+    document = invoice.to_document()
+    assert document["total"] == {"cents": 500, "currency": "SEK"}
+    assert document["legacy"] == Binary(bytes.fromhex("7766554433221100ffeeddccbbaa9988"), 3)
+    assert Invoice.from_document(document) == invoice
+    with pytest.raises(ValidationError, match="total: expected Money, got int"):
+        invoice.total = 5  # type: ignore[assignment]
+    with pytest.raises(DocumentDecodeError, match="total: Money cannot read the stored value: expected a document"):
+        Invoice.from_document({**document, "total": 5})
+
+
+def test_uuid_codec_reads_both_representations() -> None:
+    codec = bsonic.UUIDCodec(legacy="csharp")
+    key = uuid.uuid4()
+    assert codec.decode(codec.encode(key)) == key
+    assert codec.decode(key) == key
+    assert codec.describe() == "UUID (legacy csharp)"
+    with pytest.raises(ValueError, match='legacy must be "python", "java" or "csharp"'):
+        bsonic.UUIDCodec(legacy="ruby")  # type: ignore[arg-type]
+
+
+# ---- nested documents and discriminated unions -----------------------------------------------
+
+
+class Circle(bsonic.Document):
+    kind: Attr[Literal["circle"]] = field(default="circle")
+    radius: Attr[float]
+
+
+class Square(bsonic.Document):
+    kind: Attr[Literal["square"]] = field(default="square")
+    side: Attr[float]
+
+
+class Drawing(bsonic.Model, collection="drawings"):
+    shapes: Attr[list[Circle | Square]] = field(default_factory=list, discriminator="kind")
+    main: Attr[Circle | Square | None] = field(default=None, discriminator="kind")
+
+
+def test_discriminated_unions_read_each_document_as_its_class() -> None:
+    drawing = Drawing(shapes=[Circle(radius=1), Square(side=2)], main=Square(side=3))
+    document = drawing.to_document()
+    assert document["shapes"] == [{"kind": "circle", "radius": 1.0}, {"kind": "square", "side": 2.0}]
+    back = Drawing.from_document(document)
+    assert back == drawing
+    assert isinstance(back.shapes[1], Square)
+    with pytest.raises(DocumentDecodeError, match=r"a discriminator value that Circle \| Square does not declare"):
+        Drawing.from_document({**document, "main": {"kind": "hexagon"}})
+    with pytest.raises(DocumentDecodeError, match="without the discriminator"):
+        Drawing.from_document({**document, "main": {"side": 1.0}})
+
+
+def test_union_members_must_have_distinct_discriminators() -> None:
+    with pytest.raises(TypeError, match="has no field 'shape' declared as a Literal of one value"):
+
+        class Bad(bsonic.Document):
+            item: Attr[Circle | Square] = field(discriminator="shape")
+
+
+def test_ambiguous_unions_of_documents_are_refused() -> None:
+    with pytest.raises(TypeError, match="Circle and Square are both stored as BSON object"):
+
+        class Bad(bsonic.Document):
+            item: Attr[Circle | Square]
+
+
+def test_nested_problems_name_their_path() -> None:
+    with pytest.raises(DocumentDecodeError) as caught:
+        Drawing.from_document({"_id": ObjectId(), "shapes": [{"kind": "circle", "radius": "big"}]})
+    assert [problem.path for problem in caught.value.errors] == ["shapes[0].radius"]
+
+
+def test_raw_bytes_that_are_not_bson_are_refused() -> None:
+    plan = Drawing.__bsonic_plan__
+    with pytest.raises(bsonic.InvalidResponseError):
+        _core.decode_model(plan, struct.pack("<i", 4))

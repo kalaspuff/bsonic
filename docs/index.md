@@ -1,12 +1,14 @@
 # bsonic documentation
 
 bsonic is a typed, async MongoDB ORM for Python with a Rust core. This release has the client,
-databases, collections and cursors; the model layer comes next. See the [README](../README.md)
-for what exists so far.
+databases, collections and cursors, and typed models; reading and writing models through the
+client comes next. See the [README](../README.md) for what exists so far.
 
 ## Guides
 
 - [Getting started](guides/getting-started.md): install, connect, the first documents.
+- [Modeling](guides/modeling.md): models, fields and their types, validation, embedded
+  documents, unions, polymorphic models, codecs, and documents whose shape changed.
 - [Reading and writing](guides/reading-and-writing.md): queries, cursors, updates, aggregation,
   indexes, and values from user input.
 - [Errors and retries](guides/errors-and-retries.md): what fails, and what to do about it.

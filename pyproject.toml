@@ -149,6 +149,8 @@ ignore-decorators = ["typing.override"]
 "scripts/**" = ["T20", "S", "D", "ANN"]
 "python/bsonic/_core.pyi" = ["D", "PYI021", "N818"]
 "python/bsonic/__main__.py" = ["T20"]
+# Validation reports a value of the wrong type as a ValueError, collected into ValidationError.errors.
+"python/bsonic/_schema.py" = ["TRY004"]
 
 [tool.ruff.lint.flake8-type-checking]
 quote-annotations = true

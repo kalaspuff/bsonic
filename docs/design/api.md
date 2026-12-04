@@ -223,6 +223,12 @@ class DailyStat(bsonic.Model, collection="daily_stats"):
     views: Attr[int] = field(default=0)
 ```
 
+- Type checkers see the inherited id as `Attr[Any]`: an override of `Attr[ObjectId]` by
+  `Attr[str]` is refused by mypy and pyrefly, and `Any` is the only declaration whose override
+  pyright, mypy and pyrefly all accept (unions with `Attr[Any]`, protocols and a generic
+  `Model[IdT = ObjectId]` each fail one of them; the generic one also makes mypy refuse
+  `User.id`). A model that wants its ObjectId typed redeclares it
+  ([ADR 0009](../adr/0009-models-in-slots-built-by-rust-plans.md)).
 - The Python name is always `id`. Pydantic treats names with a leading underscore as private,
   and API clients expect `id`. With one name in every model, `User.get(client, id)` and
   `user.id` read the same everywhere.
