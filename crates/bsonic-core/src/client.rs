@@ -396,15 +396,21 @@ impl Client {
         }
         let _in_flight = self.inner.metrics.start();
         let started = Instant::now();
-        let result = match self.inner.timeout.map(|limit| limit.saturating_add(wait)) {
-            Some(limit) => tokio::time::timeout(limit, future).await.unwrap_or_else(|_| {
-                Err(Error::new(
-                    ErrorKind::Timeout,
+        let result = match self.inner.timeout {
+            Some(limit) => tokio::time::timeout(limit.saturating_add(wait), future).await.unwrap_or_else(|_| {
+                let message = if wait.is_zero() {
                     format!(
                         "the operation did not finish within the client's timeout ({} s); a write may have been applied",
                         limit.as_secs_f64()
-                    ),
-                ))
+                    )
+                } else {
+                    format!(
+                        "the operation did not finish within the client's timeout ({} s) after its wait for changes ({} s)",
+                        limit.as_secs_f64(),
+                        wait.as_secs_f64()
+                    )
+                };
+                Err(Error::new(ErrorKind::Timeout, message))
             }),
             None => future.await,
         };

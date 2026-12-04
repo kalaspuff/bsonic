@@ -176,10 +176,10 @@ async def test_raw_batches_and_their_resume_token(items: bsonic.Collection) -> N
 async def test_dropping_the_collection_ends_its_stream(items: bsonic.Collection) -> None:
     async with items.watch(max_await_time=WAIT) as stream:
         await items.drop()
-        async with asyncio.timeout(10):
-            seen = [change["operationType"] async for change in stream]
-        assert seen == ["drop", "invalidate"]
-        assert not stream.alive
+        seen = await changes(stream, 2)
+        assert [change["operationType"] for change in seen] == ["drop", "invalidate"]
+        assert not stream.alive  # without another read, on a sharded cluster too
+        assert [change async for change in stream] == []
         assert await stream.try_next() is None
         invalidated = stream.resume_token
     # start_after goes on after an invalidation: the collection created again.

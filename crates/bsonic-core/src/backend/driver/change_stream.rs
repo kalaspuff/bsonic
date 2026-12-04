@@ -104,18 +104,20 @@ impl DriverChangeStream {
     /// Hands a batch over: records its resume token, and whether it ended the stream.
     fn deliver(&mut self, batch: RawBatch) -> Result<ChangeBatch> {
         let events = batch.doc_slices().map_err(classify)?;
-        let last_id = events
-            .into_iter()
-            .last()
-            .and_then(|event| event.ok()?.as_document()?.get_document("_id").ok().map(ToOwned::to_owned));
+        let last = events.into_iter().last().and_then(|event| event.ok()?.as_document());
+        let last_id = last.and_then(|event| event.get_document("_id").ok().map(ToOwned::to_owned));
+        // An invalidation is the last event of a stream. A router may hand it over before it
+        // closes the cursor (on the next getMore): the stream ends with it all the same.
+        let invalidated =
+            last.is_some_and(|event| event.get_str("operationType").is_ok_and(|kind| kind == "invalidate"));
         if last_id.is_some() {
             self.events_returned = true;
         }
         if let Some(token) = post_batch_resume_token(&batch).or(last_id) {
             self.resume_token = Some(token);
         }
-        if closes_cursor(&batch) {
-            // An invalidation (or a stream that cannot go on): the server closed the cursor.
+        if invalidated || closes_cursor(&batch) {
+            // The cursor is closed on the server (or, still open, closed in the background).
             self.exhausted = true;
             self.cursor = None;
         }
