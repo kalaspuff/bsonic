@@ -1,5 +1,5 @@
-//! Benchmarks of the in-memory query engine: filters and sorts over 100,000 documents, and
-//! updates of one document.
+//! Benchmarks of the in-memory query engine: filters, sorts and projections over 100,000
+//! documents, and updates of one document.
 //!
 //! ```bash
 //! cargo bench -p bsonic-core --bench mql
@@ -10,8 +10,10 @@ use std::hint::black_box;
 
 use bson::{Bson, DateTime, Document, RawDocumentBuf, doc};
 use bsonic_core::mql::depth;
+use bsonic_core::mql::expression::Context;
 use bsonic_core::mql::filter::Filter;
 use bsonic_core::mql::find::{Find, FindSpec};
+use bsonic_core::mql::projection::{Policy, Projection};
 use bsonic_core::mql::update::{Clock, Update};
 use bsonic_core::mql::value::Doc;
 use bsonic_core::mql::{Options, Version};
@@ -134,6 +136,53 @@ fn bench_finds(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_projections(c: &mut Criterion) {
+    let documents = documents();
+    let raw = raw(&documents);
+    let options = Options::new(Version::V8_0);
+    let context = Context::default();
+    let projections: Vec<(&str, Document)> = vec![
+        ("include-two-fields", doc! {"name": 1, "email": 1}),
+        ("include-a-nested-field", doc! {"address.city": 1}),
+        ("exclude-a-field", doc! {"orders": 0}),
+        ("slice", doc! {"tags": {"$slice": 1}}),
+        ("elem-match", doc! {"orders": {"$elemMatch": {"quantity": {"$gte": 5}}}}),
+        ("concat", doc! {"label": {"$concat": ["$name", " <", "$email", ">"]}}),
+        ("sum-of-an-array", doc! {"total": {"$sum": "$orders.price"}}),
+        (
+            "map-of-a-filter",
+            doc! {"skus": {"$map": {
+                "input": {"$filter": {"input": "$orders", "cond": {"$gte": ["$$this.quantity", 3]}}},
+                "in": "$$this.sku",
+            }}},
+        ),
+        (
+            "cond-and-arithmetic",
+            doc! {"name": 1, "band": {"$cond": [{"$gte": ["$age", 65]}, "senior", {"$multiply": [{"$floor": {"$divide": ["$age", 10]}}, 10]}]}},
+        ),
+    ];
+    let mut group = c.benchmark_group("projection");
+    group.throughput(Throughput::Elements(DOCUMENTS as u64));
+    group.sample_size(20);
+    for (name, spec) in projections {
+        let mut projection = Projection::parse((&spec).into(), Policy::Find, &options).expect("a valid projection");
+        projection.optimize().expect("a projection that optimizes");
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                raw.iter()
+                    .map(|document| {
+                        projection
+                            .apply_find(Doc::Raw(document.as_ref()), &context)
+                            .expect("a projection that applies")
+                            .len()
+                    })
+                    .sum::<usize>()
+            });
+        });
+    }
+    group.finish();
+}
+
 /// A clock that always says the same, so that updates do the same work each time.
 struct FixedClock;
 
@@ -207,5 +256,5 @@ fn bench_updates(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_filters, bench_finds, bench_updates);
+criterion_group!(benches, bench_filters, bench_finds, bench_projections, bench_updates);
 criterion_main!(benches);
