@@ -1,0 +1,802 @@
+"""Repositories and model instances on a real server: reads, queries, pages and writes of one document."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+import bsonic
+from bsonic import Attr, F, ObjectId, field
+
+
+class Address(bsonic.Document):
+    street: Attr[str]
+    city: Attr[str]
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str]
+    name: Attr[str]
+    age: Attr[int | None] = field(default=None, ge=0)
+    visits: Attr[int] = field(default=0, ge=0, le=10)
+    tags: Attr[list[str]] = field(default_factory=list)
+    roles: Attr[set[str]] = field(default_factory=set)
+    address: Attr[Address | None] = field(default=None)
+    country: Attr[str] = field(default="SE", immutable=True)
+    created_at: Attr[datetime] = bsonic.created_at()
+    updated_at: Attr[datetime] = bsonic.updated_at()
+    version: Attr[str] = bsonic.version()
+
+
+class Note(bsonic.Model, collection="notes"):
+    """An unversioned model without automatic fields."""
+
+    title: Attr[str]
+    body: Attr[str] = field(default="")
+    stars: Attr[int] = field(default=0)
+
+
+async def stored(client: bsonic.Client, model: type[bsonic.Model], id: Any) -> dict[str, Any]:
+    document = await client.model(model).collection.find_one({"_id": id})
+    assert document is not None
+    return document
+
+
+def calls(client: bsonic.Client, operation: str) -> int:
+    found = client.metrics().operations.get(operation)
+    return found.calls if found is not None else 0
+
+
+# ---- create, get and the automatic fields ------------------------------------------------------
+
+
+async def test_create_sets_the_automatic_fields_and_binds_the_instance(models: bsonic.Client) -> None:
+    users = models.model(User)
+    assert models.model(User) is users
+    before = datetime.now(UTC).replace(microsecond=0)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    assert ada.is_loaded
+    assert ada.created_at == ada.updated_at
+    assert ada.created_at >= before
+    assert ada.created_at.microsecond % 1000 == 0
+    assert len(ada.version) == 16
+    read = await users.get(ada.id)
+    assert read == ada
+    assert read is not None
+    assert read.is_loaded
+    document = await stored(models, User, ada.id)
+    assert document["created_at"] == ada.created_at
+    assert document["version"] == ada.version
+    assert await users.get(ObjectId()) is None
+    assert await users.exists(ada.id)
+    assert not await users.exists(ObjectId())
+    with pytest.raises(bsonic.DocumentNotFoundError) as caught:
+        await users.get_or_raise(missing := ObjectId())
+    assert caught.value.id == missing
+    assert caught.value.model is User
+    assert str(missing) not in str(caught.value)
+
+
+async def test_create_never_overwrites(models: bsonic.Client) -> None:
+    ada = await User.create(models, email="ada@example.com", name="Ada")
+    with pytest.raises(bsonic.DocumentAlreadyExistsError) as caught:
+        await User.create(models, id=ada.id, email="bob@example.com", name="Bob")
+    error = caught.value
+    assert isinstance(error, bsonic.ConditionalCheckFailedError)
+    assert isinstance(error, bsonic.ServerError)
+    assert error.code == 11000
+    assert error.id == ada.id
+    assert not error.retryable
+    assert str(ada.id) not in str(error)
+    assert (await stored(models, User, ada.id))["name"] == "Ada"
+
+
+async def test_the_classmethods_and_instance_create_go_through_client_model(models: bsonic.Client) -> None:
+    built = User(email="eve@example.com", name="Eve")
+    assert not built.is_loaded
+    assert await built.create(models) is built
+    assert built.is_loaded
+    got = await User.get(models, built.id)
+    assert got == built
+    assert [user.name async for user in User.find(models, User.name == "Eve")] == ["Eve"]
+    with pytest.raises(TypeError, match=r"User\.get\(\) takes a bsonic\.Client first"):
+        await User.get(models.model(User), built.id)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="keyword arguments"):
+        await User.create(models, "positional")  # type: ignore[call-arg]
+
+
+# ---- save ----------------------------------------------------------------------------------------
+
+
+async def test_save_writes_only_what_changed(models: bsonic.Client) -> None:
+    notes = models.model(Note)
+    note = await notes.create(Note(title="a", body="x"))
+    await notes.collection.update_one(
+        {"_id": note.id}, {"$set": {"stars": 5, "legacy": "kept", "nested": {"keep": 1}}}
+    )  # another writer, and keys no field declares
+    note.title = "b"
+    updates = calls(models, "update_one")
+    await note.save()
+    assert calls(models, "update_one") == updates + 1
+    assert await stored(models, Note, note.id) == {
+        "_id": note.id,
+        "title": "b",
+        "body": "x",
+        "stars": 5,
+        "legacy": "kept",
+        "nested": {"keep": 1},
+    }
+    await note.save()  # nothing changed: nothing is sent
+    assert calls(models, "update_one") == updates + 1
+    loaded = await notes.get_or_raise(note.id)
+    assert bsonic.undeclared(loaded) == {"legacy": "kept", "nested": {"keep": 1}}
+    loaded.body = "y"
+    await loaded.save()
+    assert (await stored(models, Note, note.id))["legacy"] == "kept"
+
+
+async def test_save_sets_paths_into_embedded_documents(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada", address=Address(street="S", city="London")))
+    await users.collection.update_one({"_id": ada.id}, {"$set": {"address.zip": "SW1"}})
+    loaded = await users.get_or_raise(ada.id)
+    assert loaded.address is not None
+    loaded.address.city = "Bath"  # a change in place: the instance's encoding changes
+    await loaded.save()
+    document = await stored(models, User, ada.id)
+    assert document["address"] == {"street": "S", "city": "Bath", "zip": "SW1"}
+    assert document["version"] == loaded.version != ada.version
+    assert document["updated_at"] == loaded.updated_at
+    assert document["created_at"] == ada.created_at
+
+
+async def test_save_checks_the_version_and_the_condition(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    other = await users.get_or_raise(ada.id)
+    other.name = "Other"
+    await other.save()
+    ada.name = "Mine"
+    with pytest.raises(bsonic.VersionConflictError) as caught:
+        await ada.save()
+    assert caught.value.expected_version == ada.version
+    assert isinstance(caught.value.document, User)
+    assert caught.value.document.name == "Other"
+    assert "refresh()" in str(caught.value)
+    await ada.refresh()
+    assert ada.name == "Other"
+    ada.name = "Mine"
+    with pytest.raises(bsonic.ConditionalCheckFailedError) as refused:
+        await ada.save(condition=User.age == 99)
+    assert type(refused.value) is bsonic.ConditionalCheckFailedError
+    assert refused.value.document.name == "Other"
+    await ada.save(condition=User.age == None)  # noqa: E711 - a condition
+    assert (await stored(models, User, ada.id))["name"] == "Mine"
+    await users.collection.delete_one({"_id": ada.id})
+    ada.name = "Gone"
+    with pytest.raises(bsonic.DocumentNotFoundError):
+        await ada.save()
+
+
+async def test_save_of_a_new_instance_creates_it(models: bsonic.Client) -> None:
+    users = models.model(User)
+    user = User(email="new@example.com", name="New")
+    await users.save(user)
+    assert user.is_loaded
+    assert (await stored(models, User, user.id))["name"] == "New"
+    with pytest.raises(ValueError, match="condition= is for documents that exist"):
+        await users.save(User(email="b@example.com", name="B"), condition=User.age == 1)
+
+
+async def test_save_refuses_changes_of_the_id_and_of_immutable_fields(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    ada.country = "NO"
+    with pytest.raises(ValueError, match=r"User\.country is immutable"):
+        await ada.save()
+    with pytest.raises(ValueError, match=r"User\.country is immutable"):
+        await users.put(ada)
+    ada.country = "SE"
+    ada.id = ObjectId()
+    with pytest.raises(ValueError, match="the id cannot change"):
+        await ada.save()
+
+
+class Renamed(bsonic.Model, collection="renamed"):
+    email: Attr[str] = field(read_names=("mail", "e_mail"))
+    name: Attr[str] = field(default="")
+
+
+async def test_save_writes_renamed_fields_under_their_stored_name(models: bsonic.Client) -> None:
+    renamed = models.model(Renamed)
+    old_id, both_id = ObjectId(), ObjectId()
+    await renamed.collection.insert_many(
+        [
+            {"_id": old_id, "mail": "a@example.com"},
+            {"_id": both_id, "email": "new@example.com", "e_mail": "old@example.com"},
+        ]
+    )
+    old = await renamed.get_or_raise(old_id)
+    assert old.email == "a@example.com"
+    await old.save()  # nothing changed, but the field moves to its stored name
+    # (a key read as its default is no change: `name` stays missing)
+    assert await stored(models, Renamed, old_id) == {"_id": old_id, "email": "a@example.com"}
+    both = await renamed.get_or_raise(both_id)
+    assert both.email == "new@example.com"
+    both.name = "B"
+    await both.save()
+    assert await stored(models, Renamed, both_id) == {"_id": both_id, "email": "new@example.com", "name": "B"}
+
+
+class Versioned(bsonic.Model, collection="versioned"):
+    age: Attr[int]
+
+    @bsonic.upgrade
+    @classmethod
+    def from_text(cls, document: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(document.get("age"), str):
+            document["age"] = int(document["age"])
+        return document
+
+
+async def test_upgraded_documents_are_read_and_saved_upgraded(models: bsonic.Client) -> None:
+    repository = models.model(Versioned)
+    old = ObjectId()
+    await repository.collection.insert_many([{"_id": old, "age": "41"}, {"age": 7}])
+    instance = await repository.get_or_raise(old)
+    assert instance.age == 41
+    assert sorted(item.age for item in await repository.find().all()) == [7, 41]
+    await instance.save()  # writes what the upgrade changed
+    assert (await stored(models, Versioned, old))["age"] == 41
+    gone = ObjectId()
+    await repository.collection.insert_one({"_id": gone, "age": "3"})
+    deleted = await repository.delete(gone)  # a delete returns the document upgraded, unbound
+    assert deleted is not None
+    assert deleted.age == 3
+    assert not deleted.is_loaded
+    await repository.collection.insert_one({"_id": gone, "age": "three"})
+    with pytest.raises(bsonic.DocumentDecodeError):
+        await repository.delete(gone)  # deleted, but it does not fit
+    assert await repository.collection.count_documents({"_id": gone}) == 0
+
+
+class Frozen(bsonic.Model, collection="frozen"):
+    code: Attr[str] = field(immutable=True, read_names=("legacy_code",))
+    level: Attr[int] = field(immutable=True)
+    note: Attr[str] = field(default="")
+
+    @bsonic.upgrade
+    @classmethod
+    def from_text(cls, document: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(document.get("level"), str):
+            document["level"] = int(document["level"])
+        return document
+
+
+async def test_immutable_fields_moved_or_upgraded_are_unchanged(models: bsonic.Client) -> None:
+    frozen = models.model(Frozen)
+    moved, upgraded = ObjectId(), ObjectId()
+    await frozen.collection.insert_many(
+        [{"_id": moved, "legacy_code": "A", "level": 1}, {"_id": upgraded, "code": "B", "level": "2"}]
+    )
+    first = await frozen.get_or_raise(moved)
+    await first.update(Frozen.note.set("x"))  # read under an old name: no unsaved change
+    first.note = "y"
+    await first.save()  # moves code to its stored name
+    assert await stored(models, Frozen, moved) == {"_id": moved, "level": 1, "note": "y", "code": "A"}
+    second = await frozen.get_or_raise(upgraded)
+    await second.update(Frozen.note.set("x"))  # upgraded: no unsaved change either
+    await frozen.collection.update_one({"_id": upgraded}, {"$set": {"level": "2"}})
+    third = await frozen.get_or_raise(upgraded)
+    third.note = "z"
+    await third.save()  # the upgrade changed how level is stored, not its value
+    assert await stored(models, Frozen, upgraded) == {"_id": upgraded, "code": "B", "level": 2, "note": "z"}
+    await frozen.collection.update_one({"_id": upgraded}, {"$set": {"level": "2"}})
+    await frozen.put(await frozen.get_or_raise(upgraded))
+    assert (await stored(models, Frozen, upgraded))["level"] == 2
+    changed = await frozen.get_or_raise(moved)
+    changed.code = "C"
+    with pytest.raises(ValueError, match=r"Frozen\.code is immutable"):
+        await changed.save()
+
+
+# ---- put ---------------------------------------------------------------------------------------
+
+
+async def test_put_creates_or_replaces_and_keeps_what_it_read(models: bsonic.Client) -> None:
+    users = models.model(User)
+    user = User(email="a@example.com", name="A", tags=["x"])
+    await users.put(user)
+    created = user.created_at
+    assert (await stored(models, User, user.id))["tags"] == ["x"]
+    await users.collection.update_one({"_id": user.id}, {"$set": {"legacy": 1}})
+    loaded = await users.get_or_raise(user.id)
+    loaded.tags = []
+    await users.put(loaded)
+    document = await stored(models, User, user.id)
+    assert document["tags"] == []
+    assert document["legacy"] == 1  # undeclared keys of a loaded instance are written back
+    assert document["created_at"] == created
+    fresh = User(id=user.id, email="b@example.com", name="B")
+    await users.put(fresh)  # replaces whatever has the id
+    document = await stored(models, User, user.id)
+    assert document["name"] == "B"
+    assert "legacy" not in document
+
+
+# ---- update ------------------------------------------------------------------------------------
+
+
+async def test_update_refreshes_the_instance_with_the_result(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    version = ada.version
+    assert await ada.update(User.visits.increment(), User.tags.append(["vip"])) is ada
+    assert (ada.visits, ada.tags) == (1, ["vip"])
+    assert ada.version != version
+    assert ada.updated_at >= ada.created_at
+    await users.collection.update_one({"_id": ada.id}, {"$inc": {"visits": 2}})  # no version change
+    await ada.increment(User.visits)
+    assert ada.visits == 4  # the stored result, with the other writer's increment
+    await ada.add(User.roles, "admin")
+    await ada.add(User.tags, "new")
+    await ada.decrement(User.visits, 2)
+    assert (ada.roles, ada.tags, ada.visits) == ({"admin"}, ["vip", "new"], 2)
+    document = await stored(models, User, ada.id)
+    assert document["version"] == ada.version
+    assert document["visits"] == 2
+
+
+async def test_update_by_id_returns_the_stored_document(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    result = await users.update(ada.id, User.name.set("Countess"))
+    assert result is not ada
+    assert result.name == "Countess"
+    assert result.is_loaded
+    assert await users.update(ada.id, User.visits.increment(), returning=False) is None
+    assert (await stored(models, User, ada.id))["visits"] == 1
+    with pytest.raises(bsonic.DocumentNotFoundError):
+        await users.update(ObjectId(), User.name.set("Nobody"))
+    with pytest.raises(bsonic.DocumentNotFoundError):
+        await users.update(ObjectId(), User.name.set("Nobody"), returning=False)
+
+
+async def test_update_explains_what_did_not_hold(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada", visits=9))
+    stale = await users.get_or_raise(ada.id)
+    await ada.increment(User.visits)
+    with pytest.raises(bsonic.VersionConflictError):
+        await stale.increment(User.visits)
+    with pytest.raises(bsonic.ValidationError) as guard:
+        await ada.increment(User.visits)  # 10 is the bound
+    assert "le=10" in str(guard.value)
+    assert guard.value.errors[0].path == "visits"
+    with pytest.raises(bsonic.ConditionalCheckFailedError) as refused:
+        await ada.update(User.name.set("X"), condition=User.age >= 18)
+    assert refused.value.document.name == "Ada"
+    ada.age = 40
+    with pytest.raises(ValueError, match=r"unsaved changes \(age\)"):
+        await ada.increment(User.visits)
+    await ada.refresh()
+    assert ada.age is None
+    assert (await stored(models, User, ada.id))["visits"] == 10
+
+
+async def test_update_with_no_action_checks_the_version(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    version = ada.version
+    await users.update(ada)
+    assert ada.version != version
+    with pytest.raises(ValueError, match="needs an action"):
+        await models.model(Note).update(ObjectId())
+
+
+async def test_upserts_create_complete_documents(models: bsonic.Client) -> None:
+    users = models.model(User)
+    new_id = ObjectId()
+    with pytest.raises(ValueError, match="without email, which has no default"):
+        await users.update(new_id, User.name.set("A"), upsert=True)
+    created = await users.update(
+        new_id, User.email.set_on_insert("a@example.com"), User.name.set("A"), User.visits.increment(), upsert=True
+    )
+    assert (created.email, created.name, created.visits, created.country) == ("a@example.com", "A", 1, "SE")
+    document = await stored(models, User, new_id)
+    assert document["created_at"] == created.created_at
+    assert document["tags"] == []
+    assert document["roles"] == []
+    again = await users.update(
+        new_id,
+        User.email.set_on_insert("b@example.com"),
+        User.name.set_on_insert("B"),
+        User.visits.increment(),
+        upsert=True,
+    )
+    assert (again.email, again.visits, again.created_at) == ("a@example.com", 2, created.created_at)
+    with pytest.raises(bsonic.ConditionalCheckFailedError):
+        await users.update(
+            new_id, User.email.set_on_insert("c@example.com"), User.name.set("C"), condition=User.age == 5, upsert=True
+        )
+    with pytest.raises(ValueError, match="changes part of address"):
+        await users.update(new_id, User.address.city.set("Oslo"), upsert=True)
+    built = User(email="built@example.com", name="Built", tags=["t"])
+    await users.update(built, User.visits.increment(), upsert=True)
+    assert (built.visits, built.tags, built.is_loaded) == (1, ["t"], True)
+
+
+async def test_raw_pipelines_update_and_set_the_automatic_fields(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    version = ada.version
+    await ada.update(bsonic.raw_pipeline([{"$set": {"name": {"$concat": ["$name", "!"]}}}]))
+    assert ada.name == "Ada!"
+    assert ada.version != version
+
+
+async def test_upserts_take_whole_fields_from_the_filter(models: bsonic.Client) -> None:
+    users = models.model(User)
+    required = (User.email.set_on_insert("t@example.com"), User.name.set_on_insert("T"))
+    tagged = await users.find_one_and_update(User.tags == ["a"], *required, upsert=True)
+    assert tagged is not None
+    assert tagged.tags == ["a"]
+    vip = await users.find_one_and_update(
+        User.tags.contains("vip"), User.tags.set(["vip", "x"]), *required, upsert=True
+    )
+    assert vip is not None
+    assert vip.tags == ["vip", "x"]
+    assert (await stored(models, User, vip.id))["tags"] == ["vip", "x"]
+
+
+# ---- delete --------------------------------------------------------------------------------------
+
+
+async def test_delete_returns_the_deleted_document(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    stale = await users.get_or_raise(ada.id)
+    await ada.increment(User.visits)
+    with pytest.raises(bsonic.VersionConflictError):
+        await stale.delete()
+    with pytest.raises(bsonic.ConditionalCheckFailedError):
+        await ada.delete(condition=User.visits == 0)
+    deleted = await ada.delete()
+    assert deleted is not None
+    assert deleted is not ada
+    assert (deleted.name, deleted.visits) == ("Ada", 1)
+    assert not ada.is_loaded
+    assert not deleted.is_loaded
+    assert await users.get(ada.id) is None
+    assert await ada.delete() is None  # gone already
+    await ada.save()  # no longer loaded: creates it again
+    assert await users.get(ada.id) is not None
+    assert await users.delete(ada.id) is not None
+    assert await users.delete(ada.id) is None
+
+
+# ---- writes by filter ----------------------------------------------------------------------------
+
+
+async def test_writes_by_filter(models: bsonic.Client) -> None:
+    users = models.model(User)
+    for index in range(6):
+        await users.create(User(email=f"{index}@example.com", name=f"U{index}", age=index % 3, visits=index))
+    claimed = await users.find_one_and_update(User.age == 1, User.name.set("Claimed"), sort=User.name.desc())
+    assert claimed is not None
+    assert claimed.name == "Claimed"
+    assert claimed.email == "4@example.com"
+    before = await users.find_one_and_update(
+        User.age == 2, User.name.set("B"), sort=User.name, return_document="before"
+    )
+    assert before is not None
+    assert before.name == "U2"
+    assert await users.find_one_and_update(User.age == 9, User.name.set("None")) is None
+    upserted = await users.find_one_and_update(User.email == "x@example.com", User.name.set("X"), upsert=True)
+    assert upserted is not None
+    assert (upserted.email, upserted.name, upserted.age) == ("x@example.com", "X", None)
+    result = await users.update_many(User.age == 0, User.visits.increment(5))  # U3 has 3 visits: 8; U0: 5
+    assert (result.matched_count, result.modified_count) == (2, 2)
+    result = await users.update_many(User.age == 0, User.visits.increment(5))  # both would pass le=10
+    assert result.matched_count == 1
+    gone = await users.find_one_and_delete(User.age == 2, sort=User.name)
+    assert gone is not None
+    assert gone.name == "B"
+    assert await users.delete_many(User.age == 1) == 2
+    assert sorted(user.name for user in await users.find().all()) == ["U0", "U3", "U5", "X"]
+
+
+# ---- hooks ---------------------------------------------------------------------------------------
+
+
+class Hooked(bsonic.Model, collection="hooked"):
+    name: Attr[str]
+    log: Attr[list[str]] = field(default_factory=list)
+
+    __slots__ = ("events",)
+
+    @bsonic.before_save
+    def stamp(self) -> None:
+        self.events = [*getattr(self, "events", []), "before_save"]
+        self.log = [*self.log, "saved"]
+
+    @bsonic.after_save
+    async def saved(self) -> None:
+        await asyncio.sleep(0)
+        self.events.append("after_save")
+
+    @bsonic.before_update
+    def updating(self) -> None:
+        self.events = [*getattr(self, "events", []), "before_update"]
+
+    @bsonic.after_update
+    def updated(self) -> None:
+        self.events.append("after_update")
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        if self.name == "keep":
+            raise ValueError("kept")
+
+    @bsonic.after_load
+    def loaded(self) -> None:
+        self.events = ["after_load"]
+
+
+async def test_hooks_run_around_writes_and_after_reads(models: bsonic.Client) -> None:
+    hooked = models.model(Hooked)
+    item = await hooked.create(Hooked(name="a"))
+    assert item.events == ["before_save", "after_save"]
+    assert item.log == ["saved"]
+    assert (await stored(models, Hooked, item.id))["log"] == ["saved"]
+    read = await hooked.get_or_raise(item.id)
+    assert read.events == ["after_load"]
+    assert [found.events for found in await hooked.find().all()] == [["after_load"]]
+    await read.update(Hooked.name.set("b"))
+    assert read.events == ["after_load", "after_update"]  # the stored result refilled it
+    await hooked.update(read, Hooked.name.set("c"), returning=False)  # the instance is not refreshed
+    assert read.events == ["after_load", "after_update", "before_update", "after_update"]
+    deleted = await read.delete()
+    assert deleted is not None
+    assert deleted.events == ["after_load"]
+    assert not deleted.is_loaded
+    keep = await hooked.create(Hooked(name="keep"))
+    with pytest.raises(ValueError, match="kept"):
+        await keep.delete()
+    assert await hooked.get(keep.id) is not None
+
+
+# ---- queries -------------------------------------------------------------------------------------
+
+
+async def make_users(models: bsonic.Client, count: int) -> list[User]:
+    users = models.model(User)
+    made = []
+    for index in range(count):
+        user = User(
+            email=f"{index:03d}@example.com", name=f"User {index % 7}", age=None if index % 4 == 0 else index % 5
+        )
+        made.append(await users.create(user))
+    return made
+
+
+async def test_queries_read_in_the_order_given(models: bsonic.Client) -> None:
+    await make_users(models, 20)
+    users = models.model(User)
+    adults = users.find(User.age >= 3).sort(User.age.desc(), User.email)
+    found = await adults.all()
+    ages = [user.age or 0 for user in found]
+    assert ages == sorted(ages, reverse=True)
+    assert all(user.is_loaded for user in found)
+    assert await adults.count() == len(found)
+    first = await adults.first()
+    assert first is not None
+    assert first.id == found[0].id
+    assert [user.id for user in await adults.skip(2).limit(3).all()] == [user.id for user in found[2:5]]
+    assert await adults.exists()
+    assert not await users.find(User.age > 100).exists()
+    assert await users.find(User.age > 100).first() is None
+    only = await users.find(User.email == "001@example.com").one()
+    assert only.email == "001@example.com"
+    with pytest.raises(bsonic.DocumentNotFoundError):
+        await users.find(User.email == "nobody").one()
+    with pytest.raises(ValueError, match="several"):
+        await users.find(User.age == 1).one()
+    assert await users.find(User.age == 1).filter(User.name == "User 1").count() == 1
+    assert await users.estimated_count() == 20
+    assert "<bsonic.Query User" in repr(adults)
+
+
+async def test_iteration_reads_batches_ahead_and_closes(models: bsonic.Client) -> None:
+    made = await make_users(models, 30)
+    users = models.model(User)
+    for prefetch in (0, 1, 3):
+        query = users.find().sort(User.email).batch_size(4).prefetch(prefetch)
+        assert [user.id async for user in query] == [user.id for user in made]
+    async with users.find().sort(User.email).batch_size(4).cursor() as cursor:
+        async for user in cursor:
+            if user.email == "005@example.com":
+                break
+    assert cursor._closed
+    waiting = users.find().batch_size(2).cursor()
+    task = asyncio.create_task(waiting.__anext__())
+    await asyncio.sleep(0)  # the read waits for its first batch
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert waiting._closed
+    assert [user async for user in waiting] == []
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+async def test_pages_follow_the_sort_with_nulls_and_ties(models: bsonic.Client, direction: int) -> None:
+    made = await make_users(models, 23)
+    users = models.model(User)
+    key = User.age.asc() if direction == 1 else User.age.desc()
+    query = users.find().sort(key).page_size(4)
+    expected = await users.find().sort(key, User.id.asc() if direction == 1 else User.id.desc()).all()
+    seen: list[ObjectId] = []
+    page = await query.page()
+    while True:
+        seen.extend(user.id for user in page)
+        assert len(page) <= 4
+        if page.cursor is None:
+            break
+        page = await query.after(page.cursor).page()
+    assert len(seen) == len(made)
+    assert seen == [user.id for user in expected]
+    with pytest.raises(ValueError, match="another order"):
+        users.find().sort(User.name).after((await query.page()).cursor)
+    with pytest.raises(ValueError, match="not a page cursor"):
+        query.after("not-a-cursor!")
+
+
+async def test_pages_of_the_default_order_and_the_last_page(models: bsonic.Client) -> None:
+    made = await make_users(models, 5)
+    users = models.model(User)
+    page = await users.find().page_size(5).page()
+    assert [user.id for user in page] == sorted(user.id for user in made)
+    assert page.cursor is None
+    first = await users.find().page_size(2).page()
+    assert first.cursor is not None
+    rest = await users.find().page_size(10).after(first.cursor).page()
+    assert [user.id for user in rest] == sorted(user.id for user in made)[2:]
+
+
+# ---- documents that do not fit -------------------------------------------------------------------
+
+
+async def test_decode_errors_raise_skip_or_call_a_function(models: bsonic.Client) -> None:
+    notes = models.model(Note)
+    good = await notes.create(Note(title="good"))
+    bad = ObjectId()
+    await notes.collection.insert_one({"_id": bad, "title": 5})
+    with pytest.raises(bsonic.DocumentDecodeError) as caught:
+        await notes.find().all()
+    assert caught.value.id == bad
+    with pytest.raises(bsonic.DocumentDecodeError):
+        await notes.get(bad)
+    skipped: list[bsonic.Event] = []
+    models.on("document.skipped", skipped.append)
+    assert [note.id for note in await notes.find().on_decode_error("skip").all()] == [good.id]
+    assert len(skipped) == 1
+    assert skipped[0].fields["model"] == "Note"
+    assert skipped[0].fields["fields"] == ["title"]
+    assert str(bad) not in skipped[0].message
+
+    def replace(error: bsonic.DocumentDecodeError) -> Note | None:
+        return Note(id=error.id, title="replaced")
+
+    titles = sorted(note.title for note in await notes.find().on_decode_error(replace).all())
+    assert titles == ["good", "replaced"]
+
+
+class Lenient(bsonic.Model, collection="notes", on_decode_error="skip"):
+    title: Attr[str]
+
+
+async def test_models_declare_what_queries_do_with_documents_that_do_not_fit(models: bsonic.Client) -> None:
+    await models.model(Lenient).collection.insert_many([{"title": "a"}, {"title": 1}])
+    assert [item.title for item in await Lenient.find(models).all()] == ["a"]
+    with pytest.raises(bsonic.DocumentDecodeError):
+        await Lenient.find(models).on_decode_error("raise").all()
+
+
+# ---- polymorphic models --------------------------------------------------------------------------
+
+
+class Animal(bsonic.Model, collection="animals"):
+    name: Attr[str]
+
+
+class Dog(Animal, entity="dog"):
+    tricks: Attr[int] = field(default=0)
+
+
+class Puppy(Dog, entity="puppy"):
+    pass
+
+
+class Cat(Animal, entity="cat"):
+    lives: Attr[int] = field(default=9)
+
+
+async def test_repositories_of_subclasses_see_their_documents_only(models: bsonic.Client) -> None:
+    animals = models.model(Animal)
+    dogs = models.model(Dog)
+    rex = await dogs.create(Dog(name="Rex"))
+    tom = await models.model(Cat).create(Cat(name="Tom"))
+    pip = await models.model(Puppy).create(Puppy(name="Pip"))
+    plain = await animals.create(Animal(name="Plain"))
+    assert sorted(type(animal).__name__ for animal in await animals.find().all()) == ["Animal", "Cat", "Dog", "Puppy"]
+    assert sorted(dog.name for dog in await dogs.find().all()) == ["Pip", "Rex"]
+    assert await dogs.get(tom.id) is None
+    assert await dogs.find().count() == 2
+    with pytest.raises(bsonic.DocumentNotFoundError, match="is a Cat, not a Dog"):
+        await dogs.update(tom.id, Dog.tricks.increment())
+    assert await dogs.delete(tom.id) is None
+    assert await animals.get(tom.id) is not None
+    upserted = await dogs.update(ObjectId(), Dog.name.set_on_insert("New"), Dog.tricks.increment(), upsert=True)
+    assert type(upserted) is Dog
+    assert (await stored(models, Dog, upserted.id))["_type"] == "dog"
+    loaded = await animals.get_or_raise(rex.id)
+    assert type(loaded) is Dog
+    loaded.name = "Rexy"
+    await loaded.save()
+    assert (await stored(models, Dog, rex.id)) == {"_id": rex.id, "name": "Rexy", "tricks": 0, "_type": "dog"}
+    assert await dogs.delete_many(bsonic.raw_filter({})) == 3
+    assert {animal.id for animal in await animals.find().all()} == {tom.id, plain.id}
+    del pip
+
+
+# ---- the rest ------------------------------------------------------------------------------------
+
+
+async def test_batch_get_keeps_the_order_given(models: bsonic.Client) -> None:
+    made = await make_users(models, 5)
+    users = models.model(User)
+    ids = [made[3].id, ObjectId(), made[0].id, made[3].id]
+    assert [user.id for user in await users.batch_get(ids)] == [made[3].id, made[0].id, made[3].id]
+    assert await users.batch_get([]) == []
+
+
+class UserRepository(bsonic.Repository[User]):
+    async def by_email(self, email: str) -> User | None:
+        return await self.find(User.email == email).first()
+
+
+async def test_repository_subclasses_bind_what_they_read(models: bsonic.Client) -> None:
+    await User.create(models, email="ada@example.com", name="Ada")
+    repository = UserRepository(models)
+    assert repository.model_class is User
+    ada = await repository.by_email("ada@example.com")
+    assert ada is not None
+    ada.name = "Ada L"
+    await ada.save()
+    assert (await repository.get_or_raise(ada.id)).name == "Ada L"
+
+
+async def test_collection_names_follow_the_client(mongodb_uri: str, database: bsonic.Database, app_name: str) -> None:
+    from tests.integration.conftest import with_database
+
+    uri = with_database(mongodb_uri, database.name)
+    async with bsonic.Client(uri, collection_prefix="dev_", collection_names={"notes": "notes_v2"}) as client:
+        assert client.default_database == database.name
+        assert client.model(User).collection.name == "dev_users"
+        assert client.model(Note).collection.name == "notes_v2"
+        assert client.collection("legacy").full_name == f"{database.name}.dev_legacy"
+        await Note.create(client, title="t")
+        assert await database["notes_v2"].count_documents() == 1
+
+
+async def test_with_options_and_untyped_paths(models: bsonic.Client) -> None:
+    users = models.model(User).with_options(write_concern=bsonic.WriteConcern(w=1), read_preference="primary")
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    assert ada._bsonic_repo is users  # type: ignore[attr-defined]
+    await users.collection.update_one({"_id": ada.id}, {"$set": {"legacy": 1}})
+    await ada.refresh()
+    await ada.update(F("legacy").remove())
+    assert "legacy" not in await stored(models, User, ada.id)

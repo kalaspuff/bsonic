@@ -21,8 +21,9 @@ use mongodb::event::cmap::{CmapEvent, ConnectionCheckoutFailedReason};
 use mongodb::event::sdam::{SdamEvent, TopologyDescription, TopologyType};
 use mongodb::options::{
     Acknowledgment as DriverAcknowledgment, AggregateOptions, ClientOptions, Collation, CollectionOptions, Compressor,
-    CountOptions, DatabaseOptions, DeleteOptions, FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions,
-    ReadConcern, ReadPreference, ReadPreferenceOptions, ReplaceOptions, SelectionCriteria,
+    CountOptions, DatabaseOptions, DeleteOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions,
+    FindOneAndUpdateOptions, FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions, ReadConcern,
+    ReadPreference, ReadPreferenceOptions, ReplaceOptions, ReturnDocument, SelectionCriteria,
     SessionOptions as DriverSessionOptions, TransactionOptions as DriverTransactionOptions, UpdateModifications,
     UpdateOptions, WriteConcern,
 };
@@ -32,8 +33,9 @@ use mongodb::{ServerInfo, ServerType};
 
 use super::{
     AggregateRequest, Backend, Batch, BatchSource, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
-    DeleteRequest, FindRequest, Hint, IndexSpec, Namespace, QueryOptions, ReplaceRequest, ServerVersion,
-    SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget,
+    DeleteRequest, FindAndModifyRequest, FindRequest, Hint, IndexSpec, Modification, Namespace, QueryOptions,
+    ReplaceRequest, ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput,
+    UpdateRequest, WatchRequest, WatchTarget,
 };
 use crate::config::{Acknowledgment, ClientConfig, Concerns, ReadPreferenceConfig, WriteConcernConfig, duration};
 use crate::error::{Error, ErrorKind, Result};
@@ -805,6 +807,65 @@ impl Backend for DriverBackend {
         Ok(result.map_err(classify)?.deleted_count)
     }
 
+    async fn find_and_modify(
+        &self,
+        namespace: &Namespace,
+        request: FindAndModifyRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<Option<RawDocumentBuf>> {
+        let filter = document(&request.filter)?;
+        let sort = optional_document(request.sort.as_ref())?;
+        let projection = optional_document(request.projection.as_ref())?;
+        let returned = if request.return_after { ReturnDocument::After } else { ReturnDocument::Before };
+        let collection = self.collection(namespace);
+        let session = driver_session(session)?;
+        let result = match request.modification {
+            Modification::Update { update, array_filters } => {
+                let mut options = FindOneAndUpdateOptions::default();
+                options.array_filters =
+                    array_filters.map(|filters| filters.iter().map(|filter| document(filter)).collect()).transpose()?;
+                options.max_time = request.max_time;
+                options.projection = projection;
+                options.return_document = Some(returned);
+                options.sort = sort;
+                options.upsert = Some(request.upsert);
+                options.collation = collation(request.options.collation.as_ref())?;
+                options.hint = hint(request.options.hint.as_ref())?;
+                options.comment = comment(&request.options);
+                let update = match update {
+                    Update::Document(update) => UpdateModifications::Document(document(&update)?),
+                    Update::Pipeline(stages) => UpdateModifications::Pipeline(
+                        stages.iter().map(|stage| document(stage)).collect::<Result<_>>()?,
+                    ),
+                };
+                run!(collection.find_one_and_update(filter, update).with_options(options), session)
+            }
+            Modification::Replace(replacement) => {
+                let mut options = FindOneAndReplaceOptions::default();
+                options.max_time = request.max_time;
+                options.projection = projection;
+                options.return_document = Some(returned);
+                options.sort = sort;
+                options.upsert = Some(request.upsert);
+                options.collation = collation(request.options.collation.as_ref())?;
+                options.hint = hint(request.options.hint.as_ref())?;
+                options.comment = comment(&request.options);
+                run!(collection.find_one_and_replace(filter, replacement).with_options(options), session)
+            }
+            Modification::Delete => {
+                let mut options = FindOneAndDeleteOptions::default();
+                options.max_time = request.max_time;
+                options.projection = projection;
+                options.sort = sort;
+                options.collation = collation(request.options.collation.as_ref())?;
+                options.hint = hint(request.options.hint.as_ref())?;
+                options.comment = comment(&request.options);
+                run!(collection.find_one_and_delete(filter).with_options(options), session)
+            }
+        };
+        result.map_err(classify)
+    }
+
     async fn count_documents(
         &self,
         namespace: &Namespace,
@@ -903,6 +964,14 @@ impl Backend for DriverBackend {
         Ok(Box::new(stream.await?))
     }
 
+    /// Stops the driver's monitors and pools, and closes their connections.
+    ///
+    /// This can wait for good, which is why the core's `Client::shutdown` waits for it only so
+    /// long: the driver's topology waits for each server's monitor to stop, after it dropped the
+    /// channel of the monitors' updates so that they stop waiting for it to take them. An update
+    /// sent while that channel is being dropped (the monitor sends one after each heartbeat, and
+    /// its first heartbeat comes as the client is created) is left in it, never taken, and the
+    /// monitor waits for it to be (mongodb 3.10.2).
     async fn shutdown(&self) {
         self.client.clone().shutdown().immediate(true).await;
     }

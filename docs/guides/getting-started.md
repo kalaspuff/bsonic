@@ -1,7 +1,7 @@
 # Getting started
 
-bsonic is a typed, async MongoDB client for Python with a Rust core. This release has the
-client, databases, collections and cursors; typed models come next.
+bsonic is a typed, async MongoDB ORM for Python with a Rust core. This release has the client,
+databases, collections and cursors, and typed models that repositories read and write.
 
 ## Install
 
@@ -69,10 +69,40 @@ the objects sends nothing. Documents are plain dicts; [BSON types](../reference/
 says how each BSON type reads and stores. Datetimes must be aware (`datetime.now(UTC)`): BSON
 stores UTC, and bsonic refuses naive ones rather than guess their time zone.
 
+## Models
+
+```python
+from datetime import datetime
+
+from bsonic import Attr, field
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str]
+    name: Attr[str] = field(min_length=1)
+    created_at: Attr[datetime] = bsonic.created_at()
+
+
+async with bsonic.Client("mongodb://localhost:27017/app") as client:
+    ada = await User.create(client, email="ada@example.com", name="Ada")
+    ada.name = "Ada Lovelace"
+    await ada.save()
+    found = await User.find(client, User.name == "Ada Lovelace").first()
+```
+
+A model's collection is in the database of the connection string (`/app`) or of
+`Client(default_database="app")`, unless its class names one (`database="app"`). Its fields are checked when they are set, and documents that do
+not fit are refused when they are read.
+
 ## Next
 
-* [Reading and writing](reading-and-writing.md): queries, cursors, updates, indexes, and how to
-  keep values from user input from being read as operators.
+* [Modeling](modeling.md): fields and their types, validation, embedded documents, polymorphic
+  models.
+* [Queries and updates](queries.md) and [Reading and writing models](repositories.md):
+  conditions, update actions, repositories.
+* [Reading and writing documents](reading-and-writing.md): collections of dicts: queries,
+  cursors, updates, indexes, and how to keep values from user input from being read as
+  operators.
 * [Errors and retries](errors-and-retries.md): what fails, how, and what to do about it.
 * [Observability](observability.md): events, logging and metrics.
 * [Examples](../../examples/README.md): runnable programs.

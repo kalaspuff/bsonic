@@ -197,7 +197,7 @@ class Path[T]:
     ``"_id"``). Paths are immutable; ``==`` builds a condition, so paths are hashed by identity.
     """
 
-    __slots__ = ("_array", "_field", "_model", "_python", "_root", "_spec", "_stored")
+    __slots__ = ("_array", "_field", "_model", "_python", "_root", "_spec", "_stored", "_unique")
 
     _model: type | None
     _python: str
@@ -227,6 +227,7 @@ class Path[T]:
         self._spec = _UNRESOLVED
         self._root = _RELATIVE if relative else _ABSOLUTE
         self._array = False
+        self._unique: Any = _UNRESOLVED
 
     @staticmethod
     def _make(
@@ -246,6 +247,7 @@ class Path[T]:
         path._spec = spec
         path._root = root
         path._array = array
+        path._unique = _UNRESOLVED
         return path
 
     # ---- what the path is -------------------------------------------------------------------
@@ -259,6 +261,22 @@ class Path[T]:
             self._spec = field.type
             self._field = field
         return field
+
+    def _unique_type(self) -> Any:
+        """The ``$type`` condition that equalities add for a partial unique index (``None``: none)."""
+        found = self._unique
+        if found is _UNRESOLVED:
+            found = None
+            model = self._model
+            if model is not None and self._root == _ABSOLUTE and not self._positional():
+                from bsonic.indexes import unique_types
+
+                types = unique_types(model)
+                if types is None:
+                    return None  # the indexes are not known yet: this condition goes without
+                found = types.get(".".join(str(segment) for segment in self._stored))
+            self._unique = found
+        return found
 
     def _type(self) -> TypeSpec | None:
         """The type of the path's values (``None``: untyped, any value)."""
@@ -459,6 +477,11 @@ class Path[T]:
             if not unique:
                 return _Field(self, (("$size", 0),))
             return _Field(self, (("$size", len(unique)), ("$all", unique)))
+        typed = self._unique_type()
+        if typed is not None and (base is None or base.form not in _ARRAYS):
+            # So that the query planner can use the field's partial unique index (of an array, its
+            # elements' types: an array value has none of them).
+            return _Field(self, (("$eq", self._encode(other)), ("$type", typed)))
         return _Field(self, (("$eq", self._encode(other)),))
 
     @overload  # type: ignore[override]
@@ -554,7 +577,11 @@ class Path[T]:
     def contains[E](self: _Elements[E], value: E) -> Condition:
         """``{path: {"$eq": value}}`` on an array: an element equals ``value``."""
         path = _path(self)
-        return _Field(path, (("$eq", path._encode_element(value, "contains")),))
+        encoded = path._encode_element(value, "contains")
+        typed = path._unique_type() if value is not None else None
+        if typed is not None:  # so that the query planner can use the array's partial unique index
+            return _Field(path, (("$eq", encoded), ("$type", typed)))
+        return _Field(path, (("$eq", encoded),))
 
     def contains_all[E](self: _Elements[E], values: Iterable[E]) -> Condition:
         """``{path: {"$all": [...]}}``: the array has every one of ``values``."""
@@ -865,6 +892,16 @@ class Path[T]:
                 raise TypeError(f"{self!r}.{what}(): the id cannot change once stored")
             if field.role in ("updated_at", "version"):
                 raise TypeError(f"{self!r}.{what}(): bsonic sets {field.role} on every update")
+        if what != "set_on_insert" and self._root in (_ABSOLUTE, _RELATIVE):
+            stored = self._stored
+            for depth in range(1, len(stored) + 1):
+                holder = _field_at(self, stored[:depth]) if depth < len(stored) else field
+                if holder is not None and holder.info.immutable:
+                    shown = f"{self!r}" if depth == len(stored) else f"{self!r}, a part of {holder.name},"
+                    raise ValueError(
+                        f"{shown} cannot change once stored ({holder.name} is immutable=True); set_on_insert() sets "
+                        "it when an upsert creates the document"
+                    )
 
     def _validated(self, value: Any, what: str) -> EncodedValue:
         """``value`` validated by the field (type, constraints, validators) and encoded."""

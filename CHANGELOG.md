@@ -103,6 +103,53 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   stored value. `bsonic.F()` names undeclared keys, `bsonic.path()` takes a path an API client
   chooses through an allowlist, and `raw_filter()`, `raw_update()` and `raw_pipeline()` mark raw
   MongoDB ([Queries and updates](docs/guides/queries.md)).
+- Repositories: `client.model(User)` reads and writes a model's documents, in the database its
+  class names or the client's default (`Client(default_database=...)`, else the connection
+  string's), under `Client(collection_prefix=..., collection_names=...)`.
+  `get()`, `get_or_raise()`, `exists()`, `refresh()` and `batch_get()` read by id; `find()` builds
+  an immutable `Query` (`filter`, `sort`, `limit`, `skip`, `batch_size`, `prefetch`, `hint`,
+  `comment`, `timeout`) that iterates with the next batch read ahead, closes its server cursor
+  when a read is cancelled or `async with query.cursor()` ends, and has `first()`, `one()`,
+  `all()`, `count()` and `exists()`. `page()` and `after()` page with keyset cursors that follow
+  MongoDB's sort order (nulls included) and refuse sorts whose order no range condition can
+  follow. `create()` never overwrites a document (`DocumentAlreadyExistsError`), `put()` replaces
+  one, `save()` sends `$set` and `$unset` of what changed, filtered on the version read
+  (`VersionConflictError`), `update()` applies typed actions with their guards and returns the
+  stored result (`returning=False` sends `updateOne`), upserts complete the documents they create,
+  `delete()` returns what it deleted, and every write of one document takes `condition=`
+  (`ConditionalCheckFailedError`, with the stored document). `find_one_and_update()`,
+  `find_one_and_delete()`, `update_many()` and `delete_many()` write by filter. Automatic fields
+  (`created_at()`, `updated_at()`, `version()`) are set on each write, `immutable=True` fields
+  cannot change once stored, hooks (`before_save`, `after_load`, ...) run around reads and
+  writes, `on_decode_error=` (`"raise"`, `"skip"` with a `document.skipped` event, or a function)
+  says what a query does with a document that does not fit, and the repository of a polymorphic
+  subclass sees only its entities' documents. Instances that a repository read or wrote write
+  themselves (`await user.save()`, `user.increment(User.visits)`), and `User.get(client, id)`,
+  `User.find(client, ...)` and `User.create(client, **values)` reach the repository through the
+  class. `bsonic.Repository[User]` subclasses hold the queries of an aggregate
+  ([Reading and writing models](docs/guides/repositories.md),
+  [ADR 0014](docs/adr/0014-repositories.md)).
+- Indexes and shard keys declared on models: `field(unique=True)`, `field(index=True)`,
+  `bsonic.ttl()` and `bsonic.Index(...)` class attributes (keys by field name or dotted path,
+  `bsonic.desc()`, `bsonic.hashed()`, `partial_filter=` as a condition, `collation=`,
+  `expire_after=`), checked against MongoDB's rules when the class is created and named as MongoDB
+  names them (with a hash of the partial filter and collation where there is one).
+  `client.ensure_indexes(*models)` creates what is missing, adopts an index with the declared keys
+  and options under another name, leaves undeclared ones alone, and raises `IndexConflictError`
+  before any change when an index differs (`modify=True` changes a TTL or `hidden` in place);
+  `client.plan_indexes()` reports what it would do. Optional unique fields, and unique keys under
+  optional embedded documents or arrays, are unique among the documents that have a value (a partial
+  filter on their types, which their equality conditions carry too, so that lookups use the index),
+  and a subclass's indexes cover its entities. Writes that a unique index refuses raise
+  `UniqueConstraintError`, which names the fields and the index and holds the value in `.value`.
+  `get_or_create(filter, **values)` finds or creates a document in one upsert, for filters of
+  equality on a unique index's fields. `bsonic.ShardKey(...)` makes its fields immutable and filters
+  every write of an instance on them, calls by id take its values as keywords (`get(order_id,
+  customer_id=...)`), `findAndModify` without the whole shard key is refused on MongoDB 7.0 before
+  any request, unique indexes must start with it, and `client.shard_collection(Model)` shards a
+  collection on test clusters. `query.hint()` takes a declared index
+  ([Indexes](docs/guides/modeling.md#indexes), [ADR
+  0015](docs/adr/0015-indexes-declared-on-models.md)).
 - An in-memory query engine in the Rust core (`bsonic_core::mql`), for the in-memory backend to
   come: filters, update operators, replacements and upserts, the sorts, skips and limits of
   finds, find projections with the aggregation expressions they compute, and aggregation

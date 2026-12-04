@@ -75,6 +75,22 @@ pipeline): `update_one(filter, {"name": "Ada"})` raises `ValidationError` instea
 the document, and `replace_one` refuses a replacement that contains operators. `delete_many`
 and `update_many` need a filter: `{}` to mean every document.
 
+`find_one_and_update`, `find_one_and_replace` and `find_one_and_delete` change one document and
+return it, in one atomic step (MongoDB's `findAndModify`): no other writer changes the document
+between the match and the write, so they suit queues and claims:
+
+```python
+job = await jobs.find_one_and_update(
+    {"state": {"$eq": "queued"}},
+    {"$set": {"state": "running"}},
+    sort={"queued_at": 1},            # the oldest, when several match
+    return_document="after",          # as it is after the update (default: "before")
+)
+```
+
+They return `None` when nothing matched; with `upsert=True` and `return_document="after"`, the
+inserted document.
+
 ## Aggregating
 
 ```python

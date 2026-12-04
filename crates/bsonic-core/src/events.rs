@@ -85,6 +85,7 @@ event_kinds! {
     ServerChanged => ("server.changed", Info, "A server changed its role (a new primary was elected, a member became a secondary or unreachable)."),
     ServerHeartbeatFailed => ("server.heartbeat_failed", Warning, "A server did not answer the monitor's heartbeat: it is unreachable or not responding."),
     ChangeStreamResumed => ("change_stream.resumed", Info, "A change stream was opened again from its last resume token after a resumable error (a failover, a network error)."),
+    ClientCloseTimedOut => ("client.close_timed_out", Warning, "close() waited 5 s for the MongoDB driver to stop and it had not (a race in the driver can deadlock its shutdown): the client is closed, and the driver's tasks are left behind with the connections they hold, until they stop or the process exits."),
 }
 
 /// One event. Fields carry addresses, names, codes and durations - never document contents (they may hold
@@ -152,7 +153,12 @@ impl EventBus {
         if !self.is_enabled(kind) {
             return;
         }
-        let event = build();
+        self.record(build());
+    }
+
+    /// Records `event` whether its kind is enabled or not: for an event whose kind was enabled
+    /// when what it reports began (closing the client disables every kind first).
+    pub fn record(&self, event: Event) {
         {
             let mut buffer = self.buffer.lock();
             if buffer.len() >= self.capacity {

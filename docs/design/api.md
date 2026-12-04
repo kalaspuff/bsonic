@@ -431,13 +431,14 @@ class User(bsonic.Model, collection="users", on_decode_error="skip"):
 
 - `on_decode_error=`, a class keyword and a query method, says what a read of several documents
   does with one that fails: `"raise"` (the default) raises `DocumentDecodeError`, `"skip"` leaves
-  it out and emits a `document.skipped` event naming the model, the id and the field, and a
-  function receives the error and returns an instance or `None`. `get()` and `refresh()` always
-  raise.
+  it out and emits a `document.skipped` event naming the model, the collection and the fields
+  (not the id: events are logged, and ids can be personal data), and a function receives the
+  error and returns an instance or `None`. `get()` and `refresh()` always raise.
 - An `@bsonic.upgrade` classmethod receives a document that failed to decode, as a `dict`, and
   returns it upgraded for bsonic to decode again. It runs only on documents that fail, so those
-  of the current shape stay on the fast path. `save()` of an upgraded instance writes every
-  field, so a background job that saves each document migrates the collection.
+  of the current shape stay on the fast path. `save()` of an upgraded instance compares it with
+  the stored bytes rather than with their decoding, so it writes what the upgrade changed, and a
+  background job that saves each document migrates the collection.
 - `read_names=` reads a renamed field from its old stored names too. `save()` of an instance read
   that way writes the field under its stored name and removes the old key. Filters use the stored
   name only, so queries by it miss documents not yet rewritten.
@@ -463,8 +464,8 @@ raise `VersionConflictError`.
 ### 3.10 Unique fields
 
 `field(unique=True)` declares a unique index on the field, and `bsonic.Index(..., unique=True)` a
-compound one. A write that the index refuses raises `UniqueConstraintError`, with `.field` (or
-`.fields`), `.index`, and `.value`, which is kept out of the message.
+compound one. A write that the index refuses raises `UniqueConstraintError`, with `.model`,
+`.field` (or `.fields`), `.index`, and `.value`, which is kept out of the message.
 
 ```python
 class Member(bsonic.Model, collection="members"):
@@ -481,23 +482,29 @@ class Member(bsonic.Model, collection="members"):
   [convert to unique][convert-to-unique]). bsonic named that index
   ([section 3.11](#311-indexes-declared-on-the-model)), so it knows its fields; for an index it
   adopted under another name, it uses the key pattern MongoDB reports with the error where it
-  does ([`bulkWrite` command][bulk-write-command]).
+  does ([`bulkWrite` command][bulk-write-command]). Inserts get no key pattern through the driver:
+  bsonic then reads the index's keys from the collection (one `listIndexes`, on that error only),
+  and takes the value from the document it sent.
 - **Optional unique fields.** A unique index stores a missing or null value as null, so only one
-  document may lack a value ([unique indexes][unique-indexes]). For an optional field, bsonic
-  adds a partial filter on the field's BSON types (`{handle: {$type: "string"}}`), so any number
-  of members can have no handle. The uniqueness then covers only documents that match the filter,
-  and a query uses the index only when its filter implies the index's filter
-  ([partial indexes][partial-indexes]). So bsonic adds the same `$type` condition to equality
-  conditions on such a field, which changes no result, and lookups by handle use the index.
+  document may lack a value ([unique indexes][unique-indexes]). For an optional field, bsonic adds a
+  partial filter on the field's BSON types (`{handle: {$type: "string"}}`), so any number of members
+  can have no handle. The uniqueness then covers only documents that match the filter, and a query
+  uses the index only when its filter implies the index's filter ([partial
+  indexes][partial-indexes]). So bsonic adds the same `$type` condition to equality conditions on
+  such a field, which changes no result, and lookups by handle use the index. Every unique key that
+  a document can lack gets the same: a field of an optional embedded document, a path through an
+  array (an empty array has no value there either, measured on 7.0), and an array field, with its
+  elements' types; an equality with a whole array takes no `$type`.
 - **Case.** Normalize the value with a validator (`validators=(str.lower,)`), as above. An index
   with a case-insensitive collation works too, but a query uses it only when it specifies the
   same collation ([case-insensitive indexes][case-insensitive]).
 - **Arrays.** A unique index on an array field keeps two documents from sharing an element.
   Within one document, a repeated element is allowed ([unique indexes][unique-indexes]).
-- **Sharded collections.** MongoDB enforces a unique index across shards only when the index
-  starts with the full shard key ([limits][limits]), and hashed indexes are never unique
-  ([unique indexes][unique-indexes]). A model whose shard key is not a prefix of a unique index
-  is refused when it is defined:
+- **Sharded collections.** MongoDB enforces a unique index across shards only when the index starts
+  with the full shard key ([limits][limits]), and hashed indexes are never unique ([unique
+  indexes][unique-indexes]). The prefix compares field names, so a collection sharded on
+  `hashed("org_id")` can have `Index("org_id", "email", unique=True)`. A model whose shard key is
+  not a prefix of a unique index is refused when it is defined:
 
   ```text
   TypeError: Member: MongoDB cannot enforce the unique index email_1 across shards; a unique
@@ -536,12 +543,12 @@ class Place(bsonic.Model, collection="places"):
     reviews: Attr[list[Review]] = field(default_factory=list)
 
     by_kind_rating = bsonic.Index("kind", bsonic.desc("rating"))           # compound
-    open_only = bsonic.Index("rating", partial=bsonic.F("kind") == "open")  # partial
+    open_only = bsonic.Index("rating", partial_filter=bsonic.F("kind") == "open")  # partial
     by_author = bsonic.Index("reviews.author")                              # multikey
     forget_visits = bsonic.Index("visited_at", expire_after=timedelta(days=90))  # TTL
     search = bsonic.TextIndex("name", "description", weights={"name": 5})   # text
     nearby = bsonic.GeoIndex("location")                                    # 2dsphere
-    by_name = bsonic.Index("name", collation=bsonic.Collation("en", strength=2))
+    by_name = bsonic.Index("name", collation={"locale": "en", "strength": 2})
 ```
 
 - **Keys** are field names or dotted paths through embedded documents (`"reviews.author"`). They
@@ -635,8 +642,9 @@ cards = await Card.find(client).all()  # adds {kind: {$eq: "card"}}
 
 - The entity name is stored in `type_attribute` (`"_type"` by default), dynamoxy's names for
   the same idea.
-- A read through a subclass filters on its entity, and on its subclasses' entities. A read
-  through a base class decodes each document as its entity's class. A document whose entity no
+- A read through a subclass filters on its entity, and on its subclasses' entities, as do its
+  writes by id and by filter (`put()`, which replaces by id, does not). A read through a base
+  class decodes each document as its entity's class. A document whose entity no
   class declares decodes as the base, or raises `DocumentDecodeError` when the base is
   `abstract=True`.
 - A subclass's indexes and unique fields cover its own documents: bsonic adds a partial filter on
@@ -952,6 +960,7 @@ next_page = await recent.after(page.cursor).page()
   {"$or": [{"age": {"$eq": None}, "_id": {"$gt": X}}, {"age": {"$ne": None}}]}
   ```
 
+- `page()` refuses `skip()` and `limit()`, which would apply to every page, with a `ValueError`.
 - `page()` and `after()` refuse, with a `TypeError` before any request, a sort on a field whose
   values may have more than one BSON type besides null (a union, `Any`) or may be arrays.
   MongoDB sorts an array by its smallest element ascending and its largest descending
@@ -1091,6 +1100,8 @@ sends nothing and returns.
 - Why `save()` of a new instance never overwrites: an instance built from a request body can
   carry any id, and saving it must not replace someone else's document. Overwriting is `put()`,
   by name. dynamoxy's `save()` of a new unversioned instance is `put()`.
+- `delete()` of an instance leaves it not loaded (`is_loaded` is false): `save()` would create
+  the document again.
 - Why a loaded instance whose document is gone raises `DocumentNotFoundError` instead of
   writing the document again, versioned or not: `save()` writes changes to the document that was
   read, and a deleted document stays deleted. `put()` writes it again. This differs from dynamoxy,
@@ -1167,10 +1178,16 @@ user, created = await users.get_or_create(User.email == email, name="Ada")
   `condition=`. When nothing matches, one read by id tells which error to raise:
   `DocumentNotFoundError`, `VersionConflictError` or `ConditionalCheckFailedError`. The extra
   read happens only on failure.
+- `update(instance)` with no actions sets `updated_at` and a new version only, which proves
+  that the version is still the one read.
 - `upsert=True` must create a complete document. Fields that the actions leave alone get their
-  defaults through `$setOnInsert`, as do `created_at` and the version. A required field without a
-  default must be set by an action, or bsonic raises `ValueError` before any I/O, as dynamoxy
-  does.
+  defaults (an instance's values) through `$setOnInsert`, as do `created_at`, the version and the
+  type attribute of a polymorphic model. A required field without a default must be set by an
+  action, or bsonic raises `ValueError` before any I/O, as dynamoxy does. An action on part of a
+  field (`User.address.city.set(...)`, except a key of a dict field) is refused too, since the
+  insert would create the field with that part only, and so is an equality of the filter on part
+  of a field (`User.address.city == ...`, or `User.tags.contains(...)`, which MongoDB would copy
+  into the insert as the whole array), unless an action sets the field whole.
 - MongoDB's `findOneAndUpdate` copies the document to a side collection on every replica set
   member so that it can be retried, and recommends `updateOne` where the result is not needed
   ([`findOneAndUpdate`][find-one-and-update]). `update(..., returning=False)` sends `updateOne`,
@@ -1183,7 +1200,13 @@ user, created = await users.get_or_create(User.email == email, name="Ada")
   when a unique index covers exactly the filter's fields: MongoDB then turns the losing upsert into
   an update of the winner's document ([`update`][update-command]). Otherwise two callers could
   both create one, so bsonic refuses a filter that is not equality on the fields of a unique
-  index, with a `TypeError` before any request.
+  index, with a `TypeError` before any request. A filter that compares a field with `None` raises
+  `ValueError`, since a unique index tells documents apart by their values. When the filter is not
+  equalities alone (the entity scope of a subclass, or the `$type` of an optional unique field),
+  the server does not turn the losing insert into an update, so bsonic sends the upsert once more
+  when the index refuses it. It asks for the document as it was before the upsert, which is
+  `None` exactly when this call inserted it, and builds the instance from what it sent: the
+  filter's equalities and the `$setOnInsert` values.
 
 ### 6.4 Writes by filter
 
@@ -1193,11 +1216,16 @@ order = await orders.find_one_and_update(
     Order.status == "placed", Order.status.set("packing"), sort=Order.placed_at
 )  # claims the oldest placed order atomically
 gone = await orders.find_one_and_delete(Order.status == "cancelled", sort=Order.placed_at)
-result = await users.update_many(User.last_seen < cutoff, User.active.set(False))  # .matched, .modified
+result = await users.update_many(User.last_seen < cutoff, User.active.set(False))  # .matched_count, .modified_count
 removed = await users.delete_many(User.active == False)  # a count
 ```
 
 - Writes by filter run no instance hooks, as dynamoxy's writes by key run none.
+- The guards of their actions join the filter, so a document that an action would take out of
+  its field's bounds is not matched, rather than refused.
+- `find_one_and_update(..., upsert=True)` completes the document as `update()` does, with the
+  filter's equalities, and an id from the id field's default.
+- `delete_many()` takes a condition: `bsonic.raw_filter({})` deletes every document.
 - On a sharded model and a 7.0 server, `find_one_and_update()` and `find_one_and_delete()` need
   the full shard key in the filter ([section 3.12](#312-shard-keys)).
 - `update_many()` and `delete_many()` are not retryable writes ([retryable writes][retryable-writes]).

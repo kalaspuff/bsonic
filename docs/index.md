@@ -1,9 +1,10 @@
 # bsonic documentation
 
 bsonic is a typed, async MongoDB ORM for Python with a Rust core. This release has the client,
-databases, collections, cursors, sessions, transactions and change streams, typed models, and the
-typed paths that build their conditions, sort keys and update actions; reading and writing
-models through the client comes next. See the [README](../README.md) for what exists so far.
+databases, collections, cursors, sessions, transactions and change streams, typed models, the
+typed paths that build their conditions, sort keys and update actions, and the repositories that
+read and write models. Indexes declared on models and batch writes of models come next. See the
+[README](../README.md) for what exists so far.
 
 ## Guides
 
@@ -12,8 +13,10 @@ models through the client comes next. See the [README](../README.md) for what ex
   documents, unions, polymorphic models, codecs, and documents whose shape changed.
 - [Queries and updates](guides/queries.md): typed paths, conditions, sort keys and update
   actions, and values from user input.
-- [Reading and writing](guides/reading-and-writing.md): queries, cursors, updates, aggregation,
-  indexes, and values from user input.
+- [Reading and writing models](guides/repositories.md): repositories, reads by id, queries and
+  keyset pages, saves of what changed, version checks, updates, upserts, deletes and hooks.
+- [Reading and writing documents](guides/reading-and-writing.md): collections of dicts: queries,
+  cursors, updates, aggregation, indexes, and values from user input.
 - [Transactions and sessions](guides/transactions-and-sessions.md): transactions and their
   retries, causally consistent sessions, snapshot reads.
 - [Change streams](guides/change-streams.md): changes as they happen, resume tokens, raw batches.

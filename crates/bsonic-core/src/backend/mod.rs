@@ -193,6 +193,45 @@ pub struct DeleteRequest {
     pub options: QueryOptions,
 }
 
+/// What a `find_one_and_*` does to the document it finds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Modification {
+    /// Applies an update (`find_one_and_update`).
+    Update {
+        /// What to change.
+        update: Update,
+        /// Which array elements the filtered positional operator `$[name]` updates.
+        array_filters: Option<Vec<RawDocumentBuf>>,
+    },
+    /// Replaces the document (`find_one_and_replace`; its `_id` stays).
+    Replace(RawDocumentBuf),
+    /// Deletes the document (`find_one_and_delete`).
+    Delete,
+}
+
+/// A `find_one_and_update`, `find_one_and_replace` or `find_one_and_delete`: one document,
+/// changed atomically and returned (MongoDB's `findAndModify`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FindAndModifyRequest {
+    /// Which document (the first in `sort` order when several match).
+    pub filter: RawDocumentBuf,
+    /// What to do with it.
+    pub modification: Modification,
+    /// The order that picks the document among those that match.
+    pub sort: Option<RawDocumentBuf>,
+    /// The fields to return.
+    pub projection: Option<RawDocumentBuf>,
+    /// Insert a document when none matches (updates and replacements).
+    pub upsert: bool,
+    /// Return the document as it is after the change rather than before (updates and
+    /// replacements; a deletion returns the deleted document).
+    pub return_after: bool,
+    /// Time limit on the server.
+    pub max_time: Option<Duration>,
+    /// Hint, collation and comment.
+    pub options: QueryOptions,
+}
+
 /// A `count_documents`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CountRequest {
@@ -606,6 +645,22 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
         request: DeleteRequest,
         session: Option<&mut dyn SessionPort>,
     ) -> Result<u64>;
+
+    /// Changes one document atomically and returns it (before or after the change, as the
+    /// request asks), or `None` when nothing matched and nothing was inserted. The default
+    /// refuses: the backend has no `findAndModify`.
+    async fn find_and_modify(
+        &self,
+        namespace: &Namespace,
+        request: FindAndModifyRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<Option<RawDocumentBuf>> {
+        let _ = (namespace, request, session);
+        Err(Error::unsupported_by_backend(
+            "find_one_and_update, find_one_and_replace and find_one_and_delete",
+            self.name(),
+        ))
+    }
 
     /// Counts the matching documents.
     async fn count_documents(

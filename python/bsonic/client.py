@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import threading
 from typing import TYPE_CHECKING, Any, Literal, Self, overload, override
+from urllib.parse import unquote
 
 from bsonic import _core
 from bsonic._core import CoreClient
@@ -27,6 +28,7 @@ from bsonic.concerns import (
     write_concern_argument,
 )
 from bsonic.database import Database
+from bsonic.database import _check_name as _check_database_name
 from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
 from bsonic.results import MetricsSnapshot, ServerVersion
 from bsonic.session import DEFAULT_TRANSACTION_TIMEOUT, Session, TransactionReadConcern
@@ -37,6 +39,10 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
+    from bsonic.collection import Collection
+    from bsonic.indexes import IndexReport
+    from bsonic.models import Model
+    from bsonic.repository import Repository
     from bsonic.types import Timestamp
 
 __all__ = ["DEFAULT_URI", "Client", "Compressor"]
@@ -103,6 +109,12 @@ class Client:
             (default: none do).
         logging: How events are logged (default: every event to ``bsonic.*`` loggers).
         event_buffer: Core events buffered for hooks and logging before new ones are dropped.
+        default_database: The database of models whose class names none, and of
+            :meth:`collection` (default: the connection string's, ``mongodb://host/app``).
+        collection_prefix: Put before the collection name of every model and of
+            :meth:`collection` (``"dev_"``), to keep environments that share a deployment apart.
+        collection_names: Physical names of logical collection names (``{"users": "users_v2"}``);
+            they take no prefix.
     """
 
     def __init__(
@@ -129,9 +141,24 @@ class Client:
         slow_operation_threshold: float | timedelta | None = None,
         logging: LoggingConfig | None = None,
         event_buffer: int = 10_000,
+        default_database: str | None = None,
+        collection_prefix: str = "",
+        collection_names: Mapping[str, str] | None = None,
     ) -> None:
         if not isinstance(uri, str):
             raise TypeError(f"uri must be a str, got {type(uri).__name__}")
+        if not isinstance(collection_prefix, str):
+            raise TypeError(f"collection_prefix must be a str, got {type(collection_prefix).__name__}")
+        names = dict(collection_names or {})
+        for logical, physical in names.items():
+            if not isinstance(logical, str) or not isinstance(physical, str) or not physical:
+                raise TypeError(f"collection_names maps names (str) to names (str), got {logical!r}: {physical!r}")
+        self._collection_prefix = collection_prefix
+        self._collection_names = names
+        self._default_database = (
+            _uri_database(uri) if default_database is None else _check_database_name(default_database)
+        )
+        self._repositories: dict[type, Repository[Any]] = {}
         # A mode's name and a level are checked with the other settings (ConfigurationError).
         if isinstance(read_preference, ReadPreference):
             preference: dict[str, Any] | None = dict(read_preference.to_core())
@@ -272,7 +299,9 @@ class Client:
 
         Calls in progress are interrupted (they raise :class:`~bsonic.errors.ShutdownError`), and
         later calls are refused. Async hooks of this event loop that are still running may use
-        the client until they finish: the client closes after them. Safe to repeat.
+        the client until they finish: the client closes after them. Closing waits for the
+        connections to close for up to 5 seconds; whatever is left closes in the background, and
+        the ``client.close_timed_out`` event (a warning) says so. Safe to repeat.
         """
         if self._closed or self._closing:
             return
@@ -413,6 +442,128 @@ class Client:
         )
 
     def __getitem__(self, name: str) -> Database:
+        return Database(self, name)
+
+    @property
+    def default_database(self) -> str | None:
+        """The database of models without ``database=`` and of :meth:`collection`, if there is one.
+
+        It is ``Client(default_database=...)``, else the database of the connection string's path
+        (``mongodb://host/app``: ``"app"``).
+        """
+        return self._default_database
+
+    def collection(self, name: str) -> Collection:
+        """The collection of the logical name ``name`` in the default database, with dicts for documents.
+
+        For data without a model (migrations, admin tools): ``collection_prefix`` and
+        ``collection_names`` apply, as they do to models' collections.
+
+        Raises:
+            ConfigurationError: The connection string names no database (``mongodb://host/app``).
+        """
+        return self._database_of(None, f"client.collection({name!r})").collection(self._physical_name(name))
+
+    def model[M: Model](self, model: type[M], /) -> Repository[M]:
+        """The typed operations of a model on this client: a :class:`~bsonic.Repository`.
+
+        ``client.model(User)`` reads, finds and writes ``User`` documents. The client builds it on
+        first use, without I/O, and returns the same one afterwards. ``User.get(client, ...)``,
+        ``User.find(client, ...)`` and ``User.create(client, ...)`` go through it.
+
+        Example::
+
+            users = client.model(User)
+            ada = await users.get(user_id)
+            adults = await users.find(User.age >= 18).sort(User.name).all()
+
+        Raises:
+            TypeError: ``model`` is not a model class with a collection (an embedded document, an
+                abstract model).
+            ConfigurationError: The model declares no database, and the connection string names
+                none.
+        """
+        try:
+            return self._repositories[model]
+        except (KeyError, TypeError):  # not built yet, or not a class (instances are unhashable)
+            pass
+        from bsonic.repository import Repository
+
+        built = Repository(self, model)
+        with self._lock:
+            return self._repositories.setdefault(model, built)
+
+    async def ensure_indexes(self, *models: type[Model], modify: bool = False) -> IndexReport:
+        """Creates the indexes that ``models`` declare and their collections lack; it drops nothing.
+
+        Run it as a deployment step rather than when an application starts: building an index
+        on a large collection takes time, and every instance of the application would wait.
+
+        Example::
+
+            report = await client.ensure_indexes(User, Order)
+            report.created  # the indexes it built
+
+        It compares indexes by name, keys and options. An index that exists with other keys or
+        options raises :class:`~bsonic.errors.IndexConflictError` before anything changes, except
+        a TTL and ``hidden``, which ``modify=True`` changes in place (``collMod``). An index with
+        the declared keys and options under another name is kept (``report.adopted``), and
+        indexes that no model declares are left alone (``report.undeclared``). The classes of a
+        polymorphic model share a collection: any of them stands for all.
+
+        Raises:
+            IndexConflictError: An index exists with other keys or options than declared.
+            TypeError: A model declares an index that MongoDB would refuse.
+        """
+        from bsonic.indexes import ensure_indexes
+
+        return await ensure_indexes(self, models, modify=modify)
+
+    async def plan_indexes(self, *models: type[Model]) -> IndexReport:
+        """What :meth:`ensure_indexes` would do, without changing anything.
+
+        Indexes whose TTL or ``hidden`` differ are listed in ``modified`` (``modify=True`` changes
+        them).
+
+        Raises:
+            IndexConflictError: An index exists with other keys or options than declared.
+        """
+        from bsonic.indexes import plan_indexes
+
+        return await plan_indexes(self, models)
+
+    async def shard_collection(self, model: type[Model]) -> None:
+        """Shards the collection of ``model`` on its :class:`~bsonic.ShardKey`, on a sharded cluster.
+
+        For development and test clusters: in production, sharding a collection is an operator's
+        step. An empty collection gets the index the shard key needs; otherwise run
+        :meth:`ensure_indexes` first.
+
+        Raises:
+            TypeError: The model declares no shard key.
+            CommandError: The deployment is not a sharded cluster, or refused the key.
+        """
+        from bsonic.indexes import shard_key_fields, shard_key_of
+
+        key = shard_key_of(model)
+        if key is None:
+            raise TypeError(f"{model.__name__} declares no shard key (shard_key = bsonic.ShardKey(...))")
+        stored = {path: kind for (_, path, _), (_, kind) in zip(shard_key_fields(model), key.keys, strict=True)}
+        collection = self.model(model).collection
+        await self.database("admin").command({"shardCollection": collection.full_name, "key": stored})
+
+    def _physical_name(self, logical: str) -> str:
+        """The collection name of a logical one (``collection_names``, else ``collection_prefix``)."""
+        physical = self._collection_names.get(logical)
+        return physical if physical is not None else f"{self._collection_prefix}{logical}"
+
+    def _database_of(self, name: str | None, what: str) -> Database:
+        name = name or self._default_database
+        if name is None:
+            raise _core.ConfigurationError(
+                f"{what} has no database: name one in the connection string (mongodb://host/app), with "
+                'Client(default_database="app"), or on the model (database="app")'
+            )
         return Database(self, name)
 
     async def ping(self) -> None:
@@ -632,3 +783,18 @@ class Client:
     async def drop_database(self, name: str) -> None:
         """Deletes the database ``name`` and everything in it (nothing happens if it does not exist)."""
         await self.database(name).drop()
+
+
+def _uri_database(uri: str) -> str | None:
+    """The database of a connection string's path, ``None`` without one.
+
+    The path follows the hosts, which cannot hold a ``/`` (a socket's path is percent-encoded), and
+    precedes the options.
+    """
+    _, separator, rest = uri.partition("://")
+    if not separator:
+        return None
+    start = rest.find("/")
+    if start < 0:
+        return None
+    return unquote(rest[start + 1 :].split("?", 1)[0]) or None

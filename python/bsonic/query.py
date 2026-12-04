@@ -1,0 +1,665 @@
+"""Queries: the documents of a model that a filter finds, read as instances (docs/design/api.md 5.3 and 5.4).
+
+``client.model(User).find(User.age >= 18)``, or ``User.find(client, User.age >= 18)``, returns a
+:class:`Query`. Queries are immutable: every builder method returns a new one, and nothing is read
+until the query is iterated or one of its reads is awaited. Iteration reads the server's batches
+and keeps the next one in flight while the application works through the current one.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import hashlib
+from collections import deque
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, override
+
+from bsonic import _core
+from bsonic._utils import count, seconds
+from bsonic.errors import BsonicError, DocumentNotFoundError
+from bsonic.expressions import (
+    _ABSOLUTE,
+    _ARRAYS,
+    Condition,
+    Path,
+    SortKey,
+    _field_at,
+    _type_at,
+    _unwrap,
+    and_,
+    compile_filter,
+    compile_sort,
+)
+from bsonic.indexes import Index, declared_index
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+    from datetime import timedelta
+    from types import TracebackType
+
+    from bsonic._core import RawBatch
+    from bsonic.cursor import RawBatchCursor
+    from bsonic.errors import DocumentDecodeError
+    from bsonic.models import Model
+    from bsonic.repository import Repository
+
+__all__ = ["DecodeErrorPolicy", "Page", "Query", "QueryCursor"]
+
+#: What a read of several documents does with one that does not fit its model: ``"raise"``
+#: :class:`~bsonic.errors.DocumentDecodeError`, ``"skip"`` it (and emit ``document.skipped``), or
+#: call a function with the error, which returns an instance in its place or ``None`` to skip it.
+type DecodeErrorPolicy = Literal["raise", "skip"] | Callable[[DocumentDecodeError], Any]
+
+#: Documents per page when a query sets no page size.
+DEFAULT_PAGE_SIZE: Final = 100
+
+# A page cursor holds sort values; one longer than this is no cursor bsonic wrote for a sane page.
+_MAX_CURSOR: Final = 65_536
+
+# BSON types that MongoDB sorts as one (numbers compare by value, whatever their type).
+_SORTS_AS: Final = {"int": "number", "long": "number", "double": "number", "decimal": "number"}
+
+
+@dataclass(frozen=True, slots=True)
+class Page[M]:
+    """One page of a query (:meth:`Query.page`).
+
+    Attributes:
+        items: The instances of the page, in the query's order.
+        cursor: Opaque text that continues after this page (``query.after(cursor).page()``), or
+            ``None`` on the last page. It shows the sort values of the page's last document, so it
+            is safe to hand to API clients only for fields they may see; it can move the page,
+            never change the filter.
+    """
+
+    items: list[M]
+    cursor: str | None
+
+    def __iter__(self) -> Iterator[M]:
+        return iter(self.items)
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+
+class Query[M: Model]:
+    """The documents of a model that a filter finds, in an order; immutable, read on demand.
+
+    Build it with the repository's :meth:`~bsonic.Repository.find` (or ``Model.find(client,
+    ...)``), refine it with the builder methods, each of which returns a new query, and read it:
+
+    Example::
+
+        adults = users.find(User.age >= 18).sort(User.name).limit(50)
+        async for user in adults:  # batch by batch, the next one read ahead
+            ...
+        first = await adults.first()
+        everyone = await adults.all()
+        total = await users.find(User.age >= 18).count()
+        page = await users.find().sort(User.created_at.desc()).page_size(20).page()
+        next_page = await users.find().sort(User.created_at.desc()).page_size(20).after(page.cursor).page()
+    """
+
+    __slots__ = (
+        "_after",
+        "_batch_size",
+        "_comment",
+        "_conditions",
+        "_hint",
+        "_limit",
+        "_max_time",
+        "_on_decode_error",
+        "_page_size",
+        "_prefetch",
+        "_repository",
+        "_skip",
+        "_sort",
+    )
+
+    def __init__(self, repository: Repository[M]) -> None:
+        self._repository = repository
+        self._conditions: tuple[dict[str, Any], ...] = ()
+        self._sort: tuple[SortKey, ...] = ()
+        self._limit: int | None = None
+        self._skip: int | None = None
+        self._batch_size: int | None = None
+        self._prefetch = 1
+        self._hint: str | dict[str, Any] | None = None
+        self._comment: str | None = None
+        self._max_time: float | None = None
+        self._on_decode_error: DecodeErrorPolicy | None = None
+        self._page_size: int | None = None
+        self._after: tuple[str, list[Any]] | None = None
+
+    def _replace(self, **changes: Any) -> Self:
+        query = object.__new__(type(self))
+        for name in Query.__slots__:
+            object.__setattr__(query, name, changes.get(name, getattr(self, name)))
+        return query
+
+    @override
+    def __repr__(self) -> str:
+        model = self._repository.model_class.__name__
+        try:
+            shown = repr(self._filter())
+        except Exception as error:  # noqa: BLE001 - a repr never raises
+            shown = f"<{error}>"
+        return f"<bsonic.Query {model} {shown}>"
+
+    # ---- building ---------------------------------------------------------------------------
+
+    def filter(self, *conditions: Condition | bool) -> Self:
+        """The query with more conditions, all of which must hold (``&``).
+
+        Raises:
+            TypeError: A condition is not one, or uses a path of another model.
+        """
+        if not conditions:
+            return self
+        compiled = compile_filter(and_(*conditions), self._repository.model_class)
+        return self._replace(_conditions=(*self._conditions, compiled))
+
+    def sort(self, *keys: SortKey | Path[Any]) -> Self:
+        """The query in this order (``User.name``, ``User.age.desc()``), replacing any order given before.
+
+        Raises:
+            TypeError: A key is a path of another model, or names elements (``each()``).
+            ValueError: A path is given twice.
+        """
+        normalized = tuple(key if isinstance(key, SortKey) else SortKey(key, 1) for key in keys)
+        compile_sort(normalized, self._repository.model_class)
+        return self._replace(_sort=normalized)
+
+    def limit(self, limit: int | None) -> Self:
+        """At most ``limit`` documents (``None``: no limit)."""
+        return self._replace(_limit=None if limit is None else count(limit, "limit", minimum=1))
+
+    def skip(self, skip: int | None) -> Self:
+        """Skips the first ``skip`` documents; the server walks them all, so keep it small (see :meth:`page`)."""
+        return self._replace(_skip=None if skip is None else count(skip, "skip", minimum=0))
+
+    def batch_size(self, size: int | None) -> Self:
+        """Documents per batch from the server (default: the server's, 101 in the first and up to 16 MiB)."""
+        return self._replace(_batch_size=None if size is None else count(size, "batch_size", minimum=1))
+
+    def prefetch(self, batches: int = 1) -> Self:
+        """Batches to read ahead while iterating (default 1; ``0`` reads each when it is needed)."""
+        return self._replace(_prefetch=count(batches, "prefetch", minimum=0))
+
+    def hint(self, index: Index | str | dict[str, Any]) -> Self:
+        """The index to use: one declared on the model (``hint(Place.by_kind_rating)``), its name or its keys.
+
+        Raises:
+            TypeError: An :class:`~bsonic.Index` that the model's collection does not declare.
+        """
+        if isinstance(index, Index):
+            declared = declared_index(self._repository.model_class, index)
+            if declared is None:
+                raise TypeError(
+                    f"hint() takes an index declared on {self._repository.model_class.__name__} (or a base), its "
+                    "name, or its keys"
+                )
+            return self._replace(_hint=declared.name)
+        if not isinstance(index, (str, dict)):
+            got = type(index).__name__
+            raise TypeError(f"hint() takes an index declared on the model, its name or its keys, got {got}")
+        return self._replace(_hint=index)
+
+    def comment(self, comment: str) -> Self:
+        """A comment shown with the query in the server's logs and profiler."""
+        if not isinstance(comment, str):
+            raise TypeError(f"comment() takes a str, got {type(comment).__name__}")
+        return self._replace(_comment=comment)
+
+    def timeout(self, timeout: float | timedelta) -> Self:
+        """The server's time limit for each of the query's requests (seconds or ``timedelta``)."""
+        return self._replace(_max_time=seconds(timeout, "timeout"))
+
+    def on_decode_error(self, policy: DecodeErrorPolicy) -> Self:
+        """What to do with a document that does not fit the model (default: the model's, else ``"raise"``).
+
+        ``"skip"`` leaves it out and emits ``document.skipped``; a function receives the
+        :class:`~bsonic.errors.DocumentDecodeError` and returns an instance in its place, or
+        ``None`` to leave it out.
+        """
+        _check_policy(policy)
+        return self._replace(_on_decode_error=policy)
+
+    def page_size(self, size: int) -> Self:
+        """Documents per :meth:`page` (default 100)."""
+        return self._replace(_page_size=count(size, "page_size", minimum=1))
+
+    def after(self, cursor: str | None) -> Self:
+        """The query continued after the page whose :attr:`Page.cursor` this is (``None``: from the start).
+
+        The cursor must come from a page of a query with the same order: call :meth:`sort` first.
+
+        Raises:
+            ValueError: The cursor is not one that a page of this order returned.
+            TypeError: The order has a field that pages cannot follow (see :meth:`page`).
+        """
+        if cursor is None:
+            return self._replace(_after=None)
+        if not isinstance(cursor, str):
+            raise TypeError(f"after() takes the cursor of a page (a str), got {type(cursor).__name__}")
+        keys = self._keyset()
+        values = _decode_cursor(cursor, _fingerprint(keys), len(keys))
+        id_path = self._repository._id_path
+        for (_, _, path), value in zip(keys, values, strict=True):
+            _check_cursor_value(path if path is not None else id_path, value)
+        return self._replace(_after=(_fingerprint(keys), values))
+
+    # ---- what is sent -------------------------------------------------------------------------
+
+    def _filter(self) -> dict[str, Any]:
+        parts = list(self._conditions)
+        if self._after is not None:
+            fingerprint, values = self._after
+            keys = self._keyset()
+            if _fingerprint(keys) != fingerprint:
+                raise ValueError("after(): the cursor is of a page in another order; call sort() before after()")
+            parts.append(_after_filter(keys, values))
+        if not parts:
+            document: dict[str, Any] = {}
+        elif len(parts) == 1:
+            document = parts[0]
+        else:
+            document = {"$and": parts}
+        return self._repository._scoped(document)
+
+    def _sort_document(self, *, keyset: bool = False) -> dict[str, int] | None:
+        if keyset or self._after is not None:  # the order of pages, which after()'s filter follows
+            return {name: direction for name, direction, _ in self._keyset()}
+        if not self._sort:
+            return None
+        return compile_sort(self._sort, self._repository.model_class)
+
+    def _keyset(self) -> list[tuple[str, int, Path[Any] | None]]:
+        """The order of pages: the sort's stored names and directions, ``_id`` last.
+
+        Raises:
+            TypeError: A sort field may hold values of several kinds, arrays, or secrets.
+        """
+        model = self._repository.model_class
+        keys: list[tuple[str, int, Path[Any] | None]] = []
+        for key in self._sort:
+            path = key.path
+            _check_page_path(path, model.__name__)
+            (name,) = compile_sort((key,), model)
+            keys.append((name, key.direction, path))
+        if not any(name == "_id" for name, _, _ in keys):
+            keys.append(("_id", keys[-1][1] if keys else 1, None))
+        return keys
+
+    def _policy(self) -> DecodeErrorPolicy:
+        if self._on_decode_error is not None:
+            return self._on_decode_error
+        return self._repository._on_decode_error
+
+    def _raw_cursor(
+        self, *, limit: int | None = None, batch_size: int | None = None, keyset: bool = False
+    ) -> RawBatchCursor:
+        return self._repository.collection.find_raw_batches(
+            self._filter(),
+            sort=self._sort_document(keyset=keyset),
+            skip=self._skip,
+            limit=limit if limit is not None else self._limit,
+            batch_size=batch_size if batch_size is not None else self._batch_size,
+            hint=self._hint,
+            max_time=self._max_time,
+            comment=self._comment,
+        )
+
+    # ---- reading ----------------------------------------------------------------------------
+
+    def cursor(self) -> QueryCursor[M]:
+        """A cursor over the instances, which closes the server cursor when its block ends.
+
+        Example::
+
+            async with users.find(User.active == True).cursor() as cursor:
+                async for user in cursor:
+                    if is_last(user):
+                        break  # the server cursor is closed as the block ends
+        """
+        return QueryCursor(self)
+
+    def __aiter__(self) -> QueryCursor[M]:
+        return QueryCursor(self)
+
+    async def first(self) -> M | None:
+        """The first instance in the query's order, or ``None``."""
+        repository = self._repository
+        data = await repository.collection._find_one_raw(
+            self._filter(),
+            sort=self._sort_document(),
+            skip=self._skip,
+            hint=self._hint,
+            max_time=self._max_time,
+            comment=self._comment,
+        )
+        if data is None:
+            return None
+        return repository._load(data)
+
+    async def one(self) -> M:
+        """The only instance the query finds.
+
+        Raises:
+            DocumentNotFoundError: None matches.
+            ValueError: Several match.
+        """
+        found = await self._replace(_limit=2, _prefetch=0).all()
+        model = self._repository.model_class
+        if not found:
+            raise DocumentNotFoundError(f"no {model.__name__} matches the query", model=model)
+        if len(found) > 1:
+            raise ValueError(f"several {model.__name__} documents match the query, which one() expects one of")
+        return found[0]
+
+    async def all(self) -> list[M]:
+        """Every instance the query finds, in its order."""
+        async with self.cursor() as cursor:
+            return [instance async for instance in cursor]
+
+    async def count(self) -> int:
+        """How many documents match (``countDocuments``: exact; ``skip`` and ``limit`` apply)."""
+        repository = self._repository
+        return await repository.collection.count_documents(
+            self._filter(), skip=self._skip, limit=self._limit, hint=self._hint, max_time=self._max_time
+        )
+
+    async def exists(self) -> bool:
+        """Whether any document matches."""
+        data = await self._repository.collection._find_one_raw(
+            self._filter(), projection={"_id": 1}, hint=self._hint, max_time=self._max_time, comment=self._comment
+        )
+        return data is not None
+
+    async def page(self) -> Page[M]:
+        """One page of the query, in its order with ``_id`` last, and the cursor of the next.
+
+        Pages follow keyset cursors: the next page starts after the last document of this one
+        (:meth:`after`), so documents written meanwhile are neither skipped nor repeated.
+
+        Raises:
+            TypeError: A sort field may hold values of several kinds (a union, ``Any``), arrays,
+                or is ``secret=True`` (the cursor would show its values), before any request.
+            ValueError: The query has a ``skip()`` or a ``limit()``, which would apply to every page.
+        """
+        if self._skip is not None or self._limit is not None:
+            raise ValueError(
+                "page() reads page_size() documents after the cursor of the page before, so skip() and limit() "
+                "would apply to every page: remove them (page_size() sets how many documents a page has)"
+            )
+        size = self._page_size or DEFAULT_PAGE_SIZE
+        keys = self._keyset()
+        documents: list[bytes] = []
+        async with self._raw_cursor(limit=size + 1, batch_size=size + 1, keyset=True) as raw:
+            async for batch in raw:
+                documents.extend(batch.documents())
+        more = len(documents) > size
+        documents = documents[:size]
+        repository = self._repository
+        items = repository._load_batch(_core.RawBatch.from_documents(documents), self._policy()) if documents else []
+        cursor = _encode_cursor(keys, documents[-1]) if more else None
+        return Page(items, cursor)
+
+
+class QueryCursor[M: Model]:
+    """The instances of a query, read batch by batch with the next batch in flight.
+
+    ``async for`` over a :class:`Query` uses one; ``async with query.cursor()`` closes its server
+    cursor when the block ends. A cancelled read closes it too, and drops the batch read ahead.
+    """
+
+    __slots__ = ("_ahead", "_buffer", "_closed", "_query", "_raw")
+
+    def __init__(self, query: Query[M]) -> None:
+        self._query = query
+        self._raw: RawBatchCursor | None = None
+        self._ahead: _ReadAhead | None = None
+        self._buffer: deque[M] = deque()
+        self._closed = False
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> M:
+        buffer = self._buffer
+        while not buffer:
+            batch = await self._next_batch()
+            if batch is None:
+                raise StopAsyncIteration
+            query = self._query
+            buffer.extend(query._repository._load_batch(batch, query._policy()))
+        return buffer.popleft()
+
+    async def _next_batch(self) -> RawBatch | None:
+        if self._closed:
+            return None
+        try:
+            raw = self._raw
+            if raw is None:
+                raw = self._raw = self._query._raw_cursor()
+            depth = self._query._prefetch
+            if depth:
+                ahead = self._ahead
+                if ahead is None:
+                    ahead = self._ahead = _ReadAhead(raw, depth)
+                batch = await ahead.next()
+            else:
+                batch = await anext(raw, None)
+        except asyncio.CancelledError:
+            await self.close()
+            raise
+        if batch is None:
+            await self.close()
+        return batch
+
+    async def close(self) -> None:
+        """Closes the server cursor and drops what was read ahead. Safe to repeat."""
+        self._closed = True
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None:
+            ahead.cancel()
+        raw = self._raw
+        if raw is not None:
+            await raw.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        await self.close()
+
+
+class _ReadAhead:
+    """Reads a cursor's batches ahead of the consumer, up to ``depth`` of them, in a task.
+
+    The task runs only while batches are missing, and ends when ``depth`` of them wait: a consumer
+    that stops reading leaves no task behind, and its cursor is freed (and closed on the server)
+    with the query's cursor.
+    """
+
+    __slots__ = ("_batches", "_depth", "_done", "_error", "_raw", "_ready", "_task")
+
+    def __init__(self, raw: RawBatchCursor, depth: int) -> None:
+        self._raw = raw
+        self._depth = depth
+        self._batches: deque[RawBatch] = deque()
+        self._done = False
+        self._error: BaseException | None = None
+        self._ready = asyncio.Event()  # a batch, the end or an error is there
+        self._task: asyncio.Task[None] | None = None
+        self._fill()
+
+    def _fill(self) -> None:
+        if self._task is None and not self._done and len(self._batches) < self._depth:
+            self._task = asyncio.get_running_loop().create_task(self._run(), name="bsonic-read-ahead")
+
+    async def _run(self) -> None:
+        try:
+            while len(self._batches) < self._depth:
+                batch = await anext(self._raw, None)
+                if batch is None:
+                    self._done = True
+                    break
+                self._batches.append(batch)
+                self._ready.set()
+        except asyncio.CancelledError:
+            raise
+        except BaseException as error:  # noqa: BLE001 - handed to the consumer
+            self._error = error
+            self._done = True
+        finally:
+            self._task = None
+            self._ready.set()
+
+    async def next(self) -> RawBatch | None:
+        while not self._batches:
+            if self._done:
+                error, self._error = self._error, None
+                if error is not None:
+                    raise error
+                return None
+            self._fill()
+            self._ready.clear()
+            await self._ready.wait()
+        batch = self._batches.popleft()
+        self._fill()
+        return batch
+
+    def cancel(self) -> None:
+        self._done = True
+        self._batches.clear()
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+
+
+def _check_policy(policy: object) -> None:
+    if policy not in ("raise", "skip") and not callable(policy):
+        raise TypeError(f'on_decode_error takes "raise", "skip" or a function of the error, got {policy!r}')
+
+
+def _check_page_path(path: Path[Any], model: str) -> None:
+    """Refuses a sort field whose order no range condition follows (docs/design/api.md 5.4)."""
+    if path._root != _ABSOLUTE or path._array or path._positional():
+        raise TypeError(
+            f"page() and after() sort on fields of {model}, not on {path!r}: a path through an array or an "
+            "untyped path has no order a cursor can continue"
+        )
+    stored = path._stored
+    for depth in range(1, len(stored) + 1):
+        field = _field_at(path, stored[:depth])
+        if field is not None and field.info.secret:
+            raise TypeError(f"page() cannot sort on {path!r}, a secret field: its cursors would show its values")
+    spec = _unwrap(_type_at(path, stored))
+    if spec is None or spec.form == "any" or spec.form in _ARRAYS:
+        raise TypeError(
+            f"page() and after() cannot sort on {path!r}: MongoDB sorts arrays and values of several types in an "
+            "order no range condition follows; sort on a field of one type"
+        )
+    brackets = {_SORTS_AS.get(name, name) for name in spec.bson if name != "null"}
+    if len(brackets) > 1 or "*" in brackets or "array" in brackets:
+        raise TypeError(
+            f"page() and after() cannot sort on {path!r}: its values may be of several types "
+            f"({', '.join(sorted(spec.bson))}), which no range condition orders as MongoDB sorts them"
+        )
+
+
+def _fingerprint(keys: Sequence[tuple[str, int, Path[Any] | None]]) -> str:
+    """What a cursor's order is, so that a cursor of another order is refused."""
+    text = ",".join(f"{name}:{direction}" for name, direction, _ in keys)
+    return hashlib.blake2b(text.encode(), digest_size=6).hexdigest()
+
+
+def _stored_value(document: dict[str, Any], name: str) -> Any:
+    value: Any = document
+    for part in name.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
+
+
+def _encode_cursor(keys: Sequence[tuple[str, int, Path[Any] | None]], last: bytes) -> str:
+    """The cursor after the document ``last``: its stored sort values (null for a missing key)."""
+    document = _core.decode(last)
+    values = [_stored_value(document, name) for name, _, _ in keys]
+    data = _core.encode({"f": _fingerprint(keys), "v": values})
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(cursor: str, fingerprint: str, size: int) -> list[Any]:
+    if len(cursor) > _MAX_CURSOR:
+        raise ValueError("after(): this is not a page cursor bsonic wrote")
+    try:
+        data = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
+        payload = _core.decode(data)
+    except (binascii.Error, ValueError, TypeError, BsonicError):
+        raise ValueError("after(): this is not a page cursor bsonic wrote") from None
+    values = payload.get("v")
+    if not isinstance(values, list) or len(values) != size or not isinstance(payload.get("f"), str):
+        raise ValueError("after(): this is not a page cursor bsonic wrote")
+    if payload["f"] != fingerprint:
+        raise ValueError("after(): the cursor is of a page in another order; sort the query as that page's was")
+    return cast("list[Any]", values)
+
+
+#: The BSON types of values by their element type byte (``$type``'s names).
+_BSON_TYPES: Final = {
+    1: "double",
+    2: "string",
+    3: "object",
+    4: "array",
+    5: "binData",
+    7: "objectId",
+    8: "bool",
+    9: "date",
+    10: "null",
+    16: "int",
+    18: "long",
+    19: "decimal",
+}
+
+
+def _check_cursor_value(path: Path[Any], value: Any) -> None:
+    """Refuses a value of a cursor that its sort field cannot hold (a crafted cursor's regex, say)."""
+    if value is None:  # null and a missing key, which every field sorts as
+        return
+    spec = path._type()
+    element = bytes(_core.encode({"v": value}))[4]
+    kind = _BSON_TYPES.get(element)
+    if spec is None or kind is None:
+        raise ValueError("after(): this is not a page cursor bsonic wrote")
+    allowed = {_SORTS_AS.get(name, name) for name in spec.bson}
+    if _SORTS_AS.get(kind, kind) not in allowed:
+        raise ValueError("after(): this is not a page cursor bsonic wrote")
+
+
+def _after_filter(keys: Sequence[tuple[str, int, Path[Any] | None]], values: Sequence[Any]) -> dict[str, Any]:
+    """The documents after the one whose sort values are ``values``, in MongoDB's sort order.
+
+    Null and a missing key sort before every other value. The cursor's values are operands of
+    explicit operators only, so a crafted cursor can move the page, never change the filter.
+    """
+    branches: list[dict[str, Any]] = []
+    for position, (name, direction, _) in enumerate(keys):
+        value = values[position]
+        prefix = {other: {"$eq": values[index]} for index, (other, _, _) in enumerate(keys[:position])}
+        if value is None:
+            if direction == 1:  # every value comes after null
+                branches.append({**prefix, name: {"$ne": None}})
+        elif direction == 1:
+            branches.append({**prefix, name: {"$gt": value}})
+        else:
+            branches.append({**prefix, name: {"$lt": value}})
+            if name != "_id":  # null comes last in a descending order
+                branches.append({**prefix, name: {"$eq": None}})
+    return {"$or": branches} if branches else {"_id": {"$exists": False}}

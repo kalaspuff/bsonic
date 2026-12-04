@@ -24,6 +24,17 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
     ),
     "observability": lambda calls: calls["insert_many"] == 1 and calls["find"] == 1 and calls["get_more"] == 2,
     "transactions": lambda balances: balances == {"ada": 70, "grace": 50},
+    "models": lambda result: (
+        result
+        == {
+            "oldest": "Grace",
+            "londoners": 1,
+            "pages": [["Ada Lovelace", "Grace", "User 0", "User 1"], ["User 2", "User 3"]],
+            "removed": 2,
+            "ada": ("Ada Lovelace", 37, 1, []),
+            "indexes": ["age_1_created_at_-1", "email_1"],
+        }
+    ),
     "change_streams": lambda reported: reported == ["insert 1 new", "update 1 shipped", "insert 2 resumed"],
     "read_preference_and_concerns": lambda result: (
         result
@@ -48,8 +59,8 @@ def test_every_example_is_checked() -> None:
 
 
 @pytest.mark.parametrize("name", EXAMPLES)
-async def test_example_runs(name: str, client: bsonic.Client, database: bsonic.Database, topology: str) -> None:
+async def test_example_runs(name: str, models: bsonic.Client, database: bsonic.Database, topology: str) -> None:
     module = importlib.import_module(f"examples.{name}")
-    result = await module.main(client, database.name)
+    result = await module.main(models, database.name)  # a client whose default database is the test's
     expected = STANDALONE.get(name, EXPECTED[name]) if topology == "standalone" else EXPECTED[name]
     assert expected(result), result

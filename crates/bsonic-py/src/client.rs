@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bsonic_core::backend::{
-    AggregateRequest, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage, CursorPort, DeleteRequest, FindRequest,
-    FullDocument, FullDocumentBeforeChange, Hint, IndexSpec, QueryOptions, ReplaceRequest, SessionOptions, StartPoint,
-    TransactionOptions, Update, UpdateRequest, WatchRequest, WatchTarget,
+    AggregateRequest, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage, CursorPort, DeleteRequest,
+    FindAndModifyRequest, FindRequest, FullDocument, FullDocumentBeforeChange, Hint, IndexSpec, Modification,
+    QueryOptions, ReplaceRequest, SessionOptions, StartPoint, TransactionOptions, Update, UpdateRequest, WatchRequest,
+    WatchTarget,
 };
 use bsonic_core::bson::{RawDocumentBuf, Timestamp};
 use bsonic_core::config::WriteConcernConfig;
@@ -22,7 +23,7 @@ use bsonic_core::metrics::LATENCY_BUCKETS_MS;
 use bsonic_core::{Client, ClientConfig, Concerns, Namespace, Session};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, intern};
 use pythonize::depythonize;
 
@@ -268,6 +269,15 @@ fn parse_full_document_before_change(value: Option<&str>) -> PyResult<FullDocume
             )));
         }
     })
+}
+
+/// A document a call returned: decoded, or its bytes (`raw`), or `None`.
+fn one_document(py: Python<'_>, document: Option<RawDocumentBuf>, raw: bool) -> PyResult<Py<PyAny>> {
+    match document {
+        Some(document) if raw => Ok(PyBytes::new(py, document.as_bytes()).into_any().unbind()),
+        Some(document) => Ok(decode_document(py, &document)?.into_any().unbind()),
+        None => Ok(py.None()),
+    }
 }
 
 fn update_output(py: Python<'_>, output: bsonic_core::backend::UpdateOutput) -> PyResult<Py<PyAny>> {
@@ -588,7 +598,7 @@ impl PyCoreClient {
         })
     }
 
-    #[pyo3(signature = (database, collection, filter, *, projection = None, sort = None, skip = None, hint = None, max_time = None, collation = None, comment = None, session = None))]
+    #[pyo3(signature = (database, collection, filter, *, projection = None, sort = None, skip = None, hint = None, max_time = None, collation = None, comment = None, raw = false, session = None))]
     #[allow(clippy::too_many_arguments)]
     fn find_one<'py>(
         &self,
@@ -603,6 +613,7 @@ impl PyCoreClient {
         max_time: Option<f64>,
         collation: Option<&Bound<'py, PyAny>>,
         comment: Option<String>,
+        raw: bool,
         session: Option<PyRef<'py, PyCoreSession>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
@@ -618,9 +629,69 @@ impl PyCoreClient {
         };
         let namespace = Namespace::new(database, collection);
         self.run(py, async move {
-            finish(client.find_one(&namespace, request, session.as_ref()).await, |py, document| match document {
-                Some(document) => Ok(decode_document(py, &document)?.into_any().unbind()),
-                None => Ok(py.None()),
+            finish(client.find_one(&namespace, request, session.as_ref()).await, move |py, document| {
+                one_document(py, document, raw)
+            })
+        })
+    }
+
+    #[pyo3(signature = (database, collection, filter, *, update = None, replacement = None, sort = None, projection = None, upsert = false, return_after = false, array_filters = None, max_time = None, hint = None, collation = None, comment = None, raw = false, session = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn find_and_modify<'py>(
+        &self,
+        py: Python<'py>,
+        database: String,
+        collection: String,
+        filter: &Bound<'py, PyAny>,
+        update: Option<&Bound<'py, PyAny>>,
+        replacement: Option<&Bound<'py, PyAny>>,
+        sort: Option<&Bound<'py, PyAny>>,
+        projection: Option<&Bound<'py, PyAny>>,
+        upsert: bool,
+        return_after: bool,
+        array_filters: Option<&Bound<'py, PyAny>>,
+        max_time: Option<f64>,
+        hint: Option<&Bound<'py, PyAny>>,
+        collation: Option<&Bound<'py, PyAny>>,
+        comment: Option<String>,
+        raw: bool,
+        session: Option<PyRef<'py, PyCoreSession>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client()?;
+        let session = session_of(session)?;
+        let modification = match (update.filter(|value| !value.is_none()), replacement.filter(|value| !value.is_none()))
+        {
+            (Some(update), None) => Modification::Update {
+                update: if update.is_instance_of::<PyList>() || update.is_instance_of::<PyTuple>() {
+                    Update::Pipeline(documents(update, "update")?)
+                } else {
+                    Update::Document(encode(update, "update", false)?)
+                },
+                array_filters: array_filters
+                    .filter(|filters| !filters.is_none())
+                    .map(|filters| documents(filters, "array_filters"))
+                    .transpose()?,
+            },
+            (None, Some(replacement)) => Modification::Replace(encode(replacement, "replacement", false)?),
+            (None, None) => Modification::Delete,
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err("find_and_modify takes an update or a replacement, not both"));
+            }
+        };
+        let request = FindAndModifyRequest {
+            filter: encode(filter, "filter", false)?,
+            modification,
+            sort: optional(sort, "sort")?,
+            projection: optional(projection, "projection")?,
+            upsert,
+            return_after,
+            max_time: seconds(max_time, "max_time")?,
+            options: query_options(hint, collation, comment)?,
+        };
+        let namespace = Namespace::new(database, collection);
+        self.run(py, async move {
+            finish(client.find_and_modify(&namespace, request, session.as_ref()).await, move |py, document| {
+                one_document(py, document, raw)
             })
         })
     }

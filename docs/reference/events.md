@@ -17,8 +17,10 @@ contents.
 | `server.changed` | `bsonic.server` | info | core | A server changed its role (a new primary was elected, a member became a secondary or unreachable). |
 | `server.heartbeat_failed` | `bsonic.server` | warning | core | A server did not answer the monitor's heartbeat: it is unreachable or not responding. |
 | `change_stream.resumed` | `bsonic.change_stream` | info | core | A change stream was opened again from its last resume token after a resumable error (a failover, a network error). |
+| `client.close_timed_out` | `bsonic.client` | warning | core | close() waited 5 s for the MongoDB driver to stop and it had not (a race in the driver can deadlock its shutdown): the client is closed, and the driver's tasks are left behind with the connections they hold, until they stop or the process exits. |
 | `client.connected` | `bsonic.client` | info | Python | The client created its connection pool (servers are contacted in the background; operations wait for one). |
 | `client.closed` | `bsonic.client` | info | Python | The client was closed. |
 | `hook.failed` | `bsonic.hook` | error | Python | An event hook raised an exception (the operation was not affected). |
 | `events.dropped` | `bsonic.events` | warning | Python | Core events were dropped because the event buffer was full. |
 | `transaction.retry` | `bsonic.transaction` | info | Python | run_transaction() runs a transaction again after MongoDB aborted it, or sends its commit again after an unknown outcome. |
+| `document.skipped` | `bsonic.document` | warning | Python | A query left out a document that does not fit its model (on_decode_error="skip"); the event names the model, the collection and the fields, never the id or the values. |

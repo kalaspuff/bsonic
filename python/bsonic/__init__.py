@@ -41,7 +41,10 @@ from bsonic import database as database
 from bsonic import errors as errors
 from bsonic import events as events
 from bsonic import expressions as expressions
+from bsonic import indexes as indexes
 from bsonic import models as models
+from bsonic import query as query
+from bsonic import repository as repository
 from bsonic import results as results
 from bsonic import session as session
 from bsonic import types as types
@@ -66,11 +69,15 @@ from bsonic.errors import (
     BsonicError,
     BulkWriteError,
     CommandError,
+    ConditionalCheckFailedError,
     ConfigurationError,
+    DocumentAlreadyExistsError,
     DocumentDecodeError,
+    DocumentNotFoundError,
     DuplicateKeyError,
     FieldError,
     FieldNotLoadedError,
+    IndexConflictError,
     InvalidDocumentError,
     InvalidResponseError,
     NetworkError,
@@ -79,8 +86,10 @@ from bsonic.errors import (
     ServerSelectionError,
     ShutdownError,
     TransactionConflictError,
+    UniqueConstraintError,
     UnsupportedTopologyError,
     ValidationError,
+    VersionConflictError,
     WriteConcernError,
     WriteError,
     WriteOutcomeUnknownError,
@@ -102,6 +111,7 @@ from bsonic.expressions import (
     raw_pipeline,
     raw_update,
 )
+from bsonic.indexes import IndexEntry, IndexReport, ShardKey, desc, hashed
 from bsonic.models import (
     Document,
     Model,
@@ -116,6 +126,8 @@ from bsonic.models import (
     upgrade,
     validator,
 )
+from bsonic.query import DecodeErrorPolicy, Page, Query, QueryCursor
+from bsonic.repository import Repository
 from bsonic.results import (
     DeleteResult,
     InsertManyResult,
@@ -142,13 +154,17 @@ __all__ = [
     "CommandError",
     "Compressor",
     "Condition",
+    "ConditionalCheckFailedError",
     "ConfigurationError",
     "Cursor",
     "Database",
+    "DecodeErrorPolicy",
     "DeleteResult",
     "Document",
+    "DocumentAlreadyExistsError",
     "DocumentDecodeError",
     "DocumentDict",
+    "DocumentNotFoundError",
     "DuplicateKeyError",
     "Event",
     "EventHook",
@@ -160,7 +176,10 @@ __all__ = [
     "FullDocument",
     "FullDocumentBeforeChange",
     "Index",
+    "IndexConflictError",
+    "IndexEntry",
     "IndexKeys",
+    "IndexReport",
     "InsertManyResult",
     "InsertOneResult",
     "Int64",
@@ -176,8 +195,11 @@ __all__ = [
     "ObjectId",
     "OperationMetrics",
     "OperationTimeoutError",
+    "Page",
     "Path",
     "Projection",
+    "Query",
+    "QueryCursor",
     "RawBatch",
     "RawBatchChangeStream",
     "RawBatchCursor",
@@ -186,11 +208,13 @@ __all__ = [
     "ReadPreference",
     "ReadPreferenceMode",
     "Regex",
+    "Repository",
     "ResumeToken",
     "ServerError",
     "ServerSelectionError",
     "ServerVersion",
     "Session",
+    "ShardKey",
     "ShutdownError",
     "Sort",
     "SortKey",
@@ -198,10 +222,12 @@ __all__ = [
     "TransactionConflictError",
     "TransactionReadConcern",
     "UUIDCodec",
+    "UniqueConstraintError",
     "UnsupportedTopologyError",
     "UpdateAction",
     "UpdateResult",
     "ValidationError",
+    "VersionConflictError",
     "WriteConcern",
     "WriteConcernError",
     "WriteError",
@@ -216,7 +242,9 @@ __all__ = [
     "before_save",
     "before_update",
     "created_at",
+    "desc",
     "field",
+    "hashed",
     "id_field",
     "not_",
     "or_",

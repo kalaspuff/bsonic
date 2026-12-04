@@ -13,8 +13,9 @@ use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 use crate::backend::driver::DriverBackend;
 use crate::backend::{
     AggregateRequest, Backend, Batch, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
-    DeleteRequest, FindRequest, IndexSpec, Namespace, ReplaceRequest, ServerVersion, SessionOptions, SessionPort,
-    TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget,
+    DeleteRequest, FindAndModifyRequest, FindRequest, IndexSpec, Modification, Namespace, ReplaceRequest,
+    ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest,
+    WatchTarget,
 };
 use crate::config::{ClientConfig, Concerns};
 use crate::error::{Error, ErrorKind, Result, UNKNOWN_TRANSACTION_COMMIT_RESULT};
@@ -25,6 +26,11 @@ use crate::{oid, validate};
 /// How long the server waits for changes before it answers a change stream's `getMore` with an
 /// empty batch, when the stream sets no `max_await_time`.
 const DEFAULT_MAX_AWAIT_TIME: Duration = Duration::from_secs(1);
+
+/// How long [`Client::shutdown`] waits for the backend to close its connections and stop its
+/// tasks. The client is closed either way: the backend goes on stopping in a task of its own, and
+/// stops later, or never (see [`DriverBackend`]'s shutdown), without holding up the caller.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct Inner {
@@ -280,13 +286,39 @@ impl Client {
     }
 
     /// Closes the client: new calls fail with a shutdown error, calls in progress are
-    /// interrupted, and the connections are closed.
+    /// interrupted, and the connections are closed. Waits for the backend up to
+    /// [`SHUTDOWN_WAIT`]: the client is closed even when the backend has not stopped by then, and
+    /// the backend goes on stopping in the background.
+    ///
+    /// A backend that has not stopped within the wait is reported as
+    /// [`EventKind::ClientCloseTimedOut`] (when that kind is enabled as the shutdown starts).
     pub async fn shutdown(&self) {
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
+            let events = &self.inner.events;
+            let report = events.is_enabled(EventKind::ClientCloseTimedOut);
             // The driver's monitors and pools report their own shutdown as failures (a heartbeat
             // that got no answer): those are not events of the deployment.
-            self.inner.events.set_enabled(&[]);
-            self.inner.backend.shutdown().await;
+            events.set_enabled(&[]);
+            // In a task of its own, so that it is not cut short when the wait for it ends: the
+            // driver ends its sessions (a command) before it stops its monitors and pools, and
+            // the calls in progress with them.
+            let backend = Arc::clone(&self.inner.backend);
+            let stopping = tokio::spawn(async move { backend.shutdown().await });
+            if tokio::time::timeout(SHUTDOWN_WAIT, stopping).await.is_err() && report {
+                events.record(
+                    Event::new(
+                        EventKind::ClientCloseTimedOut,
+                        format!(
+                            "the {} backend did not stop within {} s of close(); its tasks are left behind, with the \
+                             connections they hold, until they stop or the process exits",
+                            self.inner.backend.name(),
+                            SHUTDOWN_WAIT.as_secs()
+                        ),
+                    )
+                    .field("backend", self.inner.backend.name())
+                    .field("wait", SHUTDOWN_WAIT.as_secs_f64()),
+                );
+            }
         }
     }
 
@@ -688,6 +720,35 @@ impl Client {
         .await
     }
 
+    /// Changes one document atomically and returns it, before or after the change as the request
+    /// asks (`None`: nothing matched, and nothing was inserted).
+    pub async fn find_and_modify(
+        &self,
+        namespace: &Namespace,
+        request: FindAndModifyRequest,
+        session: Option<&Session>,
+    ) -> Result<Option<RawDocumentBuf>> {
+        let operation = match &request.modification {
+            Modification::Update { .. } => Operation::FindOneAndUpdate,
+            Modification::Replace(_) => Operation::FindOneAndReplace,
+            Modification::Delete => Operation::FindOneAndDelete,
+        };
+        match &request.modification {
+            Modification::Update { update: Update::Document(update), .. } => validate::update(update),
+            Modification::Update { update: Update::Pipeline(stages), .. } => {
+                validate::pipeline(stages.iter().map(AsRef::as_ref))
+            }
+            Modification::Replace(replacement) => validate::replacement(replacement),
+            Modification::Delete => Ok(()),
+        }
+        .map_err(|error| error.with_operation(operation.as_str()))?;
+        self.call(operation, Some(namespace), async {
+            let mut turn = self.lock_for_write(session).await?;
+            self.inner.backend.find_and_modify(namespace, request, port(&mut turn)).await
+        })
+        .await
+    }
+
     /// Deletes the first (or, with `request.many`, every) matching document and returns how many
     /// were deleted.
     pub async fn delete(
@@ -889,5 +950,201 @@ mod tests {
         assert_eq!(inserted_positions(5, true, &[refused(2)]), [0, 1]);
         assert_eq!(inserted_positions(5, false, &[refused(2), refused(4)]), [0, 1, 3]);
         assert_eq!(inserted_positions(3, true, &[]), [0, 1, 2]);
+    }
+
+    /// A backend whose shutdown takes `takes`, or never ends (`None`), as the driver's sometimes
+    /// does; it is asked nothing else.
+    #[derive(Debug, Default)]
+    struct SlowToStop {
+        takes: Option<Duration>,
+        stopped: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for SlowToStop {
+        fn name(&self) -> &'static str {
+            "slow-to-stop"
+        }
+
+        async fn server_version(&self) -> Result<ServerVersion> {
+            unreachable!()
+        }
+
+        async fn start_session(&self, _: SessionOptions) -> Result<Box<dyn SessionPort>> {
+            unreachable!()
+        }
+
+        async fn command(&self, _: &str, _: RawDocumentBuf, _: Option<&mut dyn SessionPort>) -> Result<RawDocumentBuf> {
+            unreachable!()
+        }
+
+        async fn list_database_names(&self) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn drop_database(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn list_collection_names(&self, _: &str) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn insert_one(&self, _: &Namespace, _: RawDocumentBuf, _: Option<&mut dyn SessionPort>) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn insert_many(
+            &self,
+            _: &Namespace,
+            _: Vec<RawDocumentBuf>,
+            _: bool,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn find(&self, _: &Namespace, _: FindRequest, _: Option<&mut dyn SessionPort>) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn find_one(
+            &self,
+            _: &Namespace,
+            _: FindRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<Option<RawDocumentBuf>> {
+            unreachable!()
+        }
+
+        async fn update(
+            &self,
+            _: &Namespace,
+            _: UpdateRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<UpdateOutput> {
+            unreachable!()
+        }
+
+        async fn replace_one(
+            &self,
+            _: &Namespace,
+            _: ReplaceRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<UpdateOutput> {
+            unreachable!()
+        }
+
+        async fn delete(&self, _: &Namespace, _: DeleteRequest, _: Option<&mut dyn SessionPort>) -> Result<u64> {
+            unreachable!()
+        }
+
+        async fn count_documents(
+            &self,
+            _: &Namespace,
+            _: CountRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<u64> {
+            unreachable!()
+        }
+
+        async fn aggregate(
+            &self,
+            _: &Namespace,
+            _: AggregateRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn create_indexes(&self, _: &Namespace, _: Vec<IndexSpec>) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn list_indexes(&self, _: &Namespace) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn drop_index(&self, _: &Namespace, _: &str) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn drop_collection(&self, _: &Namespace) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn shutdown(&self) {
+            match self.takes {
+                Some(takes) => tokio::time::sleep(takes).await,
+                None => std::future::pending::<()>().await,
+            }
+            self.stopped.store(true, Ordering::Release);
+        }
+    }
+
+    fn client_of(backend: &Arc<SlowToStop>) -> Client {
+        let events = Arc::new(EventBus::new(16));
+        events.set_enabled(EventKind::ALL);
+        Client::with_backend(&ClientConfig::default(), Arc::clone(backend) as _, events)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backend_that_does_not_stop_in_time_is_reported() {
+        let client = client_of(&Arc::new(SlowToStop::default()));
+        client.shutdown().await;
+        let events = client.events().drain(10);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(event.kind, EventKind::ClientCloseTimedOut);
+        assert_eq!(event.kind.default_level(), crate::events::Level::Warning);
+        assert!(event.message.contains("did not stop within 5 s of close()"), "{}", event.message);
+        assert_eq!(event.fields, [("backend", "slow-to-stop".to_owned()), ("wait", "5".to_owned())]);
+
+        // Closing again reports nothing.
+        client.shutdown().await;
+        assert!(client.events().drain(10).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backend_that_stops_in_time_or_an_unwanted_report_emits_nothing() {
+        let backend = Arc::new(SlowToStop { takes: Some(SHUTDOWN_WAIT / 2), ..SlowToStop::default() });
+        let client = client_of(&backend);
+        client.shutdown().await;
+        assert!(backend.stopped.load(Ordering::Acquire));
+        assert!(client.events().drain(10).is_empty());
+
+        let client = client_of(&Arc::new(SlowToStop::default()));
+        client.events().set_enabled(&[EventKind::OperationSlow]);
+        client.shutdown().await;
+        assert!(client.events().drain(10).is_empty(), "the kind was not enabled");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_waits_for_a_backend_that_never_stops_only_so_long() {
+        let client = client_of(&Arc::new(SlowToStop::default()));
+        let started = tokio::time::Instant::now();
+        let closed = tokio::time::timeout(SHUTDOWN_WAIT * 2, client.shutdown()).await;
+        assert!(closed.is_ok(), "shutdown() waited for a backend that never stops");
+        assert_eq!(started.elapsed(), SHUTDOWN_WAIT);
+        assert!(client.is_closed());
+        let error = client.ping().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Shutdown);
+
+        // Closing again returns at once.
+        client.shutdown().await;
+        assert_eq!(started.elapsed(), SHUTDOWN_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backend_slower_to_stop_than_the_wait_goes_on_stopping() {
+        let backend = Arc::new(SlowToStop { takes: Some(SHUTDOWN_WAIT * 2), ..SlowToStop::default() });
+        let client = client_of(&backend);
+        let started = tokio::time::Instant::now();
+        client.shutdown().await;
+        assert_eq!(started.elapsed(), SHUTDOWN_WAIT);
+        assert!(!backend.stopped.load(Ordering::Acquire));
+
+        tokio::time::sleep(SHUTDOWN_WAIT * 2).await;
+        assert!(backend.stopped.load(Ordering::Acquire), "the backend's shutdown was cut short");
     }
 }

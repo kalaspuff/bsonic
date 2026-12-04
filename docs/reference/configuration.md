@@ -15,7 +15,7 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `uri` | `"mongodb://localhost:27017"` | The connection string (`mongodb://` or `mongodb+srv://`): hosts, TLS, credentials, `replicaSet`, read and write concerns, ... |
+| `uri` | `"mongodb://localhost:27017"` | The connection string (`mongodb://` or `mongodb+srv://`): hosts, TLS, credentials, `replicaSet`, read and write concerns, ...; its database (`mongodb://host/app`) holds the collections of models whose class names none |
 | `app_name` | `None` | The application name the server shows in its logs, `currentOp` and the profiler |
 | `username` | `None` | The user to authenticate as (instead of the connection string's) |
 | `password` | `None` | The user's password; needs `username`; never shown by `repr()` or in messages |
@@ -36,6 +36,9 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `slow_operation_threshold` | `None` (off) | Operations slower than this emit `operation.slow` |
 | `logging` | `None` | `LoggingConfig`; default: every event to the `bsonic.*` loggers at its default level |
 | `event_buffer` | `10000` | Core events buffered for hooks and logging before new ones are dropped (`events.dropped`) |
+| `default_database` | `None` (the connection string's) | The database of models whose class names none, and of `client.collection(name)` |
+| `collection_prefix` | `""` | Put before the collection name of every model and of `client.collection(name)` (`"dev_"`), to keep environments that share a deployment apart |
+| `collection_names` | `None` | Collection names in place of the ones models declare (`{"users": "users_v2"}`); they take no prefix |
 
 ## `WriteConcern(...)`
 
@@ -88,18 +91,41 @@ refused (`ValueError`). See [read preference and concerns](../guides/read-prefer
 
 ## `Index(...)`
 
-`Collection.create_index(keys, **options)` takes the same options.
+An index of a collection (`Collection.create_indexes()`; `Collection.create_index(keys, **options)`
+takes the same options), or declared on a model as a class attribute
+([modeling guide](../guides/modeling.md#indexes)).
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `keys` | required | A field name (ascending), or fields and their kind (`1`, `-1`, `"text"`, `"2dsphere"`, `"2d"`, `"hashed"`) as a mapping or `(field, kind)` pairs |
-| `name` | `None` | The index's name (default: made of its keys, `email_1`) |
-| `unique` | `None` | Refuse a second document with the same key (`DuplicateKeyError`) |
-| `sparse` | `None` | Leave out documents that lack the indexed fields |
-| `expire_after` | `None` | A TTL index: delete documents this long (whole seconds) after the date in the field |
-| `partial_filter` | `None` | Index only the documents this filter matches |
+| `keys` | required | Positional: field names (ascending), `bsonic.desc("f")`, `bsonic.hashed("f")`, `(field, kind)` pairs, or one mapping or list of pairs. Kinds: `1`, `-1`, `"hashed"`, and on collections `"text"`, `"2dsphere"`, `"2d"`. On a model, field names or dotted paths, which bsonic translates to stored names |
+| `name` | `None` | The index's name (default: MongoDB's, made of its keys, `email_1`; on a model, an index with a partial filter or a collation adds 8 hex digits of their hash) |
+| `unique` | `None` | Refuse a second document with the same key (`DuplicateKeyError`; for a model, `UniqueConstraintError`) |
+| `sparse` | `None` | Leave out documents that lack the indexed fields (not on models: a partial filter does more) |
+| `expire_after` | `None` | A TTL index: delete documents this long (whole seconds, or a `timedelta`) after the date in the field |
+| `partial_filter` | `None` | Index only the documents this filter matches: a filter, or a condition (`bsonic.F("kind") == "open"`) |
 | `hidden` | `None` | Hide the index from the query planner (it is still maintained) |
 | `collation` | `None` | The index's collation (language-aware string comparison) |
+
+## `ShardKey(...)`
+
+The shard key of a model, a class attribute of the class that declares its collection
+([modeling guide](../guides/modeling.md#shard-keys)).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `keys` | required | Positional: the fields in order, names (ranged) or `bsonic.hashed("f")`, at most one hashed |
+
+## `Client.ensure_indexes(...)`
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `models` | required | Positional: model classes; the classes of one collection stand for each other |
+| `modify` | `False` | Change a TTL and `hidden` of an existing index in place (`collMod`) rather than raise `IndexConflictError` |
+
+It returns an `IndexReport`: `created`, `adopted` (the declared keys and options under another
+name), `modified`, `unchanged` and `undeclared` (left alone), each a tuple of `IndexEntry`
+(`.collection`, `.name`, `.keys`). `client.plan_indexes(*models)` returns the report of what it
+would do, and changes nothing.
 
 ## `Collection.find(...)`
 

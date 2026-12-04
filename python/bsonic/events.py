@@ -50,12 +50,14 @@ class EventKind(StrEnum):
     SERVER_CHANGED = "server.changed"
     SERVER_HEARTBEAT_FAILED = "server.heartbeat_failed"
     CHANGE_STREAM_RESUMED = "change_stream.resumed"
+    CLIENT_CLOSE_TIMED_OUT = "client.close_timed_out"
     # Emitted by the Python layer:
     CLIENT_CONNECTED = "client.connected"
     CLIENT_CLOSED = "client.closed"
     HOOK_FAILED = "hook.failed"
     EVENTS_DROPPED = "events.dropped"
     TRANSACTION_RETRY = "transaction.retry"
+    DOCUMENT_SKIPPED = "document.skipped"
 
 
 #: Default level and description of the kinds the Python layer emits (the Rust kinds come from
@@ -72,6 +74,11 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
         "info",
         "run_transaction() runs a transaction again after MongoDB aborted it, "
         "or sends its commit again after an unknown outcome.",
+    ),
+    EventKind.DOCUMENT_SKIPPED: (
+        "warning",
+        'A query left out a document that does not fit its model (on_decode_error="skip"); the event names the '
+        "model, the collection and the fields, never the id or the values.",
     ),
 }
 

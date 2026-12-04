@@ -93,12 +93,29 @@ combinations that make no sense when the class is created), the plan if Rust nee
 `tests/unit/test_models.py`, the typing suite (`tests/typecheck/check_models.py`) and the table
 in `docs/guides/modeling.md`.
 
+**New index option** (of `bsonic.Index`, or a field option that declares an index): the parameter
+in `python/bsonic/collection.py` (`Index`), its resolution and the refusals of what MongoDB would
+refuse in `python/bsonic/indexes.py` (`_resolve`, `_check_index`, and `differences()`, which
+`ensure_indexes()` compares with), tests in `tests/unit/test_indexes.py` and
+`tests/integration/test_indexes.py` (on every topology), the typing suite
+(`tests/typecheck/check_indexes.py`), and the Indexes section of `docs/guides/modeling.md` and
+`docs/reference/configuration.md`.
+
 **New condition or update action** (a method of `Path`): the method in
 `python/bsonic/expressions.py` (check values with the path's field, and refuse misuse when the
 condition or action is built, never when it is sent), its compiled form and refusals in
 `tests/unit/test_expressions.py`, what it matches or changes on a real server in
 `tests/integration/test_expressions.py`, the typing suite (`tests/typecheck/check_expressions.py`)
 and the tables in `docs/guides/queries.md` and `docs/design/api.md`.
+
+**New repository operation** (a method of `Repository`, or a builder or read of `Query`): the
+method in `python/bsonic/repository.py` or `python/bsonic/query.py`, doing its I/O through the
+`Collection`'s methods (so that concerns, events and sessions apply), scoped to the entities of a
+polymorphic subclass (`_scoped`) and refusing misuse before any I/O; the instance method in
+`python/bsonic/models.py` if instances get one (it raises `RuntimeError` when unbound); refusals in
+`tests/unit/test_repositories.py`, what it does on a real server in
+`tests/integration/test_repositories.py`, the typing suite (`tests/typecheck/check_repositories.py`),
+and `docs/guides/repositories.md`.
 
 **New field type**: a `Kind` in `crates/bsonic-py/src/plan.rs` (`Kind::parse`, `describe`,
 `bson_types`), its decoding in `decoder.rs` (exact: refuse what does not convert losslessly)
@@ -133,7 +150,8 @@ round trips and refusals in `tests/unit/test_model_types.py`, and the tables in
   `server_version()` in the code and checked on each version in the tests.
 * The Python integration tests use `BSONIC_TEST_URI` when it is set, else a standalone mongod
   that `tests/conftest.py` starts once per run (`BSONIC_MONGODB_VERSION=7.0` picks its version).
-  Use the `client`, `database` (unique per test, dropped after it) and `collection` fixtures, check
+  Use the `client`, `database` (unique per test, dropped after it) and `collection` fixtures, and
+  `models` for repositories (a client whose connection string names that database), check
   what differs between topologies with the `topology` fixture, and between versions with `await
   client.server_version()` (the `deployment_version` fixture is what the harness started).
 * A `failCommand` fail point is a setting of the whole server (a later one replaces an earlier
