@@ -156,6 +156,8 @@ class _Kind:
     immutable: dict[str, str]
     #: Whether the class has subclasses (a document may then be read as another class).
     branches: bool
+    #: Whether its writes store the client's time (``created_at`` or ``updated_at``).
+    timed: bool
 
 
 @dataclass(slots=True)
@@ -187,14 +189,15 @@ class _Prepared:
     #: The version the instance was read with (or unchecked), and the conditions and guards of
     #: the filter, which say why it matched nothing.
     expected: Any = _UNCHECKED
-    conditions: list[dict[str, Any]] = dataclasses.field(default_factory=list)
-    guards: list[tuple[Condition, FieldError]] = dataclasses.field(default_factory=list)
+    conditions: Sequence[dict[str, Any]] = ()
+    guards: Sequence[tuple[Condition, FieldError]] = ()
     shard: dict[str, Any] | None = None
 
-    def request(self) -> BulkWriteSpec:
-        """The write as ``CoreClient.bulk_write`` takes it."""
-        collection = self.repository.collection
-        database, name = collection.database.name, collection.name
+    def request(self, database: str, name: str) -> BulkWriteSpec:
+        """The write as ``CoreClient.bulk_write`` takes it, to the collection ``name`` of ``database``.
+
+        They are the repository's (:meth:`Repository._namespace`), which a batch looks up once.
+        """
         filter = self.filter if self.filter is not None else {}
         if self.kind == "create":
             assert self.document is not None
@@ -311,9 +314,15 @@ def _remember(write: _Prepared) -> None:
 
 
 def _forget(instance: Any) -> None:
-    """Forgets the instance's unresolved write, if it has one: a write or a read settled it."""
-    if _get(instance, "_bsonic_unresolved") is not MISSING:
-        object.__delattr__(instance, "_bsonic_unresolved")
+    """Forgets the instance's unresolved write, if it has one: a write or a read settled it.
+
+    Its slot then holds ``None``, which instances built by their class's ``__init__`` start with
+    too: reading a slot that holds nothing raises (and catches) an ``AttributeError``, which took
+    a tenth of the time of a create in a batch.
+    """
+    unresolved = _get(instance, "_bsonic_unresolved")
+    if unresolved is not None and unresolved is not MISSING:
+        object.__setattr__(instance, "_bsonic_unresolved", None)
 
 
 @contextlib.contextmanager
@@ -513,9 +522,15 @@ class Repository[M: _Persistence]:
                 ),
                 immutable={spec.stored: spec.name for spec in fields if spec.info.immutable and spec.role != "id"},
                 branches=bool(type.__subclasses__(cls)),
+                timed="created_at" in schema.auto or "updated_at" in schema.auto,
             )
             self._kinds[cls] = kind
         return kind
+
+    def _namespace(self) -> tuple[str, str]:
+        """The names of the database and of the collection that the repository writes to."""
+        collection = self.collection
+        return collection.database.name, collection.name
 
     def _own(self, instance: object, method: str) -> type:
         cls = type(instance)
@@ -955,10 +970,12 @@ class Repository[M: _Persistence]:
     async def _prepare_create(self, instance: Any, method: str) -> _Prepared:
         cls = self._own(instance, method)
         kind = self._kind(cls)
-        await _run_hooks(instance, kind.schema, "before_save")
-        if kind.schema.validators:
-            _run_validators(instance, kind.schema)
-        now = _now()
+        schema = kind.schema
+        if "before_save" in schema.hooks:
+            await _run_hooks(instance, schema, "before_save")
+        if schema.validators:
+            _run_validators(instance, schema)
+        now = _now() if kind.timed else None
         stamps = _stamps(kind, now, created=now)
         document = _core.encode_model(kind.schema.plan, instance, stamps or None)
         return _Prepared("create", self, cls, kind, instance, _get(instance, "id"), document=document, stamps=stamps)
@@ -976,7 +993,8 @@ class Repository[M: _Persistence]:
             raise await write.duplicate(error, method) from error
         _forget(instance)
         self._written(instance, write.document, write.stamps)
-        await _run_hooks(instance, write.info.schema, "after_save")
+        if "after_save" in write.info.schema.hooks:
+            await _run_hooks(instance, write.info.schema, "after_save")
         return instance
 
     async def put(self, instance: M, /) -> M:
@@ -1009,14 +1027,15 @@ class Repository[M: _Persistence]:
     async def _prepare_put(self, instance: Any, method: str) -> _Prepared:
         cls = self._own(instance, method)
         kind = self._kind(cls)
-        await _run_hooks(instance, kind.schema, "before_save")
+        if "before_save" in kind.schema.hooks:
+            await _run_hooks(instance, kind.schema, "before_save")
         if kind.schema.validators:
             _run_validators(instance, kind.schema)
         raw = _get(instance, "_bsonic_raw")
         if kind.immutable and raw is not MISSING and raw is not None:
             _, as_read, _, _ = self._baseline(instance, kind, raw)
             _refuse_immutable(cls, kind, *_core.diff_documents(_core.encode_model(kind.schema.plan, instance), as_read))
-        now = _now()
+        now = _now() if kind.timed else None
         created = MISSING
         if kind.created_at is not None:
             created = _get(instance, kind.created_at.name)
@@ -1176,7 +1195,7 @@ class Repository[M: _Persistence]:
         id_value: Any,
         kind: _Kind,
         expected: Any,
-        conditions: list[dict[str, Any]],
+        conditions: Sequence[dict[str, Any]],
         shard: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """The filter of a write of one document: its id, its shard key, the version read, and conditions."""
@@ -2037,16 +2056,18 @@ class Repository[M: _Persistence]:
             for target in targets:
                 if kind == "delete":
                     queued.append(Queued(kind, self, target, plan=self._plan_delete(target, None, {}, method)))
+                    if not isinstance(target, _Persistence):
+                        continue  # an id
                 else:
-                    self._own(target, method)
+                    self._own(target, method)  # an instance of the model, or it raises
                     queued.append(Queued(kind, self, target))
-                if isinstance(target, _Persistence):
-                    if id(target) in seen:
-                        raise ValueError(
-                            f"{method}(): a {type(target).__name__} instance is given twice; a batch writes each "
-                            "instance once (MongoDB may apply the writes of a batch in any order)"
-                        )
-                    seen.add(id(target))
+                key = id(target)
+                if key in seen:
+                    raise ValueError(
+                        f"{method}(): a {type(target).__name__} instance is given twice; a batch writes each "
+                        "instance once (MongoDB may apply the writes of a batch in any order)"
+                    )
+                seen.add(key)
             prepared = await prepare(queued)
             collection = self.collection
             return await write_batch(
@@ -2109,8 +2130,8 @@ class Repository[M: _Persistence]:
         id_value: Any,
         kind: _Kind,
         expected: Any,
-        conditions: list[dict[str, Any]],
-        guards: list[tuple[Condition, FieldError]],
+        conditions: Sequence[dict[str, Any]],
+        guards: Sequence[tuple[Condition, FieldError]],
         what: str,
         shard: Mapping[str, Any] | None = None,
     ) -> BsonicError:
@@ -2206,8 +2227,11 @@ async def _run_hooks(instance: Any, schema: Schema, kind: str) -> None:
             await result
 
 
-def _stamps(kind: _Kind, now: datetime, *, created: datetime | None) -> dict[str, Any]:
-    """The automatic fields a write sets, by attribute name (``created``: the creation time, if it sets it)."""
+def _stamps(kind: _Kind, now: datetime | None, *, created: datetime | None) -> dict[str, Any]:
+    """The automatic fields a write sets, by attribute name (``created``: the creation time, if it sets it).
+
+    ``now`` is the client's time: ``None`` for a model that stores none (``kind.timed`` is false).
+    """
     stamps: dict[str, Any] = {}
     if created is not None and kind.created_at is not None:
         stamps[kind.created_at.name] = created
