@@ -53,8 +53,11 @@ use crate::encoder::{PyEncodedValue, PyRawDocument, check_key};
 use crate::errors::{InvalidDocumentError, InvalidResponseError};
 use crate::types::PyObjectId;
 
-/// How deep documents and arrays may nest (MongoDB's own limit is 100 levels).
+/// How deep documents and arrays may nest in what bsonic writes (MongoDB's own limit is 100 levels).
 pub(crate) const MAX_DEPTH: usize = 100;
+/// How deep they may nest in what bsonic reads: a server stores up to 180 levels and answers
+/// with up to 200.
+pub(crate) const MAX_READ_DEPTH: usize = 2 * MAX_DEPTH;
 
 /// Python types the codec recognizes and creates, imported once.
 pub(crate) struct Types {
@@ -696,8 +699,8 @@ impl<'py> Decoder<'py, '_> {
     }
 
     fn document(&mut self, document: &RawDocument, depth: usize) -> PyResult<Bound<'py, PyDict>> {
-        if depth > MAX_DEPTH * 2 {
-            return Err(invalid("documents nest too deep"));
+        if depth > MAX_READ_DEPTH {
+            return Err(invalid("documents and arrays nest too deep"));
         }
         let dict = PyDict::new(self.py);
         for element in document {
@@ -709,6 +712,11 @@ impl<'py> Decoder<'py, '_> {
     }
 
     fn array(&mut self, array: &RawArray, depth: usize) -> PyResult<Bound<'py, PyList>> {
+        // Each level takes stack space: arrays count as documents do, so that a hostile value
+        // (a page cursor or a resume token handed back by a client) cannot overflow the stack.
+        if depth > MAX_READ_DEPTH {
+            return Err(invalid("documents and arrays nest too deep"));
+        }
         let list = PyList::empty(self.py);
         for element in array {
             list.append(self.value(element.map_err(invalid)?, depth)?)?;
