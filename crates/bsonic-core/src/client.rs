@@ -27,8 +27,8 @@ use crate::{oid, validate};
 const DEFAULT_MAX_AWAIT_TIME: Duration = Duration::from_secs(1);
 
 /// How long [`Client::shutdown`] waits for the backend to close its connections and stop its
-/// tasks. The client is closed either way: what the backend has not stopped by then stops on its
-/// own, or never (see [`DriverBackend`]'s shutdown), without holding up the caller.
+/// tasks. The client is closed either way: the backend goes on stopping in a task of its own, and
+/// stops later, or never (see [`DriverBackend`]'s shutdown), without holding up the caller.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -286,13 +286,19 @@ impl Client {
 
     /// Closes the client: new calls fail with a shutdown error, calls in progress are
     /// interrupted, and the connections are closed. Waits for the backend up to
-    /// [`SHUTDOWN_WAIT`]: the client is closed even when the backend has not stopped by then.
+    /// [`SHUTDOWN_WAIT`]: the client is closed even when the backend has not stopped by then, and
+    /// the backend goes on stopping in the background.
     pub async fn shutdown(&self) {
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
             // The driver's monitors and pools report their own shutdown as failures (a heartbeat
             // that got no answer): those are not events of the deployment.
             self.inner.events.set_enabled(&[]);
-            let _ = tokio::time::timeout(SHUTDOWN_WAIT, self.inner.backend.shutdown()).await;
+            // In a task of its own, so that it is not cut short when the wait for it ends: the
+            // driver ends its sessions (a command) before it stops its monitors and pools, and
+            // the calls in progress with them.
+            let backend = Arc::clone(&self.inner.backend);
+            let stopping = tokio::spawn(async move { backend.shutdown().await });
+            let _ = tokio::time::timeout(SHUTDOWN_WAIT, stopping).await;
         }
     }
 
@@ -897,14 +903,18 @@ mod tests {
         assert_eq!(inserted_positions(3, true, &[]), [0, 1, 2]);
     }
 
-    /// A backend whose shutdown never ends, as the driver's sometimes does; it is asked nothing else.
-    #[derive(Debug)]
-    struct NeverStops;
+    /// A backend whose shutdown takes `takes`, or never ends (`None`), as the driver's sometimes
+    /// does; it is asked nothing else.
+    #[derive(Debug, Default)]
+    struct SlowToStop {
+        takes: Option<Duration>,
+        stopped: AtomicBool,
+    }
 
     #[async_trait::async_trait]
-    impl Backend for NeverStops {
+    impl Backend for SlowToStop {
         fn name(&self) -> &'static str {
-            "never-stops"
+            "slow-to-stop"
         }
 
         async fn server_version(&self) -> Result<ServerVersion> {
@@ -1015,13 +1025,21 @@ mod tests {
         }
 
         async fn shutdown(&self) {
-            std::future::pending::<()>().await;
+            match self.takes {
+                Some(takes) => tokio::time::sleep(takes).await,
+                None => std::future::pending::<()>().await,
+            }
+            self.stopped.store(true, Ordering::Release);
         }
+    }
+
+    fn client_of(backend: &Arc<SlowToStop>) -> Client {
+        Client::with_backend(&ClientConfig::default(), Arc::clone(backend) as _, Arc::new(EventBus::new(16)))
     }
 
     #[tokio::test(start_paused = true)]
     async fn closing_waits_for_a_backend_that_never_stops_only_so_long() {
-        let client = Client::with_backend(&ClientConfig::default(), Arc::new(NeverStops), Arc::new(EventBus::new(16)));
+        let client = client_of(&Arc::new(SlowToStop::default()));
         let started = tokio::time::Instant::now();
         let closed = tokio::time::timeout(SHUTDOWN_WAIT * 2, client.shutdown()).await;
         assert!(closed.is_ok(), "shutdown() waited for a backend that never stops");
@@ -1033,5 +1051,18 @@ mod tests {
         // Closing again returns at once.
         client.shutdown().await;
         assert_eq!(started.elapsed(), SHUTDOWN_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backend_slower_to_stop_than_the_wait_goes_on_stopping() {
+        let backend = Arc::new(SlowToStop { takes: Some(SHUTDOWN_WAIT * 2), ..SlowToStop::default() });
+        let client = client_of(&backend);
+        let started = tokio::time::Instant::now();
+        client.shutdown().await;
+        assert_eq!(started.elapsed(), SHUTDOWN_WAIT);
+        assert!(!backend.stopped.load(Ordering::Acquire));
+
+        tokio::time::sleep(SHUTDOWN_WAIT * 2).await;
+        assert!(backend.stopped.load(Ordering::Acquire), "the backend's shutdown was cut short");
     }
 }
