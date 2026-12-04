@@ -434,9 +434,13 @@ def test_a_resume_token_refuses_what_is_not_one() -> None:
 # ---- the class keyword ---------------------------------------------------------------------------
 
 
+def options(cls: type) -> Any:
+    return type.__getattribute__(cls, "__bsonic_options__")
+
+
 def test_change_stream_images_is_declared_where_the_collection_is() -> None:
-    assert Car.__bsonic_options__.change_stream_images  # inherited
-    assert Payment.__bsonic_options__.change_stream_images is False
+    assert options(Car).change_stream_images  # inherited
+    assert options(Payment).change_stream_images is False
     with pytest.raises(TypeError, match="change_stream_images= is for models"):
 
         class Embedded(bsonic.Document, change_stream_images=True):  # type: ignore[call-arg]
@@ -460,7 +464,7 @@ def test_change_stream_images_is_declared_where_the_collection_is() -> None:
     class Kept(bsonic.PydanticModel, collection="kept", change_stream_images=True):
         amount: int = 0
 
-    assert Kept.__bsonic_options__.change_stream_images
+    assert options(Kept).change_stream_images
 
     class Base(bsonic.Model, abstract=True, change_stream_images=True):
         pass
@@ -468,4 +472,4 @@ def test_change_stream_images_is_declared_where_the_collection_is() -> None:
     class Ledger(Base, collection="ledgers"):
         pass
 
-    assert Ledger.__bsonic_options__.change_stream_images
+    assert options(Ledger).change_stream_images

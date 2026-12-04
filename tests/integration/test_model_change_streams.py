@@ -145,7 +145,7 @@ async def test_pydantic_models_change_streams(ready: bsonic.Client) -> None:
     receipts = ready.model(Receipt)
     async with receipts.watch(full_document="when_available", full_document_before_change="when_available") as stream:
         receipt = await receipts.create(Receipt(amount=3, lines=[Line(item="tea")]))
-        await receipts.update(receipt, Receipt.lines.append([Line(item="cake", quantity=2)]))
+        await receipts.update(receipt, bsonic.attr(Receipt.lines).append([Line(item="cake", quantity=2)]))
         inserted, updated = await take(stream, 2)
     assert isinstance(inserted.new, Receipt)
     assert inserted.new.lines == [Line(item="tea")]
