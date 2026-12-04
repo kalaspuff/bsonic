@@ -729,6 +729,12 @@ async def test_first_and_one_follow_the_decode_error_policy(models: bsonic.Clien
     assert await notes.find(bsonic.raw_filter({"title": 1})).on_decode_error("skip").first() is None
     with pytest.raises(bsonic.DocumentNotFoundError):
         await notes.find(Note.id != good.id).on_decode_error("skip").one()
+    # When the documents fit, the policy costs nothing: one() reads two documents.
+    await notes.create(Note(title="other"))
+    fitting = notes.find(bsonic.raw_filter({"title": {"$type": "string"}})).on_decode_error("skip")
+    with bsonic.collect() as usage, pytest.raises(ValueError, match="several match"):
+        await fitting.one()
+    assert usage.documents_read == 2
 
 
 class Lenient(bsonic.Model, collection="notes", on_decode_error="skip"):

@@ -81,6 +81,11 @@ class Shop(Place, entity="shop"):
     pass
 
 
+class Named(bsonic.Document):
+    name: Attr[str] = field(stored_name="_id")
+    users: Attr[int]
+
+
 class CityStats(bsonic.Document):
     city: Attr[str] = field(stored_name="_id")
     users: Attr[int]
@@ -448,6 +453,14 @@ async def test_results_that_do_not_fit_follow_the_decode_error_policy(models: bs
     assert await kept.first() == CityStats(city="Rotterdam", users=1)
     assert await kept.one() == CityStats(city="Rotterdam", users=1)
     assert await mixed.on_decode_error("skip").first() is None
+    # When the results fit, the policy costs nothing: the pipeline keeps its $limit.
+    fitting = User.aggregate(models).group(User.name, users=bsonic.count()).into(Named).on_decode_error("skip")
+    with bsonic.collect() as usage:
+        assert await fitting.sort(Named.name).first() == Named(name="Ada", users=1)
+    assert usage.documents_read == 1
+    with bsonic.collect() as usage, pytest.raises(ValueError, match="has several"):
+        await fitting.one()
+    assert usage.documents_read == 2
     with pytest.raises(ValueError, match=r"one\(\) expects a single result, and the aggregation of User has several"):
         await mixed.on_decode_error(lambda error: CityStats(city="?", users=0)).one()
 

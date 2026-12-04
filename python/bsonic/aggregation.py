@@ -1133,8 +1133,8 @@ class Aggregation[R]:
         """The first result, or ``None`` (the pipeline with ``{"$limit": 1}``): the first that :meth:`all` would return.
 
         A result that does not fit :meth:`into`'s model is handled by :meth:`on_decode_error`:
-        with ``"skip"`` or a function, the pipeline goes without the ``$limit``, and the first
-        result that the policy keeps is returned.
+        with ``"skip"`` or a function, the pipeline is then read again without its ``$limit``
+        until the policy keeps a result.
         """
         found = await self._read(1)
         return found[0] if found else None
@@ -1165,25 +1165,43 @@ class Aggregation[R]:
                 return [result async for result in cursor]
 
     async def _read(self, limit: int) -> list[R]:
-        """The first ``limit`` results, after the policy of :meth:`on_decode_error` left out those it does."""
-        if self._result is not None and self._policy() != "raise":
-            # The policy may leave results out: read on until it kept enough.
-            kept: list[R] = []
-            async with self._raw_cursor() as raw:
-                async for batch in raw:
-                    kept.extend(self._decode(batch))
-                    if len(kept) >= limit:
-                        break
-            return kept[:limit]
+        """The first ``limit`` results, after the policy of :meth:`on_decode_error` left out those it does.
+
+        The pipeline goes with ``{"$limit": limit}``. Only when one of those results does not fit
+        and the policy is not ``"raise"``, it is read again without the limit, the policy deciding
+        on each result once, until it kept ``limit`` (a read on with ``$skip`` could miss or
+        repeat results whose order the pipeline does not fix).
+        """
+        documents = await self._documents(limit)
+        if not documents:
+            return []
+        batch = _core.RawBatch.from_documents(documents)
+        result = self._result
+        if result is None:
+            return cast("list[R]", batch.decode())
+        policy = self._policy()
+        try:
+            return cast("list[R]", _decode_batch(self._repository, result, batch, "raise"))
+        except DocumentDecodeError:
+            if policy == "raise":
+                raise
+        kept: list[R] = []
+        async with self._raw_cursor() as raw:
+            async for each in raw:
+                kept.extend(self._decode(each))
+                if len(kept) >= limit:
+                    break
+        return kept[:limit]
+
+    async def _documents(self, limit: int) -> list[bytes]:
+        """The first ``limit`` results as raw BSON (the pipeline with ``{"$limit": limit}``)."""
         documents: list[bytes] = []
         async with self._raw_cursor(limit=limit) as raw:
             async for batch in raw:
                 documents.extend(batch.documents())
                 if len(documents) >= limit:
                     break
-        if not documents:
-            return []
-        return self._decode(_core.RawBatch.from_documents(documents[:limit]))
+        return documents[:limit]
 
 
 def _projected(spec: FieldSpec, value: Any, context: _Shape, cls: type) -> Any:

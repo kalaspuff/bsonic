@@ -282,8 +282,9 @@ async with aggregation.batch_size(500).cursor() as cursor:   # closes the server
 ([Observability](observability.md)).
 
 Every read follows `on_decode_error()`: `first()` returns the first result that `all()` would, and
-`one()` counts the results the policy keeps. With `"skip"` or a function, they send the pipeline
-without the `$limit`, and read until the policy has kept enough.
+`one()` counts the results the policy keeps. They send the pipeline with its `$limit`, and only
+when a result of those does not fit and the policy is not `"raise"`, they read it again without
+the limit until the policy has kept enough.
 
 ## In tests
 

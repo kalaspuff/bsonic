@@ -380,14 +380,24 @@ class Query[M: _Persistence]:
         """
         repository = self._repository
         model = repository.model_class
-        found: list[M] = []
-        limit = 2 if self._policy() == "raise" else None
         with repository.client._model_span(model, "find"):
-            async with self._replace(_limit=limit, _prefetch=0).cursor() as cursor:
-                async for instance in cursor:
-                    found.append(instance)
-                    if len(found) > 1:
-                        break
+            documents: list[bytes] = []
+            async with self._raw_cursor(limit=2, batch_size=2) as raw:
+                async for batch in raw:
+                    documents.extend(batch.documents())
+            try:
+                found = repository._load_batch(_core.RawBatch.from_documents(documents), "raise") if documents else []
+            except DocumentDecodeError:
+                if self._policy() == "raise":
+                    raise
+                # One does not fit: read again without the limit, as all() would, the policy
+                # deciding on each document once, until it kept two.
+                found = []
+                async with self._replace(_limit=None, _prefetch=0).cursor() as cursor:
+                    async for instance in cursor:
+                        found.append(instance)
+                        if len(found) > 1:
+                            break
         if not found:
             raise DocumentNotFoundError(f"no {model.__name__} matches the query", model=model)
         if len(found) > 1:
