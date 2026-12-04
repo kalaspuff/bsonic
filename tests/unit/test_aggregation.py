@@ -256,6 +256,32 @@ def test_values_stay_values(client: bsonic.Client) -> None:
         users.let(rule={"$gt": 1})
 
 
+@pytest.mark.parametrize("name", ["$out", "$where", "a.b", ""])
+def test_names_never_become_operators_or_paths(client: bsonic.Client, name: str) -> None:
+    # Names a caller may build from input (with ** or a mapping) are keys of the stages they name.
+    users = client.model(User).aggregate()
+    with pytest.raises(ValueError, match="refused"):
+        users.group(User.address.city, **{name: bsonic.count()})
+    with pytest.raises(ValueError, match="refused"):
+        users.group({name: User.address.city, "age": User.age})
+    with pytest.raises(ValueError, match="refused"):
+        users.lookup(Order, local=User.id, foreign=Order.customer_id, into=name)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="refused"):
+        users.unwind(User.tags, include_index=name)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="variable name"):
+        users.let(**{name: 1})
+    with pytest.raises(ValueError, match="not one of the allowed paths"):
+        users.group(bsonic.path(User, name, allow=(User.email, User.age)))
+
+
+def test_accumulators_take_paths_not_values(client: bsonic.Client) -> None:
+    users = client.model(User).aggregate()
+    for accumulator in (bsonic.sum, bsonic.avg, bsonic.min, bsonic.max, bsonic.push, bsonic.add_to_set):
+        for value in ("$email", {"$function": {"body": "x"}}):
+            with pytest.raises(TypeError, match="takes a path"):
+                users.group(None, found=accumulator(value))  # type: ignore[arg-type]
+
+
 def test_let_takes_the_names_mongodb_takes(client: bsonic.Client) -> None:
     users = client.model(User).aggregate()
     users.let(minimum=1, café=2, a_1=3)
