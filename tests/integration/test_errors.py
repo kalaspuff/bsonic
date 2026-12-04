@@ -119,13 +119,63 @@ async def test_a_write_refused_before_it_was_sent_keeps_its_error(
         await collection.insert_one({"tags": {"a"}})
 
 
-@pytest.mark.server("the driver's limit of 16 MiB a document")
+#: The largest document MongoDB stores (`maxBsonObjectSize`).
+MAX_DOCUMENT = 16 * 1024 * 1024
+
+
 async def test_a_document_too_large_for_the_server_keeps_the_drivers_error(collection: bsonic.Collection) -> None:
-    # The driver refuses it once it has a connection to send it on: nothing was sent.
+    # The driver refuses it once it has a connection to send it on: nothing was sent (#34).
     with pytest.raises(bsonic.ValidationError, match="16777216 bytes") as caught:
-        await collection.insert_one({"blob": b"x" * (16 * 1024 * 1024)})
+        await collection.insert_one({"blob": b"x" * MAX_DOCUMENT})
     assert caught.value.__cause__ is None
+    # {"_id": 1, "blob": b"..."}: 4 bytes of length, 9 of the id, 11 of the blob's header and a NUL.
+    with pytest.raises(bsonic.ValidationError, match="document provided is 16777217 bytes"):
+        await collection.insert_one({"_id": 1, "blob": b"x" * (MAX_DOCUMENT - 4 - 9 - 11 - 1 + 1)})
+    with pytest.raises(bsonic.ValidationError, match="16777216 bytes"):
+        await collection.insert_many([{"_id": 2}, {"_id": 3, "blob": b"x" * MAX_DOCUMENT}, {"_id": 4}], ordered=False)
     assert await collection.count_documents() == 0
+
+
+async def test_updates_whose_document_would_be_too_large_are_refused_by_the_server(
+    client: bsonic.Client, collection: bsonic.Collection
+) -> None:
+    # (Documents near 16 MiB don't fit the small storage cache of the test replica sets: none is stored.)
+    await collection.insert_one({"_id": 1})
+    newer = await client.server_version() >= (9, 0)  # the plan executor reports it, as BSONObjectTooLarge
+    code, prefix = (10334, "Plan executor error during update :: caused by :: ") if newer else (17419, "")
+    with pytest.raises(bsonic.WriteError) as updated:
+        await collection.update_one({"_id": {"$eq": 1}}, {"$set": {"blob": b"x" * MAX_DOCUMENT}})
+    assert updated.value.code == code
+    assert str(updated.value) == f"update_one: {prefix}Resulting document after update is larger than 16777216"
+    with pytest.raises(bsonic.WriteError) as replaced:
+        await collection.replace_one({"_id": {"$eq": 1}}, {"blob": b"x" * MAX_DOCUMENT})
+    assert replaced.value.code == code
+    with pytest.raises(bsonic.WriteError) as upserted:
+        await collection.update_one({"_id": {"$eq": 2}}, {"$set": {"blob": b"x" * MAX_DOCUMENT}}, upsert=True)
+    assert upserted.value.code == (10334 if newer else 17420)
+    assert str(upserted.value) == f"update_one: {prefix}Document to upsert is larger than 16777216"
+    with pytest.raises(bsonic.CommandError) as found:
+        await collection.find_one_and_update({"_id": {"$eq": 1}}, {"$set": {"blob": b"x" * MAX_DOCUMENT}})
+    assert str(found.value) == (
+        "find_one_and_update: Plan executor error during findAndModify :: caused by :: "
+        "Resulting document after update is larger than 16777216"
+    )
+    assert await collection.find({}).to_list() == [{"_id": 1}]
+
+
+async def test_errors_of_find_and_modify_as_it_runs_name_its_plan_executor(collection: bsonic.Collection) -> None:
+    await collection.insert_one({"_id": 1, "name": "Ada"})
+    with pytest.raises(bsonic.CommandError) as caught:
+        await collection.find_one_and_update({"_id": {"$eq": 1}}, {"$inc": {"name": 1}})
+    assert caught.value.code == 14
+    assert str(caught.value).startswith(
+        "find_one_and_update: Plan executor error during findAndModify :: caused by :: Cannot apply $inc to a value"
+    )
+    with pytest.raises(bsonic.CommandError) as upserted:
+        await collection.find_one_and_update({"_id": {"$eq": 2}, "name": "Bo"}, {"$inc": {"name": 1}}, upsert=True)
+    assert str(upserted.value).startswith(
+        "find_one_and_update: Plan executor error during findAndModify :: caused by :: Cannot apply $inc to a value"
+    )
 
 
 async def test_write_concern_errors_say_the_write_was_applied(

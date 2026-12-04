@@ -85,6 +85,45 @@ async def members(models: bsonic.Client) -> bsonic.Repository[Member]:
     return models.model(Member)
 
 
+# ---- documents too large to store --------------------------------------------------------------------
+
+
+class Attachment(bsonic.Model, collection="attachments"):
+    content: Attr[bytes] = field(default=b"")
+    views: Attr[int] = field(default=0)
+
+
+#: Larger than the 16 MiB a document MongoDB stores.
+TOO_LARGE = b"x" * (16 * 1024 * 1024)
+
+
+async def test_documents_too_large_to_store_are_refused_and_nothing_else_is_lost(models: bsonic.Client) -> None:
+    attachments = models.model(Attachment)
+    # Inserts go in insert commands, which the driver refuses before sending anything (#34).
+    with pytest.raises(bsonic.ValidationError, match="must be within 16777216 bytes"):
+        await attachments.create(Attachment(content=TOO_LARGE))
+    with pytest.raises(bsonic.ValidationError, match="must be within 16777216 bytes"):
+        await attachments.batch_create([Attachment(), Attachment(content=TOO_LARGE), Attachment()])
+    assert await attachments.collection.count_documents() == 0
+    read = await attachments.create(Attachment())
+    # With other writes, MongoDB 8.0's bulkWrite command takes it, and the server refuses it; before
+    # 8.0 it goes in an insert command again, which the driver does not send.
+    big = Attachment(content=TOO_LARGE)
+    batch = models.batch_writer()
+    batch.update(read, Attachment.views.increment())
+    batch.create(big)
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await batch.flush()
+    if await models.server_version() >= (8, 0):
+        (failed,) = caught.value.failed
+        assert (failed.target, failed.error.code) == (big, 10334)
+        assert "object to insert too large" in str(failed.error)
+    else:
+        assert caught.value.unsent == (bsonic.BatchWrite("create", big, Attachment),)
+        assert isinstance(caught.value.__cause__, bsonic.ValidationError)
+    assert [attachment.views for attachment in await attachments.find().all()] == [1]
+
+
 # ---- batch_create ----------------------------------------------------------------------------------
 
 
