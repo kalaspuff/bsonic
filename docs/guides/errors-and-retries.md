@@ -48,6 +48,10 @@ keep the server's reply for them). Messages never quote the key: it may be perso
 `WriteConcernError` means that the server applied the write but could not get the
 acknowledgments the write concern asks for in time. The write stays applied: do not insert it
 again blindly. bsonic refuses `w=0` (unacknowledged writes), so every write's outcome is known.
+Its `.code` is the server's: `UnsatisfiableWriteConcern` (100) when the deployment has fewer
+members than `w` asks for, for one. A sharded cluster before MongoDB 9.0 reports two or more
+write concern errors of one write as one `WriteConcernFailed` (64): those of the shards it wrote
+to, or of an insert and of the collection it created.
 The write concern is set on the client, a database, a collection or a call
 ([read preference and concerns](read-preference-and-concerns.md#write-concern)).
 

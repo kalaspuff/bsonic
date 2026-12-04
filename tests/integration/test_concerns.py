@@ -55,14 +55,22 @@ async def test_read_concerns_reach_the_server(database: bsonic.Database, topolog
     }
 
 
-async def test_write_concerns_reach_the_server(database: bsonic.Database, topology: str) -> None:
+async def test_write_concerns_reach_the_server(client: bsonic.Client, database: bsonic.Database, topology: str) -> None:
     items = database["items"]
+    # The first insert creates the collection, and its shard reports a write concern error for the
+    # creation and one for the insert. mongos before 9.0 merges several errors into one
+    # WriteConcernFailed (64); from 9.0 it keeps the first one's code (src/mongo/s/write_ops).
+    merged = 64 if topology == "sharded" and await client.server_version() < (9, 0) else 100
     writes = [
-        ("insert_one", lambda: items.insert_one({"_id": 1}, write_concern=UNSATISFIABLE)),
-        ("update_one", lambda: items.with_options(write_concern=UNSATISFIABLE).update_one({}, {"$set": {"n": 1}})),
-        ("delete_many", lambda: database.with_options(write_concern=UNSATISFIABLE)["items"].delete_many({})),
+        ("insert_one", merged, lambda: items.insert_one({"_id": 1}, write_concern=UNSATISFIABLE)),
+        (
+            "update_one",
+            100,
+            lambda: items.with_options(write_concern=UNSATISFIABLE).update_one({}, {"$set": {"n": 1}}),
+        ),
+        ("delete_many", 100, lambda: database.with_options(write_concern=UNSATISFIABLE)["items"].delete_many({})),
     ]
-    for operation, write in writes:
+    for operation, code, write in writes:
         if topology == "standalone":
             # A standalone server refuses a w it cannot have before it writes.
             with pytest.raises(bsonic.CommandError, match="cannot use 'w' > 1") as refused:
@@ -74,7 +82,7 @@ async def test_write_concerns_reach_the_server(database: bsonic.Database, topolo
             # A replica set (or each shard) applies the write, then says it could not satisfy w.
             with pytest.raises(bsonic.WriteConcernError) as caught:
                 await write()
-            assert caught.value.code == 100  # UnsatisfiableWriteConcern
+            assert caught.value.code == code  # 100: UnsatisfiableWriteConcern
             assert caught.value.operation == operation
     assert await items.count_documents({}) == (1 if topology == "standalone" else 0)  # inserted, then deleted
 
