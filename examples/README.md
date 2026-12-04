@@ -9,8 +9,9 @@ python scripts/mongodb.py run -- uv run python examples/quickstart.py
 ```
 
 The test suite runs each one against every topology, and on the in-memory MongoDB
-(`tests/integration/test_examples.py`). `testing.py` makes an in-memory MongoDB of its own and
-needs no server.
+(`tests/integration/test_examples.py`), which skips two there: `change_streams.py` (the in-memory
+MongoDB has no change streams) and `observability.py` (it makes a client of its own from the
+connection string). `testing.py` makes an in-memory MongoDB of its own and needs no server.
 
 | Example | Shows |
 | --- | --- |

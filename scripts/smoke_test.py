@@ -6,8 +6,8 @@ The release workflow runs it against every wheel on every platform. The optional
 interpreter the wheel was built for (``3.12``, ``3.14t``): the test fails on another one, so that
 an environment created with the wrong interpreter cannot pass for that wheel's test.
 
-Besides importing the native module, it checks what the wheel ships (``py.typed``, the stubs and the
-``bsonic`` command) and writes, reads, queries and aggregates models on the
+Besides importing the native module, it checks what the wheel ships (``py.typed``, the stubs, the
+usage guide and the ``bsonic`` command) and writes, reads, queries and aggregates models on the
 in-memory MongoDB, which exercises the native module's encoding, decoding, query engine and
 asyncio bridge without a server.
 """
@@ -78,13 +78,17 @@ def main(argv: list[str]) -> None:
         assert running == argv[0], f"the smoke test of the Python {argv[0]} wheel runs on Python {running}"
     # What type checkers and agents read ships with the package.
     package = resources.files("bsonic")
-    for name in ("py.typed", "_core.pyi"):
+    for name in ("py.typed", "_core.pyi", "AGENT_GUIDE.md"):
         assert package.joinpath(name).is_file(), f"the wheel lacks bsonic/{name}"
-    # The `bsonic` command is installed, and prints the version.
+    # The `bsonic` command is installed, and prints the version and the usage guide.
     command = Path(sysconfig.get_path("scripts"), "bsonic.exe" if sys.platform == "win32" else "bsonic")
     assert command.is_file(), f"the wheel did not install the bsonic command ({command})"
     version = subprocess.run([command, "version"], capture_output=True, text=True, check=True).stdout
     assert version.startswith(f"bsonic {bsonic.__version__} "), version
+    guide = subprocess.run(
+        [sys.executable, "-I", "-m", "bsonic", "guide"], capture_output=True, encoding="utf-8", check=True
+    ).stdout
+    assert guide == package.joinpath("AGENT_GUIDE.md").read_text(encoding="utf-8"), guide[:200]
     asyncio.run(models())
     if free_threaded and sys.version_info >= (3, 13):
         assert not sys._is_gil_enabled(), "using bsonic turned the GIL on"

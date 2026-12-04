@@ -33,7 +33,7 @@ formatters can emit structured logs.
 
 | Category | Kinds | Why you care |
 | --- | --- | --- |
-| `operation` | `succeeded` (debug), `failed` (info), `retried`, `slow`, `cancelled` (warning) | every operation, with its duration, attempts, documents and bytes; retries after network errors and failovers; latency; a write cancelled after it was sent, and what it did |
+| `operation` | `succeeded` (debug), `failed` and `retried` (info), `slow` and `cancelled` (warning) | every operation, with its duration, attempts, documents and bytes; retries after network errors and failovers; latency; a write cancelled after it was sent, and what it did |
 | `server`, `topology` | `server.changed`, `server.heartbeat_failed`, `topology.changed` | a new primary, a member that stopped answering, a replica set that lost its primary |
 | `pool` | `cleared`, `checkout_failed` | connections dropped after errors, a pool that cannot give a connection |
 | `transaction`, `change_stream` | `transaction.retry`, `change_stream.resumed` | transactions run again, streams that resumed after a failover |
@@ -100,14 +100,17 @@ records no measurement.
 ### Spans
 
 Each command an operation sends is a `CLIENT` span named `{command} {collection}`, with the
-database semantic conventions for MongoDB:
+database semantic conventions for MongoDB. A [batch](repositories.md#batches) is one span,
+`bulkWrite {collection}`, on every MongoDB version, whatever commands carry its writes (on 7.0,
+which has no `bulkWrite` command, `insert`, `update` and `delete`), and its usage record and
+middleware request name the command `bulkWrite` too:
 
 | Attribute | Value |
 | --- | --- |
 | `db.system.name` | `mongodb` |
 | `db.namespace` | the database |
 | `db.collection.name` | the collection |
-| `db.operation.name` | the command: `find`, `getMore`, `insert`, `update`, `delete`, `findAndModify`, `aggregate`, ... |
+| `db.operation.name` | the command: `find`, `getMore`, `insert`, `update`, `delete`, `findAndModify`, `aggregate`, `bulkWrite` (a batch), ... |
 | `server.address`, `server.port` | the host of the connection string, when it names one (not a replica set's seed list); the port unless it is 27017 |
 | `db.response.returned_rows` | documents a read returned |
 | `db.response.status_code`, `error.type` | the server's code and the exception's class, when it failed |
@@ -135,13 +138,14 @@ refused), `get_or_create()`, `find_one_and_update()`, `find_one_and_delete()`, `
 batches (`User.batch_create`; a batch writer's is `batch_write`, or `User.batch_write` when it
 writes one model's instances), a transaction of `client.transaction()` (`transact`, or
 `User.transact` when it writes one model's instances: the parent of the `run_transaction` span), a query's
-`all()` (`User.find`), `plan_indexes()` and `ensure_indexes()`. With tracing off, it costs about 0.2 µs (Python 3.15 on the sandbox VM).
+`all()` (`User.find`), a typed aggregation's `all()` (`User.aggregate`), `plan_indexes()` and
+`ensure_indexes()`. With tracing off, it costs about 0.2 µs (Python 3.15 on the sandbox VM).
 
 ### Metrics
 
 | Metric | Kind | What |
 | --- | --- | --- |
-| `db.client.operation.duration` | histogram (s) | every operation, with the span's attributes, `error.type` and `db.response.status_code` when it failed; the conventions' buckets with OpenTelemetry 1.30 and later |
+| `db.client.operation.duration` | histogram (s) | every operation, with `db.system.name`, `db.namespace`, `db.collection.name`, `db.operation.name`, `bsonic.operation`, `server.address` and `server.port` (not the span's `bsonic.model`, `bsonic.attempts` or counts), and `error.type` and `db.response.status_code` when it failed; the conventions' buckets with OpenTelemetry 1.30 and later |
 | `db.client.response.returned_rows` | histogram | documents each read returned (the conventions' buckets with OpenTelemetry 1.30 and later) |
 | `bsonic.client.documents_written` | counter | documents inserted, modified, replaced, upserted or deleted |
 | `bsonic.client.bytes` | counter (By) | BSON bytes read and sent to be written, by `bsonic.direction` (`read`, `write`) |

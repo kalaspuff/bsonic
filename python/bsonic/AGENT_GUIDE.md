@@ -1,0 +1,653 @@
+# bsonic usage guide
+
+bsonic is a typed, async MongoDB ORM for Python with a Rust core. This guide is the compact
+reference for writing applications with it, for developers and AI agents alike. It ships inside
+the package, so it always matches the installed version:
+
+```bash
+bsonic guide            # or: python -m bsonic guide
+```
+
+The full guides are in the repository's [docs](https://github.com/kalaspuff/bsonic/blob/main/docs/index.md).
+
+Contents: rules of thumb · a complete program · modeling · queries and paths · reading · writing ·
+unique values and versions · batches · transactions and sessions · aggregations · change streams ·
+collections of dicts · read preference and concerns · configuration · errors · observability ·
+testing · limits of this release.
+
+## 1. Rules of thumb
+
+1. **Create one `bsonic.Client` per process and share it.** It holds the connection pool. Create
+   it after `fork()` (a forked child creates its own) and close it at shutdown (`async with
+   client:` or `await client.close()`). Creating it sends nothing; the first operation waits up to
+   `server_selection_timeout` (30 s) for a server.
+2. **Declare models, and reach them through the client.** `User.create(client, ...)`,
+   `User.get(client, id)`, `User.find(client, ...)` and `User.aggregate(client)`, or
+   `client.model(User)` (a `bsonic.Repository[User]`) for every typed operation. Collect an
+   aggregate's queries in a `bsonic.Repository[User]` subclass rather than scattering raw calls.
+   Instances a repository read or wrote write themselves: `await user.save()`,
+   `await user.increment(User.visits)`, `await user.delete()`.
+3. **Pick the write that states the intent.** `create()` never overwrites (`DocumentAlreadyExistsError`),
+   `save()` sends what changed and checks the version, `update()` applies atomic actions without
+   a read, `put()` replaces the whole document, `delete()` removes it. Prefer `update()` with
+   actions (`User.visits.increment()`) to read-modify-write.
+4. **Let bsonic keep invariants.** `field(unique=True)` (with `client.ensure_indexes()`),
+   `bsonic.version()` for concurrent edits, `created_at()`/`updated_at()`, field constraints
+   (`min_length`, `ge`, `pattern`, ...), `immutable=True`, and `@bsonic.validator` for rules
+   across fields. Update actions carry guards that keep bounded fields in bounds on the server.
+5. **Values never become operators.** Typed paths check each value by its field and compare with
+   `$eq`; a dict from a request body (`{"$ne": None}`) is refused, never run. With collections of
+   dicts, wrap user input in `{"$eq": value}` (filters) or `{"$literal": value}` (aggregation
+   expressions). Paths an API client picks go through `bsonic.path(User, name, allow=(...))`.
+   Raw MongoDB is marked: `bsonic.raw_filter()`, `raw_update()`, `raw_pipeline()`.
+6. **Transactions for writes that must happen together.** `async with client.transaction() as
+   tx:` registers model writes and retries them without running your code twice;
+   `client.run_transaction(function)` runs a function of a session (reads and writes) and retries
+   it. Both need a replica set or a sharded cluster.
+7. **Catch specific errors.** `DocumentNotFoundError`, `DocumentAlreadyExistsError`,
+   `UniqueConstraintError`, `VersionConflictError`, `ConditionalCheckFailedError`,
+   `TransactionCanceledError`, `ValidationError` (`.errors`), and `WriteOutcomeUnknownError` for a
+   write that may have been applied: never repeat an increment blindly after it.
+8. **Paginate with keyset cursors** (`query.page_size(50).page()`, then `.after(page.cursor)`),
+   not `skip()`. `all()` reads every document: use it for bounded results only.
+9. **Never log document contents.** bsonic's events, spans, metrics and error messages carry no
+   document values, filter values or server messages; errors hold values in attributes
+   (`UniqueConstraintError.value`, `FieldError.value`) for code that needs them.
+10. **Test with `bsonic.testing.memory_client()`**, an in-memory MongoDB that answers as MongoDB
+    7.0 or 8.0 does (errors included), in the process, with faults to inject. What it does not
+    implement it refuses with `UnsupportedFeatureError`: run those tests against a server.
+
+## 2. A complete program
+
+```python
+import asyncio
+from datetime import datetime
+
+import bsonic
+from bsonic import Attr, field
+
+
+class Address(bsonic.Document):
+    city: Attr[str]
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str] = field(unique=True, validators=(str.lower,))
+    name: Attr[str] = field(min_length=1)
+    visits: Attr[int] = field(default=0, ge=0)
+    tags: Attr[set[str]] = field(default_factory=set)
+    address: Attr[Address | None] = field(default=None)
+    created_at: Attr[datetime] = bsonic.created_at()
+    updated_at: Attr[datetime] = bsonic.updated_at()
+    version: Attr[str] = bsonic.version()
+
+
+async def main(client: bsonic.Client) -> None:
+    await client.ensure_indexes(User)  # creates the unique index on email; drops nothing
+
+    ada = await User.create(client, email="Ada@Example.com", name="Ada", address=Address(city="London"))
+    await ada.update(User.visits.increment(), User.tags.add({"admin"}))  # atomic; ada is refreshed
+    ada.name = "Ada Lovelace"
+    await ada.save()  # {"$set": {"name": ...}}, only if nobody wrote ada since (version)
+
+    try:
+        await User.create(client, email="ada@example.com", name="Imposter")
+    except bsonic.UniqueConstraintError as error:
+        print(f"{error.field} is taken")  # email is taken
+
+    found = await User.find(client, User.address.city == "London").sort(User.name).first()
+    assert found is not None and found.visits == 1 and found.tags == {"admin"}
+
+
+async def run() -> None:
+    # The database is the connection string's (/app), or Client(default_database="app").
+    async with bsonic.Client("mongodb://localhost:27017/app") as client:
+        await main(client)
+
+
+asyncio.run(run())  # or, without a server: async with bsonic.testing.memory_client() as client
+```
+
+## 3. Modeling
+
+### Fields
+
+A model is a class with `collection=`; fields are annotated `Attr[T]` and declared with
+`field()`. `bsonic.Document` classes are embedded documents (no collection, no id).
+
+| Annotation | Stored as |
+| --- | --- |
+| `str`, `bool`, `bytes` | string, boolean, binary (subtype 0) |
+| `int` | 32- or 64-bit integer (larger integers: `Decimal` or `str`) |
+| `float`, `Decimal` | double, decimal128 |
+| `datetime` | UTC datetime, to the millisecond; naive datetimes are refused |
+| `date`, `timedelta` | UTC datetime at midnight, 64-bit integer of milliseconds |
+| `UUID`, `bsonic.ObjectId` | binary (subtype 4), ObjectId |
+| `Enum` of `str`/`int`/`bool` values, `Literal[...]` | the value |
+| `list[T]`, `tuple[T, ...]`, `set[T]`, `frozenset[T]` | array (list and tuple fields take lists and tuples; set fields take any of the four) |
+| `dict[str, T]` | document (keys may not be empty, start with `$` or contain `.`) |
+| a `bsonic.Document` class, a pydantic `BaseModel` | embedded document |
+| `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need `discriminator=`) |
+| `Any`, `bsonic.JsonValue` | any BSON value |
+| other types | a `codec=` (`bsonic.Codec` subclass) |
+
+| `field()` option | Meaning |
+| --- | --- |
+| `default=`, `default_factory=` | Value when none is given, and when a stored document lacks the key (mutable defaults are copied) |
+| `stored_name=`, `read_names=` | The stored key, and older keys read after a rename |
+| `min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt` | Constraints, checked on construction, assignment and in update actions |
+| `validators=(f, ...)` | `value -> value` callables that check (raise `ValueError`) or normalize |
+| `unique=True`, `index=True` | Indexes on the field |
+| `immutable=True` | Cannot change once stored |
+| `secret=True`, `repr=False` | Kept out of `repr()` (secret values also out of the reprs of conditions, updates and queries; a secret field, or a document that holds one, cannot sort pages or be a `bsonic.path()` target) |
+| `codec=`, `discriminator=`, `description=` | A codec; which `Literal` field tells a union of documents apart; documentation |
+
+- Defaults go in `field(default=...)` (type checkers refuse a bare `= 0`). A field without a
+  default is required; `X | None` makes `None` a value, not a default.
+- Every model has `id`, stored as `_id`: a new `ObjectId` by default. Redeclare it for another
+  type: `id: Attr[str] = bsonic.id_field()` (required), or
+  `id: Attr[UUID] = bsonic.id_field(default_factory=uuid4)`.
+- Automatic fields: `bsonic.created_at()` (set by `create()`; `put()` and `save()` keep what the
+  instance holds), `bsonic.updated_at()` (set on every write),
+  `bsonic.version()` (`Attr[str]`, a token every write replaces: optimistic locking),
+  `bsonic.ttl()` (the datetime that expires the document; `bsonic.ttl(default=None)` with
+  `Attr[datetime | None]` for documents that may never expire). Reading one before the first
+  write raises `FieldNotLoadedError` (an `AttributeError`).
+- `ValidationError.errors` lists every problem as `FieldError(path, message, value)`; messages
+  never quote values.
+- Class attributes that are not fields are `ClassVar[...]`; other instance attributes need a slot
+  (`__slots__ = ("_cache",)`). Field names cannot start with `_` or be a method of the model
+  (`save`, `find`, `copy`, ...).
+
+### Validators, hooks and shapes
+
+```python
+class Booking(bsonic.Model, collection="bookings"):
+    starts: Attr[datetime]
+    ends: Attr[datetime]
+
+    @bsonic.validator  # after the fields, on construction and validate()
+    def ends_after_start(self) -> None:
+        if self.ends <= self.starts:
+            raise ValueError("ends must be after starts")
+
+    @bsonic.before_save  # also after_save, before_update, after_update, before_delete, after_delete (sync or async)
+    def check(self) -> None: ...
+
+    @bsonic.after_load  # sync; every instance built from a stored document
+    def loaded(self) -> None: ...
+
+    @bsonic.upgrade  # runs only for documents that fail to read; returns the document fixed
+    @classmethod
+    def old_shape(cls, document: dict[str, Any]) -> dict[str, Any]:
+        return document
+```
+
+- Reads keep keys no field declares (`bsonic.undeclared(instance)`), unless the class keyword
+  `undeclared="forbid"` makes such documents fail to read.
+- Reads do not run validators; `validate_reads=True` (a class keyword) validates each document
+  read, for collections other programs write too.
+- `on_decode_error="skip"` (class keyword, or `query.on_decode_error(...)`) leaves out documents
+  that do not fit, with a `document.skipped` event; `"raise"` (default) raises
+  `DocumentDecodeError`; a function returns a replacement or `None`. It applies to `all()`,
+  `one()`, iteration, `page()` and `batch_get()`; `get()`, `first()`, `refresh()` and writes that
+  return a document always raise (writes after they were applied).
+
+### Polymorphic models
+
+```python
+class Payment(bsonic.Model, collection="payments", type_attribute="kind"):  # default "_type"
+    amount: Attr[Decimal]
+
+
+class Card(Payment, entity="card"):
+    last4: Attr[str]
+```
+
+Subclasses share the collection; reads return the class the stored entity names, and a
+subclass's repository sees only its own entities. `abstract=True` on the base refuses documents
+of unknown entities.
+
+### Indexes and shard keys
+
+```python
+class Member(bsonic.Model, collection="members"):
+    email: Attr[str] = field(unique=True)
+    org_id: Attr[bsonic.ObjectId] = field(index=True)
+    number: Attr[int]
+    handle: Attr[str | None] = field(default=None, unique=True)  # unique among documents that have one
+    expires_at: Attr[datetime | None] = bsonic.ttl(default=None)
+
+    number_per_org = bsonic.Index("org_id", "number", unique=True)
+    newest_first = bsonic.Index("org_id", bsonic.desc("number"))
+    positive = bsonic.Index("number", partial_filter=bsonic.F("number") > 0)
+```
+
+- `await client.ensure_indexes(Member, ...)` creates missing indexes, adopts equal ones under
+  other names, never drops, and raises `IndexConflictError` before changing anything when an
+  index of the same name differs (`modify=True` changes a TTL or `hidden` in place). Run it as a
+  deployment step. `client.plan_indexes(...)` reports what it would do.
+- Index rules (64 per collection, one hashed key, TTL on one field, allowed partial filter
+  operators) are checked when the class is created. Text, geospatial and wildcard indexes are
+  created with `Collection.create_indexes()`.
+- `shard_key = bsonic.ShardKey("customer_id", "id")` makes its fields immutable and filters writes
+  on them; calls by id take its values as keywords (`orders.get(order_id, customer_id=c)`).
+  `client.shard_collection(Order)` shards on test clusters.
+
+### Pydantic models
+
+```python
+from typing import Annotated
+from pydantic import BaseModel, Field
+
+
+class Address(BaseModel):  # plain pydantic models nest as embedded documents
+    city: str
+
+
+class Customer(bsonic.PydanticModel, collection="customers"):  # uv add 'bsonic[pydantic]'
+    email: Annotated[str, bsonic.Unique()]
+    name: str = Field(min_length=1)
+    visits: int = Field(default=0, ge=0)
+    address: Address | None = None
+    version: Annotated[str | None, bsonic.Version()] = None
+
+
+await ada.increment(bsonic.attr(Customer.visits))  # bsonic.attr() types a path for type checkers
+```
+
+Markers: `bsonic.Id()`, `Unique()`, `Indexed()`, `StoredName(...)`, `CreatedAt()`,
+`UpdatedAt()`, `Version()`, `TTL()`, `UseCodec(...)`. Types bsonic does not store itself
+(`HttpUrl`, IP addresses, dataclasses) are stored as pydantic dumps them to JSON. A
+`PydanticModel` has every repository operation of a `bsonic.Model`; bsonic imports pydantic only
+when it is used. pydantic 2.11 or later.
+
+## 4. Queries and paths
+
+`User.age` is a typed path. Comparisons and methods build conditions, sort keys and update
+actions; values are checked by the field when they are built.
+
+| Python | MongoDB |
+| --- | --- |
+| `User.age >= 18`, `==`, `!=`, `<`, `between(18, 65)` | `$gte`, `$eq` (always), `$ne`, `$lt`, `$gte`+`$lte` |
+| `User.age == None` | null or missing |
+| `User.age.is_in([...])`, `.not_in([...])`, `.exists()`, `.not_exists()` | `$in`, `$nin`, `$exists` |
+| `User.address.city == "Oslo"` | `address.city` (nested paths are checked against the class) |
+| `User.tags.contains("x")`, `.contains_all([...])`, `.contains_any([...])`, `.size() == 2` | array element, `$all`, `$in`, `$size` |
+| `User.lines.elem_match(Line.sku == "x", Line.qty >= 2)` | `$elemMatch` |
+| `User.email.starts_with(text)`, `.ends_with(text)`, `.contains_text(text)` | escaped `$regex`: safe for user input |
+| `User.email.regex("^ada", ignore_case=True)` | `$regex` of a `LiteralString` pattern |
+| `a & b`, `a \| b`, `~a`; `bsonic.and_()`, `or_()`, `not_()` | `$and`, `$or`, `$not`/`$nor` |
+| `bsonic.F("legacy.code")` | an undeclared key (a `LiteralString`) |
+| `bsonic.path(User, name, allow=(User.email, User.age))` | a path chosen by an API client, through an allowlist |
+| `bsonic.raw_filter({...})` | MongoDB's own filter, sent as given |
+| `User.age.desc()`, `User.age.asc()`, `User.age` | sort keys |
+
+A condition is not a `bool`: `and`, `or`, `not` and `if condition` raise `TypeError`.
+`condition.to_filter()` shows the filter (and passes it to a `Collection`).
+
+Update actions: `set(v)`, `remove()`, `increment(n)`, `decrement(n)`, `add(n)` (numbers),
+`mul(n)`, `min(v)`, `max(v)`, `append([...])`, `prepend([...])`, `push(*v, slice=, sort=)`,
+`pull(v or condition)`, `pop_first()`, `pop_last()`, `add({...})`/`discard({...})` (sets),
+`set_on_insert(v)`, elements by index (`User.lines[0].qty.set(3)`), every element
+(`User.lines.each().qty.increment()`) and matching ones
+(`User.lines.where(Line.sku == "x").qty.set(0)`); `bsonic.raw_update({...})` and
+`bsonic.raw_pipeline([...])` for the rest. An action whose result depends on the stored value
+carries a guard (`increment(10)` of a field with `le=150` needs `{"$lte": 140}`): when it fails,
+nothing changes and `ValidationError` names the field. Actions that would change the id,
+`updated_at` or `version`, overlap, or go through an array without naming elements are refused
+when built.
+
+## 5. Reading
+
+```python
+users = client.model(User)  # the same repository on every call
+
+user = await users.get(user_id)  # None when missing (User.get(client, user_id) is the same)
+user = await users.get_or_raise(user_id)  # DocumentNotFoundError (.id)
+await users.exists(user_id)
+await users.refresh(user)  # read again, in place
+many = await users.batch_get([id1, id2])  # in the order given; missing ones left out
+
+query = users.find(User.age >= 18, User.tags.contains("vip")).sort(User.name).limit(50)
+async for user in query:  # batch by batch, the next batch read ahead
+    ...
+first = await query.first()  # or None
+only = await query.one()  # DocumentNotFoundError for none, ValueError for several
+every = await query.all()
+count = await query.count()  # exact (countDocuments)
+any_ = await query.exists()
+await users.estimated_count()  # from the collection's metadata
+
+async with users.find(User.age >= 18).cursor() as cursor:  # closes the server cursor at the end
+    async for user in cursor:
+        ...
+```
+
+Builders return new queries: `filter()`, `sort()`, `limit()`, `skip()`, `batch_size()`,
+`prefetch(n)` (batches read ahead, default 1), `hint(User.by_email)`, `comment()`,
+`timeout(seconds)`, `on_decode_error(policy)`, `page_size()`, `after(cursor)`.
+
+```python
+recent = users.find(User.age >= 18).sort(User.created_at.desc()).page_size(50)
+page = await recent.page()  # page.items, page.cursor (None on the last page)
+next_page = await recent.after(page.cursor).page()  # keyset: nothing skipped or repeated
+```
+
+Cursors are opaque text that cannot change the filter, but are not signed: never use them for
+authorization. `page()` refuses `skip()`/`limit()`, sorts on secret fields (or documents that
+hold one) and on fields whose values MongoDB sorts across types (`str | int`, `Any`, arrays).
+
+## 6. Writing
+
+| Call | MongoDB | Refused with |
+| --- | --- | --- |
+| `users.create(user)`, `User.create(client, **values)`, `user.create(client)` | `insertOne` | `DocumentAlreadyExistsError`, `UniqueConstraintError` |
+| `users.put(user)` | `replaceOne` with upsert, by id | `UniqueConstraintError` |
+| `users.save(user)` / `user.save()` | new: `create()`; loaded: `updateOne` of what changed, filtered on id and version read | `DocumentNotFoundError`, `VersionConflictError` |
+| `users.update(user or id, *actions)` / `user.update(...)` | `findOneAndUpdate`, returns the stored result | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard) |
+| `users.delete(user or id)` / `user.delete()` | `findOneAndDelete`, returns what it deleted or `None` | `VersionConflictError` |
+
+- `save()`, `update()` and `delete()` take `condition=` (`ConditionalCheckFailedError`, with the
+  stored document in `.document`). Every write of a model raises `UniqueConstraintError` when a
+  unique index refuses it.
+- `update(..., returning=False)` sends `updateOne` and returns `None` (refresh before saving
+  again). `update(..., upsert=True)` creates a complete document (defaults through
+  `$setOnInsert`). `update()` of an instance with unsaved assignments raises `ValueError`.
+- Instance shortcuts: `user.increment(User.visits)`, `user.decrement(...)`,
+  `user.add(User.roles, "admin")`, `user.update(*actions)`, `user.refresh()`, `user.delete()`,
+  `user.is_loaded`. Unbound instances (new, `copy()`, `from_document()`) raise `RuntimeError`.
+- Writes by filter: `find_one_and_update(condition, *actions, sort=...)`,
+  `find_one_and_delete(condition, sort=...)`, `update_many(condition, *actions)`,
+  `delete_many(condition)` (`bsonic.raw_filter({})` for every document). They run no hooks.
+- Hooks run around writes of instances (`before_save` on create/put/save, `before_update` on
+  update and the increment family, `before_delete`); writes by id or filter run none.
+
+## 7. Unique values and versions
+
+```python
+try:
+    await members.create(Member(email=email, org_id=org, number=7))
+except bsonic.UniqueConstraintError as error:
+    error.field, error.fields, error.index, error.value  # "email", ("email",), "email_1", the value
+
+member, created = await members.get_or_create(Member.email == email, org_id=org, number=7)
+```
+
+`get_or_create()` needs equality on the fields of a unique index (or the id), so that racing
+callers create one document. With `bsonic.version()`, `save()`, `update()` and `delete()` of a
+stale instance raise `VersionConflictError`: `refresh()`, apply the change again, write.
+
+A write that raised `WriteOutcomeUnknownError` (or was cancelled after it may have been sent) is
+remembered by its instance: the instance's next write reads the document first and does not send
+again a write that was applied. A write that must apply exactly once needs a version.
+
+## 8. Batches
+
+```python
+result = await users.batch_create(new_users)  # result.created
+await users.batch_put(users_to_write)  # .created, .replaced
+await users.batch_delete([user, other_id])  # .deleted
+
+async with client.batch_writer() as batch:  # any models, sent when the block ends (or flush())
+    batch.create(order)
+    batch.update(account, Account.balance.decrement(amount))
+    batch.save(cart)
+    batch.delete(old_cart)
+```
+
+One call: a `bulkWrite` command on MongoDB 8.0 and later; before 8.0, an `insert_many` per
+collection and a request per other write. Each write behaves as the repository's method of the
+same name. Unordered by default (`ordered=True` stops at the first failure). **Not atomic**:
+`BatchWriteError` has `.failed` (each with its own error), `.unsent` and `.result`. A write of a
+batch whose outcome is unknown fails with `WriteOutcomeUnknownError` in `.failed` and is not sent
+again. A batch cancelled while it is sent is dropped where it is, and its instances do not
+remember its writes; batches also do not settle an instance's earlier unknown write before
+sending a new one, and refuse to queue an `update()` after an unknown one that no version check
+guards (`WriteOutcomeUnknownError`): `refresh()` such instances first, and use versioned models
+or transactions for writes that must apply once.
+
+## 9. Transactions and sessions
+
+```python
+async with client.transaction() as tx:  # sent when the block ends; a block that raises sends nothing
+    tx.update(source, Account.balance.decrement(amount), condition=Account.balance >= amount)
+    tx.update(target, Account.balance.increment(amount))
+    tx.check(fees, Account.status == "active")  # the transaction commits only if this still holds
+    tx.create(Transfer(source=source.id, target=target.id, amount=amount))
+```
+
+- A failed write raises `TransactionCanceledError` (`.errors`, `.cancellation_reasons`); nothing
+  is applied. Conflicts are retried by sending the same writes again, up to `timeout=` (120 s),
+  then `TransactionConflictError`. `tx.check()` needs a versioned model.
+- `await client.run_transaction(fn, timeout=30)` runs `async def fn(session)` in a transaction and
+  runs it again after `TransientTransactionError`; it never runs it again after a commit whose
+  outcome was unknown. Keep side effects outside it. In it, pass the session where a client goes:
+  `Account.get(session, id)`, `session.model(Account)`, `collection.find_one(..., session=session)`.
+- `client.start_session()` gives causally consistent sessions; `start_session(snapshot=True)` reads
+  one point in time. A session runs one operation at a time: give each concurrent task its own.
+- Transactions, snapshot reads and change streams raise `UnsupportedTopologyError` on a standalone
+  server. A single-node replica set will do for development.
+
+## 10. Aggregations
+
+```python
+class CityStats(bsonic.Document):
+    city: Attr[str | None] = field(stored_name="_id")  # None: the users without an address
+    users: Attr[int]
+    average_age: Attr[float | None]
+
+
+top = await (
+    User.aggregate(client)  # or client.model(User).aggregate()
+    .match(User.active == True)
+    .group(User.address.city, users=bsonic.count(), average_age=bsonic.avg(User.age))
+    .into(CityStats)
+    .sort(CityStats.users.desc())
+    .limit(10)
+    .all()
+)
+```
+
+Stages: `match()`, `sort()`, `skip()`, `limit()`, `group(by, **accumulators)`,
+`project(Model, **fields)`, `unwind(path)`, `lookup(Other, local=..., foreign=..., into=...)`,
+`stage(bsonic.raw_pipeline([...]))`, `into(Model)`. Accumulators: `bsonic.count()`, `sum()`,
+`avg()`, `min()`, `max()`, `first()`, `last()`, `push()`, `add_to_set()` (`bsonic.sum`, `min`
+and `max` are not in `from bsonic import *`). Paths are checked at each stage, and `into()` checks
+before sending that the groups fill the result model. Values from user input in raw stages go
+through `let(name=value)` and `$$name`. Options: `allow_disk_use()`, `batch_size()`,
+`prefetch()`, `hint()`, `collation()`, `timeout()`, `comment()`, `read_preference()`,
+`read_concern()`, `on_decode_error()`. Reads: `async for`, `first()`, `one()`, `all()`,
+`cursor()`.
+
+## 11. Change streams
+
+```python
+class Order(bsonic.Model, collection="orders", change_stream_images=True):
+    status: Attr[str]
+
+
+async with client.model(Order).watch(full_document="when_available") as stream:
+    async for change in stream:  # bsonic.Change[Order]
+        if change.operation_type == "update" and change.update.touches(Order.status):
+            await notify(change.new)
+        await checkpoints.store(change.resume_token.to_text())  # after the effect: at least once
+
+stream = client.model(Order).watch(resume_after=bsonic.ResumeToken.from_text(saved))
+```
+
+`change.new`/`change.old` (post- and pre-images need `change_stream_images=True` and
+`client.ensure_indexes(Order)`), `change.id`, `change.update.get(path)`. Streams resume by themselves after
+failovers (`change_stream.resumed`); a dropped collection raises `ChangeStreamInvalidatedError`
+(`.resume_token`), a change that does not decode `ChangeDecodeError` and the stream goes on.
+`client.watch(Order, Payment)` watches several models; `collection.watch()`, `database.watch()`
+and `client.watch()` give dict events.
+
+## 12. Collections of dicts
+
+```python
+users = client["app"]["users"]  # or client.database("app").collection("users")
+await users.insert_one({"email": "ada@example.com"})  # .inserted_id; the dict is not changed
+await users.find_one({"email": {"$eq": email}})  # $eq for user input
+docs = await users.find({"age": {"$gte": 18}}, sort={"age": -1}, limit=100, projection=["name"]).to_list()
+await users.update_one({"_id": {"$eq": user_id}}, {"$set": {"name": "Ada"}})  # must use operators
+await users.replace_one({"_id": {"$eq": user_id}}, {"name": "Ada"})  # must not
+await users.find_one_and_update({"state": {"$eq": "queued"}}, {"$set": {"state": "running"}}, return_document="after")
+await users.aggregate([{"$match": {"active": True}}]).to_list()
+await users.create_index("email", unique=True)
+await client["app"].command({"dbStats": 1})
+```
+
+Also `insert_many`, `update_many`, `delete_one`, `delete_many`, `count_documents`,
+`find_raw_batches()` and `aggregate_raw_batches()` (BSON batches, not decoded), `list_indexes`,
+`drop_index`, `drop`. Every BSON type has a Python type: `bsonic.ObjectId`, `Int64`, `Binary`,
+`Timestamp`, `Regex`, `Code`, `MinKey`, `MaxKey`; datetimes are aware UTC.
+
+## 13. Read preference and concerns
+
+```python
+client = bsonic.Client(uri, write_concern=bsonic.WriteConcern.majority(timeout=5))
+reports = client["app"]["orders"].with_options(read_preference=bsonic.ReadPreference.secondary_preferred())
+await reports.find({}, read_concern="majority").to_list()
+User.find(client, ...)  # repositories: client.model(User).with_options(read_preference="nearest")
+```
+
+Client, database, collection and call: the narrowest one applies. `w=0` is refused (every write's
+outcome is known). Operations in a transaction take the transaction's settings.
+
+## 14. Configuration
+
+`bsonic.Client(uri="mongodb://localhost:27017", *, ...)`: the connection string says what MongoDB's
+format defines (hosts, `replicaSet`, TLS, credentials, `mongodb+srv://`); keywords override it.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `app_name` | none | Shown in server logs; fail points match it |
+| `username`, `password`, `auth_source` | from the URI | Credentials |
+| `timeout` | none | Limit of each operation, waits included |
+| `server_selection_timeout`, `connect_timeout` | 30 s, 10 s | Waiting for a server, a connection |
+| `max_pool_size`, `min_pool_size`, `max_idle_time` | 100, 0, none | Connection pool per server |
+| `retry_reads`, `retry_writes` | `True` | The driver's one retry |
+| `read_preference`, `read_concern`, `write_concern` | MongoDB's | See section 13 |
+| `compressors` | none | `"snappy"`, `"zlib"` |
+| `slow_operation_threshold` | none | Emit `operation.slow` above it |
+| `logging` | default levels | `bsonic.LoggingConfig(levels=..., disabled=..., include_fields=...)` |
+| `telemetry` | `bsonic.Telemetry()` | OpenTelemetry (recorded once an SDK is configured); `None` turns it off |
+| `default_database` | the URI's | Database of models whose class names none |
+| `collection_prefix`, `collection_names` | none | Environments sharing a deployment: `"dev_"` + `users` |
+
+## 15. Errors
+
+Every error derives from `bsonic.BsonicError` and has `.retryable`, `.message`, `.operation`;
+server errors add `.code`, `.code_name`, `.labels`, `.details`. Messages never quote values.
+
+| Error | Raised when | What to do |
+| --- | --- | --- |
+| `ValidationError` | A value or request is invalid, before it is sent (`.errors`) | Fix the input |
+| `DocumentNotFoundError` | `get_or_raise()`, `one()`, `refresh()`, a write of a missing document (`.id`) | 404, or create it |
+| `DocumentAlreadyExistsError` | `create()` of a taken id | Another id, or `put()` |
+| `UniqueConstraintError` | A unique index refused a value (`.field`, `.fields`, `.index`, `.value`) | Ask for another value |
+| `VersionConflictError` | Another writer changed the document since it was read | `refresh()`, re-apply, retry |
+| `ConditionalCheckFailedError` | `condition=` did not hold (`.document`) | Decide again from the stored document |
+| `TransactionCanceledError` | A write of `client.transaction()` failed (`.errors`, `.cancellation_reasons`) | Inspect, decide again |
+| `TransactionConflictError` | A transaction kept conflicting until its timeout; nothing applied | Retry later |
+| `BatchWriteError` | Writes of a batch failed (`.failed`, `.unsent`, `.result`) | Handle each failure |
+| `WriteOutcomeUnknownError` | A write (or commit) was sent and got no answer: it may have been applied | Read back before writing again |
+| `DuplicateKeyError`, `WriteError`, `BulkWriteError`, `WriteConcernError`, `CommandError` | The server refused a write or command (collections of dicts); `WriteConcernError`: applied, not acknowledged | Check `.code` |
+| `DocumentDecodeError`, `ChangeDecodeError` | A stored document or change does not fit its model | Fix the data, an `@bsonic.upgrade`, or `on_decode_error` |
+| `NetworkError`, `ServerSelectionError`, `OperationTimeoutError` | Connection, server selection or time limit (retryable; a write that was not sent) | Retry later |
+| `UnsupportedTopologyError` | Transactions, snapshot reads or change streams on a standalone server | Run a replica set |
+| `ConfigurationError`, `AuthenticationError`, `ShutdownError` | Settings, credentials, a closed client | Fix and create a client |
+| `UnsupportedFeatureError` | The in-memory MongoDB does not implement it (also `NotImplementedError`) | Test against a server |
+
+## 16. Observability
+
+```python
+import logging
+
+logging.getLogger("bsonic").setLevel(logging.INFO)  # events go to bsonic.<category> loggers
+
+
+@client.on("operation.slow")  # a kind or a glob; sync or async; hooks never break operations
+def slow(event: bsonic.Event) -> None:
+    print(event.message, event.fields)
+
+
+with bsonic.collect() as usage:  # every operation in the block and the tasks it starts
+    await handle_request()
+logger.info("mongodb usage", extra=usage.summary())
+
+
+async def guard(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
+    return await call_next(request)  # refuse, time, audit; never sees documents
+
+
+client.use(guard)  # returns a function that removes it
+client.metrics()  # counters per operation, and each server's pool
+```
+
+OpenTelemetry (`pip install 'bsonic[otel]'` and an SDK): a `CLIENT` span per command (`find
+users`), model operations as `INTERNAL` spans (`User.save`), and `db.client.operation.duration`,
+returned rows, documents written, bytes, retries and connection pool metrics. `bsonic events`
+lists every event kind with its default level.
+
+## 17. Testing
+
+```python
+import pytest
+
+import bsonic
+from bsonic import testing
+
+
+@pytest.fixture
+async def client():
+    # MongoDB 8.0, a replica set of one member; memory_client(server_version="7.0") or
+    # memory_client(topology="standalone") to test those.
+    async with testing.memory_client() as client:
+        await client.ensure_indexes(User)
+        yield client
+
+
+async def test_signup(client: bsonic.Client) -> None:
+    await User.create(client, email="ada@example.com", name="Ada")
+    with pytest.raises(bsonic.UniqueConstraintError):
+        await User.create(client, email="ada@example.com", name="Bob")
+```
+
+- `testing.inject_fault(client, commands="insert", error="not_primary", times=2)`; also
+  `close_connection=True`, `lose_response=True` (applied, answer lost), `write_concern_error=64`,
+  `latency=0.5`; `testing.clear_faults(client)`. Commands are MongoDB's: model updates and
+  increments that return the document send `findAndModify`, `count_documents()` an `aggregate`,
+  batches on 8.0 `bulkWrite`.
+- `testing.MemoryStore` shared between clients (`memory_client(store=store)`), `store.reset()`;
+  `testing.purge_expired(client)` for TTL indexes; `testing.capture_events(client, "operation.*")`.
+- It refuses, with `UnsupportedFeatureError`: change streams, collations other than the simple
+  one, pipeline-style updates, `let` variables, `$lookup` with a pipeline, `$where`, `$text`,
+  geospatial and bitwise operators, text, geospatial and wildcard indexes, positional (`$`)
+  updates and projections, and stages, accumulators and expression operators it does not
+  implement yet. Time does not pass, and TTL deletes only at `purge_expired()`.
+
+## 18. Limits of this release (0.1.0)
+
+- Alpha: the API may change in minor versions (0.x); breaking changes are listed in the changelog.
+- MongoDB 7.0 and later; CPython 3.12 to 3.15. Free-threaded 3.14t and 3.15t are supported and
+  tested, as Python's free-threaded build is: treat them as beta. uvloop's event loop crashed
+  once on 3.15t as it closed (issue #65).
+- Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
+  Kubernetes (`ENVIRONMENT:k8s`). The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and
+  Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client certificate keys
+  and zstd compression: a connection string that asks for one fails at the first operation with
+  `ConfigurationError`, which says what to use instead. TLS uses rustls, which does not
+  take `tlsAllowInvalidHostnames` or `tlsDisableOCSPEndpointCheck`.
+- Batches report an unknown outcome and do not settle it, and refuse an `update()` that could
+  then apply twice; a cancelled batch, or a cancelled `insert_many()` the driver split into
+  several commands, is dropped where it is (section 8; issue #38).
+- The in-memory MongoDB accepts a few things a server refuses: `system.*` collection names and
+  names that start with `.`, the read concerns `linearizable` and `snapshot` on a standalone
+  topology, and results nested deeper than a server can return (issue #66).
+- A write whose task is cancelled just after its native call finished reports no
+  `operation.cancelled` event, although it may have been applied (issue #52); its instance
+  remembers it, as after any cancellation (section 7). Reads lose nothing this way: a cursor or a
+  change stream keeps the batch for its next read.
+- No client-side field level encryption or queryable encryption, and no GridFS API.

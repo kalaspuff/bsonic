@@ -7,8 +7,11 @@ name in `bsonic.errors.__all__` is documented here. Invalid arguments of Python 
 
 Every error has `.retryable` (whether the same call may succeed when made again: network failures,
 failovers, time limits; the driver has already retried a retryable read or write once; never an
-error that says that a write was applied, such as a `WriteConcernError`), `.message` and
-`.operation` (`"insert_one"`, which the message starts with). Errors the server returned also carry
+error that says that a write was applied, such as a `WriteConcernError`), `.operation`
+(`"insert_one"`) and `.message`: `str(error)` starts with the operation (`"insert_one: ..."`),
+`.message` is the rest. Errors raised before a call reaches the core have no operation
+(`.operation` is `None`): an `InvalidDocumentError` or a model's `ValidationError`, whose `.message`
+is `None` too, and a `ShutdownError` of a closed client. Errors the server returned also carry
 `.code` (`11000`), `.code_name` (`"DuplicateKey"`), `.labels` (error labels such as
 `"RetryableWriteError"`) and `.details` (the server's `errInfo`, such as the reasons of a schema
 validation failure).
@@ -58,7 +61,7 @@ BsonicError
 | Error | When | What to do |
 | --- | --- | --- |
 | `BsonicError` | Base class | Catch it to handle every bsonic failure |
-| `ConfigurationError` | `Client(...)` with invalid settings, or a connection string that does not parse (the password is hidden in the message) | Fix the setting the message names |
+| `ConfigurationError` | `Client(...)` with invalid settings; or, at first use (`connect()` or the first operation), a connection string that does not parse or credentials that do not hold together (`auth_source` without a username); the password is hidden in the message | Fix the setting the message names |
 | `UnsupportedTopologyError` | A transaction (code 20, `IllegalOperation`), a snapshot read (code 123, `NotAReplicaSet`) or a change stream (code 40573) on a standalone server: refused when the client knows it is connected to one, else as the server refuses | Run a replica set (a single-node one will do for development) or a sharded cluster |
 | `ValidationError` | A value that a model's field refuses (`.errors` lists each problem), an update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many`; a session in use by another operation, ended, or a snapshot session given a write; read concern `"available"` or `"linearizable"` in a causally consistent session; a commit or abort without a transaction; an update whose guard refuses it, since a field would leave its bounds (`.errors` names the field) | Fix the value or the request; to replace a document use `replace_one`, to change fields `update_one`; give each task a session of its own |
 | `DocumentNotFoundError` | `get_or_raise()`, `refresh()` or `query.one()` found no document, or a write of one (`save()`, `update()`) found none with the id: deleted, never stored, or, in the repository of a polymorphic subclass, of another entity | `.id` is the id looked for: create the document, or treat it as gone |

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
-from collections.abc import Callable
+import re
+import textwrap
+from collections.abc import AsyncIterator, Callable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -127,3 +130,54 @@ async def test_example_runs(
         result = await module.main(models, database.name)  # a client whose default database is the test's
     expected = STANDALONE.get(name, EXPECTED[name]) if topology == "standalone" else EXPECTED[name]
     assert expected(result), result
+
+
+def _guide_program() -> str:
+    """The complete program of the usage guide (``bsonic guide``, section 2), but the line that runs it."""
+    guide = (Path(bsonic.__file__).parent / "AGENT_GUIDE.md").read_text(encoding="utf-8")
+    section = guide.split("## 2. A complete program", 1)[1].split("\n## 3.", 1)[0]
+    match = re.search(r"```python\n(.*?)```", section, re.DOTALL)
+    assert match is not None
+    program, run = match.group(1).rsplit("\nasyncio.run(", 1)
+    assert run.startswith("run())")
+    return program
+
+
+async def test_the_usage_guide_program_runs(models: bsonic.Client, capsys: pytest.CaptureFixture[str]) -> None:
+    namespace: dict[str, Any] = {"__name__": "bsonic_usage_guide"}
+    exec(compile(_guide_program(), "AGENT_GUIDE.md", "exec"), namespace)
+    await namespace["main"](models)  # a client whose default database is the test's
+    assert capsys.readouterr().out == "email is taken\n"
+
+
+def _readme_snippets() -> list[str]:
+    readme = (Path(__file__).parents[2] / "README.md").read_text(encoding="utf-8")
+    return re.findall(r"```python\n(.*?)```", readme, re.DOTALL)
+
+
+@contextlib.asynccontextmanager
+async def _same(client: bsonic.Client) -> AsyncIterator[bsonic.Client]:
+    """``async with`` a client the test owns, which leaves it open."""
+    yield client
+
+
+async def test_the_readme_example_runs(models: bsonic.Client, capsys: pytest.CaptureFixture[str]) -> None:
+    program, run = _readme_snippets()[0].rsplit("\nasyncio.run(", 1)
+    assert run.startswith("main())")
+    connect = 'bsonic.Client("mongodb://localhost:27017/app")'
+    assert connect in program
+    namespace: dict[str, Any] = {"__name__": "bsonic_readme", "_client": lambda: _same(models)}
+    exec(compile(program.replace(connect, "_client()"), "README.md", "exec"), namespace)
+    await namespace["main"]()
+    assert capsys.readouterr().out == "email is taken\nAda Lovelace 1\n"
+
+
+async def test_the_readme_pydantic_example_runs(models: bsonic.Client) -> None:
+    pytest.importorskip("pydantic")
+    declarations, statements = _readme_snippets()[2].split("\n\nada = ", 1)
+    namespace: dict[str, Any] = {"__name__": "bsonic_readme", "client": models}
+    exec(compile(declarations, "README.md", "exec", dont_inherit=True), namespace)  # no __future__ annotations
+    body = "async def _main():\n" + textwrap.indent("ada = " + statements, "    ") + "    return ada\n"
+    exec(compile(body, "README.md", "exec"), namespace)
+    ada = await namespace["_main"]()
+    assert ada.model_dump(exclude={"id"}) == {"email": "ada@example.com", "name": "Ada", "visits": 1, "address": None}

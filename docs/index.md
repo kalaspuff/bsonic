@@ -1,46 +1,69 @@
 # bsonic documentation
 
-bsonic is a typed, async MongoDB ORM for Python with a Rust core. This release has the client,
-databases, collections, cursors, sessions, transactions and change streams, typed models and the
-indexes they declare, pydantic models that bsonic stores, the typed paths that build their
-conditions, sort keys and update actions, the repositories that read and write models, one
-document or a batch at a time, typed aggregations of models, and an in-memory MongoDB for tests. See the [README](../README.md) for what exists so far.
+bsonic is a typed, async MongoDB ORM for Python with a Rust core. Start with
+[Getting started](guides/getting-started.md); the compact all-in-one reference is the
+[usage guide](../python/bsonic/AGENT_GUIDE.md) (also printed by `bsonic guide`).
 
 ## Guides
 
-- [Getting started](guides/getting-started.md): install, connect, the first documents.
-- [Modeling](guides/modeling.md): models, fields and their types, validation, embedded
-  documents, unions, polymorphic models, codecs, and documents whose shape changed.
-- [Pydantic models](guides/pydantic.md): `bsonic.PydanticModel`, pydantic models that are bsonic
-  models too: markers, how their types are stored, exact and validated reads, typed paths.
-- [Queries and updates](guides/queries.md): typed paths, conditions, sort keys and update
-  actions, and values from user input.
-- [Reading and writing models](guides/repositories.md): repositories, reads by id, queries and
-  keyset pages, saves of what changed, version checks, updates, upserts, deletes, batches and
-  hooks.
-- [Aggregations of models](guides/aggregation.md): typed pipelines of a model's documents:
-  stages, groups and accumulators, lookups, result models, raw stages and their variables.
-- [Reading and writing documents](guides/reading-and-writing.md): collections of dicts: queries,
-  cursors, updates, aggregation, indexes, and values from user input.
-- [Transactions and sessions](guides/transactions-and-sessions.md): transactions and their
-  retries, causally consistent sessions, snapshot reads.
-- [Change streams](guides/change-streams.md): changes as they happen, resume tokens, raw batches.
-- [Read preference and concerns](guides/read-preference-and-concerns.md): which members serve
-  reads, what data they see, how writes are acknowledged, per database, collection and call.
-- [Errors and retries](guides/errors-and-retries.md): what fails, and what to do about it.
-- [Observability](guides/observability.md): events and logging, OpenTelemetry spans and
-  metrics, usage records per request, middleware.
-- [Performance](guides/performance.md): what reads and writes cost the client, against PyMongo,
-  and how to measure it again.
-- [Testing](guides/testing.md): the in-memory MongoDB, what it covers and refuses, faults,
-  time to live, events and costs in tests.
+| Guide | Covers |
+| --- | --- |
+| [Getting started](guides/getting-started.md) | Install, connect, the first documents and models |
+| [Modeling](guides/modeling.md) | Models, fields and their types, validation, embedded documents, unions, polymorphic models, codecs, indexes and shard keys, documents whose shape changed |
+| [Pydantic models](guides/pydantic.md) | `bsonic.PydanticModel`: markers, how their types are stored, exact and validated reads, typed paths |
+| [Queries and updates](guides/queries.md) | Typed paths, conditions, sort keys, update actions and their guards, values from user input |
+| [Reading and writing models](guides/repositories.md) | Repositories, reads by id, queries and keyset pages, saves of what changed, version checks, updates, upserts, deletes, batches, hooks |
+| [Aggregations of models](guides/aggregation.md) | Typed pipelines: stages, groups and accumulators, lookups, result models, raw stages and their variables |
+| [Reading and writing documents](guides/reading-and-writing.md) | Collections of dicts: queries, cursors, updates, aggregation, indexes, commands |
+| [Transactions and sessions](guides/transactions-and-sessions.md) | Transactions of models and of functions, their retries, causally consistent sessions, snapshot reads |
+| [Change streams](guides/change-streams.md) | Changes as they happen, of collections and of models, resume tokens, images, raw batches |
+| [Read preference and concerns](guides/read-preference-and-concerns.md) | Which members serve reads, what data they see, how writes are acknowledged |
+| [Errors and retries](guides/errors-and-retries.md) | What fails, retries, timeouts, cancellations, writes whose outcome is unknown |
+| [Observability](guides/observability.md) | Events and logging, OpenTelemetry spans and metrics, usage records per request, middleware |
+| [Performance](guides/performance.md) | What reads and writes cost the client, against PyMongo, and how to measure it again |
+| [Testing](guides/testing.md) | The in-memory MongoDB, what it covers and refuses, faults, time to live, events in tests |
 
 ## Reference
 
-- [Configuration](reference/configuration.md): every setting and option.
-- [Errors](reference/errors.md): the exception tree.
-- [Events](reference/events.md): every event kind.
-- [BSON types](reference/bson-types.md): how documents convert between BSON and Python.
+| Page | Contents |
+| --- | --- |
+| [Configuration](reference/configuration.md) | Every option of `Client`, the testing helpers, field and index options (checked against the code) |
+| [Errors](reference/errors.md) | Every exception and when it is raised (checked) |
+| [Events](reference/events.md) | Every event kind with its logger and level (generated) |
+| [BSON types](reference/bson-types.md) | How documents convert between BSON and Python |
+
+## What 0.1.0 does not do
+
+bsonic is alpha: the API may change in 0.x minor versions, and the
+[changelog](../CHANGELOG.md) says what changed. Known limits of this release:
+
+- Batches don't settle an instance's earlier write whose outcome was unknown (they refuse an
+  `update()` that could then apply twice, until `refresh()`), and a cancelled batch, or a
+  cancelled `insert_many()` that the driver split into several commands, is dropped where it is
+  and leaves no trace on its instances ([issue #38](https://github.com/kalaspuff/bsonic/issues/38);
+  [Batches](guides/repositories.md#batches)).
+- A write whose task is cancelled just after its native call finished reports no
+  `operation.cancelled` event
+  ([issue #52](https://github.com/kalaspuff/bsonic/issues/52);
+  [Errors and retries](guides/errors-and-retries.md)).
+- Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
+  Kubernetes (`ENVIRONMENT:k8s`). The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and
+  Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client keys and zstd
+  compression: a connection string that asks for one fails at first use with
+  `ConfigurationError`, which says what to use instead
+  ([configuration](reference/configuration.md)).
+- No client-side field level encryption, queryable encryption or GridFS.
+- The in-memory MongoDB refuses by name what it does not implement: change streams, collations
+  other than the simple one and `let` variables
+  ([issue #44](https://github.com/kalaspuff/bsonic/issues/44) tracks them in pipelines),
+  pipeline-style updates, text, geospatial and wildcard indexes, and many aggregation stages and
+  expression operators ([Testing](guides/testing.md) lists them). It also accepts a few things
+  a server refuses: `system.*` collection names and names that start with `.`, the read concerns
+  `linearizable` and `snapshot` on a standalone topology, and results nested deeper than a server
+  can return ([issue #66](https://github.com/kalaspuff/bsonic/issues/66)).
+- Free-threaded Python (3.14t, 3.15t) is beta: the test suite passes without the GIL, but it has
+  seen less use, and uvloop's event loop crashed once on 3.15t as it closed
+  ([issue #65](https://github.com/kalaspuff/bsonic/issues/65)).
 
 ## Design
 

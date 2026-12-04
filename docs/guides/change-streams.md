@@ -53,9 +53,10 @@ repository, as those a read returns.
 `"required"` read the document as the update left it (the post-image), and
 `full_document_before_change="when_available"` or `"required"` the document before the change
 (the pre-image), which the collection keeps when the model declares
-`change_stream_images=True` and `client.ensure_indexes()` has run. Asking for images of a model
-without it raises `ConfigurationError` before anything is sent. With `"when_available"` a
-missing image is `None`; with `"required"` the server fails the stream.
+`change_stream_images=True` and `client.ensure_indexes(Order)` has run (with no models, it does
+nothing). Asking for images of a model without it raises `ConfigurationError` before anything is
+sent. With `"when_available"` a missing image is `None`; with `"required"` the server fails the
+stream.
 
 **Polymorphic models.** A base model's stream reads each document as its entity's class. A
 subclass's stream reports its own entities' changes and drops the others', telling them apart by
@@ -151,7 +152,7 @@ with `full_document=`:
 pre-image).
 
 Post- and pre-images are kept only for collections that ask for them (for models, declare
-`change_stream_images=True` and run `client.ensure_indexes()`):
+`change_stream_images=True` and run `await client.ensure_indexes(Order)`, naming those models):
 
 ```python
 await database.command({"collMod": "orders", "changeStreamPreAndPostImages": {"enabled": True}})
@@ -181,8 +182,8 @@ async with orders.watch(resume_after=token) as stream:
 - `start_at_operation_time=timestamp`: the changes at that cluster time and after (a
   `bsonic.Timestamp`, such as a change's `clusterTime`).
 
-A token is usable as long as the oplog still holds its change; an older one fails with
-`ChangeStreamHistoryLost` (code 286).
+A token is usable as long as the oplog still holds its change; an older one fails with a
+`CommandError` of code 286 (`.code_name` `"ChangeStreamHistoryLost"`).
 
 **Failovers and network errors** do not reach you: the stream opens again from its last token, as
 MongoDB's drivers do, without losing or repeating a change, and emits a `change_stream.resumed`
@@ -230,6 +231,18 @@ change this.
 A standalone server has no change streams: starting one raises `UnsupportedTopologyError` (a
 `ConfigurationError`, not retryable) with MongoDB's code 40573, refused before anything is sent
 when the client already knows it is connected to a standalone server.
+
+## Testing
+
+The in-memory MongoDB of `bsonic.testing.memory_client()` has no change streams: `watch()` raises
+`UnsupportedFeatureError` ([What it refuses](testing.md#what-it-refuses)). Tests of change streams
+need a replica set, even a single-node one. In a checkout of bsonic, `scripts/mongodb.py` starts
+one for a command, or one to try things on:
+
+```sh
+python scripts/mongodb.py run --topology replset -- uv run pytest tests/integration
+python scripts/mongodb.py serve --topology replset   # prints its URI; Ctrl-C stops it
+```
 
 See the configuration reference for every option ([`Repository.watch`](../reference/configuration.md#repositorywatch),
 [`Collection.watch`](../reference/configuration.md#collectionwatch)), and the

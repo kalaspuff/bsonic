@@ -89,7 +89,18 @@ job = await jobs.find_one_and_update(
 ```
 
 They return `None` when nothing matched; with `upsert=True` and `return_document="after"`, the
-inserted document.
+inserted document. A model repository's `find_one_and_update()` returns the document after the
+update by default ([Writes by filter](repositories.md#writes-by-filter)).
+
+A write whose request was sent and lost its answer (a broken connection after the driver's retry,
+or the client's `timeout`) raises `WriteOutcomeUnknownError`: it may have been applied, and bsonic
+does not send it again
+([Errors and retries](errors-and-retries.md#writes-whose-outcome-is-unknown)). Unlike
+`BulkWriteError`, it does not say which documents of an `insert_many()` were inserted (it has no
+`.inserted`), nor the ids bsonic generated: give documents their `_id` to look them up afterwards.
+A write cancelled after it was sent finishes in the background, except an `insert_many()` that the
+driver split into several commands (over 100,000 documents, or about 48 MB): it is dropped between
+them, and the commands not sent yet are never sent.
 
 ## Aggregating
 
@@ -119,7 +130,7 @@ email = body["email"]              # could be {"$ne": None}, which matches every
 await users.find_one({"email": email})            # unsafe: an operator if email is a dict
 await users.find_one({"email": {"$eq": email}})   # safe: compared as a value, whatever it is
 
-await users.aggregate([{"$set": {"label": {"$literal": label}}}])  # safe in expressions
+await users.aggregate([{"$set": {"label": {"$literal": label}}}]).to_list()  # safe in expressions
 ```
 
 Better still, check that the value has the type you expect before it reaches a query. Keys of

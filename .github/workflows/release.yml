@@ -249,7 +249,7 @@ jobs:
             # Installed by the build step: +gil, because `3.14` alone may find 3.14t.
             case $python in *t) request=$python ;; *) request=$python+gil ;; esac
             uv venv --python "$request" "smoke-$python"
-            uv pip install --python "smoke-$python" --no-index --find-links dist bsonic
+            uv pip install --no-cache --python "smoke-$python" --no-index --find-links dist bsonic
             "smoke-$python/Scripts/python.exe" -I scripts/smoke_test.py "$python"
           done
       - uses: actions/upload-artifact@v7
@@ -271,7 +271,7 @@ jobs:
       - name: Build and smoke-test a wheel from the sdist
         run: |
           uv venv --python 3.12 smoke
-          uv pip install --python smoke dist/*.tar.gz
+          uv pip install --no-cache --python smoke dist/*.tar.gz
           smoke/bin/python -I scripts/smoke_test.py
       - uses: actions/upload-artifact@v7
         with:
@@ -310,7 +310,9 @@ jobs:
             uv python install "$python"
             case $python in *t) request=$python ;; *) request=$python+gil ;; esac
             uv venv --python "$request" "smoke-$python"
-            uv pip install --python "smoke-$python" --no-index --find-links dist bsonic
+            # --no-cache: setup-uv restores uv's cache of an earlier run, whose bsonic wheel of the
+            # same version and name uv would install instead of the one in dist.
+            uv pip install --no-cache --python "smoke-$python" --no-index --find-links dist bsonic
             if [ -x "smoke-$python/bin/python" ]; then py="smoke-$python/bin/python"; else py="smoke-$python/Scripts/python.exe"; fi
             "$py" -I scripts/smoke_test.py "$python"
           done
@@ -345,7 +347,7 @@ jobs:
               uv python install "$python"
               case $python in *t) request=$python ;; *) request=$python+gil ;; esac
               uv venv --python "$request" "/tmp/smoke-$python"
-              uv pip install --python "/tmp/smoke-$python" --no-index --find-links dist bsonic
+              uv pip install --no-cache --python "/tmp/smoke-$python" --no-index --find-links dist bsonic
               "/tmp/smoke-$python/bin/python" -I scripts/smoke_test.py "$python"
             done
           '

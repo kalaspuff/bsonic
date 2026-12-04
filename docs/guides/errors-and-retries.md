@@ -11,8 +11,8 @@ clusters, with retryable writes), once after a network error or a failover. bson
 nothing else: an error you see is the outcome after that one retry.
 
 `.retryable` says whether the same call may succeed when made again later: network errors, server
-selection, time limits, and errors the server labels as retryable. A write that may have been
-applied raises `WriteOutcomeUnknownError` instead, which is not retryable
+selection, time limits, and server errors that are retryable by their code or labels. A write that
+may have been applied raises `WriteOutcomeUnknownError` instead, which is not retryable
 ([below](#writes-whose-outcome-is-unknown)), and an error that says that a write was applied is not
 retryable either, whatever its code and labels say: a `WriteConcernError`
 ([below](#write-concerns)), or the `BulkWriteError` of an `insert_many()` that inserted documents.
@@ -56,21 +56,49 @@ that error as its cause: it says nothing of the first attempt, which may have be
 answer. A standalone server takes no retries, and there the server's error to the one attempt is
 raised as it is.
 
-A model instance remembers such a write of it, and its next write settles it: it reads the
-document first, and does not send again a write that was applied
-([repositories](repositories.md#unknown-outcomes-and-cancelled-writes)).
+A model instance remembers such a write of it, and its next write reads the document first to
+settle it when it can: it does not send again a write that was applied, and sends again one that
+was not. When the read cannot tell, as for an `update()` (an increment, say) of a model without a
+version while its document exists, the next write raises `WriteOutcomeUnknownError` again, asking
+for `refresh()`, which reads the document and forgets the write
+([what each write does](repositories.md#unknown-outcomes-and-cancelled-writes)).
 
 ## Cancelled writes
 
 A call cancelled by `task.cancel()` or `asyncio.timeout()` raises `CancelledError` at once. A write
 that was not sent yet is never sent. A write that may have been sent finishes in the background,
-within the client's `timeout`, rather than being cut off halfway, and an `operation.cancelled`
-event (a warning) reports what it did: `outcome` is `applied`, `refused` (with the `error` and its
-`code`) or `unknown`. A model instance keeps its state from before the call, its `after_*` hooks do
-not run, and it remembers the write as unresolved, as after `WriteOutcomeUnknownError`. An
-`insert_many()` that the driver splits into several commands (over 100,000 documents, or about
-48 MB) and the writes of a batch are dropped where they are instead, so that the commands not sent
-yet are never sent.
+within the client's `timeout` (default `None`: no limit), rather than being cut off halfway, and an
+`operation.cancelled` event (a warning) reports what it did: `outcome` is `applied`, `refused`
+(with the `error` and its `code`) or `unknown`. A model instance keeps its state from before the
+call, its `after_*` hooks do not run, and it remembers the write as unresolved, as after
+`WriteOutcomeUnknownError`. An `insert_many()` that the driver splits into several commands (over
+100,000 documents, or about 48 MB) and the writes of a batch are dropped where they are instead, so
+that the commands not sent yet are never sent.
+
+A known limitation of 0.1.0 ([issue #52](https://github.com/kalaspuff/bsonic/issues/52)): a
+cancellation that arrives after the call finished in the Rust core, but before its task resumed,
+comes too late for the core to see. The caller gets `CancelledError`, and no `operation.cancelled`
+event says what happened (the only event is `operation.failed`), although the write was applied. A
+model instance remembers the write, as after any cancellation. (Reads lose nothing this way: a
+cursor or a change stream keeps the batch for its next read.)
+
+## Batches
+
+A batch ([repositories](repositories.md#batches)) whose request was sent and lost its answer raises
+`BatchWriteError`, which is not `.retryable`, with each write of that request in `.failed` as a
+`WriteOutcomeUnknownError`; its instance remembers it, and the instance's next write of its own
+settles it, as [above](#writes-whose-outcome-is-unknown). A batch that is cancelled is dropped where
+it is, a request it may already have sent included, without an `operation.cancelled` event, and its
+instances do not remember its writes. In 0.1.0, a batch sends its writes without settling an
+instance's earlier write whose outcome is unknown
+([issue #38](https://github.com/kalaspuff/bsonic/issues/38)): a versioned write fails with
+`VersionConflictError`, and a repeated `create()` with `DocumentAlreadyExistsError`, even when the
+earlier write was the instance's own, and a batch refuses to queue an `update()` that no version
+check guards (it could apply twice): `refresh()` the instance first.
+`WriteOutcomeUnknownError` has no `.document`: the id is the instance's, or the `target` of the
+batch's `FailedWrite`. Writes that must apply once need a version (`bsonic.version()`), and an
+instance whose write is unknown or was cancelled should be `refresh()`ed before a batch writes it
+again.
 
 ## Duplicate keys
 
@@ -80,8 +108,8 @@ only name the index (the driver does not keep the server's reply for them). Mess
 
 ## Time limits
 
-* `max_time=` on a query or an aggregation is the server's limit (`OperationTimeoutError`, code
-  50).
+* `timeout()` of a model's query or aggregation, and `max_time=` of a collection's methods, is the
+  server's limit (`maxTimeMS`; `OperationTimeoutError`, code 50).
 * `Client(timeout=...)` limits every operation on the client, waiting for a server and a
   connection included. A write that it cuts short after the write was sent raises
   `WriteOutcomeUnknownError`; one still waiting for a server or a connection raises

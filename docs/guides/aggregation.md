@@ -83,7 +83,10 @@ that does not, before anything is sent:
 - After `lookup(Order, ..., into="orders")`, `Order`'s paths name the documents it added:
   `Order.total > 100` compiles to `{"orders.total": {"$gt": 100}}`. A model looked up twice is
   ambiguous; name its fields with `bsonic.F("orders.total")`.
-- After `unwind(User.tags)`, `User.tags` names one element of the array.
+- After `unwind(User.tags)`, `User.tags` names one element of the array. Its type is still the
+  array's, so compare it with `contains()` (`User.tags.contains("vip")`), and the elements of an
+  array of documents with their paths (`Order.lines.sku == "x"`): `User.tags == "vip"` raises
+  `ValidationError` (`expected list[str], got str`).
 
 `match()` and `sort()` take paths through arrays as queries do: `Order.lines.sku == "x"` matches
 an order with any such line. `group()`, `project()` and `unwind()` put paths in expressions,
@@ -170,8 +173,9 @@ Results are not stored documents: a `bsonic.Model` result is not bound to a repo
 `save()` on it raises `RuntimeError`. Its hooks that run after a load (`after_load`) do run.
 
 A result that does not fit the model raises `DocumentDecodeError`, unless
-`on_decode_error("skip")` (or the result model's own `on_decode_error` option) leaves it out with
-a `document.skipped` event, or a function returns an instance in its place
+`on_decode_error("skip")` (or the `on_decode_error=` class keyword of a `bsonic.Model` result; a
+`bsonic.Document` class does not take it) leaves it out with a `document.skipped` event, or a
+function returns an instance in its place
 ([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
 
 ## Lookups
@@ -255,8 +259,9 @@ A subclass of a polymorphic model aggregates its own entities: its pipeline star
 first (`$geoNear`, `$search`, `$vectorSearch`, ...).
 
 The aggregation of a session's repository (`User.aggregate(session)`,
-`session.model(User).aggregate()`) reads in the session, and in its transaction, where it takes
-no read preference or read concern of its own. It reads no batch ahead: a session runs one
+`session.model(User).aggregate()`) reads in the session, and in its transaction, whose read
+preference and read concern apply: there, an aggregation given `read_preference()` or
+`read_concern()` raises `ValueError` when it is read. It reads no batch ahead: a session runs one
 operation at a time ([Transactions and sessions](transactions-and-sessions.md)).
 
 ## Reading the results
@@ -279,5 +284,8 @@ async with aggregation.batch_size(500).cursor() as cursor:   # closes the server
 ## In tests
 
 The in-memory MongoDB ([Testing](testing.md)) runs every stage and accumulator the builder
-emits. It refuses `let()` variables and collations other than the simple one, by name: tests of
-those run against a server.
+emits. It refuses by name (`UnsupportedFeatureError`) `let()` variables, collations other than the
+simple one, and the raw stages it does not implement, some that this page suggests among them:
+`$facet`, `$bucket`, `$sortByCount`, `$sample`, `$geoNear`, `$unionWith`, `$graphLookup`,
+`$setWindowFields`, `$densify`, `$out`, `$merge`, and `$lookup` with a pipeline
+([What it refuses](testing.md#what-it-refuses)). Tests of those run against a server.
