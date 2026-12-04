@@ -605,13 +605,23 @@ async def _read_updated(session: Session, planned: Sequence[_Planned]) -> dict[i
                 documents[indices[0]] = data
             continue
         ids = [repository._id_filter(write.id_value)["_id"]["$eq"] for write in writes]
-        keys = _core.decode(_core.encode({"ids": ids}))["ids"]  # as a read returns them
+        # The ids as a read returns them, by value (a scan only for those that do not hash: documents).
+        by_id: dict[Any, list[int]] = {}
+        unhashable: list[tuple[Any, int]] = []
+        for index, key in zip(indices, _core.decode(_core.encode({"ids": ids}))["ids"], strict=True):
+            try:
+                by_id.setdefault(key, []).append(index)
+            except TypeError:
+                unhashable.append((key, index))
         async for batch in repository.collection.find_raw_batches({"_id": {"$in": ids}}):
             for data in batch.documents():
                 stored = _core.decode(data).get("_id")
-                for index, key in zip(indices, keys, strict=True):
-                    if key == stored:
-                        documents[index] = data
+                try:
+                    found = by_id.get(stored, ())
+                except TypeError:
+                    found = [index for key, index in unhashable if key == stored]
+                for index in found:
+                    documents[index] = data
     return documents
 
 

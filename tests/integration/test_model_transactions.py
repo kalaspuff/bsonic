@@ -70,7 +70,17 @@ class Wallet(bsonic.PydanticModel, collection="wallets"):
     version: Annotated[str | None, bsonic.Version()] = None
 
 
-MODELS = (Account, Transfer, Log, Wallet)
+class Slot(bsonic.Document):
+    day: Attr[int]
+    hour: Attr[int]
+
+
+class Booking(bsonic.Model, collection="bookings"):
+    id: Attr[Slot] = bsonic.id_field()  # a document: an id that does not hash
+    seats: Attr[int] = field(default=0)
+
+
+MODELS = (Account, Transfer, Log, Wallet, Booking)
 
 
 @pytest.fixture
@@ -230,6 +240,22 @@ async def test_versions_ids_and_unique_indexes_cancel_the_transaction(ready: bso
         await ready.transaction().update(bsonic.ObjectId(), Account.balance.increment(1), model=Account).commit()
     assert isinstance(caught.value.errors[0], bsonic.DocumentNotFoundError)
     assert (await accounts.get_or_raise(account.id)).balance == 11
+
+
+async def test_every_updated_instance_takes_its_document(ready: bsonic.Client) -> None:
+    accounts = ready.model(Account)
+    many = [await accounts.create(Account(owner=f"owner {number}")) for number in range(40)]
+    bookings = ready.model(Booking)
+    slots = [await bookings.create(Booking(id=Slot(day=1, hour=hour))) for hour in range(3)]
+    async with ready.transaction() as tx:
+        for number, account in enumerate(many):
+            tx.update(account, Account.balance.increment(number))
+        for hour, booking in enumerate(slots):
+            tx.update(booking, Booking.seats.increment(hour + 1))
+    assert [account.balance for account in many] == list(range(40))
+    assert [booking.seats for booking in slots] == [1, 2, 3]
+    stored = {account.id: account.version for account in await accounts.find().all()}
+    assert all(account.version == stored[account.id] for account in many)
 
 
 async def test_a_delete_of_a_document_gone_is_no_error(ready: bsonic.Client) -> None:
