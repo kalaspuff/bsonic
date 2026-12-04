@@ -129,7 +129,7 @@ class UpdateDescription:
     def get[T, D](self, path: _Value[T], default: D, /) -> T | D: ...
     @overload
     def get(self, path: str, default: Any = None, /) -> Any: ...
-    def get(self, path: Path[Any] | str, default: Any = None, /) -> Any:
+    def get(self, path: _Value[Any] | str, default: Any = None, /) -> Any:
         """The value the update set at exactly ``path``, else ``default``.
 
         A value set inside the path (``address.city`` when asked for ``address``) is not the
@@ -138,7 +138,7 @@ class UpdateDescription:
         return self.updated.get(_stored(path), default)
 
 
-def _stored(path: Path[Any] | str) -> str:
+def _stored(path: _Value[Any] | str) -> str:
     if isinstance(path, Path):
         return str(path)
     if isinstance(path, str):
