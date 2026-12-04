@@ -171,7 +171,8 @@ class Account(bsonic.Model, collection="accounts"):
 `description` and `repr`. It adds `stored_name` (dynamoxy's `attribute_name`), `read_names` (the
 stored names a field had before a rename,
 [section 3.8](#38-undeclared-keys-and-changing-shapes)), `index=True` (a single-field index),
-`secret=True` (kept out of `repr`, of paths chosen by API clients and of page cursors,
+`secret=True` (kept out of `repr`, also of conditions, updates and queries, of paths chosen by
+API clients and of page cursors, with the embedded documents that hold such a field,
 [section 4.2](#42-values-stay-values)) and `lazy=True`
 ([section 5.5](#55-partial-and-lazy-loading)). As in dynamoxy, defaults go in
 `field(default=...)`: a bare `= 0` works at runtime, but type checkers reject it.
@@ -862,8 +863,9 @@ A value from user input is never read by MongoDB as an operator, a field path or
    allowlist, which `allow=` makes required:
    `.sort(bsonic.path(User, params.sort, allow=(User.name, User.created_at)))` returns the allowed
    path of that name or raises `ValueError`. Fields declared `secret=True` (a password hash, a
-   token) cannot be allowed, and `page()` refuses to sort by them: a page cursor carries the sort
-   values of its last document, and even the order of pages would reveal them.
+   token) cannot be allowed, nor embedded documents that hold one, and `page()` refuses to sort
+   by them: a page cursor carries the sort values of its last document, and even the order of
+   pages would reveal them.
 7. **bsonic never emits `$where`, `$function` or `$accumulator`.** MongoDB runs those as
    server-side JavaScript ([server-side JavaScript][server-js]).
 8. **Cursors of pages are decoded into typed values**, never into a filter

@@ -25,7 +25,11 @@ from bsonic.expressions import (
     Condition,
     Path,
     SortKey,
-    _field_at,
+    _compile,
+    _Context,
+    _plain,
+    _secret_inside,
+    _secret_on,
     _type_at,
     _unwrap,
     and_,
@@ -107,6 +111,7 @@ class Query[M: _Persistence]:
         "_batch_size",
         "_comment",
         "_conditions",
+        "_given",
         "_hint",
         "_limit",
         "_max_time",
@@ -121,6 +126,8 @@ class Query[M: _Persistence]:
     def __init__(self, repository: Repository[M]) -> None:
         self._repository = repository
         self._conditions: tuple[dict[str, Any], ...] = ()
+        #: The conditions as given, for the repr.
+        self._given: tuple[Condition, ...] = ()
         self._sort: tuple[SortKey, ...] = ()
         self._limit: int | None = None
         self._skip: int | None = None
@@ -141,12 +148,14 @@ class Query[M: _Persistence]:
 
     @override
     def __repr__(self) -> str:
-        model = self._repository.model_class.__name__
+        model = self._repository.model_class
         try:
-            shown = repr(self._filter())
+            # Compiled again from the conditions, with the values of secret fields hidden.
+            context = _Context(model, lenient=True)
+            shown = repr(_plain(self._filter([_compile(condition, context) for condition in self._given])))
         except Exception as error:  # noqa: BLE001 - a repr never raises
             shown = f"<{error}>"
-        return f"<bsonic.Query {model} {shown}>"
+        return f"<bsonic.Query {model.__name__} {shown}>"
 
     # ---- building ---------------------------------------------------------------------------
 
@@ -158,8 +167,9 @@ class Query[M: _Persistence]:
         """
         if not conditions:
             return self
-        compiled = compile_filter(and_(*conditions), self._repository.model_class)
-        return self._replace(_conditions=(*self._conditions, compiled))
+        condition = and_(*conditions)
+        compiled = compile_filter(condition, self._repository.model_class)
+        return self._replace(_conditions=(*self._conditions, compiled), _given=(*self._given, condition))
 
     def sort(self, *keys: SortKey | Path[Any]) -> Self:
         """The query in this order (``User.name``, ``User.age.desc()``), replacing any order given before.
@@ -257,8 +267,8 @@ class Query[M: _Persistence]:
 
     # ---- what is sent -------------------------------------------------------------------------
 
-    def _filter(self) -> dict[str, Any]:
-        parts = list(self._conditions)
+    def _filter(self, conditions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        parts = list(self._conditions) if conditions is None else conditions
         if self._after is not None:
             fingerprint, values = self._after
             keys = self._keyset()
@@ -560,10 +570,14 @@ def _check_page_path(path: Path[Any], model: str) -> None:
             "untyped path has no order a cursor can continue"
         )
     stored = path._stored
-    for depth in range(1, len(stored) + 1):
-        field = _field_at(path, stored[:depth])
-        if field is not None and field.info.secret:
-            raise TypeError(f"page() cannot sort on {path!r}, a secret field: its cursors would show its values")
+    if _secret_on(path) is not None:
+        raise TypeError(f"page() cannot sort on {path!r}, a secret field: its cursors would show its values")
+    inside = _secret_inside(_type_at(path, stored))
+    if inside is not None:
+        raise TypeError(
+            f"page() cannot sort on {path!r}: its documents hold {inside}, a secret field, whose values its cursors "
+            "would show; sort on another field of the documents"
+        )
     spec = _unwrap(_type_at(path, stored))
     if spec is None or spec.form == "any" or spec.form in _ARRAYS:
         raise TypeError(

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pickle
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel, Field
@@ -179,6 +179,53 @@ async def test_an_update_description_is_typed_by_the_fields_paths(client: bsonic
     assert change.new is None  # no full_document=
     with pytest.raises(TypeError, match="expected a path"):
         update.touches(3)  # type: ignore[arg-type]
+
+
+class Login(bsonic.Document):
+    name: Attr[str] = field(default="")
+    password: Attr[str] = field(default="", secret=True)
+
+
+class Card(bsonic.Document):
+    kind: Attr[Literal["card"]] = field(default="card")
+
+
+class Voucher(bsonic.Document):
+    kind: Attr[Literal["voucher"]] = field(default="voucher")
+    code: Attr[str] = field(default="", secret=True)
+
+
+class Account(bsonic.Model, collection="accounts"):
+    token: Attr[str] = field(default="", secret=True)
+    login: Attr[Login | None] = field(default=None)
+    payment: Attr[Card | Voucher | None] = field(default=None, discriminator="kind")
+    name: Attr[str] = field(default="")
+
+
+async def test_an_update_description_hides_the_values_of_secret_fields(client: bsonic.Client) -> None:
+    description = {
+        "updatedFields": {
+            "token": "S3NTINEL",
+            "login.password": "S3NTINEL",
+            "login": {"name": "ada", "password": "S3NTINEL"},
+            "payment": {"kind": "voucher", "code": "S3NTINEL"},
+            "payment.code": "S3NTINEL",
+            "name": "Ada",
+        },
+    }
+    stream, _ = scripted(
+        client.model(Account).watch(), ([event(1, "update", coll="accounts", updateDescription=description)], None)
+    )
+    change = await anext(stream)
+    update = change.update
+    assert update is not None
+    assert update.updated["token"] == "S3NTINEL"  # the values themselves are there
+    for shown in (repr(update), repr(change)):
+        assert "S3NTINEL" not in shown, shown
+    assert repr(update) == (
+        "UpdateDescription(updated={'token': <secret>, 'login.password': <secret>, 'login': <secret>, "
+        "'payment': <secret>, 'payment.code': <secret>, 'name': 'Ada'}, removed=(), truncated={})"
+    )
 
 
 async def test_a_change_that_does_not_fit_raises_and_the_stream_goes_on(client: bsonic.Client) -> None:
