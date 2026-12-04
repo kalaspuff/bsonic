@@ -377,8 +377,23 @@ def pinned_tools_agree() -> Iterator[str]:
 
 
 @check
+def usage_guide_ships() -> Iterator[str]:
+    """The usage guide is in the package (`bsonic guide`), and llms.txt and the README lead to it."""
+    guide = ROOT / "python" / "bsonic" / "AGENT_GUIDE.md"
+    if not guide.is_file() or len(guide.read_text(encoding="utf-8")) < 2000:
+        yield "python/bsonic/AGENT_GUIDE.md is missing or looks empty; `bsonic guide` prints it"
+    for path, target in (("llms.txt", "python/bsonic/AGENT_GUIDE.md"), ("llms.txt", "skills/bsonic/SKILL.md")):
+        if target not in read(path):
+            yield f"{path} must link {target}"
+    if "AGENT_GUIDE.md" not in read("README.md") or "bsonic guide" not in read("README.md"):
+        yield "README.md must point agents at the usage guide (`bsonic guide`, AGENT_GUIDE.md)"
+
+
+@check
 def skills_have_frontmatter() -> Iterator[str]:
-    for path in sorted((ROOT / ".claude" / "skills").glob("*/SKILL.md")):
+    """The skills of this repository (.claude/skills) and the one for applications (skills/)."""
+    paths = [*(ROOT / ".claude" / "skills").glob("*/SKILL.md"), *(ROOT / "skills").glob("*/SKILL.md")]
+    for path in sorted(paths):
         text = path.read_text(encoding="utf-8")
         match = re.match(r"---\nname: ([a-z0-9-]+)\ndescription: (.+?)\n---\n", text, re.DOTALL)
         relative = path.relative_to(ROOT)

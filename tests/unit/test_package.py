@@ -28,6 +28,20 @@ def test_the_version_command_prints_the_version(capsys) -> None:
     assert capsys.readouterr().out.startswith(f"bsonic {bsonic.__version__} (Python ")
 
 
+def test_the_guide_command_prints_the_usage_guide_of_the_package(capsys) -> None:
+    assert main(["guide"]) == 0
+    guide = capsys.readouterr().out
+    assert guide == (Path(bsonic.__file__).parent / "AGENT_GUIDE.md").read_text(encoding="utf-8")
+    assert guide.startswith("# bsonic usage guide")
+
+
+def test_the_events_command_lists_every_event_kind(capsys) -> None:
+    assert main(["events"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert sorted(line.split()[0] for line in lines) == sorted(kind.value for kind in bsonic.EventKind)
+    assert any(line.split()[:2] == ["operation.slow", "warning"] for line in lines)
+
+
 def test_the_module_runs_as_a_command() -> None:
     completed = subprocess.run(
         [sys.executable, "-m", "bsonic", "version"], capture_output=True, text=True, timeout=60, check=False
