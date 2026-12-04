@@ -247,7 +247,7 @@ def size(path: Path) -> str:
     return f"{path.stat().st_size / 1_000_000:.1f} MB"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("directory", type=Path, help="where the wheels and the sdist are")
     parser.add_argument("--version", default=None, help="the version (default: Cargo.toml's)")
@@ -258,7 +258,7 @@ def main() -> int:
     parser.add_argument("--best-effort", action="append", default=[], help="a platform whose wheels may be missing")
     parser.add_argument("--no-sdist", action="store_true", help="check wheels only")
     parser.add_argument("--summary", type=Path, default=None, help="append a Markdown table of what was checked")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     version = args.version or cargo_version()
     files = package_files()
     problems = [*readme_problems()]

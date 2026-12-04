@@ -1,0 +1,4 @@
+# Text files are checked out with LF line endings on Windows too, so that the wheels built there
+# hold the same files as the others (scripts/check_dist.py compares the description with
+# README.md and the license with LICENSE).
+* text=auto eol=lf

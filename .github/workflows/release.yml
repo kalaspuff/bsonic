@@ -369,8 +369,16 @@ jobs:
           path: dist
           merge-multiple: true
       - uses: astral-sh/setup-uv@v10.4.0
+      # The platforms of the wheel jobs above: a wheel for another one, or none for one of these
+      # (but Windows arm64), fails the release.
       - name: Every wheel and the sdist
-        run: python3 scripts/check_dist.py dist --pythons "$PYTHONS" --best-effort win_arm64 --summary "$GITHUB_STEP_SUMMARY"
+        run: >-
+          python3 scripts/check_dist.py dist --pythons "$PYTHONS"
+          --platform manylinux2014_x86_64 --platform manylinux2014_aarch64
+          --platform musllinux_1_2_x86_64 --platform musllinux_1_2_aarch64
+          --platform macosx_11_0_arm64 --platform macosx_11_0_x86_64
+          --platform win_amd64 --platform win_arm64 --best-effort win_arm64
+          --summary "$GITHUB_STEP_SUMMARY"
       - name: The description renders on PyPI
         run: uvx --from "twine==$TWINE_VERSION" twine check --strict dist/*
 

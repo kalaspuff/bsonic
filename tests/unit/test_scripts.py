@@ -387,3 +387,112 @@ def test_check_dist_refuses_what_an_sdist_must_not_hold(tmp_path: Path, change: 
         _sdist(tmp_path, **change), check_dist.cargo_version(), check_dist.package_files()
     )
     assert any(problem in found for found in problems), problems
+
+
+def _native(platform: str, abi: str) -> str:
+    """The native module's name in a wheel for the platform and the interpreter (``cp313t``)."""
+    if platform.startswith("win"):
+        return f"bsonic/_core.cp{abi[2:]}-{platform}.pyd"
+    if platform.startswith("macosx"):
+        return f"bsonic/_core.cpython-{abi[2:]}-darwin.so"
+    return f"bsonic/_core.cpython-{abi[2:]}-x86_64-linux-gnu.so"
+
+
+RELEASE_PLATFORMS = ("manylinux_2_17_x86_64.manylinux2014_x86_64", "macosx_11_0_arm64", "win_amd64", "win_arm64")
+NAMED = ["--platform", "manylinux2014_x86_64", "--platform", "macosx_11_0_arm64", "--platform", "win_amd64"]
+
+
+def _release(
+    directory: Path, platforms: tuple[str, ...] = RELEASE_PLATFORMS, abis: tuple[str, ...] = ("cp312", "cp313t")
+) -> Path:
+    """The wheels of a release (each platform, each interpreter) and its sdist, in ``directory``."""
+    directory.mkdir()
+    for platform in platforms:
+        for abi in abis:
+            _wheel(directory, platform=platform, abi=abi, native=_native(platform, abi))
+    _sdist(directory)
+    return directory
+
+
+def _check_release(directory: Path, *arguments: str, capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
+    status = load("check_dist").main([str(directory), "--pythons", "3.12 3.13t", *arguments])
+    return status, capsys.readouterr().out
+
+
+def test_check_dist_passes_a_release_with_a_wheel_for_each_named_platform_and_interpreter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A platform is named by any of its wheels' tags (manylinux2014_x86_64).
+    status, output = _check_release(
+        _release(tmp_path / "dist"), *NAMED, "--platform", "win_arm64", "--best-effort", "win_arm64", capsys=capsys
+    )
+    assert status == 0, output
+    assert "8 wheels" in output
+
+
+def test_best_effort_spares_a_named_platform_without_wheels(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # The release's Windows arm64 wheels may be missing: it names the platform as best effort.
+    directory = _release(tmp_path / "dist", RELEASE_PLATFORMS[:3])
+    named = [*NAMED, "--platform", "win_arm64"]
+    status, output = _check_release(directory, *named, "--best-effort", "win_arm64", capsys=capsys)
+    assert status == 0, output
+    status, output = _check_release(directory, *named, capsys=capsys)
+    assert status == 1
+    assert "✗ no wheels for win_arm64" in output, output
+
+
+@pytest.mark.parametrize(
+    ("platforms", "abis", "arguments", "problem"),
+    [
+        # A wheel for a platform the release does not name.
+        (RELEASE_PLATFORMS, ("cp312", "cp313t"), NAMED, "win_arm64: wheels for a platform --platform does not name"),
+        # A named platform without wheels.
+        (RELEASE_PLATFORMS[:2], ("cp312", "cp313t"), NAMED, "no wheels for win_amd64"),
+        # A platform without a wheel for one of the interpreters.
+        (
+            RELEASE_PLATFORMS[:1],
+            ("cp312",),
+            ["--platform", "manylinux2014_x86_64"],
+            "manylinux_2_17_x86_64.manylinux2014_x86_64: no wheel for Python 3.13t",
+        ),
+        # Best effort spares a platform without all of its wheels, but no other.
+        (
+            RELEASE_PLATFORMS[:2],
+            ("cp312",),
+            [
+                "--platform",
+                "manylinux2014_x86_64",
+                "--platform",
+                "macosx_11_0_arm64",
+                "--best-effort",
+                "macosx_11_0_arm64",
+            ],
+            "manylinux_2_17_x86_64.manylinux2014_x86_64: no wheel for Python 3.13t",
+        ),
+    ],
+)
+def test_check_dist_refuses_a_release_without_the_wheels_it_names(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    platforms: tuple[str, ...],
+    abis: tuple[str, ...],
+    arguments: list[str],
+    problem: str,
+) -> None:
+    status, output = _check_release(_release(tmp_path / "dist", platforms, abis), *arguments, capsys=capsys)
+    assert status == 1
+    assert f"✗ {problem}" in output, output
+
+
+def test_best_effort_spares_a_platform_named_by_its_second_tag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _release(tmp_path / "dist", RELEASE_PLATFORMS[:1])  # x86_64: both interpreters
+    aarch64 = "manylinux_2_17_aarch64.manylinux2014_aarch64"
+    _wheel(directory, platform=aarch64, abi="cp312", native=_native(aarch64, "cp312"))  # no 3.13t
+    arguments = ["--platform", "manylinux2014_x86_64", "--platform", "manylinux2014_aarch64"]
+    status, output = _check_release(directory, *arguments, "--best-effort", "manylinux2014_aarch64", capsys=capsys)
+    assert status == 0, output
+    status, output = _check_release(directory, *arguments, capsys=capsys)
+    assert status == 1
+    assert f"✗ {aarch64}: no wheel for Python 3.13t" in output
