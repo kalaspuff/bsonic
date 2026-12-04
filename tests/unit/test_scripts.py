@@ -224,3 +224,275 @@ def test_the_telemetry_benchmark_refuses_unknown_modes() -> None:
     )
     assert result.returncode == 2
     assert "unknown modes fast; modes: plain, off, collect, middleware, tracing, metrics, sdk" in result.stderr
+
+
+ROOT = SCRIPTS.parent
+
+
+def _metadata(version: str, *, requires: tuple[str, ...] = ()) -> str:
+    """Core metadata as maturin writes it from pyproject.toml, with README.md as the description."""
+    import tomllib
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    lines = [
+        "Metadata-Version: 2.4",
+        f"Name: {project['name']}",
+        f"Version: {version}",
+        *(f"Classifier: {classifier}" for classifier in project["classifiers"]),
+        *(
+            f"Requires-Dist: {requirement} ; extra == '{extra}'"
+            for extra, requirements in project["optional-dependencies"].items()
+            for requirement in requirements
+        ),
+        *(f"Requires-Dist: {requirement}" for requirement in requires),
+        *(f"Provides-Extra: {extra}" for extra in project["optional-dependencies"]),
+        *(f"License-File: {name}" for name in project["license-files"]),
+        f"Summary: {project['description']}",
+        f"License-Expression: {project['license']}",
+        f"Requires-Python: {project['requires-python']}",
+        "Description-Content-Type: text/markdown; charset=UTF-8; variant=GFM",
+        *(f"Project-URL: {name}, {url}" for name, url in project["urls"].items()),
+    ]
+    return "\n".join(lines) + "\n\n" + (ROOT / "README.md").read_text(encoding="utf-8")
+
+
+def _wheel(
+    directory: Path,
+    *,
+    platform: str = "manylinux_2_17_x86_64.manylinux2014_x86_64",
+    abi: str = "cp312",
+    native: str | None = None,
+    drop: tuple[str, ...] = (),
+    add: dict[str, bytes] | None = None,
+    requires: tuple[str, ...] = (),
+    record: bool = True,
+) -> Path:
+    """A wheel as the release builds it (a fake native module), with what a test changes."""
+    import base64
+    import hashlib
+    import zipfile
+
+    check_dist = load("check_dist")
+    version = check_dist.cargo_version()
+    python = abi.rstrip("t")
+    package = ROOT / "python" / "bsonic"
+    files = {f"bsonic/{name}": (package / name).read_bytes() for name in check_dist.package_files() if name not in drop}
+    files[native or f"bsonic/_core.cpython-{abi[2:]}-x86_64-linux-gnu.so"] = b"\x7fELF"
+    info = f"bsonic-{version}.dist-info"
+    files[f"{info}/METADATA"] = _metadata(version, requires=requires).encode()
+    tag = f"{python}-{abi}-{platform.split('.')[0]}"
+    files[f"{info}/WHEEL"] = f"Wheel-Version: 1.0\nGenerator: maturin\nRoot-Is-Purelib: false\nTag: {tag}\n".encode()
+    files[f"{info}/entry_points.txt"] = b"[console_scripts]\nbsonic=bsonic.__main__:main\n"
+    files[f"{info}/licenses/LICENSE"] = (ROOT / "LICENSE").read_bytes()
+    files.update(add or {})
+    rows = []
+    for name, content in files.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode()
+        rows.append(f"{name},sha256={digest if record else 'x'},{len(content)}\n")
+    files[f"{info}/RECORD"] = ("".join(rows) + f"{info}/RECORD,,\n").encode()
+    path = directory / f"bsonic-{version}-{python}-{abi}-{platform}.whl"
+    with zipfile.ZipFile(path, "w") as wheel:
+        for name, content in files.items():
+            wheel.writestr(name, content)
+    return path
+
+
+def _sdist(directory: Path, *, drop: tuple[str, ...] = (), add: dict[str, bytes] | None = None) -> Path:
+    import io
+    import tarfile
+
+    check_dist = load("check_dist")
+    version = check_dist.cargo_version()
+    files = {name: (ROOT / name).read_bytes() for name in ("pyproject.toml", "Cargo.toml", "LICENSE", "README.md")}
+    files["Cargo.lock"] = b""
+    files["PKG-INFO"] = _metadata(version).encode()
+    for crate in ("bsonic-core", "bsonic-py"):
+        files[f"crates/{crate}/Cargo.toml"] = b"[package]\n"
+        files[f"crates/{crate}/src/lib.rs"] = b"//! The crate.\n"
+    package = ROOT / "python" / "bsonic"
+    files |= {f"python/bsonic/{name}": (package / name).read_bytes() for name in check_dist.package_files()}
+    files = {name: content for name, content in files.items() if name not in drop} | (add or {})
+    path = directory / f"bsonic-{version}.tar.gz"
+    with tarfile.open(path, "w:gz") as sdist:
+        for name, content in files.items():
+            member = tarfile.TarInfo(f"bsonic-{version}/{name}")
+            member.size = len(content)
+            sdist.addfile(member, io.BytesIO(content))
+    return path
+
+
+def _check_wheel(path: Path) -> list[str]:
+    check_dist = load("check_dist")
+    problems, _, _ = check_dist.check_wheel(path, check_dist.cargo_version(), check_dist.package_files())
+    return problems
+
+
+def test_check_dist_passes_the_distributions_the_release_builds(tmp_path: Path) -> None:
+    check_dist = load("check_dist")
+    version, files = check_dist.cargo_version(), check_dist.package_files()
+    assert {"py.typed", "_core.pyi", "__init__.py"} <= files
+    for platform, abi, native in (
+        ("manylinux_2_17_x86_64.manylinux2014_x86_64", "cp312", None),
+        ("musllinux_1_2_aarch64", "cp315t", "bsonic/_core.cpython-315t-aarch64-linux-musl.so"),
+        ("macosx_11_0_arm64", "cp314", "bsonic/_core.cpython-314-darwin.so"),
+        ("win_amd64", "cp313", "bsonic/_core.cp313-win_amd64.pyd"),
+    ):
+        wheel = _wheel(tmp_path, platform=platform, abi=abi, native=native)
+        assert check_dist.check_wheel(wheel, version, files) == ([], platform, f"3.{abi[3:5]}{abi[5:]}")
+    assert check_dist.check_sdist(_sdist(tmp_path), version, files) == []
+    assert list(check_dist.readme_problems()) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        ({"drop": ("py.typed",)}, "lacks bsonic/py.typed"),
+        ({"drop": ("_core.pyi",)}, "lacks bsonic/_core.pyi"),
+        (
+            {"add": {"bsonic/__pycache__/client.cpython-312.pyc": b""}},
+            "holds bsonic/__pycache__/client.cpython-312.pyc",
+        ),
+        ({"add": {"tests/conftest.py": b""}}, "holds tests/conftest.py outside the package"),
+        ({"platform": "linux_x86_64"}, "PyPI refuses the platform tag linux_x86_64"),
+        ({"native": "bsonic/_core.abi3.so"}, "is not built for 3.12"),
+        ({"abi": "cp312t"}, "the native module"),
+        ({"requires": ("pymongo",)}, "requires 'pymongo': bsonic has no required dependencies"),
+        ({"record": False}, "differs from RECORD's"),
+    ],
+)
+def test_check_dist_refuses_what_a_wheel_must_not_hold(tmp_path: Path, change: dict, problem: str) -> None:
+    if change.get("abi") == "cp312t":  # a free-threaded wheel with the GIL build's module
+        change = {**change, "native": "bsonic/_core.cpython-312-x86_64-linux-gnu.so"}
+    problems = _check_wheel(_wheel(tmp_path, **change))
+    assert any(problem in found for found in problems), problems
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        ({"add": {"tests/unit/test_models.py": b""}}, "holds tests/unit/test_models.py, which building bsonic"),
+        ({"add": {"crates/bsonic-core/tests/driver.rs": b""}}, "holds crates/bsonic-core/tests/driver.rs"),
+        (
+            {"add": {"python/bsonic/_core.cpython-315-x86_64-linux-gnu.so": b""}},
+            "holds python/bsonic/_core.cpython-315",
+        ),
+        ({"add": {"target/release/libx.rlib": b""}}, "holds target/release/libx.rlib"),
+        ({"drop": ("python/bsonic/py.typed",)}, "lacks python/bsonic/py.typed"),
+        ({"drop": ("Cargo.lock",)}, "lacks Cargo.lock"),
+    ],
+)
+def test_check_dist_refuses_what_an_sdist_must_not_hold(tmp_path: Path, change: dict, problem: str) -> None:
+    check_dist = load("check_dist")
+    problems = check_dist.check_sdist(
+        _sdist(tmp_path, **change), check_dist.cargo_version(), check_dist.package_files()
+    )
+    assert any(problem in found for found in problems), problems
+
+
+def _native(platform: str, abi: str) -> str:
+    """The native module's name in a wheel for the platform and the interpreter (``cp313t``)."""
+    if platform.startswith("win"):
+        return f"bsonic/_core.cp{abi[2:]}-{platform}.pyd"
+    if platform.startswith("macosx"):
+        return f"bsonic/_core.cpython-{abi[2:]}-darwin.so"
+    return f"bsonic/_core.cpython-{abi[2:]}-x86_64-linux-gnu.so"
+
+
+RELEASE_PLATFORMS = ("manylinux_2_17_x86_64.manylinux2014_x86_64", "macosx_11_0_arm64", "win_amd64", "win_arm64")
+NAMED = ["--platform", "manylinux2014_x86_64", "--platform", "macosx_11_0_arm64", "--platform", "win_amd64"]
+
+
+def _release(
+    directory: Path, platforms: tuple[str, ...] = RELEASE_PLATFORMS, abis: tuple[str, ...] = ("cp312", "cp313t")
+) -> Path:
+    """The wheels of a release (each platform, each interpreter) and its sdist, in ``directory``."""
+    directory.mkdir()
+    for platform in platforms:
+        for abi in abis:
+            _wheel(directory, platform=platform, abi=abi, native=_native(platform, abi))
+    _sdist(directory)
+    return directory
+
+
+def _check_release(directory: Path, *arguments: str, capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
+    status = load("check_dist").main([str(directory), "--pythons", "3.12 3.13t", *arguments])
+    return status, capsys.readouterr().out
+
+
+def test_check_dist_passes_a_release_with_a_wheel_for_each_named_platform_and_interpreter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A platform is named by any of its wheels' tags (manylinux2014_x86_64).
+    status, output = _check_release(
+        _release(tmp_path / "dist"), *NAMED, "--platform", "win_arm64", "--best-effort", "win_arm64", capsys=capsys
+    )
+    assert status == 0, output
+    assert "8 wheels" in output
+
+
+def test_best_effort_spares_a_named_platform_without_wheels(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # The release's Windows arm64 wheels may be missing: it names the platform as best effort.
+    directory = _release(tmp_path / "dist", RELEASE_PLATFORMS[:3])
+    named = [*NAMED, "--platform", "win_arm64"]
+    status, output = _check_release(directory, *named, "--best-effort", "win_arm64", capsys=capsys)
+    assert status == 0, output
+    status, output = _check_release(directory, *named, capsys=capsys)
+    assert status == 1
+    assert "✗ no wheels for win_arm64" in output, output
+
+
+@pytest.mark.parametrize(
+    ("platforms", "abis", "arguments", "problem"),
+    [
+        # A wheel for a platform the release does not name.
+        (RELEASE_PLATFORMS, ("cp312", "cp313t"), NAMED, "win_arm64: wheels for a platform --platform does not name"),
+        # A named platform without wheels.
+        (RELEASE_PLATFORMS[:2], ("cp312", "cp313t"), NAMED, "no wheels for win_amd64"),
+        # A platform without a wheel for one of the interpreters.
+        (
+            RELEASE_PLATFORMS[:1],
+            ("cp312",),
+            ["--platform", "manylinux2014_x86_64"],
+            "manylinux_2_17_x86_64.manylinux2014_x86_64: no wheel for Python 3.13t",
+        ),
+        # Best effort spares a platform without all of its wheels, but no other.
+        (
+            RELEASE_PLATFORMS[:2],
+            ("cp312",),
+            [
+                "--platform",
+                "manylinux2014_x86_64",
+                "--platform",
+                "macosx_11_0_arm64",
+                "--best-effort",
+                "macosx_11_0_arm64",
+            ],
+            "manylinux_2_17_x86_64.manylinux2014_x86_64: no wheel for Python 3.13t",
+        ),
+    ],
+)
+def test_check_dist_refuses_a_release_without_the_wheels_it_names(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    platforms: tuple[str, ...],
+    abis: tuple[str, ...],
+    arguments: list[str],
+    problem: str,
+) -> None:
+    status, output = _check_release(_release(tmp_path / "dist", platforms, abis), *arguments, capsys=capsys)
+    assert status == 1
+    assert f"✗ {problem}" in output, output
+
+
+def test_best_effort_spares_a_platform_named_by_its_second_tag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _release(tmp_path / "dist", RELEASE_PLATFORMS[:1])  # x86_64: both interpreters
+    aarch64 = "manylinux_2_17_aarch64.manylinux2014_aarch64"
+    _wheel(directory, platform=aarch64, abi="cp312", native=_native(aarch64, "cp312"))  # no 3.13t
+    arguments = ["--platform", "manylinux2014_x86_64", "--platform", "manylinux2014_aarch64"]
+    status, output = _check_release(directory, *arguments, "--best-effort", "manylinux2014_aarch64", capsys=capsys)
+    assert status == 0, output
+    status, output = _check_release(directory, *arguments, capsys=capsys)
+    assert status == 1
+    assert f"✗ {aarch64}: no wheel for Python 3.13t" in output

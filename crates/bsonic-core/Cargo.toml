@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 readme = "../../README.md"
+# Not in the sdist: neither builds bsonic, and both need the repository (a server, its tests).
+exclude = ["tests/", "benches/"]
 keywords = ["mongodb", "bson", "orm", "database"]
 categories = ["database", "asynchronous"]
 
