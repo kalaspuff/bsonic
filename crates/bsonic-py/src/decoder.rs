@@ -155,10 +155,12 @@ fn problems_of(found: &Bound<'_, PyAny>) -> PyResult<Vec<FieldProblem>> {
 /// A problem as messages show it: `path: message`, and a model validator's (whose path ends in
 /// `__model__`) at the document it validates, as `bsonic.errors.problem_text` writes it.
 fn problem_text(path: &str, message: &str) -> String {
-    match path.strip_suffix("__model__") {
-        Some("") => message.to_owned(),
-        Some(document) => format!("{}: {message}", document.trim_end_matches('.')),
-        None => format!("{path}: {message}"),
+    if path == "__model__" {
+        message.to_owned()
+    } else if let Some(document) = path.strip_suffix(".__model__") {
+        format!("{document}: {message}")
+    } else {
+        format!("{path}: {message}")
     }
 }
 

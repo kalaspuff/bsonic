@@ -62,6 +62,20 @@ class Booking(bsonic.Model, collection="bookings"):
             raise ValueError("ends must be after starts")
 
 
+class Slot(bsonic.Document):
+    starts: Attr[int]
+    ends: Attr[int]
+
+    @bsonic.validator
+    def ends_after_start(self) -> None:
+        if self.ends <= self.starts:
+            raise ValueError("ends must be after starts")
+
+
+class Planned(bsonic.Model, collection="planned", validate_reads=True):
+    slot: Attr[Slot]
+
+
 def make_user(**changes: Any) -> User:
     values: dict[str, Any] = {"email": "Ada@Example.com", "name": "Ada", "age": 36, "tags": ["math"]}
     values.update(changes)
@@ -743,5 +757,10 @@ def test_validate_reads_checks_documents_as_constructing_them_would() -> None:
     ]
     with pytest.raises(bsonic.DocumentDecodeError, match="does not fit the model: too old"):
         Checked.from_document({"_id": ObjectId(), "email": "a", "age": 200})
+    # An embedded document's validator: its path, without bsonic's __model__.
+    with pytest.raises(bsonic.DocumentDecodeError) as caught:
+        Planned.from_document({"_id": ObjectId(), "slot": {"starts": 2, "ends": 1}})
+    assert "Planned: a stored document does not fit the model: slot: ends must be after starts" in str(caught.value)
+    assert caught.value.errors[0].path == "slot.__model__"
     # Without it, reads check types only: constraints hold for what the application sets.
     assert User.from_document({"_id": ObjectId(), "email": "A", "name": "", "age": -1}).age == -1
