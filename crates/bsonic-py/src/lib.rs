@@ -59,7 +59,7 @@ fn decode<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyDict>> {
 }
 
 /// Forgets the runtime inherited from a parent process and draws new ObjectId values
-/// (registered with `os.register_at_fork`).
+/// (registered with `os.register_at_fork` where there is `fork()`).
 #[pyfunction]
 fn _reset_after_fork() {
     runtime::reset_after_fork();
@@ -98,10 +98,14 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // atexit runs hooks in reverse order of registration, so hooks that applications register
     // after importing bsonic run first and can still use it. See runtime.rs.
     m.py().import("atexit")?.call_method1("register", (shutdown,))?;
-    m.py().import("os")?.call_method(
-        "register_at_fork",
-        (),
-        Some(&[("after_in_child", m.getattr("_reset_after_fork")?)].into_py_dict(m.py())?),
-    )?;
+    // Windows has no fork() (and no `os.register_at_fork`).
+    let os = m.py().import("os")?;
+    if os.hasattr("register_at_fork")? {
+        os.call_method(
+            "register_at_fork",
+            (),
+            Some(&[("after_in_child", m.getattr("_reset_after_fork")?)].into_py_dict(m.py())?),
+        )?;
+    }
     Ok(())
 }

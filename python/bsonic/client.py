@@ -216,7 +216,9 @@ class Client:
             if self._closed:
                 raise _core.ShutdownError("this bsonic client is closed; create a new Client")
             if self._core_client is None:
-                core = await CoreClient.connect(self._config)
+                # The kinds hooks and logging want are recorded from the start: the first events
+                # of server monitoring come before connect() returns.
+                core = await CoreClient.connect(self._config, [kind.value for kind in self.events.wanted()])
                 self._core_client = core
                 self._update_event_filter()
                 self.events.emit(

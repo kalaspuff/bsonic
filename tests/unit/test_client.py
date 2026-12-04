@@ -281,6 +281,15 @@ def test_unknown_event_patterns_are_refused() -> None:
     unsubscribe()
 
 
+async def test_the_native_client_records_the_kinds_it_is_created_with() -> None:
+    from bsonic._core import CoreClient
+
+    with pytest.raises(bsonic.ValidationError, match=r'unknown event kind "server\.chnaged"'):
+        CoreClient.connect({"uri": UNREACHABLE}, ["server.chnaged"])
+    core = await CoreClient.connect({"uri": UNREACHABLE}, ["server.changed", "operation.slow"])
+    await core.close()
+
+
 async def test_events_are_logged_to_bsonic_loggers(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.INFO, logger="bsonic"):
         async with bsonic.Client(UNREACHABLE):

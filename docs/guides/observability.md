@@ -23,7 +23,9 @@ async def topology(event: bsonic.Event) -> None:  # async hooks run as tasks
 hook; as a decorator it returns the hook. A hook that raises emits `hook.failed` and never breaks
 an operation. A call's events reach hooks before the call returns; events of the connection pool
 and server monitoring arrive in the background while the client is in `async with` (otherwise
-with the next call). `await client.close()` waits for the async hooks still running.
+with the next call). Hooks registered before the client connects see its first events too, such
+as each server's discovery (`server.changed` from `Unknown`). `await client.close()` waits for the
+async hooks still running.
 
 The [events reference](../reference/events.md) lists every kind: slow operations, connection
 pools cleared after errors, servers that changed their role (a new primary) or stopped

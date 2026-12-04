@@ -237,6 +237,16 @@ pub fn parse_config(config: &Bound<'_, PyAny>) -> PyResult<ClientConfig> {
     depythonize(config).map_err(|error| ConfigurationError::new_err(format!("invalid client configuration: {error}")))
 }
 
+/// The event kinds `names` names (`["operation.slow", ...]`).
+fn parse_event_kinds(names: &[String]) -> PyResult<Vec<EventKind>> {
+    names
+        .iter()
+        .map(|name| {
+            EventKind::parse(name).ok_or_else(|| ValidationError::new_err(format!("unknown event kind {name:?}")))
+        })
+        .collect()
+}
+
 /// The native client.
 #[pyclass(name = "CoreClient", module = "bsonic._core", frozen)]
 pub struct PyCoreClient {
@@ -267,12 +277,16 @@ impl PyCoreClient {
 impl PyCoreClient {
     /// Creates a client of the deployment the configuration names (awaitable). Parses the
     /// connection string (SRV lookups for `mongodb+srv://`) without waiting for a server.
+    /// Events of the kinds in `events` are recorded from the start, the first ones of server
+    /// monitoring and of the pools included.
     #[staticmethod]
-    fn connect<'py>(py: Python<'py>, config: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (config, events = Vec::new()))]
+    fn connect<'py>(py: Python<'py>, config: &Bound<'py, PyAny>, events: Vec<String>) -> PyResult<Bound<'py, PyAny>> {
         let config = parse_config(config)?;
         config.validate().map_err(|error| error_in(py, error))?;
+        let kinds = parse_event_kinds(&events)?;
         future_into_py(py, async move {
-            match Client::connect(config).await {
+            match Client::connect_with_events(config, &kinds).await {
                 Ok(client) => Deferred::value(PyCoreClient { client, pid: std::process::id() }),
                 Err(error) => Deferred::new(move |py| Err(error_in(py, error))),
             }
@@ -690,12 +704,7 @@ impl PyCoreClient {
 
     /// Records events of exactly these kinds from now on (`["operation.slow", ...]`).
     fn enable_events(&self, kinds: Vec<String>) -> PyResult<()> {
-        let parsed = kinds
-            .iter()
-            .map(|name| {
-                EventKind::parse(name).ok_or_else(|| ValidationError::new_err(format!("unknown event kind {name:?}")))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let parsed = parse_event_kinds(&kinds)?;
         // A closed client records nothing (its driver reports its own shutdown as failures).
         if !self.client.is_closed() {
             self.client.events().set_enabled(&parsed);
