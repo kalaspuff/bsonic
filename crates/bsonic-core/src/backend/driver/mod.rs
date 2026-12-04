@@ -964,6 +964,14 @@ impl Backend for DriverBackend {
         Ok(Box::new(stream.await?))
     }
 
+    /// Stops the driver's monitors and pools, and closes their connections.
+    ///
+    /// This can wait for good, which is why the core's `Client::shutdown` waits for it only so
+    /// long: the driver's topology waits for each server's monitor to stop, after it dropped the
+    /// channel of the monitors' updates so that they stop waiting for it to take them. An update
+    /// sent while that channel is being dropped (the monitor sends one after each heartbeat, and
+    /// its first heartbeat comes as the client is created) is left in it, never taken, and the
+    /// monitor waits for it to be (mongodb 3.10.2).
     async fn shutdown(&self) {
         self.client.clone().shutdown().immediate(true).await;
     }
