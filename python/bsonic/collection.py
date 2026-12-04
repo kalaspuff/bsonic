@@ -21,12 +21,12 @@ from bsonic.results import DeleteResult, InsertManyResult, InsertOneResult, Upda
 from bsonic.session import Session
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import timedelta
 
     from bsonic._core import (
-        BsonicError,
-        BulkWriteOutcome,
         BulkWriteSpec,
+        CallStats,
         CoreClient,
         CoreCursor,
         CoreSession,
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
         RawBatch,
     )
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
-    from bsonic.client import Client
+    from bsonic.client import BulkWriteAnswer, Client
     from bsonic.concerns import Concerns, ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
     from bsonic.database import Database
     from bsonic.types import Timestamp
@@ -1022,21 +1022,29 @@ class Collection:
         )
 
     async def _bulk_write(
-        self, writes: Sequence[BulkWriteSpec], *, ordered: bool, session: Session | None = None
-    ) -> tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]:
+        self,
+        writes: Sequence[BulkWriteSpec],
+        *,
+        ordered: bool,
+        session: Session | None = None,
+        answered: Callable[[BulkWriteAnswer], object] | None = None,
+    ) -> BulkWriteAnswer:
         """Writes of documents, an outcome each, with the collection's write concern (for batches).
 
-        See ``CoreClient.bulk_write``: it raises only when nothing was sent.
+        ``answered`` gets the core's answer as it comes, before middleware does (see
+        ``Client._bulk_write``). See ``CoreClient.bulk_write``: it raises only when nothing was sent.
         """
         client = self._client
         core = self._core_view or await self._core()
         native = await _native(client, session)
-        return await client._call(
-            "bulk_write",
-            self,
-            lambda stats: core.bulk_write(writes, ordered=ordered, session=native, stats=stats),
-            session=session,
-        )
+
+        async def perform(stats: CallStats | None) -> BulkWriteAnswer:
+            answer = await core.bulk_write(writes, ordered=ordered, session=native, stats=stats)
+            if answered is not None:
+                answered(answer)
+            return answer
+
+        return await client._call("bulk_write", self, perform, session=session)
 
     async def _find_and_modify_raw(
         self,
