@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import pickle
-from datetime import UTC, datetime
+import traceback
+from datetime import UTC, datetime, timedelta, timezone
+from enum import IntEnum, StrEnum
 from typing import Any, ClassVar
 
 import pytest
 
 import bsonic
 from bsonic import Attr, FieldNotLoadedError, ObjectId, ValidationError, field
+from bsonic._schema import exact_test, schema_of
 from bsonic.expressions import Path
 
 
@@ -119,6 +123,206 @@ def test_a_natural_key_is_required_and_validated() -> None:
 def test_abstract_classes_have_no_instances() -> None:
     with pytest.raises(TypeError, match="Named is abstract"):
         Named(name="x")
+
+
+# ---- the constructor each class compiles ---------------------------------------------------------
+
+
+class Kinds(bsonic.Model, collection="kinds"):
+    text: Attr[str]
+    count: Attr[int]
+    ratio: Attr[float]
+    flag: Attr[bool]
+    at: Attr[datetime]
+    ref: Attr[ObjectId]
+    blob: Attr[bytes]
+    place: Attr[Address]
+    maybe: Attr[int | None] = field(default=None)
+
+
+class Color(StrEnum):
+    RED = "red"
+
+
+class Size(IntEnum):
+    LARGE = 3
+
+
+class Text(str):
+    pass
+
+
+def test_values_that_need_normalizing_are_checked_as_assignment_checks_them() -> None:
+    oslo = timezone(timedelta(hours=1))
+    ref = ObjectId()
+    values: dict[str, Any] = {
+        "text": Color.RED,
+        "count": Size.LARGE,
+        "ratio": 2,
+        "flag": True,
+        "at": datetime(2026, 1, 1, 1, 0, 0, 123456, tzinfo=oslo),
+        "ref": str(ref),
+        "blob": bytearray(b"x"),
+        "place": Address(street="Main"),
+        "maybe": Size.LARGE,
+    }
+    kinds = Kinds(**values)
+    assert (type(kinds.text), kinds.text) == (str, "red")
+    assert (type(kinds.count), kinds.count) == (int, 3)
+    assert (type(kinds.ratio), kinds.ratio) == (float, 2.0)
+    assert kinds.at == datetime(2026, 1, 1, 0, 0, 0, 123000, tzinfo=UTC)
+    assert kinds.at.tzinfo is UTC
+    assert kinds.ref == ref
+    assert type(kinds.blob) is bytes
+    assert (type(kinds.maybe), kinds.maybe) == (int, 3)
+    values["text"] = Text("t")
+    assert type(Kinds(**values).text) is str
+    wrong: dict[str, Any] = {
+        "text": 1,
+        "count": True,
+        "ratio": "2",
+        "flag": 1,
+        "at": datetime(2026, 1, 1),  # naive, which is refused
+        "ref": "x",
+        "blob": "x",
+        "place": {"street": "Main"},
+        "maybe": 2**63,
+    }
+    with pytest.raises(ValidationError) as caught:
+        Kinds(**wrong)
+    assert [problem.path for problem in caught.value.errors] == list(wrong)
+
+
+def test_a_value_set_without_its_check_is_one_the_check_returns_as_it_is() -> None:
+    oslo = timezone(timedelta(hours=1))
+    samples = [
+        "a",
+        Text("a"),
+        Color.RED,
+        0,
+        -(2**63),
+        2**63,
+        Size.LARGE,
+        True,
+        False,
+        1.5,
+        b"x",
+        bytearray(b"x"),
+        None,
+        ObjectId(),
+        datetime(2026, 1, 1, tzinfo=UTC),
+        datetime(2026, 1, 1, 0, 0, 0, 1000, tzinfo=UTC),
+        datetime(2026, 1, 1, 0, 0, 0, 1, tzinfo=UTC),
+        datetime(2026, 1, 1, tzinfo=oslo),
+        datetime(2026, 1, 1),
+        Address(street="Main"),
+    ]
+    fields = schema_of(Kinds).fields
+    for name in ("text", "count", "ratio", "flag", "at", "ref", "blob", "place", "maybe"):
+        spec = fields[name].type
+        names: dict[str, Any] = {}
+
+        def bind(value: Any, names: dict[str, Any] = names) -> str:
+            names[f"_o{len(names)}"] = value
+            return f"_o{len(names) - 1}"
+
+        test = exact_test(spec, "value", bind)
+        assert test is not None, name
+        for value in samples:
+            if eval(test, names, {"value": value}):
+                assert spec.check(value) is value, (name, value)
+
+
+def test_fields_may_be_named_as_builtins_and_as_the_constructors_own_names() -> None:
+    class Odd(bsonic.Model, collection="odd"):
+        type: Attr[str]
+        self: Attr[int] = field(default=0)
+        values: Attr[list[str]] = field(default_factory=list)
+        error: Attr[str | None] = field(default=None)
+
+    odd = Odd(type="a", self=1, values=["x"])
+    assert (odd.type, odd.self, odd.values, odd.error) == ("a", 1, ["x"], None)
+    with pytest.raises(ValidationError) as caught:
+        Odd(type=1, self="x")  # type: ignore[arg-type]
+    assert [problem.path for problem in caught.value.errors] == ["type", "self"]
+    with pytest.raises(TypeError, match="unexpected keyword argument '_self'"):
+        Odd(type="a", _self=1)  # type: ignore[call-arg]
+
+
+def test_the_constructor_takes_the_fields_as_keyword_arguments_only() -> None:
+    parameters = inspect.signature(Country).parameters
+    assert [(name, parameter.kind) for name, parameter in parameters.items()] == [
+        ("id", inspect.Parameter.KEYWORD_ONLY),
+        ("name", inspect.Parameter.KEYWORD_ONLY),
+        ("_values", inspect.Parameter.VAR_KEYWORD),
+    ]
+    with pytest.raises(TypeError, match="positional argument"):
+        Country("SE", name="Sweden")  # type: ignore[misc]
+
+
+def test_a_class_that_defines_init_keeps_it() -> None:
+    class Greeting(bsonic.Model, collection="greetings"):
+        text: Attr[str]
+
+        def __init__(self, **values: Any) -> None:
+            values.setdefault("text", "hello")
+            super().__init__(**values)
+
+    own = Greeting.__dict__["__init__"]
+    assert [Greeting().text, Greeting(text="hi").text, Greeting().text] == ["hello", "hi", "hello"]
+    assert Greeting.__dict__["__init__"] is own
+    with pytest.raises(ValidationError, match="text: expected str"):
+        Greeting(text=1)
+
+
+def test_a_subclass_compiles_a_constructor_of_its_own() -> None:
+    class Animal(bsonic.Model, collection="animals", type_attribute="kind"):
+        name: Attr[str]
+
+    class Bird(Animal, entity="bird"):
+        wings: Attr[int] = field(default=2)
+
+    assert Animal(name="Rex").name == "Rex"
+    bird = Bird(name="Tweety", wings=1)  # through Animal's, which hands it to the generic one
+    assert (type(bird), bird.name, bird.wings) == (Bird, "Tweety", 1)
+    assert Bird.__dict__["__init__"] is not Animal.__dict__["__init__"]
+    assert Bird(name="Polly").wings == 2
+    with pytest.raises(TypeError, match="unexpected keyword argument 'tail'"):
+        Bird(name="Polly", tail=1)  # type: ignore[call-arg]
+
+
+def test_tracebacks_show_the_line_of_the_compiled_constructor() -> None:
+    with pytest.raises(ValidationError) as caught:
+        Country(name="Sweden")  # type: ignore[call-arg]
+    frames = [frame for frame in traceback.extract_tb(caught.value.__traceback__) if frame.name == "__init__"]
+    assert frames[-1].filename == f"<bsonic __init__ of {__name__}.Country>"
+    assert frames[-1].line == "_raise_invalid(_cls, _errors)"
+
+    def defined(*, short: bool) -> type[bsonic.Document]:  # two classes of one name, with constructors of other lengths
+        if short:
+
+            class Place(bsonic.Document):
+                name: Attr[str]
+
+        else:
+
+            class Place(bsonic.Document):  # type: ignore[no-redef]
+                code: Attr[int] = field(default=1)
+                name: Attr[str]
+
+        return Place
+
+    errors: list[ValidationError] = []
+    for place in (defined(short=True), defined(short=False), defined(short=True)):
+        with pytest.raises(ValidationError) as caught:
+            place()
+        errors.append(caught.value)
+    frames = [
+        [frame for frame in traceback.extract_tb(error.__traceback__) if frame.name == "__init__"][-1]
+        for error in errors
+    ]  # read once every class was compiled
+    assert [frame.line for frame in frames] == ["_raise_invalid(_cls, _errors)"] * 3
+    assert frames[0].filename == frames[2].filename != frames[1].filename  # a source each; one for the same source
 
 
 def test_model_validators_run_on_construction_and_validate() -> None:

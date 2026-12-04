@@ -11,6 +11,8 @@ from __future__ import annotations
 import contextlib
 import copy as _copy
 import difflib
+import keyword
+import linecache
 import re
 import sys
 import types
@@ -23,12 +25,14 @@ from bsonic import _core
 from bsonic._schema import (
     COPY,
     DEFAULT,
+    FACTORY,
     REQUIRED,
     Declared,
     Invalid,
     Key,
     Schema,
     check_key,
+    exact_test,
     field_errors,
     is_pydantic,
     raise_invalid,
@@ -700,6 +704,137 @@ def _read_problems(instance: Any, prefix: tuple[str | int, ...], problems: list[
                 problems.append(((*prefix, "__model__"), str(error)))
 
 
+def _unexpected(cls: type, schema: Schema, values: Mapping[str, Any]) -> typing.NoReturn:
+    """Raises the ``TypeError`` of the keyword arguments of a constructor that take no field."""
+    unknown = next(iter(values))
+    if unknown in schema.fields:
+        raise TypeError(f"{cls.__name__}.{unknown} is set when the document is written; do not pass it")
+    raise TypeError(f"{cls.__name__}() got an unexpected keyword argument {unknown!r}")
+
+
+def _compile_init(cls: type, schema: Schema, generic: Callable[..., None]) -> Callable[..., None] | None:
+    """The ``__init__`` of a concrete class: what ``generic`` does, written out for its fields.
+
+    It takes the fields as keyword parameters, and the same steps in the same order, with the
+    same checks and errors; but it sets a value that its field's check would return as it is
+    without calling the check (:func:`~bsonic._schema.exact_test`), as most values are. Building
+    1,000 instances of the model of ``scripts/benchmark.py`` (ten fields) took a third less time:
+    2.1 ms, against 3.1 ms. An instance of a subclass that has no ``__init__`` of its own yet goes
+    through ``generic``, which compiles the subclass's. ``None`` for a class with a field that no
+    parameter can be named after (a keyword, in a class built with ``type()``).
+
+    Field names never start with ``_`` (the metaclass refuses them), so the names of the code, all
+    of which do, never meet one; builtins are bound to such names too, since a field may be named
+    ``type``.
+    """
+    steps = schema.init_steps
+    if not all(name.isidentifier() and not keyword.iskeyword(name) for name, _, _, _ in steps):
+        return None
+    names: dict[str, Any] = {
+        "_cls": cls,
+        "_generic": generic,
+        "_schema": schema,
+        "_set": object.__setattr__,
+        "_type": type,
+        "_ValueError": ValueError,
+        "_M": MISSING,
+        "_FieldError": FieldError,
+        "_Invalid": Invalid,
+        "_field_errors": field_errors,
+        "_raise_invalid": raise_invalid,
+        "_deepcopy": _copy.deepcopy,
+        "_unexpected": _unexpected,
+        "_run_validators": _run_validators,
+    }
+    bound: dict[int, str] = {}
+
+    def bind(value: Any) -> str:
+        name = bound.get(id(value))
+        if name is None:
+            name = bound[id(value)] = f"_o{len(bound)}"
+            names[name] = value
+        return name
+
+    parameters = "".join(f"{name}=_M, " for name, _, _, _ in steps)
+    passed = ", ".join(f"({name!r}, {name})" for name, _, _, _ in steps)
+    lines = [
+        f"def __init__(_self, /, *, {parameters}**_values):" if steps else "def __init__(_self, /, **_values):",
+        "    if _type(_self) is not _cls:",
+        f"        _values.update((_name, _value) for _name, _value in ({passed}{',' if len(steps) == 1 else ''}) "
+        "if _value is not _M)"
+        if steps
+        else "        pass",
+        "        return _generic(_self, **_values)",
+        "    _set(_self, '_bsonic_extra', None)",
+    ]
+    if type.__getattribute__(cls, "__bsonic_options__").is_model:
+        lines.append("    _set(_self, '_bsonic_unresolved', None)")  # no write of it whose outcome is unknown
+    lines.append("    _errors = None")
+    for name, check, how, payload in steps:
+        spec = schema.fields[name]
+        key = repr(name)
+        # A field with constraints or validators runs its check on every value.
+        test = exact_test(spec.type, name, bind) if check is spec.type.check else None
+        lines.append(f"    if {name} is _M:")
+        if how == DEFAULT:  # checked when the class was created
+            lines.append(f"        _set(_self, {key}, {bind(payload)})")
+        elif how == COPY:
+            lines.append(f"        _set(_self, {key}, _deepcopy({bind(payload)}))")
+        elif how == REQUIRED:
+            lines += [
+                "        if _errors is None:",
+                "            _errors = []",
+                f"        _errors.append(_FieldError({key}, 'is required'))",
+            ]
+        else:  # FACTORY: its value is checked as a value passed is
+            lines.append(f"        {name} = {bind(payload)}()")
+        indent = "        "
+        if test is not None:
+            lines += [
+                f"    {'if' if how == FACTORY else 'elif'} {test}:",
+                f"        _set(_self, {key}, {name})",
+                "    else:",
+            ]
+        elif how != FACTORY:
+            lines.append("    else:")
+        else:
+            indent = "    "
+        lines += [
+            f"{indent}try:",
+            f"{indent}    {name} = {bind(check)}({name})",
+            f"{indent}except (_ValueError, _Invalid) as _error:",
+            f"{indent}    if _errors is None:",
+            f"{indent}        _errors = []",
+            f"{indent}    _errors.extend(_field_errors({key}, _error, {name}))",
+            f"{indent}else:",
+            f"{indent}    _set(_self, {key}, {name})",
+        ]
+    lines += [
+        "    if _values:",
+        "        _unexpected(_cls, _schema, _values)",
+        "    if _errors:",
+        "        _raise_invalid(_cls, _errors)",
+    ]
+    if schema.validators:
+        lines.append("    _run_validators(_self, _schema)")
+    source = "\n".join(lines) + "\n"
+    name = f"<bsonic __init__ of {cls.__module__}.{cls.__qualname__}"
+    filename = f"{name}>"
+    count = 1
+    while True:  # the source, for tracebacks, under a name no other source has (a class may be defined twice)
+        entry = (len(source), None, source.splitlines(keepends=True), filename)
+        if linecache.cache.setdefault(filename, entry) == entry:
+            break
+        count += 1
+        filename = f"{name} {count}>"
+    exec(compile(source, filename, "exec"), names)  # noqa: S102 - field names are identifiers, values bound names
+    init = names["__init__"]
+    init.__qualname__ = f"{cls.__qualname__}.__init__"
+    init.__module__ = cls.__module__
+    init.__bsonic_compiled__ = True
+    return init
+
+
 def _read_nested(value: Any, where: tuple[str | int, ...], problems: list[_Problem]) -> None:
     """Validates the embedded documents in a value (in lists, tuples and dicts too)."""
     if isinstance(value, Document):
@@ -752,9 +887,20 @@ class Document(metaclass=ModelMeta, abstract=True):
             schema = _schema(self)
             if schema.abstract:
                 raise TypeError(f"{cls.__name__} is abstract: create instances of its subclasses")
+            generic = Document.__dict__["__init__"]
+            resolved = type.__getattribute__(cls, "__init__")
+            if resolved is generic or getattr(resolved, "__bsonic_compiled__", False):
+                # No class of the application's defines __init__: the class gets one of its own.
+                init = _compile_init(cls, schema, generic)
+                if init is not None:
+                    type.__setattr__(cls, "__init__", init)
+                    init(self, **values)
+                    return
             errors: list[FieldError] | None = None
             set_slot = object.__setattr__
             set_slot(self, "_bsonic_extra", None)
+            if type.__getattribute__(cls, "__bsonic_options__").is_model:
+                set_slot(self, "_bsonic_unresolved", None)  # no write of it whose outcome is unknown
             for name, check, how, payload in schema.init_steps:
                 value = values.pop(name, MISSING)
                 if value is MISSING:
@@ -779,10 +925,7 @@ class Document(metaclass=ModelMeta, abstract=True):
                     continue
                 set_slot(self, name, value)
             if values:
-                unknown = next(iter(values))
-                if unknown in schema.fields:
-                    raise TypeError(f"{cls.__name__}.{unknown} is set when the document is written; do not pass it")
-                raise TypeError(f"{cls.__name__}() got an unexpected keyword argument {unknown!r}")
+                _unexpected(cls, schema, values)
             if errors:
                 raise_invalid(cls, errors)
             if schema.validators:
