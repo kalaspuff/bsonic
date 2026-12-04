@@ -189,13 +189,17 @@ def _secret_inside(spec: TypeSpec | None) -> str | None:
     return None
 
 
-def _secret_on(path: Path[Any]) -> FieldSpec | None:
+def _secret_on(path: Path[Any], documents: tuple[type, ...] | None = None) -> FieldSpec | None:
     """The ``secret=True`` field that ``path`` is, or goes through.
 
     Where the documents at a step may be of several classes (a union), a secret field of any of
     them that has the name counts: the others declare it with the same type, but not as secret.
+    A path of an array's element (the one given to a function in ``elem_match()``, ``pull()`` and
+    ``where()``) is walked from ``documents``, the element's document classes.
     """
     stored = path._stored
+    if path._root == _ELEMENT:
+        return _secret_from(documents or (), stored)
     for depth in range(1, len(stored) + 1):
         field = _field_at(path, stored[:depth])
         if field is not None and field.info.secret:
@@ -208,9 +212,33 @@ def _secret_on(path: Path[Any]) -> FieldSpec | None:
     return None
 
 
-def _hides(path: Path[Any]) -> bool:
-    """Whether a ``repr()`` hides the values of ``path``: a secret field's, or documents that hold one."""
-    return _secret_on(path) is not None or _secret_inside(_type_at(path, path._stored)) is not None
+def _secret_from(classes: tuple[type, ...], stored: tuple[_Segment, ...]) -> FieldSpec | None:
+    """The ``secret=True`` field that the path ``stored``, relative to documents of ``classes``, is or goes through."""
+    key_next = False  # the segment is a key of a dict field
+    for segment in stored:
+        if key_next or not isinstance(segment, str) or segment.isdigit():
+            key_next = False
+            continue  # a key or an element of the field before: its documents are ``classes`` already
+        fields = [field for cls in classes if (field := schema_of(cls).by_stored.get(segment)) is not None]
+        for field in fields:
+            if field.info.secret:
+                return field
+        bases = [base for field in fields if (base := _unwrap(field.type)) is not None]
+        key_next = any(base.form == "dict" for base in bases)
+        elements = [base.element if base.form == "dict" else base for base in bases]
+        classes = tuple(dict.fromkeys(cls for spec in elements for cls in _documents_of(spec)))
+    return None
+
+
+def _hides(path: Path[Any], documents: tuple[type, ...] | None = None) -> bool:
+    """Whether a ``repr()`` hides the values of ``path``: a secret field's, or documents that hold one.
+
+    ``documents``: the element's document classes, for a path of an array's element.
+    """
+    if _secret_on(path, documents) is not None:
+        return True
+    spec = path._type() if path._root == _ELEMENT else _type_at(path, path._stored)
+    return _secret_inside(spec) is not None
 
 
 class _Hidden:
@@ -1717,7 +1745,7 @@ class _Field(Condition):
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
         key = context.key(self.path)
-        if context.lenient and _hides(self.path):
+        if context.lenient and _hides(self.path, context.documents):
             document = {name: value if name == "$exists" else _SECRET for name, value in self.operators}
         else:
             document = dict(self.operators)
@@ -1735,7 +1763,7 @@ class _ElemMatch(Condition):
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
         key = context.key(self.path)
-        if context.lenient and _secret_on(self.path) is not None:
+        if context.lenient and _secret_on(self.path, context.documents) is not None:
             return {key: {"$elemMatch": _SECRET}} if key else {"$elemMatch": _SECRET}
         inner = context.inside(self.documents)
         merged = _merge([_compile(part, inner) for part in self.parts], f"{self.path!r}.elem_match()")

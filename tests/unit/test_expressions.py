@@ -469,6 +469,7 @@ class Account(bsonic.Model, collection="accounts"):
     login: Attr[Login | None] = field(default=None)
     logins: Attr[list[Login]] = field(default_factory=list)
     holder: Attr[Holder | None] = field(default=None)
+    holders: Attr[list[Holder]] = field(default_factory=list)
     payment: Attr[Card | Voucher | None] = field(default=None, discriminator="kind")
     pass_: Attr[Ticket | Seal | None] = field(default=None, discriminator="kind", stored_name="pass")
 
@@ -488,6 +489,10 @@ def test_reprs_hide_the_values_of_secret_fields() -> None:
         Account.login == login,
         Account.holder == Holder(login=login),
         Account.logins.elem_match(Login.password == SENTINEL),
+        Account.logins.elem_match(lambda each: each.password == SENTINEL),
+        Account.logins.elem_match(lambda each: each.password.starts_with(SENTINEL) & (each.name == "ada")),
+        Account.logins.elem_match(lambda each: each == login),
+        Account.holders.elem_match(lambda each: each.login.password == SENTINEL),
         Account.logins.contains(login),
         Account.payment == Voucher(code=SENTINEL),
         Account.payment.code == SENTINEL,
@@ -512,12 +517,18 @@ def test_reprs_hide_the_values_of_secret_fields() -> None:
         Account.login.password.set(SENTINEL),
         Account.logins.push(login),
         Account.logins.pull(Login.password == SENTINEL),
+        Account.logins.pull(lambda each: each.password == SENTINEL),
     ]
     for action in actions:
         shown = repr(action)
         assert SENTINEL not in shown, shown
         assert "<secret>" in shown
     assert SENTINEL not in repr(Account.logins.where(Login.password == SENTINEL).name.set("x"))
+    assert SENTINEL not in repr(Account.logins.where(lambda each: each.password == SENTINEL).name.set("x"))
+    # The other fields of the element show.
+    assert repr(Account.logins.elem_match(lambda each: each.name == "ada")) == (
+        "Condition({'logins': {'$elemMatch': {'name': {'$eq': 'ada'}}}})"
+    )
     assert repr(Account.token.set(SENTINEL)) == "UpdateAction({'$set': {'token': <secret>}})"
     assert repr(Account.name.set("ada")) == "UpdateAction({'$set': {'name': 'ada'}})"
 
