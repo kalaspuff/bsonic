@@ -583,6 +583,22 @@ async fn concerns_replace_the_clients_and_sessions_refuse_read_concerns_they_can
     // The client keeps its own.
     client.insert_one(&namespace, rawdoc! { "_id": 3 }, None).await.unwrap();
 
+    // A snapshot session reads with "snapshot", whatever the level of the view (the driver would
+    // keep "majority", and not read a snapshot).
+    if topology().as_deref() != Some("standalone") {
+        let majority =
+            client.with_concerns(&Concerns { read_concern: Some("majority".into()), ..Concerns::default() }).unwrap();
+        let options = SessionOptions { snapshot: Some(true), ..Default::default() };
+        let snapshot = client.start_session(options).await.unwrap();
+        for _ in 0..2 {
+            // The second read is at the cluster time of the first.
+            let found = majority.find_one(&namespace, FindRequest::default(), Some(&snapshot)).await.unwrap();
+            assert!(found.is_some());
+        }
+        assert_eq!(majority.count_documents(&namespace, count_all(), Some(&snapshot)).await.unwrap(), 3);
+        client.end_session(&snapshot).await.unwrap();
+    }
+
     // A causally consistent session reads with "local", "majority" or "snapshot" only.
     let available =
         client.with_concerns(&Concerns { read_concern: Some("available".into()), ..Concerns::default() }).unwrap();

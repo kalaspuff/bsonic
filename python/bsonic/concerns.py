@@ -2,7 +2,8 @@
 
 Which members serve reads, what data reads see, and how writes are acknowledged. Each can be set
 on the client, a database, a collection and a call; the narrowest one given applies. Operations in
-a transaction use the transaction's (``start_transaction(...)``), and refuse those of a call.
+a transaction use the transaction's (``start_transaction(...)``), and refuse those of a call; reads
+in a snapshot session read concern ``"snapshot"``.
 """
 
 from __future__ import annotations
@@ -254,10 +255,19 @@ def call_concerns(
 
     Raises:
         TypeError: A setting of the wrong type.
-        ValueError: An invalid setting, or one given to a call in a transaction.
+        ValueError: An invalid setting, one given to a call in a transaction, or a read concern
+            other than ``"snapshot"`` given to a call in a snapshot session.
     """
     given = NONE.replaced(read_preference, read_concern, write_concern)
     refuse_in_transaction(session, given, what)
+    level = given.read_concern
+    if session is not None and level is not None and level != "snapshot" and session.snapshot:
+        # The level of the client, a database or a collection gives way to "snapshot" (in the
+        # core); one given to this call would be ignored.
+        raise ValueError(
+            f'{what} in a snapshot session cannot take read_concern "{level}": a snapshot session reads '
+            'with "snapshot" (leave read_concern out, or read without the session)'
+        )
     return own.replaced(given.read_preference, given.read_concern, given.write_concern)
 
 

@@ -85,9 +85,13 @@ async with client.start_session() as session:
 | `"linearizable"` | Every write acknowledged by a majority before the read began; the primary only, and slower |
 | `"snapshot"` | The data as of one point in time (`find`, `aggregate`; in transactions, every read) |
 
-Sessions take only some ([read concern][read-concern]), and bsonic refuses the others before
-anything is sent, with `ValidationError`: a causally consistent session reads with `"local"`,
-`"majority"` or `"snapshot"`, and a snapshot session with `"snapshot"` only.
+Sessions take only some ([read concern][read-concern]):
+
+- A causally consistent session reads with `"local"`, `"majority"` or `"snapshot"`: bsonic
+  refuses `"available"` and `"linearizable"` in it, wherever they are set, with `ValidationError`
+  before anything is sent.
+- A snapshot session reads with `"snapshot"`: the client's, a database's or a collection's level
+  gives way to it, and a call's other level raises `ValueError`.
 
 ## Write concern
 
@@ -117,8 +121,8 @@ would refuse or ignore them.
 | An unknown mode, a staleness under 90 seconds, tags or a staleness with `"primary"`, `w=0` | `ValueError` when it is built (`ConfigurationError` for a mode's name or a level given to `Client`) |
 | A setting of the wrong type (`write_concern={"w": 1}`) | `TypeError` |
 | An unknown read concern level | `ValueError` (`ConfigurationError` on `Client`) |
-| A call's setting in a transaction | `ValueError` |
-| A read concern the session cannot read with | `ValidationError` |
+| A call's setting in a transaction, a call's read concern other than `"snapshot"` in a snapshot session | `ValueError` |
+| `"available"` or `"linearizable"` in a causally consistent session | `ValidationError` |
 
 See the [configuration reference](../reference/configuration.md#collectionwith_options) for every
 parameter, and the [example](../../examples/read_preference_and_concerns.py).

@@ -52,6 +52,8 @@ pub struct Client {
     backend: Arc<dyn Backend>,
     /// The read concern level of the operations (`None`: the server's default).
     read_concern: Option<Arc<str>>,
+    /// The concerns this view gives ([`Client::with_concerns`]; `None`: the client's).
+    concerns: Option<Arc<Concerns>>,
 }
 
 /// A session of a [`Client`] ([`Client::start_session`]): the operations given it see each
@@ -227,6 +229,7 @@ impl Client {
         Self {
             backend: Arc::clone(&backend),
             read_concern: read_concern.clone(),
+            concerns: None,
             inner: Arc::new(Inner {
                 backend,
                 read_concern,
@@ -242,8 +245,9 @@ impl Client {
 
     /// This client for operations with another read preference, read concern or write concern:
     /// those `concerns` gives replace the client's (not those of this one, when it has some
-    /// already), and operations in a transaction use the transaction's instead. Checked here,
-    /// before anything is sent ([`ErrorKind::InvalidArgument`]).
+    /// already). Operations in a transaction use the transaction's instead, and reads in a
+    /// snapshot session read concern `"snapshot"`. Checked here, before anything is sent
+    /// ([`ErrorKind::InvalidArgument`]).
     pub fn with_concerns(&self, concerns: &Concerns) -> Result<Self> {
         concerns.validate()?;
         let base = &self.inner.backend;
@@ -251,6 +255,7 @@ impl Client {
             inner: Arc::clone(&self.inner),
             backend: base.with_concerns(concerns)?.unwrap_or_else(|| Arc::clone(base)),
             read_concern: concerns.read_concern.as_deref().map(Arc::from).or_else(|| self.inner.read_concern.clone()),
+            concerns: Some(Arc::new(concerns.clone())),
         })
     }
 
@@ -390,29 +395,38 @@ impl Client {
         self.lock(session).await
     }
 
-    /// The session's turn for a read: [`Client::lock`], refusing a read concern that MongoDB
-    /// refuses in the session (it would fail on the server, and only once the session has seen
-    /// an operation).
-    async fn lock_for_read<'s>(&self, session: Option<&'s Session>) -> Result<Option<Turn<'s>>> {
-        if let (Some(session), Some(level)) = (session, self.read_concern.as_deref())
+    /// The session's turn for a read ([`Self::lock`]), and the backend to read with when it is
+    /// not this client's: a snapshot session reads with read concern `"snapshot"`, whatever the
+    /// level of the client (its connection string's too) or of this view, as MongoDB's drivers
+    /// read; the driver would keep another level, and not read a snapshot. Refuses the read
+    /// concerns a causally consistent session cannot read with, which MongoDB refuses with its
+    /// `afterClusterTime` (code 72).
+    async fn lock_for_read<'s>(
+        &self,
+        session: Option<&'s Session>,
+    ) -> Result<(Option<Turn<'s>>, Option<Arc<dyn Backend>>)> {
+        let mut snapshot = None;
+        if let Some(session) = session
             && !session.in_transaction()
         {
             let options = &session.inner.options;
+            let level = self.read_concern.as_deref();
             if options.snapshot == Some(true) {
-                if level != "snapshot" {
-                    return Err(Error::invalid_argument(format!(
-                        "a snapshot session reads with read concern \"snapshot\", not {level:?}: leave read_concern \
-                         out of these reads, or run them without the session"
-                    )));
+                if level != Some("snapshot") {
+                    let mut concerns = self.concerns.as_deref().cloned().unwrap_or_default();
+                    concerns.read_concern = Some("snapshot".to_owned());
+                    snapshot = self.inner.backend.with_concerns(&concerns)?;
                 }
-            } else if options.causal_consistency != Some(false) && matches!(level, "available" | "linearizable") {
+            } else if options.causal_consistency != Some(false)
+                && let Some(level @ ("available" | "linearizable")) = level
+            {
                 return Err(Error::invalid_argument(format!(
                     "a causally consistent session reads with read concern \"local\", \"majority\" or \"snapshot\", \
                      not {level:?}: choose one of those, or start the session with causal_consistency=False"
                 )));
             }
         }
-        self.lock(session).await
+        Ok((self.lock(session).await?, snapshot))
     }
 
     /// The session's turn ([`Session::turn`]). Refuses a session of another client.
@@ -609,8 +623,8 @@ impl Client {
         session: Option<&Session>,
     ) -> Result<CursorPage> {
         self.call(Operation::Find, Some(namespace), async {
-            let mut turn = self.lock_for_read(session).await?;
-            self.backend.find(namespace, request, port(&mut turn)).await
+            let (mut turn, snapshot) = self.lock_for_read(session).await?;
+            snapshot.as_ref().unwrap_or(&self.backend).find(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -623,8 +637,8 @@ impl Client {
         session: Option<&Session>,
     ) -> Result<Option<RawDocumentBuf>> {
         self.call(Operation::FindOne, Some(namespace), async {
-            let mut turn = self.lock_for_read(session).await?;
-            self.backend.find_one(namespace, request, port(&mut turn)).await
+            let (mut turn, snapshot) = self.lock_for_read(session).await?;
+            snapshot.as_ref().unwrap_or(&self.backend).find_one(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -702,8 +716,8 @@ impl Client {
             request.limit = None;
         }
         self.call(Operation::CountDocuments, Some(namespace), async {
-            let mut turn = self.lock_for_read(session).await?;
-            self.backend.count_documents(namespace, request, port(&mut turn)).await
+            let (mut turn, snapshot) = self.lock_for_read(session).await?;
+            snapshot.as_ref().unwrap_or(&self.backend).count_documents(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -719,8 +733,8 @@ impl Client {
         validate::pipeline(request.pipeline.iter().map(AsRef::as_ref))
             .map_err(|error| error.with_operation("aggregate"))?;
         self.call(Operation::Aggregate, Some(namespace), async {
-            let mut turn = self.lock_for_read(session).await?;
-            self.backend.aggregate(namespace, request, port(&mut turn)).await
+            let (mut turn, snapshot) = self.lock_for_read(session).await?;
+            snapshot.as_ref().unwrap_or(&self.backend).aggregate(namespace, request, port(&mut turn)).await
         })
         .await
     }

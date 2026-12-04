@@ -1530,9 +1530,10 @@ await users.update(user, User.visits.increment(), write_concern=bsonic.WriteConc
 - The low-level API has the same levels below the model's: a database's and a collection's
   settings (`client.database(name, ...)`, `database.collection(name, ...)`, `with_options()`)
   and a call's, the narrowest one applying, each of the three on its own. A model's defaults
-  become its collection's settings, and a query's a call's. Snapshot sessions refuse any read
-  concern but `"snapshot"`, as causally consistent sessions refuse `"available"` and
-  `"linearizable"` ([ADR 0013](../adr/0013-read-preference-and-concerns.md)).
+  become its collection's settings, and a query's a call's. Snapshot sessions read with
+  `"snapshot"` (the levels around them give way, and a call's other level raises `ValueError`),
+  and causally consistent sessions refuse `"available"` and `"linearizable"`
+  ([ADR 0013](../adr/0013-read-preference-and-concerns.md)).
 
 ## 11. Errors
 

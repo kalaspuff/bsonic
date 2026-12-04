@@ -19,8 +19,9 @@ The driver (`mongodb` 3.10) takes the settings on its `Database` and `Collection
 inherit the client's where they set none. In a transaction it uses the transaction's and refuses
 a read concern or write concern on an operation ("Cannot set ... after starting a transaction").
 MongoDB refuses `afterClusterTime`, which a causally consistent session adds to its reads, with
-read concerns `"available"` and `"linearizable"` (code 72), and a snapshot session sends read
-concern `"snapshot"` whatever else was asked.
+read concerns `"available"` and `"linearizable"` (code 72). In a snapshot session the driver
+sends read concern `"snapshot"` only when the operation has no level of its own (the client's
+included): with another, it sends that level, and the session reads no snapshot.
 
 ## Decision
 
@@ -41,11 +42,13 @@ concern `"snapshot"` whatever else was asked.
 * **In a transaction, the transaction's settings apply.** A collection's give way; a call's raise
   `ValueError` before anything is sent, since MongoDB (or the driver) would refuse or ignore
   them. A transaction reads from the primary.
-* **Sessions refuse the read concerns they cannot read with**, before anything is sent, with
-  `ValidationError`: `"available"` and `"linearizable"` in a causally consistent session (MongoDB
-  refuses them once the session has an operation time, and a session's first read would succeed
-  where its second fails), and any level but `"snapshot"` in a snapshot session (which would
-  otherwise read as a snapshot, not as asked).
+* **Causally consistent sessions refuse `"available"` and `"linearizable"`**, wherever they are
+  set, before anything is sent, with `ValidationError`: MongoDB refuses them once the session
+  has an operation time, so a session's first read would succeed where its second fails.
+* **Snapshot sessions read with `"snapshot"`**, as MongoDB's drivers make them: the level of the
+  client (its connection string's too), a database or a collection gives way, as it does in a
+  transaction, so that a client with read concern `"majority"` can start snapshot sessions. A
+  call's other level raises `ValueError`, since it would be ignored.
 * **What takes which.** Reads (`find`, `find_one`, `count_documents`, cursors) take a read
   preference and a read concern; writes take a write concern; `aggregate` takes all three (the
   write concern for `$out` and `$merge`). Change streams take their database's or collection's
@@ -61,7 +64,10 @@ concern `"snapshot"` whatever else was asked.
 * A misspelt mode or level, a staleness under 90 seconds and a read concern a session cannot read
   with fail at once, with a message that says what to change, instead of as a server error on
   some topologies only.
-* The session checks see only the levels bsonic was given: a `readConcernLevel` in the connection
-  string reaches the driver unchecked, and MongoDB refuses it as it would without bsonic.
+* The causally consistent session check sees only the levels bsonic was given: a
+  `readConcernLevel` of `"available"` or `"linearizable"` in the connection string reaches the
+  driver unchecked, and MongoDB refuses it as it would without bsonic.
+* A read in a snapshot session whose level is not `"snapshot"` costs a backend handle of its own
+  (an allocation).
 * The model layer builds on the same levels: a model's defaults are a collection's settings, and
   its queries' settings a call's.

@@ -242,7 +242,8 @@ class Collection:
     Its read preference, read concern and write concern are its database's, unless
     :meth:`with_options` (or ``database.collection(name, ...)``) sets its own; a call can set its
     own too (``read_preference=`` and ``read_concern=`` on reads, ``write_concern=`` on writes),
-    except in a transaction, which uses the transaction's.
+    except in a transaction, which uses the transaction's. Reads in a snapshot session read concern
+    ``"snapshot"``.
     """
 
     __slots__ = ("_client", "_concerns", "_core_view", "_database", "_name")
@@ -706,7 +707,8 @@ class Collection:
             read_preference: Which members serve the read (default: the collection's); not in a
                 transaction, which reads from the primary.
             read_concern: The read concern level of the read (default: the collection's); not in a
-                transaction, which has its own.
+                transaction, which has its own, and only ``"snapshot"`` in a snapshot session, which
+                reads with it whatever the collection's.
 
         Raises:
             TypeError: An argument of the wrong type.
@@ -772,7 +774,8 @@ class Collection:
             comment: Shown with the query in the server's logs and profiler.
             session: Run the query, and read every batch, in this session (see :meth:`find`).
             read_preference: Which members serve the read (default: the collection's).
-            read_concern: The read concern level of the read (default: the collection's).
+            read_concern: The read concern level of the read (default: the collection's); only
+                ``"snapshot"`` in a snapshot session.
 
         Raises:
             TypeError: An argument of the wrong type.
@@ -825,7 +828,8 @@ class Collection:
             read_preference: Which members serve the read (default: the collection's); not in a
                 transaction, which reads from the primary.
             read_concern: The read concern level of the read (default: the collection's); not in a
-                transaction, which has its own.
+                transaction, which has its own, and only ``"snapshot"`` in a snapshot session, which
+                reads with it whatever the collection's.
         """
         client = self._client
         if read_preference is None and read_concern is None:
@@ -885,7 +889,8 @@ class Collection:
             session: Run the pipeline, and read every batch, in this session (see :meth:`find`).
             read_preference: Which members serve the read (default: the collection's; a pipeline
                 with ``$out`` or ``$merge`` may read from a secondary, and writes on the primary).
-            read_concern: The read concern level of the read (default: the collection's).
+            read_concern: The read concern level of the read (default: the collection's); only
+                ``"snapshot"`` in a snapshot session.
             write_concern: How the writes of ``$out`` or ``$merge`` are acknowledged (default: the
                 collection's).
 
@@ -943,7 +948,8 @@ class Collection:
             session: Run the pipeline, and read every batch, in this session (see :meth:`find`).
             read_preference: Which members serve the read (default: the collection's; a pipeline
                 with ``$out`` or ``$merge`` may read from a secondary, and writes on the primary).
-            read_concern: The read concern level of the read (default: the collection's).
+            read_concern: The read concern level of the read (default: the collection's); only
+                ``"snapshot"`` in a snapshot session.
             write_concern: How the writes of ``$out`` or ``$merge`` are acknowledged (default: the
                 collection's).
 

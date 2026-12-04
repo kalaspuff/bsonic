@@ -88,7 +88,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   max_staleness=120)`, ...) adds tag sets and a staleness limit to the five modes, whose names
   still work. Everything is checked before anything is sent: an unknown mode or level, a
   staleness under 90 seconds, tags with `"primary"`, `w=0`, a call's settings in a transaction
-  (`ValueError`), and read concerns a session cannot read with (`ValidationError`)
+  (`ValueError`), and read concerns `"available"` and `"linearizable"` in causally consistent
+  sessions (`ValidationError`). Snapshot sessions read with `"snapshot"` whatever the client's,
+  database's or collection's level, and refuse a call's other level
   ([ADR 0013](docs/adr/0013-read-preference-and-concerns.md)).
 
 ## [0.1.0] - Unreleased

@@ -180,9 +180,36 @@ async def test_sessions_refuse_read_concerns_they_cannot_read_with(
         assert await items.find_one({}, read_concern="majority", session=causal) == {"_id": 1}
     async with client.start_session(causal_consistency=False) as plain:
         assert await items.find_one({}, read_concern="available", session=plain) == {"_id": 1}
+
+
+async def test_snapshot_sessions_read_with_snapshot_whatever_the_level_around_them(
+    mongodb_uri: str, database: bsonic.Database, topology: str
+) -> None:
     if topology == "standalone":
-        return
-    async with client.start_session(snapshot=True) as snapshot:
-        with pytest.raises(bsonic.ValidationError, match='snapshot session reads with read concern "snapshot"'):
-            await items.find({}, read_concern="majority", session=snapshot).to_list()
-        assert await items.find({}, read_concern="snapshot", session=snapshot).to_list() == [{"_id": 1}]
+        pytest.skip("snapshot reads need a replica set or a sharded cluster")
+    await database["items"].insert_one({"_id": 1}, write_concern=WriteConcern(w="majority"))
+    async with bsonic.Client(mongodb_uri, read_concern="majority") as client:
+        items = client[database.name]["items"]
+        local = items.with_options(read_concern="local")
+        async with client.start_session(snapshot=True) as snapshot:
+            # The client's and the collection's levels give way to "snapshot".
+            assert await items.find_one({}, session=snapshot, comment="client's") == {"_id": 1}
+            assert await local.find({}, session=snapshot, comment="collection's").to_list() == [{"_id": 1}]
+            assert await local.count_documents({}, session=snapshot) == 1
+            assert await items.find_one({}, read_concern="snapshot", session=snapshot) == {"_id": 1}
+            # A call's own is refused, before anything is sent.
+            with pytest.raises(ValueError, match='find in a snapshot session cannot take read_concern "majority"'):
+                items.find({}, read_concern="majority", session=snapshot)
+            with pytest.raises(ValueError, match='aggregate in a snapshot session cannot take read_concern "local"'):
+                items.aggregate([], read_concern="local", session=snapshot)
+        if topology == "sharded":
+            return  # mongos does not profile
+        await database.command({"profile": 2})
+        async with client.start_session(snapshot=True) as snapshot:
+            await items.find_one({}, session=snapshot, comment="client's")
+            await local.find({}, session=snapshot, comment="collection's").to_list()
+        await database.command({"profile": 0})
+    for comment in ("client's", "collection's"):
+        sent = ((await profiled(database, comment)) or {}).get("readConcern", {})
+        assert sent.get("level") == "snapshot", comment
+        assert "atClusterTime" in sent or comment == "client's", comment  # the first read sets it

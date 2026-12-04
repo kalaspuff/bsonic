@@ -87,9 +87,10 @@ are plain Rust types and raw BSON (`RawDocumentBuf`):
   client (the same pool, events and metrics) whose operations run on the backend that
   `Backend::with_concerns` returns. Its default returns none, which suits a backend with one copy
   of the data; the driver backend returns one that shares the driver's client and builds each
-  collection with the settings. The view checks the settings first, and refuses read concerns a
-  session cannot read with before anything is sent. In a transaction the transaction's settings
-  apply ([ADR 0013](adr/0013-read-preference-and-concerns.md)).
+  collection with the settings. The view checks the settings first, and refuses the read
+  concerns a causally consistent session cannot read with before anything is sent. In a
+  transaction the transaction's settings apply, and a snapshot session reads through a backend
+  with read concern `"snapshot"` ([ADR 0013](adr/0013-read-preference-and-concerns.md)).
 * **Errors** keep MongoDB's codes and labels. A backend builds them with `Error::server` (the
   kind follows the code) and `Error::duplicate_key`, so callers see the same errors from every
   backend.
