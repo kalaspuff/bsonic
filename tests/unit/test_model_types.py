@@ -58,6 +58,35 @@ def stored(instance: bsonic.Document) -> dict[str, Any]:
     return instance.to_document()
 
 
+@pytest.mark.parametrize(
+    "span", [timedelta.max, timedelta.min, timedelta(days=106_752), timedelta(days=-106_752, microseconds=1)]
+)
+def test_the_longest_durations_are_stored_in_milliseconds_without_overflow(span: timedelta) -> None:
+    # Their microseconds overflow 64 bits (from about 106,751 days); their milliseconds never do.
+    millis = span // timedelta(milliseconds=1)
+    assert stored(Everything(span=span))["span"] == millis
+    assert round_trip(Everything(span=span)).span == timedelta(milliseconds=millis)
+
+
+@pytest.mark.parametrize(
+    "moment",
+    [
+        datetime.max.replace(tzinfo=timezone(timedelta(hours=-1))),
+        datetime(1, 1, 1, 1, tzinfo=timezone(timedelta(hours=5))),
+    ],
+)
+def test_datetimes_outside_the_years_python_holds_in_utc_are_refused(moment: datetime) -> None:
+    with pytest.raises(ValidationError, match="moment") as caught:
+        Everything(moment=moment)
+    assert "years 1 to 9999" in str(caught.value)
+
+
+@pytest.mark.parametrize("amount", [Decimal("sNaN"), Decimal("-NaN"), Decimal("NaN12")])
+def test_decimal_nans_that_decimal128_would_change_are_refused(amount: Decimal) -> None:
+    with pytest.raises(ValidationError, match="decimal128"):
+        Everything(amount=amount)
+
+
 def test_every_type_round_trips() -> None:
     value = Everything(
         text="ünï ✓",
