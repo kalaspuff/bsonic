@@ -87,7 +87,7 @@ class Named(bsonic.Document):
 
 
 class CityStats(bsonic.Document):
-    city: Attr[str] = field(stored_name="_id")
+    city: Attr[str | None] = field(stored_name="_id")
     users: Attr[int]
     average_age: Attr[float | None] = field(default=None)
     total_score: Attr[float] = field(default=0.0)
@@ -261,8 +261,8 @@ async def test_projections_send_constants_as_literals(models: bsonic.Client) -> 
     await people(models)
     cards = await User.aggregate(models).sort(User.name).project(Card, label="$name").limit(2).all()
     assert cards == [Card(name="Ada", label="$name"), Card(name="Alan", label="$name")]
-    renamed = await User.aggregate(models).sort(User.name).project(Card, name=User.address.city).first()
-    assert renamed == Card(name="London")
+    renamed = await User.aggregate(models).sort(User.name).project(Card, label=User.address.city).first()
+    assert renamed == Card(name="Ada", label="London")
     # The documents can hold what MongoDB would read as an operator or a path: values stay values.
     await models.model(User).create(User(name="$age"))
     found = await User.aggregate(models).match(User.name == "$age").project(Card, label="{'$gt': 1}").all()

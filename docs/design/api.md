@@ -1562,7 +1562,7 @@ into a typed result model ([ADR 0024](../adr/0024-model-aggregations.md),
 
 ```python
 class CityStats(bsonic.Document):
-    city: Attr[str] = field(stored_name="_id")
+    city: Attr[str | None] = field(stored_name="_id")
     users: Attr[int]
     average_age: Attr[float | None]
 
