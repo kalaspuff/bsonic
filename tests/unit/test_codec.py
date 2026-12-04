@@ -55,6 +55,13 @@ def element(tag: int, payload: bytes, key: bytes = b"v") -> bytes:
         Decimal("-0"),
         Decimal("NaN"),
         Decimal("1E+6111"),
+        # The limits of what decimal128 holds exactly: 34 digits, exponents -6176 to 6111.
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        Decimal("9" * 34),
+        Decimal("1." + "0" * 33),
+        Decimal("1E-6176"),
+        Decimal("-" + "9" * 34 + "E+6111"),
         ObjectId("0123456789abcdef01234567"),
         Binary(b"\x01\x02", 5),
         Binary(b"old", 2),
@@ -182,6 +189,8 @@ def test_uuids_in_other_representations_stay_binary() -> None:
         (Decimal("-NaN"), "decimal128"),
         (Decimal("NaN12"), "decimal128"),
         (Decimal("1." + "0" * 34), "decimal128"),
+        (Decimal("9" * 35), "decimal128"),
+        (Decimal("1E-6177"), "decimal128"),
         (Decimal("1E+6144"), "decimal128"),
         (Decimal("0E+9999"), "decimal128"),
         # Instants Python's datetime cannot hold in UTC, which bsonic could not read back.
