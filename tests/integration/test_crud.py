@@ -175,6 +175,29 @@ async def test_delete_one_and_delete_many(collection: bsonic.Collection) -> None
     assert (await collection.delete_many({})).deleted_count == 2
 
 
+async def test_reads_and_writes_stop_at_the_documents_they_need(collection: bsonic.Collection) -> None:
+    # The server stops reading once it has the documents a write of one or a limit needs: a
+    # filter that fails on a later document ($size of a string) never runs on it.
+    await collection.insert_many([{"_id": 1, "a": [1]}, {"_id": 2, "a": "x"}])
+    sized = {"$expr": {"$gt": [{"$size": "$a"}, 0]}}
+    assert (await collection.update_one(sized, {"$set": {"b": 1}})).modified_count == 1
+    assert await collection.find_one_and_update(sized, {"$inc": {"b": 1}}, return_document="after") == {
+        "_id": 1,
+        "a": [1],
+        "b": 2,
+    }
+    assert await collection.find(sized, limit=1).to_list() == [{"_id": 1, "a": [1], "b": 2}]
+    assert await collection.find_one(sized) == {"_id": 1, "a": [1], "b": 2}
+    assert await collection.count_documents(sized, limit=1) == 1
+    # Writes of every document, and reads past the limit, run it on the other one.
+    for reading in (collection.update_many(sized, {"$set": {"c": 1}}), collection.find(sized, limit=2).to_list()):
+        with pytest.raises(bsonic.ServerError) as raised:
+            await reading
+        assert raised.value.code == 17124
+    assert (await collection.delete_one(sized)).deleted_count == 1
+    assert await collection.find({}).to_list() == [{"_id": 2, "a": "x"}]
+
+
 async def test_count_documents_with_skip_and_limit(collection: bsonic.Collection) -> None:
     await collection.insert_many([{"n": n} for n in range(10)])
     assert await collection.count_documents() == 10

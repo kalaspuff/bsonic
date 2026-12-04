@@ -2494,7 +2494,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 8 }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') } ]
+answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 13, a: true }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 19, a: Timestamp(1, 1) }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
 the engine refuses this on purpose
 
 ## find
@@ -3104,6 +3104,46 @@ answer: error 15: BSONObj exceeds maximum nested object depth in element with fi
 documents: as above
 find: { filter: { x: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }, sort: { $natural: 2 } }
 answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'filter.x.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### find/limit/the-scan-stops-before-a-document-that-fails
+documents: [ { _id: 3, a: [ 3 ] }, { _id: 1, a: [ 1 ] }, { _id: 4, a: "x" }, { _id: 2, a: [ 2 ] } ]
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, limit: 2 }
+answer: [ { _id: 3, a: [ 3 ] }, { _id: 1, a: [ 1 ] } ]
+
+### find/limit/the-scan-reaches-a-document-that-fails
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, limit: 3 }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### find/limit/skipped-documents-count-towards-the-limit
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, skip: 1, limit: 2 }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### find/limit/without-a-limit-the-scan-reads-every-document
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### find/limit/the-reverse-scan-stops-at-the-limit
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, sort: { $natural: -1 }, limit: 1 }
+answer: [ { _id: 2, a: [ 2 ] } ]
+
+### find/limit/a-sort-reads-every-document
+documents: as above
+find: { filter: { $expr: { $gt: [ { $size: "$a" }, 0 ] } }, sort: { b: 1 }, limit: 1 }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
+
+### find/limit/the-scan-of-the-id-index-stops-at-the-limit
+documents: as above
+find: { filter: { _id: { $gte: 0 }, $expr: { $gt: [ { $size: "$a" }, 0 ] } }, limit: 3 }
+answer: [ { _id: 1, a: [ 1 ] }, { _id: 2, a: [ 2 ] }, { _id: 3, a: [ 3 ] } ]
+
+### find/limit/the-scan-of-the-id-index-reaches-a-document-that-fails
+documents: as above
+find: { filter: { _id: { $gte: 0 }, $expr: { $gt: [ { $size: "$a" }, 0 ] } }, limit: 4 }
+answer: error 17124: Executor error during find command :: caused by :: The argument to $size must be an array, but was of type: string
 
 ## projection
 
@@ -7251,8 +7291,23 @@ documents: as above
 aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $skip: 2 }, { $limit: 2 } ]
 answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
 
-### pipeline/optimize/a-thousand-matches-join
+### pipeline/optimize/a-limit-stops-the-match-before-a-document-that-fails
+documents: [ { _id: 1, a: [ 1 ] }, { _id: 2, a: [ 2 ] }, { _id: 3, a: "x" } ]
+aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 2 } ]
+answer: [ { _id: 1, a: [ 1 ] }, { _id: 2, a: [ 2 ] } ]
+
+### pipeline/optimize/a-skip-and-a-limit-stop-a-count-before-a-document-that-fails
 documents: as above
+aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $skip: 1 }, { $limit: 1 }, { $group: { _id: 1, n: { $sum: 1 } } } ]
+answer: [ { _id: 1, n: 1 } ]
+
+### pipeline/optimize/a-larger-limit-reaches-a-document-that-fails
+documents: as above
+aggregate: [ { $match: { $expr: { $gt: [ { $size: "$a" }, 0 ] } } }, { $limit: 3 } ]
+answer: error 17124: PlanExecutor error during aggregation :: caused by :: The argument to $size must be an array, but was of type: string
+
+### pipeline/optimize/a-thousand-matches-join
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
 aggregate: [ { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $ ... (32013 characters in all)
 answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
 

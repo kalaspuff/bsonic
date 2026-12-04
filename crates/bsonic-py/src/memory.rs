@@ -1,11 +1,10 @@
 //! The in-memory MongoDB of `bsonic.testing`: `MemoryStore`, which `bsonic.Client(store=...)`
 //! connects to (`CoreClient.memory`).
 
-use std::time::Duration;
-
 use bsonic_core::ServerVersion;
 use bsonic_core::backend::memory::{Fault, MemoryOptions, MemoryStore, Topology, WriteConcernFault, code_name};
 use bsonic_core::bson::DateTime;
+use bsonic_core::config::duration;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -47,7 +46,7 @@ impl PyMemoryStore {
         let options = MemoryOptions {
             server_version: ServerVersion::new(version.major, version.minor, 0),
             topology,
-            transaction_lifetime: Duration::from_secs_f64(transaction_lifetime),
+            transaction_lifetime: duration(transaction_lifetime),
         };
         let store = MemoryStore::new(options).map_err(|error| error_in(py, error))?;
         Ok(PyMemoryStore { store })
@@ -111,7 +110,7 @@ impl PyMemoryStore {
         let latency = latency
             .map(|seconds| {
                 if seconds.is_finite() && seconds >= 0.0 {
-                    Ok(Duration::from_secs_f64(seconds))
+                    Ok(duration(seconds))
                 } else {
                     Err(ValidationError::new_err("latency must be a non-negative number of seconds"))
                 }

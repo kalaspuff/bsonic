@@ -162,14 +162,16 @@ impl Find {
     pub fn select_with(&self, documents: &[Doc<'_>], report: &dyn Fn(Error) -> Error) -> Result<Vec<usize>> {
         let skip = usize::try_from(self.skip).unwrap_or(usize::MAX);
         let limit = self.limit.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        // The documents the find skips count towards its limit.
+        let keep = limit.map(|limit| limit.saturating_add(skip));
+        // Without a sort, the server stops reading once it has the documents it returns: the
+        // filter never runs on the others (nor fails on them, through `$expr`).
         let found: Vec<usize> = match &self.order {
-            Order::Natural { forward: false } => self.matching(documents, (0..documents.len()).rev(), report)?,
-            Order::Natural { forward: true } => self.matching(documents, 0..documents.len(), report)?,
-            Order::Sort(_) if self.id_lookup => self.matching(documents, 0..documents.len(), report)?,
+            Order::Natural { forward: false } => self.matching(documents, (0..documents.len()).rev(), keep, report)?,
+            Order::Natural { forward: true } => self.matching(documents, 0..documents.len(), keep, report)?,
+            Order::Sort(_) if self.id_lookup => self.matching(documents, 0..documents.len(), keep, report)?,
             Order::Sort(sort) => {
-                let matched = self.matching(documents, 0..documents.len(), report)?;
-                // The sort keeps the documents the find skips too.
-                let keep = limit.map(|limit| limit.saturating_add(skip));
+                let matched = self.matching(documents, 0..documents.len(), None, report)?;
                 let order = sort.order(&matched, keep, |index| documents[*index]).map_err(report)?;
                 order.into_iter().map(|position| matched[position]).collect()
             }
@@ -177,16 +179,20 @@ impl Find {
         Ok(found.into_iter().skip(skip).take(limit.unwrap_or(usize::MAX)).collect())
     }
 
-    /// The positions of the documents the filter matches, in the order given; an error of
-    /// `$expr` as `report` gives it.
+    /// The positions of the documents the filter matches, in the order given, up to `keep` of
+    /// them; an error of `$expr` as `report` gives it.
     fn matching(
         &self,
         documents: &[Doc<'_>],
         positions: impl Iterator<Item = usize>,
+        keep: Option<usize>,
         report: &dyn Fn(Error) -> Error,
     ) -> Result<Vec<usize>> {
         let mut found = Vec::new();
         for position in positions {
+            if keep.is_some_and(|keep| found.len() >= keep) {
+                break;
+            }
             if self.filter.matches(documents[position]).map_err(report)? {
                 found.push(position);
             }

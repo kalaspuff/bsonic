@@ -177,7 +177,6 @@ class IndexDict(TypedDict):
     collation: Mapping[str, Any] | None
 
 @final
-@final
 class MemoryStore:
     def __new__(
         cls,
@@ -217,6 +216,7 @@ class MemoryStore:
     @staticmethod
     def code_of(name: str) -> int | None: ...
 
+@final
 class CoreClient:
     @staticmethod
     def connect(config: Mapping[str, Any], events: Sequence[str] = ()) -> Awaitable[CoreClient]: ...

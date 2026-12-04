@@ -97,6 +97,13 @@ impl Index {
         let mut hashed = None;
         for element in spec.keys.iter() {
             let (field, kind) = element.map_err(invalid)?;
+            // A wildcard index names its fields by `$**` (`{"$**": 1}`, `{"tags.$**": 1}`), whatever
+            // the kind: refused before the kind, which would accept it as an ascending key.
+            if field.as_str().contains("$**") {
+                return Err(Error::unsupported(
+                    "bsonic's in-memory MongoDB does not implement wildcard indexes; run this against a MongoDB server",
+                ));
+            }
             match kind {
                 RawBsonRef::Int32(_) | RawBsonRef::Int64(_) | RawBsonRef::Double(_) | RawBsonRef::Decimal128(_) => {}
                 RawBsonRef::String("hashed") => hashed = Some(field.as_str().to_owned()),
@@ -104,12 +111,6 @@ impl Index {
                     return Err(Error::unsupported(format!(
                         "bsonic's in-memory MongoDB does not implement {kind} indexes; run this against a MongoDB server"
                     )));
-                }
-                _ if field.as_str().contains("$**") => {
-                    return Err(Error::unsupported(
-                        "bsonic's in-memory MongoDB does not implement wildcard indexes; run this against a MongoDB \
-                         server",
-                    ));
                 }
                 other => {
                     return Err(cannot_create(format!(

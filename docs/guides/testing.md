@@ -86,9 +86,12 @@ What bsonic sends, the way a server answers it:
 - **Sessions and transactions**: snapshot isolation, write conflicts (`WriteConflict`, labelled
   `TransientTransactionError`, which `run_transaction` retries), writes outside a transaction
   that wait for the transaction holding their document, as MongoDB's do, and transactions that
-  run past the store's `transaction_lifetime` (60 s, as MongoDB's default), which it aborts;
-  snapshot reads; retryable reads and writes, which retry after the faults below as the driver
-  does; causally consistent sessions.
+  run past the store's `transaction_lifetime` (60 s, as MongoDB's default), which it aborts; an
+  operation that fails aborts its transaction, whose later operations and commit fail with
+  `NoSuchTransaction` (251), while a fault fails only the operation, as a server's fail point
+  does (but for the first of a transaction, which then never starts); snapshot reads; retryable
+  reads and writes, which retry after the faults below as the driver does; causally consistent
+  sessions.
 - **Write concerns**: as a replica set of one member answers them (`w` above 1 is applied, then
   reported as `UnsatisfiableWriteConcern`; an unknown tag as `UnknownReplWriteConcern`), or as a
   standalone server refuses them.
@@ -123,7 +126,9 @@ answers with a guess.
 - **Time**: nothing takes time unless a fault says so (`latency=`). Reads see the latest data
   whatever their read preference and read concern: the deployment has one copy of it.
 - **Cursors** close as soon as their last batch is read; a server may need one more `getMore`,
-  which returns nothing.
+  which returns nothing. A find reads every document it returns when it is sent (up to its
+  limit, as a server stops there too), where a server reads them a batch at a time: a filter that
+  fails on a document of a later batch (through `$expr`) fails the find rather than a `getMore`.
 - **TTL indexes** delete documents only when `testing.purge_expired()` is called (below).
 - **Databases**: `list_database_names()` leaves out `admin`, `config` and `local`, which a
   server lists.
@@ -183,7 +188,9 @@ await client["admin"].command({
 MongoDB's TTL monitor deletes expired documents every 60 seconds; the in-memory MongoDB deletes
 them when `testing.purge_expired(client, at=datetime)` is called (now by default), and returns
 how many it deleted. A document expires when the field of a TTL index holds a date (in an array,
-the earliest) at least the index's `expire_after` before `at`.
+the earliest) at least the index's `expire_after` before `at`, an aware datetime (such as
+`datetime.now(UTC) + timedelta(hours=1)`; a naive one raises `ValueError`, as bsonic's fields do)
+or seconds since the epoch.
 
 ## Events and costs
 

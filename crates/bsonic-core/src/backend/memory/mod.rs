@@ -101,7 +101,7 @@ pub struct MemoryOptions {
     /// The kind of deployment.
     pub topology: Topology,
     /// How long a transaction may run before the deployment aborts it (MongoDB's
-    /// `transactionLifetimeLimitSeconds`, 60 s).
+    /// `transactionLifetimeLimitSeconds`, 60 s). Capped at [`MAX_DURATION`](crate::config::MAX_DURATION).
     pub transaction_lifetime: Duration,
 }
 
@@ -158,6 +158,12 @@ impl MemoryStore {
         if options.transaction_lifetime.is_zero() {
             return Err(Error::config("transaction_lifetime must be positive"));
         }
+        // Longer lifetimes mean none in practice, and the deadlines of transactions add it to an
+        // `Instant`, whose arithmetic panics past its range.
+        let options = MemoryOptions {
+            transaction_lifetime: options.transaction_lifetime.min(crate::config::MAX_DURATION),
+            ..options
+        };
         Ok(MemoryStore {
             shared: Arc::new(Shared {
                 state: Mutex::new(State::default()),
@@ -414,6 +420,8 @@ impl MemoryBackend {
             attempts_left -= 1;
             metrics::attempt_started();
             let fault = self.take_fault(&command);
+            // Whether the attempt reached the data (a fault fails it before).
+            let mut ran = false;
             let outcome = 'attempt: {
                 if let Some(fault) = &fault {
                     if let Some(latency) = fault.latency {
@@ -431,6 +439,7 @@ impl MemoryBackend {
                     Some(Ok(unsatisfiable)) => unsatisfiable.as_ref(),
                     None => None,
                 };
+                ran = true;
                 let value = match applied.take() {
                     Some(value) => value,
                     None => match self.execute(&command, session.as_deref_mut(), &mut attempt).await {
@@ -468,7 +477,12 @@ impl MemoryBackend {
             match outcome {
                 Ok(value) => return Ok(value),
                 Err(error) if attempts_left > 0 && retries_after(&error, command.retry) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if !ran && let Some(session) = session.as_deref_mut() {
+                        session.faulted(&mut self.store.state.lock());
+                    }
+                    return Err(error);
+                }
             }
         }
     }
@@ -535,7 +549,8 @@ impl MemoryBackend {
         mut session: Option<&mut MemorySession>,
         attempt: &mut (impl FnMut(&mut State, Option<&mut MemorySession>) -> Step<T> + Send),
     ) -> Result<T> {
-        let limit = command.max_time.map(|limit| Instant::now() + limit);
+        // A limit past what the clock counts is none.
+        let limit = command.max_time.and_then(|limit| Instant::now().checked_add(limit));
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::shutdown());
@@ -545,10 +560,14 @@ impl MemoryBackend {
                 self.expire(&mut state);
                 match attempt(&mut state, session.as_deref_mut()) {
                     Step::Done(result) => {
-                        if result.is_err()
+                        if let Err(error) = &result
                             && let Some(session) = session.as_deref_mut()
                         {
-                            session.failed(&mut state);
+                            if refused_as_parsed(error) {
+                                session.faulted(&mut state);
+                            } else {
+                                session.failed(&mut state);
+                            }
                         }
                         return result;
                     }
@@ -1267,6 +1286,13 @@ fn named_only(error: Error) -> Error {
     named
 }
 
+/// Whether MongoDB refuses a command with `error` as it parses it, before the command runs in
+/// the session's transaction (which a failure then leaves as a fail point does): a pipeline stage
+/// that is not one, or that it does not know (checked on 8.0.38).
+fn refused_as_parsed(error: &Error) -> bool {
+    error.kind == ErrorKind::Command && matches!(error.code, Some(40323 | 40324))
+}
+
 /// Whether an error refuses a write rather than the command it is in.
 fn is_write_error(error: &Error) -> bool {
     matches!(error.kind, ErrorKind::Write { .. } | ErrorKind::DuplicateKey { .. })
@@ -1639,9 +1665,7 @@ impl Backend for MemoryBackend {
         // outcome. What the in-memory MongoDB does not implement refuses the whole bulk write
         // before any write is applied.
         let planned: Vec<Result<Planned>> = writes.iter().map(|write| self.plan(&write.model)).collect();
-        if let Some(Err(error)) = planned.iter().find(|plan| plan.as_ref().is_err_and(|error| !is_write_error(error))) {
-            return Err(error.clone());
-        }
+        let refusal = planned.iter().find_map(|plan| plan.as_ref().err().filter(|error| !is_write_error(error)));
         // Writes of several documents make the command one that the client does not retry.
         let multi = writes.iter().any(|write| match &write.model {
             WriteModel::Update(request) => request.many,
@@ -1660,8 +1684,15 @@ impl Backend for MemoryBackend {
         let mut next = 0;
         let mut progress = Progress::default();
         let mut deleted: u64 = 0;
+        // What the in-memory MongoDB does not implement, found as a write ran (a regular
+        // expression past its backtracking limit): that write is not sent.
+        let mut stopped: Option<Error> = None;
         let answered = self
             .run(command, session, |state, mut session| {
+                // Refused as the command runs, so that in a transaction the failure aborts it.
+                if let Some(error) = refusal {
+                    return Step::Done(Err(error.clone()));
+                }
                 while next < count {
                     let Write { namespace, model } = &writes[next];
                     let writer = match writer_of(state, session.as_deref_mut()) {
@@ -1763,6 +1794,20 @@ impl Backend for MemoryBackend {
                                 break;
                             }
                         }
+                        Err(error) if error.kind == ErrorKind::Unsupported => {
+                            stopped.get_or_insert(error);
+                            if writer != Writer::Direct {
+                                if let Some(session) = session.as_deref_mut() {
+                                    session.failed(state);
+                                }
+                                next = count;
+                                break;
+                            }
+                            if ordered {
+                                next = count;
+                                break;
+                            }
+                        }
                         // A write conflict, an aborted transaction: the command fails.
                         Err(error) => return Step::Done(Err(error)),
                     }
@@ -1772,10 +1817,13 @@ impl Backend for MemoryBackend {
             })
             .await;
         match answered {
-            Ok(()) => Ok(BulkWriteOutput { outcomes, write_concern_error: None, error: None }),
+            Ok(()) => match stopped {
+                Some(error) if outcomes.iter().all(|outcome| *outcome == WriteOutcome::NotSent) => Err(error),
+                error => Ok(BulkWriteOutput { outcomes, write_concern_error: None, error }),
+            },
             // Applied, without the acknowledgement the write concern asks for.
             Err(error) if error.kind == ErrorKind::WriteConcern => {
-                Ok(BulkWriteOutput { outcomes, write_concern_error: Some(error), error: None })
+                Ok(BulkWriteOutput { outcomes, write_concern_error: Some(error), error: stopped })
             }
             // Refused before it ran (a write concern a standalone server refuses, a fault), a
             // connection closed or an answer lost, or a failure of the command: as the driver

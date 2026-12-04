@@ -125,11 +125,31 @@ impl MemorySession {
         })
     }
 
-    /// After an operation of the session failed: MongoDB aborts the transaction it ran in.
+    /// After an operation of the session failed: MongoDB aborts the transaction it ran in, and
+    /// answers its later operations and its commit with `NoSuchTransaction`. So it does when the
+    /// operation was the transaction's first, which started it (before reading or writing
+    /// anything, if it failed parsing).
     pub(super) fn failed(&mut self, state: &mut State) {
-        if let Transaction::InProgress { id } = self.transaction {
-            state.abort(id, Aborted::Failed);
-            self.store.changed.notify_waiters();
+        let id = match self.transaction {
+            Transaction::InProgress { id } => id,
+            Transaction::Starting => {
+                let (id, _) = state.begin();
+                self.transaction = Transaction::InProgress { id };
+                id
+            }
+            _ => return,
+        };
+        state.abort(id, Aborted::Failed);
+        self.store.changed.notify_waiters();
+    }
+
+    /// After a fault failed an operation before it ran: a server whose `failCommand` fail point
+    /// fails the first operation of a transaction never starts it, though the client sent its
+    /// `startTransaction`, and answers the later ones with `NoSuchTransaction`; a later operation
+    /// that a fail point fails leaves the transaction as it was.
+    pub(super) fn faulted(&mut self, state: &mut State) {
+        if self.transaction == Transaction::Starting {
+            self.failed(state);
         }
     }
 

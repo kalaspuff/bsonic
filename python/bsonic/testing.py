@@ -31,7 +31,7 @@ server.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -212,15 +212,27 @@ def purge_expired(target: Client | MemoryStore, at: datetime | float | None = No
 
     MongoDB's TTL monitor deletes them every 60 seconds; the in-memory MongoDB deletes them only
     when this is called. A document expires when its indexed field holds a date (in an array,
-    the earliest) at least the index's ``expireAfterSeconds`` before ``at``. Returns how many it
-    deleted.
+    the earliest) at least the index's ``expireAfterSeconds`` before ``at``: an aware datetime,
+    such as ``datetime.now(UTC) + timedelta(hours=1)``, or seconds since the epoch. Returns how
+    many it deleted.
+
+    Raises:
+        ValueError: ``at`` is a naive datetime, which does not say which time it is.
     """
-    moment = at.timestamp() if isinstance(at, datetime) else at
+    if isinstance(at, datetime):
+        if at.utcoffset() is None:
+            raise ValueError(
+                "at must be an aware datetime (have a time zone), such as datetime.now(UTC): "
+                "a naive datetime does not say which time it is"
+            )
+        moment: float | None = at.timestamp()
+    else:
+        moment = at
     return _store(target).purge_expired(moment)
 
 
 @contextlib.contextmanager
-def capture_events(client: Client, pattern: str | EventKind = "*") -> Iterator[list[Event]]:
+def capture_events(client: Client, pattern: str | EventKind = "*") -> Generator[list[Event]]:
     """Collects the events matching ``pattern`` that the client emits inside the block.
 
     Example::

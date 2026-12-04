@@ -149,7 +149,36 @@ pub fn cases() -> Vec<Case> {
     cases.extend(id_index_order());
     cases.extend(parse_order());
     cases.extend(nesting());
+    cases.extend(stops_at_the_limit());
     cases
+}
+
+/// Without a sort, the server stops reading documents once it has those it returns (the
+/// documents it skips count): the filter never runs on the others, so an `$expr` that would fail
+/// on one fails nothing. A sort reads every document first.
+fn stops_at_the_limit() -> Vec<Case> {
+    // `$size` of a string fails as it runs (17124); the documents in the order of `_id` differ
+    // from the order of the collection.
+    let documents = vec![
+        doc! {"_id": 3, "a": [3]},
+        doc! {"_id": 1, "a": [1]},
+        doc! {"_id": 4, "a": "x"},
+        doc! {"_id": 2, "a": [2]},
+    ];
+    let sized = doc! {"$gt": [{"$size": "$a"}, 0]};
+    let scan = |rule: &str| find(format!("find/limit/{rule}"), &documents, doc! {"$expr": sized.clone()});
+    let id_scan =
+        |rule: &str| find(format!("find/limit/{rule}"), &documents, doc! {"_id": {"$gte": 0}, "$expr": sized.clone()});
+    vec![
+        scan("the-scan-stops-before-a-document-that-fails").limit(2),
+        scan("the-scan-reaches-a-document-that-fails").limit(3),
+        scan("skipped-documents-count-towards-the-limit").skip(1).limit(2),
+        scan("without-a-limit-the-scan-reads-every-document"),
+        scan("the-reverse-scan-stops-at-the-limit").sort(doc! {"$natural": -1}).limit(1),
+        scan("a-sort-reads-every-document").sort(doc! {"b": 1}).limit(1),
+        id_scan("the-scan-of-the-id-index-stops-at-the-limit").limit(3),
+        id_scan("the-scan-of-the-id-index-reaches-a-document-that-fails").limit(4),
+    ]
 }
 
 /// `{a: {a: ... 1}}` with `levels` documents.

@@ -57,6 +57,8 @@ fn deep_match(levels: usize) -> Document {
 /// How the server parses pipelines, its optimizer and its query layer.
 pub fn cases() -> Vec<Case> {
     let docs = people();
+    // `$size` of a string fails as it runs (17124).
+    let sized = vec![doc! {"_id": 1, "a": [1]}, doc! {"_id": 2, "a": [2]}, doc! {"_id": 3, "a": "x"}];
     let mut cases = vec![
         // Parsing, in passes: every stage an object, the depth, the names, then each stage.
         pipeline("parse/empty-pipeline-returns-the-collection", &docs, vec![]),
@@ -236,6 +238,29 @@ pub fn cases() -> Vec<Case> {
             "optimize/limit-after-a-skip-after-a-projection",
             &docs,
             vec![doc! {"$set": {"x": {"$divide": [1, "$a"]}}}, doc! {"$skip": 2}, doc! {"$limit": 2}],
+        ),
+        // The leading $match, $skip and $limit go to the query layer, which stops reading once it
+        // has the documents they keep: an $expr that would fail on a later document never runs on
+        // it (a count is such a pipeline, with a $group).
+        pipeline(
+            "optimize/a-limit-stops-the-match-before-a-document-that-fails",
+            &sized,
+            vec![doc! {"$match": {"$expr": {"$gt": [{"$size": "$a"}, 0]}}}, doc! {"$limit": 2}],
+        ),
+        pipeline(
+            "optimize/a-skip-and-a-limit-stop-a-count-before-a-document-that-fails",
+            &sized,
+            vec![
+                doc! {"$match": {"$expr": {"$gt": [{"$size": "$a"}, 0]}}},
+                doc! {"$skip": 1},
+                doc! {"$limit": 1},
+                doc! {"$group": {"_id": 1, "n": {"$sum": 1}}},
+            ],
+        ),
+        pipeline(
+            "optimize/a-larger-limit-reaches-a-document-that-fails",
+            &sized,
+            vec![doc! {"$match": {"$expr": {"$gt": [{"$size": "$a"}, 0]}}}, doc! {"$limit": 3}],
         ),
         // Consecutive $match stages join into one $and of their predicates, however many.
         pipeline("optimize/a-thousand-matches-join", &docs, vec![doc! {"$match": {"a": {"$gte": 0}}}; 1000]),

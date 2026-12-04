@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -57,6 +58,11 @@ def test_the_store_and_its_options_are_checked() -> None:
         MemoryStore(topology="sharded")
     with pytest.raises(bsonic.ConfigurationError, match="transaction_lifetime"):
         MemoryStore(transaction_lifetime=0)
+    # Durations past what a clock can count mean no limit in practice, as bsonic's timeouts do.
+    assert MemoryStore(transaction_lifetime=1e30).transaction_lifetime == 1e9
+    store = MemoryStore()
+    inject_fault(store, commands="find", latency=1e30)
+    assert store.pending_faults == 1
     with pytest.raises(TypeError, match="MemoryStore"):
         bsonic.Client(store="memory")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="in-memory"):
@@ -193,6 +199,9 @@ async def test_purge_expired_deletes_what_ttl_indexes_say_expired() -> None:
         assert [document["_id"] async for document in sessions.find({})] == [2, 3]
         assert purge_expired(store, at=now + timedelta(minutes=2)) == 1
         assert [document["_id"] async for document in sessions.find({})] == [3]
+        # A naive datetime does not say which time it is (the local time would move with the machine).
+        with pytest.raises(ValueError, match="aware"):
+            purge_expired(store, at=datetime.now())
 
 
 async def test_capture_events_collects_what_the_client_emits() -> None:
@@ -214,6 +223,8 @@ async def test_what_it_does_not_implement_it_refuses_naming_it() -> None:
             (items.update_one({}, [{"$set": {"a": 1}}]), "pipeline-style updates"),
             (items.aggregate([{"$facet": {}}]).to_list(), "$facet"),
             (items.create_indexes([bsonic.Index("name", unique=True, collation={"locale": "en"})]), "unique indexes"),
+            (items.create_indexes([bsonic.Index("$**")]), "wildcard indexes"),
+            (items.create_indexes([bsonic.Index("name", "tags.$**")]), "wildcard indexes"),
             (client["db"].command({"explain": {"find": "items"}}), "explain"),
         ]
         for call, named in refusals:
@@ -293,3 +304,96 @@ async def test_a_batch_is_one_bulk_write_command_as_on_mongodb_8() -> None:
             batch.update(first, Counter.n.increment(1))
             batch.create(Counter())
         assert await counters.find().count() == 2
+
+
+async def test_a_batch_write_it_refuses_is_not_sent() -> None:
+    refused = bsonic.raw_filter({"$where": "this.n == 0"})
+    for version in ("8.0", "7.0"):
+        async with memory_client(server_version=version) as client:
+            counters = client.model(Counter)
+            first = await counters.create(Counter())
+            # Alone, it raises what refused it: nothing was written.
+            with pytest.raises(bsonic.UnsupportedFeatureError, match=r"\$where"):
+                async with client.batch_writer() as batch:
+                    batch.update(first, Counter.n.increment(1), condition=refused)
+            batch = client.batch_writer()
+            batch.create(Counter())
+            batch.update(first, Counter.n.increment(1), condition=refused)
+            if version == "8.0":
+                # One bulkWrite command: refused before any of its writes is applied.
+                with pytest.raises(bsonic.UnsupportedFeatureError, match=r"\$where"):
+                    await batch.flush()
+                assert await counters.find().count() == 1
+            else:
+                # A request per write (7.0): the others are written, and the refused one is unsent.
+                with pytest.raises(bsonic.BatchWriteError) as raised:
+                    await batch.flush()
+                assert (raised.value.result.created, raised.value.failed, len(raised.value.unsent)) == (1, (), 1)
+                assert isinstance(raised.value.__cause__, bsonic.UnsupportedFeatureError)
+            assert (await counters.get_or_raise(first.id)).n == 0
+
+
+async def test_an_operation_that_fails_aborts_its_transaction_as_on_a_server() -> None:
+    async with memory_client() as client:
+        items = client["db"]["items"]
+        await items.insert_one({"_id": 1, "a": 1})
+        failing = {
+            "a bad operator": lambda session: items.find_one({"a": {"$bad": 1}}, session=session),
+            "a bad modifier": lambda session: items.update_one({"_id": 1}, {"$bad": {"a": 1}}, session=session),
+            "a run-time error": lambda session: items.find_one(
+                {"$expr": {"$gt": [{"$size": "$a"}, 0]}}, session=session
+            ),
+            "a duplicate key": lambda session: items.insert_one({"_id": 1}, session=session),
+            "a refusal": lambda session: items.find_one({"$text": {"$search": "x"}}, session=session),
+        }
+        for name, operation in failing.items():
+            for first in (True, False):
+                async with client.start_session() as session:
+                    await session.start_transaction()
+                    if not first:
+                        await items.update_one({"_id": 1}, {"$inc": {"n": 1}}, session=session)
+                    with pytest.raises(bsonic.BsonicError):
+                        await operation(session)
+                    # The deployment aborted the transaction, whether the failed operation was its
+                    # first (which started it) or not.
+                    with pytest.raises(bsonic.ServerError) as raised:
+                        await items.insert_one({"name": name}, session=session)
+                    assert raised.value.code == 251, (name, first)
+                    assert "TransientTransactionError" in raised.value.labels
+                    with pytest.raises(bsonic.ServerError) as commit:
+                        await session.commit_transaction()
+                    assert commit.value.code == 251
+        assert await items.find({}).to_list() == [{"_id": 1, "a": 1}]
+
+        # A fault fails an operation as a fail point does, and a server refuses a pipeline stage it
+        # does not know as it parses the command, before it runs in the transaction: the
+        # transaction of a first operation never starts (though the client sent startTransaction),
+        # and that of a later one goes on.
+        def faulted(session: bsonic.Session) -> Awaitable[object]:
+            inject_fault(client, commands="find", error=2)
+            return items.find_one({}, session=session)
+
+        refused = {
+            "a fault": faulted,
+            "an unknown stage": lambda session: items.aggregate([{"$bad": {}}], session=session).to_list(),
+        }
+        for name, operation in refused.items():
+            for first in (True, False):
+                async with client.start_session() as session:
+                    await session.start_transaction()
+                    if not first:
+                        await items.update_one({"_id": 1}, {"$inc": {"n": 1}}, session=session)
+                    with pytest.raises(bsonic.ServerError):
+                        await operation(session)
+                    if first:
+                        with pytest.raises(bsonic.ServerError) as raised:
+                            await items.insert_one({"name": name}, session=session)
+                        assert raised.value.code == 251, name
+                    else:
+                        await items.insert_one({"name": name}, session=session)
+                        await session.commit_transaction()
+        assert await items.find({}, projection={"_id": 0}).to_list() == [
+            {"a": 1, "n": 2},
+            {"name": "a fault"},
+            {"name": "an unknown stage"},
+        ]
