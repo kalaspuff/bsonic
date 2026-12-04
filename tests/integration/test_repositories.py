@@ -263,6 +263,46 @@ async def test_upgraded_documents_are_read_and_saved_upgraded(models: bsonic.Cli
     assert await repository.collection.count_documents({"_id": gone}) == 0
 
 
+
+class Frozen(bsonic.Model, collection="frozen"):
+    code: Attr[str] = field(immutable=True, read_names=("legacy_code",))
+    level: Attr[int] = field(immutable=True)
+    note: Attr[str] = field(default="")
+
+    @bsonic.upgrade
+    @classmethod
+    def from_text(cls, document: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(document.get("level"), str):
+            document["level"] = int(document["level"])
+        return document
+
+
+async def test_immutable_fields_moved_or_upgraded_are_unchanged(models: bsonic.Client) -> None:
+    frozen = models.model(Frozen)
+    moved, upgraded = ObjectId(), ObjectId()
+    await frozen.collection.insert_many(
+        [{"_id": moved, "legacy_code": "A", "level": 1}, {"_id": upgraded, "code": "B", "level": "2"}]
+    )
+    first = await frozen.get_or_raise(moved)
+    await first.update(Frozen.note.set("x"))  # read under an old name: no unsaved change
+    first.note = "y"
+    await first.save()  # moves code to its stored name
+    assert await stored(models, Frozen, moved) == {"_id": moved, "level": 1, "note": "y", "code": "A"}
+    second = await frozen.get_or_raise(upgraded)
+    await second.update(Frozen.note.set("x"))  # upgraded: no unsaved change either
+    await frozen.collection.update_one({"_id": upgraded}, {"$set": {"level": "2"}})
+    third = await frozen.get_or_raise(upgraded)
+    third.note = "z"
+    await third.save()  # the upgrade changed how level is stored, not its value
+    assert await stored(models, Frozen, upgraded) == {"_id": upgraded, "code": "B", "level": 2, "note": "z"}
+    await frozen.collection.update_one({"_id": upgraded}, {"$set": {"level": "2"}})
+    await frozen.put(await frozen.get_or_raise(upgraded))
+    assert (await stored(models, Frozen, upgraded))["level"] == 2
+    changed = await frozen.get_or_raise(moved)
+    changed.code = "C"
+    with pytest.raises(ValueError, match="Frozen.code is immutable"):
+        await changed.save()
+
 # ---- put ---------------------------------------------------------------------------------------
 
 

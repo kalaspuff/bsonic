@@ -18,6 +18,7 @@ Subclass ``Repository[User]`` to keep the queries of an aggregate in one place::
 from __future__ import annotations
 
 import contextlib
+import copy as _copy
 import inspect
 import secrets
 import types
@@ -563,9 +564,8 @@ class Repository[M: Model]:
             _run_validators(instance, kind.schema)
         raw = _get(instance, "_bsonic_raw")
         if kind.immutable and raw is not MISSING and raw is not None:
-            _, baseline, _ = self._baseline(instance, kind, raw)
-            changes, removals = _core.diff_documents(_core.encode_model(kind.schema.plan, instance), baseline)
-            _refuse_immutable(cls, kind, changes, removals)
+            _, as_read, _, _ = self._baseline(instance, kind, raw)
+            _refuse_immutable(cls, kind, *_core.diff_documents(_core.encode_model(kind.schema.plan, instance), as_read))
         now = _now()
         created = MISSING
         if kind.created_at is not None:
@@ -609,12 +609,14 @@ class Repository[M: Model]:
         await _run_hooks(instance, schema, "before_save")
         if schema.validators:
             _run_validators(instance, schema)
-        loaded, baseline, old_keys = self._baseline(instance, kind, raw)
+        loaded, as_read, baseline, old_keys = self._baseline(instance, kind, raw)
         current = _core.encode_model(schema.plan, instance)
         changes, removals = _core.diff_documents(current, baseline)
         if changes is None and removals is None and not old_keys:
             return instance
-        _refuse_immutable(cls, kind, changes, removals)
+        if kind.immutable:
+            # Against the instance as read: a field moved from an old key, or upgraded, is no change.
+            _refuse_immutable(cls, kind, *_core.diff_documents(current, as_read))
         stamps = _stamps(kind, _now(), created=None)
         if stamps:
             current = _core.encode_model(schema.plan, instance, stamps)
@@ -637,30 +639,44 @@ class Repository[M: Model]:
         await _run_hooks(instance, schema, "after_save")
         return instance
 
-    def _baseline(self, instance: Any, kind: _Kind, raw: bytes) -> tuple[Any, bytes, list[str]]:
-        """The instance as read, its encoding, and the old keys of renamed fields that the document holds.
+    def _baseline(self, instance: Any, kind: _Kind, raw: bytes) -> tuple[Any, bytes, bytes, list[str]]:
+        """The instance as read, its encoding, the encoding that writes compare with, and old keys.
 
         The document is decoded again and encoded, so that what decoding normalizes (a default for
-        a missing key, an int64 that fits an int32) never looks like a change. A document that
-        needed an upgrade is compared with its stored bytes: saving it writes what the upgrade
-        changed.
+        a missing key, an int64 that fits an int32) never looks like a change: changes of the
+        instance are differences from that encoding. What a write sends differs from it where the
+        document is not stored as the model reads it. A field read under one of its ``read_names``
+        is missing from the encoding that writes compare with, so that it is written under its
+        stored name (the last item lists the old keys to remove). A document that needed an upgrade
+        is compared with its stored bytes, so that saving it writes what the upgrade changed.
         """
         plan = kind.schema.plan
         try:
             loaded = _core.decode_model(plan, raw, keep_raw=False)
-        except DocumentDecodeError:
-            return None, raw, []
+        except DocumentDecodeError as error:
+            try:
+                upgraded = self._upgraded(raw, error)
+            except DocumentDecodeError:
+                return None, raw, raw, []
+            return upgraded, bytes(_core.encode_model(plan, upgraded)), raw, []
+        as_read = bytes(_core.encode_model(plan, loaded))
+        if not kind.renamed:
+            return loaded, as_read, as_read, []
         old_keys: list[str] = []
-        if kind.renamed:
-            keys = _core.decode(raw).keys()
-            for name, stored, olds in kind.renamed:
-                present = [old for old in olds if old in keys]
-                if not present:
-                    continue
-                old_keys.extend(present)
-                if stored not in keys:  # read from an old key: written under the stored name
-                    object.__delattr__(loaded, name)
-        return loaded, bytes(_core.encode_model(plan, loaded)), old_keys
+        moved: Any = None
+        keys = _core.decode(raw).keys()
+        for name, stored, olds in kind.renamed:
+            present = [old for old in olds if old in keys]
+            if not present:
+                continue
+            old_keys.extend(present)
+            if stored not in keys:  # read from an old key: written under the stored name
+                if moved is None:
+                    moved = _copy.copy(loaded)
+                object.__delattr__(moved, name)
+        if moved is None:
+            return loaded, as_read, as_read, old_keys
+        return loaded, as_read, bytes(_core.encode_model(plan, moved)), old_keys
 
     def _write_filter(
         self, id_value: Any, kind: _Kind, expected: Any, conditions: list[dict[str, Any]]
@@ -1180,9 +1196,8 @@ def _refuse_immutable(cls: type, kind: _Kind, changes: RawDocument | None, remov
 
 def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:
     """Refuses an update of an instance whose fields changed since it was read: its refresh would lose them."""
-    _, baseline, old_keys = repository._baseline(instance, kind, raw)
-    del old_keys  # a key read under an old name is no change of the instance's
-    changes, removals = _core.diff_documents(_core.encode_model(kind.schema.plan, instance), baseline)
+    _, as_read, _, _ = repository._baseline(instance, kind, raw)  # a key read under an old name is no change
+    changes, removals = _core.diff_documents(_core.encode_model(kind.schema.plan, instance), as_read)
     if changes is None and removals is None:
         return
     by_stored = kind.schema.by_stored
