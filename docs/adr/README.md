@@ -29,3 +29,4 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0017](0017-batch-writes.md) | Batches give each write its own outcome on every MongoDB version: one `bulkWrite` on 8.0, a request per conditional write before | Accepted |
 | [0018](0018-no-unsafe-code.md) | No `unsafe` code in either crate: instances are built with safe PyO3 calls, since a bug must raise rather than crash | Accepted |
 | [0019](0019-in-memory-mongodb.md) | An in-memory MongoDB behind the backend port, answering what bsonic sends and refusing the rest by name | Accepted |
+| [0020](0020-pydantic-models.md) | Pydantic models built in Rust as `model_construct()` builds them when that gives what validation would, and validated by pydantic per document otherwise | Accepted |

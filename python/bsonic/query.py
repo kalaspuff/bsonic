@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from bsonic._core import RawBatch
     from bsonic.cursor import RawBatchCursor
     from bsonic.errors import DocumentDecodeError
-    from bsonic.models import Model
+    from bsonic.models import _Persistence
     from bsonic.repository import Repository
 
 __all__ = ["DecodeErrorPolicy", "Page", "Query", "QueryCursor"]
@@ -84,7 +84,7 @@ class Page[M]:
         return len(self.items)
 
 
-class Query[M: Model]:
+class Query[M: _Persistence]:
     """The documents of a model that a filter finds, in an order; immutable, read on demand.
 
     Build it with the repository's :meth:`~bsonic.Repository.find` (or ``Model.find(client,
@@ -410,7 +410,7 @@ class Query[M: Model]:
         return Page(items, cursor)
 
 
-class QueryCursor[M: Model]:
+class QueryCursor[M: _Persistence]:
     """The instances of a query, read batch by batch with the next batch in flight.
 
     ``async for`` over a :class:`Query` uses one; ``async with query.cursor()`` closes its server

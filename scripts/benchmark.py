@@ -10,6 +10,10 @@ by:
 
 - bsonic models: a repository (``client.model(User)``), which validates what it writes and reads
   documents straight into instances;
+- bsonic + pydantic: the same with a ``bsonic.PydanticModel``, when pydantic is installed; its
+  reads build instances as ``model_construct()`` does;
+- bsonic + pydantic, validated: the same model with ``validate_reads=True``, which has pydantic
+  validate each document it reads (as a model with validators does);
 - bsonic dicts: a ``bsonic.Collection``;
 - PyMongo dicts: PyMongo's ``AsyncMongoClient``, when it is installed;
 - PyMongo + dataclasses: the same dicts turned into slots dataclasses, and back with ``asdict()``;
@@ -59,9 +63,17 @@ from bsonic import Attr, field
 DOCUMENTS = 100_000
 SIZES = (100, 10_000, 100_000)
 BATCH = 1_000
-VARIANTS = ("bsonic models", "bsonic dicts", "PyMongo dicts", "PyMongo + dataclasses", "PyMongo + pydantic")
+VARIANTS = (
+    "bsonic models",
+    "bsonic + pydantic",
+    "bsonic + pydantic, validated",
+    "bsonic dicts",
+    "PyMongo dicts",
+    "PyMongo + dataclasses",
+    "PyMongo + pydantic",
+)
 # The README's columns.
-SUMMARY = ("bsonic models", "PyMongo dicts", "PyMongo + dataclasses", "PyMongo + pydantic")
+SUMMARY = ("bsonic models", "bsonic + pydantic", "PyMongo dicts", "PyMongo + dataclasses", "PyMongo + pydantic")
 
 type Call = Callable[[], Awaitable[object]]
 
@@ -159,6 +171,49 @@ def pydantic_models() -> Any:
         address: AddressModel
 
     return UserModel
+
+
+@dataclasses.dataclass
+class PydanticModels:
+    """The ``bsonic.PydanticModel`` s of the documents: read as built, read validated, and inserted."""
+
+    user: Any
+    validated: Any
+    written: Any
+
+
+def bsonic_pydantic_models() -> PydanticModels:
+    """The models of the documents as ``bsonic.PydanticModel`` s (pydantic is optional)."""
+    pydantic = importlib.import_module("pydantic")
+
+    class PydanticAddress(pydantic.BaseModel):
+        street: str
+        city: str
+        postcode: str
+        country: str
+
+    class PydanticFields(bsonic.PydanticModel, abstract=True):
+        name: str
+        email: str
+        age: int
+        score: float
+        active: bool
+        status: str
+        tags: list[str] = pydantic.Field(default_factory=list)
+        balance: int = 0
+        created_at: datetime
+        address: PydanticAddress
+
+    class PydanticUser(PydanticFields, collection="users"):
+        pass
+
+    class ValidatedUser(PydanticFields, collection="users", validate_reads=True):
+        pass
+
+    class PydanticWritten(PydanticFields, collection="writes"):
+        pass
+
+    return PydanticModels(PydanticUser, ValidatedUser, PydanticWritten)
 
 
 # ---- documents ----------------------------------------------------------------------------------
@@ -265,6 +320,7 @@ class Setup:
     database: str
     pymongo: Any  # an AsyncMongoClient, or None
     user_model: Any  # the pydantic model, or None
+    pydantic: PydanticModels | None  # bsonic's pydantic models, or None
 
 
 async def seed(setup: Setup, documents: int) -> list[bsonic.ObjectId]:
@@ -296,12 +352,23 @@ async def reads(
         "bsonic dicts": lambda: documents.find_one({"_id": next_id()}),
     }
     many: dict[int, dict[str, Call]] = {
-        size: {
-            "bsonic models": lambda size=size: users.find().limit(size).all(),
-            "bsonic dicts": lambda size=size: documents.find({}, limit=size).to_list(),
-        }
-        for size in sizes
+        size: {"bsonic models": lambda size=size: users.find().limit(size).all()} for size in sizes
     }
+    if setup.pydantic is not None:
+        exact = setup.client.model(setup.pydantic.user)
+        validated = setup.client.model(setup.pydantic.validated)
+        one |= {
+            "bsonic + pydantic": lambda: exact.get(next_id()),
+            "bsonic + pydantic, validated": lambda: validated.get(next_id()),
+        }
+        for size, variants in many.items():
+            variants |= {
+                "bsonic + pydantic": lambda size=size: exact.find().limit(size).all(),
+                "bsonic + pydantic, validated": lambda size=size: validated.find().limit(size).all(),
+            }
+    one["bsonic dicts"] = one.pop("bsonic dicts")  # in the order of the tables
+    for size, variants in many.items():
+        variants["bsonic dicts"] = lambda size=size: documents.find({}, limit=size).to_list()
     if setup.pymongo is not None:
         collection = setup.pymongo[setup.database]["users"]
         object_id = importlib.import_module("bson").ObjectId
@@ -353,8 +420,15 @@ async def writes(setup: Setup, rounds: int, seconds: float) -> dict[str, dict[st
     }
     batch: dict[str, Call] = {
         "bsonic models": lambda: written.batch_create([model(Written, each) for each in fields]),
-        "bsonic dicts": lambda: documents.insert_many([plain(each) for each in fields]),
     }
+    if setup.pydantic is not None:
+        written_class = setup.pydantic.written
+        written_pydantic = setup.client.model(written_class)
+        # Built from the fields as a request's body is, which pydantic validates.
+        one["bsonic + pydantic"] = lambda: written_pydantic.create(written_class(**first))
+        batch["bsonic + pydantic"] = lambda: written_pydantic.batch_create([written_class(**each) for each in fields])
+    one["bsonic dicts"] = one.pop("bsonic dicts")  # in the order of the tables
+    batch["bsonic dicts"] = lambda: documents.insert_many([plain(each) for each in fields])
     if setup.pymongo is not None:
         collection = setup.pymongo[setup.database]["writes"]
         object_id = importlib.import_module("bson").ObjectId
@@ -442,14 +516,17 @@ def summary(results: dict[str, dict[str, Timing]]) -> str:
 async def run(arguments: argparse.Namespace) -> int:
     pymongo = importlib.import_module("pymongo").AsyncMongoClient(arguments.uri) if installed("pymongo") else None
     user_model = pydantic_models() if pymongo is not None and installed("pydantic") else None
+    # A build of bsonic from before PydanticModel (to compare against) is measured without it.
+    with_pydantic = installed("pydantic") and "PydanticModel" in bsonic.__all__
     client = bsonic.Client(arguments.uri, default_database=arguments.database)
     try:
         print(environment(await client.server_version()))
         if pymongo is None:
             print("PyMongo is not installed: only bsonic is measured (uv run --with pymongo --with pydantic ...)")
-        elif user_model is None:
-            print("pydantic is not installed: PyMongo + pydantic is skipped (uv run --with pydantic ...)")
-        setup = Setup(client, arguments.database, pymongo, user_model)
+        if not installed("pydantic"):
+            print("pydantic is not installed: the pydantic variants are skipped (uv run --with pydantic ...)")
+        pydantic = bsonic_pydantic_models() if with_pydantic else None
+        setup = Setup(client, arguments.database, pymongo, user_model, pydantic)
         sizes = tuple(size for size in arguments.sizes if size <= arguments.documents)
         ids = await seed(setup, arguments.documents)
         results = await reads(setup, ids, sizes, arguments.rounds, arguments.seconds)

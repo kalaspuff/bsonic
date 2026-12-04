@@ -36,9 +36,9 @@ dynamic = ["version"]
 dependencies = []
 
 [project.optional-dependencies]
-pydantic = ["pydantic>=2.7"]
+pydantic = ["pydantic>=2.11"]
 otel = ["opentelemetry-api>=1.25"]
-all = ["pydantic>=2.7", "opentelemetry-api>=1.25"]
+all = ["pydantic>=2.11", "opentelemetry-api>=1.25"]
 
 [project.urls]
 Homepage = "https://github.com/kalaspuff/bsonic"
@@ -63,6 +63,8 @@ test = [
     "opentelemetry-sdk>=1.25",
     # The asyncio bridge under uvloop (BSONIC_TEST_EVENT_LOOP=uvloop).
     "uvloop>=0.21; sys_platform != 'win32'",
+    # bsonic.PydanticModel (the pydantic extra).
+    "pydantic>=2.11",
 ]
 lint = [
     "ruff>=0.17",

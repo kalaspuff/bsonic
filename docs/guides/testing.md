@@ -73,7 +73,8 @@ What bsonic sends, the way a server answers it:
   `$unwind`, `$group`, `$count` and `$lookup`.
 - **Models**: everything repositories and instances do (`create`, `get`, `find` and its
   queries and keyset pages, `save` of what changed, `update`, `put`, `delete`,
-  `get_or_create`, version checks), since they send the commands above.
+  `get_or_create`, version checks), of `bsonic.Model` and [`bsonic.PydanticModel`](pydantic.md)
+  alike, since they send the commands above.
 - **Batches**: `batch_create()`, `batch_put()`, `batch_delete()` and `client.batch_writer()`,
   as one `bulkWrite` command as MongoDB 8.0 (an outcome for each write, ordered or not), and as
   a request per write as 7.0, which has no `bulkWrite`.

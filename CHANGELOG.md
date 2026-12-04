@@ -208,6 +208,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`Client(store=...)`); `capture_events()` collects a client's events. An insert takes about 66 µs,
   against 315 µs on a local `mongod` ([Testing](docs/guides/testing.md), [ADR
   0019](docs/adr/0019-in-memory-mongodb.md)).
+- Pydantic models (`bsonic[pydantic]`): `bsonic.PydanticModel` is a pydantic model that is also a
+  bsonic model, with repositories, typed paths, saves of what changed with a version check, update
+  actions, unique errors, indexes, polymorphic subclasses and batches. Field options are
+  `Annotated` markers (`bsonic.Id()`, `Unique()`, `Indexed()`, `StoredName()`, `CreatedAt()`,
+  `UpdatedAt()`, `Version()`, `TTL()` and `UseCodec()`); `bsonic.attr(Customer.visits)` types a
+  class attribute as its path for type checkers. Plain `BaseModel`s nest as embedded documents (in
+  native models too), existing models are stored by subclassing them, and types bsonic does not
+  know (`HttpUrl`, IP addresses, dataclasses, ...) are stored as pydantic dumps them to JSON.
+  Reads build instances in Rust as `model_construct()` does, or have pydantic validate each
+  document when validators, `model_post_init()`, `extra="allow"` or configuration would change
+  what reading gives: 100,000 documents took 388 ms of CPU, and 470 ms validated, against 1.07 s
+  for PyMongo with `model_validate()` ([Pydantic models](docs/guides/pydantic.md), [ADR
+  0020](docs/adr/0020-pydantic-models.md)). bsonic imports pydantic only when a program uses
+  `bsonic.PydanticModel`.
+- `validate_reads=True`, a class keyword of models: each document read is validated as
+  constructing the instance would (constraints, validators, embedded documents and model
+  validators), for collections that other programs write too; a document that fails is a
+  `DocumentDecodeError`, which queries raise, skip or replace as `on_decode_error=` says.
 
 ## [0.1.0] - Unreleased
 

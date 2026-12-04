@@ -49,7 +49,7 @@ from bsonic.errors import (
     WriteConcernError,
     WriteOutcomeUnknownError,
 )
-from bsonic.models import Model, _get
+from bsonic.models import _get, _Persistence
 from bsonic.repository import Repository, _compiled, _run_hooks
 from bsonic.results import BatchWriteResult
 
@@ -109,7 +109,7 @@ class Queued:
 
     @property
     def model(self) -> type:
-        return type(self.target) if isinstance(self.target, Model) else self.repository.model_class
+        return type(self.target) if isinstance(self.target, _Persistence) else self.repository.model_class
 
     def described(self) -> BatchWrite:
         return BatchWrite(self.kind, self.target, self.model)
@@ -544,7 +544,7 @@ class BatchWriter:
             TypeError: ``instance`` is not an instance of a model with a collection.
             ValueError: The batch writes ``instance`` already.
         """
-        if not isinstance(instance, Model):
+        if not isinstance(instance, _Persistence):
             raise TypeError(f"batch.{method}() takes an instance of a model, got {type(instance).__name__}")
         if id(instance) in self._instances:
             raise ValueError(
@@ -560,7 +560,7 @@ class BatchWriter:
         self._pending.append(entry)
         self._instances.add(id(entry.target))
 
-    def create(self, instance: Model, /) -> None:
+    def create(self, instance: _Persistence, /) -> None:
         """Queues the creation of the instance's document, as :meth:`Repository.create` makes it.
 
         Raises:
@@ -569,7 +569,7 @@ class BatchWriter:
         """
         self._queue(Queued("create", self._repository(instance, "create"), instance))
 
-    def put(self, instance: Model, /) -> None:
+    def put(self, instance: _Persistence, /) -> None:
         """Queues the write of the whole instance, as :meth:`Repository.put` makes it.
 
         Raises:
@@ -578,7 +578,7 @@ class BatchWriter:
         """
         self._queue(Queued("put", self._repository(instance, "put"), instance))
 
-    def save(self, instance: Model, /, *, condition: Condition | bool | None = None) -> None:
+    def save(self, instance: _Persistence, /, *, condition: Condition | bool | None = None) -> None:
         """Queues the write of what changed in the instance, as :meth:`Repository.save` makes it.
 
         An instance that changed nothing is not sent; one that was never read is created.
@@ -596,7 +596,7 @@ class BatchWriter:
 
     def update(
         self,
-        instance: Model,
+        instance: _Persistence,
         /,
         *actions: UpdateAction | RawPipeline,
         condition: Condition | bool | None = None,
@@ -615,7 +615,7 @@ class BatchWriter:
         plan = repository._plan_update(instance, actions, condition, upsert, {}, "update")
         self._queue(Queued("update", repository, instance, condition, plan))
 
-    def delete(self, instance: Model, /, *, condition: Condition | bool | None = None) -> None:
+    def delete(self, instance: _Persistence, /, *, condition: Condition | bool | None = None) -> None:
         """Queues the delete of the instance's document, as :meth:`Repository.delete` makes it.
 
         A document that is gone already counts as no delete, and is no error.

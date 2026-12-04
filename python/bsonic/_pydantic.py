@@ -1,0 +1,1290 @@
+"""Pydantic models as bsonic models (``uv add 'bsonic[pydantic]'``).
+
+::
+
+    from datetime import datetime
+    from typing import Annotated
+
+    from pydantic import BaseModel, Field, HttpUrl
+
+    import bsonic
+
+
+    class Address(BaseModel):  # plain pydantic models nest as embedded documents
+        street: str
+        city: str
+
+
+    class Customer(bsonic.PydanticModel, collection="customers"):
+        email: Annotated[str, bsonic.Unique()]
+        name: str = Field(min_length=1)
+        website: HttpUrl | None = None  # stored as pydantic dumps it to JSON
+        address: Address | None = None
+        created_at: Annotated[datetime | None, bsonic.CreatedAt()] = None
+
+        by_city = bsonic.Index("address.city")
+
+A :class:`PydanticModel` is a pydantic model and a bsonic model: pydantic validates its values,
+and bsonic stores them with the Rust plans of native models. Reads build the instances of *exact*
+models in Rust, as ``model_construct()`` builds them, and have pydantic validate the others
+(docs/adr/0020-pydantic-models.md). Field options are ``Annotated`` markers
+(:class:`bsonic.Unique`, :class:`bsonic.StoredName`, ...); class attributes are paths at runtime
+(``Customer.name == "Ada"``), and :func:`bsonic.attr` types them for type checkers.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy as _copy
+import datetime as _dt
+import enum
+import functools
+import sys
+import typing
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast, dataclass_transform, override
+
+import annotated_types
+from pydantic import (
+    AliasChoices,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    FutureDate,
+    FutureDatetime,
+    NaiveDatetime,
+    PastDate,
+    PastDatetime,
+    PrivateAttr,
+    PydanticSchemaGenerationError,
+    PydanticUndefinedAnnotation,
+    SecretBytes,
+    SecretStr,
+    StringConstraints,
+    TypeAdapter,
+)
+from pydantic import ValidationError as PydanticValidationError
+from pydantic._internal._model_construction import ModelMetaclass, build_lenient_weakvaluedict
+from pydantic._internal._typing_extra import parent_frame_namespace
+from pydantic.fields import FieldInfo as PydanticFieldInfo
+from pydantic.functional_serializers import PlainSerializer, WrapSerializer
+from pydantic.json_schema import Examples, SkipJsonSchema, WithJsonSchema
+from pydantic.types import AllowInfNan, Discriminator, FailFast, Strict, Tag
+from pydantic_core import PydanticUndefined, SchemaValidator
+
+from bsonic import _core
+from bsonic._schema import (
+    _ALL_BSON,
+    _BUILD_LOCK,
+    _TAG_TYPES,
+    Declared,
+    FieldSpec,
+    Invalid,
+    Key,
+    Schema,
+    TypeSpec,
+    _check_datetime,
+    _check_timedelta,
+    _is_immutable,
+    check_key,
+    finish,
+    raise_invalid,
+    render,
+    resolve_type,
+    schema_of,
+)
+from bsonic.attributes import (
+    MISSING,
+    TTL,
+    CreatedAt,
+    FieldInfo,
+    Id,
+    Indexed,
+    Role,
+    StoredName,
+    Unique,
+    UpdatedAt,
+    UseCodec,
+    Version,
+)
+from bsonic.collection import Index
+from bsonic.errors import FieldError
+from bsonic.expressions import Attr
+from bsonic.indexes import ShardKey, check_declarations, model_indexes, shard_key_of
+from bsonic.models import (
+    _MODEL_SLOTS,
+    ModelOptions,
+    _decode,
+    _get,
+    _Persistence,
+    check_concrete_bases,
+    collect_methods,
+    resolve_options,
+)
+from bsonic.types import ObjectId
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping
+
+    from bsonic._core import DocumentPlan
+    from bsonic.query import DecodeErrorPolicy
+
+__all__ = ["PydanticModel", "build_schema", "discriminator_of", "prepare"]
+
+#: bsonic's markers. Pydantic keeps them in a field's metadata and ignores them.
+_MARKERS: Final = (Id, Unique, Indexed, StoredName, CreatedAt, UpdatedAt, Version, TTL, UseCodec)
+_ROLES: Final[dict[type, Role]] = {
+    Id: "id",
+    CreatedAt: "created_at",
+    UpdatedAt: "updated_at",
+    Version: "version",
+    TTL: "ttl",
+}
+#: Metadata that only serializes or describes values (or makes validation strict, which decoding
+#: is): validating values with it gives what constructing an instance of them does.
+_INERT: Final = (
+    Strict,
+    AllowInfNan,
+    FailFast,
+    PlainSerializer,
+    WrapSerializer,
+    WithJsonSchema,
+    cast("type", SkipJsonSchema),  # a class at runtime, an alias to type checkers
+    Examples,
+    Discriminator,
+    Tag,
+)
+#: The options of ``StringConstraints`` that change values (its others are checks).
+_TRANSFORMS: Final = ("strip_whitespace", "to_lower", "to_upper")
+#: Configuration that changes values as pydantic validates them.
+_CONFIG_TRANSFORMS: Final = (
+    "str_strip_whitespace",
+    "str_to_lower",
+    "str_to_upper",
+    "use_enum_values",
+    "validate_default",
+)
+#: Kinds whose values a write normalizes: BSON keeps milliseconds of dates and durations in UTC.
+_TIME_KINDS: Final = frozenset({"datetime", "timedelta", "any"})
+
+
+# ---- class creation ------------------------------------------------------------------------------
+
+#: Whether pydantic is building a ``PydanticModel`` class in this context (see ``_ModelMetaclass``).
+_BUILDING: ContextVar[bool] = ContextVar("bsonic_pydantic_building", default=False)
+
+
+# Type checkers apply a metaclass's `dataclass_transform` only to classes built by that very
+# metaclass, not by a subclass of it: without repeating pydantic's, pyright and mypy would type the
+# constructor (and `create()`) of every `PydanticModel` as `(**data: Any)`.
+@dataclass_transform(kw_only_default=True, field_specifiers=(Field, PrivateAttr))
+class _ModelMetaclass(ModelMetaclass):
+    """Pydantic's metaclass, with the field paths of base classes hidden while it builds a class.
+
+    Pydantic reads ``getattr(cls, name)`` for every field while it collects the fields of a new
+    class, inherited ones included, and takes what it finds for the field's default (and warns
+    that a redeclared field "shadows an attribute in parent"). The class attributes of fields are
+    bsonic's paths, so a subclass of a ``PydanticModel`` would get its base's paths as defaults.
+    While a class is built, paths answer class access with ``AttributeError``, as the deleted
+    class attributes of a plain pydantic model do, so pydantic copies the fields of the base.
+    """
+
+    def __new__(mcs, name: str, bases: tuple[type, ...], namespace: dict[str, Any], /, **kwargs: Any) -> type:
+        config = namespace.get("model_config")
+        if isinstance(config, dict) and "ignored_types" in config:
+            # A class's ignored_types replaces its base's: the index declarations stay ignored.
+            namespace["model_config"] = {**config, "ignored_types": (*config["ignored_types"], Index, ShardKey)}
+        if kwargs.get("__pydantic_reset_parent_namespace__", True):
+            # Pydantic resolves the names of annotations in the namespace of the frame that calls
+            # its metaclass, which is this one: hand it the class statement's.
+            namespace["__pydantic_parent_namespace__"] = build_lenient_weakvaluedict(parent_frame_namespace())
+            kwargs["__pydantic_reset_parent_namespace__"] = False
+        if any(isinstance(base, _ModelMetaclass) for base in bases):
+            # Before pydantic warns that the field shadows a method.
+            _refuse_api_names(name, _annotated_names(namespace))
+        token = _BUILDING.set(True)
+        try:
+            return super().__new__(mcs, name, bases, namespace, **kwargs)
+        finally:
+            _BUILDING.reset(token)
+
+
+def _annotated_names(namespace: Mapping[str, Any]) -> list[str]:
+    """The names that a class statement annotates, before the class exists."""
+    annotations = namespace.get("__annotations__")
+    if annotations is None and sys.version_info >= (3, 14):
+        # Without `from __future__ import annotations`, a function evaluates them.
+        annotate = namespace.get("__annotate_func__") or namespace.get("__annotate__")
+        if callable(annotate):
+            import annotationlib
+
+            annotations = annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)
+    return list(annotations or ())
+
+
+def _refuse_api_names(name: str, fields: Iterable[str]) -> None:
+    """Refuses fields named as a method of the model API (``save``), which they would hide."""
+    taken = sorted(_MODEL_API.intersection(fields))
+    if taken:
+        field_name = taken[0]
+        raise TypeError(
+            f"{name}.{field_name}: {field_name} is a name of the model API; name the field differently and keep the "
+            f"stored name with Annotated[..., bsonic.StoredName({field_name!r})]"
+        )
+
+
+class _FieldPath(Attr[Any]):
+    """The class attribute of a ``PydanticModel`` field: its path (hidden while pydantic builds a class).
+
+    Instances keep their values in ``__dict__``, which comes first for a descriptor without
+    ``__set__``: the path answers only class access.
+    """
+
+    __slots__ = ()
+
+    def __get__(self, instance: object | None, owner: type | None = None, /) -> Any:
+        if instance is None and not _BUILDING.get():
+            return self
+        raise AttributeError(self._python)
+
+
+def _resolve_annotations(model: type[BaseModel]) -> None:
+    """Resolves annotations that name classes declared after the model (``address: Address | None``).
+
+    Pydantic leaves them unresolved until the model is rebuilt, which it does when the first
+    instance is created; bsonic builds the schema earlier (``ensure_indexes()``, a repository).
+
+    Raises:
+        NameError: An annotation names a class that does not exist (yet).
+    """
+    if model.__pydantic_complete__:
+        return
+    try:
+        # The namespace the class was declared in, not this function's.
+        model.model_rebuild(raise_errors=True, _parent_namespace_depth=0)
+    except PydanticUndefinedAnnotation as error:
+        raise NameError(
+            f"{model.__name__}: an annotation names {error.name!r}, which is not defined where the class is; define "
+            f"it before the model is used, or call {model.__name__}.model_rebuild() where it is",
+            name=error.name,
+        ) from None
+
+
+def _owner(cls: type, name: str) -> type:
+    """The class that declares the field ``name`` of ``cls``, for the indexes it declares.
+
+    That is the most derived class that annotates it, or for a field of a plain pydantic base
+    (an existing model that a ``PydanticModel`` subclasses) the first ``PydanticModel`` that has it.
+    """
+    owner: type | None = None
+    for klass in reversed(cls.__mro__):
+        if not issubclass(klass, PydanticModel) or name not in klass.__pydantic_fields__:
+            continue
+        if owner is None or name in _own_annotations(klass):
+            owner = klass
+    return owner or cls
+
+
+def _own_annotations(cls: type) -> Mapping[str, Any]:
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF)
+    return type.__getattribute__(cls, "__dict__").get("__annotations__", {})
+
+
+def _takes_data(field: PydanticFieldInfo) -> bool:
+    return bool(getattr(field, "default_factory_takes_data", False))
+
+
+def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: bool) -> FieldInfo:
+    """The bsonic options of a pydantic field: its markers, default, bounds and discriminator.
+
+    Raises:
+        TypeError: Markers that contradict each other, or ``bsonic.Id()`` on a field not named ``id``.
+    """
+    where = f"{model.__name__}.{name}"
+    role: Role | None = None
+    options: dict[str, Any] = {}
+    for marker in field.metadata:
+        if isinstance(marker, Unique):
+            options["unique"] = True
+        elif isinstance(marker, Indexed):
+            options["index"] = True
+        elif isinstance(marker, StoredName):
+            options["stored_name"] = marker.name
+            options["read_names"] = marker.read_names
+        elif isinstance(marker, UseCodec):
+            options["codec"] = marker.codec
+        elif isinstance(marker, _MARKERS):
+            marked = _ROLES[type(marker)]
+            if role is not None and role != marked:
+                raise TypeError(f"{where}: a field takes one of bsonic.Id, CreatedAt, UpdatedAt, Version and TTL")
+            role = marked
+    if role == "id" and name != "id":
+        raise TypeError(f"{where}: bsonic.Id() marks the field id; name it id")
+    if is_model and name == "id":
+        role = "id"
+    discriminator: Any = field.discriminator
+    if isinstance(discriminator, Discriminator):
+        discriminator = discriminator.discriminator
+    if discriminator is not None and not isinstance(discriminator, str):
+        raise TypeError(
+            f"{where}: bsonic reads a union of documents by the stored value of a field: give the discriminator as "
+            "a field name (Field(discriminator='kind')), not a function"
+        )
+    # A factory that takes the validated data (which a read has not) makes the field required.
+    factory = cast("Callable[[], Any] | None", None if _takes_data(field) else field.default_factory)
+    return FieldInfo(
+        default=MISSING if field.default is PydanticUndefined or factory is not None else field.default,
+        default_factory=factory,
+        role=role,
+        immutable=bool(field.frozen),
+        discriminator=discriminator,
+        description=field.description,
+        repr=field.repr,
+        **options,
+        **_bounds(field.metadata),
+    )
+
+
+def _bounds(metadata: list[Any]) -> dict[str, Any]:
+    """The bounds and lengths of a field's constraints: update actions guard them (``ge=0``)."""
+    bounds: dict[str, Any] = {}
+    for item in metadata:
+        if isinstance(item, StringConstraints):
+            items: list[Any] = [annotated_types.MinLen(item.min_length or 0)]
+            if item.max_length is not None:
+                items.append(annotated_types.MaxLen(item.max_length))
+        elif isinstance(item, annotated_types.GroupedMetadata):
+            items = list(item)
+        else:
+            items = [item]
+        for constraint in items:
+            for key in ("ge", "gt", "le", "lt"):
+                if isinstance(constraint, getattr(annotated_types, key.capitalize())):
+                    bounds[key] = getattr(constraint, key)
+            if isinstance(constraint, annotated_types.MinLen) and constraint.min_length:
+                bounds["min_length"] = constraint.min_length
+            elif isinstance(constraint, annotated_types.MaxLen):
+                bounds["max_length"] = constraint.max_length
+    return bounds
+
+
+def _infos(cls: type, *, is_model: bool) -> dict[str, Declared]:
+    """The fields of a pydantic model as bsonic declares them (a model's id first)."""
+    fields = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
+    names = list(fields)
+    if is_model and "id" in fields:
+        names.remove("id")
+        names.insert(0, "id")
+    owned = is_model and issubclass(cls, PydanticModel)
+    return {
+        name: Declared(_field_info(cls, name, fields[name], is_model=is_model), _owner(cls, name) if owned else cls)
+        for name in names
+    }
+
+
+def _install(cls: type[PydanticModel]) -> None:
+    """Gives a new ``PydanticModel`` class what bsonic keeps on model classes: its paths, plan and options."""
+    name = cls.__name__
+    _refuse_api_names(name, cls.__pydantic_fields__)  # the fields of plain pydantic bases too
+    options: ModelOptions = type.__getattribute__(cls, "__bsonic_options__")
+    infos = _infos(cls, is_model=True)
+    paths: dict[str, Attr[Any]] = {}
+    for field_name, declared in infos.items():
+        stored = "_id" if field_name == "id" else (declared.info.stored_name or field_name)
+        path = _FieldPath(cls, field_name, stored)
+        paths[field_name] = path
+        type.__setattr__(cls, field_name, path)
+    type.__setattr__(cls, "__bsonic_infos__", infos)
+    type.__setattr__(cls, "__bsonic_paths__", paths)
+    type.__setattr__(cls, "__bsonic_schema__", None)
+    type.__setattr__(cls, "__bsonic_plan__", _core.DocumentPlan(cls, name))
+    namespace = dict(vars(cls))
+    bases = [base for base in cls.__mro__[1:] if issubclass(base, PydanticModel)]
+    declares = options.collection is not None and not any(
+        type.__getattribute__(base, "__bsonic_options__").collection for base in bases
+    )
+    check_declarations(cls, namespace, is_model=True, declares_collection=declares)
+    for value in namespace.values():
+        if isinstance(value, ShardKey):
+            for key, _ in value.keys:
+                top = key.split(".", 1)[0]
+                if top not in infos:
+                    raise TypeError(f"{name}: the shard key names {key!r}, which is not a field")
+    if cls.__pydantic_complete__:
+        # An annotation that names a class defined later: the schema is built on first use.
+        with contextlib.suppress(NameError):
+            schema_of(cls)
+            if not options.abstract:
+                model_indexes(cls)  # refuses indexes that MongoDB would, now rather than at ensure_indexes()
+
+
+def prepare(cls: type) -> DocumentPlan:
+    """The plan of a plain pydantic model that a model embeds, made on first use.
+
+    The class gets bsonic's class attributes (its plan, options and schema), as models and
+    documents have; its schema is built with the schemas of the models that embed it.
+    """
+    with _BUILD_LOCK:
+        namespace = type.__getattribute__(cls, "__dict__")
+        plan = namespace.get("__bsonic_plan__")
+        if plan is not None:
+            return plan
+        type.__setattr__(cls, "__bsonic_options__", ModelOptions(is_model=False))
+        type.__setattr__(cls, "__bsonic_infos__", {})
+        type.__setattr__(cls, "__bsonic_paths__", {})
+        type.__setattr__(cls, "__bsonic_schema__", None)
+        plan = _core.DocumentPlan(cls, cls.__name__)
+        type.__setattr__(cls, "__bsonic_plan__", plan)
+        return plan
+
+
+# ---- exactness -----------------------------------------------------------------------------------
+
+
+def _metadata_problem(item: object) -> str | None:
+    """Why validating a value with this ``Annotated`` metadata may give other than constructing does.
+
+    ``None`` when it never does: bsonic's markers, what only serializes or describes values,
+    and constraints, which are checked when values are set (as native models' are) rather than
+    on reads.
+    """
+    if item is None or isinstance(item, (*_MARKERS, *_INERT)):
+        return None
+    if isinstance(item, StringConstraints):
+        changes = [name for name in _TRANSFORMS if getattr(item, name, None)]
+        return f"StringConstraints({changes[0]}=True)" if changes else None
+    if isinstance(item, (annotated_types.BaseMetadata, annotated_types.GroupedMetadata)):
+        return None
+    if type(item).__name__ == "_PydanticGeneralMetadata":  # pattern=, max_digits=, union_mode=, ...
+        return None
+    if isinstance(item, PydanticFieldInfo):  # Annotated[X, Field(...)] inside a field's type
+        return next((problem for inner in item.metadata if (problem := _metadata_problem(inner))), None)
+    if hasattr(item, "__get_pydantic_core_schema__"):
+        return type(item).__name__  # a validator (AfterValidator, ...), or a type of its own
+    return None  # pydantic ignores it
+
+
+def _inner_problems(annotation: Any, where: str) -> list[str]:
+    """Why validating values of a field's type may give other than constructing does (its metadata inside).
+
+    Raises:
+        TypeError: A bsonic marker inside the type, where it marks nothing.
+    """
+    problems: list[str] = []
+    seen: set[int] = set()
+    pending = [annotation]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, typing.TypeAliasType):
+            pending.append(current.__value__)
+            continue
+        origin = typing.get_origin(current)
+        if origin is Annotated:
+            inner, *metadata = typing.get_args(current)
+            for item in metadata:
+                if isinstance(item, _MARKERS):
+                    marker = type(item).__name__
+                    raise TypeError(
+                        f"{where}: bsonic.{marker}() marks a field: put it in the Annotated[...] of the field's whole "
+                        f"type (Annotated[X | None, bsonic.{marker}(...)])"
+                    )
+                problem = _metadata_problem(item)
+                if problem is not None:
+                    problems.append(problem)
+            pending.append(inner)
+        elif origin is not Literal:
+            pending.extend(typing.get_args(current))
+    return problems
+
+
+def _inexact(cls: type[BaseModel], options: ModelOptions) -> list[str]:
+    """Why reads of the model must have pydantic validate its documents (empty: it is exact).
+
+    A model is exact when building an instance as ``model_construct()`` does gives what
+    ``model_validate()`` gives for a document that bsonic wrote: no validators or
+    ``model_post_init()`` to run, no private attributes to set up, no configuration or metadata
+    that changes values.
+    """
+    problems: list[str] = []
+    if options.validate_reads:
+        problems.append("validate_reads=True")
+    decorators = cls.__pydantic_decorators__
+    if decorators.model_validators or decorators.root_validators:
+        problems.append("model validators")
+    if decorators.field_validators or decorators.validators:
+        problems.append("field validators")
+    if cls.__pydantic_post_init__ is not None or cls.__private_attributes__:
+        problems.append("model_post_init() or private attributes")
+    config = cls.model_config
+    if config.get("extra") == "allow":
+        problems.append('extra="allow"')
+    problems.extend(f"{key}=True" for key in _CONFIG_TRANSFORMS if config.get(key))
+    for name, field in cls.__pydantic_fields__.items():
+        where = f"{cls.__name__}.{name}"
+        if field.validate_default:
+            problems.append(f"{name}: validate_default=True")
+        if field.default_factory is not None and _takes_data(field):
+            problems.append(f"{name}: a default_factory that takes the validated data")
+        problems.extend(f"{name}: {problem}" for item in field.metadata if (problem := _metadata_problem(item)))
+        problems.extend(f"{name}: {problem}" for problem in _inner_problems(field.annotation, where))
+    return problems
+
+
+# ---- types that bsonic does not know ----------------------------------------------------------------
+
+
+def _message(error: PydanticValidationError) -> str:
+    """A pydantic error's message without the input, which pydantic quotes (values may be personal data)."""
+    return "; ".join(
+        f"{render(_segments(problem['loc']))}: {problem['msg']}" if problem["loc"] else problem["msg"]
+        for problem in error.errors(include_url=False, include_context=False, include_input=False)
+    )
+
+
+def _segments(loc: tuple[int | str, ...]) -> tuple[int | Key, ...]:
+    """A path into a value from pydantic's ``loc``: positions, and keys (masked in messages)."""
+    return tuple(Key(segment) if isinstance(segment, str) else segment for segment in loc)
+
+
+def _unchanged(value: Any) -> Any:
+    return value
+
+
+class _JsonForm:
+    """Stores values of a type that bsonic does not know as pydantic dumps them to JSON.
+
+    ``HttpUrl``, ``EmailStr``, ``IPv4Address``, ``tuple[int, str]`` or a dataclass are stored as
+    ``TypeAdapter(T).dump_python(value, mode="json")`` gives them, and validated from it when
+    read (a model that pydantic validates reads them as they are stored, and validates them
+    with the rest).
+    """
+
+    __slots__ = ("_adapter", "decode", "name")
+
+    def __init__(self, adapter: TypeAdapter[Any], name: str, *, read: bool) -> None:
+        self._adapter = adapter
+        self.name = name
+        self.decode: Callable[[Any], Any] = self.validate if read else _unchanged
+
+    def describe(self) -> str:
+        return self.name
+
+    def validate(self, value: Any) -> Any:
+        try:
+            return self._adapter.validate_python(value)
+        except PydanticValidationError as error:
+            raise ValueError(_message(error)) from None
+
+    def encode(self, value: Any) -> Any:
+        return self._adapter.dump_python(value, mode="json")
+
+
+class _SecretForm:
+    """Stores a ``SecretStr`` or ``SecretBytes`` as its value (which its JSON form masks)."""
+
+    __slots__ = ("_adapter", "cls", "name")
+
+    def __init__(self, cls: type[SecretStr | SecretBytes]) -> None:
+        self.cls = cls
+        self.name = cls.__name__
+        self._adapter: TypeAdapter[Any] = TypeAdapter(cls)
+
+    def describe(self) -> str:
+        return self.name
+
+    def validate(self, value: Any) -> Any:
+        try:
+            return self._adapter.validate_python(value)
+        except PydanticValidationError as error:
+            raise ValueError(_message(error)) from None
+
+    def encode(self, value: Any) -> Any:
+        return value.get_secret_value()
+
+    def decode(self, stored: Any) -> Any:
+        return self.cls(stored)
+
+
+def _bare(annotation: Any) -> Any:
+    """``annotation`` without ``Annotated``, type aliases and ``NewType``."""
+    while True:
+        if isinstance(annotation, typing.TypeAliasType):
+            annotation = annotation.__value__
+        elif typing.get_origin(annotation) is Annotated:
+            annotation = typing.get_args(annotation)[0]
+        elif isinstance(annotation, typing.NewType):
+            annotation = annotation.__supertype__
+        else:
+            return annotation
+
+
+class _Fallback:
+    """The spec of a type that bsonic does not know, in a field of a pydantic model (``resolve_type``)."""
+
+    __slots__ = ("enum_values", "exact", "secret")
+
+    def __init__(self, *, exact: bool, enum_values: bool) -> None:
+        self.exact = exact
+        self.enum_values = enum_values
+        #: Whether the field being resolved holds a secret (``SecretStr``).
+        self.secret = False
+
+    def __call__(self, annotation: Any, where: str) -> TypeSpec:
+        base = _bare(annotation)
+        if base is AwareDatetime or base is PastDatetime or base is FutureDatetime:
+            return resolve_type(_dt.datetime, where)  # stored as dates, checked when set
+        if base is PastDate or base is FutureDate:
+            return resolve_type(_dt.date, where)
+        if base is NaiveDatetime:
+            raise TypeError(
+                f"{where}: bsonic stores datetimes in UTC and reads them back aware, so a NaiveDatetime would not read "
+                "back as it was: declare AwareDatetime (or datetime, with aware values)"
+            )
+        if base is SecretStr or base is SecretBytes:
+            self.secret = True
+            secret = _SecretForm(base)
+            inner, bson = ("str", frozenset({"string"})) if base is SecretStr else ("bytes", frozenset({"binData"}))
+            return TypeSpec(
+                secret.name,
+                ("codec", secret.name, inner, secret),
+                secret.validate,
+                lambda value: isinstance(value, base),
+                bson,
+            )
+        if isinstance(base, type) and issubclass(base, _Persistence):
+            raise TypeError(
+                f"{where}: {base.__name__} is a model, with a collection of its own: embed a pydantic BaseModel, or "
+                "store its id"
+            )
+        return self._json(annotation, base, where)
+
+    def _json(self, annotation: Any, base: Any, where: str) -> TypeSpec:
+        name = getattr(base, "__name__", None) if typing.get_origin(base) is None else None
+        name = name or repr(base)
+        refusal = (
+            f"{where}: bsonic stores {name} as pydantic dumps it to JSON, and pydantic has no JSON form of it; store "
+            "it with a codec (Annotated[..., bsonic.UseCodec(...)])"
+        )
+        try:
+            adapter: TypeAdapter[Any] = TypeAdapter(annotation)
+        except PydanticSchemaGenerationError:
+            raise TypeError(refusal) from None
+        if adapter.core_schema.get("type") == "is-instance":
+            raise TypeError(refusal)
+        try:
+            json_type = adapter.json_schema(mode="serialization").get("type")
+        except Exception:  # noqa: BLE001 - a type without a JSON schema: any stored value
+            json_type = None
+        inner, bson = {
+            "string": ("str", frozenset({"string"})),
+            "integer": ("int", frozenset({"int", "long"})),
+            "boolean": ("bool", frozenset({"bool"})),
+        }.get(json_type, ("any", _ALL_BSON))  # pyrefly: ignore[no-matching-overload]
+        form = _JsonForm(adapter, name, read=self.exact)
+        accepts: Callable[[Any], bool] = (
+            (lambda value: isinstance(value, base))
+            if isinstance(base, type) and typing.get_origin(base) is None
+            else (lambda _: False)
+        )
+        return TypeSpec(name, ("codec", name, inner, form), form.validate, accepts, bson)
+
+
+# ---- validation outside pydantic's own calls -----------------------------------------------------
+
+
+def _input_keys(model: type[BaseModel]) -> dict[str, str]:
+    """The key pydantic's validator reads each field from, by Python name: the name, or its alias.
+
+    A model takes its fields by name only when its configuration says so (``validate_by_name``,
+    ``populate_by_name``); otherwise a field with an alias (its own, or one of the model's
+    ``alias_generator``) takes the alias, and one with ``AliasChoices`` its first string choice.
+
+    Raises:
+        TypeError: A field's validation alias is a path, which no flat key gives.
+    """
+    config = model.model_config
+    by_name = bool(config.get("populate_by_name") or config.get("validate_by_name"))
+    by_alias = config.get("validate_by_alias", True)
+    keys: dict[str, str] = {}
+    for name, info in model.__pydantic_fields__.items():
+        alias = info.validation_alias if info.validation_alias is not None else info.alias
+        if by_name or alias is None or not by_alias:
+            keys[name] = name
+        elif isinstance(alias, str):
+            keys[name] = alias
+        elif isinstance(alias, AliasChoices) and any(isinstance(choice, str) for choice in alias.choices):
+            keys[name] = next(choice for choice in alias.choices if isinstance(choice, str))
+        else:
+            raise TypeError(
+                f"{model.__name__}.{name}: its validation alias is a path ({alias!r}), which bsonic cannot give a "
+                "value: use a string alias, or set validate_by_name=True in the model's configuration"
+            )
+    return keys
+
+
+def _problems_of(error: PydanticValidationError, names: Mapping[str, str]) -> list[tuple[tuple[Any, ...], str]]:
+    """A pydantic error as ``(path, message)`` pairs: fields by name, ``__model__`` for the model's own."""
+    found: list[tuple[tuple[Any, ...], str]] = []
+    for problem in error.errors(include_url=False, include_context=False, include_input=False):
+        loc = problem["loc"]
+        if not loc:
+            found.append((("__model__",), problem["msg"]))
+            continue
+        head = loc[0]
+        first = names.get(head, head) if isinstance(head, str) else head
+        found.append(((first, *_segments(loc[1:])), problem["msg"]))
+    return found
+
+
+class _FieldCheck:
+    """Validates a value of one field given outside an instance (a value an update action sets).
+
+    Pydantic validates instances, and has no public API that validates the value of one field.
+    This runs the field's schema from the model's core schema (its type, ``Field`` constraints,
+    ``Annotated`` validators and ``@field_validator`` s, under the model's config), then bsonic's
+    check of the type, which normalizes the value as a read returns it (datetimes in UTC, to the
+    millisecond). Validators that take a ``ValidationInfo`` are left out, since they may read
+    other fields, which a single value lacks, and so are model validators. Built on first use.
+    """
+
+    __slots__ = ("_validate", "model", "name", "normalize")
+
+    def __init__(self, model: type[BaseModel], name: str, normalize: Callable[[Any], Any]) -> None:
+        self.model = model
+        self.name = name
+        self.normalize = normalize
+        self._validate: Callable[[Any], Any] | None = None
+
+    def __call__(self, value: Any) -> Any:
+        validate = self._validate
+        if validate is None:
+            try:
+                found = _field_validation(self.model, self.name)
+            except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout
+                found = None
+            validate = self._validate = found or _unchanged
+        try:
+            value = validate(value)
+        except PydanticValidationError as error:
+            raise Invalid(
+                [
+                    (_segments(problem["loc"]), problem["msg"])
+                    for problem in error.errors(include_url=False, include_context=False, include_input=False)
+                ]
+            ) from None
+        return self.normalize(value)
+
+
+class _InfoValidatorError(Exception):
+    """A field's schema is a plain validator that takes a ``ValidationInfo`` (it cannot be left out)."""
+
+
+def _field_validation(model: type[BaseModel], name: str) -> Callable[[Any], Any] | None:
+    """``validate_python`` of a validator of the field's core schema, or ``None`` if there is none."""
+    definitions: list[Any] = []
+    node: Any = model.__pydantic_core_schema__
+    while node.get("type") != "model":
+        kind = node.get("type")
+        if kind == "definitions":
+            definitions.extend(node["definitions"])
+            node = node["schema"]
+        elif kind == "definition-ref":
+            node = next((entry for entry in definitions if entry.get("ref") == node["schema_ref"]), None)
+            if node is None:
+                return None
+        elif kind in ("function-before", "function-after", "function-wrap"):  # model validators
+            node = node["schema"]
+        else:
+            return None
+    fields = node["schema"]
+    while fields.get("type") in ("function-before", "function-after", "function-wrap"):
+        fields = fields["schema"]  # model validators of mode="before" (and root validators)
+    if fields.get("type") != "model-fields" or name not in fields["fields"]:
+        return None
+    try:
+        schema = _without_info_validators(fields["fields"][name]["schema"])
+    except _InfoValidatorError:
+        return None
+    if definitions:
+        schema = {"type": "definitions", "schema": schema, "definitions": definitions}
+    return SchemaValidator(schema, node.get("config")).validate_python
+
+
+def _without_info_validators(node: Any) -> Any:
+    """A copy of a core schema without the validators that take a ``ValidationInfo``.
+
+    Nested models keep theirs: they validate their own fields, with ``info.data``.
+
+    Raises:
+        _InfoValidatorError: The schema is a plain validator that takes one.
+    """
+    if isinstance(node, list):
+        return [_without_info_validators(entry) for entry in node]
+    if not isinstance(node, dict):
+        return node
+    kind = node.get("type")
+    if kind == "model":
+        return node
+    function = node.get("function")
+    takes_info = isinstance(function, dict) and function.get("type") == "with-info"
+    if takes_info and kind in ("function-before", "function-after", "function-wrap"):
+        return _without_info_validators(node["schema"])
+    if takes_info and kind == "function-plain":
+        raise _InfoValidatorError
+    return {key: _without_info_validators(value) for key, value in node.items()}
+
+
+class _Revalidate:
+    """Validates an instance's values again before a write, so that its model validators see every change.
+
+    Pydantic validates a value when it is assigned, but not when a list it holds changes in
+    place: model validators that check rules across fields run on the values a write stores.
+    """
+
+    __slots__ = ("inputs", "names")
+
+    def __init__(self, inputs: Mapping[str, str]) -> None:
+        self.inputs = dict(inputs)
+        self.names = {key: name for name, key in inputs.items()}
+
+    def __call__(self, instance: BaseModel) -> None:
+        state = instance.__dict__
+        data = {key: state[name] for name, key in self.inputs.items() if name in state}
+        extra = instance.__pydantic_extra__
+        if extra:
+            data.update(extra)
+        model = type(instance)
+        try:
+            model.__pydantic_validator__.validate_python(data)
+        except PydanticValidationError as error:
+            raise_invalid(
+                model,
+                [FieldError(render(path), message) for path, message in _problems_of(error, self.names)],
+            )
+
+
+# ---- schemas -------------------------------------------------------------------------------------
+
+
+class PydanticSchema:
+    """What bsonic knows of a pydantic model, besides what every schema holds (``Schema.pydantic``).
+
+    Attributes:
+        exact: Reads build instances as ``model_construct()`` does, without validation.
+        reasons: Why the model is not exact (what pydantic must run on reads).
+        inputs: The key pydantic's validator reads each field from, by field name.
+        times: The fields whose values may hold datetimes or timedeltas, which writes normalize.
+    """
+
+    __slots__ = ("exact", "inputs", "reasons", "times")
+
+    def __init__(self, *, exact: bool, reasons: list[str], inputs: dict[str, str], times: tuple[str, ...]) -> None:
+        self.exact = exact
+        self.reasons = tuple(reasons)
+        self.inputs = inputs
+        self.times = times
+
+    def written(self, instance: Any, stamps: Mapping[str, Any]) -> None:
+        """Updates an instance that a write stored: its datetimes as stored, and the fields it set."""
+        state = instance.__dict__
+        for name in self.times:
+            value = state.get(name, MISSING)
+            if value is not MISSING:
+                normalized = _stored_times(value)
+                if normalized is not value:
+                    state[name] = normalized
+        if stamps:
+            instance.__pydantic_fields_set__.update(stamps)
+
+
+def _stored_times(value: Any) -> Any:
+    """``value`` with its datetimes and timedeltas as BSON stores them (in UTC, to the millisecond).
+
+    Lists, dicts and embedded models change in place; tuples and sets are rebuilt when they change.
+    """
+    if isinstance(value, _dt.datetime):
+        return value if value.tzinfo is None else _check_datetime(value)  # a naive one is refused when written
+    if isinstance(value, _dt.timedelta):
+        return _check_timedelta(value)
+    if isinstance(value, list):
+        for position, item in enumerate(value):
+            normalized = _stored_times(item)
+            if normalized is not item:
+                value[position] = normalized
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            normalized = _stored_times(item)
+            if normalized is not item:
+                value[key] = normalized
+    elif isinstance(value, (tuple, set, frozenset)):
+        items = [_stored_times(item) for item in value]
+        if any(new is not old for new, old in zip(items, value, strict=True)):
+            return type(value)(items)
+    elif isinstance(value, BaseModel):
+        state = value.__dict__
+        for name in type(value).__pydantic_fields__:
+            item = state.get(name, MISSING)
+            if item is not MISSING:
+                normalized = _stored_times(item)
+                if normalized is not item:
+                    state[name] = normalized
+    return value
+
+
+def _holds_times(kind: Any, seen: set[type]) -> bool:
+    """Whether values of a plan kind may hold datetimes or timedeltas (in documents too)."""
+    if isinstance(kind, str):
+        return kind in _TIME_KINDS
+    form = kind[0]
+    if form in ("optional", "list", "tuple", "set", "frozenset", "dict"):
+        return _holds_times(kind[1], seen)
+    if form == "union":
+        return any(_holds_times(member, seen) for member in kind[2])
+    if form == "document":
+        return _document_holds_times(kind[1].cls, seen)
+    if form == "tagged":
+        return any(_document_holds_times(plan.cls, seen) for plan in kind[3].values())
+    return False  # enums, literals and codecs (which store their own form)
+
+
+def _document_holds_times(cls: type, seen: set[type]) -> bool:
+    if cls in seen:
+        return False
+    seen.add(cls)
+    return any(_holds_times(spec.type.kind, seen) for spec in schema_of(cls).fields.values())
+
+
+def build_schema(cls: type) -> Schema:
+    """The schema of a pydantic model: a ``PydanticModel``, or a plain one that a model embeds.
+
+    Raises:
+        TypeError: The fields break bsonic's rules, or a type has no stored form.
+        NameError: An annotation names a class that does not exist (yet).
+    """
+    _resolve_annotations(cls)  # pyrefly: ignore[bad-argument-type]
+    options: ModelOptions = type.__getattribute__(cls, "__bsonic_options__")
+    is_model = options.is_model
+    name = cls.__name__
+    fields: dict[str, PydanticFieldInfo] = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
+    infos = _infos(cls, is_model=is_model)
+    if is_model:
+        key = shard_key_of(cls)
+        for top in {field.split(".", 1)[0] for field, _ in key.keys} if key is not None else ():
+            declared = infos.get(top)
+            if declared is not None and not declared.info.immutable:
+                # MongoDB moves a document whose shard key changes between shards: the fields stay.
+                declared.info.immutable = True
+        paths: dict[str, Attr[Any]] = type.__getattribute__(cls, "__bsonic_paths__")
+        for attr, declared in infos.items():
+            # The markers of an annotation that did not resolve when the class was created.
+            path = paths.get(attr)
+            stored = "_id" if attr == "id" else (declared.info.stored_name or attr)
+            if path is not None and path._stored != (stored,):
+                path._stored = (stored,)
+    type.__setattr__(cls, "__bsonic_infos__", infos)
+    reasons = _inexact(cls, options)  # pyrefly: ignore[bad-argument-type]
+    exact = not reasons
+    fallback = _Fallback(exact=exact, enum_values=bool(cls.model_config.get("use_enum_values")))
+    specs: list[FieldSpec] = []
+    stored_names: dict[str, str] = {}
+    nested: list[type] = []
+    for attr, declared in infos.items():
+        info = declared.info
+        field = fields[attr]
+        where = f"{name}.{attr}"
+        role = info.role
+        if not is_model:
+            _refuse_model_markers(name, attr, info)
+        annotation: Any = field.annotation
+        if field.metadata:
+            annotation = Annotated[(annotation, *field.metadata)]  # pyrefly: ignore[invalid-annotation]
+        fallback.secret = False
+        spec = resolve_type(annotation, where, info, fallback=fallback)
+        if fallback.secret:
+            info.secret = True
+        stored = "_id" if role == "id" else (info.stored_name or attr)
+        for key in (stored, *info.read_names):
+            problem = check_key(key)
+            if problem is not None:
+                raise TypeError(f"{where}: the stored name {key!r} is refused: {problem}")
+            if key in stored_names:
+                raise TypeError(f"{where}: {key!r} is also the stored name of {stored_names[key]}")
+            stored_names[key] = attr
+        if stored == "_id" and role != "id" and is_model:
+            raise TypeError(f"{where}: only the id is stored as _id")
+        _check_role(where, role, spec, info, field)
+        specs.append(
+            FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, _missing(role, field))
+        )
+        nested.extend(spec.documents)
+    if is_model and (not specs or specs[0].role != "id"):
+        raise TypeError(f"{name}: a model's first field is its id")
+    entity_key = options.type_attribute or "_type"
+    if is_model and entity_key in stored_names:
+        raise TypeError(
+            f"{name}: the type attribute {entity_key!r} is also the stored name of {stored_names[entity_key]}"
+        )
+    decorators = cls.__pydantic_decorators__  # pyrefly: ignore[missing-attribute]
+    revalidates = bool(decorators.model_validators or decorators.root_validators)
+    inputs = _input_keys(cls) if not exact or revalidates else {attr: attr for attr in infos}  # pyrefly: ignore
+    extra_allow = cls.model_config.get("extra") == "allow"  # pyrefly: ignore[missing-attribute]
+    names = {key: attr for attr, key in inputs.items()}
+    plan: DocumentPlan = type.__getattribute__(cls, "__dict__")["__bsonic_plan__"]
+    if not plan.defined:
+        plan.define(
+            [(spec.name, spec.stored, spec.type.kind, spec.missing, spec.info.read_names) for spec in specs],
+            undeclared=options.undeclared,
+            extra_slot="_bsonic_extra",
+            raw_slot="_bsonic_raw" if is_model else None,
+            entities=(entity_key, {}, not options.abstract) if is_model else None,
+            entity=(entity_key, options.entity) if is_model and options.entity is not None else None,
+            pydantic=(
+                exact,
+                cls.__pydantic_validator__.validate_python,  # pyrefly: ignore[missing-attribute]
+                [inputs[spec.name] for spec in specs],
+                extra_allow,
+                PydanticValidationError,
+                functools.partial(_problems_of, names=names),
+            ),
+            validate_reads=is_model and options.validate_reads,
+        )
+    validators, upgrades, hooks = collect_methods(cls)
+    if revalidates:
+        validators.insert(0, _Revalidate(inputs))
+    schema = Schema(cls, specs, plan, validators, upgrades, hooks)
+    extra = PydanticSchema(exact=exact, reasons=reasons, inputs=inputs, times=())
+    schema.pydantic = extra
+    type.__setattr__(cls, "__bsonic_schema__", schema)
+    finish(cls, schema, nested)
+    extra.times = tuple(spec.name for spec in specs if _holds_times(spec.type.kind, {cls}))
+    return schema
+
+
+def _refuse_model_markers(name: str, attr: str, info: FieldInfo) -> None:
+    """Refuses the markers of models on a field of a plain pydantic model, which is an embedded document."""
+    where = f"{name}.{attr}"
+    if info.role == "id":
+        raise TypeError(f"{where}: bsonic.Id() marks a model's id; {name} is an embedded document, which has none")
+    if info.role in ("created_at", "updated_at", "version"):
+        raise TypeError(
+            f"{where}: bsonic sets {info.role} on a model's documents; {name} is an embedded document, which has none"
+        )
+    if info.unique or info.index or info.role == "ttl":
+        keywords = ", expire_after=0" if info.role == "ttl" else (", unique=True" if info.unique else "")
+        raise TypeError(
+            f"{where}: the marker declares an index, and {name} is an embedded document: declare "
+            f'bsonic.Index("<field>.{attr}"{keywords}) on the models that embed {name}'
+        )
+
+
+def _check_role(where: str, role: Role | None, spec: TypeSpec, info: FieldInfo, field: PydanticFieldInfo) -> None:
+    if role == "id":
+        if spec.nullable or spec.form in ("list", "tuple", "set", "frozenset") or spec.kind == "any":
+            raise TypeError(f"{where}: the id cannot be None, Any or an array (MongoDB refuses arrays as _id)")
+        if info.read_names:
+            raise TypeError(f"{where}: the id cannot have read_names")
+    elif role in ("created_at", "updated_at", "version"):
+        expected = "str | None" if role == "version" else "datetime | None"
+        if spec.name != expected or field.default is not None:
+            marker = {"created_at": "CreatedAt", "updated_at": "UpdatedAt", "version": "Version"}[role]
+            raise TypeError(
+                f"{where}: bsonic.{marker}() marks a field of {expected} with the default None, which bsonic sets "
+                f"when it writes the document ({where.rsplit('.', 1)[1]}: Annotated[{expected}, "
+                f"bsonic.{marker}()] = None)"
+            )
+    elif role == "ttl" and spec.name not in ("datetime", "datetime | None"):
+        raise TypeError(f"{where}: bsonic.TTL() marks a datetime field (or datetime | None)")
+
+
+def _missing(role: Role | None, field: PydanticFieldInfo) -> tuple[str] | tuple[str, Any]:
+    """What a stored document without the field reads as, for an exact model (as ``model_construct()``)."""
+    if role == "id":
+        return ("required",)
+    if field.default_factory is not None:
+        return ("required",) if _takes_data(field) else ("factory", field.default_factory)
+    default = field.default
+    if default is PydanticUndefined:
+        return ("required",)  # pydantic's `x: int | None` is required too
+    if _is_immutable(default):
+        return ("value", default)
+    return ("factory", functools.partial(_copy.deepcopy, default))
+
+
+def discriminator_of(cls: type, name: str, where: str) -> tuple[str, Any] | None:
+    """The stored name and the ``Literal`` value of the field ``name`` of the pydantic model ``cls``."""
+    _resolve_annotations(cls)  # pyrefly: ignore[bad-argument-type]
+    field = cls.__pydantic_fields__.get(name)  # pyrefly: ignore[missing-attribute]
+    if field is None:
+        return None
+    annotation = field.annotation
+    while isinstance(annotation, typing.TypeAliasType):
+        annotation = annotation.__value__
+    if typing.get_origin(annotation) is not Literal or len(typing.get_args(annotation)) != 1:
+        return None
+    (value,) = typing.get_args(annotation)
+    value = value.value if isinstance(value, enum.Enum) else value
+    if type(value) not in _TAG_TYPES:
+        raise TypeError(f"{where}: discriminator values must be str, int or bool")
+    stored = next((marker.name for marker in field.metadata if isinstance(marker, StoredName)), None)
+    return stored or name, value
+
+
+# ---- the model class -----------------------------------------------------------------------------
+
+
+class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
+    """A pydantic model whose documents bsonic stores in a collection.
+
+    It is a real pydantic model (validation, ``model_dump()``, JSON schema, FastAPI) and has the
+    persistence of :class:`bsonic.Model`: ``Model.create(client, ...)``, ``Model.get(client, id)``,
+    ``Model.find(client, ...)``, and ``save()``, ``delete()``, ``update()``, ``refresh()``,
+    ``increment()``, ``decrement()`` and ``add()`` on instances that a repository read or wrote.
+    Its class keywords are those of :class:`bsonic.Model`. Fields take bsonic's options as
+    ``Annotated`` markers (:class:`bsonic.Unique`, :class:`bsonic.StoredName`, ...), and indexes
+    are class attributes (``by_city = bsonic.Index("address.city")``).
+
+    Every model has the field ``id``, stored as ``_id``: a new :class:`bsonic.ObjectId` for each
+    new instance, unless the model redeclares it (``id: Annotated[str, bsonic.Id()]``).
+    Assignments are validated (``validate_assignment=True``), and model validators run again
+    before every write. At runtime ``Customer.name`` is the field's path; type checkers see the
+    field's type there, and ``bsonic.attr(Customer.name)`` types it as a path.
+
+    Example::
+
+        class Customer(bsonic.PydanticModel, collection="customers"):
+            email: Annotated[str, bsonic.Unique()]
+            name: str = Field(min_length=1)
+            created_at: Annotated[datetime | None, bsonic.CreatedAt()] = None
+            version: Annotated[str | None, bsonic.Version()] = None
+    """
+
+    # bsonic's state of an instance (the undeclared keys, the stored document, the repository):
+    # slots, out of `__dict__`, whose other keys pydantic's validated assignments move into
+    # `__pydantic_extra__` on an `extra="allow"` model.
+    __slots__ = _MODEL_SLOTS
+
+    model_config = ConfigDict(ignored_types=(Index, ShardKey), validate_assignment=True)
+
+    if TYPE_CHECKING:
+        # Type checkers see `Any`, so that a model can redeclare the id with a type of its own, as
+        # for `bsonic.Model` (models.py).
+        id: Any = Field(default_factory=ObjectId)
+    else:
+        id: Annotated[ObjectId, Id()] = Field(default_factory=ObjectId)
+
+    def __init_subclass__(
+        cls,
+        *,
+        collection: str | None = None,
+        database: str | None = None,
+        abstract: bool = False,
+        entity: str | None = None,
+        type_attribute: str | None = None,
+        undeclared: Literal["keep", "forbid"] | None = None,
+        on_decode_error: DecodeErrorPolicy | None = None,
+        validate_reads: bool | None = None,
+        **kwargs: Any,
+    ) -> None:
+        # The class keywords that are not pydantic's configuration (ConfigDict) come here.
+        bases = [base for base in cls.__bases__ if issubclass(base, PydanticModel)]
+        options = resolve_options(
+            cls.__name__,
+            [type.__getattribute__(base, "__bsonic_options__") for base in bases],
+            is_model=True,
+            abstract=abstract,
+            collection=collection,
+            database=database,
+            entity=entity,
+            type_attribute=type_attribute,
+            undeclared=undeclared,
+            on_decode_error=on_decode_error,
+            validate_reads=validate_reads,
+        )
+        check_concrete_bases(cls.__name__, bases)
+        type.__setattr__(cls, "__bsonic_options__", options)
+        super().__init_subclass__(**kwargs)
+
+    @classmethod
+    @override
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        # Pydantic has collected the fields: paths answer class access again, also in the hooks
+        # of subclasses.
+        _BUILDING.set(False)
+        super().__pydantic_init_subclass__(**kwargs)
+        _install(cls)
+
+    def to_document(self) -> dict[str, Any]:
+        """The document as bsonic stores it: stored names, and values as stored (see :meth:`bsonic.Model.to_document`).
+
+        Raises:
+            InvalidDocumentError: A value is not of its field's type.
+        """
+        return _core.encode_model(schema_of(type(self)).plan, self).decode()
+
+    @classmethod
+    def from_document(cls, document: Mapping[str, Any]) -> Self:
+        """An instance of a stored document (the inverse of :meth:`to_document`), unbound.
+
+        Raises:
+            DocumentDecodeError: The document does not fit the model (``@bsonic.upgrade``
+                methods get a chance to upgrade it first).
+        """
+        return _decode(cls, schema_of(cls), _core.encode(document))
+
+    @override
+    def __copy__(self) -> Self:
+        clone = super().__copy__()
+        for name in _MODEL_SLOTS:
+            value = _get(self, name)
+            if value is not MISSING:
+                object.__setattr__(clone, name, value)
+        return clone
+
+    @override
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        memo = {} if memo is None else memo
+        clone = super().__deepcopy__(memo)
+        for name in _MODEL_SLOTS:
+            value = _get(self, name)
+            if value is not MISSING:
+                # The repository (a client) is shared, as native models share it.
+                object.__setattr__(clone, name, value if name == "_bsonic_repo" else _copy.deepcopy(value, memo))
+        return clone
+
+    @override
+    def __getstate__(self) -> dict[Any, Any]:
+        # The repository (a client) stays behind: an unpickled instance is unbound.
+        state = super().__getstate__()
+        for name in _MODEL_SLOTS:
+            value = _get(self, name)
+            if value is not MISSING and name != "_bsonic_repo":
+                state[name] = value
+        return state
+
+    @override
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        for name in _MODEL_SLOTS:
+            if name in state:
+                object.__setattr__(self, name, state[name])
+
+
+#: Names of the model API (methods and properties of ``PydanticModel``), which fields cannot take.
+#: Pydantic's own names (``model_*``) are pydantic's to protect.
+_MODEL_API: Final = frozenset(
+    name for klass in (PydanticModel, _Persistence) for name in vars(klass) if not name.startswith(("_", "model_"))
+)
+
+type.__setattr__(PydanticModel, "__bsonic_options__", ModelOptions(is_model=True, abstract=True))
+type.__setattr__(PydanticModel, "__bsonic_infos__", _infos(PydanticModel, is_model=True))
+type.__setattr__(PydanticModel, "__bsonic_paths__", {"id": _FieldPath(PydanticModel, "id", "_id")})
+type.__setattr__(PydanticModel, "id", PydanticModel.__bsonic_paths__["id"])  # pyrefly: ignore[missing-attribute]
+type.__setattr__(PydanticModel, "__bsonic_schema__", None)
+type.__setattr__(PydanticModel, "__bsonic_plan__", _core.DocumentPlan(PydanticModel, "PydanticModel"))

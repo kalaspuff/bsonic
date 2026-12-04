@@ -4,7 +4,7 @@
 # Documents cross the boundary as Python mappings and come back as dicts of plain values (see
 # bsonic.types for the BSON type mapping). Every operation of CoreClient returns an awaitable.
 
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final, Literal, Self, TypedDict, final, overload
 
@@ -104,6 +104,8 @@ class ObjectId:
     def __reduce__(self) -> tuple[type[ObjectId], tuple[str]]: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: object, /) -> Self: ...
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: object, handler: object, /) -> Any: ...
 
 class OperationMetricsDict(TypedDict):
     calls: int
@@ -596,6 +598,14 @@ type Kind = str | tuple[Any, ...]
 
 #: What a missing key reads as: ``("required",)``, ``("empty",)``, ``("value", v)``, ``("factory", f)``.
 type Missing = tuple[str] | tuple[str, Any]
+#: A problem a check of an instance read found: the path (field names and positions, outermost
+#: first) and what is wrong.
+type Problem = tuple[Sequence[str | int], str]
+#: How a pydantic model's instances are built: ``(exact, validate, inputs, extra_allow,
+#: ValidationError, problems)`` (``crates/bsonic-py/src/plan.rs``, ``Pydantic``).
+type PydanticPlan = tuple[
+    bool, Callable[[dict[str, Any]], Any], Sequence[str], bool, type[BaseException], Callable[[Any], Sequence[Problem]]
+]
 
 @final
 class DocumentPlan:
@@ -611,10 +621,15 @@ class DocumentPlan:
         raw_slot: str | None = None,
         entities: tuple[str, Mapping[str, DocumentPlan], bool] | None = None,
         entity: tuple[str, Any] | None = None,
+        pydantic: PydanticPlan | None = None,
+        check: Callable[[Any], Sequence[Problem] | None] | None = None,
+        validate_reads: bool = False,
     ) -> None: ...
     def register_entity(self, name: str, plan: DocumentPlan) -> None: ...
     @property
     def defined(self) -> bool: ...
+    @property
+    def exact(self) -> bool: ...
     @property
     def cls(self) -> type: ...
 

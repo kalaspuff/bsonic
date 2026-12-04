@@ -28,6 +28,9 @@ See the README and ``docs/`` for what exists so far.
 
 from __future__ import annotations
 
+import importlib.util
+from typing import TYPE_CHECKING, Any
+
 # Public submodules: `from x import m as m` makes type checkers see `bsonic.errors` and the
 # others after `import bsonic`; `from bsonic.errors import ...` alone does not.
 from bsonic import attributes as attributes
@@ -53,7 +56,23 @@ from bsonic import telemetry as telemetry
 from bsonic import testing as testing
 from bsonic import types as types
 from bsonic._core import __version__ as __version__
-from bsonic.attributes import created_at, field, id_field, ttl, updated_at, version
+from bsonic.attributes import (
+    TTL,
+    CreatedAt,
+    Id,
+    Indexed,
+    StoredName,
+    Unique,
+    UpdatedAt,
+    UseCodec,
+    Version,
+    created_at,
+    field,
+    id_field,
+    ttl,
+    updated_at,
+    version,
+)
 from bsonic.batch import BatchWriter
 from bsonic.change_stream import (
     ChangeStream,
@@ -113,6 +132,7 @@ from bsonic.expressions import (
     SortKey,
     UpdateAction,
     and_,
+    attr,
     not_,
     or_,
     path,
@@ -154,7 +174,11 @@ from bsonic.session import Session, TransactionReadConcern
 from bsonic.telemetry import Collector, Telemetry, collect
 from bsonic.types import Binary, Code, Int64, JsonValue, MaxKey, MinKey, ObjectId, Regex, Timestamp
 
+if TYPE_CHECKING:
+    from bsonic._pydantic import PydanticModel
+
 __all__ = [
+    "TTL",
     "Attr",
     "AuthenticationError",
     "BatchWrite",
@@ -176,6 +200,7 @@ __all__ = [
     "Condition",
     "ConditionalCheckFailedError",
     "ConfigurationError",
+    "CreatedAt",
     "Cursor",
     "Database",
     "DecodeErrorPolicy",
@@ -196,11 +221,13 @@ __all__ = [
     "Filter",
     "FullDocument",
     "FullDocumentBeforeChange",
+    "Id",
     "Index",
     "IndexConflictError",
     "IndexEntry",
     "IndexKeys",
     "IndexReport",
+    "Indexed",
     "InsertManyResult",
     "InsertOneResult",
     "Int64",
@@ -244,17 +271,22 @@ __all__ = [
     "ShutdownError",
     "Sort",
     "SortKey",
+    "StoredName",
     "Telemetry",
     "Timestamp",
     "TransactionConflictError",
     "TransactionReadConcern",
     "UUIDCodec",
+    "Unique",
     "UniqueConstraintError",
     "UnsupportedFeatureError",
     "UnsupportedTopologyError",
     "UpdateAction",
     "UpdateResult",
+    "UpdatedAt",
+    "UseCodec",
     "ValidationError",
+    "Version",
     "VersionConflictError",
     "WriteConcern",
     "WriteConcernError",
@@ -266,6 +298,7 @@ __all__ = [
     "after_save",
     "after_update",
     "and_",
+    "attr",
     "before_delete",
     "before_save",
     "before_update",
@@ -288,3 +321,22 @@ __all__ = [
     "validator",
     "version",
 ]
+
+# `from bsonic import *` imports every name of `__all__`: PydanticModel only with pydantic
+# installed (uv add 'bsonic[pydantic]'), where it loads pydantic.
+if importlib.util.find_spec("pydantic") is not None:  # pragma: no branch - depends on the environment
+    __all__ += ["PydanticModel"]
+
+
+if not TYPE_CHECKING:
+    # Hidden from type checkers, which would type every unknown name of the package as `Any`.
+
+    def __getattr__(name: str) -> Any:
+        # PydanticModel imports pydantic: load it only when used (uv add 'bsonic[pydantic]').
+        if name == "PydanticModel":
+            try:
+                from bsonic._pydantic import PydanticModel
+            except ImportError as error:  # pragma: no cover - depends on the environment
+                raise ImportError("bsonic.PydanticModel needs pydantic: uv add 'bsonic[pydantic]'") from error
+            return PydanticModel
+        raise AttributeError(f"module 'bsonic' has no attribute {name!r}")

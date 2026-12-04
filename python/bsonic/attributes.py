@@ -18,6 +18,7 @@ Type checkers then know the constructor (``User(email=..., name=...)``), the val
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 if TYPE_CHECKING:
@@ -25,7 +26,25 @@ if TYPE_CHECKING:
 
     from bsonic.codecs import Codec
 
-__all__ = ["MISSING", "FieldInfo", "created_at", "field", "id_field", "ttl", "updated_at", "version"]
+__all__ = [
+    "MISSING",
+    "TTL",
+    "CreatedAt",
+    "FieldInfo",
+    "Id",
+    "Indexed",
+    "StoredName",
+    "Unique",
+    "UpdatedAt",
+    "UseCodec",
+    "Version",
+    "created_at",
+    "field",
+    "id_field",
+    "ttl",
+    "updated_at",
+    "version",
+]
 
 
 class _Missing:
@@ -344,3 +363,80 @@ def ttl(
     return FieldInfo(
         default=default, default_factory=default_factory, stored_name=stored_name, description=description, role="ttl"
     )
+
+
+# ---- markers of pydantic models ---------------------------------------------------------------
+#
+# A bsonic.PydanticModel declares its fields as pydantic does, and gives them bsonic's options
+# with these markers in Annotated[...]. They need no pydantic, which ignores them.
+
+
+@dataclass(frozen=True, slots=True)
+class Id:
+    """Marks the id of a pydantic model: the field ``id``, stored as ``_id`` (as :func:`id_field` declares it).
+
+    ``bsonic.PydanticModel`` declares an ``ObjectId`` id; a model redeclares it for another type::
+
+        class Country(bsonic.PydanticModel, collection="countries"):
+            id: Annotated[str, bsonic.Id()]  # a natural key: required
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class Unique:
+    """Marks a field of a pydantic model whose values are unique: a unique index (``field(unique=True)``)."""
+
+
+@dataclass(frozen=True, slots=True)
+class Indexed:
+    """Marks a field of a pydantic model that has an index of its own (``field(index=True)``)."""
+
+
+@dataclass(frozen=True, slots=True)
+class StoredName:
+    """The key a field of a pydantic model is stored under (``field(stored_name=..., read_names=...)``).
+
+    Pydantic's aliases name a field in its input and output (an API's JSON); the stored name
+    names it in documents, filters, updates and indexes.
+
+    Attributes:
+        name: The stored key.
+        read_names: Keys the field had before a rename, read when ``name`` is missing.
+    """
+
+    name: str
+    read_names: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CreatedAt:
+    """Marks a ``datetime | None`` field of a pydantic model that bsonic sets when it creates (:func:`created_at`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class UpdatedAt:
+    """Marks a ``datetime | None`` field of a pydantic model that bsonic sets on every write (:func:`updated_at`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class Version:
+    """Marks a ``str | None`` field of a pydantic model that holds its version (:func:`version`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class TTL:
+    """Marks the ``datetime`` (or ``datetime | None``) that expires a pydantic model's document (:func:`ttl`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class UseCodec:
+    """Stores a field of a pydantic model with a :class:`bsonic.Codec` (``field(codec=...)``).
+
+    Pydantic still validates the field's values as its type says; the codec says how bsonic
+    stores and reads them.
+
+    Attributes:
+        codec: The codec.
+    """
+
+    codec: Codec[Any]
