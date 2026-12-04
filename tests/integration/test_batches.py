@@ -1,8 +1,9 @@
 """Batches on a real server: batch_create, batch_put, batch_delete and the batch writer.
 
 Each batch is one ``bulk_write`` call: one ``bulkWrite`` command on MongoDB 8.0 and later, and
-before 8.0 an ``insert`` per collection and a request for every other write. Either way each
-write gets its own outcome, which these tests check on every version and topology.
+before 8.0 an ``insert`` per collection and a request for every other write (inserts alone, an
+``insert`` per collection on every version). Either way each write gets its own outcome, which
+these tests check on every version and topology.
 """
 
 from __future__ import annotations
@@ -342,6 +343,31 @@ async def test_writes_applied_without_the_write_concern_acknowledgement(
         assert member.is_loaded
         assert member.events == ["before_save", "after_save"]
         assert await members.get(member.id) is not None
+
+
+async def test_writes_of_several_kinds_applied_without_the_write_concern_acknowledgement(
+    models: bsonic.Client, members: bsonic.Repository[Member], fail_points: FailPoints
+) -> None:
+    # Not inserts alone: one bulkWrite command on 8.0 and later; on 7.0 the insert is refused
+    # the acknowledgement, and the delete is a request of its own.
+    old = await members.create(Member(email="old@example.com"))
+    new = Member(email="new@example.com")
+    concern = {"code": 64, "codeName": "WriteConcernFailed", "errmsg": "waiting for replication timed out"}
+    batch = models.batch_writer()
+    batch.create(new)
+    batch.delete(old)
+    async with fail_points.fail(["insert", "bulkWrite"], writeConcernError=concern):
+        with pytest.raises(bsonic.BatchWriteError) as caught:
+            await batch.flush()
+    error = caught.value
+    assert error.failed == ()
+    assert isinstance(error.write_concern_error, bsonic.WriteConcernError)
+    assert error.write_concern_error.code == 64
+    assert error.result == bsonic.BatchWriteResult(created=1, deleted=1)
+    assert new.is_loaded
+    assert not old.is_loaded
+    assert await members.get(new.id) is not None
+    assert await members.get(old.id) is None
 
 
 async def test_writes_whose_answer_is_lost_have_unknown_outcomes(

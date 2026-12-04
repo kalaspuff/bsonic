@@ -1281,7 +1281,9 @@ async with client.batch_writer() as batch:  # several kinds of write, several co
   the inserts into each collection go as one `insert_many`, which reports each refused document,
   and every other write as a request of its own, sent concurrently (one after another with
   `ordered=True`): every write still gets its own answer, at the cost of more requests
-  ([ADR 0016](../adr/0016-batch-writes.md)).
+  ([ADR 0016](../adr/0016-batch-writes.md)). A batch of inserts alone goes as one `insert_many`
+  per collection on 8.0 too: the driver spends four times the client's CPU on a `bulkWrite`
+  command of inserts and its verbose results.
 - A failed write does not fail the batch silently: `BatchWriteError.failed` lists each failed
   write with its specific error (`UniqueConstraintError`, ...), `.unsent` the writes an ordered
   batch did not send, and `.result` counts what was done (a `BatchWriteResult`, which batches

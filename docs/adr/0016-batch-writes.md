@@ -23,7 +23,10 @@ write's answer can also be lost after the server applied it.
   server's limits. Before 8.0, the inserts into each collection go as one `insert_many` (which
   reports each refused document), and every other write as a request of its own, sent concurrently
   (16 at a time; one after another in order or in a session). That costs a round trip per update
-  or delete, until 7.0 is dropped.
+  or delete, until 7.0 is dropped. Inserts alone go as one `insert_many` per collection on every
+  version: on 9.0, the driver spent 5.3 ms of the client's CPU on a `bulkWrite` command of 1,000
+  inserts and its verbose results, and 1.1 ms on an `insert_many` of them, which answers each
+  document too.
 * **A write is the write of one document.** Each write of a batch is prepared by the repository's
   method of the same name (hooks before the write, model validators, automatic fields, the filter
   with the id, the shard key, the version read, conditions and guards), and its outcome is

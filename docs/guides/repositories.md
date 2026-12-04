@@ -286,7 +286,9 @@ command across collections, which reports each write's outcome, and which the dr
 server's limits (100,000 writes, 48 MB). Before 8.0, the inserts into each collection go as one
 `insert_many`, and every other write as a request of its own, up to 16 at a time: the `update` and
 `delete` commands report totals for all their writes, which cannot say which conditional write
-matched nothing ([ADR 0016](../adr/0016-batch-writes.md)).
+matched nothing ([ADR 0016](../adr/0016-batch-writes.md)). A batch of inserts alone
+(`batch_create()`) goes as one `insert_many` per collection on every version, which reports each
+refused document too, for a quarter of the client's CPU.
 
 - **Unordered by default.** MongoDB may apply the writes in any order, and goes on after one fails.
   With `ordered=True` (`client.batch_writer(ordered=True)`, `users.batch_create(..., ordered=True)`)

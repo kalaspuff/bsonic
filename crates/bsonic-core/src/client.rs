@@ -651,7 +651,9 @@ impl Client {
     /// MongoDB 8.0 and later it is one `bulkWrite` command, which the driver splits at the
     /// server's limits; before, the inserts into each collection go as one `insert_many`, and
     /// every other write as a request of its own, so that each still gets its own answer
-    /// ([`bulk::write_each`]). Documents to insert without an `_id` get one.
+    /// ([`bulk::write_each`]). Inserts alone go as `insert_many`s on every version, which
+    /// answer each document too, for a quarter of the client's CPU. Documents to insert without
+    /// an `_id` get one.
     ///
     /// # Errors
     ///
@@ -693,7 +695,10 @@ impl Client {
             .collect::<Result<Vec<_>>>()
             .map_err(|error| error.with_operation(OPERATION))?;
         let count = writes.len();
-        let native = self.server_version().await? >= ServerVersion::new(8, 0, 0);
+        // Inserts alone go as `insert_many`s on every version: the same outcomes, for a quarter
+        // of the CPU that the driver spends on a `bulkWrite` command and its verbose results.
+        let only_inserts = writes.iter().all(|write| matches!(write.model, WriteModel::Insert(_)));
+        let native = !only_inserts && self.server_version().await? >= ServerVersion::new(8, 0, 0);
         let answered = self
             .call(Operation::BulkWrite, None, async {
                 let mut turn = self.lock_for_write(session).await?;

@@ -13,7 +13,8 @@ Each write is the write of one document that the repository's method of the same
 with the same hooks, checks, automatic fields and errors, and the writes go to MongoDB together:
 on MongoDB 8.0 and later as one ``bulkWrite`` command across collections (which the driver splits
 at the server's limits), before 8.0 the inserts into each collection as one ``insert_many``, and
-every other write as a request of its own (each gets its own answer), sent concurrently.
+every other write as a request of its own (each gets its own answer), sent concurrently. Inserts
+alone go as an ``insert_many`` per collection on every version.
 
 Batches are unordered by default: MongoDB may apply their writes in any order, and goes on after
 a write fails. With ``ordered=True`` they are applied in order, and the first that fails stops
