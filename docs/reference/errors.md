@@ -13,8 +13,12 @@ error that says that a write was applied, such as a `WriteConcernError`), `.mess
 `"RetryableWriteError"`) and `.details` (the server's `errInfo`, such as the reasons of a schema
 validation failure).
 
-Messages never quote document values (they may hold personal data and end up in logs). Errors
-carry them as attributes: `DuplicateKeyError.key_value`.
+bsonic's own messages never quote document values (they may hold personal data and end up in
+logs): errors carry them as attributes (`DuplicateKeyError.key_value`). An error the server
+returned keeps the server's message, which may quote them: MongoDB names the `_id` of a document
+an update cannot apply to (`Cannot apply $inc to a value of non-numeric type. {_id: ...}`) and the
+text a `$toInt` could not convert. Log such errors as you would the documents they are about.
+Events, logs and telemetry carry the class and the code of an error, never its message.
 
 ```text
 BsonicError
