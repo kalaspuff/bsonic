@@ -229,6 +229,34 @@ def test_page_and_after_refuse_orders_no_range_condition_follows(client: bsonic.
     assert [(name, direction) for name, direction, _ in keys] == [("created_at", -1), ("_id", -1)]
 
 
+def test_page_and_after_refuse_documents_that_hold_secrets(client: bsonic.Client) -> None:
+    # A cursor holds the sort values of the last document: a document's secret field would show.
+    class Login(bsonic.Document):
+        name: Attr[str] = field(default="")
+        password: Attr[str] = field(default="", secret=True)
+
+    class Holder(bsonic.Document):
+        login: Attr[Login | None] = field(default=None)
+
+    class Account(bsonic.Model, collection="accounts"):
+        login: Attr[Login | None] = field(default=None)
+        holder: Attr[Holder | None] = field(default=None)
+
+    accounts = client.model(Account)
+    for path in (Account.login, Account.holder, Account.holder.login):
+        with pytest.raises(TypeError, match=r"Login\.password, a secret field"):
+            accounts.find().sort(path)._keyset()
+    keys = accounts.find().sort(Account.holder.login.name)._keyset()
+    assert [name for name, _, _ in keys] == ["holder.login.name", "_id"]
+
+
+def test_query_reprs_hide_the_values_of_secret_fields(client: bsonic.Client) -> None:
+    users = client.model(User)
+    query = users.find(User.token == "S3NTINEL", User.name == "Ada")
+    assert repr(query) == ("<bsonic.Query User {'$and': [{'token': {'$eq': <secret>}}, {'name': {'$eq': 'Ada'}}]}>")
+    assert "S3NTINEL" in repr(query._filter())
+
+
 def test_cursors_continue_the_order_they_were_made_for(client: bsonic.Client) -> None:
     users = client.model(User)
     query = users.find().sort(User.age)

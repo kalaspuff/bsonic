@@ -162,6 +162,62 @@ def _documents_of(spec: TypeSpec | None) -> tuple[type, ...]:
     return ()
 
 
+def _secret_inside(spec: TypeSpec | None) -> str | None:
+    """A ``secret=True`` field of the embedded documents that values of ``spec`` hold, at any depth.
+
+    Its name (``"Login.password"``), or ``None``. Subclasses of the documents count: a field of a
+    document class takes their instances too.
+    """
+    if spec is None:
+        return None
+    pending = list(spec.documents)
+    seen: set[type] = set()
+    while pending:
+        cls = pending.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        try:
+            fields = schema_of(cls).fields.values()
+        except NameError:  # a subclass whose annotations name a class not defined yet: no instance yet
+            continue
+        for field in fields:
+            if field.info.secret:
+                return f"{cls.__name__}.{field.name}"
+            pending.extend(field.type.documents)
+        pending.extend(cls.__subclasses__())
+    return None
+
+
+def _secret_on(path: Path[Any]) -> FieldSpec | None:
+    """The ``secret=True`` field that ``path`` is, or goes through."""
+    stored = path._stored
+    for depth in range(1, len(stored) + 1):
+        field = _field_at(path, stored[:depth])
+        if field is not None and field.info.secret:
+            return field
+    return None
+
+
+def _hides(path: Path[Any]) -> bool:
+    """Whether a ``repr()`` hides the values of ``path``: a secret field's, or documents that hold one."""
+    return _secret_on(path) is not None or _secret_inside(_type_at(path, path._stored)) is not None
+
+
+class _Hidden:
+    """Stands for a secret value in reprs of conditions and updates."""
+
+    __slots__ = ()
+
+    @override
+    def __repr__(self) -> str:
+        return "<secret>"
+
+
+#: What reprs show for the values of secret fields.
+_SECRET: Final = _Hidden()
+
+
 def _is_text(spec: TypeSpec) -> bool:
     return spec.form in ("str", "any") or (spec.form in ("enum", "literal") and "string" in spec.bson)
 
@@ -1395,8 +1451,8 @@ def path(model: type, name: str, *, allow: Iterable[Path[Any]]) -> Path[Any]:
     are the Python ones, dotted into embedded documents (``"address.city"``).
 
     Raises:
-        ValueError: ``name`` is not one of ``allow``'s, or ``allow`` has a ``secret=True`` field
-            (whose order, in a sort, would reveal its values).
+        ValueError: ``name`` is not one of ``allow``'s, or ``allow`` has a ``secret=True`` field,
+            or a path whose documents hold one (whose order, in a sort, would reveal its values).
         TypeError: ``allow`` has a path of another model.
     """
     if not isinstance(name, str):
@@ -1410,10 +1466,11 @@ def path(model: type, name: str, *, allow: Iterable[Path[Any]]) -> Path[Any]:
         assert owner is not None
         if not (issubclass(owner, model) or issubclass(model, owner)):
             raise TypeError(f"path(): {candidate!r} is not a path of {model.__name__}")
-        for depth in range(1, len(candidate._stored) + 1):
-            field = _field_at(candidate, candidate._stored[:depth])
-            if field is not None and field.info.secret:
-                raise ValueError(f"path(): {candidate!r} is a secret field, which cannot be allowed")
+        if _secret_on(candidate) is not None:
+            raise ValueError(f"path(): {candidate!r} is a secret field, which cannot be allowed")
+        inside = _secret_inside(_type_at(candidate, candidate._stored))
+        if inside is not None:
+            raise ValueError(f"path(): {candidate!r} holds a secret field ({inside}), which cannot be allowed")
         names.append(candidate._python)
         if found is None and candidate._python == name:
             found = candidate
@@ -1541,7 +1598,7 @@ class _Context:
             classes; ``None`` at the top level.
         prefix: The identifier of a ``where()`` array filter, put before its paths.
         update: Compiling an update: ``$[]`` and ``$[x]`` are allowed.
-        lenient: ``repr()``: no checks.
+        lenient: ``repr()``: no checks, and the values of secret fields hidden.
         filters: The array filters of an update, by the ``where()`` they come from.
     """
 
@@ -1651,7 +1708,10 @@ class _Field(Condition):
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
         key = context.key(self.path)
-        document = dict(self.operators)
+        if context.lenient and _hides(self.path):
+            document = {name: value if isinstance(value, bool) else _SECRET for name, value in self.operators}
+        else:
+            document = dict(self.operators)
         return {key: document} if key else document
 
 
@@ -1666,6 +1726,8 @@ class _ElemMatch(Condition):
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
         key = context.key(self.path)
+        if context.lenient and _secret_on(self.path) is not None:
+            return {key: {"$elemMatch": _SECRET}} if key else {"$elemMatch": _SECRET}
         inner = context.inside(self.documents)
         merged = _merge([_compile(part, inner) for part in self.parts], f"{self.path!r}.elem_match()")
         document = {"$elemMatch": merged}
@@ -2069,7 +2131,9 @@ def compile_update(
         key = context.key(path)
         claim(key, action.operator, path)
         value = action._value
-        if isinstance(value, _Pull):
+        if lenient and _hides(path):
+            value = _SECRET
+        elif isinstance(value, _Pull):
             value = _compile(value.condition, context.inside(value.documents))
         elif isinstance(value, dict) and isinstance(value.get("$sort"), _PushSort):
             value = {**value, "$sort": value["$sort"].compile(context)}
