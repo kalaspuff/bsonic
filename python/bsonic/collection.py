@@ -668,10 +668,15 @@ class Collection:
         filter: Filter,
         *,
         projection: Projection | None = None,
+        sort: Sort | None = None,
+        skip: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | None = None,
+        comment: str | None = None,
         session: Session | None = None,
         read_preference: ReadPreference | ReadPreferenceMode | None = None,
     ) -> bytes | None:
-        """The first document the filter matches, as its bytes (for the model layer)."""
+        """The first document the filter matches, as its bytes (for the model layer; arguments checked)."""
         client = self._client
         if read_preference is None:
             core = self._core_view or await self._core()
@@ -684,6 +689,11 @@ class Collection:
                 self._name,
                 filter,
                 projection=_projection(projection),
+                sort=_sort(sort),
+                skip=skip,
+                hint=_hint(hint),
+                max_time=max_time,
+                comment=comment,
                 raw=True,
                 session=native,
             )

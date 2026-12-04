@@ -865,6 +865,16 @@ class Path[T]:
                 raise TypeError(f"{self!r}.{what}(): the id cannot change once stored")
             if field.role in ("updated_at", "version"):
                 raise TypeError(f"{self!r}.{what}(): bsonic sets {field.role} on every update")
+        if what != "set_on_insert" and self._root in (_ABSOLUTE, _RELATIVE):
+            stored = self._stored
+            for depth in range(1, len(stored) + 1):
+                holder = _field_at(self, stored[:depth]) if depth < len(stored) else field
+                if holder is not None and holder.info.immutable:
+                    shown = f"{self!r}" if depth == len(stored) else f"{self!r}, a part of {holder.name},"
+                    raise ValueError(
+                        f"{shown} cannot change once stored ({holder.name} is immutable=True); set_on_insert() sets "
+                        "it when an upsert creates the document"
+                    )
 
     def _validated(self, value: Any, what: str) -> EncodedValue:
         """``value`` validated by the field (type, constraints, validators) and encoded."""

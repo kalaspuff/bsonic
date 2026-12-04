@@ -17,7 +17,11 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     ├── ValidationError             an invalid request or value, refused before it is sent (.errors)
     │   ├── InvalidDocumentError    a value that cannot be stored as BSON
     │   └── DocumentDecodeError     a stored document that does not fit its model (.model, .id)
+    ├── DocumentNotFoundError       no document of the model has the id (.model, .id)
     ├── ServerError                 MongoDB refused the operation
+    │   ├── ConditionalCheckFailedError a write of one document whose condition did not hold (.document)
+    │   │   ├── DocumentAlreadyExistsError create() of an id that is taken
+    │   │   └── VersionConflictError another writer changed the document since it was read (.expected_version)
     │   ├── CommandError            a command failed
     │   ├── WriteError              a write was refused (.index in an insert_many)
     │   │   ├── DuplicateKeyError   (.index_name, .key_pattern, .key_value)
@@ -35,7 +39,8 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
 
 Validation errors of models carry ``.errors``, a :class:`FieldError` for each field that failed (its
 path, such as ``"address.city"`` or ``"tags[2]"``, and what is wrong). Messages never quote document
-values. :class:`DuplicateKeyError` names the index and its fields;
+values or ids: errors carry them as attributes (``.id``, ``.document``). :class:`DuplicateKeyError`
+names the index and its fields;
 the duplicated key is in ``.key_value`` (when the server's reply reaches bsonic: updates and
 replacements; for inserts the driver keeps only the index name).
 """
@@ -77,8 +82,11 @@ __all__ = [
     "BsonicError",
     "BulkWriteError",
     "CommandError",
+    "ConditionalCheckFailedError",
     "ConfigurationError",
+    "DocumentAlreadyExistsError",
     "DocumentDecodeError",
+    "DocumentNotFoundError",
     "DuplicateKeyError",
     "FieldError",
     "FieldNotLoadedError",
@@ -92,6 +100,7 @@ __all__ = [
     "TransactionConflictError",
     "UnsupportedTopologyError",
     "ValidationError",
+    "VersionConflictError",
     "WriteConcernError",
     "WriteError",
     "WriteOutcomeUnknownError",
@@ -108,6 +117,14 @@ def _reduce_error(error: BaseException) -> tuple[Any, ...]:
 
 # Every bsonic error derives from the native base class.
 setattr(BsonicError, "__reduce__", _reduce_error)  # noqa: B010
+
+# What errors raised in Python have of the attributes the core sets on its own errors.
+BsonicError.retryable = False
+BsonicError.operation = None
+ServerError.code = None
+ServerError.code_name = None
+ServerError.labels = ()
+ServerError.details = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,3 +196,68 @@ class FieldNotLoadedError(BsonicError, AttributeError):
 
     It is an ``AttributeError``, so ``getattr(user, "email", None)`` and ``hasattr()`` work.
     """
+
+
+class DocumentNotFoundError(BsonicError):
+    """No document of the model has the id: ``get_or_raise()``, ``refresh()``, and writes that need one.
+
+    The message names the model, never the id.
+
+    Attributes:
+        model: The model class.
+        id: The id looked for.
+    """
+
+    def __init__(self, message: str, *, model: type | None = None, id: Any = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.model = model
+        self.id = id
+
+
+class ConditionalCheckFailedError(ServerError):
+    """A write of one document was refused because its condition did not hold.
+
+    ``condition=`` of ``save()``, ``update()`` and ``delete()`` raises it as itself; the version of
+    a versioned model raises :class:`VersionConflictError`, and an id that ``create()`` finds taken
+    :class:`DocumentAlreadyExistsError`. Catching it catches every refused write of one document.
+
+    Attributes:
+        document: The document as stored when the write was refused, an instance of the model
+            (``None`` when it could not be read).
+    """
+
+    def __init__(self, message: str, *, document: Any = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.document = document
+
+
+class DocumentAlreadyExistsError(ConditionalCheckFailedError):
+    """``create()`` of a document whose id another document has (``put()`` replaces it instead).
+
+    It keeps the server's error code (``11000``) and labels. ``.document`` is ``None``: the stored
+    document is not read.
+
+    Attributes:
+        id: The id that is taken.
+    """
+
+    def __init__(self, message: str, *, id: Any = None) -> None:
+        super().__init__(message)
+        self.id = id
+
+
+class VersionConflictError(ConditionalCheckFailedError):
+    """Another writer changed the document since the instance was read (its version is not the one read).
+
+    ``refresh()`` the instance, apply the change again and save it.
+
+    Attributes:
+        expected_version: The version the instance read.
+        document: The document as stored now, an instance of the model.
+    """
+
+    def __init__(self, message: str, *, expected_version: str | None = None, document: Any = None) -> None:
+        super().__init__(message, document=document)
+        self.expected_version = expected_version

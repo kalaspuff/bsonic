@@ -84,6 +84,20 @@ def collection(database: bsonic.Database) -> bsonic.Collection:
     return database["items"]
 
 
+def with_database(uri: str, name: str) -> str:
+    """``uri`` with the database ``name`` in its path (its options kept)."""
+    base, question, options = uri.partition("?")
+    scheme, _, rest = base.partition("://")
+    return f"{scheme}://{rest.split('/', 1)[0]}/{name}{question}{options}"
+
+
+@pytest.fixture
+async def models(mongodb_uri: str, app_name: str, database: bsonic.Database) -> AsyncIterator[bsonic.Client]:
+    """A client whose default database is the test's ``database``: the models' collections are there."""
+    async with bsonic.Client(with_database(mongodb_uri, database.name), app_name=app_name) as client:
+        yield client
+
+
 class FailPoints:
     """Makes the server fail commands of one client (``failCommand``, a test command).
 
