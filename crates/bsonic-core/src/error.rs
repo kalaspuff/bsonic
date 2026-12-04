@@ -114,6 +114,13 @@ pub enum ErrorKind {
     /// The deployment cannot do what was asked: transactions, snapshot reads or change streams on a standalone
     /// server, which only replica sets and sharded clusters support.
     UnsupportedTopology,
+    /// A write whose request was sent and got no answer that says what happened to it (the
+    /// connection failed, the client's `timeout` expired, a retry failed too): it may have been
+    /// applied, and it is not sent again.
+    OutcomeUnknown {
+        /// The failure that left the write without an answer.
+        cause: Box<Error>,
+    },
     /// Anything else (an incompatible server, an internal error of the driver).
     Other,
 }
@@ -136,6 +143,7 @@ impl ErrorKind {
             Self::Authentication => "authentication",
             Self::Shutdown => "shutdown",
             Self::UnsupportedTopology => "unsupported_topology",
+            Self::OutcomeUnknown { .. } => "outcome_unknown",
             Self::Other => "other",
         }
     }
@@ -294,6 +302,30 @@ impl Error {
             .with_code(DUPLICATE_KEY_CODES[0], Some("DuplicateKey".to_owned()))
     }
 
+    /// A write that failed with `cause` after its request was sent, without an answer that says
+    /// what happened to it ([`ErrorKind::OutcomeUnknown`]): it keeps the operation and the
+    /// server's code of `cause`, and is not retryable, since sending the write again might apply
+    /// it twice.
+    pub fn outcome_unknown(cause: Error) -> Self {
+        let reason = match cause.kind {
+            ErrorKind::Network => "the connection failed before its answer came",
+            ErrorKind::Timeout if cause.code.is_none() => "the client's timeout expired before its answer came",
+            ErrorKind::Shutdown => "the client was closed before its answer came",
+            _ if cause.is_retryable() => "the server's answer to its retry says nothing of the first attempt",
+            _ => "its answer was lost",
+        };
+        let message = format!(
+            "the write was sent and {reason}, so it may have been applied; bsonic does not send it again: read the \
+             document to see whether it was"
+        );
+        let (operation, code, code_name) = (cause.operation, cause.code, cause.code_name.clone());
+        let mut error = Self::new(ErrorKind::OutcomeUnknown { cause: Box::new(cause) }, message);
+        error.operation = operation;
+        error.code = code;
+        error.code_name = code_name;
+        error
+    }
+
     /// The error with the error labels `labels` added (`"TransientTransactionError"`, ...).
     #[must_use]
     pub fn with_labels<L: Into<String>>(mut self, labels: impl IntoIterator<Item = L>) -> Self {
@@ -344,6 +376,7 @@ impl Error {
             | ErrorKind::Authentication
             | ErrorKind::Shutdown
             | ErrorKind::UnsupportedTopology
+            | ErrorKind::OutcomeUnknown { .. }
             | ErrorKind::DuplicateKey { .. } => false,
             ErrorKind::BulkWrite { write_errors, write_concern_error, .. } => {
                 self.has_retryable_label()

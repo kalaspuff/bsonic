@@ -3,9 +3,13 @@
 //! events; and [`Session`]s, in which operations see each other's writes and run transactions.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+
+use futures_util::future::BoxFuture;
 
 use bson::{RawBson, RawDocument, RawDocumentBuf, cstr};
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
@@ -235,11 +239,148 @@ struct Expected {
     wait: Duration,
     /// The commands it sends without a retry: the attempts beyond them are retries.
     commands: u32,
+    /// It applies the client's `timeout` itself ([`Client::write`]): a write whose caller stops
+    /// waiting may finish detached, within the same time.
+    timed_inside: bool,
 }
 
 impl Default for Expected {
     fn default() -> Self {
-        Self { wait: Duration::ZERO, commands: 1 }
+        Self { wait: Duration::ZERO, commands: 1, timed_inside: false }
+    }
+}
+
+/// The error of an operation that did not finish within the client's timeout, `limit`, after
+/// `wait`, the time it waits on the server on purpose.
+fn timed_out(limit: Duration, wait: Duration) -> Error {
+    let message = if wait.is_zero() {
+        format!(
+            "the operation did not finish within the client's timeout ({} s); a write may have been applied",
+            limit.as_secs_f64()
+        )
+    } else {
+        format!(
+            "the operation did not finish within the client's timeout ({} s) after its wait for changes ({} s)",
+            limit.as_secs_f64(),
+            wait.as_secs_f64()
+        )
+    };
+    Error::new(ErrorKind::Timeout, message)
+}
+
+/// The client's timeout of an operation that started now: when it expires, and how long it is.
+type Deadline = Option<(tokio::time::Instant, Duration)>;
+
+/// `future`, cut short when `deadline` passes ([`timed_out`]).
+async fn within<T>(deadline: Deadline, future: impl Future<Output = Result<T>>) -> Result<T> {
+    match deadline {
+        Some((at, limit)) => {
+            tokio::time::timeout_at(at, future).await.unwrap_or_else(|_| Err(timed_out(limit, Duration::ZERO)))
+        }
+        None => future.await,
+    }
+}
+
+/// Whether a write that failed with `error` may have been applied: outside a transaction (whose
+/// writes apply with its commit), a connection was checked out to send it (`sends`), and the
+/// failure is not the server's answer to it, or is the answer to a retry (`sends` beyond the
+/// `commands` it sends without one) that says nothing of what the attempt before it did.
+fn outcome_unknown(error: &Error, sends: u32, commands: u32, in_transaction: bool) -> bool {
+    if sends == 0 || in_transaction {
+        return false;
+    }
+    match &error.kind {
+        // The server answered: the write was applied, without its write concern's acknowledgement.
+        ErrorKind::WriteConcern | ErrorKind::OutcomeUnknown { .. } => false,
+        // The server answered: the write was refused, or (a retryable error) not applied by the
+        // last attempt.
+        ErrorKind::Command | ErrorKind::Write { .. } | ErrorKind::DuplicateKey { .. } | ErrorKind::BulkWrite { .. } => {
+            sends > commands && error.is_retryable()
+        }
+        ErrorKind::Timeout if error.code.is_some() => sends > commands && error.is_retryable(),
+        // No answer: the connection, the client's timeout, the client closed, or a retry that
+        // could not be sent after the attempt before it was.
+        _ => true,
+    }
+}
+
+/// The request of a write that finishes on a task of its own when its caller stops waiting for
+/// it (the call is cancelled) after it may have been sent ([`metrics::sending`]): a write is not
+/// cut off half way, and its outcome is reported as an [`EventKind::OperationCancelled`] event.
+/// One that was not sent yet is dropped, and never sent.
+struct Detachable<T: Send + 'static> {
+    request: Option<BoxFuture<'static, Result<T>>>,
+    sends: Arc<AtomicU32>,
+    report: Option<Cancelled>,
+}
+
+/// What the [`EventKind::OperationCancelled`] event of a detached write names.
+struct Cancelled {
+    events: Arc<EventBus>,
+    operation: Operation,
+    namespace: Namespace,
+    /// The commands the write sends without a retry.
+    commands: u32,
+}
+
+impl Cancelled {
+    /// Reports the outcome of the detached write, which ended with `result` after checking out
+    /// `sends` connections.
+    fn report<T>(self, result: &Result<T>, sends: u32) {
+        let operation = self.operation.as_str();
+        self.events.emit(EventKind::OperationCancelled, || {
+            let (outcome, error) = match result {
+                Ok(_) => ("applied", None),
+                Err(error) if error.kind == ErrorKind::WriteConcern => ("applied", Some(error)),
+                Err(error) if outcome_unknown(error, sends, self.commands, false) => ("unknown", Some(error)),
+                Err(error) => ("refused", Some(error)),
+            };
+            let event = Event::new(
+                EventKind::OperationCancelled,
+                format!("{operation} was cancelled after it was sent, and finished on its own ({outcome})"),
+            )
+            .field("operation", operation)
+            .field("outcome", outcome);
+            let mut event = with_namespace(event, Some(&self.namespace));
+            if let Some(error) = error {
+                event = event.field("error", error.kind.name());
+                if let Some(code) = error.code {
+                    event = event.field("code", code);
+                }
+            }
+            event
+        });
+    }
+}
+
+impl<T: Send + 'static> Future for Detachable<T> {
+    type Output = Result<T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<T>> {
+        let Some(request) = self.request.as_mut() else {
+            return Poll::Ready(Err(Error::new(ErrorKind::Other, "internal error: a write was polled after it ended")));
+        };
+        let result = std::task::ready!(request.as_mut().poll(cx));
+        self.request = None;
+        Poll::Ready(result)
+    }
+}
+
+impl<T: Send + 'static> Drop for Detachable<T> {
+    fn drop(&mut self) {
+        let Some(request) = self.request.take() else { return };
+        // Counted in the polls of `request`, which happen before this drop.
+        if self.sends.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let (Some(report), Ok(runtime)) = (self.report.take(), tokio::runtime::Handle::try_current()) else {
+            return;
+        };
+        let sends = Arc::clone(&self.sends);
+        runtime.spawn(async move {
+            let result = request.await;
+            report.report(&result, sends.load(Ordering::Relaxed));
+        });
     }
 }
 
@@ -554,7 +695,7 @@ impl Client {
         expected: Expected,
         future: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let Expected { wait, commands } = expected;
+        let Expected { wait, commands, timed_inside } = expected;
         if self.is_closed() {
             return Err(Error::shutdown());
         }
@@ -562,22 +703,10 @@ impl Client {
         let started = Instant::now();
         let limited = async {
             match self.inner.timeout {
-                Some(limit) => tokio::time::timeout(limit.saturating_add(wait), future).await.unwrap_or_else(|_| {
-                let message = if wait.is_zero() {
-                    format!(
-                        "the operation did not finish within the client's timeout ({} s); a write may have been applied",
-                        limit.as_secs_f64()
-                    )
-                } else {
-                    format!(
-                        "the operation did not finish within the client's timeout ({} s) after its wait for changes ({} s)",
-                        limit.as_secs_f64(),
-                        wait.as_secs_f64()
-                    )
-                };
-                    Err(Error::new(ErrorKind::Timeout, message))
-                }),
-                None => future.await,
+                Some(limit) if !timed_inside => tokio::time::timeout(limit.saturating_add(wait), future)
+                    .await
+                    .unwrap_or_else(|_| Err(timed_out(limit, wait))),
+                _ => future.await,
             }
         };
         let (result, attempts) = metrics::counting_attempts(limited).await;
@@ -628,6 +757,73 @@ impl Client {
             });
         }
         result.map_err(|error| error.with_operation(operation.as_str()))
+    }
+
+    /// Runs the write `request` as `operation` ([`Client::call_as`]) on the session's turn for a
+    /// write, and tells what its failure means:
+    ///
+    /// - A write that failed after its request was sent, without an answer that says what
+    ///   happened to it, fails with [`ErrorKind::OutcomeUnknown`], whose cause is the failure:
+    ///   the connection failed, the client's timeout expired, or a retry failed after the attempt
+    ///   before it was sent. In a transaction, which applies its writes with its commit, the
+    ///   failure is left as it is.
+    /// - A `detachable` write (one command) whose caller stops waiting for it after it may have
+    ///   been sent finishes on a task of its own, within the client's timeout, and reports its
+    ///   outcome ([`Detachable`]); one not sent yet is never sent. A write that sends several
+    ///   commands is dropped where it is.
+    async fn write<T, W>(
+        &self,
+        operation: Operation,
+        namespace: &Namespace,
+        session: Option<&Session>,
+        expected: Expected,
+        detachable: bool,
+        request: W,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        W: for<'p> FnOnce(Option<&'p mut dyn SessionPort>) -> BoxFuture<'p, Result<T>> + Send + 'static,
+    {
+        let in_transaction = session.is_some_and(Session::in_transaction);
+        let sends = Arc::new(AtomicU32::new(0));
+        let deadline: Deadline = self.inner.timeout.map(|limit| (tokio::time::Instant::now() + limit, limit));
+        let writing = async {
+            let turn = within(deadline, self.lock_for_write(session)).await?;
+            // The backend's session goes with the request, which may finish detached; the
+            // session stays busy while the caller waits (the next operation waits for the
+            // request to give it back).
+            let (busy, mut port) = match turn {
+                Some(Turn { _busy, port }) => (Some(_busy), Some(port)),
+                None => (None, None),
+            };
+            let sending = metrics::watching_sends(Arc::clone(&sends), async move {
+                let session =
+                    port.as_mut().and_then(|port| port.as_mut()).map(|port| port.as_mut() as &mut dyn SessionPort);
+                request(session).await
+            });
+            let result = if detachable {
+                let report = Cancelled {
+                    events: Arc::clone(&self.inner.events),
+                    operation,
+                    namespace: namespace.clone(),
+                    commands: expected.commands,
+                };
+                let request: BoxFuture<'static, Result<T>> = Box::pin(within(deadline, sending));
+                Detachable { request: Some(request), sends: Arc::clone(&sends), report: Some(report) }.await
+            } else {
+                within(deadline, sending).await
+            };
+            drop(busy);
+            result
+        };
+        let expected = Expected { timed_inside: true, ..expected };
+        self.call_as(operation, Some(namespace), expected, writing).await.map_err(|error| {
+            if outcome_unknown(&error, sends.load(Ordering::Relaxed), expected.commands, in_transaction) {
+                Error::outcome_unknown(error)
+            } else {
+                error
+            }
+        })
     }
 
     /// Checks that the server answers (`{"ping": 1}` on `admin`).
@@ -697,9 +893,9 @@ impl Client {
     ) -> Result<RawBson> {
         let (document, id) = with_id(document).map_err(|error| error.with_operation("insert_one"))?;
         metrics::sent(document.as_bytes().len());
-        self.call(Operation::InsertOne, Some(namespace), async {
-            let mut turn = self.lock_for_write(session).await?;
-            self.backend.insert_one(namespace, document, port(&mut turn)).await
+        let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
+        self.write(Operation::InsertOne, namespace, session, Expected::default(), true, move |session| {
+            Box::pin(async move { backend.insert_one(&target, document, session).await })
         })
         .await?;
         metrics::written(1);
@@ -729,14 +925,16 @@ impl Client {
             .into_iter()
             .unzip();
         metrics::sent(documents.iter().map(|document| document.as_bytes().len()).sum());
-        // The driver sends large inserts in several commands: they are not retries.
+        // The driver sends large inserts in several commands: they are not retries. Those are
+        // not finished detached, which would send the commands that were not sent yet.
         let commands = insert_commands(documents.iter().map(|document| document.as_bytes().len()));
-        let inserting = async {
-            let mut turn = self.lock_for_write(session).await?;
-            self.backend.insert_many(namespace, documents, ordered, port(&mut turn)).await
-        };
         let expected = Expected { commands, ..Expected::default() };
-        match self.call_as(Operation::InsertMany, Some(namespace), expected, inserting).await {
+        let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
+        let inserting =
+            self.write(Operation::InsertMany, namespace, session, expected, commands == 1, move |session| {
+                Box::pin(async move { backend.insert_many(&target, documents, ordered, session).await })
+            });
+        match inserting.await {
             Ok(()) => {
                 metrics::written(count as u64);
                 Ok(ids)
@@ -904,9 +1102,9 @@ impl Client {
         }
         .map_err(|error| error.with_operation(operation.as_str()))?;
         metrics::sent(update_size(&request.update));
-        self.call(operation, Some(namespace), async {
-            let mut turn = self.lock_for_write(session).await?;
-            self.backend.update(namespace, request, port(&mut turn)).await
+        let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
+        self.write(operation, namespace, session, Expected::default(), true, move |session| {
+            Box::pin(async move { backend.update(&target, request, session).await })
         })
         .await
         .inspect(wrote)
@@ -921,9 +1119,9 @@ impl Client {
     ) -> Result<UpdateOutput> {
         validate::replacement(&request.replacement).map_err(|error| error.with_operation("replace_one"))?;
         metrics::sent(request.replacement.as_bytes().len());
-        self.call(Operation::ReplaceOne, Some(namespace), async {
-            let mut turn = self.lock_for_write(session).await?;
-            self.backend.replace_one(namespace, request, port(&mut turn)).await
+        let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
+        self.write(Operation::ReplaceOne, namespace, session, Expected::default(), true, move |session| {
+            Box::pin(async move { backend.replace_one(&target, request, session).await })
         })
         .await
         .inspect(wrote)
@@ -956,9 +1154,9 @@ impl Client {
             Modification::Replace(replacement) => replacement.as_bytes().len(),
             Modification::Delete => 0,
         });
-        self.call(operation, Some(namespace), async {
-            let mut turn = self.lock_for_write(session).await?;
-            self.inner.backend.find_and_modify(namespace, request, port(&mut turn)).await
+        let (backend, target) = (Arc::clone(&self.inner.backend), namespace.clone());
+        self.write(operation, namespace, session, Expected::default(), true, move |session| {
+            Box::pin(async move { backend.find_and_modify(&target, request, session).await })
         })
         .await
         .inspect(|document| {
@@ -980,9 +1178,9 @@ impl Client {
         session: Option<&Session>,
     ) -> Result<u64> {
         let operation = if request.many { Operation::DeleteMany } else { Operation::DeleteOne };
-        self.call(operation, Some(namespace), async {
-            let mut turn = self.lock_for_write(session).await?;
-            self.backend.delete(namespace, request, port(&mut turn)).await
+        let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
+        self.write(operation, namespace, session, Expected::default(), true, move |session| {
+            Box::pin(async move { backend.delete(&target, request, session).await })
         })
         .await
         .inspect(|deleted| metrics::written(*deleted))
@@ -1556,5 +1754,319 @@ mod tests {
 
         tokio::time::sleep(SHUTDOWN_WAIT * 2).await;
         assert!(backend.stopped.load(Ordering::Acquire), "the backend's shutdown was cut short");
+    }
+
+    /// What a write of [`Scripted`] does: check out `sends` connections, take `takes`, then
+    /// answer `answer`.
+    #[derive(Debug)]
+    struct Step {
+        sends: u32,
+        takes: Duration,
+        answer: Result<()>,
+    }
+
+    impl Step {
+        fn sent(answer: Result<()>) -> Self {
+            Self { sends: 1, takes: Duration::ZERO, answer }
+        }
+    }
+
+    /// A backend whose inserts do what their [`Step`]s say (an answer at once by default), and
+    /// count those that ended.
+    #[derive(Debug, Default)]
+    struct Scripted {
+        steps: parking_lot::Mutex<std::collections::VecDeque<Step>>,
+        ended: std::sync::atomic::AtomicU32,
+    }
+
+    impl Scripted {
+        fn with(steps: impl IntoIterator<Item = Step>) -> Arc<Self> {
+            Arc::new(Self { steps: parking_lot::Mutex::new(steps.into_iter().collect()), ..Self::default() })
+        }
+
+        fn ended(&self) -> u32 {
+            self.ended.load(Ordering::Acquire)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Scripted {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+
+        async fn server_version(&self) -> Result<ServerVersion> {
+            Ok(ServerVersion::new(8, 0, 0))
+        }
+
+        async fn start_session(&self, _: SessionOptions) -> Result<Box<dyn SessionPort>> {
+            unreachable!()
+        }
+
+        async fn command(&self, _: &str, _: RawDocumentBuf, _: Option<&mut dyn SessionPort>) -> Result<RawDocumentBuf> {
+            unreachable!()
+        }
+
+        async fn list_database_names(&self) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn drop_database(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn list_collection_names(&self, _: &str) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn insert_one(&self, _: &Namespace, _: RawDocumentBuf, _: Option<&mut dyn SessionPort>) -> Result<()> {
+            let step = self.steps.lock().pop_front().unwrap_or(Step::sent(Ok(())));
+            for _ in 0..step.sends {
+                metrics::sending();
+            }
+            tokio::time::sleep(step.takes).await;
+            self.ended.fetch_add(1, Ordering::AcqRel);
+            step.answer
+        }
+
+        async fn insert_many(
+            &self,
+            _: &Namespace,
+            _: Vec<RawDocumentBuf>,
+            _: bool,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn find(&self, _: &Namespace, _: FindRequest, _: Option<&mut dyn SessionPort>) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn find_one(
+            &self,
+            _: &Namespace,
+            _: FindRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<Option<RawDocumentBuf>> {
+            unreachable!()
+        }
+
+        async fn update(
+            &self,
+            _: &Namespace,
+            _: UpdateRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<UpdateOutput> {
+            unreachable!()
+        }
+
+        async fn replace_one(
+            &self,
+            _: &Namespace,
+            _: ReplaceRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<UpdateOutput> {
+            unreachable!()
+        }
+
+        async fn delete(&self, _: &Namespace, _: DeleteRequest, _: Option<&mut dyn SessionPort>) -> Result<u64> {
+            unreachable!()
+        }
+
+        async fn count_documents(
+            &self,
+            _: &Namespace,
+            _: CountRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<u64> {
+            unreachable!()
+        }
+
+        async fn aggregate(
+            &self,
+            _: &Namespace,
+            _: AggregateRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn create_indexes(&self, _: &Namespace, _: Vec<IndexSpec>) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn list_indexes(&self, _: &Namespace) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn drop_index(&self, _: &Namespace, _: &str) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn drop_collection(&self, _: &Namespace) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    fn scripted(backend: &Arc<Scripted>, timeout: Option<f64>) -> Client {
+        let events = Arc::new(EventBus::new(16));
+        events.set_enabled(EventKind::ALL);
+        let config = ClientConfig { timeout, ..ClientConfig::default() };
+        Client::with_backend(&config, Arc::clone(backend) as _, events)
+    }
+
+    async fn insert(client: &Client) -> Result<RawBson> {
+        client.insert_one(&Namespace::new("db", "items"), rawdoc! { "_id": 1 }, None).await
+    }
+
+    fn network() -> Error {
+        Error::new(ErrorKind::Network, "the connection broke")
+    }
+
+    fn stepped_down() -> Error {
+        Error::server(189, Some("PrimarySteppedDown".to_owned()), "stepped down").with_labels(["RetryableWriteError"])
+    }
+
+    #[test]
+    fn a_failure_after_a_send_is_an_unknown_outcome_unless_the_server_answered_it() {
+        let duplicate = Error::duplicate_key(None, Some("_id_".to_owned()), None, None);
+        let concern = Error::new(ErrorKind::WriteConcern, "waiting for replication timed out").with_code(64, None);
+        let time_limit = Error::server(50, None, "operation exceeded time limit");
+        let timeout = timed_out(Duration::from_secs(1), Duration::ZERO);
+        for error in [network(), timeout.clone(), Error::shutdown(), Error::new(ErrorKind::ServerSelection, "none")] {
+            assert!(outcome_unknown(&error, 1, 1, false), "{error:?}");
+            assert!(!outcome_unknown(&error, 0, 1, false), "nothing was sent: {error:?}");
+            assert!(!outcome_unknown(&error, 1, 1, true), "a transaction applies its writes as it commits: {error:?}");
+        }
+        // The server's answers say what happened: refused, or applied without its write concern.
+        for error in [duplicate, concern.clone(), stepped_down(), time_limit.clone()] {
+            assert!(!outcome_unknown(&error, 1, 1, false), "{error:?}");
+        }
+        // The answer to a retry says nothing of the attempt before it, unless it is applied.
+        assert!(outcome_unknown(&stepped_down(), 2, 1, false));
+        assert!(outcome_unknown(&time_limit, 2, 1, false));
+        assert!(!outcome_unknown(&concern, 2, 1, false));
+        assert!(!outcome_unknown(&stepped_down(), 2, 2, false), "two commands, without a retry");
+        assert!(!outcome_unknown(&Error::outcome_unknown(network()), 1, 1, false));
+    }
+
+    #[test]
+    fn an_unknown_outcome_keeps_its_cause_and_is_not_retryable() {
+        let error = Error::outcome_unknown(stepped_down().with_operation("update_one"));
+        assert_eq!(error.operation, Some("update_one"));
+        assert_eq!((error.code, error.code_name.as_deref()), (Some(189), Some("PrimarySteppedDown")));
+        assert!(error.labels.is_empty());
+        assert!(!error.is_retryable());
+        assert_eq!(error.kind.name(), "outcome_unknown");
+        let ErrorKind::OutcomeUnknown { cause } = &error.kind else { unreachable!() };
+        assert!(cause.is_retryable());
+        assert!(error.to_string().starts_with("update_one: the write was sent and"), "{error}");
+        assert!(error.message.contains("may have been applied"), "{}", error.message);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_whose_answer_was_lost_fails_with_an_unknown_outcome() {
+        let backend = Scripted::with([
+            Step::sent(Err(network())),
+            Step { sends: 0, ..Step::sent(Err(Error::new(ErrorKind::ServerSelection, "no primary"))) },
+            Step::sent(Err(stepped_down())),
+            Step { sends: 2, ..Step::sent(Err(stepped_down())) },
+        ]);
+        let client = scripted(&backend, None);
+        let error = insert(&client).await.unwrap_err();
+        let ErrorKind::OutcomeUnknown { cause } = &error.kind else { panic!("{error:?}") };
+        assert_eq!((cause.kind.clone(), cause.operation), (ErrorKind::Network, Some("insert_one")));
+        assert_eq!(error.operation, Some("insert_one"));
+        // Not sent: the error says so.
+        assert_eq!(insert(&client).await.unwrap_err().kind, ErrorKind::ServerSelection);
+        // The server's answer to the only attempt: not applied.
+        assert_eq!(insert(&client).await.unwrap_err().kind, ErrorKind::Command);
+        // The answer to a retry: the first attempt's outcome is unknown.
+        assert_eq!(insert(&client).await.unwrap_err().kind.name(), "outcome_unknown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_client_timeout_leaves_a_sent_write_unknown_and_cuts_it_off() {
+        let slow = Duration::from_secs(10);
+        let backend = Scripted::with([
+            Step { sends: 1, takes: slow, answer: Ok(()) },
+            Step { sends: 0, takes: slow, answer: Ok(()) },
+        ]);
+        let client = scripted(&backend, Some(1.0));
+        let error = insert(&client).await.unwrap_err();
+        let ErrorKind::OutcomeUnknown { cause } = &error.kind else { panic!("{error:?}") };
+        assert_eq!(cause.kind, ErrorKind::Timeout);
+        assert!(error.message.contains("the client's timeout expired"), "{}", error.message);
+        // Waiting for a connection, nothing was sent.
+        let error = insert(&client).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        tokio::time::sleep(slow * 2).await;
+        assert_eq!(backend.ended(), 0, "a write cut off by the timeout does not go on");
+        assert!(client.events().drain(10).iter().all(|event| event.kind != EventKind::OperationCancelled));
+    }
+
+    /// Starts an insert on a task of its own, cancels it after `after`, and gives the backend
+    /// time to finish what it does.
+    async fn cancelled_after(client: &Client, after: Duration) {
+        let caller = client.clone();
+        let task = tokio::spawn(async move { insert(&caller).await });
+        tokio::time::sleep(after).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+
+    fn cancelled(client: &Client) -> Vec<Event> {
+        client.events().drain(10).into_iter().filter(|event| event.kind == EventKind::OperationCancelled).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_write_that_was_sent_finishes_and_reports_its_outcome() {
+        let takes = Duration::from_secs(5);
+        let refused = Error::duplicate_key(None, Some("_id_".to_owned()), None, None);
+        let backend = Scripted::with([
+            Step { sends: 1, takes, answer: Ok(()) },
+            Step { sends: 1, takes, answer: Err(refused) },
+            Step { sends: 1, takes, answer: Err(network()) },
+        ]);
+        let client = scripted(&backend, None);
+        for (ended, outcome) in [(1, "applied"), (2, "refused"), (3, "unknown")] {
+            cancelled_after(&client, Duration::from_secs(1)).await;
+            assert_eq!(backend.ended(), ended);
+            let events = cancelled(&client);
+            assert_eq!(events.len(), 1, "{events:?}");
+            let fields: std::collections::HashMap<_, _> = events[0].fields.iter().cloned().collect();
+            assert_eq!(fields["outcome"], outcome);
+            assert_eq!(
+                (fields["operation"].as_str(), fields["database"].as_str(), fields["collection"].as_str()),
+                ("insert_one", "db", "items")
+            );
+            assert_eq!(fields.get("code").map(String::as_str), (outcome == "refused").then_some("11000"));
+            assert!(events[0].message.contains(&format!("({outcome})")), "{}", events[0].message);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_write_not_sent_yet_is_never_sent() {
+        let backend = Scripted::with([Step { sends: 0, takes: Duration::from_secs(5), answer: Ok(()) }]);
+        let client = scripted(&backend, None);
+        cancelled_after(&client, Duration::from_secs(1)).await;
+        assert_eq!(backend.ended(), 0);
+        assert!(cancelled(&client).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_write_finishes_within_the_client_timeout() {
+        let backend = Scripted::with([Step { sends: 1, takes: Duration::from_secs(10), answer: Ok(()) }]);
+        let client = scripted(&backend, Some(2.0));
+        cancelled_after(&client, Duration::from_secs(1)).await;
+        assert_eq!(backend.ended(), 0, "cut off at the client's timeout");
+        let events = cancelled(&client);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let fields: std::collections::HashMap<_, _> = events[0].fields.iter().cloned().collect();
+        assert_eq!((fields["outcome"].as_str(), fields["error"].as_str()), ("unknown", "timeout"));
     }
 }

@@ -408,7 +408,9 @@ fn pool_event(events: &EventBus, pools: &Pools, event: CmapEvent) {
                 pool.checkout_started();
             }
         }
+        // Called in the task of the operation, which sends its command on the connection next.
         CmapEvent::ConnectionCheckedOut(checked_out) => {
+            metrics::sending();
             if let Some(pool) = pools.of(&checked_out.address) {
                 pool.checked_out(checked_out.duration);
             }
