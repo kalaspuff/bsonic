@@ -22,9 +22,10 @@ use mongodb::event::sdam::{SdamEvent, TopologyDescription, TopologyType};
 use mongodb::options::{
     Acknowledgment as DriverAcknowledgment, AggregateOptions, ClientOptions, Collation, CollectionOptions, Compressor,
     CountOptions, DatabaseOptions, DeleteOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions,
-    FindOneAndUpdateOptions, FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions, ReadConcern, ReadPreference,
-    ReadPreferenceOptions, ReplaceOptions, ReturnDocument, SelectionCriteria, SessionOptions as DriverSessionOptions,
-    TransactionOptions as DriverTransactionOptions, UpdateModifications, UpdateOptions, WriteConcern,
+    FindOneAndUpdateOptions, FindOneOptions, FindOptions, Hint as DriverHint, IndexOptions, ReadConcern,
+    ReadPreference, ReadPreferenceOptions, ReplaceOptions, ReturnDocument, SelectionCriteria,
+    SessionOptions as DriverSessionOptions, TransactionOptions as DriverTransactionOptions, UpdateModifications,
+    UpdateOptions, WriteConcern,
 };
 use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor, SessionRawBatchCursor};
 use mongodb::{ClientSession, Collection, IndexModel};
