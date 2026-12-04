@@ -428,7 +428,6 @@ fn collection_namespace<'n>(namespace: Option<&'n Namespace>, command: &str) -> 
     })
 }
 
-/// Refuses the fields of a command that the in-memory deployment does not implement.
 /// The option of `create` and `collMod` that makes a collection keep pre- and post-images.
 const IMAGES: &str = "changeStreamPreAndPostImages";
 
@@ -463,6 +462,7 @@ fn images_option(command: &RawDocument) -> Result<Option<bool>> {
     }
 }
 
+/// Refuses the fields of a command that the in-memory deployment does not implement.
 fn check_fields(command: &RawDocument, known: &[&str]) -> Result<()> {
     for element in command.iter() {
         let (key, _) = element.map_err(|error| bad_value(format!("invalid command: {error}")))?;
