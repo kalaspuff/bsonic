@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload, overr
 
 from bsonic import _core
 from bsonic._schema import mask_keys, schema_of
+from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
 from bsonic.changes import watch as _watch
@@ -926,6 +927,30 @@ class Repository[M: _Persistence]:
         """
         query: Query[M] = Query(self)
         return query.filter(*conditions) if conditions else query
+
+    def aggregate(self, pipeline: RawPipeline | None = None, /) -> Aggregation[dict[str, Any]]:
+        """An aggregation of the model's documents, built with typed paths; nothing is read yet.
+
+        A subclass of a polymorphic model aggregates its own documents (its entities). The
+        results are dicts until :meth:`~bsonic.Aggregation.into` names a result model.
+
+        Example::
+
+            top = await (
+                users.aggregate()
+                .match(User.active == True)
+                .group(User.address.city, users=bsonic.count())
+                .into(CityStats)
+                .sort(CityStats.users.desc())
+                .all()
+            )
+
+        Args:
+            pipeline: Stages to start with, in MongoDB's own language
+                (``bsonic.raw_pipeline([{"$geoNear": {...}}])``), sent as given.
+        """
+        aggregation: Aggregation[dict[str, Any]] = Aggregation(self)
+        return aggregation if pipeline is None else aggregation.stage(pipeline)
 
     async def estimated_count(self) -> int:
         """The number of documents in the collection, from its metadata (fast, not exact).

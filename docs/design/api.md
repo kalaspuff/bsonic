@@ -759,9 +759,9 @@ async def read_customer(customer_id: bsonic.ObjectId) -> Customer:  # malformed 
 
 ### 3.15 Names the model API reserves
 
-Fields cannot be named `create`, `get`, `find`, `save`, `delete`, `update`, `add`, `increment`,
-`decrement`, `refresh`, `to_document`, `from_document`, `copy`, `validate`, `to_dict` or
-`is_loaded`. The class is refused with a `TypeError` that suggests `stored_name=`. Documents
+Fields cannot be named `create`, `get`, `find`, `aggregate`, `save`, `delete`, `update`, `add`,
+`increment`, `decrement`, `refresh`, `to_document`, `from_document`, `copy`, `validate`,
+`to_dict` or `is_loaded`. The class is refused with a `TypeError` that suggests `stored_name=`. Documents
 reserve only `to_document`, `from_document`, `copy`, `validate` and `to_dict`. Pydantic models
 reserve the same names but `copy`, `validate` and `to_dict` (pydantic's `model_*` names are
 pydantic's), and suggest `bsonic.StoredName(...)`.
@@ -1555,7 +1555,8 @@ async for change in client.model(Order).watch(
 ## 9. Aggregation
 
 A builder covers the common stages with typed paths. Raw pipelines cover the rest. Both decode
-into a typed result model:
+into a typed result model ([ADR 0024](../adr/0024-model-aggregations.md),
+[the guide](../guides/aggregation.md)):
 
 ```python
 class CityStats(bsonic.Document):
@@ -1565,13 +1566,13 @@ class CityStats(bsonic.Document):
 
 
 top = await (
-    client.model(User)
+    client.model(User)                       # or User.aggregate(client)
     .aggregate()
     .match(User.active == True)
     .group(User.address.city, users=bsonic.count(), average_age=bsonic.avg(User.age))
-    .sort(bsonic.desc("users"))
+    .into(CityStats)                         # the groups are CityStats from here on
+    .sort(CityStats.users.desc())
     .limit(10)
-    .into(CityStats)
     .all()
 )  # list[CityStats]
 
@@ -1588,17 +1589,22 @@ nearest = await (
 )
 ```
 
-- The builder's first version has `match`, `sort`, `skip`, `limit`, `project(Model)`,
+- The builder's first version has `match`, `sort`, `skip`, `limit`, `project(Model, **fields)`,
   `unwind(path)`, `group(by, **accumulators)` and `lookup(Model, local=..., foreign=..., into=...)`,
   with the accumulators `count`, `sum`, `avg`, `min`, `max`, `first`, `last`, `push` and
   `add_to_set`. `.stage(bsonic.raw_pipeline([...]))` appends raw stages to a builder.
+- Paths name the fields of the documents at each stage: the model's, a looked-up model's
+  (under the field the lookup added), the result model's after `into()` or `project()`, and
+  only `bsonic.F("name")` after `group()` until `into()` declares the groups. In expressions
+  (`group`, `project`, `unwind`), a path through an array is refused until it is unwound.
 - Every constant that the builder puts in an expression is wrapped in `$literal`
-  ([section 4.2](#42-values-stay-values)).
-- `.into(Model)` decodes each result with the model's plan. When the last stage is a `group` or a
-  `project`, bsonic checks before sending that it produces every required field of the model.
-  Without `.into()`, results are dicts.
-- Options: `allow_disk_use`, `batch_size`, `hint`, `collation`, `timeout`, read preference and
-  read concern. Iteration, `first()` and `all()` work as for queries.
+  ([section 4.2](#42-values-stay-values)), and so is every `let()` variable for raw stages.
+- `.into(Model)` decodes each result with the model's plan, unbound to a repository. After a
+  `group` or a `project`, bsonic checks before sending that the documents fill every required
+  field of the model, with values its fields can hold. Without `.into()`, results are dicts.
+- Options: `allow_disk_use`, `batch_size`, `prefetch`, `hint`, `collation`, `timeout`,
+  `comment`, `let`, `on_decode_error`, read preference and read concern. Iteration, `first()`,
+  `one()`, `all()` and cursors with `batches()` work as for queries.
 - Atlas Search and Vector Search stages (`$search`, `$vectorSearch`) go through raw pipelines.
 
 ## 10. Read preference, read concern and write concern

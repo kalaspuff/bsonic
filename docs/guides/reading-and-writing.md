@@ -103,7 +103,8 @@ async for row in users.aggregate(pipeline):
     ...
 ```
 
-Each stage must be one `$stage` key; `let` passes variables (`$$name`).
+Each stage must be one `$stage` key; `let` passes variables (`$$name`). Models aggregate with
+typed paths and accumulators, into result models ([Aggregations of models](aggregation.md)).
 
 ## Values from user input
 

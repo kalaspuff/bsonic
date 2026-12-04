@@ -74,7 +74,8 @@ What bsonic sends, the way a server answers it:
 - **Models**: everything repositories and instances do (`create`, `get`, `find` and its
   queries and keyset pages, `save` of what changed, `update`, `put`, `delete`,
   `get_or_create`, version checks), of `bsonic.Model` and [`bsonic.PydanticModel`](pydantic.md)
-  alike, since they send the commands above.
+  alike, since they send the commands above, and every stage and accumulator of
+  [aggregations of models](aggregation.md) (but their `let()` variables and collations).
 - **Batches**: `batch_create()`, `batch_put()`, `batch_delete()` and `client.batch_writer()`,
   as one `bulkWrite` command as MongoDB 8.0 (an outcome for each write, ordered or not), and as
   a request per write as 7.0, which has no `bulkWrite`.
@@ -113,7 +114,7 @@ answers with a guess.
 - Collations other than the simple one in queries, updates and pipelines; unique indexes with
   one, and hints of indexes with one. Other indexes may have one, since no query uses it.
 - Pipeline-style updates (an update given as a list of stages), `let` variables of
-  `aggregate()`, and `$lookup` with a `pipeline`.
+  `aggregate()` (and of a model aggregation's `let()`), and `$lookup` with a `pipeline`.
 - The query operators `$where`, `$text`, `$jsonSchema`, `$sampleRate`, the geospatial and the
   bitwise ones; text, geospatial and wildcard indexes.
 - Pipeline stages, accumulators and expression operators it does not implement yet, positional

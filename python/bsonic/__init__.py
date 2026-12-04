@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 # Public submodules: `from x import m as m` makes type checkers see `bsonic.errors` and the
 # others after `import bsonic`; `from bsonic.errors import ...` alone does not.
+from bsonic import aggregation as aggregation
 from bsonic import attributes as attributes
 from bsonic import batch as batch
 from bsonic import change_stream as change_stream
@@ -58,6 +59,23 @@ from bsonic import testing as testing
 from bsonic import transactions as transactions
 from bsonic import types as types
 from bsonic._core import __version__ as __version__
+from bsonic.aggregation import (
+    Accumulator,
+    Aggregation,
+    AggregationCursor,
+    add_to_set,
+    avg,
+    count,
+    first,
+    last,
+    push,
+)
+
+# `bsonic.sum()`, `bsonic.min()` and `bsonic.max()` are accumulators. They are re-exported for type
+# checkers (`as`) and left out of `__all__`, so that `from bsonic import *` keeps the builtins.
+from bsonic.aggregation import max as max
+from bsonic.aggregation import min as min
+from bsonic.aggregation import sum as sum
 from bsonic.attributes import (
     TTL,
     CreatedAt,
@@ -187,6 +205,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "TTL",
+    "Accumulator",
+    "Aggregation",
+    "AggregationCursor",
     "Attr",
     "AuthenticationError",
     "BatchWrite",
@@ -310,24 +331,30 @@ __all__ = [
     "WriteError",
     "WriteOutcomeUnknownError",
     "__version__",
+    "add_to_set",
     "after_delete",
     "after_load",
     "after_save",
     "after_update",
     "and_",
     "attr",
+    "avg",
     "before_delete",
     "before_save",
     "before_update",
     "collect",
+    "count",
     "created_at",
     "desc",
     "field",
+    "first",
     "hashed",
     "id_field",
+    "last",
     "not_",
     "or_",
     "path",
+    "push",
     "raw_filter",
     "raw_pipeline",
     "raw_update",

@@ -107,6 +107,9 @@ async with users.find(User.age >= 18).cursor() as cursor:
 A read that is cancelled (`task.cancel()`, `asyncio.timeout()`) closes its server cursor and
 drops the batch read ahead. `first()`, `one()`, `all()` and `page()` close theirs.
 
+Groups, lookups and other pipelines are aggregations: `users.aggregate()`
+([Aggregations of models](aggregation.md)).
+
 ## Pages
 
 Pages for API clients follow keyset cursors: the next page starts after the last document of the

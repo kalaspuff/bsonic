@@ -26,7 +26,8 @@ from bsonic.events import PYTHON_EVENT_KINDS, EventKind
 
 ROOT = Path(__file__).resolve().parents[1]
 
-#: Sections of docs/reference/configuration.md and the callables they document.
+#: Sections of docs/reference/configuration.md and the callables they document (or a class and the names of
+#: its option methods).
 CONFIGURATION: dict[str, Any] = {
     "`Client(...)`": bsonic.Client,
     "`WriteConcern(...)`": bsonic.WriteConcern,
@@ -39,6 +40,22 @@ CONFIGURATION: dict[str, Any] = {
     "`Client.ensure_indexes(...)`": bsonic.Client.ensure_indexes,
     "`Collection.find(...)`": bsonic.Collection.find,
     "`Collection.aggregate(...)`": bsonic.Collection.aggregate,
+    "`Aggregation` options": (
+        bsonic.Aggregation,
+        (
+            "allow_disk_use",
+            "batch_size",
+            "prefetch",
+            "hint",
+            "collation",
+            "timeout",
+            "comment",
+            "let",
+            "read_preference",
+            "read_concern",
+            "on_decode_error",
+        ),
+    ),
     "`Client.start_session(...)`": bsonic.Client.start_session,
     "`Client.run_transaction(...)`": bsonic.Client.run_transaction,
     "`Client.transaction(...)`": bsonic.Client.transaction,
@@ -63,7 +80,13 @@ def read(path: str) -> str:
 
 
 def parameters(target: Any) -> list[str]:
-    """Documented names of a constructor, function or dataclass (``self``/``cls`` excluded)."""
+    """Documented names of a constructor, function or dataclass (``self``/``cls`` excluded).
+
+    A pair of a class and names is a section of the class's option methods: those names.
+    """
+    if isinstance(target, tuple):
+        cls, names = target
+        return [name for name in names if callable(getattr(cls, name, None))]
     if dataclasses.is_dataclass(target):
         return [field.name for field in dataclasses.fields(target)]
     return [name for name in inspect.signature(target).parameters if name not in ("self", "cls", "kwargs")]

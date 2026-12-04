@@ -270,6 +270,22 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `Account.find(session, ...)`, `session.model(Account)` and `Repository(session, Account)` read
   and write in the session and its transaction, and bind the instances to it until the session
   ends. A session's repository refuses batches in a transaction, and change streams.
+- Aggregations of models: `client.model(User).aggregate()` and `User.aggregate(client)` build a
+  pipeline with typed paths (`match`, `sort`, `skip`, `limit`, `group`, `project`, `unwind`,
+  `lookup`, and raw stages with `stage(bsonic.raw_pipeline([...]))`) and the accumulators
+  `bsonic.count()`, `sum()`, `avg()`, `min()`, `max()`, `first()`, `last()`, `push()` and
+  `add_to_set()`, typed by their paths. Results are dicts, or instances of a result model
+  (`into(Model)`, `project(Model)`: `bsonic.Document`, `bsonic.Model` or pydantic) decoded in
+  Rust from the raw batches, unbound to a repository. Paths are checked against the documents of
+  each stage (a looked-up model's name the documents it added; after `group()`, `F()` paths until
+  `into()`), `into()` checks before sending that the groups fill the result model's required
+  fields with values its fields can hold, and expressions refuse paths through arrays that are
+  not unwound. Constants are `$literal`s, and `let()` passes values from user input to raw
+  stages. Options: `allow_disk_use`, `batch_size`, `prefetch`, `hint`, `collation`, `timeout`,
+  `comment`, `read_preference`, `read_concern` and `on_decode_error`; results are read with
+  `async for`, `first()`, `one()`, `all()` and cursors with `batches()`. Models reserve the name
+  `aggregate` ([Aggregations of models](docs/guides/aggregation.md), [ADR
+  0024](docs/adr/0024-model-aggregations.md)).
 
 ## [0.1.0] - Unreleased
 

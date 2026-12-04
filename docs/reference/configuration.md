@@ -231,6 +231,26 @@ Every operation on documents takes `session=` (inserts, updates, replaces, delet
 drops do not. Inserts, updates, replaces and deletes take `write_concern=`, a `WriteConcern`
 (default: the collection's; refused in a transaction).
 
+## `Aggregation` options
+
+A model's aggregation (`User.aggregate(client)`, `client.model(User).aggregate()`) takes its
+options as methods of the same names, each returning a new aggregation; see
+[aggregations of models](../guides/aggregation.md).
+
+| Method | Default | Description |
+| --- | --- | --- |
+| `allow_disk_use` | the server's | `allow_disk_use()`: let stages that outgrow their memory limit write temporary files |
+| `batch_size` | `None` (the server's) | Results per batch |
+| `prefetch` | `1` | Batches read ahead while iterating (`0`: each when it is needed) |
+| `hint` | `None` | An `Index` declared on the model, its name, or its keys |
+| `collation` | `None` (the collection's) | Language-aware string comparison |
+| `timeout` | `None` | The server's time limit for each request (seconds or a `timedelta`); then `OperationTimeoutError` |
+| `comment` | `None` | Shown in the server's logs and profiler |
+| `let` | none | Variables of raw stages (`$$name`), as keywords, each sent as a `$literal` |
+| `read_preference` | the repository's | Which members serve the aggregation |
+| `read_concern` | the repository's | The read concern level of its reads |
+| `on_decode_error` | the result model's, else `"raise"` | `"raise"`, `"skip"`, or a function that returns an instance or `None` |
+
 ## `Client.start_session(...)`
 
 A session: operations given it see each other's writes, in order. Nothing is sent until its first
