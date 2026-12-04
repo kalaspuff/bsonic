@@ -110,25 +110,67 @@ impl<'py> Encoder<'py> {
                 self.entity(body)?;
             }
         }
-        if let Some(slot) = &body.extra_slot
-            && let Some(extra) = self.slots()?.get_slot(instance, slot.bind(py)).map_err(python)?
+        // The extra values of an `extra="allow"` pydantic model.
+        let mut allowed = None;
+        if body.pydantic.as_ref().is_some_and(|pydantic| pydantic.extra_allow)
+            && let Some(extra) = self.slots()?.get_slot(instance, intern!(py, "__pydantic_extra__")).map_err(python)?
             && !extra.is_none()
         {
-            let extra = extra.cast::<PyDict>().map_err(|_| refuse("undeclared keys must be a dict"))?;
-            // Undeclared keys come from the stored document: they are written back as they were.
-            let strict = std::mem::replace(&mut self.strict, false);
-            let result = self.extras(body, extra, depth);
-            self.strict = strict;
-            result?;
+            allowed = Some(extra.cast_into::<PyDict>().map_err(|_| refuse("__pydantic_extra__ must be a dict"))?);
+        }
+        if let Some(slot) = &body.extra_slot {
+            let mut kept = self.slots()?.get_slot(instance, slot.bind(py)).map_err(python)?;
+            if kept.is_none()
+                && let Some(allowed) = &allowed
+            {
+                // A plain pydantic model keeps its undeclared keys in its `__dict__`, and a
+                // validated assignment of an `extra="allow"` one moves them to its extra values.
+                kept = allowed.get_item(slot.bind(py)).map_err(python)?;
+            }
+            if let Some(kept) = kept
+                && !kept.is_none()
+            {
+                let kept = kept.cast_into::<PyDict>().map_err(|_| refuse("undeclared keys must be a dict"))?;
+                // Undeclared keys come from the stored document: they are written back as they
+                // were, unless the application has set an extra value of the same key since.
+                let strict = std::mem::replace(&mut self.strict, false);
+                let result = self.extras(body, &kept, allowed.as_ref(), None, depth);
+                self.strict = strict;
+                result?;
+            }
+        }
+        if let Some(allowed) = &allowed {
+            // They may come from a request, so their keys are checked (the encoder is strict) as
+            // a dict field's are.
+            self.extras(body, allowed, None, body.extra_slot.as_ref(), depth)?;
         }
         self.buffer.push(0);
         self.patch_length(start)
     }
 
-    fn extras(&mut self, body: &crate::plan::Body, extra: &Bound<'py, PyDict>, depth: usize) -> Encoded {
+    /// Writes undeclared keys: those of `extra` but the keys that `skip` holds, and `slot` (the
+    /// name of bsonic's own state).
+    fn extras(
+        &mut self,
+        body: &crate::plan::Body,
+        extra: &Bound<'py, PyDict>,
+        skip: Option<&Bound<'py, PyDict>>,
+        slot: Option<&Py<PyString>>,
+        depth: usize,
+    ) -> Encoded {
         for (key, value) in extra.iter() {
             let text = key.cast::<PyString>().map_err(|_| refuse("undeclared keys must be str"))?;
             let text = text.to_str().map_err(python)?;
+            if let Some(slot) = slot
+                && slot.bind(self.py).to_str().map_err(python)? == text
+            {
+                continue;
+            }
+            if let Some(skip) = skip
+                && skip.contains(&key).map_err(python)?
+            {
+                continue;
+            }
             if body.by_key.contains_key(text.as_bytes())
                 || body.entity.as_ref().is_some_and(|(entity, _)| **entity == *text.as_bytes())
             {

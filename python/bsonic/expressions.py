@@ -22,7 +22,19 @@ import difflib
 import re
 from collections.abc import Callable, Iterable, Mapping, MutableSequence, MutableSet, Sequence
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, LiteralString, NamedTuple, Protocol, overload, override
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Final,
+    Literal,
+    LiteralString,
+    NamedTuple,
+    Protocol,
+    cast,
+    overload,
+    override,
+)
 
 from bsonic._core import EncodedValue, ValueKind
 from bsonic._schema import Invalid, check_key, field_errors, mask_keys, schema_of
@@ -45,6 +57,7 @@ __all__ = [
     "SortKey",
     "UpdateAction",
     "and_",
+    "attr",
     "not_",
     "or_",
     "path",
@@ -1355,6 +1368,24 @@ def F(name: LiteralString) -> Path[Any]:  # noqa: N802 - the conventional name o
         if not part or part.startswith("$") or "\0" in part:
             raise ValueError(f"F({name!r}): each part of a path is a non-empty key without a leading '$' or NUL")
     return Path._make(None, _FREE, name, parts, None, None, False)
+
+
+def attr[T](path: T, /) -> Attr[T]:
+    """A field of a pydantic model as type checkers see a native model's: ``bsonic.attr(Customer.email)``.
+
+    At runtime ``Customer.email`` is already the field's path, and this returns it. Type checkers
+    see a pydantic model's class attributes as values (``str``), so ``Customer.email == x`` is
+    ``bool`` to them; ``bsonic.attr(Customer.email) == x`` is a typed condition, and
+    ``bsonic.attr(Customer.visits).increment()`` a typed update action, as on native models.
+
+    Raises:
+        TypeError: ``path`` is not a path (a value, or a class attribute that is no field).
+    """
+    if not isinstance(path, Path):
+        raise TypeError(
+            f"bsonic.attr() takes a field of a model's class (bsonic.attr(Customer.email)), got {type(path).__name__}"
+        )
+    return cast("Attr[T]", path)
 
 
 def path(model: type, name: str, *, allow: Iterable[Path[Any]]) -> Path[Any]:

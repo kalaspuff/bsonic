@@ -26,9 +26,11 @@ from bsonic._schema import (
     REQUIRED,
     Declared,
     Invalid,
+    Key,
     Schema,
     check_key,
     field_errors,
+    is_pydantic,
     raise_invalid,
     schema_of,
 )
@@ -90,6 +92,7 @@ class ModelOptions:
         undeclared: ``"keep"`` or ``"forbid"`` keys that no field declares.
         on_decode_error: What reads of several documents do with one that does not fit
             (``None``: ``"raise"``).
+        validate_reads: Documents are validated as they are read, as constructing them would.
     """
 
     is_model: bool
@@ -100,6 +103,99 @@ class ModelOptions:
     type_attribute: str | None = None
     undeclared: Literal["keep", "forbid"] = "keep"
     on_decode_error: Any = None
+    validate_reads: bool = False
+
+
+def resolve_options(
+    name: str,
+    inherited: list[ModelOptions],
+    *,
+    is_model: bool,
+    library: bool = False,
+    abstract: bool = False,
+    collection: str | None = None,
+    database: str | None = None,
+    entity: str | None = None,
+    type_attribute: str | None = None,
+    undeclared: Literal["keep", "forbid"] | None = None,
+    on_decode_error: Any = None,
+    validate_reads: bool | None = None,
+) -> ModelOptions:
+    """A class's options: its class keywords, checked, with what its bases declare (``inherited``).
+
+    Raises:
+        TypeError: A keyword out of place, or a value that it does not take.
+    """
+    where = name
+    base_collection = next((options.collection for options in inherited if options.collection), None)
+    base_database = next((options.database for options in inherited if options.database), None)
+    base_type_attribute = next((options.type_attribute for options in inherited if options.type_attribute), None)
+    if not is_model and (collection or database or entity or type_attribute):
+        raise TypeError(f"{where}: collection=, database=, entity= and type_attribute= are for models")
+    if collection is not None:
+        _check_name(collection, "collection", where)
+        if base_collection is not None:
+            raise TypeError(f"{where}: a subclass keeps its base's collection ({base_collection!r})")
+    if database is not None:
+        _check_name(database, "database", where)
+        if base_database is not None:
+            raise TypeError(f"{where}: a subclass keeps its base's database ({base_database!r})")
+    if type_attribute is not None:
+        problem = check_key(type_attribute)
+        if problem is not None:
+            raise TypeError(f"{where}: type_attribute {type_attribute!r} is refused: {problem}")
+        if base_collection is not None or base_type_attribute is not None:
+            raise TypeError(f"{where}: type_attribute= is declared where the collection is")
+    if entity is not None and (not isinstance(entity, str) or not entity):
+        raise TypeError(f"{where}: entity must be a non-empty str, got {entity!r}")
+    if undeclared is not None and undeclared not in ("keep", "forbid"):
+        raise TypeError(f'{where}: undeclared must be "keep" or "forbid", got {undeclared!r}')
+    if on_decode_error is not None:
+        if not is_model:
+            raise TypeError(f"{where}: on_decode_error= is for models")
+        if on_decode_error not in ("raise", "skip") and not callable(on_decode_error):
+            raise TypeError(
+                f'{where}: on_decode_error must be "raise", "skip" or a function of the error, got '
+                f"{on_decode_error!r}"
+            )
+    if validate_reads is not None:
+        if not is_model:
+            raise TypeError(f"{where}: validate_reads= is for models")
+        if not isinstance(validate_reads, bool):
+            raise TypeError(f"{where}: validate_reads must be a bool, got {validate_reads!r}")
+    options = ModelOptions(
+        is_model=is_model,
+        abstract=abstract,
+        collection=collection or base_collection,
+        database=database or base_database,
+        entity=entity,
+        type_attribute=type_attribute or base_type_attribute,
+        undeclared=undeclared or next((options.undeclared for options in inherited), "keep"),
+        on_decode_error=on_decode_error
+        if on_decode_error is not None
+        else next((options.on_decode_error for options in inherited if options.on_decode_error), None),
+        validate_reads=validate_reads
+        if validate_reads is not None
+        else any(options.validate_reads for options in inherited),
+    )
+    if is_model and not abstract and not library and options.collection is None:
+        raise TypeError(f'{where}: a model needs a collection (class {name}(bsonic.Model, collection="..."))')
+    return options
+
+
+def check_concrete_bases(name: str, bases: list[type]) -> None:
+    """Refuses a model that derives from more than one concrete model (``bases``: its model bases)."""
+    concrete = [
+        base
+        for base in bases
+        if not type.__getattribute__(base, "__bsonic_options__").abstract
+        and not any(other is not base and issubclass(other, base) for other in bases)
+    ]
+    if len(concrete) > 1:
+        raise TypeError(
+            f"{name}: a model can derive from one concrete model; declare the others abstract=True "
+            f"({', '.join(base.__name__ for base in concrete)})"
+        )
 
 
 # ---- decorators ------------------------------------------------------------------------------
@@ -355,6 +451,7 @@ class ModelMeta(type):
         type_attribute: str | None = None,
         undeclared: Literal["keep", "forbid"] | None = None,
         on_decode_error: Any = None,
+        validate_reads: bool | None = None,
         **kwargs: Any,
     ) -> ModelMeta:
         library = bool(namespace.pop("__bsonic_library__", False))
@@ -363,62 +460,21 @@ class ModelMeta(type):
         is_model = bool(namespace.pop("__bsonic_model__", False)) or any(options.is_model for options in inherited)
         where = name
         # Class keywords, with what the bases declare.
-        base_collection = next((options.collection for options in inherited if options.collection), None)
-        base_database = next((options.database for options in inherited if options.database), None)
-        base_type_attribute = next((options.type_attribute for options in inherited if options.type_attribute), None)
-        if not is_model and (collection or database or entity or type_attribute):
-            raise TypeError(f"{where}: collection=, database=, entity= and type_attribute= are for models")
-        if collection is not None:
-            _check_name(collection, "collection", where)
-            if base_collection is not None:
-                raise TypeError(f"{where}: a subclass keeps its base's collection ({base_collection!r})")
-        if database is not None:
-            _check_name(database, "database", where)
-            if base_database is not None:
-                raise TypeError(f"{where}: a subclass keeps its base's database ({base_database!r})")
-        if type_attribute is not None:
-            problem = check_key(type_attribute)
-            if problem is not None:
-                raise TypeError(f"{where}: type_attribute {type_attribute!r} is refused: {problem}")
-            if base_collection is not None or base_type_attribute is not None:
-                raise TypeError(f"{where}: type_attribute= is declared where the collection is")
-        if entity is not None and (not isinstance(entity, str) or not entity):
-            raise TypeError(f"{where}: entity must be a non-empty str, got {entity!r}")
-        if undeclared is not None and undeclared not in ("keep", "forbid"):
-            raise TypeError(f'{where}: undeclared must be "keep" or "forbid", got {undeclared!r}')
-        if on_decode_error is not None:
-            if not is_model:
-                raise TypeError(f"{where}: on_decode_error= is for models")
-            if on_decode_error not in ("raise", "skip") and not callable(on_decode_error):
-                raise TypeError(
-                    f'{where}: on_decode_error must be "raise", "skip" or a function of the error, got '
-                    f"{on_decode_error!r}"
-                )
-        options = ModelOptions(
+        options = resolve_options(
+            name,
+            inherited,
             is_model=is_model,
+            library=library,
             abstract=abstract,
-            collection=collection or base_collection,
-            database=database or base_database,
+            collection=collection,
+            database=database,
             entity=entity,
-            type_attribute=type_attribute or base_type_attribute,
-            undeclared=undeclared or next((options.undeclared for options in inherited), "keep"),
-            on_decode_error=on_decode_error
-            if on_decode_error is not None
-            else next((options.on_decode_error for options in inherited if options.on_decode_error), None),
+            type_attribute=type_attribute,
+            undeclared=undeclared,
+            on_decode_error=on_decode_error,
+            validate_reads=validate_reads,
         )
-        if is_model and not abstract and not library and options.collection is None:
-            raise TypeError(f'{where}: a model needs a collection (class {name}(bsonic.Model, collection="..."))')
-        concrete_bases = [
-            base
-            for base in model_bases
-            if not type.__getattribute__(base, "__bsonic_options__").abstract
-            and not any(other is not base and issubclass(other, base) for other in model_bases)
-        ]
-        if len(concrete_bases) > 1:
-            raise TypeError(
-                f"{where}: a model can derive from one concrete model; declare the others abstract=True "
-                f"({', '.join(base.__name__ for base in concrete_bases)})"
-            )
+        check_concrete_bases(where, model_bases)
         # The fields: the bases', then the class body's.
         infos: dict[str, Declared] = {}
         for base in reversed(model_bases):
@@ -579,6 +635,65 @@ def _run_validators(instance: Any, schema: Schema) -> None:
             check(instance)
         except ValueError as error:
             raise_invalid(type(instance), [FieldError("__model__", str(error))])
+
+
+#: A problem that validating a document read found: its path (field names, positions and
+#: :class:`~bsonic._schema.Key` s of dicts) and what is wrong.
+type _Problem = tuple[tuple[str | int, ...], str]
+
+
+def read_problems(instance: Any) -> list[_Problem] | None:
+    """Validates an instance as it is read (``validate_reads=True``), as constructing it would.
+
+    Each field is checked with its constraints and validators, and normalized as they make it;
+    embedded documents are validated too, and then the model validators run. The decoder calls
+    this with each top-level instance it builds.
+
+    Returns:
+        ``None``, or what is wrong (the decoder raises ``DocumentDecodeError`` with it).
+    """
+    problems: list[_Problem] = []
+    _read_problems(instance, (), problems)
+    return problems or None
+
+
+def _read_problems(instance: Any, prefix: tuple[str | int, ...], problems: list[_Problem]) -> None:
+    schema = _schema(instance)
+    found = len(problems)
+    for spec in schema.fields.values():
+        value = _get(instance, spec.name)
+        if value is MISSING:
+            continue
+        where = (*prefix, spec.name)
+        try:
+            checked = spec.check(value)
+        except Invalid as error:
+            problems.extend(((*where, *path), message) for path, message in error.problems)
+            continue
+        except ValueError as error:
+            problems.append((where, str(error)))
+            continue
+        if checked is not value:
+            object.__setattr__(instance, spec.name, checked)
+        _read_nested(checked, where, problems)
+    if len(problems) == found:
+        for check in schema.validators:
+            try:
+                check(instance)
+            except ValueError as error:
+                problems.append(((*prefix, "__model__"), str(error)))
+
+
+def _read_nested(value: Any, where: tuple[str | int, ...], problems: list[_Problem]) -> None:
+    """Validates the embedded documents in a value (in lists, tuples and dicts too)."""
+    if isinstance(value, Document):
+        _read_problems(value, where, problems)
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _read_nested(item, (*where, index), problems)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _read_nested(item, (*where, Key(key)), problems)
 
 
 # Type checkers recognize `dataclass_transform` only when it decorates the class itself.
@@ -890,15 +1005,21 @@ def _decode(cls: type, schema: Schema, data: bytes) -> Any:
         raise failure from None
 
 
-def undeclared(instance: Document) -> dict[str, Any]:
+def undeclared(instance: Document | _Persistence | Any) -> dict[str, Any]:
     """The keys of the stored document that the instance's class does not declare, with their values.
 
     They are decoded as bsonic decodes documents without a model. ``put()`` writes them back, and
-    ``save()`` leaves them alone. The dict is a copy.
+    ``save()`` leaves them alone. The dict is a copy. ``instance`` is a model's or a document's, or
+    a pydantic model's that bsonic read (an ``extra="allow"`` one keeps them in ``model_extra``
+    instead, but for a key that is also a field's alias).
     """
-    if not isinstance(instance, Document):
+    if not isinstance(instance, (Document, _Persistence)) and not is_pydantic(type(instance)):
         raise TypeError(f"undeclared() takes a model or document instance, got {type(instance).__name__}")
     extra = _get(instance, "_bsonic_extra")
+    if extra is MISSING and is_pydantic(type(instance)):
+        # A plain pydantic model keeps them in its `__dict__`, which a validated assignment of an
+        # `extra="allow"` one moves to its extra values.
+        extra = (getattr(instance, "__pydantic_extra__", None) or {}).get("_bsonic_extra", MISSING)
     return {} if extra is MISSING or extra is None else dict(extra)
 
 
@@ -912,7 +1033,7 @@ _USAGE: Final = {
 }
 
 
-def _model_on[M: Model](model: type[M], client: object, method: str) -> Repository[M]:
+def _model_on[M: _Persistence](model: type[M], client: object, method: str) -> Repository[M]:
     """``client.model(model)``, for the classmethod ``method`` of ``model``.
 
     Raises:
@@ -928,7 +1049,7 @@ def _model_on[M: Model](model: type[M], client: object, method: str) -> Reposito
     return client.model(model)
 
 
-def _repository_of(instance: Model, method: str) -> Repository[Any]:
+def _repository_of(instance: _Persistence, method: str) -> Repository[Any]:
     """The repository that last read or wrote ``instance``.
 
     Raises:
@@ -949,7 +1070,7 @@ def _repository_of(instance: Model, method: str) -> Repository[Any]:
     return repository
 
 
-def _path_of(instance: Model, path: object, method: str) -> Path[Any]:
+def _path_of(instance: _Persistence, path: object, method: str) -> Path[Any]:
     if not isinstance(path, Path):
         raise TypeError(
             f"{type(instance).__name__}.{method}() takes a path of the model ({type(instance).__name__}.field), got "
@@ -1003,71 +1124,18 @@ class _CreateMethod:
         return types.MethodType(_create_instance, instance)
 
 
-class Model(Document, abstract=True):
-    """A model: documents of one collection, typed.
+class _Persistence:
+    """The persistence methods of models, through ``client.model(Model)``.
 
-    Declare the collection with class keywords, and the fields with ``Attr[T]`` annotations. Every
-    model has the field ``id``, stored as ``_id``: a new :class:`bsonic.ObjectId` for each new
-    instance, unless the model redeclares it (``id: Attr[str] = bsonic.id_field()``).
-
-    Class keywords:
-        collection: The logical collection name (the client maps it to a physical one).
-        database: A logical database name, when not the client's default.
-        abstract: A base class with shared fields and no collection of its own.
-        entity: The entity name of a polymorphic model's subclass, stored in ``type_attribute``.
-        type_attribute: The stored name of the entity (``"_type"`` by default), declared where the
-            collection is.
-        undeclared: ``"keep"`` (the default) keeps the keys that no field declares and writes them
-            back; ``"forbid"`` makes reading a document with one raise ``DocumentDecodeError``.
-        on_decode_error: What reads of several documents (queries) do with one that does not fit:
-            ``"raise"`` (the default) :class:`~bsonic.DocumentDecodeError`, ``"skip"`` it (with a
-            ``document.skipped`` event), or call a function with the error, which returns an
-            instance in its place or ``None``. ``get()`` and ``refresh()`` always raise.
-
-    Instances that a repository read or wrote are bound to it and write themselves through it:
-    ``save()``, ``update()``, ``increment()``, ``add()``, ``refresh()`` and ``delete()`` call
-    ``client.model(Model)``'s methods. ``Model.get(client, id)``, ``Model.find(client, ...)`` and
-    ``Model.create(client, **values)`` take the client first.
-
-    Example::
-
-        class User(bsonic.Model, collection="users"):
-            email: Attr[str] = field(unique=True, validators=(str.lower,))
-            name: Attr[str] = field(min_length=1)
-            age: Attr[int | None] = field(default=None, ge=0)
-            created_at: Attr[datetime] = bsonic.created_at()
-            version: Attr[str] = bsonic.version()
+    :class:`Model` and :class:`bsonic.PydanticModel` share them: ``Model.create(client, ...)``,
+    ``Model.get(client, id)`` and ``Model.find(client, ...)`` on the class, and ``save()``,
+    ``delete()``, ``update()``, ``refresh()``, ``increment()``, ``decrement()`` and ``add()`` on
+    instances that a repository read or wrote. Repositories, queries and batches take the classes
+    that derive from it.
     """
 
     __slots__ = ()
-    __bsonic_library__ = True
-    __bsonic_model__ = True
 
-    if TYPE_CHECKING:
-        # Type checkers see `Any`, so that a model can redeclare the id with a type of its own
-        # (`id: Attr[str] = bsonic.id_field()`): pyright, mypy and pyrefly all accept that
-        # override of no other declaration. A model that wants its ObjectId typed redeclares it
-        # as `id: Attr[bsonic.ObjectId] = bsonic.id_field(default_factory=bsonic.ObjectId)`.
-        id: Attr[Any] = id_field(default_factory=ObjectId)
-    else:
-        id: Attr[ObjectId] = id_field(default_factory=ObjectId)
-
-    if TYPE_CHECKING:
-
-        def __init_subclass__(
-            cls,
-            *,
-            collection: str | None = None,
-            database: str | None = None,
-            abstract: bool = False,
-            entity: str | None = None,
-            type_attribute: str | None = None,
-            undeclared: Literal["keep", "forbid"] = ...,
-            on_decode_error: DecodeErrorPolicy | None = None,
-        ) -> None:
-            """The class keywords (see the class's documentation)."""
-
-    # ---- persistence: through client.model(Model) ------------------------------------------
 
     if TYPE_CHECKING:
         # `cls` is typed as the constructor, so type checkers check the field values of
@@ -1244,3 +1312,74 @@ class Model(Document, abstract=True):
         else:
             action = target.add(value)
         return await repository.update(self, action, condition=condition)
+
+
+class Model(Document, _Persistence, abstract=True):
+    """A model: documents of one collection, typed.
+
+    Declare the collection with class keywords, and the fields with ``Attr[T]`` annotations. Every
+    model has the field ``id``, stored as ``_id``: a new :class:`bsonic.ObjectId` for each new
+    instance, unless the model redeclares it (``id: Attr[str] = bsonic.id_field()``).
+
+    Class keywords:
+        collection: The logical collection name (the client maps it to a physical one).
+        database: A logical database name, when not the client's default.
+        abstract: A base class with shared fields and no collection of its own.
+        entity: The entity name of a polymorphic model's subclass, stored in ``type_attribute``.
+        type_attribute: The stored name of the entity (``"_type"`` by default), declared where the
+            collection is.
+        undeclared: ``"keep"`` (the default) keeps the keys that no field declares and writes them
+            back; ``"forbid"`` makes reading a document with one raise ``DocumentDecodeError``.
+        on_decode_error: What reads of several documents (queries) do with one that does not fit:
+            ``"raise"`` (the default) :class:`~bsonic.DocumentDecodeError`, ``"skip"`` it (with a
+            ``document.skipped`` event), or call a function with the error, which returns an
+            instance in its place or ``None``. ``get()`` and ``refresh()`` always raise.
+        validate_reads: ``True`` validates each document read as constructing it would (field
+            constraints and validators, model validators, embedded documents too); one that
+            fails is a :class:`~bsonic.DocumentDecodeError`. For collections that other writers
+            fill: reads skip that work by default, since bsonic validated what it wrote and
+            decoding checks every type exactly.
+
+    Instances that a repository read or wrote are bound to it and write themselves through it:
+    ``save()``, ``update()``, ``increment()``, ``add()``, ``refresh()`` and ``delete()`` call
+    ``client.model(Model)``'s methods. ``Model.get(client, id)``, ``Model.find(client, ...)`` and
+    ``Model.create(client, **values)`` take the client first.
+
+    Example::
+
+        class User(bsonic.Model, collection="users"):
+            email: Attr[str] = field(unique=True, validators=(str.lower,))
+            name: Attr[str] = field(min_length=1)
+            age: Attr[int | None] = field(default=None, ge=0)
+            created_at: Attr[datetime] = bsonic.created_at()
+            version: Attr[str] = bsonic.version()
+    """
+
+    __slots__ = ()
+    __bsonic_library__ = True
+    __bsonic_model__ = True
+
+    if TYPE_CHECKING:
+        # Type checkers see `Any`, so that a model can redeclare the id with a type of its own
+        # (`id: Attr[str] = bsonic.id_field()`): pyright, mypy and pyrefly all accept that
+        # override of no other declaration. A model that wants its ObjectId typed redeclares it
+        # as `id: Attr[bsonic.ObjectId] = bsonic.id_field(default_factory=bsonic.ObjectId)`.
+        id: Attr[Any] = id_field(default_factory=ObjectId)
+    else:
+        id: Attr[ObjectId] = id_field(default_factory=ObjectId)
+
+    if TYPE_CHECKING:
+
+        def __init_subclass__(
+            cls,
+            *,
+            collection: str | None = None,
+            database: str | None = None,
+            abstract: bool = False,
+            entity: str | None = None,
+            type_attribute: str | None = None,
+            undeclared: Literal["keep", "forbid"] = ...,
+            on_decode_error: DecodeErrorPolicy | None = None,
+            validate_reads: bool = ...,
+        ) -> None:
+            """The class keywords (see the class's documentation)."""

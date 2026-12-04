@@ -6,6 +6,8 @@
 //! * [`Builder::new_instance`]: an empty instance of a class, without `__init__`;
 //! * [`Builder::set_field`]: writes a field (or another slot) of an instance, bypassing the class's
 //!   `__setattr__` (which validates assignments: the decoder has checked the value already);
+//! * [`Builder::set_pydantic`]: sets a pydantic model instance's state (`__dict__`, where its
+//!   field values are, and pydantic's three slots), as pydantic's `model_construct()` does;
 //! * [`get_field`]: reads a field for encoding, and [`Builder::get_slot`] one of bsonic's own
 //!   slots (without the class's `__getattr__`, which runs for empty slots).
 //!
@@ -85,6 +87,25 @@ impl<'py> Builder<'py> {
             Err(error) if error.is_instance_of::<PyAttributeError>(instance.py()) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Sets the state of a pydantic model instance, as `model_construct()` does: its `__dict__`
+    /// (the field values), the fields set, the extra values (`None` unless the model is
+    /// `extra="allow"`) and the private attributes (`None` when it has none).
+    pub fn set_pydantic(
+        &self,
+        instance: &Bound<'py, PyAny>,
+        dict: &Bound<'py, PyAny>,
+        fields_set: &Bound<'py, PyAny>,
+        extra: &Bound<'py, PyAny>,
+        private: &Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        let py = instance.py();
+        self.setattr.call1((instance, intern!(py, "__dict__"), dict))?;
+        self.setattr.call1((instance, intern!(py, "__pydantic_fields_set__"), fields_set))?;
+        self.setattr.call1((instance, intern!(py, "__pydantic_extra__"), extra))?;
+        self.setattr.call1((instance, intern!(py, "__pydantic_private__"), private))?;
+        Ok(())
     }
 
     /// Empties the slot `name` of `instance` (no error when it is empty already).
