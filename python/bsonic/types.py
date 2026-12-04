@@ -148,6 +148,7 @@ class _Bound:
     def __ge__(self, other: object) -> bool:
         return self == other or self > other
 
+    @override
     def __reduce__(self) -> tuple[type[Self], tuple[()]]:
         return type(self), ()
 

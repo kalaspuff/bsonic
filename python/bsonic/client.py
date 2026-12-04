@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Self, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, overload, override
 
 from bsonic import _core
 from bsonic._core import CoreClient
@@ -195,6 +195,7 @@ class Client:
         self._closed = False
         self._closing = False
 
+    @override
     def __repr__(self) -> str:
         return f"<bsonic.Client {_core.redact_uri(self._config['uri'])}>"
 

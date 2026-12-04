@@ -149,11 +149,12 @@ These are relied upon across layers; tests cover each of them.
    builds an event only when logging or a hook wants it (`EventDispatcher.wants`).
 9. **Fork safety.** One Tokio runtime per process; a forked child gets a fresh runtime and new
    ObjectId randomness, and clients and cursors created before the fork refuse to work in the
-   child.
+   child (closing them there closes nothing: the connections are the parent's).
 10. **Clean interpreter exit.** An `atexit` hook stops the runtime before finalization; later
     awaitables raise `ShutdownError` (`tests/integration/test_lifecycle.py`).
 11. **Secrets and payloads are never logged.** Events carry operation names, namespaces,
-    addresses, codes and durations; `repr(client)` and configuration errors hide passwords.
+    addresses, codes and durations; `repr(client)`, events and configuration errors hide
+    passwords and secret options of the connection string.
 12. **One version.** The workspace version in `Cargo.toml` is the version of both crates and of
     the Python package (`scripts/check_consistency.py`).
 

@@ -124,6 +124,15 @@ class LoggingConfig:
         for pattern, level in self.levels.items():
             if level not in _LEVELS:
                 raise ValueError(f"LoggingConfig.levels[{pattern!r}] must be one of {sorted(_LEVELS)}, got {level!r}")
+        # A str is a sequence of one-character patterns, of which "*" matches every kind.
+        if isinstance(self.disabled, str):
+            raise TypeError(
+                f"LoggingConfig.disabled takes a tuple of kinds or globs, got the str {self.disabled!r}: "
+                f"write ({self.disabled!r},)"
+            )
+        for pattern in self.disabled:
+            if not isinstance(pattern, str):
+                raise TypeError(f"LoggingConfig.disabled holds kinds or globs (str), got {type(pattern).__name__}")
 
     def level_for(self, kind: EventKind, default: str) -> str | None:
         """The level to log ``kind`` at, or ``None`` when it is not logged."""

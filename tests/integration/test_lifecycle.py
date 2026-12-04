@@ -120,6 +120,9 @@ def test_a_forked_child_creates_its_own_client(mongodb_uri: str) -> None:
                 print("ShutdownError", "fork()" in str(error), flush=True)
             print(asyncio.run(ping(bsonic.Client(uri))), flush=True)
             print("new ids", bsonic.ObjectId().binary[4:9] != before.binary[4:9], flush=True)
+            # The connections are the parent's: closing the client here closes nothing, at once.
+            asyncio.run(asyncio.wait_for(inherited.close(), 10))
+            print("closed", inherited.closed, flush=True)
             os._exit(0)
         _, status = os.waitpid(pid, 0)
         print("child exit", os.waitstatus_to_exitcode(status))
@@ -133,6 +136,7 @@ def test_a_forked_child_creates_its_own_client(mongodb_uri: str) -> None:
         "ShutdownError True",
         "pinged",
         "new ids True",
+        "closed True",
         "child exit 0",
         "pinged",
     ]

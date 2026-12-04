@@ -30,7 +30,8 @@ type Filter = Mapping[str, Any]
 type Sort = Mapping[str, int | Mapping[str, Any]] | Sequence[tuple[str, int | Mapping[str, Any]]]
 
 #: Which fields a query returns: a mapping (``{"name": 1, "_id": 0}``, or projection operators)
-#: or the names of the fields to include (``["name", "email"]``; ``_id`` comes too).
+#: or the names of the fields to include (``["name", "email"]``; ``_id`` comes too, and alone
+#: for an empty list).
 type Projection = Mapping[str, Any] | Sequence[str]
 
 #: The keys of an index: a field name (ascending), or field names and their kind (``1``, ``-1``,
@@ -68,7 +69,9 @@ def _projection(projection: Projection | None) -> Mapping[str, Any] | None:
         return projection
     if isinstance(projection, (str, bytes)) or not isinstance(projection, Sequence):
         raise TypeError(f"projection must be a mapping or a list of field names, got {type(projection).__name__}")
-    return dict.fromkeys(projection, 1)
+    # No fields listed: only `_id`, which MongoDB returns unless excluded (an empty mapping would
+    # mean no projection, the whole documents).
+    return dict.fromkeys(projection, 1) if projection else {"_id": 1}
 
 
 def _hint(hint: Hint | None) -> str | Mapping[str, Any] | None:
