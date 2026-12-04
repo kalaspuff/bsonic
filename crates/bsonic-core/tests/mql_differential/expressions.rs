@@ -39,6 +39,8 @@ fn computed(rule: &str, documents: &[Document], expression: impl Into<Bson>) -> 
 
 pub fn cases() -> Vec<Case> {
     let mut cases = arithmetic();
+    cases.extend(date_arithmetic());
+    cases.extend(decimal_arithmetic());
     cases.extend(comparisons());
     cases.extend(logic());
     cases.extend(strings());
@@ -93,6 +95,146 @@ fn arithmetic() -> Vec<Case> {
             doc! {"$floor": "$a"},
         ),
         computed("ceil-of-a-string", &values, doc! {"$ceil": "$s"}),
+    ]
+}
+
+/// Documents with a date `d` (5 seconds after the epoch) and a number `n` each.
+fn dated(numbers: Vec<Bson>) -> Vec<Document> {
+    numbers.into_iter().enumerate().map(|(index, n)| doc! {"_id": index as i32 + 1, "d": date(5000), "n": n}).collect()
+}
+
+/// Documents with a decimal `a` and a number `b` each.
+fn decimal_pairs(pairs: &[(&str, Bson)]) -> Vec<Document> {
+    pairs
+        .iter()
+        .enumerate()
+        .map(|(index, (a, b))| doc! {"_id": index as i32 + 1, "a": decimal(a), "b": b.clone()})
+        .collect()
+}
+
+/// Dates and numbers: each number after the date becomes milliseconds on its own, the numbers
+/// before it are summed first, and what is no 64-bit integer overflows.
+fn date_arithmetic() -> Vec<Case> {
+    let on_a_date = [doc! {"_id": 1, "d": date(5000)}];
+    vec![
+        computed(
+            "add-a-number-to-a-date",
+            &dated(vec![
+                1.5.into(),
+                2.5.into(),
+                (-2.5).into(),
+                decimal("1.5"),
+                decimal("2.5"),
+                decimal("-0.5"),
+                (-(2f64.powi(63))).into(),
+                i64::MIN.into(),
+            ]),
+            doc! {"$add": ["$d", "$n"]},
+        ),
+        computed(
+            "subtract-a-number-from-a-date",
+            &dated(vec![
+                1.5.into(),
+                2.5.into(),
+                (-2.5).into(),
+                0.499_999_999_999_999_94.into(),
+                decimal("2.5"),
+                decimal("-2.5"),
+                decimal("3.5"),
+                9.2e18.into(),
+                i64::MAX.into(),
+            ]),
+            doc! {"$subtract": ["$d", "$n"]},
+        ),
+        computed("add-rounds-each-number-after-a-date", &on_a_date, doc! {"$add": ["$d", 0.7, 0.7]}),
+        computed("add-sums-the-numbers-before-a-date", &on_a_date, doc! {"$add": [0.7, 0.7, "$d", 0.7, 0.7]}),
+        computed("add-sums-decimals-before-a-date", &on_a_date, doc! {"$add": [decimal("0.7"), decimal("0.8"), "$d"]}),
+        computed("add-to-a-date-overflows", &on_a_date, doc! {"$add": ["$d", i64::MAX]}),
+        computed("add-nan-to-a-date-overflows", &on_a_date, doc! {"$add": ["$d", f64::NAN]}),
+        computed("add-2-to-the-63-to-a-date-overflows", &on_a_date, doc! {"$add": ["$d", 2f64.powi(63)]}),
+        computed("add-a-large-decimal-to-a-date-overflows", &on_a_date, doc! {"$add": ["$d", decimal("1E+20")]}),
+        computed("add-a-long-sum-that-overflowed-to-a-date", &on_a_date, doc! {"$add": [i64::MAX, 1, "$d"]}),
+        computed("subtract-from-a-date-overflows", &on_a_date, doc! {"$subtract": ["$d", i64::MIN]}),
+        computed("subtract-nan-from-a-date-overflows", &on_a_date, doc! {"$subtract": ["$d", f64::NAN]}),
+        computed("subtract-a-string-from-a-date", &on_a_date, doc! {"$subtract": ["$d", "x"]}),
+        computed(
+            "subtract-dates-wraps-around",
+            &[doc! {"_id": 1, "d": date(i64::MAX), "e": date(i64::MIN)}],
+            doc! {"$subtract": ["$d", "$e"]},
+        ),
+    ]
+}
+
+/// Decimals: doubles beside them take 15 digits in arithmetic and their exact value in sums, and
+/// `$mod`, `$floor` and `$ceil` keep exponents as the server does.
+fn decimal_arithmetic() -> Vec<Case> {
+    let mixed = decimal_pairs(&[("0", 4.0.into()), ("1", 0.1.into()), ("3", 7.5.into()), ("1E+30", 1e300.into())]);
+    let remainders = decimal_pairs(&[
+        ("10.5", 4.into()),
+        ("-7", decimal("2.5")),
+        ("7", decimal("-2.5")),
+        ("1E+40", decimal("3")),
+        ("0.1", decimal("1E+30")),
+        ("NaN", 1.into()),
+        ("Infinity", 2.into()),
+        ("5", decimal("Infinity")),
+        ("5.00", decimal("0.3")),
+        ("-0", decimal("3")),
+        ("1E+2", decimal("300")),
+        ("1E+2", decimal("3E+1")),
+        ("-6", decimal("3")),
+        ("6.0", decimal("3")),
+        ("1E+6000", decimal("7")),
+        ("1E-6000", decimal("1E+6000")),
+        ("1E+6144", decimal("1E-6176")),
+        ("0E+5", decimal("3")),
+        ("-0E-5", decimal("Infinity")),
+        ("7.5E+1", decimal("2E-1")),
+        ("9999999999999999999999999999999999E+10", decimal("7")),
+        ("5E+40", decimal("3E+40")),
+        ("7", 2.5.into()),
+    ]);
+    let edges: Vec<Document> = [
+        "10.5",
+        "-2.5",
+        "1E+2",
+        "1E+40",
+        "1.5E+33",
+        "-0.5",
+        "0.5",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "1E-6176",
+        "-1E-6176",
+        "123456789012345678901234567890.55",
+        "-0E+3",
+        "-0E-3",
+        "9999999999999999999999999999999999E-1",
+        "1E+33",
+        "1E+34",
+        "99E+32",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, a)| doc! {"_id": index as i32 + 1, "a": decimal(a)})
+    .collect();
+    let integers = [doc! {"_id": 1, "a": 10}, doc! {"_id": 2, "a": 10_i64}];
+    vec![
+        computed("add-a-decimal-and-a-double", &mixed, doc! {"$add": ["$a", "$b"]}),
+        computed("add-a-double-then-a-decimal", &mixed, doc! {"$add": ["$b", "$a"]}),
+        computed("subtract-a-double-from-a-decimal", &mixed, doc! {"$subtract": ["$a", "$b"]}),
+        computed("multiply-a-decimal-by-a-double", &mixed, doc! {"$multiply": ["$a", "$b"]}),
+        computed("divide-a-double-by-a-decimal", &mixed, doc! {"$divide": ["$b", {"$add": ["$a", 1]}]}),
+        computed("sum-of-a-decimal-and-a-double", &mixed, doc! {"$sum": ["$a", "$b"]}),
+        computed("mod-of-decimals", &remainders, doc! {"$mod": ["$a", "$b"]}),
+        computed("mod-of-a-double-by-a-decimal", &mixed, doc! {"$mod": ["$b", {"$add": ["$a", 1]}]}),
+        computed("mod-by-a-decimal-zero", &integers, doc! {"$mod": ["$a", decimal("-0E+3")]}),
+        computed("mod-of-a-decimal-by-zero", &integers, doc! {"$mod": [decimal("5"), 0]}),
+        computed("mod-by-an-integral-double", &integers, doc! {"$mod": ["$a", 4.0]}),
+        computed("mod-by-a-double-beyond-an-int", &integers, doc! {"$mod": ["$a", 3e10]}),
+        computed("floor-of-decimal-edges", &edges, doc! {"$floor": "$a"}),
+        computed("ceil-of-decimal-edges", &edges, doc! {"$ceil": "$a"}),
     ]
 }
 
@@ -225,6 +367,11 @@ fn variables() -> Vec<Case> {
         ),
         computed("let-undefined-variable", &values, doc! {"$let": {"vars": {}, "in": "$$x"}}),
         computed("let-bad-name", &values, doc! {"$let": {"vars": {"X": 1}, "in": 1}}),
+        computed("let-name-with-a-hyphen", &values, doc! {"$let": {"vars": {"x-y": 1}, "in": 1}}),
+        computed("let-empty-name", &values, doc! {"$let": {"vars": {"": 1}, "in": 1}}),
+        computed("read-of-a-name-starting-with-a-digit", &values, doc! {"$let": {"vars": {"x": 1}, "in": "$$1x"}}),
+        computed("read-of-a-name-with-a-hyphen", &values, doc! {"$let": {"vars": {"x": 1}, "in": "$$x-y"}}),
+        computed("read-of-an-upper-case-name", &values, doc! {"$let": {"vars": {"x": 1}, "in": "$$X"}}),
         computed("let-missing-in", &values, doc! {"$let": {"vars": {}}}),
         computed("current", &values, doc! {"$ifNull": ["$$CURRENT.o.x", "none"]}),
         computed("root-path", &values, "$$ROOT.s"),

@@ -561,7 +561,7 @@ impl Parser<'_> {
             }
         }
         if branches.is_empty() {
-            return Err(Error::server(40068, "$switch requires at least one branch."));
+            return Err(Error::server(40068, "$switch requires at least one branch"));
         }
         Ok(Op::Switch(branches, default))
     }
@@ -664,21 +664,20 @@ fn variable_name_of(value: Option<Value<'_>>) -> Result<String> {
 /// `variableValidation::validateNameForUserRead` and `...ForUserWrite`.
 fn validate_variable_name(name: &str, write: bool) -> Result<()> {
     if name.is_empty() {
-        return Err(Error::server(if write { 16866 } else { 16869 }, "empty variable names are not allowed"));
+        return Err(Error::server(codes::FAILED_TO_PARSE, "empty variable names are not allowed"));
     }
+    // Only the system variables that reads may name start with an upper case letter.
     let first = name.as_bytes()[0];
-    let first_allowed = first.is_ascii_lowercase() || first >= 0x80 || (!write && first.is_ascii_uppercase());
-    if !first_allowed {
-        return Err(if write {
-            Error::server(16867, format!("'{name}' starts with an invalid character for a user variable name"))
-        } else {
-            Error::server(16870, format!("'{name}' starts with an invalid character for a variable name"))
-        });
+    if !(first.is_ascii_lowercase() || first >= 0x80 || (!write && first.is_ascii_uppercase())) {
+        return Err(Error::server(
+            codes::FAILED_TO_PARSE,
+            format!("'{name}' starts with an invalid character for a user variable name"),
+        ));
     }
     for byte in name.bytes().skip(1) {
         if !(byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80) {
             return Err(Error::server(
-                if write { 16868 } else { 16871 },
+                codes::FAILED_TO_PARSE,
                 format!("'{name}' contains an invalid character for a variable name: '{}'", byte as char),
             ));
         }
@@ -914,11 +913,12 @@ impl Num {
         }
     }
 
+    /// `coerceToDecimal`: doubles to 15 significant digits.
     fn to_decimal(self) -> Dec {
         match self {
             Num::Int(number) => Dec::from_i64(i64::from(number)),
             Num::Long(number) => Dec::from_i64(number),
-            Num::Double(number) => Dec::from_f64(number, Precision::Digits34),
+            Num::Double(number) => Dec::from_f64(number, Precision::Digits15),
             Num::Decimal(number) => number,
         }
     }
@@ -933,6 +933,90 @@ impl Num {
             }
         }
     }
+}
+
+impl Num {
+    fn to_bson(self) -> Bson {
+        match self {
+            Num::Int(number) => Bson::Int32(number),
+            Num::Long(number) => Bson::Int64(number),
+            Num::Double(number) => Bson::Double(number),
+            Num::Decimal(number) => decimal(number),
+        }
+    }
+}
+
+/// The sum of numbers as `$add` keeps it (`AddState`): in the widest type seen, `long` sums that
+/// overflow continuing as doubles.
+struct Sum {
+    widest: Num,
+    long_total: i64,
+    double_total: f64,
+    decimal_total: Dec,
+}
+
+impl Default for Sum {
+    fn default() -> Self {
+        Sum { widest: Num::Int(0), long_total: 0, double_total: 0.0, decimal_total: Dec::ZERO }
+    }
+}
+
+impl Sum {
+    fn add(&mut self, number: Num) {
+        if number.rank() > self.widest.rank() {
+            let old = self.widest;
+            self.widest = number;
+            match (number, old) {
+                (Num::Double(_), _) => self.double_total = self.long_total as f64,
+                (Num::Decimal(_), Num::Double(_)) => {
+                    self.decimal_total = Dec::from_f64(self.double_total, Precision::Digits15);
+                }
+                (Num::Decimal(_), _) => self.decimal_total = Dec::from_i64(self.long_total),
+                _ => {}
+            }
+        }
+        match self.widest {
+            Num::Int(_) | Num::Long(_) => match self.long_total.checked_add(number.to_long()) {
+                Some(total) => self.long_total = total,
+                None => {
+                    self.widest = Num::Double(0.0);
+                    self.double_total = self.long_total as f64 + number.to_double();
+                }
+            },
+            Num::Double(_) => self.double_total += number.to_double(),
+            Num::Decimal(_) => self.decimal_total = self.decimal_total + number.to_decimal(),
+        }
+    }
+
+    /// The sum in the narrowest type that holds it.
+    fn total(&self) -> Num {
+        match self.widest {
+            Num::Int(_) => i32::try_from(self.long_total).map_or(Num::Long(self.long_total), Num::Int),
+            Num::Long(_) => Num::Long(self.long_total),
+            Num::Double(_) => Num::Double(self.double_total),
+            Num::Decimal(_) => Num::Decimal(self.decimal_total),
+        }
+    }
+}
+
+/// A number added to or subtracted from a date, in milliseconds (`AddState::addToDateValue`):
+/// doubles rounded half away from zero, decimals half to even, and "date overflow" for what is
+/// no 64-bit integer.
+fn date_millis(number: Num) -> Result<i64> {
+    match number {
+        Num::Int(number) => Ok(i64::from(number)),
+        Num::Long(number) => Ok(number),
+        // [-2^63, 2^63): the largest long is 2^63 as a double.
+        Num::Double(number) if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&number) => {
+            Ok(number.round() as i64)
+        }
+        Num::Double(_) => Err(date_overflow()),
+        Num::Decimal(number) => number.to_i64_rounded().ok_or_else(date_overflow),
+    }
+}
+
+fn date_overflow() -> Error {
+    Error::server(codes::OVERFLOW, "date overflow")
 }
 
 /// `coerceToLong` of a double: truncated, and saturated as a cast does.
@@ -1028,7 +1112,7 @@ impl<'a> Scope<'a, '_> {
             }
             Op::Mod(a, b) => {
                 let (a, b) = (self.eval(a)?, self.eval(b)?);
-                modulo(&a, &b)?
+                modulo(&a, &b, self.version)?
             }
             Op::Abs(a) => {
                 let a = self.eval(a)?;
@@ -1110,7 +1194,7 @@ impl<'a> Scope<'a, '_> {
                 other => {
                     return Err(Error::server(
                         17124,
-                        format!("The argument to $size must be an array. Type of argument is: {}", type_of(&other)),
+                        format!("The argument to $size must be an array, but was of type: {}", type_of(&other)),
                     ));
                 }
             },
@@ -1452,79 +1536,40 @@ impl<'a> Scope<'a, '_> {
     }
 
     /// `$add` (`AddState`): the narrowest type that holds the sum, `long` sums that overflow as
-    /// doubles, and at most one date, which makes the sum a date.
+    /// doubles, and at most one date, which makes the sum a date. The numbers before the date are
+    /// summed in their type and that sum added to it; each number after it is added on its own
+    /// ([`date_millis`]).
     fn add(&mut self, arguments: &[Node]) -> Result<Option<Bson>> {
-        let mut widest = Num::Int(0);
-        let (mut long_total, mut double_total, mut decimal_total) = (0_i64, 0.0_f64, Dec::from_i64(0));
-        let mut is_date = false;
+        let mut sum = Sum::default();
+        let mut date: Option<i64> = None;
         for argument in arguments {
             let value = self.eval(argument)?;
             if nullish(&value) {
                 return Ok(Some(Bson::Null));
             }
             let Some(value) = value else { continue };
-            let operand = match &value {
-                Bson::DateTime(date) => {
-                    if is_date {
-                        return Err(Error::server(16612, "only one date allowed in an $add expression"));
-                    }
-                    is_date = true;
-                    Num::Long(date.timestamp_millis())
+            if let Bson::DateTime(millis) = value {
+                if date.is_some() {
+                    return Err(Error::server(16612, "only one date allowed in an $add expression"));
                 }
-                other => match Num::of(other) {
-                    Some(number) => {
-                        let old = widest;
-                        if number.rank() > widest.rank() {
-                            widest = number;
-                            match (number, old) {
-                                (Num::Double(_), _) => double_total = long_total as f64,
-                                (Num::Decimal(_), Num::Double(_)) => {
-                                    decimal_total = Dec::from_f64(double_total, Precision::Digits34)
-                                }
-                                (Num::Decimal(_), _) => decimal_total = Dec::from_i64(long_total),
-                                _ => {}
-                            }
-                        }
-                        number
-                    }
-                    None => {
-                        return Err(Error::type_mismatch(format!(
-                            "$add only supports numeric or date types, not {}",
-                            type_name(other.element_type())
-                        )));
-                    }
-                },
-            };
-            match widest {
-                Num::Int(_) | Num::Long(_) => match long_total.checked_add(operand.to_long()) {
-                    Some(total) => long_total = total,
-                    None => {
-                        widest = Num::Double(0.0);
-                        double_total = long_total as f64 + operand.to_double();
-                    }
-                },
-                Num::Double(_) => double_total += operand.to_double(),
-                Num::Decimal(_) => decimal_total = decimal_total + operand.to_decimal(),
+                let before = date_millis(sum.total())?;
+                date = Some(before.checked_add(millis.timestamp_millis()).ok_or_else(date_overflow)?);
+                continue;
+            }
+            let number = Num::of(&value).ok_or_else(|| {
+                Error::type_mismatch(format!(
+                    "$add only supports numeric or date types, not {}",
+                    type_name(value.element_type())
+                ))
+            })?;
+            match &mut date {
+                Some(total) => *total = total.checked_add(date_millis(number)?).ok_or_else(date_overflow)?,
+                None => sum.add(number),
             }
         }
-        if is_date {
-            let millis = match widest {
-                Num::Int(_) | Num::Long(_) => long_total,
-                Num::Double(_) => {
-                    if !(-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&double_total) {
-                        return Err(Error::server(codes::OVERFLOW, "date overflow in $add"));
-                    }
-                    double_total.round() as i64
-                }
-                Num::Decimal(_) => decimal_total.to_f64() as i64,
-            };
-            return Ok(Some(Bson::DateTime(DateTime::from_millis(millis))));
-        }
-        Ok(Some(match widest {
-            Num::Int(_) => int_or_long(long_total),
-            Num::Long(_) => Bson::Int64(long_total),
-            Num::Double(_) => Bson::Double(double_total),
-            Num::Decimal(_) => decimal(decimal_total),
+        Ok(Some(match date {
+            Some(millis) => Bson::DateTime(DateTime::from_millis(millis)),
+            None => sum.total().to_bson(),
         }))
     }
 
@@ -1539,10 +1584,10 @@ impl<'a> Scope<'a, '_> {
                 Some(number) => number,
                 None if nullish(&value) => return Ok(Some(Bson::Null)),
                 None => {
-                    return Err(Error::server(
-                        16555,
-                        format!("$multiply only supports numeric types, not {}", type_of(&value)),
-                    ));
+                    return Err(Error::type_mismatch(format!(
+                        "$multiply only supports numeric types, not {}",
+                        type_of(&value)
+                    )));
                 }
             };
             let old = widest;
@@ -1658,9 +1703,10 @@ fn subtract(a: &Option<Bson>, b: &Option<Bson>) -> Result<Option<Bson>> {
         }
         (Some(Bson::DateTime(x)), Some(y)) => match Num::of(y) {
             Some(number) => {
-                Ok(Some(Bson::DateTime(DateTime::from_millis(x.timestamp_millis().wrapping_sub(number.to_long())))))
+                let millis = x.timestamp_millis().checked_sub(date_millis(number)?).ok_or_else(date_overflow)?;
+                Ok(Some(Bson::DateTime(DateTime::from_millis(millis))))
             }
-            None => Err(Error::type_mismatch(format!("can't $subtract {} from date", type_of(b)))),
+            None => Err(Error::type_mismatch(format!("can't $subtract {} from Date", type_of(b)))),
         },
         _ => Err(Error::type_mismatch(format!("can't $subtract {} from {}", type_of(b), type_of(a)))),
     }
@@ -1687,23 +1733,27 @@ fn divide(a: &Option<Bson>, b: &Option<Bson>) -> Result<Option<Bson>> {
     Err(Error::type_mismatch(format!("$divide only supports numeric types, not {} and {}", type_of(a), type_of(b))))
 }
 
-fn modulo(a: &Option<Bson>, b: &Option<Bson>) -> Result<Option<Bson>> {
+/// `$mod`: in decimals when one is a decimal; else in doubles when one is a double (7.0 keeps an
+/// integral divisor that fits an `int` for integers); else in the wider integer type.
+fn modulo(a: &Option<Bson>, b: &Option<Bson>, version: Version) -> Result<Option<Bson>> {
     if let (Some(x), Some(y)) = (a.as_ref().and_then(Num::of), b.as_ref().and_then(Num::of)) {
         if matches!(x, Num::Decimal(_)) || matches!(y, Num::Decimal(_)) {
-            if y.to_decimal().is_zero() {
-                return Err(Error::bad_value("can't $mod by zero"));
+            let divisor = y.to_decimal();
+            if divisor.is_zero() {
+                return Err(Error::server(5733415, "can't $mod by zero"));
             }
-            return Err(Error::not_implemented("$mod of decimals"));
+            return Ok(Some(decimal(x.to_decimal().remainder(divisor))));
         }
         let right = y.to_double();
         if right == 0.0 {
-            return Err(Error::bad_value("can't $mod by zero"));
+            return Err(Error::server(16610, "can't $mod by zero"));
         }
-        let y_integral = match y {
-            Num::Double(number) => number.fract() == 0.0,
-            _ => true,
+        let double_divisor = match (y, version) {
+            (Num::Double(_), Version::V7_0) => !y.is_integral(),
+            (Num::Double(_), _) => true,
+            _ => false,
         };
-        if matches!(x, Num::Double(_)) || !y_integral {
+        if matches!(x, Num::Double(_)) || double_divisor {
             return Ok(Some(Bson::Double(x.to_double() % right)));
         }
         if matches!(x, Num::Long(_)) || matches!(y, Num::Long(_)) {
@@ -1751,7 +1801,7 @@ fn round(rounding: Rounding, a: &Option<Bson>) -> Result<Option<Bson>> {
         .ok_or_else(|| Error::server(28765, format!("{name} only supports numeric types, not {}", type_of(a))))?;
     Ok(Some(match number {
         Num::Double(number) => Bson::Double(if rounding == Rounding::Ceil { number.ceil() } else { number.floor() }),
-        Num::Decimal(_) => return Err(Error::not_implemented(format!("{name} of decimals"))),
+        Num::Decimal(number) => decimal(number.to_integral(rounding == Rounding::Ceil)),
         Num::Int(number) => Bson::Int32(number),
         Num::Long(number) => Bson::Int64(number),
     }))

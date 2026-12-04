@@ -23,6 +23,8 @@ each against each release.
 | --- | --- | --- |
 | `filter` | 467 | Comparison across types (numbers by value, arrays by element and as a whole, `null` and missing fields), `$in`/`$nin`, `$exists`, `$type`, `$size`, `$all`, `$elemMatch`, `$mod`, `$regex` (and the syntax of PCRE2 the engine translates), `$not`, `$and`/`$or`/`$nor`, paths through arrays and array positions, and the errors of malformed filters |
 | `find` | 104 | Sort order across types, arrays (least or greatest element), missing fields, positions, parallel arrays, directions, `$natural`, the order of equal keys, skips and limits (a limit changes which equal keys come first), the `_id` lookup that sorts nothing, the order in which a find reports its errors, and how deep a find may nest |
+| `projection` | 121 | Inclusion and exclusion (and how they may mix), `_id`, dotted paths and paths through arrays, path collisions, `$slice` (both forms), `$elemMatch`, computed fields and the order they come in, and the order in which a find reports the errors of its filter, sort and projection |
+| `expression` | 221 | The aggregation expressions a projection computes: arithmetic (the widest type, overflow, dates and decimals), comparison, logic, strings, arrays, variables, accumulators, what the server folds before it runs, and the errors of each |
 | `update` | 372 | Every update operator (`$set`, `$unset`, `$inc`, `$mul`, `$min`, `$max`, `$rename`, `$currentDate`, `$setOnInsert`, `$push` with `$each`/`$slice`/`$sort`/`$position`, `$addToSet`, `$pull`, `$pullAll`, `$pop`), `$[]` and `$[<id>]` with array filters, replacements, upserts (the document built from the filter's equalities), `multi`, modified counts, how deep an update may nest and how long its paths may be, and the errors of each |
 | `generated-filter` | 300 locally, 1,000 in CI | Random filters over random documents |
 | `generated-update` | 300 locally, 1,000 in CI | Random updates (a quarter of them upserts) over random documents |
@@ -42,7 +44,9 @@ the server does there is on record:
   (PCRE2 takes 250); and a match that takes more than 10 million backtracking steps on one value,
   which refuses the whole query rather than answer it without that value.
 - Sorts by `$meta`, positional (`$`) updates, pipeline-style updates and the `$bit` operator.
-- Projections, aggregation pipelines and collations other than the simple one: they come next.
+- The positional (`$`) projection, `$meta`, and the expression operators the engine does not
+  implement yet (the error names the operator).
+- Aggregation pipelines and collations other than the simple one: they come next.
 
 ## Where the releases differ
 

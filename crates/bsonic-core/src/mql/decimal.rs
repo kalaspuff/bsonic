@@ -347,6 +347,96 @@ impl Dec {
         true
     }
 
+    /// The value rounded to an integer, half to even (`Decimal128::toLong`); `None` for NaN, the
+    /// infinities and values beyond an `i64`.
+    pub fn to_i64_rounded(self) -> Option<i64> {
+        let Dec::Finite { negative, coefficient, exponent } = self else { return None };
+        let magnitude = if coefficient == 0 {
+            0
+        } else if exponent >= 0 {
+            coefficient.checked_mul(*POW10.get(exponent as usize)?)?
+        } else {
+            match POW10.get(exponent.unsigned_abs() as usize) {
+                // Below 10^-4: rounds to zero.
+                None => 0,
+                Some(&divisor) => {
+                    let (quotient, remainder) = (coefficient / divisor, coefficient % divisor);
+                    match (remainder * 2).cmp(&divisor) {
+                        Ordering::Less => quotient,
+                        Ordering::Greater => quotient + 1,
+                        Ordering::Equal => quotient + (quotient & 1),
+                    }
+                }
+            }
+        };
+        if negative {
+            if magnitude <= 1 << 63 { Some((magnitude as i128).wrapping_neg() as i64) } else { None }
+        } else {
+            i64::try_from(magnitude).ok()
+        }
+    }
+
+    /// The integer next to the value toward positive infinity (`up`) or negative infinity, at
+    /// exponent 0 (`quantize` to `0`, as `$ceil` and `$floor` round): the sign stays, even on a
+    /// zero; NaN when it takes more than 34 digits, and for NaN and the infinities.
+    pub fn to_integral(self, up: bool) -> Dec {
+        let Dec::Finite { negative, coefficient, exponent } = self else { return Dec::NaN };
+        if coefficient == 0 {
+            return Dec::Finite { negative, coefficient: 0, exponent: 0 };
+        }
+        if exponent >= 0 {
+            return match POW10.get(exponent as usize).and_then(|power| coefficient.checked_mul(*power)) {
+                Some(value) if value <= MAX_COEFFICIENT => Dec::Finite { negative, coefficient: value, exponent: 0 },
+                _ => Dec::NaN,
+            };
+        }
+        let (quotient, inexact) = match POW10.get(exponent.unsigned_abs() as usize) {
+            None => (0, true),
+            Some(&divisor) => (coefficient / divisor, coefficient % divisor != 0),
+        };
+        // Away from zero when the direction is the sign's.
+        let away = inexact && up != negative;
+        Dec::Finite { negative, coefficient: quotient + u128::from(away), exponent: 0 }
+    }
+
+    /// The remainder of the division truncated toward zero (`fmod`, as `$mod` computes it):
+    /// exact, with the dividend's sign, at the smaller exponent of the two; the dividend itself
+    /// when the divisor is infinite or larger than it at the dividend's exponent; NaN for NaN,
+    /// an infinite dividend, or a zero divisor.
+    pub fn remainder(self, divisor: Dec) -> Dec {
+        let (Dec::Finite { negative, coefficient: cx, exponent: ex }, divisor) = (self, divisor) else {
+            return Dec::NaN;
+        };
+        let (cy, ey) = match divisor {
+            Dec::NaN => return Dec::NaN,
+            Dec::Infinity { .. } => return self,
+            Dec::Finite { coefficient: 0, .. } => return Dec::NaN,
+            Dec::Finite { coefficient, exponent, .. } => (coefficient, exponent),
+        };
+        if cx == 0 {
+            return Dec::Finite { negative, coefficient: 0, exponent: ex.min(ey) };
+        }
+        if ex <= ey {
+            // The divisor at the dividend's exponent; larger than any coefficient when it
+            // overflows.
+            let scaled = POW10.get((ey - ex) as usize).and_then(|power| cy.checked_mul(*power));
+            return match scaled {
+                Some(scaled) => Dec::Finite { negative, coefficient: cx % scaled, exponent: ex },
+                None => self,
+            };
+        }
+        // The dividend at the divisor's exponent, reduced as it grows: `r × 10^4` stays below
+        // `10^34 × 10^4`, which a `u128` holds.
+        let mut remainder = cx % cy;
+        let mut shift = (ex - ey) as usize;
+        while shift > 0 && remainder != 0 {
+            let step = shift.min(4);
+            remainder = remainder * POW10[step] % cy;
+            shift -= step;
+        }
+        Dec::Finite { negative, coefficient: remainder, exponent: ey }
+    }
+
     /// The value without trailing zeros in the coefficient (the same value, its shortest form).
     pub fn normalize(self) -> Dec {
         match self {
@@ -521,12 +611,17 @@ fn round(negative: bool, coefficient: BigUint, exponent: i32, digits: u32) -> De
     Dec::Finite { negative, coefficient: value, exponent }
 }
 
-/// The exact decimal value of a positive finite double: coefficient and exponent.
+/// The exact decimal value of a positive finite double: coefficient and exponent, in the shortest
+/// form that keeps an integer at exponent 0 (`4.0` is `4`, `1.5` is `15E-1`, `1e20` is `10^20`), as
+/// MongoDB's conversion gives it.
 fn exact_decimal(value: f64) -> (BigUint, i32) {
     let bits = value.to_bits();
     let biased = ((bits >> 52) & 0x7ff) as i32;
     let fraction = bits & ((1u64 << 52) - 1);
     let (mantissa, exponent2) = if biased == 0 { (fraction, -1074) } else { (fraction | (1u64 << 52), biased - 1075) };
+    // Without trailing zero bits: `m × 5^k` then has no trailing zero digits.
+    let zeros = mantissa.trailing_zeros();
+    let (mantissa, exponent2) = (mantissa >> zeros, exponent2 + zeros as i32);
     if exponent2 >= 0 {
         let mut value = BigUint::from_u128(u128::from(mantissa));
         for _ in 0..exponent2 {
@@ -813,6 +908,57 @@ mod tests {
         assert_eq!(text(Dec::from_f64(0.1, Precision::Digits34)), "0.1000000000000000055511151231257827");
         assert_eq!(dec("0.1").compare(&Dec::from_f64(0.1, Precision::Digits34)), Ordering::Less);
         assert_eq!(dec("0.5").compare(&Dec::from_f64(0.5, Precision::Digits34)), Ordering::Equal);
+        // 34 digits keep the exact value in its shortest form, integers at exponent 0.
+        assert_eq!(text(Dec::from_f64(4.0, Precision::Digits34)), "4");
+        assert_eq!(text(Dec::from_f64(1.5, Precision::Digits34)), "1.5");
+        assert_eq!(text(Dec::from_f64(1e20, Precision::Digits34)), "100000000000000000000");
+        assert_eq!(text(Dec::from_f64(2f64.powi(70), Precision::Digits34)), "1180591620717411303424");
+        assert_eq!(text(Dec::from_f64(1e20, Precision::Digits15)), "1.00000000000000E+20");
+    }
+
+    #[test]
+    fn rounds_to_i64_half_to_even() {
+        for (value, rounded) in
+            [("1.5", 2), ("2.5", 2), ("-0.5", 0), ("-2.5", -2), ("3.5", 4), ("1E+2", 100), ("1E-40", 0)]
+        {
+            assert_eq!(dec(value).to_i64_rounded(), Some(rounded), "{value}");
+        }
+        assert_eq!(dec("-9223372036854775808").to_i64_rounded(), Some(i64::MIN));
+        assert_eq!(dec("9223372036854775807.5").to_i64_rounded(), None);
+        assert_eq!(dec("1E+20").to_i64_rounded(), None);
+        assert_eq!(dec("NaN").to_i64_rounded(), None);
+        assert_eq!(dec("-Infinity").to_i64_rounded(), None);
+    }
+
+    #[test]
+    fn floors_and_ceils_to_exponent_0() {
+        let floor = |value: &str| text(dec(value).to_integral(false));
+        let ceil = |value: &str| text(dec(value).to_integral(true));
+        assert_eq!((floor("10.5"), ceil("10.5")), ("10".to_owned(), "11".to_owned()));
+        assert_eq!((floor("-2.5"), ceil("-2.5")), ("-3".to_owned(), "-2".to_owned()));
+        assert_eq!((floor("-0.5"), ceil("-0.5")), ("-1".to_owned(), "-0".to_owned()));
+        assert_eq!((floor("1E-6176"), ceil("-1E-6176")), ("0".to_owned(), "-0".to_owned()));
+        assert_eq!(floor("1E+2"), "100");
+        assert_eq!(ceil("9999999999999999999999999999999999E-1"), "1000000000000000000000000000000000");
+        assert_eq!(floor("1E+34"), "NaN");
+        assert_eq!(ceil("Infinity"), "NaN");
+    }
+
+    #[test]
+    fn remainders_keep_the_dividends_sign_at_the_smaller_exponent() {
+        let remainder = |a: &str, b: &str| text(dec(a).remainder(dec(b)));
+        assert_eq!(remainder("10.5", "4"), "2.5");
+        assert_eq!(remainder("-7", "2.5"), "-2.0");
+        assert_eq!(remainder("5.00", "0.3"), "0.20");
+        assert_eq!(remainder("-6", "3"), "-0");
+        assert_eq!(remainder("1E+2", "3E+1"), "1E+1");
+        assert_eq!(remainder("1E+6000", "7"), "1");
+        assert_eq!(remainder("1E+6144", "1E-6176"), "0E-6176");
+        assert_eq!(remainder("1E-6000", "1E+6000"), "1E-6000");
+        assert_eq!(remainder("0E+5", "3"), "0");
+        assert_eq!(remainder("-0E-5", "Infinity"), "-0.00000");
+        assert_eq!(remainder("Infinity", "2"), "NaN");
+        assert_eq!(remainder("5", "NaN"), "NaN");
     }
 
     #[test]
