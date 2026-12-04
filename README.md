@@ -187,12 +187,20 @@ same server, with documents of 10 fields and an embedded document:
 
 | | bsonic models | bsonic + pydantic | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
 | --- | ---: | ---: | ---: | ---: | ---: |
-BENCHMARK_ROWS
+| get one by id | 99 µs | 99 µs | 137 µs | 139 µs | 141 µs |
+| find 100 | 282 µs | 311 µs | 336 µs | 459 µs | 520 µs |
+| find 10,000 | 20.5 ms | 30.4 ms | 26.2 ms | 41.7 ms | 60.3 ms |
+| find 100,000 | 238 ms | 372 ms | 357 ms | 510 ms | 1,049 ms |
+| insert one | 102 µs | 105 µs | 129 µs | 145 µs | 137 µs |
+| insert 1,000 in one call | 6.1 ms | 7.5 ms | 3.8 ms | 11.9 ms | 7.5 ms |
 
-"bsonic + pydantic" reads `bsonic.PydanticModel`s that bsonic builds as `model_construct()` does;
-writes include building the objects, which bsonic's models and pydantic's check as they are made.
+"bsonic + pydantic" reads `bsonic.PydanticModel`s that bsonic builds as `model_construct()` does
+(those that pydantic validates on reads take 475 ms for 100,000); writes include building the
+objects, which bsonic's models and pydantic's check as they are made.
 
-Measured with bsonic BENCHMARK_ENVIRONMENT. Your hardware will differ:
+Measured in December 2026 with bsonic 0.1.0, PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15,
+against a standalone MongoDB 9.0.8 on the same machine (a VM on Apple silicon with 4 CPUs), with
+bsonic built as it is published. Your hardware will differ:
 [`scripts/benchmark.py`](https://github.com/kalaspuff/bsonic/blob/main/scripts/benchmark.py)
 measures it on yours, and the
 [performance guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/performance.md) says
