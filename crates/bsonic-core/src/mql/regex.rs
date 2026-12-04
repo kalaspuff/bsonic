@@ -5,9 +5,11 @@
 //! ASCII classes, `$` (which matches before a final newline), multiline `^` (which does not match
 //! after a final newline), and the options, which the translation applies itself (`i` leaves
 //! Unicode properties alone, as in PCRE2). Constructs that PCRE2 has and the translation does not
-//! (recursion, conditionals, verbs, `\K`, relative back-references) are refused with
-//! [`Error::NotImplemented`], so that no pattern is answered with a guess; so is a match that
-//! takes more backtracking steps than [`BACKTRACK_LIMIT`].
+//! (recursion and subroutine calls, conditionals, verbs, `\K`, references to groups that come
+//! later) are refused with [`Error::NotImplemented`], so that no pattern is answered with a
+//! guess; so is a match that takes more backtracking steps than [`BACKTRACK_LIMIT`].
+
+use std::sync::LazyLock;
 
 use super::error::{Error, Result};
 
@@ -17,6 +19,10 @@ const MAX_PATTERN_LENGTH: usize = 32_764;
 const MAX_REPEAT: u32 = 65_535;
 /// How deep groups nest at most (PCRE2's default `parens_nest_limit`).
 const MAX_GROUP_DEPTH: usize = 250;
+/// The largest group number a reference may name.
+const MAX_GROUP_NUMBER: usize = 65_535;
+/// The longest group name, in bytes.
+const MAX_NAME_LENGTH: usize = 32;
 /// How many backtracking steps a match may take (the magnitude of PCRE2's default match limit).
 /// Assertions (`\b`, `$`, lookarounds) run in `fancy_regex`'s backtracking engine, whose steps add
 /// up over the start positions of a long text; a match that needs more is refused rather than
@@ -146,6 +152,14 @@ fn invalid(reason: &str) -> Error {
     Error::server(51091, format!("Regular expression is invalid: {reason}"))
 }
 
+/// PCRE2's refusal of the escapes of Perl that it does not support.
+const UNSUPPORTED_ESCAPE: &str = "PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u";
+
+/// `\b`: a word boundary, of ASCII word characters.
+fn word_boundary() -> String {
+    format!("(?:(?<=[{WORD}])(?![{WORD}])|(?<![{WORD}])(?=[{WORD}]))")
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Flags {
     caseless: bool,
@@ -159,8 +173,14 @@ struct Translator<'a> {
     chars: Vec<char>,
     position: usize,
     flags: Flags,
+    /// The capturing groups opened so far.
     groups: usize,
-    names: Vec<String>,
+    /// The names of the named groups opened so far, with their numbers.
+    names: Vec<(String, usize)>,
+    /// The largest group number referenced before its group opened.
+    forward_number: usize,
+    /// The names referenced before a group of that name opened.
+    forward_names: Vec<String>,
     pattern: &'a str,
     /// How deep the group being read nests.
     depth: usize,
@@ -174,6 +194,8 @@ impl<'a> Translator<'a> {
             flags,
             groups: 0,
             names: Vec::new(),
+            forward_number: 0,
+            forward_names: Vec::new(),
             pattern,
             depth: 0,
         }
@@ -184,6 +206,16 @@ impl<'a> Translator<'a> {
         if self.position < self.chars.len() {
             // Only a `)` stops the top-level alternation early.
             return Err(invalid("unmatched closing parenthesis"));
+        }
+        // PCRE2 resolves references once it has read the whole pattern, after every other error
+        // of its syntax: a reference to a group that never opens is an error; one to a group that
+        // opens later is valid, and beyond the translation.
+        let named = |name: &String| self.names.iter().any(|(known, _)| known == name);
+        if self.forward_number > self.groups || !self.forward_names.iter().all(named) {
+            return Err(invalid("reference to non-existent subpattern"));
+        }
+        if self.forward_number > 0 || !self.forward_names.is_empty() {
+            return Err(self.not_implemented("a reference to a group that comes later"));
         }
         Ok(output)
     }
@@ -264,6 +296,14 @@ impl<'a> Translator<'a> {
             if c == '|' || c == ')' {
                 break;
             }
+            // `[[:<:]]` and `[[:>:]]` are PCRE2's `\b(?=\w)` and `\b(?<=\w)`: a word boundary,
+            // then a lookaround, which a quantifier may follow.
+            if let Some(lookaround) = self.word_edge() {
+                atoms.push(word_boundary());
+                let atom = self.quantified(lookaround)?;
+                atoms.push(atom);
+                continue;
+            }
             // `^`, `$`, `\A`, `\z`, `\Z`, `\b` and `\B` cannot be repeated (lookarounds can).
             let assertion =
                 matches!(c, '^' | '$') || (c == '\\' && matches!(self.peek_at(1), Some('A' | 'z' | 'Z' | 'b' | 'B')));
@@ -309,7 +349,17 @@ impl<'a> Translator<'a> {
                     r"(?=\n?\z)".to_owned()
                 }
             }
-            '[' => self.class()?,
+            '[' => {
+                // What reads as a POSIX class is one only inside a class.
+                if self.posix_syntax(self.position).is_some() {
+                    return Err(invalid(if self.peek() == Some(':') {
+                        "POSIX named classes are supported only within a class"
+                    } else {
+                        "POSIX collating elements are not supported"
+                    }));
+                }
+                self.class()?
+            }
             '(' => return self.group(),
             '\\' => return self.escape(),
             '*' | '+' | '?' => return Err(invalid("quantifier does not follow a repeatable item")),
@@ -319,6 +369,42 @@ impl<'a> Translator<'a> {
             other => self.literal(other),
         };
         Ok(Some(atom))
+    }
+
+    /// `[[:<:]]` (start of a word) or `[[:>:]]` (end of a word) where the translation stands: skips
+    /// it and returns the lookaround that follows its word boundary.
+    fn word_edge(&mut self) -> Option<String> {
+        let edge: String = self.chars.get(self.position..self.position + 7)?.iter().collect();
+        let lookaround = match edge.as_str() {
+            "[[:<:]]" => format!("(?=[{WORD}])"),
+            "[[:>:]]" => format!("(?<=[{WORD}])"),
+            _ => return None,
+        };
+        self.position += 7;
+        Some(lookaround)
+    }
+
+    /// PCRE2's `check_posix_syntax`: whether a `[` followed at `start` by `:`, `.` or `=` reads as
+    /// a POSIX class (or collating element), and where its closing `:` (or `.`, `=`) stands. The
+    /// name ends at the first `:]`, unless a `]` (not escaped) or another `[:` comes first.
+    fn posix_syntax(&self, start: usize) -> Option<usize> {
+        let terminator = *self.chars.get(start)?;
+        if !matches!(terminator, ':' | '.' | '=') {
+            return None;
+        }
+        let mut index = start + 1;
+        while index + 1 < self.chars.len() {
+            let (c, next) = (self.chars[index], self.chars[index + 1]);
+            if c == '\\' && matches!(next, ']' | '\\') {
+                index += 1;
+            } else if (c == '[' && next == terminator) || c == ']' {
+                return None;
+            } else if c == terminator && next == ']' {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
     }
 
     /// A literal character, with the case-insensitivity in force.
@@ -454,20 +540,26 @@ impl<'a> Translator<'a> {
                             }
                             Some('=') => {
                                 self.position += 2;
-                                let name = self.name_until(')')?;
-                                return Ok(Some(self.named_reference(&name)?));
+                                let name = self.read_name(')')?;
+                                return Ok(Some(self.named_reference(name)));
                             }
-                            _ => return Err(self.not_implemented("a recursion")),
+                            Some('>') => return Err(self.not_implemented("a subroutine call")),
+                            None => return Err(invalid("missing closing parenthesis")),
+                            Some(_) => return Err(invalid("unrecognized character after (?P")),
                         }
                     }
                 };
                 self.position += 1;
-                let name = self.name_until(close)?;
+                let name = self.read_name(close)?;
+                if self.names.iter().any(|(known, _)| *known == name) {
+                    return Err(invalid("two named subpatterns have the same name (PCRE2_DUPNAMES not set)"));
+                }
                 self.groups += 1;
-                self.names.push(name.clone());
+                self.names.push((name, self.groups));
                 let inner = self.nested()?;
                 self.close_group()?;
-                return Ok(Some(format!("(?P<{name}>{inner})")));
+                // The name matters to references only, which the translation makes by number.
+                return Ok(Some(format!("({inner})")));
             }
             Some('|') => return Err(self.not_implemented("a branch reset group")),
             Some('(') => return Err(self.not_implemented("a conditional group")),
@@ -492,39 +584,58 @@ impl<'a> Translator<'a> {
         }
     }
 
-    fn name_until(&mut self, close: char) -> Result<String> {
-        let mut name = String::new();
-        while let Some(c) = self.peek() {
-            self.position += 1;
-            if c == close {
-                if name.is_empty() {
-                    return Err(invalid("subpattern name expected"));
-                }
-                if name.starts_with(|c: char| c.is_ascii_digit()) {
-                    return Err(invalid("subpattern name must start with a non-digit"));
-                }
-                return Ok(name);
-            }
-            if !(c.is_ascii_alphanumeric() || c == '_') {
-                return Err(invalid("syntax error in subpattern name (missing terminator?)"));
-            }
-            name.push(c);
+    /// A group name that ends at `close` (PCRE2's `read_name` in UTF mode): letters and decimal
+    /// digits (Unicode's) and underscores, not starting with a digit, of at most 32 bytes.
+    fn read_name(&mut self, close: char) -> Result<String> {
+        let Some(first) = self.peek() else { return Err(invalid("subpattern name expected")) };
+        if is_decimal_digit(first) {
+            return Err(invalid("subpattern name must start with a non-digit"));
         }
-        Err(invalid("syntax error in subpattern name (missing terminator?)"))
+        let mut name = String::new();
+        while let Some(c) = self.peek().filter(|c| *c == '_' || is_letter_or_digit(*c)) {
+            name.push(c);
+            self.position += 1;
+        }
+        if name.len() > MAX_NAME_LENGTH {
+            return Err(invalid("subpattern name is too long (maximum 32 code units)"));
+        }
+        if name.is_empty() {
+            return Err(invalid("subpattern name expected"));
+        }
+        if self.peek() != Some(close) {
+            return Err(invalid("syntax error in subpattern name (missing terminator?)"));
+        }
+        self.position += 1;
+        Ok(name)
     }
 
-    fn named_reference(&self, name: &str) -> Result<String> {
-        if self.names.iter().any(|known| known == name) {
-            Ok(self.back_reference(format!("\\k<{name}>")))
+    /// A reference to a named group: to the group of that number, or, when no such group has
+    /// opened yet, to one that may come later (see [`Translator::translate`]).
+    fn named_reference(&mut self, name: String) -> String {
+        match self.names.iter().find(|(known, _)| *known == name) {
+            Some((_, number)) => self.back_reference(format!("\\{number}")),
+            None => {
+                self.forward_names.push(name);
+                String::new()
+            }
+        }
+    }
+
+    /// A reference to the group of `number` (at least 1): see [`Translator::named_reference`].
+    fn numbered_reference(&mut self, number: usize) -> String {
+        if number <= self.groups {
+            self.back_reference(format!("\\{number}"))
         } else {
-            Err(invalid("reference to non-existent subpattern"))
+            self.forward_number = self.forward_number.max(number);
+            String::new()
         }
     }
 
     /// A back-reference, matched without case when `i` is in force where it stands (as PCRE2
-    /// matches it; `fancy_regex` takes the option from around the reference).
+    /// matches it; `fancy_regex` takes the option from around the reference), and in a group of
+    /// its own, so that no digit after it reads as part of its number.
     fn back_reference(&self, reference: String) -> String {
-        if self.flags.caseless { format!("(?i:{reference})") } else { reference }
+        if self.flags.caseless { format!("(?i:{reference})") } else { format!("(?:{reference})") }
     }
 
     /// `(?imsx-imsx)` or `(?imsx-imsx:...)`.
@@ -583,9 +694,22 @@ impl<'a> Translator<'a> {
             'H' => format!("[^{HSPACE}]"),
             'v' => format!("[{VSPACE}]"),
             'V' => format!("[^{VSPACE}]"),
-            'N' => "[^\\n]".to_owned(),
+            'N' => {
+                if self.peek() == Some('{') {
+                    if self.peek_at(1) == Some('U') && self.peek_at(2) == Some('+') {
+                        self.position += 3;
+                        let c = self.braced_code_point(16)?;
+                        return Ok(Some(self.literal(c)));
+                    }
+                    // `\N` takes a counted quantifier, but no name.
+                    if self.counted_quantifier_at(self.position).is_none() {
+                        return Err(invalid(UNSUPPORTED_ESCAPE));
+                    }
+                }
+                "[^\\n]".to_owned()
+            }
             'R' => r"(?:\r\n|[\n\x0B\x0C\r\x{85}\x{2028}\x{2029}])".to_owned(),
-            'b' => format!("(?:(?<=[{WORD}])(?![{WORD}])|(?<![{WORD}])(?=[{WORD}]))"),
+            'b' => word_boundary(),
             'B' => format!("(?:(?<=[{WORD}])(?=[{WORD}])|(?<![{WORD}])(?![{WORD}]))"),
             'A' => r"\A".to_owned(),
             'z' => r"\z".to_owned(),
@@ -614,24 +738,42 @@ impl<'a> Translator<'a> {
                 // `\P{Any}`: no character.
                 None => r"[^\s\S]".to_owned(),
             },
-            'g' | 'k' => self.reference(c)?,
+            'g' => self.g_reference()?,
+            'k' => {
+                let close = match self.peek() {
+                    Some('<') => '>',
+                    Some('\'') => '\'',
+                    Some('{') => '}',
+                    _ => return Err(invalid("\\k is not followed by a braced, angle-bracketed, or quoted name")),
+                };
+                self.position += 1;
+                let name = self.read_name(close)?;
+                self.named_reference(name)
+            }
             '1'..='9' => {
+                // A back-reference when the number is below 10, starts with 8 or 9, or names a
+                // group already opened; else up to three octal digits.
+                let start = self.position - 1;
                 let digits = self.digits_from(c);
-                let number: usize = digits.parse().unwrap_or(usize::MAX);
-                if number < 10 || number <= self.groups {
-                    if number > self.groups {
-                        // A forward reference: PCRE2 allows it, the translation does not.
-                        return Err(self.not_implemented("a forward back-reference"));
+                match digits.parse::<usize>() {
+                    Ok(number) if number <= MAX_GROUP_NUMBER && (number < 10 || c >= '8' || number <= self.groups) => {
+                        self.numbered_reference(number)
                     }
-                    self.back_reference(format!("\\{number}"))
-                } else if digits.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-                    // An octal escape: up to three octal digits.
-                    self.position -= digits.len() - 1;
-                    let octal: String = digits.chars().take(3).collect();
-                    self.position += octal.len() - 1;
-                    self.code_point(u32::from_str_radix(&octal, 8).unwrap_or(0))?
-                } else {
-                    return Err(invalid("reference to non-existent subpattern"));
+                    _ if c >= '8' => {
+                        self.position = start + 1;
+                        self.literal(c)
+                    }
+                    _ => {
+                        self.position = start;
+                        let mut value = 0;
+                        while let Some(digit) =
+                            self.peek().filter(|_| self.position < start + 3).and_then(|d| d.to_digit(8))
+                        {
+                            value = value * 8 + digit;
+                            self.position += 1;
+                        }
+                        self.code_point(value)?
+                    }
                 }
             }
             _ => {
@@ -657,43 +799,94 @@ impl<'a> Translator<'a> {
         Ok(self.literal(c))
     }
 
-    /// `\gN`, `\g{N}`, `\g{name}`, `\k<name>`, `\k'name'`, `\k{name}`.
-    fn reference(&mut self, kind: char) -> Result<String> {
-        let (open, close) = match self.peek() {
-            Some('{') => ('{', '}'),
-            Some('<') => ('<', '>'),
-            Some('\'') => ('\'', '\''),
-            Some(c) if kind == 'g' && (c.is_ascii_digit() || c == '-' || c == '+') => {
-                return Err(self.not_implemented("\\g references without braces"));
+    /// `\gN`, `\g{N}` (`N` may be relative: `-1` is the last group opened, `+1` the next one) or
+    /// `\g{name}`: a back-reference. `\g<...>` and `\g'...'` are subroutine calls.
+    fn g_reference(&mut self) -> Result<String> {
+        const NOT_FOLLOWED: &str =
+            "\\g is not followed by a braced, angle-bracketed, or quoted name/number or by a plain number";
+        let number = match self.peek() {
+            Some('<' | '\'') => return Err(self.not_implemented("a subroutine call")),
+            Some('{') => {
+                self.position += 1;
+                match self.group_number()? {
+                    Some(number) => {
+                        if self.peek() != Some('}') {
+                            return Err(invalid(NOT_FOLLOWED));
+                        }
+                        self.position += 1;
+                        number
+                    }
+                    None => {
+                        let name = self.read_name('}')?;
+                        return Ok(self.named_reference(name));
+                    }
+                }
             }
-            _ => {
-                return Err(invalid(if kind == 'g' {
-                    "\\g is not followed by a braced, angle-bracketed, or quoted name/number or by a plain number"
-                } else {
-                    "\\k is not followed by a braced, angle-bracketed, or quoted name"
-                }));
-            }
+            _ => self.group_number()?.ok_or_else(|| invalid(NOT_FOLLOWED))?,
         };
-        let _ = open;
-        self.position += 1;
-        let mut name = String::new();
-        while let Some(c) = self.peek() {
+        if number == 0 {
+            return Err(invalid("reference to non-existent subpattern"));
+        }
+        Ok(self.numbered_reference(number))
+    }
+
+    /// A group number, absolute or relative (PCRE2's `read_number` with a sign allowed), or `None`
+    /// when no digit follows the sign.
+    fn group_number(&mut self) -> Result<Option<usize>> {
+        let sign = match self.peek() {
+            Some(sign @ ('+' | '-')) => Some(sign),
+            _ => None,
+        };
+        let start = self.position + usize::from(sign.is_some());
+        if !self.chars.get(start).is_some_and(char::is_ascii_digit) {
+            return Ok(None);
+        }
+        self.position = start;
+        let most = if sign == Some('+') { MAX_GROUP_NUMBER.saturating_sub(self.groups) } else { MAX_GROUP_NUMBER };
+        let mut number = 0usize;
+        while let Some(digit) = self.peek().and_then(|c| c.to_digit(10)) {
+            number = number * 10 + digit as usize;
+            if number > most {
+                return Err(invalid("subpattern number is too big"));
+            }
             self.position += 1;
-            if c == close {
-                break;
+        }
+        Ok(Some(match sign {
+            None => number,
+            Some(_) if number == 0 => return Err(invalid("a relative value of zero is not allowed")),
+            Some('+') => self.groups + number,
+            Some(_) if number > self.groups => return Err(invalid("reference to non-existent subpattern")),
+            Some(_) => self.groups + 1 - number,
+        }))
+    }
+
+    /// The character of `\x{...}`, `\o{...}` or `\N{U+...}`, whose digits (of `radix`) start where
+    /// the translation stands, closed by a brace.
+    fn braced_code_point(&mut self, radix: u32) -> Result<char> {
+        if matches!(self.peek(), None | Some('}')) {
+            return Err(invalid("digits missing in \\x{} or \\o{} or \\N{U+}"));
+        }
+        let mut value = 0u32;
+        let mut too_large = false;
+        while let Some(digit) = self.peek().and_then(|c| c.to_digit(radix)) {
+            self.position += 1;
+            if !too_large {
+                value = value * radix + digit;
+                too_large = value > 0x10_FFFF;
             }
-            name.push(c);
         }
-        if let Ok(number) = name.parse::<usize>() {
-            if number == 0 || number > self.groups {
-                return Err(self.not_implemented("a forward or relative back-reference"));
-            }
-            return Ok(self.back_reference(format!("\\{number}")));
+        if too_large {
+            return Err(invalid("character code point value in \\x{} or \\o{} is too large"));
         }
-        if name.starts_with('-') || name.starts_with('+') {
-            return Err(self.not_implemented("a relative back-reference"));
+        if self.peek() != Some('}') {
+            return Err(invalid(if radix == 16 {
+                "non-hex character in \\x{} (closing brace missing?)"
+            } else {
+                "non-octal character in \\o{} (closing brace missing?)"
+            }));
         }
-        self.named_reference(&name)
+        self.position += 1;
+        char::from_u32(value).ok_or_else(|| invalid("disallowed Unicode code point (>= 0xd800 && <= 0xdfff)"))
     }
 
     /// `\p{..}`, `\pL`, `\P{..}`: what it stands for inside a class, or `None` for `\P{Any}`,
@@ -767,20 +960,12 @@ impl<'a> Translator<'a> {
                     return Err(invalid("missing opening brace after \\o"));
                 }
                 self.position += 1;
-                let digits = self.until('}')?;
-                let value = u32::from_str_radix(&digits, 8)
-                    .map_err(|_| invalid("non-octal character in \\o{} (closing brace missing?)"))?;
-                char::from_u32(value)
-                    .ok_or_else(|| invalid("character code point value in \\x{} or \\o{} is too large"))?
+                self.braced_code_point(8)?
             }
             'x' => {
                 if self.peek() == Some('{') {
                     self.position += 1;
-                    let digits = self.until('}')?;
-                    let value = u32::from_str_radix(&digits, 16)
-                        .map_err(|_| invalid("non-hex character in \\x{} (closing brace missing?)"))?;
-                    char::from_u32(value)
-                        .ok_or_else(|| invalid("character code point value in \\x{} or \\o{} is too large"))?
+                    self.braced_code_point(16)?
                 } else {
                     let mut hex = String::new();
                     while hex.len() < 2 {
@@ -804,21 +989,10 @@ impl<'a> Translator<'a> {
                 self.position += 1;
                 char::from(control.to_ascii_uppercase() as u8 ^ 0x40)
             }
+            'F' | 'L' | 'l' | 'U' | 'u' => return Err(invalid(UNSUPPORTED_ESCAPE)),
             c if c.is_ascii_alphanumeric() => return Err(invalid("unrecognized character follows \\")),
             other => other,
         })
-    }
-
-    fn until(&mut self, close: char) -> Result<String> {
-        let mut text = String::new();
-        while let Some(c) = self.peek() {
-            self.position += 1;
-            if c == close {
-                return Ok(text);
-            }
-            text.push(c);
-        }
-        Err(invalid("missing terminating } (closing brace)"))
     }
 
     /// A character class `[...]`.
@@ -841,20 +1015,24 @@ impl<'a> Translator<'a> {
             first = false;
             // POSIX classes: [:alpha:], [:^alpha:].
             if c == '['
-                && matches!(self.peek_at(1), Some(':' | '.' | '='))
-                && let Some(item) = self.posix_class()?
+                && let Some(end) = self.posix_syntax(self.position + 1)
             {
-                items.push_str(&item);
+                items.push_str(&self.posix_class(end)?);
+                self.refuse_range_after_a_class()?;
                 continue;
             }
             let start = self.class_atom()?;
             // A range?
-            if self.peek() == Some('-')
-                && self.peek_at(1).is_some_and(|c| c != ']')
-                && let ClassAtom::Char(low) = start
-            {
-                let saved = self.position;
+            if self.peek() == Some('-') && self.peek_at(1).is_some_and(|c| c != ']') {
+                let ClassAtom::Char(low) = start else {
+                    // `[\d-z]`: a hyphen after a class ends the class or is refused.
+                    return Err(invalid("invalid range in character class"));
+                };
                 self.position += 1;
+                if self.peek() == Some('[') && self.posix_syntax(self.position + 1).is_some() {
+                    // `[a-[:digit:]]`
+                    return Err(invalid("invalid range in character class"));
+                }
                 match self.class_atom()? {
                     ClassAtom::Char(high) => {
                         if high < low {
@@ -863,9 +1041,8 @@ impl<'a> Translator<'a> {
                         items.push_str(&format!("{}-{}", class_escape(low), class_escape(high)));
                         continue;
                     }
+                    // `[a-\d]`: PCRE2 refuses a class as a range end.
                     ClassAtom::Set(_) | ClassAtom::Property(_) => {
-                        // `[a-\d]`: PCRE2 refuses a class as a range end.
-                        self.position = saved;
                         return Err(invalid("invalid range in character class"));
                     }
                 }
@@ -897,17 +1074,16 @@ impl<'a> Translator<'a> {
         }
     }
 
-    fn posix_class(&mut self) -> Result<Option<String>> {
-        let rest: String = self.chars[self.position..].iter().take(16).collect();
-        let delimiter = rest.chars().nth(1).unwrap_or(':');
-        let Some(end) = rest[2..].find(&format!("{delimiter}]")) else { return Ok(None) };
-        if delimiter != ':' {
+    /// The POSIX class `[:name:]` or `[:^name:]` where the translation stands, whose closing `:`
+    /// stands at `end` (see [`Translator::posix_syntax`]).
+    fn posix_class(&mut self, end: usize) -> Result<String> {
+        if self.peek_at(1) != Some(':') {
             return Err(invalid("POSIX collating elements are not supported"));
         }
-        let name = &rest[2..2 + end];
+        let name: String = self.chars[self.position + 2..end].iter().collect();
         let (negated, bare) = match name.strip_prefix('^') {
             Some(bare) => (true, bare),
-            None => (false, name),
+            None => (false, name.as_str()),
         };
         let known = [
             "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper",
@@ -916,8 +1092,17 @@ impl<'a> Translator<'a> {
         if !known.contains(&bare) {
             return Err(invalid("unknown POSIX class name"));
         }
-        self.position += 2 + end + 2;
-        Ok(Some(format!("[[:{}{bare}:]]", if negated { "^" } else { "" })))
+        self.position = end + 2;
+        Ok(format!("[[:{}{bare}:]]", if negated { "^" } else { "" }))
+    }
+
+    /// Refuses a hyphen after a class in a class (`[\d-z]`, `[[:digit:]-z]`) unless it ends the
+    /// class: PCRE2 takes it for a range that cannot be.
+    fn refuse_range_after_a_class(&self) -> Result<()> {
+        if self.peek() == Some('-') && self.peek_at(1).is_some_and(|c| c != ']') {
+            return Err(invalid("invalid range in character class"));
+        }
+        Ok(())
     }
 
     fn class_atom(&mut self) -> Result<ClassAtom> {
@@ -941,8 +1126,20 @@ impl<'a> Translator<'a> {
             'V' => ClassAtom::Set(format!("[^{VSPACE}]")),
             'p' | 'P' => ClassAtom::Property(self.property(e == 'P')?),
             'b' => ClassAtom::Char('\x08'),
+            // Literals in a class.
+            'g' | '8' | '9' => ClassAtom::Char(e),
             'Q' | 'E' => return Err(self.not_implemented("\\Q...\\E inside a character class")),
-            'N' | 'R' | 'X' | 'B' | 'A' | 'z' | 'Z' | 'G' | 'K' => {
+            'N' => {
+                if self.peek() == Some('{') && self.peek_at(1) == Some('U') && self.peek_at(2) == Some('+') {
+                    self.position += 3;
+                    ClassAtom::Char(self.braced_code_point(16)?)
+                } else if self.peek() == Some('{') && self.counted_quantifier_at(self.position).is_none() {
+                    return Err(invalid(UNSUPPORTED_ESCAPE));
+                } else {
+                    return Err(invalid("\\N is not supported in a class"));
+                }
+            }
+            'R' | 'X' | 'B' | 'A' | 'z' | 'Z' | 'G' | 'K' | 'k' | 'C' => {
                 return Err(invalid("escape sequence is invalid in character class"));
             }
             '1'..='7' => {
@@ -985,6 +1182,21 @@ fn fancy_escape(c: char) -> String {
 /// A character escaped for a class.
 fn class_escape(c: char) -> String {
     fancy_escape(c)
+}
+
+/// Whether `c` is a decimal digit (Unicode's `Nd`), which a group name must not start with.
+fn is_decimal_digit(c: char) -> bool {
+    static DIGIT: LazyLock<fancy_regex::Regex> =
+        LazyLock::new(|| fancy_regex::Regex::new(r"^\p{Nd}$").expect("a valid pattern"));
+    if c.is_ascii() { c.is_ascii_digit() } else { DIGIT.is_match(c.encode_utf8(&mut [0; 4])).unwrap_or(false) }
+}
+
+/// Whether `c` is a letter (Unicode's `L`) or a decimal digit (`Nd`): what group names are made
+/// of, with underscores.
+fn is_letter_or_digit(c: char) -> bool {
+    static WORD: LazyLock<fancy_regex::Regex> =
+        LazyLock::new(|| fancy_regex::Regex::new(r"^[\p{L}\p{Nd}]$").expect("a valid pattern"));
+    if c.is_ascii() { c.is_ascii_alphanumeric() } else { WORD.is_match(c.encode_utf8(&mut [0; 4])).unwrap_or(false) }
 }
 
 #[cfg(test)]
@@ -1155,6 +1367,121 @@ mod tests {
         ] {
             let error = Regex::new(pattern, "").unwrap_err();
             assert_eq!(error.message(), format!("Regular expression is invalid: {reason}"), "{pattern}");
+        }
+    }
+
+    fn refusal(pattern: &str) -> String {
+        let error = Regex::new(pattern, "").unwrap_err();
+        assert_eq!(error.code(), Some(51091), "{pattern}: {}", error.message());
+        error.message().trim_start_matches("Regular expression is invalid: ").to_owned()
+    }
+
+    fn not_implemented(pattern: &str) -> bool {
+        matches!(Regex::new(pattern, ""), Err(Error::NotImplemented { .. }))
+    }
+
+    #[test]
+    fn a_hyphen_after_a_class_ends_the_class_or_is_refused() {
+        for pattern in [r"[\w-.]", r"[\d-z]", r"[\p{L}-z]", r"[[:alpha:]-z]", r"[a-[:digit:]]", r"[a-\d]", r"[\d-\-]"] {
+            assert_eq!(refusal(pattern), "invalid range in character class", "{pattern}");
+        }
+        assert!(matches(r"^[\w-]+$", "", "a-b"));
+        assert!(matches(r"^[[:digit:]-]+$", "", "1-2"));
+        assert!(matches(r"^[\w.-]+@", "", "a.b-c@"));
+        assert_eq!(refusal(r"[\w-"), "missing terminating ] for character class");
+    }
+
+    #[test]
+    fn posix_classes_stand_only_inside_classes() {
+        assert_eq!(refusal("[:alpha:]+"), "POSIX named classes are supported only within a class");
+        assert_eq!(refusal("[:foo:]"), "POSIX named classes are supported only within a class");
+        assert_eq!(refusal("[.a.]"), "POSIX collating elements are not supported");
+        assert_eq!(refusal(r"[:a\]:]"), "POSIX named classes are supported only within a class");
+        // What does not read as one is a class of its characters.
+        assert!(matches("^[:a]$", "", ":"));
+        assert!(matches(r"^[[:a]b:]]$", "", "ab:]]"));
+        assert!(matches(r"^[[:a[:digit:]]+$", "", "[:a1"));
+        assert_eq!(refusal(r"[[:a\]b:]]"), "unknown POSIX class name");
+        // The start and the end of a word.
+        assert!(matches("[[:<:]]a", "", "b a"));
+        assert!(!matches("[[:<:]]a", "", "ba"));
+        assert!(matches("a[[:>:]]", "", "a-b"));
+        assert!(!matches("a[[:>:]]", "", "ab"));
+    }
+
+    #[test]
+    fn escapes_in_classes() {
+        assert!(matches(r"^[\8\9\g]+$", "", "89g"));
+        assert!(matches(r"^[\N{U+41}]$", "", "A"));
+        assert_eq!(refusal(r"[\N]"), "\\N is not supported in a class");
+        assert_eq!(refusal(r"[\N{2}]"), "\\N is not supported in a class");
+        assert_eq!(refusal(r"[\N{x}]"), UNSUPPORTED_ESCAPE);
+        assert_eq!(refusal(r"[\k]"), "escape sequence is invalid in character class");
+        assert_eq!(refusal(r"[\C]"), "escape sequence is invalid in character class");
+        assert_eq!(refusal(r"[\u]"), UNSUPPORTED_ESCAPE);
+        assert_eq!(refusal(r"\L"), UNSUPPORTED_ESCAPE);
+        assert_eq!(refusal(r"[\i]"), "unrecognized character follows \\");
+    }
+
+    #[test]
+    fn braced_code_points() {
+        assert!(matches(r"^\x{0041}\o{101}\N{U+41}+$", "", "AAAA"));
+        assert!(matches(r"^\N{2}$", "", "ab"));
+        assert_eq!(refusal(r"\x{}"), "digits missing in \\x{} or \\o{} or \\N{U+}");
+        assert_eq!(refusal(r"\x{41"), "non-hex character in \\x{} (closing brace missing?)");
+        assert_eq!(refusal(r"\x{ 41}"), "non-hex character in \\x{} (closing brace missing?)");
+        assert_eq!(refusal(r"\x{110000}"), "character code point value in \\x{} or \\o{} is too large");
+        assert_eq!(refusal(r"\x{d800}"), "disallowed Unicode code point (>= 0xd800 && <= 0xdfff)");
+        assert_eq!(refusal(r"\o{154000}"), "disallowed Unicode code point (>= 0xd800 && <= 0xdfff)");
+        assert_eq!(refusal(r"\o{8}"), "non-octal character in \\o{} (closing brace missing?)");
+        assert_eq!(refusal(r"\N{name}"), UNSUPPORTED_ESCAPE);
+        assert_eq!(refusal(r"\N{U+}"), "digits missing in \\x{} or \\o{} or \\N{U+}");
+    }
+
+    #[test]
+    fn group_names() {
+        assert!(matches(r"^(?<é>a)\k<é>$", "", "aa"));
+        assert!(matches(&format!("^(?<{}>a)$", "n".repeat(32)), "", "a"));
+        assert_eq!(
+            refusal(&format!("(?<{}>a)", "n".repeat(33))),
+            "subpattern name is too long (maximum 32 code units)"
+        );
+        assert_eq!(refusal("(?<1a-b>x)"), "subpattern name must start with a non-digit");
+        assert_eq!(refusal(r"(a)\k<1>"), "subpattern name must start with a non-digit");
+        assert_eq!(refusal("(?<a-b>x)"), "syntax error in subpattern name (missing terminator?)");
+        assert_eq!(refusal("(?<>a)"), "subpattern name expected");
+        assert_eq!(refusal("(?Px)"), "unrecognized character after (?P");
+        for pattern in ["(?<n>a)(?<n>b)", "(?P<n>a)|(?P<n>b)", "(?'n'a)(?<n>b)"] {
+            assert_eq!(refusal(pattern), "two named subpatterns have the same name (PCRE2_DUPNAMES not set)");
+        }
+        // `(?J)` allows them, beyond the translation.
+        assert!(not_implemented("(?J)(?<n>a)|(?<n>b)"));
+    }
+
+    #[test]
+    fn references() {
+        assert!(matches(r"^(a)(b)\g{-1}$", "", "abb"));
+        assert!(matches(r"^(a)(b)\g-2$", "", "aba"));
+        assert!(matches(r"^(a)\g1$", "", "aa"));
+        assert!(matches(r"^(?<n>a)\g{n}(?P=n)$", "", "aaa"));
+        // A digit after a reference is a literal.
+        assert!(matches(r"^(a)\g{1}2$", "", "aa2"));
+        assert!(matches(r"^(a)\1\x32$", "", "aa2"));
+        // \N that is no back-reference: octal, or a literal 8 or 9.
+        assert!(matches(r"^\101$", "", "A"));
+        assert!(matches(r"^\18$", "", "\u{1}8"));
+        for pattern in [r"\8", r"(a)\2", r"\g{0}", r"\g0", r"\g{-1}", r"\g+1", r"\k<x>", r"(?P=x)", r"\g{x}"] {
+            assert_eq!(refusal(pattern), "reference to non-existent subpattern", "{pattern}");
+        }
+        assert_eq!(refusal(r"(a)\g{+0}"), "a relative value of zero is not allowed");
+        assert_eq!(refusal(r"(a)\g{65536}"), "subpattern number is too big");
+        // Errors of the syntax come before references to groups that never open.
+        assert_eq!(refusal(r"\8["), "missing terminating ] for character class");
+        // References to groups that open later, and subroutine calls.
+        for pattern in
+            [r"\2(a)(b)", r"\g{2}(a)(b)", r"(a)\g{+1}(b)", r"\k<x>(?<x>a)", r"^(a|b)\g<1>$", r"(?<n>a)(?P>n)"]
+        {
+            assert!(not_implemented(pattern), "{pattern}");
         }
     }
 }

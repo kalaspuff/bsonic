@@ -1888,6 +1888,385 @@ find: { filter: { s: /((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
 answer: [ { _id: 1, s: "a" } ]
 the engine refuses this on purpose
 
+### filter/regex-classes/hyphen-after-a-class-escape-is-refused
+documents: [ { _id: 1, s: "a-b" }, { _id: 2, s: "x.y@z" }, { _id: 3, s: "-" }, { _id: 4, s: ":" }, { _id: 5, s: "5" }, { _id: 6, s: "z" }, { _id: 7, s: "ab" }, { _id: 8, s: "a b" }, { _id: 9, s: "[" }, { _id: 10, s: "]" }, { _id: 11, s: "89g" }, { _id: 12, s: "A" }, { _id: 13, s: "aa" }, { _id: 14, s: "abb" }, { _id: 15, s: "aba" }, { _id: 16, s: "aa2" }, { _id: 17, s: "\u00018" }, { _id: 18, s: "ab:]]" }, { _id: 19, s: "AAA" }, { _id: 20, s: "1-2" }, { _id: 21, s: "a.b-c@d" } ]
+find: { filter: { s: /[\w-.]+@/ } }
+answer: error 51091: Regular expression is invalid: invalid range in character class
+
+### filter/regex-classes/hyphen-after-a-digit-class-is-refused
+documents: as above
+find: { filter: { s: /[\d-z]/ } }
+answer: error 51091: Regular expression is invalid: invalid range in character class
+
+### filter/regex-classes/hyphen-after-a-property-is-refused
+documents: as above
+find: { filter: { s: /[\p{L}-z]/ } }
+answer: error 51091: Regular expression is invalid: invalid range in character class
+
+### filter/regex-classes/hyphen-after-a-posix-class-is-refused
+documents: as above
+find: { filter: { s: /[[:alpha:]-z]/ } }
+answer: error 51091: Regular expression is invalid: invalid range in character class
+
+### filter/regex-classes/hyphen-after-a-class-before-an-escape-is-refused
+documents: as above
+find: { filter: { s: /[\d-\-]/ } }
+answer: error 51091: Regular expression is invalid: invalid range in character class
+
+### filter/regex-classes/range-to-a-posix-class-is-refused
+documents: as above
+find: { filter: { s: /[a-[:digit:]]/ } }
+answer: error 51091: Regular expression is invalid: invalid range in character class
+
+### filter/regex-classes/range-to-a-class-escape-is-refused
+documents: as above
+find: { filter: { s: /[a-\d]/ } }
+answer: error 51091: Regular expression is invalid: invalid range in character class
+
+### filter/regex-classes/hyphen-ending-a-class-after-an-escape
+documents: as above
+find: { filter: { s: /^[\w-]+$/ } }
+answer: [ { _id: 1, s: "a-b" }, { _id: 3, s: "-" }, { _id: 5, s: "5" }, { _id: 6, s: "z" }, { _id: 7, s: "ab" }, { _id: 11, s: "89g" }, { _id: 12, s: "A" }, { _id: 13, s: "aa" }, { _id: 14, s: "abb" }, { _id: 15, s: "aba" }, { _id: 16, s: "aa2" }, { _id: 19, s: "AAA" }, { _id: 20, s: "1-2" } ]
+
+### filter/regex-classes/hyphen-ending-a-class-after-a-posix-class
+documents: as above
+find: { filter: { s: /^[[:digit:]-]+$/ } }
+answer: [ { _id: 3, s: "-" }, { _id: 5, s: "5" }, { _id: 20, s: "1-2" } ]
+
+### filter/regex-classes/hyphen-at-the-end-of-a-class-of-escapes
+documents: as above
+find: { filter: { s: /^[\w.-]+@/ } }
+answer: [ { _id: 2, s: "x.y@z" }, { _id: 21, s: "a.b-c@d" } ]
+
+### filter/regex-classes/posix-class-outside-a-class-is-refused
+documents: as above
+find: { filter: { s: /[:alpha:]+/ } }
+answer: error 51091: Regular expression is invalid: POSIX named classes are supported only within a class
+
+### filter/regex-classes/unknown-posix-class-outside-a-class-is-refused
+documents: as above
+find: { filter: { s: /[:foo:]/ } }
+answer: error 51091: Regular expression is invalid: POSIX named classes are supported only within a class
+
+### filter/regex-classes/collating-element-outside-a-class-is-refused
+documents: as above
+find: { filter: { s: /[.a.]/ } }
+answer: error 51091: Regular expression is invalid: POSIX collating elements are not supported
+
+### filter/regex-classes/posix-name-with-an-escaped-bracket-outside-a-class-is-refused
+documents: as above
+find: { filter: { s: /[:a\]:]/ } }
+answer: error 51091: Regular expression is invalid: POSIX named classes are supported only within a class
+
+### filter/regex-classes/colon-without-its-closing-is-a-character
+documents: as above
+find: { filter: { s: /^[:a]$/ } }
+answer: [ { _id: 4, s: ":" } ]
+
+### filter/regex-classes/bracket-before-the-closing-ends-a-posix-name
+documents: as above
+find: { filter: { s: /^[[:a]b:]]$/ } }
+answer: [ { _id: 18, s: "ab:]]" } ]
+
+### filter/regex-classes/second-posix-opening-ends-the-first
+documents: as above
+find: { filter: { s: /^[[:a[:digit:]]+$/ } }
+answer: [ { _id: 4, s: ":" }, { _id: 5, s: "5" }, { _id: 9, s: "[" }, { _id: 13, s: "aa" }, { _id: 16, s: "aa2" } ]
+
+### filter/regex-classes/escaped-bracket-in-a-posix-name-is-refused
+documents: as above
+find: { filter: { s: /[[:a\]b:]]/ } }
+answer: error 51091: Regular expression is invalid: unknown POSIX class name
+
+### filter/regex-classes/start-of-a-word
+documents: as above
+find: { filter: { s: /[[:<:]]a/ } }
+answer: [ { _id: 1, s: "a-b" }, { _id: 7, s: "ab" }, { _id: 8, s: "a b" }, { _id: 13, s: "aa" }, { _id: 14, s: "abb" }, { _id: 15, s: "aba" }, { _id: 16, s: "aa2" }, { _id: 18, s: "ab:]]" }, { _id: 21, s: "a.b-c@d" } ]
+
+### filter/regex-classes/end-of-a-word
+documents: as above
+find: { filter: { s: /a[[:>:]]/ } }
+answer: [ { _id: 1, s: "a-b" }, { _id: 8, s: "a b" }, { _id: 13, s: "aa" }, { _id: 15, s: "aba" }, { _id: 21, s: "a.b-c@d" } ]
+
+### filter/regex-classes/repeated-start-of-a-word
+documents: as above
+find: { filter: { s: /[[:<:]]*b/ } }
+answer: [ { _id: 1, s: "a-b" }, { _id: 8, s: "a b" }, { _id: 21, s: "a.b-c@d" } ]
+
+### filter/regex-classes/word-edge-inside-a-class-is-refused
+documents: as above
+find: { filter: { s: /[a[:<:]]/ } }
+answer: error 51091: Regular expression is invalid: unknown POSIX class name
+
+### filter/regex-classes/escapes-of-literals-in-a-class
+documents: as above
+find: { filter: { s: /^[\8\9\g]+$/ } }
+answer: [ { _id: 11, s: "89g" } ]
+
+### filter/regex-classes/named-code-point-in-a-class
+documents: as above
+find: { filter: { s: /^[\N{U+41}]+$/ } }
+answer: [ { _id: 12, s: "A" }, { _id: 19, s: "AAA" } ]
+
+### filter/regex-classes/any-but-newline-in-a-class-is-refused
+documents: as above
+find: { filter: { s: /[\N]/ } }
+answer: error 51091: Regular expression is invalid: \N is not supported in a class
+
+### filter/regex-classes/counted-any-but-newline-in-a-class-is-refused
+documents: as above
+find: { filter: { s: /[\N{2}]/ } }
+answer: error 51091: Regular expression is invalid: \N is not supported in a class
+
+### filter/regex-classes/back-reference-escape-in-a-class-is-refused
+documents: as above
+find: { filter: { s: /[\k]/ } }
+answer: error 51091: Regular expression is invalid: escape sequence is invalid in character class
+
+### filter/regex-classes/single-byte-escape-in-a-class-is-refused
+documents: as above
+find: { filter: { s: /[\C]/ } }
+answer: error 51091: Regular expression is invalid: escape sequence is invalid in character class
+
+### filter/regex-classes/case-escape-in-a-class-is-refused
+documents: as above
+find: { filter: { s: /[\u]/ } }
+answer: error 51091: Regular expression is invalid: PCRE2 does not support \F, \L, \l, \N{name}, \U, or \u
+
+### filter/regex-classes/unknown-escape-in-a-class-is-refused
+documents: as above
+find: { filter: { s: /[\i]/ } }
+answer: error 51091: Regular expression is invalid: unrecognized character follows \
+
+### filter/regex-escapes/case-escape-is-refused
+documents: as above
+find: { filter: { s: /\L/ } }
+answer: error 51091: Regular expression is invalid: PCRE2 does not support \F, \L, \l, \N{name}, \U, or \u
+
+### filter/regex-escapes/braced-code-points
+documents: as above
+find: { filter: { s: /^\x{0041}\o{101}\N{U+41}$/ } }
+answer: [ { _id: 19, s: "AAA" } ]
+
+### filter/regex-escapes/repeated-named-code-point
+documents: as above
+find: { filter: { s: /^\N{U+41}+$/ } }
+answer: [ { _id: 12, s: "A" }, { _id: 19, s: "AAA" } ]
+
+### filter/regex-escapes/counted-any-but-newline
+documents: as above
+find: { filter: { s: /^\N{2}$/ } }
+answer: [ { _id: 7, s: "ab" }, { _id: 13, s: "aa" }, { _id: 17, s: "\u00018" } ]
+
+### filter/regex-escapes/named-character-is-refused
+documents: as above
+find: { filter: { s: /\N{name}/ } }
+answer: error 51091: Regular expression is invalid: PCRE2 does not support \F, \L, \l, \N{name}, \U, or \u
+
+### filter/regex-escapes/hex-escape-without-digits-is-refused
+documents: as above
+find: { filter: { s: /\x{}/ } }
+answer: error 51091: Regular expression is invalid: digits missing in \x{} or \o{} or \N{U+}
+
+### filter/regex-escapes/hex-escape-without-its-brace-is-refused
+documents: as above
+find: { filter: { s: /\x{41/ } }
+answer: error 51091: Regular expression is invalid: non-hex character in \x{} (closing brace missing?)
+
+### filter/regex-escapes/hex-escape-with-a-space-is-refused
+documents: as above
+find: { filter: { s: /\x{ 41}/ } }
+answer: error 51091: Regular expression is invalid: non-hex character in \x{} (closing brace missing?)
+
+### filter/regex-escapes/code-point-beyond-unicode-is-refused
+documents: as above
+find: { filter: { s: /\x{110000}/ } }
+answer: error 51091: Regular expression is invalid: character code point value in \x{} or \o{} is too large
+
+### filter/regex-escapes/surrogate-code-point-is-refused
+documents: as above
+find: { filter: { s: /\x{d800}/ } }
+answer: error 51091: Regular expression is invalid: disallowed Unicode code point (>= 0xd800 && <= 0xdfff)
+
+### filter/regex-escapes/octal-surrogate-is-refused
+documents: as above
+find: { filter: { s: /\o{154000}/ } }
+answer: error 51091: Regular expression is invalid: disallowed Unicode code point (>= 0xd800 && <= 0xdfff)
+
+### filter/regex-escapes/non-octal-digit-is-refused
+documents: as above
+find: { filter: { s: /\o{8}/ } }
+answer: error 51091: Regular expression is invalid: non-octal character in \o{} (closing brace missing?)
+
+### filter/regex-escapes/named-code-point-without-digits-is-refused
+documents: as above
+find: { filter: { s: /\N{U+}/ } }
+answer: error 51091: Regular expression is invalid: digits missing in \x{} or \o{} or \N{U+}
+
+### filter/regex-escapes/octal-escape
+documents: as above
+find: { filter: { s: /^\101+$/ } }
+answer: [ { _id: 12, s: "A" }, { _id: 19, s: "AAA" } ]
+
+### filter/regex-escapes/octal-escape-then-a-digit
+documents: as above
+find: { filter: { s: /^\18$/ } }
+answer: [ { _id: 17, s: "\u00018" } ]
+
+### filter/regex-groups/duplicate-names-are-refused
+documents: as above
+find: { filter: { s: /(?<n>a)(?<n>b)/ } }
+answer: error 51091: Regular expression is invalid: two named subpatterns have the same name (PCRE2_DUPNAMES not set)
+
+### filter/regex-groups/duplicate-names-in-alternatives-are-refused
+documents: as above
+find: { filter: { s: /(?P<n>a)|(?P<n>b)/ } }
+answer: error 51091: Regular expression is invalid: two named subpatterns have the same name (PCRE2_DUPNAMES not set)
+
+### filter/regex-groups/duplicate-names-of-two-syntaxes-are-refused
+documents: as above
+find: { filter: { s: /(?'n'a)(?<n>b)/ } }
+answer: error 51091: Regular expression is invalid: two named subpatterns have the same name (PCRE2_DUPNAMES not set)
+
+### filter/regex-groups/duplicate-name-before-a-later-error
+documents: as above
+find: { filter: { s: /(?<n>a)(?<n>b)[/ } }
+answer: error 51091: Regular expression is invalid: two named subpatterns have the same name (PCRE2_DUPNAMES not set)
+
+### filter/regex-groups/unicode-group-name
+documents: as above
+find: { filter: { s: /^(?<é>a)\k<é>$/ } }
+answer: [ { _id: 13, s: "aa" } ]
+
+### filter/regex-groups/name-of-32-bytes
+documents: as above
+find: { filter: { s: /^(?<nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn>a)/ } }
+answer: [ { _id: 1, s: "a-b" }, { _id: 7, s: "ab" }, { _id: 8, s: "a b" }, { _id: 13, s: "aa" }, { _id: 14, s: "abb" }, { _id: 15, s: "aba" }, { _id: 16, s: "aa2" }, { _id: 18, s: "ab:]]" }, { _id: 21, s: "a.b-c@d" } ]
+
+### filter/regex-groups/name-of-33-bytes-is-refused
+documents: as above
+find: { filter: { s: /^(?<nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn>a)/ } }
+answer: error 51091: Regular expression is invalid: subpattern name is too long (maximum 32 code units)
+
+### filter/regex-groups/name-starting-with-a-digit-is-refused
+documents: as above
+find: { filter: { s: /(?<1a>x)/ } }
+answer: error 51091: Regular expression is invalid: subpattern name must start with a non-digit
+
+### filter/regex-groups/name-with-a-hyphen-is-refused
+documents: as above
+find: { filter: { s: /(?<a-b>x)/ } }
+answer: error 51091: Regular expression is invalid: syntax error in subpattern name (missing terminator?)
+
+### filter/regex-groups/empty-name-is-refused
+documents: as above
+find: { filter: { s: /(?<>a)/ } }
+answer: error 51091: Regular expression is invalid: subpattern name expected
+
+### filter/regex-groups/unknown-python-group-is-refused
+documents: as above
+find: { filter: { s: /(?Px)/ } }
+answer: error 51091: Regular expression is invalid: unrecognized character after (?P
+
+### filter/regex-groups/reference-by-a-number-in-angle-brackets-is-refused
+documents: as above
+find: { filter: { s: /(a)\k<1>/ } }
+answer: error 51091: Regular expression is invalid: subpattern name must start with a non-digit
+
+### filter/regex-groups/relative-back-reference
+documents: as above
+find: { filter: { s: /^(a)(b)\g{-1}$/ } }
+answer: [ { _id: 14, s: "abb" } ]
+
+### filter/regex-groups/relative-back-reference-without-braces
+documents: as above
+find: { filter: { s: /^(a)(b)\g-2$/ } }
+answer: [ { _id: 15, s: "aba" } ]
+
+### filter/regex-groups/back-reference-by-g-and-a-number
+documents: as above
+find: { filter: { s: /^(a)\g1$/ } }
+answer: [ { _id: 13, s: "aa" } ]
+
+### filter/regex-groups/named-back-references
+documents: as above
+find: { filter: { s: /^(?<n>a)\g{n}(?P=n)$/ } }
+answer: []
+
+### filter/regex-groups/digit-after-a-reference-is-a-literal
+documents: as above
+find: { filter: { s: /^(a)\g{1}2$/ } }
+answer: [ { _id: 16, s: "aa2" } ]
+
+### filter/regex-groups/reference-to-no-group-is-refused
+documents: as above
+find: { filter: { s: /\8/ } }
+answer: error 51091: Regular expression is invalid: reference to non-existent subpattern
+
+### filter/regex-groups/reference-to-a-later-number-that-never-opens-is-refused
+documents: as above
+find: { filter: { s: /(a)\2/ } }
+answer: error 51091: Regular expression is invalid: reference to non-existent subpattern
+
+### filter/regex-groups/reference-to-group-zero-is-refused
+documents: as above
+find: { filter: { s: /\g{0}/ } }
+answer: error 51091: Regular expression is invalid: reference to non-existent subpattern
+
+### filter/regex-groups/relative-reference-before-any-group-is-refused
+documents: as above
+find: { filter: { s: /\g{-1}/ } }
+answer: error 51091: Regular expression is invalid: reference to non-existent subpattern
+
+### filter/regex-groups/forward-relative-reference-to-no-group-is-refused
+documents: as above
+find: { filter: { s: /\g+1/ } }
+answer: error 51091: Regular expression is invalid: reference to non-existent subpattern
+
+### filter/regex-groups/reference-to-no-name-is-refused
+documents: as above
+find: { filter: { s: /\k<x>/ } }
+answer: error 51091: Regular expression is invalid: reference to non-existent subpattern
+
+### filter/regex-groups/relative-zero-is-refused
+documents: as above
+find: { filter: { s: /(a)\g{+0}/ } }
+answer: error 51091: Regular expression is invalid: a relative value of zero is not allowed
+
+### filter/regex-groups/group-number-too-big-is-refused
+documents: as above
+find: { filter: { s: /(a)\g{65536}/ } }
+answer: error 51091: Regular expression is invalid: subpattern number is too big
+
+### filter/regex-groups/syntax-error-before-a-reference-to-no-group
+documents: as above
+find: { filter: { s: /\8[/ } }
+answer: error 51091: Regular expression is invalid: missing terminating ] for character class
+
+### filter/regex-groups/reference-to-a-later-group
+documents: as above
+find: { filter: { s: /\2(a)(b)/ } }
+answer: []
+the engine refuses this on purpose
+
+### filter/regex-groups/reference-to-a-later-name
+documents: as above
+find: { filter: { s: /\k<x>(?<x>a)/ } }
+answer: []
+the engine refuses this on purpose
+
+### filter/regex-groups/subroutine-call
+documents: as above
+find: { filter: { s: /^(a|b)\g<1>$/ } }
+answer: [ { _id: 7, s: "ab" }, { _id: 13, s: "aa" } ]
+the engine refuses this on purpose
+
+### filter/regex-groups/duplicate-names-allowed-by-j
+documents: as above
+find: { filter: { s: /(?J)(?<n>a)|(?<n>b)/ } }
+answer: [ { _id: 1, s: "a-b" }, { _id: 7, s: "ab" }, { _id: 8, s: "a b" }, { _id: 13, s: "aa" }, { _id: 14, s: "abb" }, { _id: 15, s: "aba" }, { _id: 16, s: "aa2" }, { _id: 18, s: "ab:]]" }, { _id: 21, s: "a.b-c@d" } ]
+the engine refuses this on purpose
+
 ### filter/dbref/dbref-field-id
 documents: [ { _id: 1, r: { $ref: "c", $id: 1 } }, { _id: 2, r: { $ref: "c", $id: 2, $db: "d" } }, { _id: 3, r: [ { $ref: "c", $id: 1 }, { $ref: "o", $id: 3 } ] }, { _id: 4, r: { $id: 1 } } ]
 find: { filter: { "r.$id": 1 } }
@@ -1971,7 +2350,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 5, a: 2.5 }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 29, a: Symbol("abc") }, { _id: 31, a: Long(9007199254740993) }, { _id: 32, a: 9007199254740992.0 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 40, a: Long(-1) } ]
+answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 5, a: 2.5 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 16, a: MaxKey }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 21, a: /ab/i }, { _id: 25, a: Infinity }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 40, a: Long(-1) } ]
 the engine refuses this on purpose
 
 ## find

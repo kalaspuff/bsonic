@@ -624,6 +624,112 @@ pub fn cases() -> Vec<Case> {
         )
         .refused(),
     );
+    let regex_texts = [
+        "a-b", "x.y@z", "-", ":", "5", "z", "ab", "a b", "[", "]", "89g", "A", "aa", "abb", "aba", "aa2", "\u{1}8",
+        "ab:]]", "AAA", "1-2", "a.b-c@d",
+    ];
+    let regex_documents: Vec<Document> =
+        regex_texts.iter().enumerate().map(|(index, text)| doc! {"_id": index as i32 + 1, "s": *text}).collect();
+    cases.extend(cases_on(
+        "regex-classes",
+        &regex_documents,
+        vec![
+            ("hyphen-after-a-class-escape-is-refused", doc! {"s": regex("[\\w-.]+@", "")}),
+            ("hyphen-after-a-digit-class-is-refused", doc! {"s": regex("[\\d-z]", "")}),
+            ("hyphen-after-a-property-is-refused", doc! {"s": regex("[\\p{L}-z]", "")}),
+            ("hyphen-after-a-posix-class-is-refused", doc! {"s": regex("[[:alpha:]-z]", "")}),
+            ("hyphen-after-a-class-before-an-escape-is-refused", doc! {"s": regex("[\\d-\\-]", "")}),
+            ("range-to-a-posix-class-is-refused", doc! {"s": regex("[a-[:digit:]]", "")}),
+            ("range-to-a-class-escape-is-refused", doc! {"s": regex("[a-\\d]", "")}),
+            ("hyphen-ending-a-class-after-an-escape", doc! {"s": regex("^[\\w-]+$", "")}),
+            ("hyphen-ending-a-class-after-a-posix-class", doc! {"s": regex("^[[:digit:]-]+$", "")}),
+            ("hyphen-at-the-end-of-a-class-of-escapes", doc! {"s": regex("^[\\w.-]+@", "")}),
+            ("posix-class-outside-a-class-is-refused", doc! {"s": regex("[:alpha:]+", "")}),
+            ("unknown-posix-class-outside-a-class-is-refused", doc! {"s": regex("[:foo:]", "")}),
+            ("collating-element-outside-a-class-is-refused", doc! {"s": regex("[.a.]", "")}),
+            ("posix-name-with-an-escaped-bracket-outside-a-class-is-refused", doc! {"s": regex("[:a\\]:]", "")}),
+            ("colon-without-its-closing-is-a-character", doc! {"s": regex("^[:a]$", "")}),
+            ("bracket-before-the-closing-ends-a-posix-name", doc! {"s": regex("^[[:a]b:]]$", "")}),
+            ("second-posix-opening-ends-the-first", doc! {"s": regex("^[[:a[:digit:]]+$", "")}),
+            ("escaped-bracket-in-a-posix-name-is-refused", doc! {"s": regex("[[:a\\]b:]]", "")}),
+            ("start-of-a-word", doc! {"s": regex("[[:<:]]a", "")}),
+            ("end-of-a-word", doc! {"s": regex("a[[:>:]]", "")}),
+            ("repeated-start-of-a-word", doc! {"s": regex("[[:<:]]*b", "")}),
+            ("word-edge-inside-a-class-is-refused", doc! {"s": regex("[a[:<:]]", "")}),
+            ("escapes-of-literals-in-a-class", doc! {"s": regex("^[\\8\\9\\g]+$", "")}),
+            ("named-code-point-in-a-class", doc! {"s": regex("^[\\N{U+41}]+$", "")}),
+            ("any-but-newline-in-a-class-is-refused", doc! {"s": regex("[\\N]", "")}),
+            ("counted-any-but-newline-in-a-class-is-refused", doc! {"s": regex("[\\N{2}]", "")}),
+            ("back-reference-escape-in-a-class-is-refused", doc! {"s": regex("[\\k]", "")}),
+            ("single-byte-escape-in-a-class-is-refused", doc! {"s": regex("[\\C]", "")}),
+            ("case-escape-in-a-class-is-refused", doc! {"s": regex("[\\u]", "")}),
+            ("unknown-escape-in-a-class-is-refused", doc! {"s": regex("[\\i]", "")}),
+        ],
+    ));
+    let long_name = |length: usize| format!("^(?<{}>a)", "n".repeat(length));
+    cases.extend(cases_on(
+        "regex-escapes",
+        &regex_documents,
+        vec![
+            ("case-escape-is-refused", doc! {"s": regex("\\L", "")}),
+            ("braced-code-points", doc! {"s": regex("^\\x{0041}\\o{101}\\N{U+41}$", "")}),
+            ("repeated-named-code-point", doc! {"s": regex("^\\N{U+41}+$", "")}),
+            ("counted-any-but-newline", doc! {"s": regex("^\\N{2}$", "")}),
+            ("named-character-is-refused", doc! {"s": regex("\\N{name}", "")}),
+            ("hex-escape-without-digits-is-refused", doc! {"s": regex("\\x{}", "")}),
+            ("hex-escape-without-its-brace-is-refused", doc! {"s": regex("\\x{41", "")}),
+            ("hex-escape-with-a-space-is-refused", doc! {"s": regex("\\x{ 41}", "")}),
+            ("code-point-beyond-unicode-is-refused", doc! {"s": regex("\\x{110000}", "")}),
+            ("surrogate-code-point-is-refused", doc! {"s": regex("\\x{d800}", "")}),
+            ("octal-surrogate-is-refused", doc! {"s": regex("\\o{154000}", "")}),
+            ("non-octal-digit-is-refused", doc! {"s": regex("\\o{8}", "")}),
+            ("named-code-point-without-digits-is-refused", doc! {"s": regex("\\N{U+}", "")}),
+            ("octal-escape", doc! {"s": regex("^\\101+$", "")}),
+            ("octal-escape-then-a-digit", doc! {"s": regex("^\\18$", "")}),
+        ],
+    ));
+    cases.extend(cases_on(
+        "regex-groups",
+        &regex_documents,
+        vec![
+            ("duplicate-names-are-refused", doc! {"s": regex("(?<n>a)(?<n>b)", "")}),
+            ("duplicate-names-in-alternatives-are-refused", doc! {"s": regex("(?P<n>a)|(?P<n>b)", "")}),
+            ("duplicate-names-of-two-syntaxes-are-refused", doc! {"s": regex("(?'n'a)(?<n>b)", "")}),
+            ("duplicate-name-before-a-later-error", doc! {"s": regex("(?<n>a)(?<n>b)[", "")}),
+            ("unicode-group-name", doc! {"s": regex("^(?<é>a)\\k<é>$", "")}),
+            ("name-of-32-bytes", doc! {"s": regex(&long_name(32), "")}),
+            ("name-of-33-bytes-is-refused", doc! {"s": regex(&long_name(33), "")}),
+            ("name-starting-with-a-digit-is-refused", doc! {"s": regex("(?<1a>x)", "")}),
+            ("name-with-a-hyphen-is-refused", doc! {"s": regex("(?<a-b>x)", "")}),
+            ("empty-name-is-refused", doc! {"s": regex("(?<>a)", "")}),
+            ("unknown-python-group-is-refused", doc! {"s": regex("(?Px)", "")}),
+            ("reference-by-a-number-in-angle-brackets-is-refused", doc! {"s": regex("(a)\\k<1>", "")}),
+            ("relative-back-reference", doc! {"s": regex("^(a)(b)\\g{-1}$", "")}),
+            ("relative-back-reference-without-braces", doc! {"s": regex("^(a)(b)\\g-2$", "")}),
+            ("back-reference-by-g-and-a-number", doc! {"s": regex("^(a)\\g1$", "")}),
+            ("named-back-references", doc! {"s": regex("^(?<n>a)\\g{n}(?P=n)$", "")}),
+            ("digit-after-a-reference-is-a-literal", doc! {"s": regex("^(a)\\g{1}2$", "")}),
+            ("reference-to-no-group-is-refused", doc! {"s": regex("\\8", "")}),
+            ("reference-to-a-later-number-that-never-opens-is-refused", doc! {"s": regex("(a)\\2", "")}),
+            ("reference-to-group-zero-is-refused", doc! {"s": regex("\\g{0}", "")}),
+            ("relative-reference-before-any-group-is-refused", doc! {"s": regex("\\g{-1}", "")}),
+            ("forward-relative-reference-to-no-group-is-refused", doc! {"s": regex("\\g+1", "")}),
+            ("reference-to-no-name-is-refused", doc! {"s": regex("\\k<x>", "")}),
+            ("relative-zero-is-refused", doc! {"s": regex("(a)\\g{+0}", "")}),
+            ("group-number-too-big-is-refused", doc! {"s": regex("(a)\\g{65536}", "")}),
+            ("syntax-error-before-a-reference-to-no-group", doc! {"s": regex("\\8[", "")}),
+        ],
+    ));
+    for (name, pattern) in [
+        ("reference-to-a-later-group", "\\2(a)(b)"),
+        ("reference-to-a-later-name", "\\k<x>(?<x>a)"),
+        ("subroutine-call", "^(a|b)\\g<1>$"),
+        ("duplicate-names-allowed-by-j", "(?J)(?<n>a)|(?<n>b)"),
+    ] {
+        cases.push(
+            find(format!("filter/regex-groups/{name}"), &regex_documents, doc! {"s": regex(pattern, "")}).refused(),
+        );
+    }
     cases.extend(cases_on(
         "dbref",
         &[
