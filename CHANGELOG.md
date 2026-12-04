@@ -96,8 +96,8 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
   at first use with `ConfigurationError`. rustls refuses `tlsAllowInvalidHostnames` and
   `tlsDisableOCSPEndpointCheck`.
 - No client-side field level encryption, queryable encryption or GridFS.
-- The in-memory MongoDB refuses change streams, collations other than the simple one,
-  pipeline-style updates, `let` variables, `$lookup` with a pipeline, text, geospatial and
-  wildcard indexes, and many aggregation stages and expression operators
-  ([#44](https://github.com/kalaspuff/bsonic/issues/44); the [testing
+- The in-memory MongoDB refuses change streams, collations other than the simple one and `let`
+  variables ([#44](https://github.com/kalaspuff/bsonic/issues/44) tracks them in pipelines),
+  pipeline-style updates, `$lookup` with a pipeline, text, geospatial and wildcard indexes, and
+  many aggregation stages and expression operators (the [testing
   guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/testing.md) lists them).
