@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
 
 import bsonic
@@ -257,3 +262,36 @@ async def test_polymorphic_models_read_as_their_classes(models: bsonic.Client) -
     assert (await stored(models, Order, order.id))["payment"] == {"kind": "card", "last4": "1"}
     assert await Order.find(models, bsonic.F("payment.kind") == "card").count() == 1
     assert (await Order.get(models, order.id)) == order
+
+
+# ---- observability --------------------------------------------------------------------------------
+
+
+async def test_operations_are_spans_of_the_model(
+    connect: Callable[..., bsonic.Client], app_name: str, database: bsonic.Database
+) -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    telemetry = bsonic.Telemetry(tracer_provider=provider, metrics=False)
+    async with connect(app_name=app_name, default_database=database.name, telemetry=telemetry) as client:
+        await Customer.create(client, email="ada@example.com", name="Ada")
+        _, created = await client.model(Customer).get_or_create(Customer.email == "new@example.com", name="New")  # pyright: ignore[reportArgumentType]
+        assert created
+        assert len(await Customer.find(client).batch_size(1).all()) == 2
+    provider.shutdown()
+    spans = exporter.get_finished_spans()
+
+    def children(name: str) -> list[str]:
+        (parent,) = [span for span in spans if span.name == name]
+        assert parent.kind is SpanKind.INTERNAL
+        assert dict(parent.attributes or {})["bsonic.model"] == "Customer"
+        parent_id = parent.context.span_id if parent.context is not None else None
+        return [span.name for span in spans if span.parent is not None and span.parent.span_id == parent_id]
+
+    assert children("Customer.get_or_create") == ["findAndModify customers"]
+    # A server ends the cursor with one more getMore than the in-memory MongoDB, which knows it is done.
+    first, *more = children("Customer.find")
+    assert (first, set(more)) == ("find customers", {"getMore customers"})
+    (insert,) = [span for span in spans if span.name == "insert customers"]
+    assert dict(insert.attributes or {})["bsonic.model"] == "Customer"
