@@ -302,7 +302,10 @@ class Client:
         with self._lock:  # see _core(): a client stored after this is closed by its creator
             self._closed = True
         task, self._pump_task = self._pump_task, None
-        if task is not None:
+        # The event task runs on the loop that entered the client first. A task of another loop
+        # (another thread's, or the parent's in a forked child, where it never runs) cannot be
+        # awaited here: it stops by itself, after its next wait, now that the client is closed.
+        if task is not None and task.get_loop() is asyncio.get_running_loop():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
@@ -322,12 +325,11 @@ class Client:
         # Delivers events while no call is running (server monitoring, pools). Events are only
         # ever taken synchronously here and in _dispatch_buffered, so their order is kept.
         try:
-            while True:
+            while not self._closed:
                 await core.wait_events(1.0)
                 self._dispatch_buffered(core)
-        except asyncio.CancelledError:
+        finally:
             self._dispatch_buffered(core)
-            raise
 
     def _dispatch_buffered(self, core: CoreClient) -> None:
         while True:
