@@ -506,6 +506,10 @@ def test_what_makes_a_model_validated_on_reads() -> None:
     class Extra(bsonic.PydanticModel, collection="extra"):
         model_config = ConfigDict(extra="allow")
 
+    class Derived(bsonic.PydanticModel, collection="derived"):
+        price: int
+        total: int = Field(default_factory=lambda data: data["price"] * 2)
+
     def reasons(model: type) -> tuple[str, ...]:
         schema = schema_of(model).pydantic
         assert schema is not None
@@ -516,6 +520,17 @@ def test_what_makes_a_model_validated_on_reads() -> None:
     assert reasons(Transformed) == ("name: AfterValidator", "code: StringConstraints(to_upper=True)")
     assert reasons(Private) == ("model_post_init() or private attributes",)
     assert reasons(Extra) == ('extra="allow"',)
+    assert reasons(Derived) == ("total: a default_factory that takes the validated data",)
+
+
+def test_a_default_factory_that_takes_the_validated_data_runs_on_reads() -> None:
+    class Priced(bsonic.PydanticModel, collection="priced"):
+        price: int
+        total: int = Field(default_factory=lambda data: data["price"] * 2)
+
+    # A read without the field has pydantic validate the document, which calls the factory with it.
+    assert Priced.from_document({"_id": ObjectId(), "price": 5}).total == 10
+    assert Priced.from_document({"_id": ObjectId(), "price": 5, "total": 7}).total == 7
 
 
 def test_extra_allow_keeps_undeclared_keys_in_model_extra() -> None:
@@ -536,6 +551,23 @@ def test_extra_allow_keeps_undeclared_keys_in_model_extra() -> None:
     profile.__pydantic_extra__["customer_name"] = "Eve"  # pyright: ignore[reportOptionalSubscript]
     with pytest.raises(InvalidDocumentError, match='the undeclared key "customer_name" is a field\'s stored name'):
         stored(profile)
+
+
+def test_documents_given_to_from_document_cannot_hold_operators_or_paths() -> None:
+    class Profile(bsonic.PydanticModel, collection="profiles"):
+        model_config = ConfigDict(extra="allow")
+        name: str
+
+    class Plain(bsonic.PydanticModel, collection="plain"):
+        name: str
+        address: Address | None = None
+
+    base = {"_id": ObjectId(), "name": "Ada"}
+    for cls in (Profile, Plain):
+        for extra in ({"$where": "1"}, {"a.b": 1}, {"legacy": {"$gt": 1}}, {"address": {"street": "s", "$ne": 1}}):
+            with pytest.raises(InvalidDocumentError, match=r"keys must not (start with '\$'|contain '\.')"):
+                cls.from_document({**base, **extra})
+    assert Profile.from_document({**base, "plan": "$where"}).model_extra == {"plan": "$where"}
 
 
 def test_an_extra_value_cannot_pass_for_the_undeclared_keys_bsonic_keeps() -> None:

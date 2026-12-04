@@ -18,7 +18,7 @@ use pyo3::types::{
     PyString, PyTuple,
 };
 
-use crate::codec::{At, Encoded, Encoder, MAX_DEPTH, Segment, micros_of, python, refuse, type_name};
+use crate::codec::{At, Encoded, Encoder, MAX_DEPTH, Segment, millis_of, python, refuse, type_name};
 use crate::errors::{InvalidDocumentError, InvalidResponseError};
 use crate::instance::{Builder, get_field};
 use crate::plan::{DocumentPlan, Kind, Tag};
@@ -363,7 +363,7 @@ impl<'py> Encoder<'py> {
             }
             Kind::TimeDelta => match value.cast::<PyDelta>() {
                 Ok(delta) => {
-                    let millis = micros_of(delta).div_euclid(1000);
+                    let millis = millis_of(delta);
                     self.buffer.extend_from_slice(&millis.to_le_bytes());
                     Ok(reader::INT64)
                 }

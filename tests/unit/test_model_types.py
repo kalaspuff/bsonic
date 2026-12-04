@@ -13,6 +13,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, Binary, DocumentDecodeError, InvalidDocumentError, ObjectId, ValidationError, _core, field
+from bsonic._schema import schema_of
 
 
 class Color(enum.StrEnum):
@@ -56,6 +57,35 @@ def round_trip[T: bsonic.Document](instance: T) -> T:
 
 def stored(instance: bsonic.Document) -> dict[str, Any]:
     return instance.to_document()
+
+
+@pytest.mark.parametrize(
+    "span", [timedelta.max, timedelta.min, timedelta(days=106_752), timedelta(days=-106_752, microseconds=1)]
+)
+def test_the_longest_durations_are_stored_in_milliseconds_without_overflow(span: timedelta) -> None:
+    # Their microseconds overflow 64 bits (from about 106,751 days); their milliseconds never do.
+    millis = span // timedelta(milliseconds=1)
+    assert stored(Everything(span=span))["span"] == millis
+    assert round_trip(Everything(span=span)).span == timedelta(milliseconds=millis)
+
+
+@pytest.mark.parametrize(
+    "moment",
+    [
+        datetime.max.replace(tzinfo=timezone(timedelta(hours=-1))),
+        datetime(1, 1, 1, 1, tzinfo=timezone(timedelta(hours=5))),
+    ],
+)
+def test_datetimes_outside_the_years_python_holds_in_utc_are_refused(moment: datetime) -> None:
+    with pytest.raises(ValidationError, match="moment") as caught:
+        Everything(moment=moment)
+    assert "years 1 to 9999" in str(caught.value)
+
+
+@pytest.mark.parametrize("amount", [Decimal("sNaN"), Decimal("-NaN"), Decimal("NaN12")])
+def test_decimal_nans_that_decimal128_would_change_are_refused(amount: Decimal) -> None:
+    with pytest.raises(ValidationError, match="decimal128"):
+        Everything(amount=amount)
 
 
 def test_every_type_round_trips() -> None:
@@ -243,6 +273,36 @@ def test_uuids_and_bytes_check_their_binary_subtypes() -> None:
         decode(Everything, {"key": Binary(b"\x00" * 16, 3)})
     with pytest.raises(DocumentDecodeError, match="expected bytes \\(binary subtype 0\\), got binary subtype 4"):
         decode(Everything, {"data": uuid.uuid4()})
+
+
+def element(tag: int, payload: bytes, key: bytes) -> bytes:
+    """The bytes of a document with one element, for values Python cannot write."""
+    body = bytes([tag]) + key + b"\x00" + payload
+    return struct.pack("<i", len(body) + 5) + body + b"\x00"
+
+
+def read(cls: type[bsonic.Document], data: bytes) -> Any:
+    """An instance of ``cls`` decoded from BSON's bytes, as reads decode them."""
+    return _core.decode_model(schema_of(cls).plan, data, keep_raw=False)
+
+
+def test_old_binary_reads_as_its_data() -> None:
+    # Subtype 2 repeats the data's length inside the data (MongoDB's drivers strip it).
+    old = element(0x05, struct.pack("<i", 7) + b"\x02" + struct.pack("<i", 3) + b"abc", key=b"anything")
+    assert read(Everything, old).anything == _core.decode(old)["anything"] == Binary(b"abc", 2)
+    assert read(Everything, _core.encode({"anything": Binary(b"abc", 2)})).anything == Binary(b"abc", 2)
+    lying = element(0x05, struct.pack("<i", 7) + b"\x02" + struct.pack("<i", 9) + b"abc", key=b"anything")
+    with pytest.raises(bsonic.errors.InvalidResponseError, match="old binary"):
+        read(Everything, lying)
+
+
+def test_regular_expressions_keep_the_flags_the_server_stored() -> None:
+    # MongoDB stores any flags in a BSON regular expression; bsonic writes only those it knows.
+    stored_regex = element(0x0B, b"^a\x00qz\x00", key=b"anything")
+    for value in (read(Everything, stored_regex).anything, _core.decode(stored_regex)["anything"]):
+        assert (type(value), value.pattern, value.flags) == (bsonic.Regex, "^a", "qz")
+    with pytest.raises(ValueError, match="Regex flags may be"):
+        bsonic.Regex("^a", "qz")
 
 
 def test_sets_refuse_duplicates_on_read() -> None:

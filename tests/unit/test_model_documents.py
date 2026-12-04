@@ -10,6 +10,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, DocumentDecodeError, FieldNotLoadedError, ObjectId, RawBatch, _core, field, undeclared
+from bsonic._schema import schema_of
 
 
 class Address(bsonic.Document):
@@ -90,9 +91,11 @@ def test_read_names_read_renamed_fields() -> None:
 
 def test_undeclared_keys_are_kept_and_written_back() -> None:
     document = {"_id": ObjectId(), "email": "a@b.c", "n": "Ada", "legacy": {"x": [1, 2]}, "$odd": 1}
-    user = User.from_document(document)
+    # As a read finds it: a stored document's keys are kept whatever they are.
+    user = _core.decode_model(schema_of(User).plan, encode(document))
     assert undeclared(user) == {"legacy": {"x": [1, 2]}, "$odd": 1}
     assert user.to_document() == {**document, "age": None, "address": None, "tags": []}
+    del document["$odd"]
     nested = User.from_document({**document, "address": {"street": "s", "zip": "123"}})
     assert nested.address is not None
     assert undeclared(nested.address) == {"zip": "123"}
@@ -100,6 +103,28 @@ def test_undeclared_keys_are_kept_and_written_back() -> None:
     assert undeclared(User(email="a@b.c", name="A")) == {}
     with pytest.raises(TypeError):
         undeclared({"a": 1})  # type: ignore[arg-type]
+
+
+def test_documents_given_to_from_document_cannot_hold_operators_or_paths() -> None:
+    # The document may come from a request or a cache rather than a read: a key that MongoDB would
+    # read as an operator or a path must not reach what create() and put() write, at any level.
+    base = {"_id": ObjectId(), "email": "a@b.c", "n": "Ada"}
+    refused = [
+        ({"$where": "sleep(1000)"}, r"document: keys must not start with '\$'"),
+        ({"a.b": 1}, r"document: keys must not contain '\.'"),
+        ({"": 1}, "document: keys must not be empty"),
+        ({"legacy": {"n": {"$gt": 1}}}, r"document\.legacy\.n: keys must not start with '\$'"),
+        ({"legacy": [{"$ne": None}]}, r"document\.legacy\[0\]: keys must not start with '\$'"),
+        ({"address": {"street": "s", "$set": {"role": "admin"}}}, r"document\.address: keys must not start"),
+        ({"address": {"street": "s", "zip.code": "1"}}, r"document\.address: keys must not contain '\.'"),
+    ]
+    for extra, message in refused:
+        with pytest.raises(bsonic.InvalidDocumentError, match=message):
+            User.from_document({**base, **extra})
+    # Values are only values: a string that looks like an operator is kept as it is.
+    user = User.from_document({**base, "legacy": "$where", "tags": ["$gt", "a.b"]})
+    assert undeclared(user) == {"legacy": "$where"}
+    assert user.tags == ["$gt", "a.b"]
 
 
 def test_forbidden_undeclared_keys_fail_reads() -> None:
