@@ -9,9 +9,10 @@ other types raise `TypeError`, values out of range `ValueError`, and settings th
 
 ## `Client(...)`
 
-The connection string can say everything MongoDB's
+The connection string can say what MongoDB's
 [connection string format](https://www.mongodb.com/docs/manual/reference/connection-string/)
-defines; a keyword argument given overrides it, `None` keeps what it says (else the default).
+defines, but for the options of features bsonic is built without (listed below the table); a
+keyword argument given overrides it, `None` keeps what it says (else the default).
 
 | Parameter | Default | Description |
 | --- | --- | --- |
