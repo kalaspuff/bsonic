@@ -428,6 +428,40 @@ fn collection_namespace<'n>(namespace: Option<&'n Namespace>, command: &str) -> 
     })
 }
 
+/// The option of `create` and `collMod` that makes a collection keep pre- and post-images.
+const IMAGES: &str = "changeStreamPreAndPostImages";
+
+/// `changeStreamPreAndPostImages: {enabled: <bool>}` of a `create` or `collMod`, if it has one.
+fn images_option(command: &RawDocument) -> Result<Option<bool>> {
+    match command.get(IMAGES) {
+        Ok(None) => Ok(None),
+        Ok(Some(RawBsonRef::Document(option))) => {
+            for element in option.iter() {
+                let (key, _) = element.map_err(|error| bad_value(format!("invalid {IMAGES}: {error}")))?;
+                if key.as_str() != "enabled" {
+                    return Err(Error::server(
+                        40415,
+                        Some("Location40415".to_owned()),
+                        format!("BSON field '{IMAGES}.{}' is an unknown field.", key.as_str()),
+                    ));
+                }
+            }
+            match option.get("enabled") {
+                Ok(Some(RawBsonRef::Boolean(enabled))) => Ok(Some(enabled)),
+                Ok(None) => Err(Error::server(
+                    40414,
+                    Some("Location40414".to_owned()),
+                    "BSON field 'changeStreamPreAndPostImages.enabled' is missing but a required field",
+                )),
+                _ => Err(type_mismatch(
+                    "BSON field 'changeStreamPreAndPostImages.enabled' is the wrong type, expected type 'bool'",
+                )),
+            }
+        }
+        _ => Err(type_mismatch("BSON field 'changeStreamPreAndPostImages' is the wrong type, expected type 'object'")),
+    }
+}
+
 /// Refuses the fields of a command that the in-memory deployment does not implement.
 /// The option of `create` and `collMod` that makes a collection keep pre- and post-images.
 const IMAGES: &str = "changeStreamPreAndPostImages";
