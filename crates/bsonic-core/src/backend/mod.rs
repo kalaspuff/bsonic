@@ -146,7 +146,8 @@ pub struct CountRequest {
     pub filter: RawDocumentBuf,
     /// Matching documents to skip.
     pub skip: Option<u64>,
-    /// The largest count to return.
+    /// The largest count to return (0: no limit, as for [`FindRequest::limit`]; a backend is
+    /// never given 0).
     pub limit: Option<u64>,
     /// Time limit on the server.
     pub max_time: Option<Duration>,

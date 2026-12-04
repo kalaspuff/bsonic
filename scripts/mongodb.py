@@ -527,7 +527,14 @@ def deployment(topology: str = "standalone") -> Generator[Deployment]:
 # Command line
 
 
+def _exit_on_sigterm(signum: int, frame: object) -> None:
+    # SIGTERM (`timeout`, a cancelled CI job, `kill`) ends the process without running `finally`
+    # blocks: exit instead, so that the deployment is stopped and its data deleted.
+    sys.exit(128 + signum)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] if __doc__ else None)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("download", help="download the pinned binaries into the cache")

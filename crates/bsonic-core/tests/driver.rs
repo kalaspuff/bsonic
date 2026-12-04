@@ -102,6 +102,10 @@ async fn crud_round_trip_with_batches() {
 
     let count = |filter| CountRequest { filter, ..Default::default() };
     assert_eq!(client.count_documents(&namespace, count(rawdoc! { "n": { "$gte": 1000 } }), None).await.unwrap(), 13);
+    let unlimited = CountRequest { skip: Some(0), limit: Some(0), ..count(rawdoc! {}) };
+    assert_eq!(client.count_documents(&namespace, unlimited, None).await.unwrap(), 26, "limit 0 is no limit");
+    let limited = CountRequest { skip: Some(20), limit: Some(3), ..count(rawdoc! {}) };
+    assert_eq!(client.count_documents(&namespace, limited, None).await.unwrap(), 3);
 
     let replace = ReplaceRequest {
         filter: rawdoc! { "_id": "named" },

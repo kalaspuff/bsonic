@@ -415,13 +415,17 @@ impl Client {
         .await
     }
 
-    /// Counts the matching documents.
+    /// Counts the matching documents (`request.limit` 0 is no limit).
     pub async fn count_documents(
         &self,
         namespace: &Namespace,
-        request: CountRequest,
+        mut request: CountRequest,
         session: Option<&Session>,
     ) -> Result<u64> {
+        // The driver sends a limit as a `$limit` stage, which refuses 0.
+        if request.limit == Some(0) {
+            request.limit = None;
+        }
         self.call(Operation::CountDocuments, Some(namespace), async {
             let mut guard = self.lock(session).await?;
             self.inner.backend.count_documents(namespace, request, port(&mut guard)).await
