@@ -295,7 +295,9 @@ class Client:
 
         Calls in progress are interrupted (they raise :class:`~bsonic.errors.ShutdownError`), and
         later calls are refused. Async hooks of this event loop that are still running may use
-        the client until they finish: the client closes after them. Safe to repeat.
+        the client until they finish: the client closes after them. Closing waits for the
+        connections to close for up to 5 seconds; whatever is left closes in the background.
+        Safe to repeat.
         """
         if self._closed or self._closing:
             return

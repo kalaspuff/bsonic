@@ -26,6 +26,11 @@ use crate::{oid, validate};
 /// empty batch, when the stream sets no `max_await_time`.
 const DEFAULT_MAX_AWAIT_TIME: Duration = Duration::from_secs(1);
 
+/// How long [`Client::shutdown`] waits for the backend to close its connections and stop its
+/// tasks. The client is closed either way: what the backend has not stopped by then stops on its
+/// own, or never (see [`DriverBackend`]'s shutdown), without holding up the caller.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Debug)]
 struct Inner {
     backend: Arc<dyn Backend>,
@@ -247,13 +252,14 @@ impl Client {
     }
 
     /// Closes the client: new calls fail with a shutdown error, calls in progress are
-    /// interrupted, and the connections are closed.
+    /// interrupted, and the connections are closed. Waits for the backend up to
+    /// [`SHUTDOWN_WAIT`]: the client is closed even when the backend has not stopped by then.
     pub async fn shutdown(&self) {
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
             // The driver's monitors and pools report their own shutdown as failures (a heartbeat
             // that got no answer): those are not events of the deployment.
             self.inner.events.set_enabled(&[]);
-            self.inner.backend.shutdown().await;
+            let _ = tokio::time::timeout(SHUTDOWN_WAIT, self.inner.backend.shutdown()).await;
         }
     }
 
@@ -823,5 +829,143 @@ mod tests {
         assert_eq!(inserted_positions(5, true, &[refused(2)]), [0, 1]);
         assert_eq!(inserted_positions(5, false, &[refused(2), refused(4)]), [0, 1, 3]);
         assert_eq!(inserted_positions(3, true, &[]), [0, 1, 2]);
+    }
+
+    /// A backend whose shutdown never ends, as the driver's sometimes does; it is asked nothing else.
+    #[derive(Debug)]
+    struct NeverStops;
+
+    #[async_trait::async_trait]
+    impl Backend for NeverStops {
+        fn name(&self) -> &'static str {
+            "never-stops"
+        }
+
+        async fn server_version(&self) -> Result<ServerVersion> {
+            unreachable!()
+        }
+
+        async fn start_session(&self, _: SessionOptions) -> Result<Box<dyn SessionPort>> {
+            unreachable!()
+        }
+
+        async fn command(&self, _: &str, _: RawDocumentBuf, _: Option<&mut dyn SessionPort>) -> Result<RawDocumentBuf> {
+            unreachable!()
+        }
+
+        async fn list_database_names(&self) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn drop_database(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn list_collection_names(&self, _: &str) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn insert_one(&self, _: &Namespace, _: RawDocumentBuf, _: Option<&mut dyn SessionPort>) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn insert_many(
+            &self,
+            _: &Namespace,
+            _: Vec<RawDocumentBuf>,
+            _: bool,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn find(&self, _: &Namespace, _: FindRequest, _: Option<&mut dyn SessionPort>) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn find_one(
+            &self,
+            _: &Namespace,
+            _: FindRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<Option<RawDocumentBuf>> {
+            unreachable!()
+        }
+
+        async fn update(
+            &self,
+            _: &Namespace,
+            _: UpdateRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<UpdateOutput> {
+            unreachable!()
+        }
+
+        async fn replace_one(
+            &self,
+            _: &Namespace,
+            _: ReplaceRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<UpdateOutput> {
+            unreachable!()
+        }
+
+        async fn delete(&self, _: &Namespace, _: DeleteRequest, _: Option<&mut dyn SessionPort>) -> Result<u64> {
+            unreachable!()
+        }
+
+        async fn count_documents(
+            &self,
+            _: &Namespace,
+            _: CountRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<u64> {
+            unreachable!()
+        }
+
+        async fn aggregate(
+            &self,
+            _: &Namespace,
+            _: AggregateRequest,
+            _: Option<&mut dyn SessionPort>,
+        ) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn create_indexes(&self, _: &Namespace, _: Vec<IndexSpec>) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn list_indexes(&self, _: &Namespace) -> Result<CursorPage> {
+            unreachable!()
+        }
+
+        async fn drop_index(&self, _: &Namespace, _: &str) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn drop_collection(&self, _: &Namespace) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn shutdown(&self) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_waits_for_a_backend_that_never_stops_only_so_long() {
+        let client = Client::with_backend(&ClientConfig::default(), Arc::new(NeverStops), Arc::new(EventBus::new(16)));
+        let started = tokio::time::Instant::now();
+        let closed = tokio::time::timeout(SHUTDOWN_WAIT * 2, client.shutdown()).await;
+        assert!(closed.is_ok(), "shutdown() waited for a backend that never stops");
+        assert_eq!(started.elapsed(), SHUTDOWN_WAIT);
+        assert!(client.is_closed());
+        let error = client.ping().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Shutdown);
+
+        // Closing again returns at once.
+        client.shutdown().await;
+        assert_eq!(started.elapsed(), SHUTDOWN_WAIT);
     }
 }
