@@ -1,7 +1,287 @@
 # Type stubs of the native module `bsonic._core` (crates/bsonic-py). Keep in sync with the
 # binding: scripts/check_consistency.py compares the names with the module.
+#
+# Documents cross the boundary as Python mappings and come back as dicts of plain values (see
+# bsonic.types for the BSON type mapping). Every operation of CoreClient returns an awaitable.
 
-from typing import Final
+from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from datetime import datetime
+from typing import Any, Final, Literal, Self, TypedDict, final, overload
 
 __version__: Final[str]
 CORE_VERSION: Final[str]
+
+class BsonicError(Exception):
+    retryable: bool
+    message: str | None
+    operation: str | None
+    code: int | None
+    code_name: str | None
+    labels: tuple[str, ...]
+    details: dict[str, Any] | None
+
+class ConfigurationError(BsonicError): ...
+class ValidationError(BsonicError): ...
+class InvalidDocumentError(ValidationError): ...
+class ServerError(BsonicError): ...
+class CommandError(ServerError): ...
+
+class WriteError(ServerError):
+    index: int | None
+
+class DuplicateKeyError(WriteError):
+    index_name: str | None
+    key_pattern: dict[str, Any] | None
+    key_value: dict[str, Any] | None
+
+class BulkWriteError(WriteError):
+    write_errors: tuple[WriteError, ...]
+    write_concern_error: WriteConcernError | None
+    inserted: tuple[int, ...]
+
+class WriteConcernError(ServerError): ...
+class NetworkError(BsonicError): ...
+class ServerSelectionError(NetworkError): ...
+class OperationTimeoutError(BsonicError): ...
+class AuthenticationError(BsonicError): ...
+class InvalidResponseError(BsonicError): ...
+class ShutdownError(BsonicError): ...
+
+type Document = dict[str, Any]
+type RawEvent = tuple[str, str, dict[str, str]]
+type Hint = str | Mapping[str, Any]
+
+@final
+class ObjectId:
+    def __init__(self, oid: str | bytes | ObjectId | None = None) -> None: ...
+    @staticmethod
+    def is_valid(oid: object) -> bool: ...
+    @staticmethod
+    def from_datetime(generation_time: datetime) -> ObjectId: ...
+    @property
+    def binary(self) -> bytes: ...
+    @property
+    def generation_time(self) -> datetime: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __ne__(self, other: object) -> bool: ...
+    def __lt__(self, other: ObjectId) -> bool: ...
+    def __le__(self, other: ObjectId) -> bool: ...
+    def __gt__(self, other: ObjectId) -> bool: ...
+    def __ge__(self, other: ObjectId) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __reduce__(self) -> tuple[type[ObjectId], tuple[str]]: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
+
+class OperationMetricsDict(TypedDict):
+    calls: int
+    errors: int
+    duration: float
+    latency_buckets: list[int]
+
+class MetricsDict(TypedDict):
+    operations: dict[str, OperationMetricsDict]
+    in_flight: int
+    latency_buckets_ms: list[float]
+
+class IndexDict(TypedDict):
+    keys: Mapping[str, Any]
+    name: str | None
+    unique: bool | None
+    sparse: bool | None
+    expire_after: float | None
+    partial_filter: Mapping[str, Any] | None
+    hidden: bool | None
+    collation: Mapping[str, Any] | None
+
+@final
+class CoreClient:
+    @staticmethod
+    def connect(config: Mapping[str, Any]) -> Awaitable[CoreClient]: ...
+    @property
+    def backend(self) -> str: ...
+    @property
+    def closed(self) -> bool: ...
+    def close(self) -> Awaitable[None]: ...
+    def ping(self) -> Awaitable[None]: ...
+    def command(self, database: str, command: Mapping[str, Any]) -> Awaitable[Document]: ...
+    def list_database_names(self) -> Awaitable[list[str]]: ...
+    def drop_database(self, database: str) -> Awaitable[None]: ...
+    def list_collection_names(self, database: str) -> Awaitable[list[str]]: ...
+    def insert_one(self, database: str, collection: str, document: Mapping[str, Any]) -> Awaitable[Any]: ...
+    def insert_many(
+        self, database: str, collection: str, documents: Iterable[Mapping[str, Any]], *, ordered: bool = True
+    ) -> Awaitable[list[Any]]: ...
+    @overload
+    def find(
+        self,
+        database: str,
+        collection: str,
+        filter: Mapping[str, Any],
+        *,
+        projection: Mapping[str, Any] | None = None,
+        sort: Mapping[str, Any] | None = None,
+        skip: int | None = None,
+        limit: int | None = None,
+        batch_size: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | None = None,
+        allow_disk_use: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[False] = False,
+    ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
+    @overload
+    def find(
+        self,
+        database: str,
+        collection: str,
+        filter: Mapping[str, Any],
+        *,
+        projection: Mapping[str, Any] | None = None,
+        sort: Mapping[str, Any] | None = None,
+        skip: int | None = None,
+        limit: int | None = None,
+        batch_size: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | None = None,
+        allow_disk_use: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[True],
+    ) -> Awaitable[tuple[RawBatch, CoreCursor[RawBatch] | None]]: ...
+    def find_one(
+        self,
+        database: str,
+        collection: str,
+        filter: Mapping[str, Any],
+        *,
+        projection: Mapping[str, Any] | None = None,
+        sort: Mapping[str, Any] | None = None,
+        skip: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> Awaitable[Document | None]: ...
+    def update(
+        self,
+        database: str,
+        collection: str,
+        filter: Mapping[str, Any],
+        update: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        *,
+        many: bool = False,
+        upsert: bool = False,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> Awaitable[tuple[int, int, Any]]: ...
+    def replace_one(
+        self,
+        database: str,
+        collection: str,
+        filter: Mapping[str, Any],
+        replacement: Mapping[str, Any],
+        *,
+        upsert: bool = False,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> Awaitable[tuple[int, int, Any]]: ...
+    def delete(
+        self,
+        database: str,
+        collection: str,
+        filter: Mapping[str, Any],
+        *,
+        many: bool = False,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> Awaitable[int]: ...
+    def count_documents(
+        self,
+        database: str,
+        collection: str,
+        filter: Mapping[str, Any],
+        *,
+        skip: int | None = None,
+        limit: int | None = None,
+        max_time: float | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> Awaitable[int]: ...
+    @overload
+    def aggregate(
+        self,
+        database: str,
+        collection: str,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        batch_size: int | None = None,
+        max_time: float | None = None,
+        allow_disk_use: bool | None = None,
+        let_vars: Mapping[str, Any] | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[False] = False,
+    ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
+    @overload
+    def aggregate(
+        self,
+        database: str,
+        collection: str,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        batch_size: int | None = None,
+        max_time: float | None = None,
+        allow_disk_use: bool | None = None,
+        let_vars: Mapping[str, Any] | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[True],
+    ) -> Awaitable[tuple[RawBatch, CoreCursor[RawBatch] | None]]: ...
+    def create_indexes(self, database: str, collection: str, indexes: Sequence[IndexDict]) -> Awaitable[list[str]]: ...
+    def list_indexes(
+        self, database: str, collection: str
+    ) -> Awaitable[tuple[list[Document], CoreCursor[list[Document]] | None]]: ...
+    def drop_index(self, database: str, collection: str, name: str) -> Awaitable[None]: ...
+    def drop_collection(self, database: str, collection: str) -> Awaitable[None]: ...
+    def metrics(self) -> MetricsDict: ...
+    def reset_metrics(self) -> None: ...
+    def enable_events(self, kinds: Sequence[str]) -> None: ...
+    def drain_events(self, max: int) -> list[RawEvent]: ...
+    def wait_events(self, timeout: float) -> Awaitable[bool]: ...
+    def take_dropped_events(self) -> int: ...
+
+@final
+class CoreCursor[T]:
+    @property
+    def exhausted(self) -> bool: ...
+    def next_batch(self) -> Awaitable[T]: ...
+    def close(self) -> None: ...
+
+@final
+class RawBatch:
+    """The documents of one batch of a cursor, as the server sent them (BSON, not decoded)."""
+
+    @property
+    def nbytes(self) -> int: ...
+    def __len__(self) -> int: ...
+    def __bytes__(self) -> bytes: ...
+    def documents(self) -> list[bytes]: ...
+    def decode(self) -> list[Document]: ...
+
+def event_kinds() -> list[tuple[str, str, str]]: ...
+def operation_names() -> list[str]: ...
+def validate_config(config: Mapping[str, Any]) -> None: ...
+def redact_uri(uri: str) -> str: ...
+def encode(document: Mapping[str, Any]) -> bytes: ...
+def decode(data: bytes) -> Document: ...
+def _reset_after_fork() -> None: ...
+def _shutdown() -> None: ...

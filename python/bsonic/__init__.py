@@ -1,11 +1,118 @@
 """bsonic: a typed, async MongoDB ORM for Python, powered by a Rust core.
 
-bsonic is at its beginning: this release holds the package, its native module and the tooling
-around them. See the README for what exists so far.
+Quick start::
+
+    import bsonic
+
+
+    async def main() -> None:
+        async with bsonic.Client("mongodb://localhost:27017") as client:
+            users = client["app"]["users"]
+            await users.create_index("email", unique=True)
+            await users.insert_one({"email": "ada@example.com", "name": "Ada"})
+            async for user in users.find({"name": {"$eq": "Ada"}}, sort={"email": 1}):
+                print(user["_id"], user["email"])
+
+This release has the client, databases, collections and cursors; the model layer comes next.
+See the README and ``docs/`` for what exists so far.
 """
 
 from __future__ import annotations
 
+# Public submodules: `from x import m as m` makes type checkers see `bsonic.errors` and the
+# others after `import bsonic`; `from bsonic.errors import ...` alone does not.
+from bsonic import client as client
+from bsonic import collection as collection
+from bsonic import cursor as cursor
+from bsonic import database as database
+from bsonic import errors as errors
+from bsonic import events as events
+from bsonic import results as results
+from bsonic import types as types
 from bsonic._core import __version__ as __version__
+from bsonic.client import Client, Compressor, ReadConcern, ReadPreference, WriteConcern
+from bsonic.collection import Collection, Document, Filter, Index, IndexKeys, Projection, Sort
+from bsonic.cursor import Cursor, RawBatch, RawBatchCursor
+from bsonic.database import Database
+from bsonic.errors import (
+    AuthenticationError,
+    BsonicError,
+    BulkWriteError,
+    CommandError,
+    ConfigurationError,
+    DuplicateKeyError,
+    InvalidDocumentError,
+    InvalidResponseError,
+    NetworkError,
+    OperationTimeoutError,
+    ServerError,
+    ServerSelectionError,
+    ShutdownError,
+    ValidationError,
+    WriteConcernError,
+    WriteError,
+)
+from bsonic.events import Event, EventHook, EventKind, LoggingConfig
+from bsonic.results import (
+    DeleteResult,
+    InsertManyResult,
+    InsertOneResult,
+    MetricsSnapshot,
+    OperationMetrics,
+    UpdateResult,
+)
+from bsonic.types import Binary, Code, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
 
-__all__ = ["__version__"]
+__all__ = [
+    "AuthenticationError",
+    "Binary",
+    "BsonicError",
+    "BulkWriteError",
+    "Client",
+    "Code",
+    "Collection",
+    "CommandError",
+    "Compressor",
+    "ConfigurationError",
+    "Cursor",
+    "Database",
+    "DeleteResult",
+    "Document",
+    "DuplicateKeyError",
+    "Event",
+    "EventHook",
+    "EventKind",
+    "Filter",
+    "Index",
+    "IndexKeys",
+    "InsertManyResult",
+    "InsertOneResult",
+    "Int64",
+    "InvalidDocumentError",
+    "InvalidResponseError",
+    "LoggingConfig",
+    "MaxKey",
+    "MetricsSnapshot",
+    "MinKey",
+    "NetworkError",
+    "ObjectId",
+    "OperationMetrics",
+    "OperationTimeoutError",
+    "Projection",
+    "RawBatch",
+    "RawBatchCursor",
+    "ReadConcern",
+    "ReadPreference",
+    "Regex",
+    "ServerError",
+    "ServerSelectionError",
+    "ShutdownError",
+    "Sort",
+    "Timestamp",
+    "UpdateResult",
+    "ValidationError",
+    "WriteConcern",
+    "WriteConcernError",
+    "WriteError",
+    "__version__",
+]

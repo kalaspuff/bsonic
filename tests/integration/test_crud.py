@@ -1,0 +1,202 @@
+"""Reads and writes of documents against a real deployment."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+import bsonic
+from bsonic import ObjectId
+
+
+async def test_insert_one_generates_an_id_without_changing_the_document(collection: bsonic.Collection) -> None:
+    document = {"name": "Ada"}
+    result = await collection.insert_one(document)
+    assert isinstance(result.inserted_id, ObjectId)
+    assert document == {"name": "Ada"}
+    assert await collection.find_one({"_id": result.inserted_id}) == {"_id": result.inserted_id, "name": "Ada"}
+
+
+async def test_insert_one_keeps_a_given_id(collection: bsonic.Collection) -> None:
+    result = await collection.insert_one({"_id": "ada", "name": "Ada"})
+    assert result.inserted_id == "ada"
+    stored = await collection.find_one({"_id": "ada"})
+    assert stored == {"_id": "ada", "name": "Ada"}
+    assert list(stored or {}) == ["_id", "name"]
+
+
+async def test_insert_many_returns_the_ids_in_order(collection: bsonic.Collection) -> None:
+    documents: list[dict[str, Any]] = [{"n": n} for n in range(5)]
+    documents[2]["_id"] = "given"
+    result = await collection.insert_many(documents)
+    assert len(result.inserted_ids) == 5
+    assert result.inserted_ids[2] == "given"
+    assert all(isinstance(inserted, ObjectId) for index, inserted in enumerate(result.inserted_ids) if index != 2)
+    assert "_id" not in documents[0]
+    stored = await collection.find({}, sort={"n": 1}).to_list()
+    assert [document["_id"] for document in stored] == list(result.inserted_ids)
+
+
+async def test_insert_many_takes_any_iterable_but_not_one_document(collection: bsonic.Collection) -> None:
+    result = await collection.insert_many({"n": n} for n in range(3))
+    assert len(result.inserted_ids) == 3
+    with pytest.raises(TypeError, match="use insert_one"):
+        await collection.insert_many({"n": 1})  # type: ignore[arg-type]
+    with pytest.raises(bsonic.ValidationError, match="at least one document"):
+        await collection.insert_many([])
+
+
+async def test_find_one_returns_none_when_nothing_matches(collection: bsonic.Collection) -> None:
+    assert await collection.find_one({"missing": True}) is None
+    assert await collection.find_one() is None
+
+
+async def test_find_one_with_sort_skip_and_projection(collection: bsonic.Collection) -> None:
+    await collection.insert_many([{"n": n, "name": f"user {n}", "secret": n} for n in range(10)])
+    found = await collection.find_one({"n": {"$gte": 3}}, sort=[("n", -1)], skip=2, projection={"_id": 0, "n": 1})
+    assert found == {"n": 7}
+    named = await collection.find_one({"n": 1}, projection=["name"])
+    assert named is not None
+    assert set(named) == {"_id", "name"}
+
+
+async def test_update_one_and_update_many(collection: bsonic.Collection) -> None:
+    await collection.insert_many([{"n": n, "group": n % 2} for n in range(6)])
+    one = await collection.update_one({"group": 0}, {"$set": {"seen": True}})
+    assert (one.matched_count, one.modified_count, one.upserted_id) == (1, 1, None)
+    many = await collection.update_many({"group": 1}, {"$inc": {"n": 100}})
+    assert (many.matched_count, many.modified_count) == (3, 3)
+    unchanged = await collection.update_many({"group": 1}, {"$set": {"group": 1}})
+    assert (unchanged.matched_count, unchanged.modified_count) == (3, 0)
+    assert await collection.count_documents({"n": {"$gte": 100}}) == 3
+    assert await collection.count_documents({"seen": True}) == 1
+
+
+async def test_upserts_return_the_new_id(collection: bsonic.Collection) -> None:
+    result = await collection.update_one({"email": "ada@example.com"}, {"$set": {"name": "Ada"}}, upsert=True)
+    assert (result.matched_count, result.modified_count) == (0, 0)
+    assert isinstance(result.upserted_id, ObjectId)
+    stored = await collection.find_one({"_id": result.upserted_id})
+    assert stored == {"_id": result.upserted_id, "email": "ada@example.com", "name": "Ada"}
+    replaced = await collection.replace_one({"_id": "grace"}, {"name": "Grace"}, upsert=True)
+    assert replaced.upserted_id == "grace"
+
+
+async def test_pipeline_updates_and_array_filters(collection: bsonic.Collection) -> None:
+    await collection.insert_one({"_id": 1, "first": "Ada", "last": "Lovelace", "scores": [50, 90, 70]})
+    await collection.update_one({"_id": 1}, [{"$set": {"full": {"$concat": ["$first", " ", "$last"]}}}])
+    await collection.update_one({"_id": 1}, {"$set": {"scores.$[low]": 0}}, array_filters=[{"low": {"$lt": 60}}])
+    assert await collection.find_one({"_id": 1}, projection={"full": 1, "scores": 1}) == {
+        "_id": 1,
+        "full": "Ada Lovelace",
+        "scores": [0, 90, 70],
+    }
+
+
+async def test_updates_must_be_operators_and_replacements_must_not(collection: bsonic.Collection) -> None:
+    await collection.insert_one({"_id": 1, "role": "user"})
+    with pytest.raises(bsonic.ValidationError, match="only update operators"):
+        await collection.update_one({"_id": 1}, {"role": "admin"})
+    with pytest.raises(bsonic.ValidationError, match="update operators"):
+        await collection.update_many({"_id": 1}, {"$set": {"a": 1}, "role": "admin"})
+    with pytest.raises(bsonic.ValidationError, match="replace"):
+        await collection.replace_one({"_id": 1}, {"$set": {"role": "admin"}})
+    with pytest.raises(bsonic.ValidationError, match="at least one"):
+        await collection.update_one({"_id": 1}, {})
+    assert await collection.find_one({"_id": 1}) == {"_id": 1, "role": "user"}
+
+
+async def test_replace_one_keeps_the_id(collection: bsonic.Collection) -> None:
+    inserted = await collection.insert_one({"name": "Ada", "old": True})
+    result = await collection.replace_one({"name": "Ada"}, {"name": "Ada", "new": True})
+    assert (result.matched_count, result.modified_count) == (1, 1)
+    assert await collection.find_one({}) == {"_id": inserted.inserted_id, "name": "Ada", "new": True}
+
+
+async def test_delete_one_and_delete_many(collection: bsonic.Collection) -> None:
+    await collection.insert_many([{"n": n} for n in range(5)])
+    assert (await collection.delete_one({"n": {"$gte": 3}})).deleted_count == 1
+    assert (await collection.delete_many({"n": {"$lt": 2}})).deleted_count == 2
+    assert (await collection.delete_many({"n": 99})).deleted_count == 0
+    assert await collection.count_documents() == 2
+    assert (await collection.delete_many({})).deleted_count == 2
+
+
+async def test_count_documents_with_skip_and_limit(collection: bsonic.Collection) -> None:
+    await collection.insert_many([{"n": n} for n in range(10)])
+    assert await collection.count_documents() == 10
+    assert await collection.count_documents({"n": {"$gte": 5}}) == 5
+    assert await collection.count_documents({}, skip=3, limit=4) == 4
+    assert await collection.count_documents({}, skip=8) == 2
+    assert await collection.count_documents({}, limit=0) == 10
+
+
+async def test_aggregate(collection: bsonic.Collection) -> None:
+    await collection.insert_many([{"country": country, "n": n} for n, country in enumerate("ABABA")])
+    pipeline = [{"$group": {"_id": "$country", "users": {"$sum": 1}}}, {"$sort": {"_id": 1}}]
+    assert await collection.aggregate(pipeline).to_list() == [{"_id": "A", "users": 3}, {"_id": "B", "users": 2}]
+    limited = collection.aggregate(
+        [{"$match": {"$expr": {"$gte": ["$n", "$$minimum"]}}}, {"$project": {"_id": 0, "n": 1}}, {"$sort": {"n": 1}}],
+        let={"minimum": 3},
+    )
+    assert await limited.to_list() == [{"n": 3}, {"n": 4}]
+
+
+async def test_pipelines_must_be_stages(collection: bsonic.Collection) -> None:
+    with pytest.raises(bsonic.ValidationError, match="stage"):
+        await collection.aggregate([{"country": "A"}]).to_list()
+    with pytest.raises(bsonic.ValidationError, match="stage"):
+        await collection.aggregate([{"$match": {}, "$sort": {"a": 1}}]).to_list()
+
+
+async def test_untrusted_values_wrapped_in_eq_match_literally(collection: bsonic.Collection) -> None:
+    await collection.insert_many([{"name": "Ada", "password": "x"}, {"name": {"$ne": None}}])
+    untrusted: Any = {"$ne": None}  # say, from a JSON request body
+    matches = await collection.find({"name": {"$eq": untrusted}}, projection={"_id": 0}).to_list()
+    assert matches == [{"name": {"$ne": None}}]
+    literal = await collection.aggregate(
+        [{"$match": {"name": "Ada"}}, {"$project": {"_id": 0, "value": {"$literal": "$password"}}}]
+    ).to_list()
+    assert literal == [{"value": "$password"}]
+
+
+async def test_hints_collations_and_comments(collection: bsonic.Collection) -> None:
+    await collection.create_index("name")
+    await collection.insert_many([{"name": "ada"}, {"name": "Ada"}, {"name": "grace"}])
+    collation = {"locale": "en", "strength": 2}
+    assert await collection.count_documents({"name": "ADA"}, collation=collation) == 2
+    found = await collection.find({"name": {"$gte": ""}}, hint="name_1", comment="tests", sort={"name": 1}).to_list()
+    assert [document["name"] for document in found] == ["Ada", "ada", "grace"]
+    assert await collection.find_one({"name": "ada"}, hint=[("name", 1)]) is not None
+    with pytest.raises(bsonic.CommandError) as caught:
+        await collection.find({}, hint="missing_1").to_list()
+    assert caught.value.code is not None
+
+
+async def test_commands_and_database_listings(client: bsonic.Client, database: bsonic.Database) -> None:
+    await database["first"].insert_one({})
+    await database["second"].insert_one({})
+    assert sorted(await database.list_collection_names()) == ["first", "second"]
+    assert database.name in await client.list_database_names()
+    reply = await database.command({"count": "first"})
+    assert (reply["n"], reply["ok"]) == (1, 1.0)
+    build = await client["admin"].command({"buildInfo": 1})
+    assert build["version"].count(".") == 2
+    with pytest.raises(bsonic.CommandError) as caught:
+        await database.command({"noSuchCommand": 1})
+    assert caught.value.code == 59
+    assert caught.value.code_name == "CommandNotFound"
+    with pytest.raises(bsonic.ValidationError, match="empty"):
+        await database.command({})
+    await database["first"].drop()
+    assert await database.list_collection_names() == ["second"]
+    await client.drop_database(database.name)
+    assert database.name not in await client.list_database_names()
+
+
+async def test_datetimes_round_trip_through_the_server(collection: bsonic.Collection) -> None:
+    moment = datetime(2026, 12, 3, 10, 30, 0, 123_000, tzinfo=UTC)
+    await collection.insert_one({"_id": 1, "at": moment})
+    assert await collection.find_one({"at": {"$gte": moment}}) == {"_id": 1, "at": moment}

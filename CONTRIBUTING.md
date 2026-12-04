@@ -11,8 +11,8 @@ Thank you for helping! In short:
    (`feat: ...`, `fix: ...`, `docs: ...`).
 
 The tests need no Docker and no server of your own: the first run downloads a pinned MongoDB
-into `~/.cache/bsonic/mongodb`, and `scripts/mongodb.py` starts the servers the tests use. `make
-test-topologies` runs the driver tests on a replica set and a sharded cluster too, and `python
-scripts/mongodb.py serve --topology replset` starts a deployment to try things on.
+into `~/.cache/bsonic/mongodb` and the tests start a standalone server on a free port. `make
+test-topologies` runs the integration tests on a replica set and a sharded cluster too, and
+`python scripts/mongodb.py serve --topology replset` starts a deployment to try things on.
 
 Bug reports are most useful with a failing test or a small script that reproduces the problem.

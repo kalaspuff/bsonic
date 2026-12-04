@@ -70,8 +70,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           enable-cache: true
+      - name: Cache MongoDB (the integration tests download it)
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/bsonic/mongodb
+          key: mongodb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/mongodb.py') }}
       - run: uv sync
-      - name: Tests
+      - name: Tests (integration tests on a standalone mongod)
         run: uv run pytest -n auto --dist worksteal --durations=15 --cov=bsonic --cov-report=term --cov-report=xml
       - name: The tests under uvloop
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.15'
@@ -99,6 +104,12 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           python-version: ${{ matrix.python }}
+      - name: Cache MongoDB (macOS; Windows skips the integration tests)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/bsonic/mongodb
+          key: mongodb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/mongodb.py') }}
       - run: uv sync
       - name: Tests
         run: uv run pytest -n auto --dist worksteal --durations=15
@@ -114,13 +125,24 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: "3.14"
+          enable-cache: true
       - name: Cache MongoDB
         uses: actions/cache@v6
         with:
           path: ~/.cache/bsonic/mongodb
           key: mongodb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/mongodb.py') }}
+      - run: uv sync
+      - name: Python integration tests
+        run: uv run python scripts/mongodb.py run --topology ${{ matrix.topology }} -- uv run pytest tests/integration -n 4 --dist worksteal --durations=10
+      - name: Python integration tests under uvloop
+        run: uv run python scripts/mongodb.py run --topology ${{ matrix.topology }} -- uv run pytest tests/integration -n 4 --dist worksteal
+        env:
+          BSONIC_TEST_EVENT_LOOP: uvloop
       - name: Rust driver tests
-        run: python3 scripts/mongodb.py run --topology ${{ matrix.topology }} -- cargo test -p bsonic-core --test driver
+        run: uv run python scripts/mongodb.py run --topology ${{ matrix.topology }} -- cargo test -p bsonic-core --test driver
 
   package:
     name: Packaging (sdist + cross-built wheel)

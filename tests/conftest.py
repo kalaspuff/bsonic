@@ -1,17 +1,28 @@
-"""Shared fixtures.
+"""Shared fixtures and the MongoDB deployment of the integration tests.
 
 ``BSONIC_TEST_EVENT_LOOP=uvloop`` runs every async test on uvloop's event loop instead of
 asyncio's.
+
+The integration and end-to-end tests run against ``BSONIC_TEST_URI`` when it is set
+(``python scripts/mongodb.py run --topology replset -- uv run pytest`` sets it, and
+``BSONIC_TEST_TOPOLOGY``). Otherwise a test run that includes them starts a standalone mongod
+with ``scripts/mongodb.py`` (downloaded once into ``~/.cache/bsonic/mongodb``), shared by the
+xdist workers, and stops it at the end.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 EVENT_LOOPS = ("asyncio", "uvloop")
+ROOT = Path(__file__).resolve().parents[1]
+#: Suites that need a MongoDB deployment.
+SERVER_SUITES = (ROOT / "tests" / "integration", ROOT / "tests" / "e2e")
 
 
 class UvloopLoops:
@@ -21,6 +32,37 @@ class UvloopLoops:
         import uvloop
 
         return {"uvloop": uvloop.new_event_loop}
+
+
+def _selects_server_suites(config: pytest.Config) -> bool:
+    """Whether the paths the run collects include integration or end-to-end tests."""
+    for argument in config.args:
+        path = (config.invocation_params.dir / argument.split("::", 1)[0]).resolve()
+        if any(path == suite or suite in path.parents or path in suite.parents for suite in SERVER_SUITES):
+            return True
+    return False
+
+
+def _start_mongodb(config: pytest.Config) -> None:
+    """Starts a standalone mongod for the whole run (in the main process, before xdist's workers)."""
+    import mongodb  # scripts/mongodb.py, on the pytest pythonpath
+
+    if not mongodb.supported():
+        os.environ["BSONIC_TEST_MONGODB_SKIP"] = (
+            f"no MongoDB download for {'/'.join(part for part in mongodb.target() if part)}: "
+            "set BSONIC_TEST_URI to run the integration tests"
+        )
+        return
+    stack = contextlib.ExitStack()
+    try:
+        running = stack.enter_context(mongodb.deployment("standalone"))
+    except Exception as error:
+        stack.close()
+        os.environ["BSONIC_TEST_MONGODB_ERROR"] = f"could not start mongod: {error}"
+        return
+    config.add_cleanup(stack.close)
+    os.environ["BSONIC_TEST_URI"] = running.uri
+    os.environ["BSONIC_TEST_TOPOLOGY"] = "standalone"
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -33,3 +75,6 @@ def pytest_configure(config: pytest.Config) -> None:
         except ImportError as error:
             raise pytest.UsageError("BSONIC_TEST_EVENT_LOOP=uvloop needs uvloop installed (not on Windows)") from error
         config.pluginmanager.register(UvloopLoops(), "bsonic-uvloop")
+    is_worker = hasattr(config, "workerinput")
+    if not is_worker and "BSONIC_TEST_URI" not in os.environ and _selects_server_suites(config):
+        _start_mongodb(config)

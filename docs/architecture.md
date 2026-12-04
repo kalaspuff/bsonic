@@ -11,11 +11,22 @@ recorded in [docs/adr](adr/README.md).
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Python API  python/bsonic                                                    │
-│  __init__.py   the public names                                              │
-│  __main__.py   the `bsonic` command (`bsonic version`)                       │
+│  client.py     Client: settings, lazy connection, event pump, metrics        │
+│  database.py   Database: collections, commands                               │
+│  collection.py Collection: reads, writes, indexes; Index                     │
+│  cursor.py     Cursor, RawBatchCursor: batches read on demand                │
+│  results.py    InsertOneResult, UpdateResult, ..., MetricsSnapshot           │
+│  events.py     EventKind, Event, LoggingConfig, EventDispatcher              │
+│  errors.py     the exception tree (native classes, pickling)                 │
+│  types.py      Int64, Binary, Timestamp, Regex, Code, MinKey, MaxKey         │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Binding  crates/bsonic-py → bsonic._core (abi3, CPython ≥ 3.12)              │
-│  lib.rs        the module                                                    │
+│  client.rs     CoreClient, CoreCursor: arguments in, results out             │
+│  codec.rs      Python ⇄ BSON, straight from and into raw bytes               │
+│  raw.rs        RawBatch: a batch of a cursor as the server sent it           │
+│  types.rs      ObjectId                                                      │
+│  errors.rs     the exception classes and their attributes                    │
+│  runtime.rs    the Tokio runtime and the asyncio bridge                      │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Core  crates/bsonic-core (no Python)                                         │
 │  client.rs     Client, Session: validation, timeouts, metrics, slow ops      │
@@ -30,8 +41,8 @@ recorded in [docs/adr](adr/README.md).
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-The core can be used and tested from Rust alone: `crates/bsonic-core/tests/driver.rs` runs it
-against a real deployment. The binding contains conversions and the asyncio bridge only: no
+The core can be used and tested from Rust alone (`crates/bsonic-core/tests/driver.rs` runs
+against a real deployment). The binding contains conversions and the asyncio bridge only: no
 logic.
 
 ### The core and its backend port
@@ -57,42 +68,123 @@ are plain Rust types and raw BSON (`RawDocumentBuf`):
 transactions, and its error types, which `backend/driver/errors.rs` classifies and which never
 leave that module. An in-memory backend for tests implements the same port.
 
+## Pipelines
+
+### A write (`collection.insert_one(document)`)
+
+1. Python: `Collection.insert_one` gets the native client (connecting on first use) and calls
+   `CoreClient.insert_one(database, collection, document)`.
+2. Binding, on the calling thread: `codec::encode` writes the mapping straight into a BSON
+   buffer, an `_id` first when the document has none (a new ObjectId; the caller's dict is not
+   changed). Values BSON cannot store raise `InvalidDocumentError` naming their path
+   (`document.tags[1]`) before anything is sent.
+3. The future runs on the Tokio runtime: the core checks the client is open, starts the
+   operation's metrics, and calls the backend under the client's `timeout`.
+4. The driver selects a server, checks out a connection, sends the command (retrying once
+   after a network error or failover where MongoDB makes that safe).
+5. The outcome becomes a `Deferred` (a closure that builds the Python result or exception),
+   queued on the event loop's port; the loop's thread builds the `InsertOneResult`'s id, or
+   the exception with its attributes (`.code`, `.index_name`, ...).
+6. Python delivers the events the call caused (`operation.slow`) before it returns.
+
+### A query (`collection.find(filter, ...)`)
+
+1. `find()` checks its arguments and returns a `Cursor` at once; nothing is sent until the first
+   document is read.
+2. The first read runs `CoreClient.find`: the driver's raw batch cursor returns the server's
+   first reply, whose `firstBatch` is handed over as one raw BSON array.
+3. The binding decodes the batch on the loop's thread, in steps of about 5 ms (`BatchDecoder`):
+   key strings are created once per batch and shared by its documents. The loop runs other
+   tasks between the steps. `find_raw_batches()` skips the decoding: each batch reaches Python
+   as a `RawBatch`, the server's reply as it came.
+4. Each further batch is a `get_more` (`CoreCursor.next_batch`). An exhausted cursor is closed
+   on the server already; a cursor closed early (`close()`, `async with`, garbage collection)
+   is killed on the server in the background.
+
+### Conversion
+
+The binding converts between Python and BSON through `codec.rs`'s interface only: `encode`,
+`decode_document`, `decode_value`, and batches with `BatchDecoder` (in steps) or `decode_batch`
+(at once). The client and the bridge do not know how documents become Python objects, so that
+can change behind it: the model layer will decode raw batches straight into model instances
+through a plan per class. `RawBatch` (`raw.rs`) keeps a batch as the server sent it, for Python
+code that wants the bytes.
+
+### Events
+
+The core records events in a bounded buffer (`EventBus`), only of the kinds some hook or logger
+wants (one atomic load for the others). The driver's connection pool and server monitoring
+events become `pool.*` and `server.*` events; command monitoring is never enabled, since
+commands carry documents. Python drains the buffer after every call and, inside `async with`,
+from a task woken by `wait_events`. Rust threads never call into Python.
+
 ## Invariants
+
+These are relied upon across layers; tests cover each of them.
 
 1. **Values never become operators.** The core refuses an update whose top-level keys are not
    all update operators, a pipeline stage that is not one `$stage` key, and a replacement with
    `$` keys, so that data is never read as an update and an update never replaces a document.
-2. **Fail fast before I/O.** Requests and settings are checked locally, with messages that say
-   what to change.
-3. **No hidden I/O on import or construction.** Importing bsonic does nothing but load the
-   native module; a client creates its connection pool without waiting for a server.
-4. **Everything is bounded.** The event buffer, the connection pool (100 connections per server
-   by default) and each operation (`timeout`, `server_selection_timeout`) have limits; overflow
-   is reported, never silent.
-5. **Writes are acknowledged.** `w=0` is refused: every write's outcome is reported. A write
-   that ran out of the client's `timeout` may have been applied, and its error says so.
-6. **Errors are actionable and keep the server's code.** Errors carry the code, its name, the
-   labels and whether a retry may succeed; messages name the operation and the index of a
-   duplicate key, never document values.
-7. **Fork safety.** ObjectIds get new randomness in a forked child.
-8. **Secrets and payloads are never logged.** Events carry operation names, namespaces,
-   addresses, codes and durations; configuration errors hide passwords.
-9. **One version.** The workspace version in `Cargo.toml` is the version of both crates and of
-   the Python package (`scripts/check_consistency.py`).
+   Filters, updates and pipelines are MongoDB's syntax, sent as given: values from user input
+   go in `{"$eq": value}` (filters) or `{"$literal": value}` (expressions), as the guides and
+   examples show. The model layer will build these itself.
+2. **Fail fast before I/O.** Arguments (types, ranges, names of databases and collections),
+   documents (BSON types, NUL characters, nesting, 64-bit integers) and settings are checked
+   locally, with messages that say what to change.
+3. **No hidden I/O on import or construction.** Importing does nothing but load the native
+   module; a `Client` checks its settings and creates its connection pool on first use.
+4. **Everything is bounded.** The event buffer (`event_buffer`), the connection pool
+   (`max_pool_size`), each operation (`timeout`, `server_selection_timeout`), nesting (100
+   levels) and the key cache of a batch (4096 keys) have limits; overflow is reported
+   (`events.dropped`), never silent.
+5. **Writes are acknowledged.** `w=0` is refused: every write's outcome is reported.
+   `OperationTimeoutError` says that a write may have been applied.
+6. **Errors are actionable and keep the server's code.** Errors carry `.code`, `.code_name`,
+   `.labels` and `.retryable`; messages name the operation and the index of a duplicate key,
+   never document values (`.key_value` carries the key).
+7. **Documents read back as stored.** Every BSON type maps to one Python type and back
+   ([ADR 0005](adr/0005-bson-type-mapping.md)); key order is kept; datetimes are aware and in
+   UTC.
+8. **Events are cheap when unused.** A disabled kind costs one atomic load in Rust; Python
+   builds an event only when logging or a hook wants it (`EventDispatcher.wants`).
+9. **Fork safety.** One Tokio runtime per process; a forked child gets a fresh runtime and new
+   ObjectId randomness, and clients and cursors created before the fork refuse to work in the
+   child.
+10. **Clean interpreter exit.** An `atexit` hook stops the runtime before finalization; later
+    awaitables raise `ShutdownError` (`tests/integration/test_lifecycle.py`).
+11. **Secrets and payloads are never logged.** Events carry operation names, namespaces,
+    addresses, codes and durations; `repr(client)` and configuration errors hide passwords.
+12. **One version.** The workspace version in `Cargo.toml` is the version of both crates and of
+    the Python package (`scripts/check_consistency.py`).
+
+## Concurrency model
+
+* One Tokio runtime per process (`runtime.rs`), created on first use, with
+  `BSONIC_WORKER_THREADS` worker threads (default: the number of CPUs, from 2 to 4). Clients share
+  it; each client has the driver's connection pool (100 connections per server by default).
+* Runtime threads never attach to Python. Results are built on the event loop's thread
+  ([ADR 0004](adr/0004-asyncio-bridge.md)), for about 5 ms at a time.
+* A client is used from any number of tasks and event loops (one per thread, say): asyncio
+  primitives of the Python layer are per loop (`LoopLocal`).
+* Cancelling an awaitable aborts its Tokio task; a cursor read by several tasks fetches one
+  batch at a time and hands each document to one task.
 
 ## Extension points
 
-* **Backends:** implement `bsonic_core::backend::Backend` (with `CursorPort` and `SessionPort`)
-  and create a client with `Client::with_backend`.
-* **Events:** add a kind to `event_kinds!` in `crates/bsonic-core/src/events.rs`.
-* **Operations:** add a `Backend` method, a `Client` method (with its `Operation` for metrics in
-  `metrics.rs`), and tests in `crates/bsonic-core/tests/driver.rs`.
+* **Backends:** implement `bsonic_core::backend::Backend` (and `CursorPort` for cursors) and
+  create a client with `Client::with_backend`. The in-memory backend comes this way.
+* **Events:** add a kind to `event_kinds!` in `crates/bsonic-core/src/events.rs` and to
+  `EventKind` in `python/bsonic/events.py`, then run `scripts/generate_reference.py`.
+* **Operations:** add a `Backend` method, a `Client` method (with its `Operation` for metrics),
+  the binding method, the stub, the Python wrapper, tests and docs (AGENTS.md has the
+  checklist).
 
 ## Where things live
 
 | Concern | Place |
 | --- | --- |
-| Settings and their validation | `crates/bsonic-core/src/config.rs` |
+| Settings and their validation | `crates/bsonic-core/src/config.rs`, `python/bsonic/client.py` |
 | Error classification | `crates/bsonic-core/src/backend/driver/errors.rs` |
-| Request validation | `crates/bsonic-core/src/validate.rs` |
-| Test deployments | `scripts/mongodb.py` ([ADR 0003](adr/0003-real-mongod-without-docker.md)) |
+| Request validation | `crates/bsonic-core/src/validate.rs`, `python/bsonic/collection.py` (arguments) |
+| BSON ⇄ Python | `crates/bsonic-py/src/codec.rs`, `python/bsonic/types.py` |
+| The test deployments | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |

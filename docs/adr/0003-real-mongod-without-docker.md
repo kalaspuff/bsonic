@@ -20,16 +20,18 @@ archives of `mongod` and `mongos` for Linux and macOS that start in a fraction o
   server replica set, two shards and a `mongos`) on free ports with small caches, and stops
   them and deletes their data afterwards. `run --topology T -- command` runs a command with
   `BSONIC_TEST_URI` and `BSONIC_TEST_TOPOLOGY` set.
-* Tests that need a server use the deployment `BSONIC_TEST_URI` names, and skip without one.
-  `make test-rust` runs the Rust driver tests on a standalone server, and CI runs them once per
-  topology.
+* Tests that need a server use the deployment `BSONIC_TEST_URI` names. pytest starts a
+  standalone server once per run (shared by the xdist workers) when no `BSONIC_TEST_URI` is
+  given and the run includes the integration tests; `make test-rust` runs the Rust driver tests
+  on one. CI runs the integration tests and the Rust driver tests once per topology.
 * Tests that need the server to fail use its `failCommand` fail point, limited to the test
-  client's `appName`, and take turns, since a fail point is a setting of the whole server.
+  client's `appName`, and take turns (across processes, for pytest's workers), since a fail
+  point is a setting of the whole server.
 
 ## Consequences
 
-* `make check` runs everything, the driver tests included, on a machine with only Rust and uv;
-  the first run downloads about 150 MB (about 500 MB unpacked in the cache).
+* `make check` runs everything, the integration tests included, on a machine with only Rust and
+  uv; the first run downloads about 150 MB (about 500 MB unpacked in the cache).
 * Windows has no harness: tests that need a server skip there unless `BSONIC_TEST_URI` names a
   deployment.
 * Signalled `mongod` and `mongos` processes would wait 15 s each for clients to go away; the

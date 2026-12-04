@@ -1,0 +1,793 @@
+"""The :class:`Collection`: reads and writes of the documents of one collection."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, override
+
+from bsonic._utils import count, seconds
+from bsonic.cursor import Cursor, RawBatchCursor
+from bsonic.results import DeleteResult, InsertManyResult, InsertOneResult, UpdateResult
+
+if TYPE_CHECKING:
+    from datetime import timedelta
+
+    from bsonic._core import CoreCursor, IndexDict, RawBatch
+    from bsonic.client import Client
+    from bsonic.database import Database
+
+__all__ = ["Collection", "Document", "Filter", "Index", "IndexKeys", "Projection", "Sort"]
+
+#: A document read from MongoDB.
+type Document = dict[str, Any]
+
+#: A query filter, as MongoDB defines it (``{"age": {"$gte": 18}}``).
+type Filter = Mapping[str, Any]
+
+#: Sort order: field names and their direction (``1`` ascending, ``-1`` descending, or
+#: ``{"$meta": "textScore"}``), as a mapping or a sequence of pairs, in order of priority.
+type Sort = Mapping[str, int | Mapping[str, Any]] | Sequence[tuple[str, int | Mapping[str, Any]]]
+
+#: Which fields a query returns: a mapping (``{"name": 1, "_id": 0}``, or projection operators)
+#: or the names of the fields to include (``["name", "email"]``; ``_id`` comes too).
+type Projection = Mapping[str, Any] | Sequence[str]
+
+#: The keys of an index: a field name (ascending), or field names and their kind (``1``, ``-1``,
+#: ``"text"``, ``"2dsphere"``, ``"2d"``, ``"hashed"``) as a mapping or a sequence of pairs.
+type IndexKeys = str | Mapping[str, int | str] | Sequence[tuple[str, int | str]]
+
+#: An index hint: the index's name, or its keys.
+type Hint = str | Mapping[str, int | str] | Sequence[tuple[str, int | str]]
+
+
+def _check_name(name: object) -> str:
+    if not isinstance(name, str):
+        raise TypeError(f"a collection name must be a str, got {type(name).__name__}")
+    if not name:
+        raise ValueError("a collection name must not be empty")
+    if "$" in name or "\0" in name:
+        raise ValueError(f"collection names must not contain '$' or NUL characters, got {name!r}")
+    return name
+
+
+def _pairs(value: Mapping[str, Any] | Sequence[tuple[str, Any]], what: str) -> Mapping[str, Any]:
+    if isinstance(value, Mapping):
+        return value
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise TypeError(f"{what} must be a mapping or a sequence of (field, value) pairs, got {type(value).__name__}")
+    return dict(value)
+
+
+def _sort(sort: Sort | None) -> Mapping[str, Any] | None:
+    return None if sort is None else _pairs(sort, "sort")
+
+
+def _projection(projection: Projection | None) -> Mapping[str, Any] | None:
+    if projection is None or isinstance(projection, Mapping):
+        return projection
+    if isinstance(projection, (str, bytes)) or not isinstance(projection, Sequence):
+        raise TypeError(f"projection must be a mapping or a list of field names, got {type(projection).__name__}")
+    return dict.fromkeys(projection, 1)
+
+
+def _hint(hint: Hint | None) -> str | Mapping[str, Any] | None:
+    if hint is None or isinstance(hint, str):
+        return hint
+    return _pairs(hint, "hint")
+
+
+def _find_arguments(
+    projection: Projection | None,
+    sort: Sort | None,
+    skip: int | None,
+    limit: int | None,
+    batch_size: int | None,
+    hint: Hint | None,
+    max_time: float | timedelta | None,
+    allow_disk_use: bool | None,
+    collation: Mapping[str, Any] | None,
+    comment: str | None,
+) -> dict[str, Any]:
+    """The options of ``CoreClient.find``, checked."""
+    return {
+        "projection": _projection(projection),
+        "sort": _sort(sort),
+        "skip": count(skip, "skip", minimum=0, maximum=2**63 - 1),
+        "limit": count(limit, "limit", minimum=0, maximum=2**63 - 1),
+        "batch_size": count(batch_size, "batch_size"),
+        "hint": _hint(hint),
+        "max_time": seconds(max_time, "max_time"),
+        "allow_disk_use": allow_disk_use,
+        "collation": collation,
+        "comment": comment,
+    }
+
+
+def _stages(pipeline: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    if isinstance(pipeline, (Mapping, str, bytes)) or not isinstance(pipeline, Iterable):
+        raise TypeError(f"pipeline must be a list of stages, got {type(pipeline).__name__}")
+    return list(pipeline)
+
+
+def _aggregate_arguments(
+    batch_size: int | None,
+    max_time: float | timedelta | None,
+    allow_disk_use: bool | None,
+    let: Mapping[str, Any] | None,
+    hint: Hint | None,
+    collation: Mapping[str, Any] | None,
+    comment: str | None,
+) -> dict[str, Any]:
+    """The options of ``CoreClient.aggregate``, checked."""
+    return {
+        "batch_size": count(batch_size, "batch_size"),
+        "max_time": seconds(max_time, "max_time"),
+        "allow_disk_use": allow_disk_use,
+        "let_vars": let,
+        "hint": _hint(hint),
+        "collation": collation,
+        "comment": comment,
+    }
+
+
+def _keys(keys: IndexKeys) -> Mapping[str, Any]:
+    if isinstance(keys, str):
+        return {keys: 1}
+    return _pairs(keys, "index keys")
+
+
+def _update(update: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | list[Mapping[str, Any]]:
+    if isinstance(update, Mapping):
+        return update
+    if isinstance(update, (str, bytes)) or not isinstance(update, Iterable):
+        raise TypeError(f"update must be a mapping of update operators or a pipeline, got {type(update).__name__}")
+    return list(update)
+
+
+@dataclass(frozen=True, slots=True)
+class Index:
+    """An index to create with :meth:`Collection.create_indexes`.
+
+    Attributes:
+        keys: The indexed fields (see :data:`IndexKeys`).
+        name: The index's name (default: made of its keys, such as ``email_1``).
+        unique: Refuse a second document with the same key (a write that would store one raises
+            :class:`~bsonic.errors.DuplicateKeyError`).
+        sparse: Leave out documents that lack the indexed fields.
+        expire_after: A TTL index: delete documents this long (whole seconds or a
+            ``timedelta``) after the date in the indexed field. Stored as float seconds.
+        partial_filter: Index only the documents this filter matches.
+        hidden: Hide the index from the query planner (it is still maintained).
+        collation: The index's collation (language-aware string comparison).
+    """
+
+    keys: IndexKeys
+    name: str | None = None
+    unique: bool | None = None
+    sparse: bool | None = None
+    expire_after: float | timedelta | None = None
+    partial_filter: Mapping[str, Any] | None = None
+    hidden: bool | None = None
+    collation: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        expire_after = seconds(self.expire_after, "expire_after", allow_zero=True)
+        if expire_after is not None and not expire_after.is_integer():
+            raise ValueError(f"expire_after must be whole seconds, got {self.expire_after!r}")
+        object.__setattr__(self, "expire_after", expire_after)
+        if self.name is not None and (not isinstance(self.name, str) or not self.name or self.name == "*"):
+            raise ValueError(f"an index name must be a non-empty str other than '*', got {self.name!r}")
+
+    def to_core(self) -> IndexDict:
+        """The native index specification (``IndexArg`` in ``crates/bsonic-py/src/client.rs``)."""
+        return {
+            "keys": _keys(self.keys),
+            "name": self.name,
+            "unique": self.unique,
+            "sparse": self.sparse,
+            "expire_after": seconds(self.expire_after, "expire_after", allow_zero=True),
+            "partial_filter": self.partial_filter,
+            "hidden": self.hidden,
+            "collation": self.collation,
+        }
+
+
+class Collection:
+    """A collection of a database: ``client["app"]["users"]`` or ``database.collection("users")``.
+
+    Cheap to create (nothing is sent): MongoDB creates the collection when something is written
+    to it. Documents are plain dicts; see :mod:`bsonic.types` for how BSON types map to Python.
+
+    Filters, updates and pipelines are MongoDB's own syntax, sent as given. Never put a value
+    from user input where MongoDB reads operators: wrap it as ``{"field": {"$eq": value}}`` in
+    filters and as ``{"$literal": value}`` in pipeline expressions (see the guide). Updates must
+    consist of update operators and replacements must not contain any: both are checked before
+    anything is sent.
+    """
+
+    __slots__ = ("_client", "_database", "_name")
+
+    def __init__(self, database: Database, name: str) -> None:
+        self._database = database
+        self._client: Client = database.client
+        self._name = _check_name(name)
+
+    @property
+    def name(self) -> str:
+        """The collection's name."""
+        return self._name
+
+    @property
+    def full_name(self) -> str:
+        """The namespace: ``"<database>.<collection>"``."""
+        return f"{self._database.name}.{self._name}"
+
+    @property
+    def database(self) -> Database:
+        """The database the collection belongs to."""
+        return self._database
+
+    @override
+    def __repr__(self) -> str:
+        return f"<bsonic.Collection {self.full_name}>"
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Collection):
+            return NotImplemented
+        return self._database == other._database and self._name == other._name
+
+    @override
+    def __hash__(self) -> int:
+        return hash((self._database, self._name))
+
+    # ---- writes ---------------------------------------------------------------------------
+
+    async def insert_one(self, document: Mapping[str, Any]) -> InsertOneResult:
+        """Inserts a document.
+
+        A document without ``_id`` is stored with a new :class:`~bsonic.ObjectId` (the mapping
+        passed in is not changed: the result has the id).
+
+        Returns:
+            The ``_id`` of the document.
+
+        Raises:
+            DuplicateKeyError: A unique index (``_id``'s included) has the document's key already.
+            InvalidDocumentError: A value BSON cannot store.
+        """
+        client = self._client
+        core = client._core_client or await client._core()
+        inserted_id = await client._run(core.insert_one(self._database.name, self._name, document))
+        return InsertOneResult(inserted_id)
+
+    async def insert_many(self, documents: Iterable[Mapping[str, Any]], *, ordered: bool = True) -> InsertManyResult:
+        """Inserts documents, in as few round trips as MongoDB allows.
+
+        Args:
+            documents: The documents (at least one). Those without ``_id`` get a new ObjectId.
+            ordered: Stop at the first document refused (the ones before it stay inserted).
+                With ``False``, every document is tried, which is faster on sharded clusters.
+
+        Returns:
+            The ``_id`` of each document, in order.
+
+        Raises:
+            BulkWriteError: Documents were refused: ``.write_errors`` says which and why
+                (``.index``), ``.inserted`` the positions of the documents inserted.
+        """
+        client = self._client
+        core = client._core_client or await client._core()
+        ids = await client._run(core.insert_many(self._database.name, self._name, documents, ordered=ordered))
+        return InsertManyResult(tuple(ids))
+
+    async def update_one(
+        self,
+        filter: Filter,
+        update: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        *,
+        upsert: bool = False,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> UpdateResult:
+        """Updates the first document the filter matches.
+
+        Args:
+            filter: Which document to update.
+            update: Update operators (``{"$set": {"name": "Ada"}, "$inc": {"logins": 1}}``), or
+                an aggregation pipeline (a list of stages such as ``$set`` and ``$unset``).
+            upsert: Insert a document when none matches (made of the filter's equalities and
+                the update).
+            array_filters: Filters of the ``$[<identifier>]`` positional operators.
+            hint: The index to use (its name or keys).
+            collation: Language-aware string comparison for the filter.
+            comment: Shown with the operation in the server's logs and profiler.
+
+        Raises:
+            ValidationError: ``update`` is not made of update operators (to replace a whole
+                document, use :meth:`replace_one`).
+        """
+        return await self._update(filter, update, False, upsert, array_filters, hint, collation, comment)
+
+    async def update_many(
+        self,
+        filter: Filter,
+        update: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        *,
+        upsert: bool = False,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> UpdateResult:
+        """Updates every document the filter matches (``{}`` for all); see :meth:`update_one`."""
+        return await self._update(filter, update, True, upsert, array_filters, hint, collation, comment)
+
+    async def _update(
+        self,
+        filter: Filter,
+        update: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        many: bool,
+        upsert: bool,
+        array_filters: Sequence[Mapping[str, Any]] | None,
+        hint: Hint | None,
+        collation: Mapping[str, Any] | None,
+        comment: str | None,
+    ) -> UpdateResult:
+        client = self._client
+        core = client._core_client or await client._core()
+        matched, modified, upserted_id = await client._run(
+            core.update(
+                self._database.name,
+                self._name,
+                filter,
+                _update(update),
+                many=many,
+                upsert=upsert,
+                array_filters=None if array_filters is None else list(array_filters),
+                hint=_hint(hint),
+                collation=collation,
+                comment=comment,
+            )
+        )
+        return UpdateResult(matched, modified, upserted_id)
+
+    async def replace_one(
+        self,
+        filter: Filter,
+        replacement: Mapping[str, Any],
+        *,
+        upsert: bool = False,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> UpdateResult:
+        """Replaces the first document the filter matches (its ``_id`` stays).
+
+        Args:
+            filter: Which document to replace.
+            replacement: The new document (no update operators).
+            upsert: Insert the replacement when no document matches.
+            hint: The index to use (its name or keys).
+            collation: Language-aware string comparison for the filter.
+            comment: Shown with the operation in the server's logs and profiler.
+
+        Raises:
+            ValidationError: ``replacement`` contains update operators (use :meth:`update_one`).
+        """
+        client = self._client
+        core = client._core_client or await client._core()
+        matched, modified, upserted_id = await client._run(
+            core.replace_one(
+                self._database.name,
+                self._name,
+                filter,
+                replacement,
+                upsert=upsert,
+                hint=_hint(hint),
+                collation=collation,
+                comment=comment,
+            )
+        )
+        return UpdateResult(matched, modified, upserted_id)
+
+    async def delete_one(
+        self,
+        filter: Filter,
+        *,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> DeleteResult:
+        """Deletes the first document the filter matches."""
+        return await self._delete(filter, False, hint, collation, comment)
+
+    async def delete_many(
+        self,
+        filter: Filter,
+        *,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> DeleteResult:
+        """Deletes every document the filter matches (``{}`` for all: the filter is required)."""
+        return await self._delete(filter, True, hint, collation, comment)
+
+    async def _delete(
+        self,
+        filter: Filter,
+        many: bool,
+        hint: Hint | None,
+        collation: Mapping[str, Any] | None,
+        comment: str | None,
+    ) -> DeleteResult:
+        client = self._client
+        core = client._core_client or await client._core()
+        deleted = await client._run(
+            core.delete(
+                self._database.name,
+                self._name,
+                filter,
+                many=many,
+                hint=_hint(hint),
+                collation=collation,
+                comment=comment,
+            )
+        )
+        return DeleteResult(deleted)
+
+    # ---- reads ----------------------------------------------------------------------------
+
+    async def find_one(
+        self,
+        filter: Filter | None = None,
+        *,
+        projection: Projection | None = None,
+        sort: Sort | None = None,
+        skip: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | timedelta | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> Document | None:
+        """The first document the filter matches (in ``sort`` order), or ``None``.
+
+        Arguments are those of :meth:`find`.
+        """
+        client = self._client
+        core = client._core_client or await client._core()
+        return await client._run(
+            core.find_one(
+                self._database.name,
+                self._name,
+                {} if filter is None else filter,
+                projection=_projection(projection),
+                sort=_sort(sort),
+                skip=count(skip, "skip", minimum=0, maximum=2**63 - 1),
+                hint=_hint(hint),
+                max_time=seconds(max_time, "max_time"),
+                collation=collation,
+                comment=comment,
+            )
+        )
+
+    def find(
+        self,
+        filter: Filter | None = None,
+        *,
+        projection: Projection | None = None,
+        sort: Sort | None = None,
+        skip: int | None = None,
+        limit: int | None = None,
+        batch_size: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | timedelta | None = None,
+        allow_disk_use: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> Cursor:
+        """The documents the filter matches, as a :class:`~bsonic.Cursor` (nothing is sent yet).
+
+        Example::
+
+            async for user in users.find({"age": {"$gte": 18}}, sort={"age": -1}, limit=10):
+                print(user["name"])
+
+        Args:
+            filter: Which documents (default: all).
+            projection: Which fields to return (default: all).
+            sort: The order (default: as stored, which is no order to rely on).
+            skip: Documents to skip first.
+            limit: The most documents to return (``0`` or ``None``: no limit).
+            batch_size: Documents per batch from the server (default: the server's, 101 in the
+                first batch and up to 16 MiB in the others).
+            hint: The index to use (its name or keys).
+            max_time: The server's time limit for the query (seconds or ``timedelta``).
+            allow_disk_use: Let a large sort use temporary files on the server.
+            collation: Language-aware string comparison for the filter and the sort.
+            comment: Shown with the query in the server's logs and profiler.
+
+        Raises:
+            TypeError: An argument of the wrong type.
+            ValueError: A negative ``skip`` or ``limit``, or another value out of range.
+        """
+        client = self._client
+        database = self._database.name
+        name = self._name
+        arguments = _find_arguments(
+            projection, sort, skip, limit, batch_size, hint, max_time, allow_disk_use, collation, comment
+        )
+        query = {} if filter is None else filter
+
+        async def start() -> tuple[list[Document], CoreCursor[list[Document]] | None]:
+            core = client._core_client or await client._core()
+            return await client._run(core.find(database, name, query, **arguments))
+
+        return Cursor(client, start)
+
+    def find_raw_batches(
+        self,
+        filter: Filter | None = None,
+        *,
+        projection: Projection | None = None,
+        sort: Sort | None = None,
+        skip: int | None = None,
+        limit: int | None = None,
+        batch_size: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | timedelta | None = None,
+        allow_disk_use: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> RawBatchCursor:
+        """The batches of :meth:`find` as the server sent them, not decoded (nothing is sent yet).
+
+        Each batch is a :class:`~bsonic.RawBatch` of BSON documents.
+
+        Example::
+
+            async for batch in events.find_raw_batches({"day": {"$eq": day}}, batch_size=10_000):
+                archive.write(bytes(batch))
+
+        Args:
+            filter: Which documents (default: all).
+            projection: Which fields to return (default: all).
+            sort: The order (default: as stored, which is no order to rely on).
+            skip: Documents to skip first.
+            limit: The most documents to return (``0`` or ``None``: no limit).
+            batch_size: Documents per batch from the server.
+            hint: The index to use (its name or keys).
+            max_time: The server's time limit for the query (seconds or ``timedelta``).
+            allow_disk_use: Let a large sort use temporary files on the server.
+            collation: Language-aware string comparison for the filter and the sort.
+            comment: Shown with the query in the server's logs and profiler.
+
+        Raises:
+            TypeError: An argument of the wrong type.
+            ValueError: A negative ``skip`` or ``limit``, or another value out of range.
+        """
+        client = self._client
+        database = self._database.name
+        name = self._name
+        arguments = _find_arguments(
+            projection, sort, skip, limit, batch_size, hint, max_time, allow_disk_use, collation, comment
+        )
+        query = {} if filter is None else filter
+
+        async def start() -> tuple[RawBatch, CoreCursor[RawBatch] | None]:
+            core = client._core_client or await client._core()
+            return await client._run(core.find(database, name, query, raw=True, **arguments))
+
+        return RawBatchCursor(client, start)
+
+    async def count_documents(
+        self,
+        filter: Filter | None = None,
+        *,
+        skip: int | None = None,
+        limit: int | None = None,
+        max_time: float | timedelta | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> int:
+        """How many documents the filter matches (exact: the server counts them).
+
+        Args:
+            filter: Which documents (default: all).
+            skip: Documents to skip before counting.
+            limit: The most documents to count (``0`` or ``None``: no limit).
+            max_time: The server's time limit for the count.
+            hint: The index to use (its name or keys).
+            collation: Language-aware string comparison for the filter.
+            comment: Shown with the operation in the server's logs and profiler.
+        """
+        client = self._client
+        core = client._core_client or await client._core()
+        return await client._run(
+            core.count_documents(
+                self._database.name,
+                self._name,
+                {} if filter is None else filter,
+                skip=count(skip, "skip", minimum=0, maximum=2**63 - 1),
+                limit=count(limit, "limit", minimum=0, maximum=2**63 - 1) or None,
+                max_time=seconds(max_time, "max_time"),
+                hint=_hint(hint),
+                collation=collation,
+                comment=comment,
+            )
+        )
+
+    def aggregate(
+        self,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        batch_size: int | None = None,
+        max_time: float | timedelta | None = None,
+        allow_disk_use: bool | None = None,
+        let: Mapping[str, Any] | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> Cursor:
+        """Runs an aggregation pipeline; its results are a :class:`~bsonic.Cursor` (nothing is sent yet).
+
+        Example::
+
+            pipeline = [{"$match": {"active": True}}, {"$group": {"_id": "$country", "users": {"$sum": 1}}}]
+            countries = await users.aggregate(pipeline).to_list()
+
+        Args:
+            pipeline: The stages, each a mapping with one ``$stage`` key. In expressions,
+                strings that start with ``$`` are field paths: wrap values from user input as
+                ``{"$literal": value}``.
+            batch_size: Documents per batch from the server.
+            max_time: The server's time limit for the pipeline (seconds or ``timedelta``).
+            allow_disk_use: Let large stages use temporary files on the server.
+            let: Variables for the pipeline (``$$name`` in expressions).
+            hint: The index to use (its name or keys).
+            collation: Language-aware string comparison.
+            comment: Shown with the operation in the server's logs and profiler.
+
+        Raises:
+            TypeError: ``pipeline`` is not a list of stages.
+        """
+        client = self._client
+        database = self._database.name
+        name = self._name
+        stages = _stages(pipeline)
+        arguments = _aggregate_arguments(batch_size, max_time, allow_disk_use, let, hint, collation, comment)
+
+        async def start() -> tuple[list[Document], CoreCursor[list[Document]] | None]:
+            core = client._core_client or await client._core()
+            return await client._run(core.aggregate(database, name, stages, **arguments))
+
+        return Cursor(client, start)
+
+    def aggregate_raw_batches(
+        self,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        batch_size: int | None = None,
+        max_time: float | timedelta | None = None,
+        allow_disk_use: bool | None = None,
+        let: Mapping[str, Any] | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+    ) -> RawBatchCursor:
+        """The batches of :meth:`aggregate` as the server sent them, not decoded (nothing is sent yet).
+
+        Each batch is a :class:`~bsonic.RawBatch` of BSON documents.
+
+        Args:
+            pipeline: The stages, each a mapping with one ``$stage`` key. In expressions,
+                strings that start with ``$`` are field paths: wrap values from user input as
+                ``{"$literal": value}``.
+            batch_size: Documents per batch from the server.
+            max_time: The server's time limit for the pipeline (seconds or ``timedelta``).
+            allow_disk_use: Let large stages use temporary files on the server.
+            let: Variables for the pipeline (``$$name`` in expressions).
+            hint: The index to use (its name or keys).
+            collation: Language-aware string comparison.
+            comment: Shown with the operation in the server's logs and profiler.
+
+        Raises:
+            TypeError: ``pipeline`` is not a list of stages.
+        """
+        client = self._client
+        database = self._database.name
+        name = self._name
+        stages = _stages(pipeline)
+        arguments = _aggregate_arguments(batch_size, max_time, allow_disk_use, let, hint, collation, comment)
+
+        async def start() -> tuple[RawBatch, CoreCursor[RawBatch] | None]:
+            core = client._core_client or await client._core()
+            return await client._run(core.aggregate(database, name, stages, raw=True, **arguments))
+
+        return RawBatchCursor(client, start)
+
+    # ---- indexes and the collection itself -----------------------------------------------
+
+    async def create_index(
+        self,
+        keys: IndexKeys,
+        *,
+        name: str | None = None,
+        unique: bool | None = None,
+        sparse: bool | None = None,
+        expire_after: float | timedelta | None = None,
+        partial_filter: Mapping[str, Any] | None = None,
+        hidden: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+    ) -> str:
+        """Creates an index (nothing happens if the same index exists already).
+
+        Example::
+
+            await users.create_index("email", unique=True)
+            await sessions.create_index("created_at", expire_after=timedelta(days=30))
+
+        Arguments are the attributes of :class:`Index`.
+
+        Returns:
+            The index's name.
+
+        Raises:
+            CommandError: An index of the same name or keys exists with other options.
+            DuplicateKeyError: ``unique``, and documents already share a key.
+        """
+        index = Index(
+            keys,
+            name=name,
+            unique=unique,
+            sparse=sparse,
+            expire_after=expire_after,
+            partial_filter=partial_filter,
+            hidden=hidden,
+            collation=collation,
+        )
+        (created,) = await self.create_indexes([index])
+        return created
+
+    async def create_indexes(self, indexes: Sequence[Index]) -> list[str]:
+        """Creates several indexes in one command (those that exist already are left as they are).
+
+        Returns:
+            The names of the indexes, in order.
+        """
+        specs = []
+        for position, index in enumerate(indexes):
+            if not isinstance(index, Index):
+                raise TypeError(f"indexes[{position}] must be a bsonic.Index, got {type(index).__name__}")
+            specs.append(index.to_core())
+        client = self._client
+        core = client._core_client or await client._core()
+        return await client._run(core.create_indexes(self._database.name, self._name, specs))
+
+    async def list_indexes(self) -> list[Document]:
+        """The collection's indexes, as the server describes them (``[]`` if it does not exist)."""
+        client = self._client
+        database = self._database.name
+        name = self._name
+
+        async def start() -> tuple[list[Document], CoreCursor[list[Document]] | None]:
+            core = client._core_client or await client._core()
+            return await client._run(core.list_indexes(database, name))
+
+        return await Cursor(client, start).to_list()
+
+    async def drop_index(self, name: str) -> None:
+        """Deletes the index ``name`` (``"_id_"``, the index of ``_id``, cannot be dropped)."""
+        client = self._client
+        core = client._core_client or await client._core()
+        await client._run(core.drop_index(self._database.name, self._name, name))
+
+    async def drop(self) -> None:
+        """Deletes the collection, its documents and its indexes (nothing happens if it does not exist)."""
+        client = self._client
+        core = client._core_client or await client._core()
+        await client._run(core.drop_collection(self._database.name, self._name))

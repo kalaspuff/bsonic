@@ -1,10 +1,79 @@
 //! `bsonic._core`: the native module behind the `bsonic` Python package.
 //!
-//! A thin binding layer over `bsonic-core`: conversions, the asyncio bridge and exceptions.
-//! Keep logic in the core crate. Every public item must be reflected in
+//! A thin binding layer over `bsonic-core`: conversions (BSON to Python and back), the asyncio
+//! bridge and exceptions. Keep logic in the core crate. Every public item must be reflected in
 //! `python/bsonic/_core.pyi` (`scripts/check_consistency.py` compares them).
 
+mod client;
+mod codec;
+mod errors;
+mod raw;
+mod runtime;
+mod types;
+
 use pyo3::prelude::*;
+use pyo3::types::{IntoPyDict, PyBytes, PyDict};
+
+/// All event kinds as `(name, default level, description)` tuples.
+#[pyfunction]
+fn event_kinds() -> Vec<(&'static str, &'static str, &'static str)> {
+    bsonic_core::events::EventKind::ALL
+        .iter()
+        .map(|kind| (kind.as_str(), kind.default_level().as_str(), kind.description()))
+        .collect()
+}
+
+/// Every operation name the metrics report.
+#[pyfunction]
+fn operation_names() -> Vec<&'static str> {
+    bsonic_core::metrics::Operation::ALL.iter().map(|operation| operation.as_str()).collect()
+}
+
+/// Checks a client configuration (`Client._core_config()`) without connecting: raises
+/// `ConfigurationError` with what to change.
+#[pyfunction]
+fn validate_config(py: Python<'_>, config: &Bound<'_, PyAny>) -> PyResult<()> {
+    let config = client::parse_config(config)?;
+    config.validate().map_err(|error| errors::error_in(py, error))
+}
+
+/// The connection string with its password replaced by `***`.
+#[pyfunction]
+fn redact_uri(uri: &str) -> String {
+    bsonic_core::config::redact_uri(uri)
+}
+
+/// Encodes a mapping as BSON (the bytes of one document).
+#[pyfunction]
+fn encode<'py>(py: Python<'py>, document: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
+    let encoded = codec::encode(document, "document", false)?;
+    Ok(PyBytes::new(py, encoded.as_bytes()))
+}
+
+/// Decodes the bytes of one BSON document.
+#[pyfunction]
+fn decode<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    let document = bsonic_core::bson::RawDocument::from_bytes(data)
+        .map_err(|error| errors::InvalidDocumentError::new_err(format!("invalid BSON: {error}")))?;
+    codec::decode_document(py, document)
+}
+
+/// Forgets the runtime inherited from a parent process and draws new ObjectId values
+/// (registered with `os.register_at_fork`).
+#[pyfunction]
+fn _reset_after_fork() {
+    runtime::reset_after_fork();
+    bsonic_core::oid::reset_after_fork();
+}
+
+/// Stops the Tokio runtime before the interpreter finalizes (registered with `atexit`).
+///
+/// Afterwards every awaitable raises `ShutdownError`. Only for interpreter exit: the runtime
+/// cannot be restarted in the same process.
+#[pyfunction]
+fn _shutdown(py: Python<'_>) {
+    runtime::shutdown(py);
+}
 
 // The module declares that it needs the GIL: a free-threaded interpreter turns the GIL back on
 // when it imports bsonic, with a `RuntimeWarning`, until bsonic is tested without it.
@@ -12,5 +81,27 @@ use pyo3::prelude::*;
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("CORE_VERSION", bsonic_core::VERSION)?;
+    errors::register(m)?;
+    m.add_class::<types::PyObjectId>()?;
+    m.add_class::<client::PyCoreClient>()?;
+    m.add_class::<client::PyCoreCursor>()?;
+    m.add_class::<raw::PyRawBatch>()?;
+    m.add_function(wrap_pyfunction!(event_kinds, m)?)?;
+    m.add_function(wrap_pyfunction!(operation_names, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_config, m)?)?;
+    m.add_function(wrap_pyfunction!(redact_uri, m)?)?;
+    m.add_function(wrap_pyfunction!(encode, m)?)?;
+    m.add_function(wrap_pyfunction!(decode, m)?)?;
+    m.add_function(wrap_pyfunction!(_reset_after_fork, m)?)?;
+    let shutdown = wrap_pyfunction!(_shutdown, m)?;
+    m.add_function(shutdown.clone())?;
+    // atexit runs hooks in reverse order of registration, so hooks that applications register
+    // after importing bsonic run first and can still use it. See runtime.rs.
+    m.py().import("atexit")?.call_method1("register", (shutdown,))?;
+    m.py().import("os")?.call_method(
+        "register_at_fork",
+        (),
+        Some(&[("after_in_child", m.getattr("_reset_after_fork")?)].into_py_dict(m.py())?),
+    )?;
     Ok(())
 }

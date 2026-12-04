@@ -18,7 +18,10 @@ doctest = false
 
 [dependencies]
 bsonic-core.workspace = true
+parking_lot.workspace = true
 pyo3.workspace = true
+pythonize.workspace = true
+tokio.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

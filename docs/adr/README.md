@@ -13,3 +13,5 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0001](0001-rust-core-python-api.md) | Rust core for protocol, timing and I/O; Python for models and application objects | Accepted |
 | [0002](0002-official-driver-transport.md) | The official Rust driver as the transport, behind a backend port | Accepted |
 | [0003](0003-real-mongod-without-docker.md) | Tests run against real mongod processes, downloaded and started without Docker | Accepted |
+| [0004](0004-asyncio-bridge.md) | An own asyncio bridge: results delivered through per-loop ports | Accepted |
+| [0005](0005-bson-type-mapping.md) | Every BSON type maps to one Python type bsonic owns, without pymongo | Accepted |

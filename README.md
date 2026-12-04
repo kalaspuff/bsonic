@@ -4,18 +4,76 @@
 [dynamoxy](https://github.com/kalaspuff/dynamoxy), the typed async DynamoDB ORM: the same layers
 (a Rust core, a thin PyO3 binding, a typed Python API), the same tooling and the same conventions.
 
-> Status: **pre-alpha**. This repository holds the scaffold so far: the Cargo workspace, the
-> Python package with its native module (`bsonic._core`), the tests, the checks and CI. The Rust
-> core on the official MongoDB driver, BSON conversion and the low-level client API come next;
-> the model layer after them. Nothing here talks to MongoDB yet.
+> Status: **pre-alpha**. What exists is the foundation: an async client of databases,
+> collections and cursors on the official MongoDB Rust driver, BSON conversion in Rust, typed
+> errors, events and metrics. Typed models (the ORM itself) come next. Nothing is published to
+> PyPI yet.
+
+```python
+import asyncio
+
+import bsonic
+
+
+async def main() -> None:
+    async with bsonic.Client("mongodb://localhost:27017") as client:
+        users = client["app"]["users"]
+        await users.create_index("email", unique=True)
+
+        await users.insert_one({"email": "ada@example.com", "name": "Ada", "logins": 0})
+        await users.update_one({"email": {"$eq": "ada@example.com"}}, {"$inc": {"logins": 1}})
+
+        async for user in users.find({"logins": {"$gte": 1}}, sort={"name": 1}, limit=10):
+            print(user["_id"], user["name"])
+
+        try:
+            await users.insert_one({"email": "ada@example.com"})
+        except bsonic.DuplicateKeyError as error:
+            print(f"{error.index_name} is unique")
+
+
+asyncio.run(main())
+```
+
+## What there is
+
+- **An async client** of standalone servers, replica sets and sharded clusters: `insert_one`,
+  `insert_many`, `find_one`, `find` (cursors read in batches, or raw batches of BSON),
+  `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `count_documents`,
+  `aggregate`, indexes and commands. Every topology, authentication mechanism, TLS and retryable reads and writes come
+  from the [official Rust driver](https://www.mongodb.com/docs/drivers/rust/).
+- **BSON in Rust.** Documents convert straight between Python objects and BSON bytes; a batch
+  of a cursor is decoded in steps that leave the event loop free. Every BSON type maps to one
+  Python type, and nothing needs pymongo.
+- **Mistakes refused before they are sent:** an update without operators (which would replace a
+  document), a replacement with them, values BSON cannot store faithfully (naive datetimes,
+  sets, integers over 64 bits), with messages that say what to change.
+- **Errors you can act on:** `DuplicateKeyError` names its index, every error keeps the
+  server's code and says whether a retry may succeed; messages never quote document values.
+- **Observable:** events for slow operations, connection pools and server changes, logged to
+  `bsonic.*` loggers and delivered to hooks; metrics per operation.
+- **Typed** for pyright, mypy and pyrefly, and **no required dependencies**.
+
+## Documentation
+
+| | |
+| --- | --- |
+| [Getting started](docs/guides/getting-started.md) | Connecting, the first documents |
+| [Guides](docs/index.md) | Reading and writing, errors and retries, observability |
+| [Examples](examples/README.md) | Runnable programs |
+| [Reference](docs/reference/configuration.md) | Configuration, [errors](docs/reference/errors.md), [events](docs/reference/events.md), [BSON types](docs/reference/bson-types.md) |
+| [Architecture](docs/architecture.md) | How it works, invariants, [decisions](docs/adr/README.md) |
+| [Changelog](CHANGELOG.md) | Release notes |
 
 ## Development
 
-Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.astral.sh/uv/).
+Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.astral.sh/uv/). No
+Docker: the tests download MongoDB and start their own servers.
 
 ```bash
 uv sync        # install the dependencies and build the native extension
 make check     # everything CI runs: lint, types, consistency checks, Rust and Python tests
+python scripts/mongodb.py run --topology replset -- uv run pytest tests/integration
 ```
 
 [AGENTS.md](AGENTS.md) is the guide to working on bsonic, for humans and agents alike, and

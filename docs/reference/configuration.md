@@ -1,0 +1,104 @@
+# Configuration reference
+
+Every option of the public configuration surface. `scripts/check_consistency.py` verifies that
+each parameter listed here exists in the code and that every parameter in the code is listed.
+Durations accept seconds (`float`) or `timedelta`; durations longer than about 31 years
+(1e9 seconds) mean no limit and are capped there. Counts are `int`s (not `float`s or `bool`s);
+other types raise `TypeError`, values out of range `ValueError`, and settings the core checks
+`ConfigurationError`, when the object is created.
+
+## `Client(...)`
+
+The connection string can say everything MongoDB's
+[connection string format](https://www.mongodb.com/docs/manual/reference/connection-string/)
+defines; a keyword argument given overrides it, `None` keeps what it says (else the default).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `uri` | `"mongodb://localhost:27017"` | The connection string (`mongodb://` or `mongodb+srv://`): hosts, TLS, credentials, `replicaSet`, read and write concerns, ... |
+| `app_name` | `None` | The application name the server shows in its logs, `currentOp` and the profiler |
+| `username` | `None` | The user to authenticate as (instead of the connection string's) |
+| `password` | `None` | The user's password; needs `username`; never shown by `repr()` or in messages |
+| `auth_source` | `None` | The database that holds the user's credentials (default: the connection string's database, else `admin`); needs credentials |
+| `connect_timeout` | `None` (10 s) | Time limit to establish a connection |
+| `server_selection_timeout` | `None` (30 s) | How long an operation waits for a suitable server (a primary during a failover, say); then `ServerSelectionError` |
+| `timeout` | `None` (no limit) | Time limit of each operation, waiting for a server included; then `OperationTimeoutError` (a write may have been applied) |
+| `max_pool_size` | `None` (100) | Connections per server, at most |
+| `min_pool_size` | `None` (0) | Connections per server kept open |
+| `max_idle_time` | `None` (no limit) | How long a connection may stay idle in the pool |
+| `retry_reads` | `None` (`True`) | Retry a read once after a network error or a failover |
+| `retry_writes` | `None` (`True`) | Retry a write once after a network error or a failover, where MongoDB makes it safe (replica sets and sharded clusters) |
+| `direct_connection` | `None` | Connect to the one host given, whatever its role in a replica set |
+| `read_preference` | `None` (`"primary"`) | `"primary"`, `"primaryPreferred"`, `"secondary"`, `"secondaryPreferred"` or `"nearest"` |
+| `read_concern` | `None` (the server's) | `"local"`, `"majority"`, `"linearizable"`, `"available"` or `"snapshot"` |
+| `write_concern` | `None` (the server's) | A `WriteConcern` |
+| `compressors` | `None` (none) | Wire compressors to offer, in order of preference: `"snappy"`, `"zlib"` |
+| `slow_operation_threshold` | `None` (off) | Operations slower than this emit `operation.slow` |
+| `logging` | `None` | `LoggingConfig`; default: every event to the `bsonic.*` loggers at its default level |
+| `event_buffer` | `10000` | Core events buffered for hooks and logging before new ones are dropped (`events.dropped`) |
+
+## `WriteConcern(...)`
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `w` | `None` (the server's: `"majority"` on replica sets) | Members that acknowledge a write (`1`, `2`, ...), `"majority"`, or a custom write concern's name; `0` is refused |
+| `journal` | `None` | Acknowledge writes only once they are in the on-disk journal |
+| `timeout` | `None` | How long the server waits for the acknowledgments; then `WriteConcernError` (the write stays applied) |
+
+`WriteConcern.majority(journal=..., timeout=...)` is `WriteConcern(w="majority", ...)`.
+
+## `LoggingConfig(...)`
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `enabled` | `True` | Log events at all |
+| `levels` | `{}` | Level overrides by kind or glob (`{"server.changed": "debug", "pool.*": "info"}`); an exact kind wins over globs, the longest glob over shorter ones |
+| `disabled` | `()` | Kinds or globs never logged |
+| `include_fields` | `True` | Append `key=value` fields to the message |
+
+## `Index(...)`
+
+`Collection.create_index(keys, **options)` takes the same options.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `keys` | required | A field name (ascending), or fields and their kind (`1`, `-1`, `"text"`, `"2dsphere"`, `"2d"`, `"hashed"`) as a mapping or `(field, kind)` pairs |
+| `name` | `None` | The index's name (default: made of its keys, `email_1`) |
+| `unique` | `None` | Refuse a second document with the same key (`DuplicateKeyError`) |
+| `sparse` | `None` | Leave out documents that lack the indexed fields |
+| `expire_after` | `None` | A TTL index: delete documents this long (whole seconds) after the date in the field |
+| `partial_filter` | `None` | Index only the documents this filter matches |
+| `hidden` | `None` | Hide the index from the query planner (it is still maintained) |
+| `collation` | `None` | The index's collation (language-aware string comparison) |
+
+## `Collection.find(...)`
+
+`find_one` takes the same options but `limit`, `batch_size` and `allow_disk_use`;
+`count_documents` takes `filter`, `skip`, `limit`, `max_time`, `hint`, `collation` and `comment`.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `filter` | `None` (all) | A query filter (`{"age": {"$gte": 18}}`); values from user input go in `{"$eq": value}` |
+| `projection` | `None` (all fields) | A mapping (`{"name": 1, "_id": 0}`) or a list of field names to include |
+| `sort` | `None` | Fields and directions (`1`, `-1`, `{"$meta": "textScore"}`) as a mapping or `(field, direction)` pairs |
+| `skip` | `None` | Documents to skip first |
+| `limit` | `None` | The most documents to return (`0`: no limit) |
+| `batch_size` | `None` (the server's) | Documents per batch |
+| `hint` | `None` | The index to use: its name or its keys |
+| `max_time` | `None` | The server's time limit for the query; then `OperationTimeoutError` (code 50) |
+| `allow_disk_use` | `None` | Let a large sort use temporary files on the server |
+| `collation` | `None` | Language-aware string comparison for the filter and the sort |
+| `comment` | `None` | Shown with the query in the server's logs and profiler |
+
+## `Collection.aggregate(...)`
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `pipeline` | required | The stages, each a mapping with one `$stage` key; values from user input go in `{"$literal": value}` in expressions |
+| `batch_size` | `None` (the server's) | Documents per batch |
+| `max_time` | `None` | The server's time limit for the pipeline |
+| `allow_disk_use` | `None` | Let large stages use temporary files on the server |
+| `let` | `None` | Variables for the pipeline (`$$name` in expressions) |
+| `hint` | `None` | The index to use: its name or its keys |
+| `collation` | `None` | Language-aware string comparison |
+| `comment` | `None` | Shown with the operation in the server's logs and profiler |

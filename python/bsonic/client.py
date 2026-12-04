@@ -1,0 +1,381 @@
+"""The :class:`Client`: the entry point of bsonic."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, Self, overload
+
+from bsonic import _core
+from bsonic._core import CoreClient
+from bsonic._utils import LoopLocal, count, seconds
+from bsonic.database import Database
+from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
+from bsonic.results import MetricsSnapshot
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Sequence
+    from datetime import timedelta
+    from types import TracebackType
+
+__all__ = ["DEFAULT_URI", "Client", "Compressor", "ReadConcern", "ReadPreference", "WriteConcern"]
+
+#: The connection string of a client created without one: a server on this machine.
+DEFAULT_URI = "mongodb://localhost:27017"
+
+#: Read preference modes: which members of a replica set serve reads.
+type ReadPreference = Literal["primary", "primaryPreferred", "secondary", "secondaryPreferred", "nearest"]
+
+#: Read concern levels: how durable (and recent) the data a read returns is.
+type ReadConcern = Literal["local", "majority", "linearizable", "available", "snapshot"]
+
+#: Wire compressors this build supports.
+type Compressor = Literal["snappy", "zlib"]
+
+# Events taken from the core at a time; a call's events are all delivered, in such batches.
+_DRAIN_BATCH = 1024
+
+
+@dataclass(frozen=True, slots=True)
+class WriteConcern:
+    """How many members acknowledge a write before it returns.
+
+    Attributes:
+        w: Members that acknowledge the write (``1``, ``2``, ...), ``"majority"``, or the name of
+            a custom write concern (a tag set). ``None``: the server's default (``"majority"``
+            on replica sets). ``0``, unacknowledged writes, is not supported: bsonic reports the
+            outcome of every write.
+        journal: Acknowledge writes only once they are in the on-disk journal.
+        timeout: How long the server waits for the acknowledgments (seconds or ``timedelta``).
+            When it runs out, the write raises :class:`~bsonic.errors.WriteConcernError`, and
+            stays applied. Stored as float seconds.
+    """
+
+    w: int | str | None = None
+    journal: bool | None = None
+    timeout: float | timedelta | None = None
+
+    def __post_init__(self) -> None:
+        w = self.w
+        if isinstance(w, int) and not isinstance(w, bool) and w == 0:
+            raise ValueError("WriteConcern(w=0), unacknowledged writes, is not supported: bsonic reports every outcome")
+        if isinstance(w, str):
+            if not w:
+                raise ValueError('WriteConcern.w must be a number of members, "majority" or a tag set name, got ""')
+        elif w is not None:
+            count(w, "WriteConcern.w")
+        object.__setattr__(self, "timeout", seconds(self.timeout, "WriteConcern.timeout"))
+
+    @classmethod
+    def majority(cls, *, journal: bool | None = None, timeout: float | timedelta | None = None) -> WriteConcern:
+        """Acknowledged by a majority of the replica set: the write survives a failover."""
+        return cls(w="majority", journal=journal, timeout=timeout)
+
+    def to_core(self) -> dict[str, Any]:
+        """The core configuration (``WriteConcernConfig`` in ``crates/bsonic-core/src/config.rs``)."""
+        return {"w": self.w, "journal": self.journal, "timeout": self.timeout}
+
+
+class Client:
+    """Entry point of bsonic: a pool of connections to a MongoDB deployment.
+
+    Create one per process (after any ``fork()``) and share it: it is safe to use from many
+    tasks at once. Nothing is sent on construction: the client connects on first use. Its
+    settings are checked at once (:class:`~bsonic.errors.ConfigurationError` says what to
+    change).
+
+    Example::
+
+        async with bsonic.Client("mongodb://localhost:27017") as client:
+            users = client["app"]["users"]
+            await users.insert_one({"email": "ada@example.com", "name": "Ada"})
+            ada = await users.find_one({"email": "ada@example.com"})
+
+    The connection string (``mongodb://`` or ``mongodb+srv://``) can say everything MongoDB's
+    connection string format defines: hosts, TLS, credentials, the replica set, read and write
+    concerns, ... The keyword arguments override it when given; ``None`` keeps what it says, else
+    the default.
+
+    Args:
+        uri: The connection string.
+        app_name: The application name the server shows in its logs and ``currentOp``.
+        username: The user to authenticate as (instead of the connection string's).
+        password: The user's password (never shown by ``repr()`` or in messages).
+        auth_source: The database that holds the user's credentials (default: the connection
+            string's database, else ``admin``).
+        connect_timeout: Time limit to establish a connection (seconds or ``timedelta``;
+            default 10 s).
+        server_selection_timeout: How long an operation waits for a suitable server, such as a
+            primary during a failover (default 30 s).
+        timeout: Time limit of each operation, waiting for a server included (default: none).
+            An operation that runs out raises :class:`~bsonic.errors.OperationTimeoutError`;
+            a write may still have been applied.
+        max_pool_size: Connections per server, at most (default 100).
+        min_pool_size: Connections per server kept open (default 0).
+        max_idle_time: How long a connection may stay idle in the pool (default: no limit).
+        retry_reads: Retry a read once after a network error or a failover (default ``True``).
+        retry_writes: Retry a write once after a network error or a failover, where MongoDB
+            makes that safe (replica sets and sharded clusters; default ``True``).
+        direct_connection: Connect to the one host given, whatever its role.
+        read_preference: Which members serve reads (default ``"primary"``).
+        read_concern: The read concern level (default: the server's).
+        write_concern: How writes are acknowledged (default: the server's).
+        compressors: Wire compressors to offer the server, in order of preference.
+        slow_operation_threshold: Operations slower than this emit ``operation.slow``
+            (default: none do).
+        logging: How events are logged (default: every event to ``bsonic.*`` loggers).
+        event_buffer: Core events buffered for hooks and logging before new ones are dropped.
+    """
+
+    def __init__(
+        self,
+        uri: str = DEFAULT_URI,
+        *,
+        app_name: str | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        auth_source: str | None = None,
+        connect_timeout: float | timedelta | None = None,
+        server_selection_timeout: float | timedelta | None = None,
+        timeout: float | timedelta | None = None,
+        max_pool_size: int | None = None,
+        min_pool_size: int | None = None,
+        max_idle_time: float | timedelta | None = None,
+        retry_reads: bool | None = None,
+        retry_writes: bool | None = None,
+        direct_connection: bool | None = None,
+        read_preference: ReadPreference | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+        compressors: Sequence[Compressor] | None = None,
+        slow_operation_threshold: float | timedelta | None = None,
+        logging: LoggingConfig | None = None,
+        event_buffer: int = 10_000,
+    ) -> None:
+        if not isinstance(uri, str):
+            raise TypeError(f"uri must be a str, got {type(uri).__name__}")
+        if write_concern is not None and not isinstance(write_concern, WriteConcern):
+            raise TypeError(f"write_concern must be a WriteConcern, got {type(write_concern).__name__}")
+        if isinstance(compressors, str):
+            raise TypeError(f"compressors must be a list of names, such as [{compressors!r}]")
+        self._config: dict[str, Any] = {
+            "uri": uri,
+            "app_name": app_name,
+            "username": username,
+            "password": password,
+            "auth_source": auth_source,
+            "connect_timeout": seconds(connect_timeout, "connect_timeout"),
+            "server_selection_timeout": seconds(server_selection_timeout, "server_selection_timeout"),
+            "timeout": seconds(timeout, "timeout"),
+            "max_pool_size": count(max_pool_size, "max_pool_size"),
+            "min_pool_size": count(min_pool_size, "min_pool_size", minimum=0),
+            "max_idle_time": seconds(max_idle_time, "max_idle_time"),
+            "retry_reads": retry_reads,
+            "retry_writes": retry_writes,
+            "direct_connection": direct_connection,
+            "read_preference": read_preference,
+            "read_concern": read_concern,
+            "write_concern": write_concern.to_core() if write_concern is not None else None,
+            "compressors": list(compressors) if compressors is not None else None,
+            "slow_operation_threshold": seconds(slow_operation_threshold, "slow_operation_threshold") or 0.0,
+            "event_capacity": count(event_buffer, "event_buffer"),
+        }
+        _core.validate_config(self._config)
+        self.events = EventDispatcher(logging)
+        self.events.on_change(self._update_event_filter)
+        self._core_client: CoreClient | None = None
+        self._connect_lock = LoopLocal(asyncio.Lock)
+        self._pump_task: asyncio.Task[None] | None = None
+        self._entered = 0
+        self._closed = False
+        self._closing = False
+
+    def __repr__(self) -> str:
+        return f"<bsonic.Client {_core.redact_uri(self._config['uri'])}>"
+
+    # ---- lifecycle ------------------------------------------------------------------------
+
+    async def connect(self) -> Self:
+        """Creates the connection pool now (otherwise the first operation does). Safe to repeat.
+
+        Parses the connection string (and looks up ``mongodb+srv://`` hosts); servers are
+        contacted in the background, and operations wait for them up to
+        ``server_selection_timeout``. :meth:`ping` checks that a server answers.
+        """
+        await self._core()
+        return self
+
+    async def _core(self) -> CoreClient:
+        if self._closed:
+            raise _core.ShutdownError("this bsonic client is closed; create a new Client")
+        core = self._core_client
+        if core is not None:
+            return core
+        async with self._connect_lock.get():
+            if self._closed:
+                raise _core.ShutdownError("this bsonic client is closed; create a new Client")
+            if self._core_client is None:
+                core = await CoreClient.connect(self._config)
+                self._core_client = core
+                self._update_event_filter()
+                self.events.emit(
+                    EventKind.CLIENT_CONNECTED,
+                    "client created",
+                    {"backend": core.backend, "uri": _core.redact_uri(self._config["uri"])},
+                )
+        assert self._core_client is not None
+        return self._core_client
+
+    async def _run[T](self, call: Awaitable[T]) -> T:
+        """Awaits a native call, then delivers the events it caused (before the call returns)."""
+        try:
+            return await call
+        finally:
+            core = self._core_client
+            if core is not None:
+                self._dispatch_buffered(core)
+
+    def _update_event_filter(self) -> None:
+        if self._core_client is not None:
+            self._core_client.enable_events([kind.value for kind in self.events.wanted()])
+
+    async def __aenter__(self) -> Self:
+        core = await self._core()
+        self._entered += 1
+        if self._pump_task is None:
+            self._pump_task = asyncio.get_running_loop().create_task(self._pump(core), name="bsonic-events")
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        self._entered -= 1
+        if self._entered <= 0:
+            await self.close()
+
+    async def close(self) -> None:
+        """Waits for async hooks, delivers the remaining events and closes the connections.
+
+        Calls in progress are interrupted (they raise :class:`~bsonic.errors.ShutdownError`), and
+        later calls are refused. Async hooks of this event loop that are still running may use
+        the client until they finish: the client closes after them. Safe to repeat.
+        """
+        if self._closed or self._closing:
+            return
+        self._closing = True
+        try:
+            # Deliver what the core buffered, and wait for the hooks it starts, until none is left.
+            while True:
+                if self._core_client is not None:
+                    self._dispatch_buffered(self._core_client)
+                pending = self.events.pending()
+                if not pending:
+                    break
+                await asyncio.wait(pending)
+        finally:
+            self._closing = False
+        self._closed = True
+        task, self._pump_task = self._pump_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        core = self._core_client
+        if core is not None:
+            await core.close()
+            self._dispatch_buffered(core)
+        self.events.emit(EventKind.CLIENT_CLOSED, "client closed")
+        await self.events.drain()
+
+    @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` was called."""
+        return self._closed
+
+    async def _pump(self, core: CoreClient) -> None:
+        # Delivers events while no call is running (server monitoring, pools). Events are only
+        # ever taken synchronously here and in _dispatch_buffered, so their order is kept.
+        try:
+            while True:
+                await core.wait_events(1.0)
+                self._dispatch_buffered(core)
+        except asyncio.CancelledError:
+            self._dispatch_buffered(core)
+            raise
+
+    def _dispatch_buffered(self, core: CoreClient) -> None:
+        while True:
+            raw = core.drain_events(_DRAIN_BATCH)
+            if raw:
+                self.events.dispatch(raw)
+            if len(raw) < _DRAIN_BATCH:
+                break
+        dropped = core.take_dropped_events()
+        if dropped:
+            self.events.emit(
+                EventKind.EVENTS_DROPPED,
+                f"{dropped} events were dropped because the buffer was full",
+                {"dropped": dropped, "event_buffer": self._config["event_capacity"]},
+            )
+
+    # ---- events and metrics ---------------------------------------------------------------
+
+    @overload
+    def on(self, pattern: str | EventKind) -> Callable[[EventHook], EventHook]: ...
+    @overload
+    def on(self, pattern: str | EventKind, hook: EventHook) -> Callable[[], None]: ...
+    def on(self, pattern: str | EventKind, hook: EventHook | None = None) -> Any:
+        """Calls ``hook`` for events matching ``pattern``.
+
+        ``pattern`` is a kind such as ``"server.changed"`` or a glob such as ``"pool.*"``. Works
+        as a decorator; otherwise returns a function that unsubscribes the hook.
+
+        Hooks may be sync or async; a failing hook emits ``hook.failed`` and never breaks a call.
+        """
+        if hook is None:
+
+            def decorator(function: EventHook) -> EventHook:
+                self.events.subscribe(pattern, function)
+                return function
+
+            return decorator
+        return self.events.subscribe(pattern, hook)
+
+    def metrics(self) -> MetricsSnapshot:
+        """Counters kept by the core since the client connected (or :meth:`reset_metrics`)."""
+        if self._core_client is None:
+            return MetricsSnapshot(operations={}, in_flight=0, latency_buckets_ms=())
+        return MetricsSnapshot.from_core(self._core_client.metrics())
+
+    def reset_metrics(self) -> None:
+        """Resets the counters of :meth:`metrics`."""
+        if self._core_client is not None:
+            self._core_client.reset_metrics()
+
+    # ---- databases ------------------------------------------------------------------------
+
+    def database(self, name: str) -> Database:
+        """The database ``name`` (it is created when something is written to it).
+
+        Raises:
+            ValueError: ``name`` is not a valid database name.
+        """
+        return Database(self, name)
+
+    def __getitem__(self, name: str) -> Database:
+        return Database(self, name)
+
+    async def ping(self) -> None:
+        """Checks that a server answers (waits up to ``server_selection_timeout`` for one)."""
+        core = self._core_client or await self._core()
+        await self._run(core.ping())
+
+    async def list_database_names(self) -> list[str]:
+        """The names of the deployment's databases."""
+        core = self._core_client or await self._core()
+        return await self._run(core.list_database_names())
+
+    async def drop_database(self, name: str) -> None:
+        """Deletes the database ``name`` and everything in it (nothing happens if it does not exist)."""
+        await self.database(name).drop()
