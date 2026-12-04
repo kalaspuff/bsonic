@@ -434,8 +434,9 @@ async def test_results_that_do_not_fit_follow_the_decode_error_policy(models: bs
     # Raw stages are not checked: a group whose users are text does not fit CityStats.
     raw = bsonic.raw_pipeline([{"$group": {"_id": "$address.city", "users": {"$first": "$name"}}}])
     mixed = User.aggregate(models).stage(raw).into(CityStats)
-    with pytest.raises(bsonic.DocumentDecodeError, match="users"):
+    with pytest.raises(bsonic.DocumentDecodeError, match="users") as caught:
         await mixed.all()
+    assert "CityStats: a result of the aggregation does not fit the model: users: expected int" in str(caught.value)
     assert await mixed.on_decode_error("skip").all() == []
     assert len(skipped) == 3
     assert skipped[0].fields["fields"] == ["users"]

@@ -51,6 +51,7 @@ from bsonic.errors import (
     UniqueConstraintError,
     VersionConflictError,
     WriteOutcomeUnknownError,
+    problem_text,
     validation_error,
 )
 from bsonic.events import EventKind
@@ -2326,7 +2327,8 @@ class Repository[M: _Persistence]:
                 is None
             ):
                 return ConditionalCheckFailedError(
-                    f"{what}(): the condition does not hold for the {name} document (it is in .document)",
+                    f"{what}(): the condition does not hold for the {name} document, so nothing was written (the "
+                    "error's .document is the document as stored)",
                     document=stored,
                 )
         for guard, error in guards:
@@ -2337,7 +2339,7 @@ class Repository[M: _Persistence]:
                 )
                 is None
             ):
-                return validation_error(f"{name}.{mask_keys(error.path)}: {error.message}", [error])
+                return validation_error(problem_text(f"{name}.{mask_keys(error.path)}", error.message), [error])
         return ConditionalCheckFailedError(
             f"{what}(): the {name} document changed while the write ran, so its filter matched nothing; try again",
             document=stored,
