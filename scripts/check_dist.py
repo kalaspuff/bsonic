@@ -15,8 +15,11 @@ docs, examples, caches or builds. Every distribution has the same metadata: the 
 ``Cargo.toml``, the project table of ``pyproject.toml``, no required dependencies, and
 ``README.md`` as its description, whose links are absolute (it is PyPI's page).
 
-With ``--pythons``, every platform needs a wheel for each interpreter, except those named with
-``--best-effort`` (``win_arm64``: the release goes on without its wheels). ``--summary`` appends
+Every wheel's platform tag is one PyPI takes (manylinux, musllinux, macOS, Windows; never a bare
+``linux_x86_64``). With ``--platform`` (once for each), the wheels are for those platforms and
+each has wheels; with ``--pythons``, every platform needs a wheel for each interpreter. Platforms
+named with ``--best-effort`` (``win_arm64``: the release goes on without its wheels) may lack
+them. ``--summary`` appends
 a table of the distributions, in Markdown, to a file (``$GITHUB_STEP_SUMMARY``).
 """
 
@@ -52,6 +55,11 @@ CRATE_FILES = re.compile(r"crates/bsonic-(core|py)/(Cargo\.toml|README\.md|src/.
 FORBIDDEN = re.compile(r"(^|/)(__pycache__|\.pytest_cache|\.ruff_cache|\.mypy_cache|\.venv[^/]*|target)/|\.pyc$")
 WHEEL_NAME = re.compile(
     r"bsonic-(?P<version>[^-]+)-(?P<python>cp\d+)-(?P<abi>cp\d+t?)-(?P<platform>[A-Za-z0-9_.]+)\.whl"
+)
+#: Platform tags PyPI takes: manylinux and musllinux, not a bare `linux_x86_64`, which PyPI refuses.
+PLATFORM_TAG = re.compile(
+    r"(manylinux_\d+_\d+|manylinux2014|musllinux_\d+_\d+)_(x86_64|aarch64)"
+    r"|macosx_\d+_\d+_(arm64|x86_64|universal2)|win_(amd64|arm64)"
 )
 
 
@@ -148,6 +156,8 @@ def check_wheel(path: Path, version: str, files: set[str]) -> tuple[list[str], s
     if match["version"] != version:
         problems.append(f"{path.name}: version {match['version']}, expected {version}")
     python, abi = match["python"], match["abi"]
+    if refused := [tag for tag in match["platform"].split(".") if not PLATFORM_TAG.fullmatch(tag)]:
+        problems.append(f"{path.name}: PyPI refuses the platform tag {', '.join(refused)}")
     if abi.rstrip("t") != python:
         problems.append(f"{path.name}: the ABI tag {abi} is not the interpreter's ({python})")
     interpreter = f"{python[2]}.{python[3:]}{'t' if abi.endswith('t') else ''}"
@@ -242,6 +252,9 @@ def main() -> int:
     parser.add_argument("directory", type=Path, help="where the wheels and the sdist are")
     parser.add_argument("--version", default=None, help="the version (default: Cargo.toml's)")
     parser.add_argument("--pythons", default=None, help="the interpreters every platform has a wheel for")
+    parser.add_argument(
+        "--platform", action="append", default=[], help="a platform the wheels are for (each one given has wheels)"
+    )
     parser.add_argument("--best-effort", action="append", default=[], help="a platform whose wheels may be missing")
     parser.add_argument("--no-sdist", action="store_true", help="check wheels only")
     parser.add_argument("--summary", type=Path, default=None, help="append a Markdown table of what was checked")
@@ -269,13 +282,23 @@ def main() -> int:
             built[platform].add(interpreter)
     for sdist in sdists:
         problems += check_sdist(sdist, version, files)
+    if args.platform:
+        # A platform is named by any of its wheels' tags (manylinux2014_x86_64 for
+        # manylinux_2_17_x86_64.manylinux2014_x86_64).
+        def named(tags: str) -> str | None:
+            return next((name for name in args.platform if name in tags.split(".")), None)
+
+        problems += [f"{tags}: wheels for a platform --platform does not name" for tags in built if not named(tags)]
+        found = {named(tags) for tags in built}
+        missing_platforms = [name for name in args.platform if name not in found and name not in args.best_effort]
+        problems += [f"no wheels for {name}" for name in missing_platforms]
     if args.pythons is not None:
         pythons = args.pythons.split()
         for platform, interpreters in sorted(built.items()):
             if unexpected := interpreters - set(pythons):
                 problems.append(f"{platform}: wheels for {', '.join(sorted(unexpected))}, which --pythons leaves out")
             missing = [python for python in pythons if python not in interpreters]
-            if missing and platform not in args.best_effort:
+            if missing and not set(platform.split(".")) & set(args.best_effort):
                 problems.append(f"{platform}: no wheel for Python {', '.join(missing)}")
     if args.summary is not None:
         with args.summary.open("a", encoding="utf-8") as summary:

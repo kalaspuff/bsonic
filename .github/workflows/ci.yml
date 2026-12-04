@@ -252,7 +252,7 @@ jobs:
       - name: What the sdist and a wheel for each interpreter hold, and their metadata (as the release checks them)
         run: |
           ls -l dist
-          python3 scripts/check_dist.py dist --pythons "$PYTHONS"
+          python3 scripts/check_dist.py dist --pythons "$PYTHONS" --platform musllinux_1_2_aarch64
           uvx --from "twine==$TWINE_VERSION" twine check --strict dist/*
       - uses: actions/upload-artifact@v7
         with:
