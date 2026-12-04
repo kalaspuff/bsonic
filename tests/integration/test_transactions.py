@@ -1,0 +1,255 @@
+"""Transactions on replica sets and sharded clusters, and their refusal on a standalone server."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+
+import pytest
+
+import bsonic
+from tests.integration.conftest import FailPoints
+
+TRANSIENT = "TransientTransactionError"
+UNKNOWN = "UnknownTransactionCommitResult"
+WRITE_CONCERN_FAILED = {"code": 64, "codeName": "WriteConcernFailed", "errmsg": "waiting for replication timed out"}
+
+
+@pytest.fixture
+def replicated(topology: str) -> None:
+    if topology == "standalone":
+        pytest.skip("transactions need a replica set or a sharded cluster")
+
+
+@pytest.fixture
+async def accounts(collection: bsonic.Collection) -> bsonic.Collection:
+    """Two accounts (created before the transactions, as a sharded cluster of MongoDB 7.0 wants)."""
+    await collection.insert_many([{"_id": "a", "balance": 100}, {"_id": "b", "balance": 0}])
+    return collection
+
+
+async def balances(accounts: bsonic.Collection) -> dict[str, int]:
+    return {account["_id"]: account["balance"] async for account in accounts.find({})}
+
+
+def transfer(
+    accounts: bsonic.Collection, amount: int, runs: list[bsonic.Session] | None = None
+) -> Callable[[bsonic.Session], Awaitable[int]]:
+    """A transaction's function: moves ``amount`` from account a to b, and returns a's balance."""
+
+    async def transfer(session: bsonic.Session) -> int:
+        if runs is not None:
+            runs.append(session)
+        await accounts.update_one({"_id": "a"}, {"$inc": {"balance": -amount}}, session=session)
+        await accounts.update_one({"_id": "b"}, {"$inc": {"balance": amount}}, session=session)
+        source = await accounts.find_one({"_id": "a"}, session=session)
+        assert source is not None
+        return source["balance"]
+
+    return transfer
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_a_transaction_applies_its_writes_together(client: bsonic.Client, accounts: bsonic.Collection) -> None:
+    async def transfer(session: bsonic.Session) -> int:
+        assert session.in_transaction
+        await accounts.update_one({"_id": "a"}, {"$inc": {"balance": -30}}, session=session)
+        await accounts.insert_one({"_id": "c", "balance": 30}, session=session)
+        # Its writes are seen in the transaction, and not outside before the commit.
+        assert await accounts.count_documents({}, session=session) == 3
+        assert await accounts.find_one({"_id": "c"}) is None
+        assert await balances(accounts) == {"a": 100, "b": 0}
+        return 70
+
+    assert await client.run_transaction(transfer) == 70
+    assert await balances(accounts) == {"a": 70, "b": 0, "c": 30}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_transactions_read_from_the_primary_whatever_the_clients_read_preference(
+    mongodb_uri: str, accounts: bsonic.Collection
+) -> None:
+    async with bsonic.Client(mongodb_uri, read_preference="secondaryPreferred") as client:
+        items = client[accounts.database.name][accounts.name]
+        assert await client.run_transaction(transfer(items, 10)) == 90
+    assert await balances(accounts) == {"a": 90, "b": 10}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_an_exception_aborts_the_transaction(client: bsonic.Client, accounts: bsonic.Collection) -> None:
+    async def fails(session: bsonic.Session) -> None:
+        await accounts.update_one({"_id": "a"}, {"$inc": {"balance": -30}}, session=session)
+        raise LookupError("no account c")
+
+    with pytest.raises(LookupError):
+        await client.run_transaction(fails)
+    assert await balances(accounts) == {"a": 100, "b": 0}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_transactions_can_be_run_step_by_step(client: bsonic.Client, accounts: bsonic.Collection) -> None:
+    async with client.start_session() as session:
+        with pytest.raises(bsonic.ValidationError):
+            await session.commit_transaction()  # none started
+        await session.start_transaction(write_concern=bsonic.WriteConcern(w="majority"), max_commit_time=5)
+        assert session.in_transaction
+        assert repr(session) == "<bsonic.Session in a transaction>"
+        with pytest.raises(bsonic.ValidationError):
+            await session.start_transaction()  # one is in progress
+        await accounts.update_one({"_id": "a"}, {"$set": {"balance": 1}}, session=session)
+        await session.abort_transaction()
+        assert not session.in_transaction
+        assert await balances(accounts) == {"a": 100, "b": 0}
+
+        await session.start_transaction(read_concern="majority")
+        await accounts.update_one({"_id": "a"}, {"$set": {"balance": 2}}, session=session)
+        await session.commit_transaction()
+        assert await balances(accounts) == {"a": 2, "b": 0}
+
+        # Ending the session aborts the transaction in progress.
+        await session.start_transaction()
+        await accounts.update_one({"_id": "a"}, {"$set": {"balance": 3}}, session=session)
+    assert session.ended
+    assert await balances(accounts) == {"a": 2, "b": 0}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_write_conflicts_run_the_transaction_again(client: bsonic.Client, accounts: bsonic.Collection) -> None:
+    retried = asyncio.Event()
+    retries: list[bsonic.Event] = []
+
+    def on_retry(event: bsonic.Event) -> None:
+        retries.append(event)
+        retried.set()
+
+    client.on("transaction.retry", on_retry)
+    runs: list[bsonic.Session] = []
+    async with client.start_session() as holder:
+        # Another transaction holds a write on account a until it commits.
+        await holder.start_transaction()
+        await accounts.update_one({"_id": "a"}, {"$inc": {"balance": -50}}, session=holder)
+        conflicting = asyncio.ensure_future(client.run_transaction(transfer(accounts, 10, runs)))
+        await asyncio.wait_for(retried.wait(), 10)
+        await holder.commit_transaction()
+        assert await conflicting == 40
+    assert len(runs) >= 2
+    assert retries[0].fields["retry"] == "transaction"
+    assert retries[0].fields["code_name"] == "WriteConflict"
+    assert await balances(accounts) == {"a": 40, "b": 10}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_write_conflicts_until_the_timeout_raise_transaction_conflict(
+    client: bsonic.Client, accounts: bsonic.Collection
+) -> None:
+    async with client.start_session() as holder:
+        await holder.start_transaction()
+        await accounts.update_one({"_id": "a"}, {"$inc": {"balance": -50}}, session=holder)
+        with pytest.raises(bsonic.TransactionConflictError, match="nothing was applied") as caught:
+            await client.run_transaction(transfer(accounts, 10), timeout=0.3)
+        await holder.abort_transaction()
+    assert caught.value.retryable
+    assert caught.value.code_name == "WriteConflict"
+    assert TRANSIENT in caught.value.labels
+    assert await balances(accounts) == {"a": 100, "b": 0}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_transient_operation_errors_run_the_transaction_again(
+    client: bsonic.Client, accounts: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    runs: list[bsonic.Session] = []
+    async with fail_points.fail(["update"], errorCode=112, errorLabels=[TRANSIENT]):  # WriteConflict
+        assert await client.run_transaction(transfer(accounts, 10, runs)) == 90
+    assert len(runs) == 2
+    assert await balances(accounts) == {"a": 90, "b": 10}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_transient_commit_errors_run_the_transaction_again(
+    client: bsonic.Client, accounts: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    runs: list[bsonic.Session] = []
+    async with fail_points.fail(["commitTransaction"], errorCode=251, errorLabels=[TRANSIENT]):  # NoSuchTransaction
+        assert await client.run_transaction(transfer(accounts, 10, runs)) == 90
+    assert len(runs) == 2
+    assert await balances(accounts) == {"a": 90, "b": 10}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_an_unknown_commit_result_is_committed_again_but_never_run_again(
+    client: bsonic.Client, accounts: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    runs: list[bsonic.Session] = []
+    retries: list[bsonic.Event] = []
+    client.on("transaction.retry", retries.append)
+    # The commit is applied, and its reply says it was not acknowledged as asked.
+    async with fail_points.fail(["commitTransaction"], writeConcernError=WRITE_CONCERN_FAILED):
+        assert await client.run_transaction(transfer(accounts, 10, runs)) == 90
+    assert len(runs) == 1
+    assert [event.fields["retry"] for event in retries] == ["commit"]
+    assert await balances(accounts) == {"a": 90, "b": 10}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_a_commit_outcome_unknown_at_the_timeout_raises_write_outcome_unknown(
+    client: bsonic.Client, accounts: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    runs: list[bsonic.Session] = []
+    async with fail_points.fail(["commitTransaction"], times=1000, writeConcernError=WRITE_CONCERN_FAILED):
+        with pytest.raises(bsonic.WriteOutcomeUnknownError, match="may have been applied") as caught:
+            await client.run_transaction(transfer(accounts, 10, runs), timeout=0.3)
+    assert len(runs) == 1
+    error = caught.value
+    assert not error.retryable
+    assert error.code == 64
+    assert UNKNOWN in error.labels
+    # Here it was applied: the server ran each commit before reporting the write concern error.
+    assert await balances(accounts) == {"a": 90, "b": 10}
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_cancelling_aborts_the_transaction(client: bsonic.Client, accounts: bsonic.Collection) -> None:
+    updated = asyncio.Event()
+
+    async def waits(session: bsonic.Session) -> None:
+        await accounts.update_one({"_id": "a"}, {"$inc": {"balance": -50}}, session=session)
+        updated.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.ensure_future(client.run_transaction(waits))
+    await asyncio.wait_for(updated.wait(), 10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The aborted transaction holds no write: another one on the same account commits at once.
+    assert await client.run_transaction(transfer(accounts, 10), timeout=5) == 90
+    assert await balances(accounts) == {"a": 90, "b": 10}
+
+
+async def test_a_standalone_server_refuses_transactions(
+    mongodb_uri: str, app_name: str, collection: bsonic.Collection, topology: str
+) -> None:
+    if topology != "standalone":
+        pytest.skip("a standalone server refuses transactions")
+    runs: list[bsonic.Session] = []
+
+    async def inserts(session: bsonic.Session) -> None:
+        runs.append(session)
+        await collection.insert_one({"_id": 1}, session=session)
+
+    # A client that has not found out what it is connected to: the server refuses the first operation.
+    async with bsonic.Client(mongodb_uri, app_name=app_name) as fresh:
+        items = fresh[collection.database.name][collection.name]
+        with pytest.raises(bsonic.UnsupportedTopologyError) as caught:
+            await fresh.run_transaction(lambda session: items.insert_one({"_id": 1}, session=session))
+        assert (caught.value.code, caught.value.code_name) == (20, "IllegalOperation")
+    # A client that knows: refused when the transaction starts.
+    await collection.count_documents({})
+    with pytest.raises(bsonic.UnsupportedTopologyError, match="transactions need a replica set") as caught:
+        await collection.database.client.run_transaction(inserts)
+    assert caught.value.code == 20
+    assert not caught.value.retryable
+    assert isinstance(caught.value, bsonic.ConfigurationError)
+    assert runs == []
+    assert await collection.count_documents({}) == 0

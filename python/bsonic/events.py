@@ -54,6 +54,7 @@ class EventKind(StrEnum):
     CLIENT_CLOSED = "client.closed"
     HOOK_FAILED = "hook.failed"
     EVENTS_DROPPED = "events.dropped"
+    TRANSACTION_RETRY = "transaction.retry"
 
 
 #: Default level and description of the kinds the Python layer emits (the Rust kinds come from
@@ -66,6 +67,11 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
     EventKind.CLIENT_CLOSED: ("info", "The client was closed."),
     EventKind.HOOK_FAILED: ("error", "An event hook raised an exception (the operation was not affected)."),
     EventKind.EVENTS_DROPPED: ("warning", "Core events were dropped because the event buffer was full."),
+    EventKind.TRANSACTION_RETRY: (
+        "info",
+        "run_transaction() runs a transaction again after MongoDB aborted it, "
+        "or sends its commit again after an unknown outcome.",
+    ),
 }
 
 _LEVELS = {"debug": logging.DEBUG, "info": logging.INFO, "warning": logging.WARNING, "error": logging.ERROR}

@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bson::{RawBson, RawDocument, RawDocumentBuf, cstr};
-use tokio::sync::{Mutex, MutexGuard, OnceCell};
+use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 
 use crate::backend::driver::DriverBackend;
 use crate::backend::{
@@ -17,7 +17,7 @@ use crate::backend::{
     UpdateRequest,
 };
 use crate::config::ClientConfig;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result, UNKNOWN_TRANSACTION_COMMIT_RESULT};
 use crate::events::{Event, EventBus, EventKind};
 use crate::metrics::{Metrics, Operation};
 use crate::{oid, validate};
@@ -43,8 +43,13 @@ pub struct Client {
 /// A session of a [`Client`] ([`Client::start_session`]): the operations given it see each
 /// other's writes in order (causal consistency), and it runs one transaction at a time.
 ///
-/// Cheap to clone: clones are the same session. One operation uses it at a time; the others wait
-/// their turn, within their `timeout`. The session ends when its last clone is dropped, and a
+/// Cheap to clone: clones are the same session. One operation uses it at a time: an operation
+/// given a session that another one is using fails at once ([`ErrorKind::InvalidArgument`]),
+/// rather than wait, since two callers that share a session would see each other's operations
+/// in an order neither chose. An abort and the end of the session wait for that operation
+/// instead. A commit, an abort or the end of the session, once started, runs to its end even when
+/// its caller stops waiting (a timeout, or a dropped future); the next operation waits for it.
+/// The session ends with [`Client::end_session`], or when its last clone is dropped; a
 /// transaction still in progress then is aborted.
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -55,34 +60,132 @@ pub struct Session {
 struct SessionInner {
     /// The client that started the session (a `Weak`, so that its address stays its own).
     client: Weak<Inner>,
-    port: Mutex<Box<dyn SessionPort>>,
+    /// The backend's session; `None` once the session has ended.
+    port: Arc<Mutex<Option<Box<dyn SessionPort>>>>,
     in_transaction: AtomicBool,
+    /// An operation is using the session (its caller still waits for it).
+    busy: AtomicBool,
+    ended: AtomicBool,
+    options: SessionOptions,
 }
 
-type SessionGuard<'s> = Option<MutexGuard<'s, Box<dyn SessionPort>>>;
+/// A caller's use of a session: the session is busy until it is dropped.
+struct Busy<'s>(&'s AtomicBool);
 
-/// The session of a guard, as the backend takes it.
-fn port<'g>(guard: &'g mut SessionGuard<'_>) -> Option<&'g mut dyn SessionPort> {
-    match guard {
-        Some(guard) => Some(guard.as_mut()),
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// An operation's turn with a session: no other caller uses it, and the backend's session is
+/// locked.
+struct Turn<'s> {
+    _busy: Busy<'s>,
+    port: OwnedMutexGuard<Option<Box<dyn SessionPort>>>,
+}
+
+/// The session of a turn, as the backend takes it.
+fn port<'t>(turn: &'t mut Option<Turn<'_>>) -> Option<&'t mut dyn SessionPort> {
+    match turn {
+        Some(turn) => turn.port.as_mut().map(|port| port.as_mut() as &mut dyn SessionPort),
         None => None,
     }
 }
 
 impl Session {
-    /// Whether a transaction is in progress: started, and neither committed nor aborted.
+    /// Whether a transaction is in progress: started, and neither committed nor aborted. Once a
+    /// commit is sent, the transaction is no longer in progress, whatever the commit's outcome:
+    /// [`Client::commit_transaction`] may be called again after an error labelled
+    /// `UnknownTransactionCommitResult`.
     pub fn in_transaction(&self) -> bool {
         self.inner.in_transaction.load(Ordering::Acquire)
     }
 
+    /// Whether the session has ended ([`Client::end_session`]).
+    pub fn has_ended(&self) -> bool {
+        self.inner.ended.load(Ordering::Acquire)
+    }
+
+    /// The options the session was started with.
+    pub fn options(&self) -> &SessionOptions {
+        &self.inner.options
+    }
+
+    /// Whether `self` and `other` are the same session (clones of one).
+    pub fn same_as(&self, other: &Session) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Starts a transaction: the operations given this session until
     /// [`Client::commit_transaction`] (or [`Client::abort_transaction`]) are applied together, or
-    /// not at all. Transactions need a replica set or a sharded cluster.
+    /// not at all. Transactions need a replica set or a sharded cluster: on a standalone server,
+    /// this (or, while the client has not yet found out what it talks to, the first operation of
+    /// the transaction) fails with [`ErrorKind::UnsupportedTopology`].
     pub async fn start_transaction(&self, options: TransactionOptions) -> Result<()> {
-        let mut port = self.inner.port.lock().await;
-        let result = port.start_transaction(options).await;
-        self.inner.in_transaction.store(port.in_transaction(), Ordering::Release);
-        result.map_err(|error| error.with_operation("start_transaction"))
+        let started = async {
+            let mut turn = self.turn().await?;
+            let port = turn.port.as_mut().ok_or_else(ended)?;
+            let result = port.start_transaction(options).await;
+            self.inner.in_transaction.store(port.in_transaction(), Ordering::Release);
+            result
+        };
+        started.await.map_err(|error| error.with_operation("start_transaction"))
+    }
+
+    /// The session's turn: refused while another caller uses it, or once it has ended; waits for
+    /// a commit, an abort or an end that a caller stopped waiting for.
+    async fn turn(&self) -> Result<Turn<'_>> {
+        if self.has_ended() {
+            return Err(ended());
+        }
+        if self.inner.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err(Error::invalid_argument(
+                "the session is in use by another operation: a session runs one operation at a time, so await \
+                 each operation (and each batch of its cursors) before starting the next, or give each task a \
+                 session of its own",
+            ));
+        }
+        let busy = Busy(&self.inner.busy);
+        let port = Arc::clone(&self.inner.port).lock_owned().await;
+        if port.is_none() {
+            return Err(ended());
+        }
+        Ok(Turn { _busy: busy, port })
+    }
+}
+
+fn ended() -> Error {
+    Error::invalid_argument("the session has ended: start a new session")
+}
+
+/// Runs `work` with the backend's session of `turn` on a task of its own, so that it finishes
+/// even when the caller stops waiting (a commit or an abort must not be cut off half way), and
+/// records whether a transaction is still in progress.
+async fn detached<T, F>(inner: &Arc<SessionInner>, turn: Turn<'_>, work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: for<'p> FnOnce(&'p mut dyn SessionPort) -> futures_util::future::BoxFuture<'p, Result<T>> + Send + 'static,
+{
+    let Turn { _busy: busy, mut port } = turn;
+    let inner = Arc::clone(inner);
+    let task = tokio::spawn(async move {
+        let session = port.as_mut().ok_or_else(ended)?;
+        let result = work(session.as_mut()).await;
+        inner.in_transaction.store(session.in_transaction(), Ordering::Release);
+        result
+    });
+    let result = joined(task.await);
+    drop(busy);
+    result
+}
+
+/// The outcome of a session task: the runtime stopped it (it is shutting down), or it panicked.
+fn joined<T>(outcome: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
+    match outcome {
+        Ok(result) => result,
+        Err(error) if error.is_cancelled() => Err(Error::shutdown()),
+        Err(_) => Err(Error::new(ErrorKind::Other, "internal error: a session task panicked")),
     }
 }
 
@@ -150,53 +253,118 @@ impl Client {
         }
     }
 
-    /// Starts a session.
+    /// Starts a session. A snapshot session is not causally consistent: asking for both is
+    /// refused.
     pub async fn start_session(&self, options: SessionOptions) -> Result<Session> {
-        let port = self.call(Operation::StartSession, None, self.inner.backend.start_session(options)).await?;
+        if options.snapshot == Some(true) && options.causal_consistency == Some(true) {
+            return Err(Error::invalid_argument(
+                "a snapshot session is not causally consistent: leave causal_consistency out (or false) with snapshot",
+            )
+            .with_operation("start_session"));
+        }
+        let port = self.call(Operation::StartSession, None, self.inner.backend.start_session(options.clone())).await?;
         Ok(Session {
             inner: Arc::new(SessionInner {
                 client: Arc::downgrade(&self.inner),
                 in_transaction: AtomicBool::new(port.in_transaction()),
-                port: Mutex::new(port),
+                port: Arc::new(Mutex::new(Some(port))),
+                busy: AtomicBool::new(false),
+                ended: AtomicBool::new(false),
+                options,
             }),
         })
     }
 
     /// Commits the transaction of `session`. An error labelled `UnknownTransactionCommitResult`
-    /// leaves the outcome open: committing again is safe.
+    /// leaves the outcome open: committing again is safe. The commit runs to its end even when
+    /// the caller stops waiting; when the client's `timeout` runs out first, the error has that
+    /// label too.
     pub async fn commit_transaction(&self, session: &Session) -> Result<()> {
-        self.call(Operation::CommitTransaction, None, async {
-            let mut guard = self.lock(Some(session)).await?;
-            let port = port(&mut guard).expect("a session was given");
-            let result = port.commit_transaction().await;
-            session.inner.in_transaction.store(port.in_transaction(), Ordering::Release);
-            result
+        let committed = self.call(Operation::CommitTransaction, None, async {
+            let turn = self.lock(Some(session)).await?.expect("a session was given");
+            detached(&session.inner, turn, |port| port.commit_transaction()).await
+        });
+        committed.await.map_err(|error| {
+            // The client's own timeout: the commit may have been sent, and may still be applied.
+            if error.kind == ErrorKind::Timeout && error.code.is_none() {
+                error.with_labels([UNKNOWN_TRANSACTION_COMMIT_RESULT])
+            } else {
+                error
+            }
         })
-        .await
     }
 
-    /// Aborts the transaction of `session`: its writes are discarded.
+    /// Aborts the transaction of `session`: its writes are discarded. Unlike other operations,
+    /// an abort waits for the operation using the session, if any, rather than fail (the caller
+    /// of that operation may have stopped waiting for it, and a transaction must be abortable
+    /// then); it runs to its end even when its own caller stops waiting.
     pub async fn abort_transaction(&self, session: &Session) -> Result<()> {
         self.call(Operation::AbortTransaction, None, async {
-            let mut guard = self.lock(Some(session)).await?;
-            let port = port(&mut guard).expect("a session was given");
-            let result = port.abort_transaction().await;
-            session.inner.in_transaction.store(port.in_transaction(), Ordering::Release);
-            result
+            if !std::ptr::eq(session.inner.client.as_ptr(), Arc::as_ptr(&self.inner)) {
+                return Err(other_client());
+            }
+            if session.has_ended() {
+                return Err(ended());
+            }
+            let port = Arc::clone(&session.inner.port);
+            let inner = Arc::clone(&session.inner);
+            let task = tokio::spawn(async move {
+                let mut port = port.lock_owned().await;
+                let session = port.as_mut().ok_or_else(ended)?;
+                let result = session.abort_transaction().await;
+                inner.in_transaction.store(session.in_transaction(), Ordering::Release);
+                result
+            });
+            joined(task.await)
         })
         .await
     }
 
-    /// The session's turn: waits for the operation using it, if any. Refuses a session of
-    /// another client.
-    async fn lock<'s>(&self, session: Option<&'s Session>) -> Result<SessionGuard<'s>> {
-        let Some(session) = session else { return Ok(None) };
+    /// Ends `session`: aborts its transaction, if one is in progress, and gives the server's
+    /// session back to the pool. Later operations given it fail. Waits for the operation using
+    /// it, if any; runs to its end even when the caller stops waiting. Ending an ended session
+    /// does nothing.
+    pub async fn end_session(&self, session: &Session) -> Result<()> {
         if !std::ptr::eq(session.inner.client.as_ptr(), Arc::as_ptr(&self.inner)) {
+            return Err(other_client());
+        }
+        if session.inner.ended.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let port = Arc::clone(&session.inner.port);
+        let inner = Arc::clone(&session.inner);
+        let task = tokio::spawn(async move {
+            let mut port = port.lock_owned().await;
+            if let Some(mut session) = port.take()
+                && session.in_transaction()
+            {
+                // The abort's errors are the server's business: the transaction ends either way.
+                let _ = session.abort_transaction().await;
+            }
+            inner.in_transaction.store(false, Ordering::Release);
+        });
+        joined(task.await.map(Ok))
+    }
+
+    /// The session's turn for a write: [`Client::lock`], refusing a snapshot session, which only
+    /// reads (the server refuses its writes too, with a message about read concerns).
+    async fn lock_for_write<'s>(&self, session: Option<&'s Session>) -> Result<Option<Turn<'s>>> {
+        if session.is_some_and(|session| session.inner.options.snapshot == Some(true)) {
             return Err(Error::invalid_argument(
-                "the session was started by another client: use it with the client that started it",
+                "a snapshot session only reads: run the write without this session, or in a session without snapshot \
+                 reads",
             ));
         }
-        Ok(Some(session.inner.port.lock().await))
+        self.lock(session).await
+    }
+
+    /// The session's turn ([`Session::turn`]). Refuses a session of another client.
+    async fn lock<'s>(&self, session: Option<&'s Session>) -> Result<Option<Turn<'s>>> {
+        let Some(session) = session else { return Ok(None) };
+        if !std::ptr::eq(session.inner.client.as_ptr(), Arc::as_ptr(&self.inner)) {
+            return Err(other_client());
+        }
+        session.turn().await.map(Some)
     }
 
     /// Runs `future` as `operation`: refused once the client is closed, limited to the client's
@@ -281,8 +449,8 @@ impl Client {
             return Err(Error::invalid_argument("a command must not be empty").with_operation("command"));
         }
         self.call(Operation::Command, None, async {
-            let mut guard = self.lock(session).await?;
-            self.inner.backend.command(database, command, port(&mut guard)).await
+            let mut turn = self.lock(session).await?;
+            self.inner.backend.command(database, command, port(&mut turn)).await
         })
         .await
     }
@@ -311,8 +479,8 @@ impl Client {
     ) -> Result<RawBson> {
         let (document, id) = with_id(document).map_err(|error| error.with_operation("insert_one"))?;
         self.call(Operation::InsertOne, Some(namespace), async {
-            let mut guard = self.lock(session).await?;
-            self.inner.backend.insert_one(namespace, document, port(&mut guard)).await
+            let mut turn = self.lock_for_write(session).await?;
+            self.inner.backend.insert_one(namespace, document, port(&mut turn)).await
         })
         .await?;
         Ok(id)
@@ -341,8 +509,8 @@ impl Client {
             .into_iter()
             .unzip();
         let inserting = async {
-            let mut guard = self.lock(session).await?;
-            self.inner.backend.insert_many(namespace, documents, ordered, port(&mut guard)).await
+            let mut turn = self.lock_for_write(session).await?;
+            self.inner.backend.insert_many(namespace, documents, ordered, port(&mut turn)).await
         };
         match self.call(Operation::InsertMany, Some(namespace), inserting).await {
             Ok(()) => Ok(ids),
@@ -364,8 +532,8 @@ impl Client {
         session: Option<&Session>,
     ) -> Result<CursorPage> {
         self.call(Operation::Find, Some(namespace), async {
-            let mut guard = self.lock(session).await?;
-            self.inner.backend.find(namespace, request, port(&mut guard)).await
+            let mut turn = self.lock(session).await?;
+            self.inner.backend.find(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -378,8 +546,8 @@ impl Client {
         session: Option<&Session>,
     ) -> Result<Option<RawDocumentBuf>> {
         self.call(Operation::FindOne, Some(namespace), async {
-            let mut guard = self.lock(session).await?;
-            self.inner.backend.find_one(namespace, request, port(&mut guard)).await
+            let mut turn = self.lock(session).await?;
+            self.inner.backend.find_one(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -388,8 +556,8 @@ impl Client {
     /// cursor was opened in, if any.
     pub async fn get_more(&self, cursor: &mut dyn CursorPort, session: Option<&Session>) -> Result<Option<Batch>> {
         self.call(Operation::GetMore, None, async {
-            let mut guard = self.lock(session).await?;
-            cursor.next_batch(port(&mut guard)).await
+            let mut turn = self.lock(session).await?;
+            cursor.next_batch(port(&mut turn)).await
         })
         .await
     }
@@ -408,8 +576,8 @@ impl Client {
         }
         .map_err(|error| error.with_operation(operation.as_str()))?;
         self.call(operation, Some(namespace), async {
-            let mut guard = self.lock(session).await?;
-            self.inner.backend.update(namespace, request, port(&mut guard)).await
+            let mut turn = self.lock_for_write(session).await?;
+            self.inner.backend.update(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -423,8 +591,8 @@ impl Client {
     ) -> Result<UpdateOutput> {
         validate::replacement(&request.replacement).map_err(|error| error.with_operation("replace_one"))?;
         self.call(Operation::ReplaceOne, Some(namespace), async {
-            let mut guard = self.lock(session).await?;
-            self.inner.backend.replace_one(namespace, request, port(&mut guard)).await
+            let mut turn = self.lock_for_write(session).await?;
+            self.inner.backend.replace_one(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -439,8 +607,8 @@ impl Client {
     ) -> Result<u64> {
         let operation = if request.many { Operation::DeleteMany } else { Operation::DeleteOne };
         self.call(operation, Some(namespace), async {
-            let mut guard = self.lock(session).await?;
-            self.inner.backend.delete(namespace, request, port(&mut guard)).await
+            let mut turn = self.lock_for_write(session).await?;
+            self.inner.backend.delete(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -457,8 +625,8 @@ impl Client {
             request.limit = None;
         }
         self.call(Operation::CountDocuments, Some(namespace), async {
-            let mut guard = self.lock(session).await?;
-            self.inner.backend.count_documents(namespace, request, port(&mut guard)).await
+            let mut turn = self.lock(session).await?;
+            self.inner.backend.count_documents(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -474,8 +642,8 @@ impl Client {
         validate::pipeline(request.pipeline.iter().map(AsRef::as_ref))
             .map_err(|error| error.with_operation("aggregate"))?;
         self.call(Operation::Aggregate, Some(namespace), async {
-            let mut guard = self.lock(session).await?;
-            self.inner.backend.aggregate(namespace, request, port(&mut guard)).await
+            let mut turn = self.lock(session).await?;
+            self.inner.backend.aggregate(namespace, request, port(&mut turn)).await
         })
         .await
     }
@@ -515,6 +683,10 @@ impl Client {
     pub async fn drop_collection(&self, namespace: &Namespace) -> Result<()> {
         self.call(Operation::Drop, Some(namespace), self.inner.backend.drop_collection(namespace)).await
     }
+}
+
+fn other_client() -> Error {
+    Error::invalid_argument("the session was started by another client: use it with the client that started it")
 }
 
 /// `document` with an `_id` (a new ObjectId put first when it has none), and the `_id`.

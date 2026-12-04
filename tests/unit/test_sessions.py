@@ -1,0 +1,347 @@
+"""Sessions and the transaction runner without a server: MongoDB's retry rules, on a scripted session."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+from typing import Any
+
+import pytest
+
+import bsonic
+from bsonic import errors
+
+#: Nothing listens on port 1: nothing in these tests connects.
+UNREACHABLE = "mongodb://127.0.0.1:1/"
+TRANSIENT = "TransientTransactionError"
+UNKNOWN = "UnknownTransactionCommitResult"
+
+
+def failure[E: bsonic.BsonicError](
+    kind: type[E], *labels: str, code: int | None = None, code_name: str | None = None
+) -> E:
+    error = kind("scripted")
+    error.message = "scripted"
+    error.labels = labels
+    error.code = code
+    error.code_name = code_name
+    return error
+
+
+class ScriptedSession:
+    """Stands in for the native session: records the calls, and fails commits as scripted."""
+
+    def __init__(self, *commits: BaseException | None) -> None:
+        self.in_transaction = False
+        self.commits = list(commits)
+        self.calls: list[str] = []
+        self.options: dict[str, Any] = {}
+        self.ended = False
+
+    async def start_transaction(self, **options: Any) -> None:
+        assert not self.in_transaction, "a transaction is in progress already"
+        self.calls.append("start")
+        self.options = options
+        self.in_transaction = True
+
+    async def commit_transaction(self) -> None:
+        self.calls.append("commit")
+        self.in_transaction = False
+        if self.commits and (error := self.commits.pop(0)) is not None:
+            raise error
+
+    async def abort_transaction(self) -> None:
+        self.calls.append("abort")
+        self.in_transaction = False
+
+    async def end(self) -> None:
+        self.calls.append("end")
+        self.ended = True
+
+
+def scripted(*commits: BaseException | None) -> tuple[bsonic.Client, bsonic.Session, ScriptedSession]:
+    client = bsonic.Client(UNREACHABLE)
+    session = client.start_session()
+    native = ScriptedSession(*commits)
+    session._native = native  # type: ignore[assignment]
+    return client, session, native
+
+
+class Function:
+    """A transaction's function that raises the scripted errors, one per run, then returns."""
+
+    def __init__(self, *errors: BaseException) -> None:
+        self.errors = list(errors)
+        self.runs = 0
+        self.sessions: list[bsonic.Session] = []
+
+    async def __call__(self, session: bsonic.Session) -> str:
+        self.runs += 1
+        self.sessions.append(session)
+        assert session.in_transaction
+        if self.errors:
+            raise self.errors.pop(0)
+        return f"run {self.runs}"
+
+
+async def test_run_transaction_commits_and_returns_the_result() -> None:
+    _, session, native = scripted()
+    function = Function()
+    assert await session.run_transaction(function) == "run 1"
+    assert native.calls == ["start", "commit"]
+    assert function.sessions == [session]
+    assert native.options == {"read_concern": "snapshot", "write_concern": None, "max_commit_time": None}
+
+
+async def test_options_reach_the_transaction() -> None:
+    _, session, native = scripted()
+    write_concern = bsonic.WriteConcern(w="majority", journal=True)
+    await session.run_transaction(
+        Function(), read_concern="majority", write_concern=write_concern, max_commit_time=timedelta(seconds=2)
+    )
+    assert native.options == {
+        "read_concern": "majority",
+        "write_concern": write_concern.to_core(),
+        "max_commit_time": 2.0,
+    }
+
+
+async def test_a_transient_error_runs_the_function_again() -> None:
+    client, session, native = scripted()
+    retries: list[bsonic.Event] = []
+    client.on("transaction.retry", retries.append)
+    function = Function(failure(errors.CommandError, TRANSIENT, code=112, code_name="WriteConflict"))
+    assert await session.run_transaction(function) == "run 2"
+    assert native.calls == ["start", "abort", "start", "commit"]
+    assert [event.fields["retry"] for event in retries] == ["transaction"]
+    assert retries[0].fields["attempt"] == 1
+    assert retries[0].fields["code"] == 112
+    assert retries[0].fields["code_name"] == "WriteConflict"
+    assert retries[0].fields["error"] == "CommandError"
+    assert retries[0].message == "retrying the transaction after WriteConflict (attempt 1)"
+
+
+async def test_other_errors_abort_and_are_raised() -> None:
+    _, session, native = scripted()
+    function = Function(LookupError("no such account"))
+    with pytest.raises(LookupError, match="no such account"):
+        await session.run_transaction(function)
+    assert native.calls == ["start", "abort"]
+    assert function.runs == 1
+    # A server error without the label is not retried either.
+    function = Function(failure(errors.CommandError, code=2, code_name="BadValue"))
+    with pytest.raises(errors.CommandError):
+        await session.run_transaction(function)
+    assert function.runs == 1
+
+
+async def test_a_transient_commit_error_runs_the_function_again() -> None:
+    _, session, native = scripted(failure(errors.CommandError, TRANSIENT, code=251, code_name="NoSuchTransaction"))
+    function = Function()
+    assert await session.run_transaction(function) == "run 2"
+    assert native.calls == ["start", "commit", "start", "commit"]
+
+
+async def test_an_unknown_commit_result_commits_again_without_running_the_function() -> None:
+    client, session, native = scripted(failure(errors.NetworkError, UNKNOWN), failure(errors.NetworkError, UNKNOWN))
+    retries: list[bsonic.Event] = []
+    client.on("transaction.retry", retries.append)
+    function = Function()
+    assert await session.run_transaction(function) == "run 1"
+    assert native.calls == ["start", "commit", "commit", "commit"]
+    assert function.runs == 1
+    assert [event.fields["retry"] for event in retries] == ["commit", "commit"]
+    assert retries[0].message.startswith("retrying the commit after NetworkError")
+
+
+async def test_an_outcome_still_unknown_at_the_deadline_raises_write_outcome_unknown() -> None:
+    _, session, native = scripted(*[failure(errors.NetworkError, UNKNOWN, code=6, code_name="HostUnreachable")] * 1000)
+    function = Function()
+    with pytest.raises(errors.WriteOutcomeUnknownError, match="may have been applied") as raised:
+        await session.run_transaction(function, timeout=0.05)
+    assert function.runs == 1
+    assert native.calls.count("start") == 1
+    assert native.calls.count("commit") >= 2
+    error = raised.value
+    assert not error.retryable
+    assert (error.code, error.code_name) == (6, "HostUnreachable")
+    assert UNKNOWN in error.labels
+    assert isinstance(error.__cause__, errors.NetworkError)
+
+
+async def test_aborted_after_an_unknown_commit_is_not_run_again() -> None:
+    _, session, native = scripted(
+        failure(errors.NetworkError, UNKNOWN),
+        failure(errors.CommandError, TRANSIENT, code=251, code_name="NoSuchTransaction"),
+    )
+    function = Function()
+    with pytest.raises(errors.TransactionConflictError, match="nothing was applied") as raised:
+        await session.run_transaction(function)
+    assert function.runs == 1
+    assert native.calls == ["start", "commit", "commit"]
+    assert raised.value.code == 251
+    assert raised.value.retryable
+
+
+async def test_another_error_after_an_unknown_commit_leaves_the_outcome_unknown() -> None:
+    _, session, _ = scripted(failure(errors.NetworkError, UNKNOWN), failure(errors.CommandError, code=8000))
+    function = Function()
+    with pytest.raises(errors.WriteOutcomeUnknownError) as raised:
+        await session.run_transaction(function)
+    assert function.runs == 1
+    assert raised.value.code == 8000
+
+
+async def test_the_commit_time_limit_is_not_retried() -> None:
+    expired = failure(errors.OperationTimeoutError, UNKNOWN, code=50, code_name="MaxTimeMSExpired")
+    _, session, native = scripted(expired)
+    function = Function()
+    with pytest.raises(errors.WriteOutcomeUnknownError) as raised:
+        await session.run_transaction(function, max_commit_time=0.5)
+    assert native.calls == ["start", "commit"]
+    assert raised.value.code_name == "MaxTimeMSExpired"
+
+
+async def test_a_commit_error_without_labels_is_raised() -> None:
+    _, session, native = scripted(failure(errors.CommandError, code=2, code_name="BadValue"))
+    with pytest.raises(errors.CommandError):
+        await session.run_transaction(Function())
+    assert native.calls == ["start", "commit"]
+
+
+async def test_conflicts_until_the_deadline_raise_transaction_conflict() -> None:
+    _, session, native = scripted()
+    conflict = failure(errors.CommandError, TRANSIENT, code=112, code_name="WriteConflict")
+    function = Function(*[conflict] * 10_000)
+    with pytest.raises(errors.TransactionConflictError, match=r"WriteConflict.*nothing was applied") as raised:
+        await session.run_transaction(function, timeout=0.05)
+    assert function.runs >= 2
+    assert native.calls.count("start") == function.runs
+    assert native.calls.count("commit") == 0
+    error = raised.value
+    assert error.retryable
+    assert (error.code, error.code_name, error.labels) == (112, "WriteConflict", (TRANSIENT,))
+    assert error.__cause__ is conflict
+    assert not session.in_transaction
+
+
+async def test_a_function_that_commits_itself_is_not_committed_again() -> None:
+    _, session, native = scripted()
+
+    async def commits(session: bsonic.Session) -> int:
+        await session.commit_transaction()
+        return 7
+
+    assert await session.run_transaction(commits) == 7
+    assert native.calls == ["start", "commit"]
+
+
+async def test_cancelling_aborts_the_transaction() -> None:
+    _, session, native = scripted()
+    started = asyncio.Event()
+
+    async def waits(session: bsonic.Session) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.ensure_future(session.run_transaction(waits))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0)  # the abort runs in the background
+    assert native.calls == ["start", "abort"]
+    assert not session.in_transaction
+
+
+async def test_invalid_arguments_are_refused_before_anything_starts() -> None:
+    _, session, native = scripted()
+    with pytest.raises(ValueError, match="read_concern is one of 'snapshot', 'majority', 'local'"):
+        await session.run_transaction(Function(), read_concern="linearizable")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="write_concern must be a WriteConcern"):
+        await session.run_transaction(Function(), write_concern={"w": 1})  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="takes an async function"):
+        await session.run_transaction(42)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="timeout"):
+        await session.run_transaction(Function(), timeout=-1)
+    with pytest.raises(ValueError, match="read_concern"):
+        await session.start_transaction(read_concern="available")  # type: ignore[arg-type]
+    assert native.calls == []
+
+
+async def test_a_snapshot_session_runs_no_transactions() -> None:
+    client = bsonic.Client(UNREACHABLE)
+    session = client.start_session(snapshot=True)
+    assert session.snapshot
+    assert not session.causal_consistency
+    with pytest.raises(ValueError, match="a snapshot session runs no transactions"):
+        await session.run_transaction(Function())
+    with pytest.raises(ValueError, match="a snapshot session runs no transactions"):
+        await session.start_transaction()
+
+
+def test_start_session_checks_its_options() -> None:
+    client = bsonic.Client(UNREACHABLE)
+    session = client.start_session()
+    assert session.client is client
+    assert session.causal_consistency
+    assert not session.snapshot
+    assert not session.in_transaction
+    assert not session.ended
+    assert repr(session) == "<bsonic.Session causally consistent>"
+    assert not client.start_session(causal_consistency=False).causal_consistency
+    with pytest.raises(ValueError, match="a snapshot session is not causally consistent"):
+        client.start_session(snapshot=True, causal_consistency=True)
+    with pytest.raises(TypeError, match="causal_consistency must be a bool"):
+        client.start_session(causal_consistency=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="snapshot must be a bool"):
+        client.start_session(snapshot="yes")  # type: ignore[arg-type]
+
+
+async def test_a_closed_client_starts_no_session() -> None:
+    client = bsonic.Client(UNREACHABLE)
+    await client.close()
+    with pytest.raises(bsonic.ShutdownError):
+        client.start_session()
+
+
+async def test_sessions_are_checked_before_anything_is_sent() -> None:
+    client = bsonic.Client(UNREACHABLE)
+    other = bsonic.Client(UNREACHABLE)
+    collection = client["app"]["users"]
+    foreign = other.start_session()
+    with pytest.raises(ValueError, match="started by another client"):
+        collection.find({}, session=foreign)
+    with pytest.raises(ValueError, match="started by another client"):
+        collection.aggregate_raw_batches([], session=foreign)
+    with pytest.raises(ValueError, match="started by another client"):
+        await collection.insert_one({}, session=foreign)
+    with pytest.raises(TypeError, match=r"session must be a bsonic\.Session"):
+        await collection.count_documents({}, session=object())  # type: ignore[arg-type]
+    assert client.metrics().calls == 0
+
+
+async def test_an_ended_session_is_refused() -> None:
+    client, session, native = scripted()
+    async with session:
+        pass
+    assert session.ended
+    assert native.ended
+    assert repr(session) == "<bsonic.Session ended>"
+    await session.end()  # again: nothing happens
+    assert native.calls == ["end"]
+    with pytest.raises(bsonic.ValidationError, match="the session has ended"):
+        await session.start_transaction()
+    with pytest.raises(bsonic.ValidationError, match="the session has ended"):
+        await client["app"]["users"].insert_one({}, session=session)
+    with pytest.raises(bsonic.ValidationError, match="the session has ended"):
+        async with session:
+            pass
+
+
+async def test_a_session_that_never_ran_an_operation_ends_without_sending_anything() -> None:
+    client = bsonic.Client(UNREACHABLE)
+    async with client.start_session() as session:
+        assert repr(session) == "<bsonic.Session causally consistent>"
+    assert session.ended
+    assert client.metrics().calls == 0

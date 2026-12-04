@@ -85,6 +85,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<types::PyObjectId>()?;
     m.add_class::<client::PyCoreClient>()?;
     m.add_class::<client::PyCoreCursor>()?;
+    m.add_class::<client::PyCoreSession>()?;
     m.add_class::<raw::PyRawBatch>()?;
     m.add_function(wrap_pyfunction!(event_kinds, m)?)?;
     m.add_function(wrap_pyfunction!(operation_names, m)?)?;

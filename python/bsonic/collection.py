@@ -9,11 +9,12 @@ from typing import TYPE_CHECKING, Any, override
 from bsonic._utils import count, seconds
 from bsonic.cursor import Cursor, RawBatchCursor
 from bsonic.results import DeleteResult, InsertManyResult, InsertOneResult, UpdateResult
+from bsonic.session import Session
 
 if TYPE_CHECKING:
     from datetime import timedelta
 
-    from bsonic._core import CoreCursor, IndexDict, RawBatch
+    from bsonic._core import CoreCursor, CoreSession, IndexDict, RawBatch
     from bsonic.client import Client
     from bsonic.database import Database
 
@@ -134,6 +135,25 @@ def _aggregate_arguments(
     }
 
 
+def _session(client: Client, session: Session | None) -> Session | None:
+    """Checks a ``session=`` argument before anything is sent."""
+    if session is None:
+        return None
+    if not isinstance(session, Session):
+        raise TypeError(f"session must be a bsonic.Session, got {type(session).__name__}")
+    if session.client is not client:
+        raise ValueError("the session was started by another client: use it with the client that started it")
+    return session
+
+
+async def _native(client: Client, session: Session | None) -> CoreSession | None:
+    """The native session of a ``session=`` argument (started on its first use)."""
+    checked = _session(client, session)
+    if checked is None:
+        return None
+    return await checked._core_session(client)
+
+
 def _keys(keys: IndexKeys) -> Mapping[str, Any]:
     if isinstance(keys, str):
         return {keys: 1}
@@ -247,11 +267,15 @@ class Collection:
 
     # ---- writes ---------------------------------------------------------------------------
 
-    async def insert_one(self, document: Mapping[str, Any]) -> InsertOneResult:
+    async def insert_one(self, document: Mapping[str, Any], *, session: Session | None = None) -> InsertOneResult:
         """Inserts a document.
 
         A document without ``_id`` is stored with a new :class:`~bsonic.ObjectId` (the mapping
         passed in is not changed: the result has the id).
+
+        Args:
+            document: The document.
+            session: Run it in this session (and its transaction, if one is in progress).
 
         Returns:
             The ``_id`` of the document.
@@ -262,16 +286,20 @@ class Collection:
         """
         client = self._client
         core = client._core_client or await client._core()
-        inserted_id = await client._run(core.insert_one(self._database.name, self._name, document))
+        native = await _native(client, session)
+        inserted_id = await client._run(core.insert_one(self._database.name, self._name, document, session=native))
         return InsertOneResult(inserted_id)
 
-    async def insert_many(self, documents: Iterable[Mapping[str, Any]], *, ordered: bool = True) -> InsertManyResult:
+    async def insert_many(
+        self, documents: Iterable[Mapping[str, Any]], *, ordered: bool = True, session: Session | None = None
+    ) -> InsertManyResult:
         """Inserts documents, in as few round trips as MongoDB allows.
 
         Args:
             documents: The documents (at least one). Those without ``_id`` get a new ObjectId.
             ordered: Stop at the first document refused (the ones before it stay inserted).
                 With ``False``, every document is tried, which is faster on sharded clusters.
+            session: Run it in this session (and its transaction, if one is in progress).
 
         Returns:
             The ``_id`` of each document, in order.
@@ -282,7 +310,10 @@ class Collection:
         """
         client = self._client
         core = client._core_client or await client._core()
-        ids = await client._run(core.insert_many(self._database.name, self._name, documents, ordered=ordered))
+        native = await _native(client, session)
+        ids = await client._run(
+            core.insert_many(self._database.name, self._name, documents, ordered=ordered, session=native)
+        )
         return InsertManyResult(tuple(ids))
 
     async def update_one(
@@ -295,6 +326,7 @@ class Collection:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: Session | None = None,
     ) -> UpdateResult:
         """Updates the first document the filter matches.
 
@@ -308,12 +340,13 @@ class Collection:
             hint: The index to use (its name or keys).
             collation: Language-aware string comparison for the filter.
             comment: Shown with the operation in the server's logs and profiler.
+            session: Run it in this session (and its transaction, if one is in progress).
 
         Raises:
             ValidationError: ``update`` is not made of update operators (to replace a whole
                 document, use :meth:`replace_one`).
         """
-        return await self._update(filter, update, False, upsert, array_filters, hint, collation, comment)
+        return await self._update(filter, update, False, upsert, array_filters, hint, collation, comment, session)
 
     async def update_many(
         self,
@@ -325,9 +358,10 @@ class Collection:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: Session | None = None,
     ) -> UpdateResult:
         """Updates every document the filter matches (``{}`` for all); see :meth:`update_one`."""
-        return await self._update(filter, update, True, upsert, array_filters, hint, collation, comment)
+        return await self._update(filter, update, True, upsert, array_filters, hint, collation, comment, session)
 
     async def _update(
         self,
@@ -339,9 +373,11 @@ class Collection:
         hint: Hint | None,
         collation: Mapping[str, Any] | None,
         comment: str | None,
+        session: Session | None,
     ) -> UpdateResult:
         client = self._client
         core = client._core_client or await client._core()
+        native = await _native(client, session)
         matched, modified, upserted_id = await client._run(
             core.update(
                 self._database.name,
@@ -354,6 +390,7 @@ class Collection:
                 hint=_hint(hint),
                 collation=collation,
                 comment=comment,
+                session=native,
             )
         )
         return UpdateResult(matched, modified, upserted_id)
@@ -367,6 +404,7 @@ class Collection:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: Session | None = None,
     ) -> UpdateResult:
         """Replaces the first document the filter matches (its ``_id`` stays).
 
@@ -377,12 +415,14 @@ class Collection:
             hint: The index to use (its name or keys).
             collation: Language-aware string comparison for the filter.
             comment: Shown with the operation in the server's logs and profiler.
+            session: Run it in this session (and its transaction, if one is in progress).
 
         Raises:
             ValidationError: ``replacement`` contains update operators (use :meth:`update_one`).
         """
         client = self._client
         core = client._core_client or await client._core()
+        native = await _native(client, session)
         matched, modified, upserted_id = await client._run(
             core.replace_one(
                 self._database.name,
@@ -393,6 +433,7 @@ class Collection:
                 hint=_hint(hint),
                 collation=collation,
                 comment=comment,
+                session=native,
             )
         )
         return UpdateResult(matched, modified, upserted_id)
@@ -404,9 +445,10 @@ class Collection:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: Session | None = None,
     ) -> DeleteResult:
-        """Deletes the first document the filter matches."""
-        return await self._delete(filter, False, hint, collation, comment)
+        """Deletes the first document the filter matches (``session``: run it in this session)."""
+        return await self._delete(filter, False, hint, collation, comment, session)
 
     async def delete_many(
         self,
@@ -415,9 +457,10 @@ class Collection:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: Session | None = None,
     ) -> DeleteResult:
         """Deletes every document the filter matches (``{}`` for all: the filter is required)."""
-        return await self._delete(filter, True, hint, collation, comment)
+        return await self._delete(filter, True, hint, collation, comment, session)
 
     async def _delete(
         self,
@@ -426,9 +469,11 @@ class Collection:
         hint: Hint | None,
         collation: Mapping[str, Any] | None,
         comment: str | None,
+        session: Session | None,
     ) -> DeleteResult:
         client = self._client
         core = client._core_client or await client._core()
+        native = await _native(client, session)
         deleted = await client._run(
             core.delete(
                 self._database.name,
@@ -438,6 +483,7 @@ class Collection:
                 hint=_hint(hint),
                 collation=collation,
                 comment=comment,
+                session=native,
             )
         )
         return DeleteResult(deleted)
@@ -455,6 +501,7 @@ class Collection:
         max_time: float | timedelta | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: Session | None = None,
     ) -> Document | None:
         """The first document the filter matches (in ``sort`` order), or ``None``.
 
@@ -462,6 +509,7 @@ class Collection:
         """
         client = self._client
         core = client._core_client or await client._core()
+        native = await _native(client, session)
         return await client._run(
             core.find_one(
                 self._database.name,
@@ -474,6 +522,7 @@ class Collection:
                 max_time=seconds(max_time, "max_time"),
                 collation=collation,
                 comment=comment,
+                session=native,
             )
         )
 
@@ -491,6 +540,7 @@ class Collection:
         allow_disk_use: bool | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: Session | None = None,
     ) -> Cursor:
         """The documents the filter matches, as a :class:`~bsonic.Cursor` (nothing is sent yet).
 
@@ -512,6 +562,9 @@ class Collection:
             allow_disk_use: Let a large sort use temporary files on the server.
             collation: Language-aware string comparison for the filter and the sort.
             comment: Shown with the query in the server's logs and profiler.
+            session: Run the query, and read every batch, in this session (and its transaction, if
+                one is in progress). Each batch is read in the session's turn: await one before
+                using the session for something else.
 
         Raises:
             TypeError: An argument of the wrong type.
@@ -524,10 +577,12 @@ class Collection:
             projection, sort, skip, limit, batch_size, hint, max_time, allow_disk_use, collation, comment
         )
         query = {} if filter is None else filter
+        checked = _session(client, session)
 
         async def start() -> tuple[list[Document], CoreCursor[list[Document]] | None]:
             core = client._core_client or await client._core()
-            return await client._run(core.find(database, name, query, **arguments))
+            native = await _native(client, checked)
+            return await client._run(core.find(database, name, query, session=native, **arguments))
 
         return Cursor(client, start)
 
@@ -545,6 +600,7 @@ class Collection:
         allow_disk_use: bool | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: Session | None = None,
     ) -> RawBatchCursor:
         """The batches of :meth:`find` as the server sent them, not decoded (nothing is sent yet).
 
@@ -567,6 +623,7 @@ class Collection:
             allow_disk_use: Let a large sort use temporary files on the server.
             collation: Language-aware string comparison for the filter and the sort.
             comment: Shown with the query in the server's logs and profiler.
+            session: Run the query, and read every batch, in this session (see :meth:`find`).
 
         Raises:
             TypeError: An argument of the wrong type.
@@ -579,10 +636,12 @@ class Collection:
             projection, sort, skip, limit, batch_size, hint, max_time, allow_disk_use, collation, comment
         )
         query = {} if filter is None else filter
+        checked = _session(client, session)
 
         async def start() -> tuple[RawBatch, CoreCursor[RawBatch] | None]:
             core = client._core_client or await client._core()
-            return await client._run(core.find(database, name, query, raw=True, **arguments))
+            native = await _native(client, checked)
+            return await client._run(core.find(database, name, query, raw=True, session=native, **arguments))
 
         return RawBatchCursor(client, start)
 
@@ -596,6 +655,7 @@ class Collection:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: Session | None = None,
     ) -> int:
         """How many documents the filter matches (exact: the server counts them).
 
@@ -607,9 +667,11 @@ class Collection:
             hint: The index to use (its name or keys).
             collation: Language-aware string comparison for the filter.
             comment: Shown with the operation in the server's logs and profiler.
+            session: Run it in this session (and its transaction, if one is in progress).
         """
         client = self._client
         core = client._core_client or await client._core()
+        native = await _native(client, session)
         return await client._run(
             core.count_documents(
                 self._database.name,
@@ -621,6 +683,7 @@ class Collection:
                 hint=_hint(hint),
                 collation=collation,
                 comment=comment,
+                session=native,
             )
         )
 
@@ -635,6 +698,7 @@ class Collection:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: Session | None = None,
     ) -> Cursor:
         """Runs an aggregation pipeline; its results are a :class:`~bsonic.Cursor` (nothing is sent yet).
 
@@ -654,6 +718,7 @@ class Collection:
             hint: The index to use (its name or keys).
             collation: Language-aware string comparison.
             comment: Shown with the operation in the server's logs and profiler.
+            session: Run the pipeline, and read every batch, in this session (see :meth:`find`).
 
         Raises:
             TypeError: ``pipeline`` is not a list of stages.
@@ -663,10 +728,12 @@ class Collection:
         name = self._name
         stages = _stages(pipeline)
         arguments = _aggregate_arguments(batch_size, max_time, allow_disk_use, let, hint, collation, comment)
+        checked = _session(client, session)
 
         async def start() -> tuple[list[Document], CoreCursor[list[Document]] | None]:
             core = client._core_client or await client._core()
-            return await client._run(core.aggregate(database, name, stages, **arguments))
+            native = await _native(client, checked)
+            return await client._run(core.aggregate(database, name, stages, session=native, **arguments))
 
         return Cursor(client, start)
 
@@ -681,6 +748,7 @@ class Collection:
         hint: Hint | None = None,
         collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        session: Session | None = None,
     ) -> RawBatchCursor:
         """The batches of :meth:`aggregate` as the server sent them, not decoded (nothing is sent yet).
 
@@ -697,6 +765,7 @@ class Collection:
             hint: The index to use (its name or keys).
             collation: Language-aware string comparison.
             comment: Shown with the operation in the server's logs and profiler.
+            session: Run the pipeline, and read every batch, in this session (see :meth:`find`).
 
         Raises:
             TypeError: ``pipeline`` is not a list of stages.
@@ -706,10 +775,12 @@ class Collection:
         name = self._name
         stages = _stages(pipeline)
         arguments = _aggregate_arguments(batch_size, max_time, allow_disk_use, let, hint, collation, comment)
+        checked = _session(client, session)
 
         async def start() -> tuple[RawBatch, CoreCursor[RawBatch] | None]:
             core = client._core_client or await client._core()
-            return await client._run(core.aggregate(database, name, stages, raw=True, **arguments))
+            native = await _native(client, checked)
+            return await client._run(core.aggregate(database, name, stages, raw=True, session=native, **arguments))
 
         return RawBatchCursor(client, start)
 

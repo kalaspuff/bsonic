@@ -14,6 +14,7 @@ from bsonic._utils import LoopLocal, count, seconds
 from bsonic.database import Database
 from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
 from bsonic.results import MetricsSnapshot, ServerVersion
+from bsonic.session import DEFAULT_TRANSACTION_TIMEOUT, Session, TransactionReadConcern
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -415,6 +416,83 @@ class Client:
         core = self._core_client or await self._core()
         major, minor, patch = await self._run(core.server_version())
         return ServerVersion(major, minor, patch)
+
+    # ---- sessions and transactions -------------------------------------------------------
+
+    def start_session(self, *, causal_consistency: bool | None = None, snapshot: bool = False) -> Session:
+        """A session: operations given it (``session=``) see each other's writes, in order.
+
+        Nothing is sent until its first operation. Use it as ``async with``, which ends it (and
+        aborts a transaction still in progress); see :class:`~bsonic.Session`::
+
+            async with client.start_session() as session:
+                await users.insert_one({"email": "ada@example.com"}, session=session)
+                assert await users.find_one({"email": "ada@example.com"}, session=session)
+
+        Args:
+            causal_consistency: Whether a read sees the session's earlier writes and reads, in
+                order, whichever member serves it (default ``True``, as in MongoDB's drivers;
+                ``False`` for a snapshot session). On a standalone server every read does.
+            snapshot: A snapshot session: every read sees the data as of one point in time (the
+                time of its first read, majority-committed). It reads only: no writes, no
+                transactions. Needs a replica set or a sharded cluster.
+
+        Raises:
+            ValueError: ``snapshot`` with ``causal_consistency=True``.
+        """
+        if causal_consistency is not None and not isinstance(causal_consistency, bool):
+            raise TypeError(f"causal_consistency must be a bool, got {type(causal_consistency).__name__}")
+        if not isinstance(snapshot, bool):
+            raise TypeError(f"snapshot must be a bool, got {type(snapshot).__name__}")
+        if snapshot and causal_consistency:
+            raise ValueError(
+                "a snapshot session is not causally consistent: leave causal_consistency out with snapshot"
+            )
+        if self._closed:
+            raise _core.ShutdownError("this bsonic client is closed; create a new Client")
+        causal = not snapshot if causal_consistency is None else causal_consistency
+        return Session(self, causal_consistency=causal, snapshot=snapshot)
+
+    async def run_transaction[R](
+        self,
+        function: Callable[[Session], Awaitable[R]],
+        /,
+        *,
+        timeout: float | timedelta = DEFAULT_TRANSACTION_TIMEOUT,
+        read_concern: TransactionReadConcern = "snapshot",
+        write_concern: WriteConcern | None = None,
+        max_commit_time: float | timedelta | None = None,
+    ) -> R:
+        """Runs ``function`` in a transaction of a new session, and commits it.
+
+        It retries as MongoDB recommends, and the session ends afterwards: this is
+        :meth:`Session.run_transaction() <bsonic.Session.run_transaction>` (which says how it
+        retries) in a session of its own::
+
+            async def transfer(session: bsonic.Session) -> None:
+                await accounts.update_one({"_id": source}, {"$inc": {"balance": -amount}}, session=session)
+                await accounts.update_one({"_id": target}, {"$inc": {"balance": amount}}, session=session)
+
+
+            await client.run_transaction(transfer, timeout=30)
+
+        Transactions need a replica set or a sharded cluster (a single-node replica set will do
+        for development).
+
+        Raises:
+            TransactionConflictError: MongoDB aborted the transaction on every attempt until
+                ``timeout`` (nothing was applied).
+            WriteOutcomeUnknownError: The commit's outcome is unknown: it may have been applied.
+            UnsupportedTopologyError: The client is connected to a standalone server.
+        """
+        async with self.start_session() as session:
+            return await session.run_transaction(
+                function,
+                timeout=timeout,
+                read_concern=read_concern,
+                write_concern=write_concern,
+                max_commit_time=max_commit_time,
+            )
 
     async def list_database_names(self) -> list[str]:
         """The names of the deployment's databases."""
