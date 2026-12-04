@@ -316,10 +316,11 @@ async def test_close_waits_for_async_hooks_for_a_bounded_time(monkeypatch: pytes
     async with asyncio.timeout(2):  # without a bound, close() would wait for the hooks for good
         await client.close()
     assert client.closed
-    # Once as the connections close (the hook of client.connected), once as close() returns.
+    # Once as the connections close (the hook of client.connected), once as close() returns (that of
+    # client.closed: the first is not waited for again).
     assert [event.kind for event in warnings] == [EventKind.CLIENT_HOOKS_TIMED_OUT] * 2
     assert warnings[0].level == "warning"
-    assert [event.fields for event in warnings] == [{"hooks": "1"}, {"hooks": "2"}]
+    assert [event.fields for event in warnings] == [{"hooks": "1"}, {"hooks": "1"}]
     # The hooks were left running, and finish on their own.
     release.set()
     await asyncio.sleep(0.01)

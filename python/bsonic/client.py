@@ -542,7 +542,7 @@ class Client:
         self._closing = True
         try:
             # Deliver what the core buffered, and wait for the hooks it starts, until none is left.
-            await self._wait_for_hooks(deliver=True)
+            given_up = await self._wait_for_hooks(deliver=True)
         finally:
             self._closing = False
         with self._lock:  # see _core(): a client stored after this is closed by its creator
@@ -560,21 +560,25 @@ class Client:
             await core.close()
             self._dispatch_buffered(core)
         self.events.emit(EventKind.CLIENT_CLOSED, "client closed")
-        await self._wait_for_hooks(deliver=False)  # those of the last events, with a wait of their own
+        # Those of the last events, with a wait of their own (not again for those given up on).
+        await self._wait_for_hooks(deliver=False, given_up=given_up)
 
-    async def _wait_for_hooks(self, *, deliver: bool) -> None:
+    async def _wait_for_hooks(
+        self, *, deliver: bool, given_up: frozenset[asyncio.Task[None]] = frozenset()
+    ) -> frozenset[asyncio.Task[None]]:
         """Waits up to ``_HOOKS_WAIT`` for the async hooks still running, delivering what the core buffered first.
 
-        Gives up on those left with a ``client.hooks_timed_out`` event (whose own hooks it does not wait for).
+        Gives up on those left with a ``client.hooks_timed_out`` event (whose own hooks it does not wait for),
+        and returns them. Hooks in ``given_up`` are neither waited for nor counted.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _HOOKS_WAIT
         while True:
             if deliver and self._core_client is not None:
                 self._dispatch_buffered(self._core_client)
-            pending = self.events.pending()
+            pending = [task for task in self.events.pending() if task not in given_up]
             if not pending:
-                return
+                return frozenset()
             left = deadline - loop.time()
             if left <= 0:
                 self.events.emit(
@@ -583,7 +587,7 @@ class Client:
                     + ("and closes the client without them" if deliver else "and returns without them"),
                     {"hooks": str(len(pending))},
                 )
-                return
+                return frozenset(pending)
             await asyncio.wait(pending, timeout=left)
 
     @property
