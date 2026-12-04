@@ -1,0 +1,12 @@
+[package]
+name = "shutdown-hang"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mongodb = "=3.10.2"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+
+# A project of its own, outside any workspace around it.
+[workspace]
