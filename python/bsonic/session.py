@@ -8,8 +8,8 @@
 
 
     async def transfer(session: bsonic.Session) -> None:
-        await accounts.update_one({"_id": source}, {"$inc": {"balance": -amount}}, session=session)
-        await accounts.update_one({"_id": target}, {"$inc": {"balance": amount}}, session=session)
+        await accounts.update_one({"_id": {"$eq": source}}, {"$inc": {"balance": -amount}}, session=session)
+        await accounts.update_one({"_id": {"$eq": target}}, {"$inc": {"balance": amount}}, session=session)
 
 
     await client.run_transaction(transfer)  # retried as MongoDB's drivers retry transactions
@@ -422,11 +422,11 @@ class Session:
         Example::
 
             async def transfer(session: bsonic.Session) -> int:
-                source = await accounts.find_one({"_id": source_id}, session=session)
+                source = await accounts.find_one({"_id": {"$eq": source_id}}, session=session)
                 if source is None or source["balance"] < amount:
                     raise InsufficientFunds(source_id)  # aborts, and is raised
-                await accounts.update_one({"_id": source_id}, {"$inc": {"balance": -amount}}, session=session)
-                await accounts.update_one({"_id": target_id}, {"$inc": {"balance": amount}}, session=session)
+                await accounts.update_one({"_id": {"$eq": source_id}}, {"$inc": {"balance": -amount}}, session=session)
+                await accounts.update_one({"_id": {"$eq": target_id}}, {"$inc": {"balance": amount}}, session=session)
                 return source["balance"] - amount
 
 

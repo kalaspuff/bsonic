@@ -37,6 +37,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Self
 
+from bsonic.attributes import MISSING
 from bsonic.concerns import NONE, Concerns
 from bsonic.errors import (
     BatchWrite,
@@ -521,6 +522,25 @@ def _message(total: int, failed: Sequence[FailedWrite], unsent: Sequence[BatchWr
     return "; ".join(parts) + " (see .failed, .unsent and .write_concern_error; .result counts what was written)"
 
 
+def _refuse_unguarded(instance: Any) -> None:
+    """Refuses a batch update of an instance whose earlier update has an unknown outcome that no version check guards.
+
+    A write of its own settles it first (``Repository._settle``, a read); a batch does not read. Without a version
+    checked (a model without one, or an instance that was not read), the update cannot be told from one not applied,
+    and sent again it could apply twice (``$inc``, ``$push``).
+    """
+    unresolved = _get(instance, "_bsonic_unresolved")
+    if unresolved is MISSING or unresolved is None or unresolved.kind != "update" or unresolved.checked:
+        return
+    error = WriteOutcomeUnknownError(
+        f"batch.update() of a {type(instance).__name__}: whether its earlier update() was applied is unknown, and no "
+        "version check guards it, so the batch's update could apply twice; refresh() the instance (it reads the "
+        "document and forgets the earlier update), see what it holds, and queue the update again"
+    )
+    error.message = str(error)
+    raise error
+
+
 class BatchWriter:
     """Collects writes of instances, of any models, and sends them together.
 
@@ -637,8 +657,13 @@ class BatchWriter:
         Raises:
             TypeError: An action or the condition is not one, or is of another model.
             ValueError: There is no action, or an action sets an automatic field.
+            WriteOutcomeUnknownError: An earlier ``update()`` of the instance has an unknown
+                outcome and no version check guards it: a batch does not read the document to
+                settle it, as a write of its own does, and sent again the update could apply
+                twice. ``refresh()`` the instance first.
         """
         repository = self._repository(instance, "update")
+        _refuse_unguarded(instance)
         plan = repository._plan_update(instance, actions, condition, upsert, {}, "update")
         self._queue(Queued("update", repository, instance, condition, plan))
 

@@ -3,25 +3,44 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import bsonic
 from bsonic import ReadPreference, WriteConcern
 
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
 #: More members than any test deployment has: the server cannot satisfy it.
 UNSATISFIABLE = WriteConcern(w=5, timeout=1)
 
 
-async def profiled(database: bsonic.Database, comment: str) -> dict[str, Any] | None:
-    """The command the profiler of ``database`` recorded with ``comment`` (within 5 seconds)."""
-    async with asyncio.timeout(5):
-        while True:
-            entry = await database["system.profile"].find_one({"command.comment": {"$eq": comment}})
-            if entry is not None:
-                return entry["command"]
-            await asyncio.sleep(0.05)
+#: How many times a read runs, at most, until a profiler records it.
+ATTEMPTS = 20
+
+
+async def profiled(
+    read: Callable[[str], Awaitable[object]], comment: str, *databases: bsonic.Database
+) -> tuple[int, dict[str, Any]]:
+    """The command that ``read(comment)`` sent, and which of ``databases`` profiled it (its index).
+
+    The profiler is best effort: a loaded server drops an entry when it cannot get a storage
+    ticket within a millisecond (its log says "Caught Assertion while trying to profile operation"
+    and "LockTimeout: Unable to acquire ticket"). So the read runs again, with a comment of its
+    own each time, until a profiler has recorded it.
+    """
+    for attempt in range(ATTEMPTS):
+        tagged = f"{comment} ({attempt})"
+        await read(tagged)
+        for _ in range(10):  # recorded as the command ends: give it a moment
+            for index, database in enumerate(databases):
+                entry = await database["system.profile"].find_one({"command.comment": {"$eq": tagged}})
+                if entry is not None:
+                    return index, entry["command"]
+            await asyncio.sleep(0.02)
+    raise AssertionError(f"no profiler recorded any of {ATTEMPTS} runs of the read {comment!r}")
 
 
 def hosts(uri: str) -> list[str]:
@@ -37,16 +56,20 @@ async def test_read_concerns_reach_the_server(database: bsonic.Database, topolog
     items = database.with_options(read_concern="local")["items"]
     await items.insert_one({"_id": 1})
     majority = items.with_options(read_concern="majority")
-    await items.find_one({}, comment="database's")
-    await majority.find_one({}, comment="collection's")
-    await majority.find({}, read_concern="available", comment="call's").to_list()
-    await majority.count_documents({}, comment="count")
-    await items.aggregate([{"$match": {}}], read_concern="majority", comment="aggregate").to_list()
-    await database.command({"profile": 0})
-    levels = {
-        comment: ((await profiled(database, comment)) or {}).get("readConcern", {}).get("level")
-        for comment in ("database's", "collection's", "call's", "count", "aggregate")
+    reads: dict[str, Callable[[str], Awaitable[object]]] = {
+        "database's": lambda comment: items.find_one({}, comment=comment),
+        "collection's": lambda comment: majority.find_one({}, comment=comment),
+        "call's": lambda comment: majority.find({}, read_concern="available", comment=comment).to_list(),
+        "count": lambda comment: majority.count_documents({}, comment=comment),
+        "aggregate": lambda comment: items.aggregate(
+            [{"$match": {}}], read_concern="majority", comment=comment
+        ).to_list(),
     }
+    levels = {}
+    for comment, read in reads.items():
+        _, command = await profiled(read, comment, database)
+        levels[comment] = command.get("readConcern", {}).get("level")
+    await database.command({"profile": 0})
     assert levels == {
         "database's": "local",
         "collection's": "majority",
@@ -114,17 +137,20 @@ async def test_read_preferences_choose_the_members(mongodb_uri: str, database: b
                 primaries.add(host)
             await member[database.name].command({"profile": 2})
         nearby = items.with_options(read_preference=ReadPreference.secondary(max_staleness=90))
-        await nearby.find_one({}, comment="from a secondary")
-        await nearby.find({}, read_preference="primary", comment="from the primary").to_list()
-        served = {}
-        for host, member in members.items():
-            for comment in ("from a secondary", "from the primary"):
-                found = await member[database.name]["system.profile"].find_one({"command.comment": {"$eq": comment}})
-                if found is not None:
-                    served[comment] = host
-            await member[database.name].command({"profile": 0})
-        assert served["from the primary"] in primaries
-        assert served["from a secondary"] not in primaries
+        names = list(members)
+        profilers = [members[host][database.name] for host in names]
+        secondary, _ = await profiled(
+            lambda comment: nearby.find_one({}, comment=comment), "from a secondary", *profilers
+        )
+        primary, _ = await profiled(
+            lambda comment: nearby.find({}, read_preference="primary", comment=comment).to_list(),
+            "from the primary",
+            *profilers,
+        )
+        for profiler in profilers:
+            await profiler.command({"profile": 0})
+        assert names[primary] in primaries
+        assert names[secondary] not in primaries
     finally:
         for member in members.values():
             await member.close()
@@ -215,10 +241,14 @@ async def test_snapshot_sessions_read_with_snapshot_whatever_the_level_around_th
             return  # mongos does not profile
         await database.command({"profile": 2})
         async with client.start_session(snapshot=True) as snapshot:
-            await items.find_one({}, session=snapshot, comment="client's")
-            await local.find({}, session=snapshot, comment="collection's").to_list()
+            reads: dict[str, Callable[[str], Awaitable[object]]] = {
+                "client's": lambda comment: items.find_one({}, session=snapshot, comment=comment),
+                "collection's": lambda comment: local.find({}, session=snapshot, comment=comment).to_list(),
+            }
+            sent = {comment: (await profiled(read, comment, database))[1] for comment, read in reads.items()}
         await database.command({"profile": 0})
-    for comment in ("client's", "collection's"):
-        sent = ((await profiled(database, comment)) or {}).get("readConcern", {})
-        assert sent.get("level") == "snapshot", comment
-        assert "atClusterTime" in sent or comment == "client's", comment  # the first read sets it
+    for comment, command in sent.items():
+        concern = command.get("readConcern", {})
+        assert concern.get("level") == "snapshot", comment
+        # The first read of the session sets the time the later ones read at.
+        assert "atClusterTime" in concern or comment == "client's", comment

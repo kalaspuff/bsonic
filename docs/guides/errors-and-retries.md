@@ -91,8 +91,10 @@ settles it, as [above](#writes-whose-outcome-is-unknown). A batch that is cancel
 it is, a request it may already have sent included, without an `operation.cancelled` event, and its
 instances do not remember its writes. In 0.1.0, a batch sends its writes without settling an
 instance's earlier write whose outcome is unknown
-([issue #38](https://github.com/kalaspuff/bsonic/issues/38)): an `update()` of a model without a
-version that was applied, and then queued again in a batch, applies twice.
+([issue #38](https://github.com/kalaspuff/bsonic/issues/38)): a versioned write fails with
+`VersionConflictError`, and a repeated `create()` with `DocumentAlreadyExistsError`, even when the
+earlier write was the instance's own, and a batch refuses to queue an `update()` that no version
+check guards (it could apply twice): `refresh()` the instance first.
 `WriteOutcomeUnknownError` has no `.document`: the id is the instance's, or the `target` of the
 batch's `FailedWrite`. Writes that must apply once need a version (`bsonic.version()`), and an
 instance whose write is unknown or was cancelled should be `refresh()`ed before a batch writes it

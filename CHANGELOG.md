@@ -87,8 +87,8 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
 - bsonic is alpha: the API may change in 0.x minor versions.
 - Free-threaded Python (3.14t, 3.15t) is beta: the test suite passes without the GIL, but it has
   seen less use.
-- Batches don't settle an instance's earlier write whose outcome was unknown, so an unversioned
-  update repeated through a batch can apply twice; a cancelled batch, or a cancelled
+- Batches don't settle an instance's earlier write whose outcome was unknown (they refuse an
+  update that could then apply twice, until `refresh()`); a cancelled batch, or a cancelled
   `insert_many()` the driver split into several commands, is dropped where it is, and its
   instances don't remember it ([#38](https://github.com/kalaspuff/bsonic/issues/38)).
 - A write whose task is cancelled after its native call finished, but before the task resumed, is
