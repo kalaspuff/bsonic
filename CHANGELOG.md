@@ -71,6 +71,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (MongoDB's code 20, or 123 for snapshot reads), which says to run a replica set; transactions
   read from the primary whatever the client's read preference
   ([ADR 0009](docs/adr/0009-sessions-and-transactions.md)).
+- Typed query paths: a model's paths build conditions (`User.age >= 18`, `&`, `|`, `~`,
+  `is_in()`, `exists()`, `contains()`, `size()`, `elem_match()`, `starts_with()`, `ends_with()`,
+  `contains_text()`, and `regex()` of a `LiteralString`), sort keys (`desc()`, `asc()`) and update
+  actions (`set()`, `remove()`, `increment()`, `mul()`, `min()`, `max()`, `append()`, `push()`,
+  `pull()`, `pop_first()`, `add()` and `discard()` on sets, `set_on_insert()`, and elements by
+  index, `each()` and `where()`). Values are checked by their field when the condition or action
+  is built and encoded as the field stores them, equality is always `$eq`, and values never
+  become operators. Update actions carry guards, conditions that keep bounds which depend on the
+  stored value. `bsonic.F()` names undeclared keys, `bsonic.path()` takes a path an API client
+  chooses through an allowlist, and `raw_filter()`, `raw_update()` and `raw_pipeline()` mark raw
+  MongoDB ([Queries and updates](docs/guides/queries.md)).
 
 ## [0.1.0] - Unreleased
 

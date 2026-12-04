@@ -750,15 +750,16 @@ since `and` or `if` with a condition is always a mistake.
 | `User.age == None` | `{"age": {"$eq": null}}`: null or missing |
 | `User.tags.contains("admin")` | `{"tags": {"$eq": "admin"}}`: an element equals it |
 | `User.tags.contains_all([...])`, `.contains_any([...])` | `$all`, `$in` |
+| `User.roles == {"a", "b"}` (a set field) | `{"roles": {"$size": 2, "$all": ["a", "b"]}}`: in any order |
 | `User.tags.size() == 2` | `{"tags": {"$size": 2}}` |
-| `User.tags.size() > 2` | `{"tags.2": {"$exists": true}}`: an element at index 2 exists |
+| `User.tags.size() > 2` | `{"tags.2": {"$exists": true}}`: an element at index 2 exists (elements that may be documents: below) |
 | `Order.lines.elem_match(Line.sku == "x", Line.qty >= 2)` | `{"lines": {"$elemMatch": {"sku": {"$eq": "x"}, "qty": {"$gte": 2}}}}` |
 | `User.tags.elem_match(lambda tag: (tag >= "a") & (tag < "b"))` | `{"tags": {"$elemMatch": {"$gte": "a", "$lt": "b"}}}` |
 | `User.name.starts_with(text)`, `.ends_with(text)`, `.contains_text(text)` | `$regex` of the escaped text, anchored at the start, at the end, or not; `ignore_case=True` adds `"$options": "i"` |
 | `User.name.regex("lov", ignore_case=True)` | `{"name": {"$regex": "lov", "$options": "i"}}` |
-| `bsonic.text_search("ada lovelace")` | `{"$text": {"$search": "ada lovelace"}}` |
-| `Place.location.near(bsonic.geo.Point(10.75, 59.91), max_distance=1000)` | `$near` with a `$geometry` |
-| `Place.location.within(area)`, `.intersects(area)` | `$geoWithin`, `$geoIntersects` |
+| `bsonic.text_search("ada lovelace")` (later) | `{"$text": {"$search": "ada lovelace"}}` |
+| `Place.location.near(bsonic.geo.Point(10.75, 59.91), max_distance=1000)` (later) | `$near` with a `$geometry` |
+| `Place.location.within(area)`, `.intersects(area)` (later) | `$geoWithin`, `$geoIntersects` |
 | `a & b` | `{"$and": [a, b]}` |
 | `a \| b` | `{"$or": [a, b]}` |
 | `~(User.age > 3)` | `{"age": {"$not": {"$gt": 3}}}` |
@@ -769,7 +770,17 @@ since `and` or `if` with a condition is always a mistake.
   when the expression is built: a typo raises `AttributeError` with a suggestion, usually when
   the module is imported. Type checkers see such a path as `Path[Any]`, since Python's type
   system cannot map a class's attributes to paths ([open question 2](#17-open-questions)).
-  Top-level paths are fully typed.
+  Top-level paths, elements (`User.tags[0]` is `Path[str]`) and dict values are fully typed.
+- **Methods of paths come first.** A field named like one (`size`, `set`, ...) is reached by its
+  name, `User.address["size"]`. Paths have no public attributes besides their methods:
+  `str(path)` is the stored path and `repr(path)` the Python one (`User.address.city`).
+- **Sizes of arrays whose elements may be documents** (embedded documents, dicts, `Any`): MongoDB
+  reads `lines.2` as an index or as a key `"2"` of the elements, so the index form would match a
+  document with such a key. There, `size() > 0` is `{"$type": "array", "$not": {"$size": 0}}`,
+  `size() < 1` is `{"$size": 0}`, and other bounds count with `$expr` (`$isArray` and `$size`),
+  which reads fields from the top of the document only: other bounds inside `elem_match()` or
+  after an index raise `TypeError`, as do comparisons through an array (`$not` would mean that no
+  element's array matches), which belong in `elem_match()` of the outer array.
 - **Paths into arrays of documents** (`Order.lines.sku == "x"`) match when any element matches.
   Two such conditions can be satisfied by different elements: use `elem_match()` when one
   element must satisfy both. A document class's own paths (`Line.sku`) are relative, so they work
@@ -778,9 +789,10 @@ since `and` or `if` with a condition is always a mistake.
 - **Regular expressions** run in MongoDB's PCRE2 ([`$regex`][regex]). `starts_with()`,
   `ends_with()` and `contains_text()` escape the text they are given, so they are the forms for
   user input. `regex()` takes its pattern as a `LiteralString`, so type checkers flag a pattern
-  built from user input, which could match more than intended or backtrack expensively. Only a
-  case-sensitive `starts_with()` uses an index efficiently, and `$regex` ignores collations, so a
-  case-insensitive index does not help a case-insensitive regex ([`$regex`][regex]).
+  built from user input, which could match more than intended or backtrack expensively (pyright
+  and pyrefly do; mypy reads `LiteralString` as `str`). Only a case-sensitive `starts_with()`
+  uses an index efficiently, and `$regex` ignores collations, so a case-insensitive index does
+  not help a case-insensitive regex ([`$regex`][regex]).
 
 ### 4.2 Values stay values
 
@@ -1103,7 +1115,7 @@ constraints, before any I/O:
 | `User.tags.push("new", slice=-100, sort=None)` | `$push` with `$each`, `$slice`, `$sort` |
 | `User.roles.add({"admin"})` on set fields | `$addToSet` with `$each` |
 | `User.roles.discard({"admin"})` on set fields | `$pull` with `$in` |
-| `User.tags.pull("x")`, `Order.lines.pull(Line.qty == 0)` | `$pull` of a value, or of the elements matching a condition |
+| `User.tags.pull("x")`, `Order.lines.pull(Line.qty == 0)` | `$pull` of the elements equal to a value (`{"$eq": value}`, also for a document, which `$pull` would otherwise read as a query of its fields), or of the elements matching a condition |
 | `User.tags.pop_first()`, `.pop_last()` | `$pop` |
 | `User.name.set_on_insert("Ada")` | `$setOnInsert` |
 | `Order.lines[0].qty.set(3)` | `$set` of `lines.0.qty` |
@@ -1119,10 +1131,15 @@ constraints, before any I/O:
   sets a field when an upsert creates the document.
 - Actions whose paths overlap are refused before any I/O, since MongoDB refuses them too.
 - **Bounds that depend on the stored value** are checked by a guard in the filter.
-  `User.visits.decrement(n)` with `ge=0` adds `{"visits": {"$gte": n}}`, and growing an array
-  with `max_length=m` by k elements adds `{"tags.<m - k>": {"$exists": false}}`. A failed guard
-  raises `ValidationError` for the field. Actions that no guard can bound (`mul` of a bounded
-  number, `pull` and `discard` on a field with `min_length`) are refused before any I/O.
+  `User.visits.decrement(n)` with `ge=0` adds `{"visits": {"$gte": n}}`, growing an array
+  with `max_length=m` by k elements adds `{"tags.<m - k>": {"$exists": false}}` (for arrays whose
+  elements may be documents, `$expr` counts them, [section 4.1](#41-paths-and-conditions)), and
+  `pop_first()` of an array with `min_length=` needs one element more. Setting a field of an
+  embedded document adds `{"address": {"$type": "object"}}` and setting an element
+  `{"tags.1": {"$exists": true}}`, so that an update never creates a document or an element. A
+  failed guard raises `ValidationError` for the field. Actions that no guard can bound (`mul` of
+  a bounded number, `pull` and `discard` on a field with `min_length`, and bounds of `each()` and
+  `where()` paths, which change several elements at once) are refused before any I/O.
 - Updates of a model set `updated_at` and a new `version`, and re-validate the fields they set.
   `User.visits.increment(0.5)` on an `int` field raises `ValidationError`.
 - Updates that compute a field from other fields (`User.last_seen.set(User.created_at)`) need a

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -257,13 +257,22 @@ def test_batches_decode_with_their_errors_collected() -> None:
         _core.decode_models(plan, batch)
 
 
-def test_field_values_encode_as_the_field_stores_them() -> None:
-    plan = User.__bsonic_plan__
-    assert _core.encode_field_value(plan, "tags", ["a"]).decode() == {"v": ["a"]}
+def test_values_encode_as_their_kind_stores_them() -> None:
+    kind = _core.ValueKind(("list", "str"))
+    encoded = kind.encode(["a"], "User.tags")
+    assert encoded.decode() == ["a"]
+    assert encoded == kind.encode(["a"], "User.tags")
+    assert hash(encoded) == hash(kind.encode(["a"], "User.tags"))
+    assert encoded != kind.encode(["b"], "User.tags")
+    assert repr(encoded) == "EncodedValue(['a'])"
+    assert _core.decode(encode({"v": encoded})) == {"v": ["a"]}
     with pytest.raises(bsonic.InvalidDocumentError, match=r"User.tags\[0\]: expected str"):
-        _core.encode_field_value(plan, "tags", [1])
-    with pytest.raises(ValueError, match='User has no field "nope"'):
-        _core.encode_field_value(plan, "nope", 1)
+        kind.encode([1], "User.tags")
+    any_kind = _core.ValueKind("any")
+    with pytest.raises(bsonic.InvalidDocumentError, match="keys must not start with '\\$'"):
+        any_kind.encode({"$gt": 1}, "User.meta")
+    assert _core.ValueKind("date").encode(date(2024, 5, 6), "x").decode() == datetime(2024, 5, 6, tzinfo=UTC)
+    assert _core.ValueKind(("set", "str")).encode({"b", "a"}, "x").decode() == ["a", "b"]
 
 
 def test_raw_documents_are_written_as_they_are() -> None:

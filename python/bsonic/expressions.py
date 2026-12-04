@@ -1,50 +1,1120 @@
-"""Typed paths to the fields of models: ``User.age`` on the class is the field's path.
+"""Typed paths to the fields of models, and the conditions, sorts and updates they build.
 
 To type checkers, a field annotated ``Attr[int]`` is a descriptor: ``User.age`` is an
 ``Attr[int]``, ``user.age`` an ``int``, and ``user.age = ...`` takes an ``int``. At runtime the
 values live in the instances' slots, and the model's metaclass answers ``User.age`` with the path.
+
+Comparing a path builds a :class:`Condition` (``User.age >= 18``); its methods build more
+conditions (``User.name.starts_with("A")``), update actions (``User.visits.increment()``) and
+sort keys (``User.age.desc()``). Every value is checked against the field's type and encoded as
+the field stores it when the expression is built, and equality is always ``$eq``: a value is
+never read by MongoDB as an operator or a path (api.md section 4.2). ``raw_filter()``,
+``raw_update()`` and ``raw_pipeline()`` are MongoDB's own language, sent as given.
+
+Paths into embedded documents are attributes of their path (``User.address.city``), checked
+against the document's class. A path's own methods come first: a field named like one
+(``size``, ``min``, ``max``, ``set``) is reached by name, ``User.shirt["size"]``.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, overload
+import difflib
+import re
+from collections.abc import Callable, Iterable, Mapping, MutableSequence, MutableSet, Sequence
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, LiteralString, NamedTuple, Protocol, overload, override
 
-__all__ = ["Attr", "Path"]
+from bsonic._core import EncodedValue, ValueKind
+from bsonic._schema import Invalid, check_key, field_errors, mask_keys, schema_of
+from bsonic.errors import FieldError, validation_error
+from bsonic.types import Regex
+
+if TYPE_CHECKING:
+    from datetime import timedelta
+
+    from bsonic._schema import FieldSpec, TypeSpec
+    from bsonic.errors import ValidationError
+
+__all__ = [
+    "Attr",
+    "Condition",
+    "F",
+    "Path",
+    "RawPipeline",
+    "Size",
+    "SortKey",
+    "UpdateAction",
+    "and_",
+    "not_",
+    "or_",
+    "path",
+    "raw_filter",
+    "raw_pipeline",
+    "raw_update",
+]
+
+_UNRESOLVED: Final[Any] = object()
+#: Values of untyped paths (``F()``, ``Any`` fields): any BSON value, keys checked.
+_ANY: Final = ValueKind("any")
+
+# Where a path starts, which decides where it can be used.
+_ABSOLUTE: Final = 0  # a model's field: filters, sorts and updates of that model
+_RELATIVE: Final = 1  # an embedded document class's field: inside elem_match(), pull(), where()
+_ELEMENT: Final = 2  # an array's element, given to the functions of elem_match(), pull(), where()
+_FREE: Final = 3  # F("name"): anywhere
+
+_ARRAYS: Final = frozenset({"list", "tuple", "set", "frozenset"})
+_SETS: Final = frozenset({"set", "frozenset"})
+# Operators that combine filters rather than test a value (an operator document has none).
+_LOGICAL: Final = frozenset({"$and", "$or", "$nor", "$expr", "$text", "$where", "$jsonSchema", "$comment"})
+
+
+# ---- what type checkers match paths with -----------------------------------------------------
+#
+# A path's value type is `_bsonic_value_` to type checkers only. The methods that apply to some
+# types declare `self` as one of these protocols, so that `User.tags.append(["a"])` takes the
+# list's elements and `User.name.append(...)` is refused (`MutableSequence` and `MutableSet` are
+# invariant: a `list[str]` is not a `MutableSequence[str | int]`).
+
+
+class _Value[V](Protocol):
+    @property
+    def _bsonic_value_(self) -> V | None: ...
+
+
+class _Elements[E](Protocol):
+    @property
+    def _bsonic_value_(self) -> MutableSequence[E] | tuple[E, ...] | MutableSet[E] | frozenset[E] | None: ...
+
+
+class _Sequence[E](Protocol):
+    @property
+    def _bsonic_value_(self) -> MutableSequence[E] | tuple[E, ...] | None: ...
+
+
+class _Set[E](Protocol):
+    @property
+    def _bsonic_value_(self) -> MutableSet[E] | frozenset[E] | None: ...
+
+
+# ---- paths -------------------------------------------------------------------------------------
+
+
+class _Each:
+    """``$[]``: every element of an array (updates only)."""
+
+    __slots__ = ()
+
+    @override
+    def __repr__(self) -> str:
+        return "$[]"
+
+
+_EACH: Final = _Each()
+
+
+class _Matching:
+    """``$[<identifier>]``: the elements of an array that a condition matches (updates only)."""
+
+    __slots__ = ("condition", "documents")
+
+    def __init__(self, condition: Condition, documents: tuple[type, ...]) -> None:
+        self.condition = condition
+        self.documents = documents
+
+    @override
+    def __repr__(self) -> str:
+        return "$[…]"
+
+
+type _Segment = str | _Each | _Matching
+
+
+def _unwrap(spec: TypeSpec | None) -> TypeSpec | None:
+    """The type of the values of ``X | None`` other than ``None``, or ``spec``."""
+    while spec is not None and spec.form == "optional":
+        spec = spec.inner
+    return spec
+
+
+def _documents_of(spec: TypeSpec | None) -> tuple[type, ...]:
+    """The document classes whose fields are the fields of a path of type ``spec`` (through arrays)."""
+    spec = _unwrap(spec)
+    if spec is None:
+        return ()
+    if spec.form in _ARRAYS:
+        return _documents_of(spec.element)
+    if spec.form in ("document", "tagged", "union"):
+        return spec.documents
+    return ()
+
+
+def _is_text(spec: TypeSpec) -> bool:
+    return spec.form in ("str", "any") or (spec.form in ("enum", "literal") and "string" in spec.bson)
+
+
+def _invalid(path: Path[Any], error: ValueError | Invalid, value: Any) -> ValidationError:
+    """The :class:`~bsonic.ValidationError` of a value that the path's type refuses."""
+    errors = field_errors(path._python, error, value)
+    owner = path._owner()
+    summary = "; ".join(f"{owner}{mask_keys(error.path)}: {error.message}" for error in errors)
+    return validation_error(summary, errors)
+
+
+def _refuse(path: Path[Any], message: str, value: Any = None) -> ValidationError:
+    """A :class:`~bsonic.ValidationError` for the path's field."""
+    return validation_error(f"{path!r}: {message}", [FieldError(path._python, message, value)])
+
+
+def _no_pattern(path: Path[Any], value: Any) -> None:
+    if isinstance(value, (re.Pattern, Regex)):
+        raise _refuse(
+            path,
+            "a regular expression is not a value; match patterns with starts_with(), ends_with(), "
+            "contains_text() or regex()",
+        )
+
+
+def _values(path: Path[Any], values: Iterable[Any], what: str) -> list[Any]:
+    if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Iterable):
+        raise TypeError(f"{path!r}.{what}() takes an iterable of values, got {type(values).__name__}")
+    return list(values)
+
+
+def _index(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"expected an int, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"MongoDB's paths have no negative indexes, got {value}")
+    return value
 
 
 class Path[T]:
-    """A typed path to a field of a model, with the field's Python name and its stored name.
+    """A typed path to a field of a model, a value inside it, or (with :func:`F`) any key.
 
-    Attributes:
-        model: The model class the path belongs to (for an inherited field, the subclass).
-        name: The Python name (``"email"``).
-        stored: The stored name, as filters, updates and indexes use it (``"_id"`` for ``id``).
+    Paths compare into conditions (``User.age >= 18``), and their methods build conditions,
+    update actions and sort keys. ``str(path)`` is the stored path (``"address.city"``,
+    ``"_id"``). Paths are immutable; ``==`` builds a condition, so paths are hashed by identity.
     """
 
-    __slots__ = ("_model", "_name", "_stored")
+    __slots__ = ("_array", "_field", "_model", "_python", "_root", "_spec", "_stored")
 
-    def __init__(self, model: type, name: str, stored: str) -> None:
+    _model: type | None
+    _python: str
+    _stored: tuple[_Segment, ...]
+    _field: FieldSpec | None
+    _spec: TypeSpec | None
+    _root: int
+    _array: bool
+
+    if TYPE_CHECKING:
+
+        @property
+        def _bsonic_value_(self) -> T:
+            """The type of the path's values, for type checkers (see the protocols above)."""
+            raise NotImplementedError
+
+    def __init__(self, model: type, name: str, stored: str, *, relative: bool = False) -> None:
+        """The path of the field ``name`` of ``model``, stored as ``stored`` (models create these).
+
+        ``relative``: ``model`` is an embedded document class, whose paths are relative to a
+        document that holds it.
+        """
         self._model = model
-        self._name = name
-        self._stored = stored
+        self._python = name
+        self._stored = (stored,)
+        self._field = _UNRESOLVED
+        self._spec = _UNRESOLVED
+        self._root = _RELATIVE if relative else _ABSOLUTE
+        self._array = False
 
-    @property
-    def model(self) -> type:
-        """The model class the path belongs to."""
-        return self._model
+    @staticmethod
+    def _make(
+        model: type | None,
+        root: int,
+        python: str,
+        stored: tuple[_Segment, ...],
+        field: FieldSpec | None,
+        spec: TypeSpec | None,
+        array: bool,
+    ) -> Path[Any]:
+        path: Path[Any] = object.__new__(Path)
+        path._model = model
+        path._python = python
+        path._stored = stored
+        path._field = field
+        path._spec = spec
+        path._root = root
+        path._array = array
+        return path
 
-    @property
-    def name(self) -> str:
-        """The field's Python name."""
-        return self._name
+    # ---- what the path is -------------------------------------------------------------------
 
-    @property
-    def stored(self) -> str:
-        """The field's stored name."""
-        return self._stored
+    def _field_spec(self) -> FieldSpec | None:
+        """The field the path ends at (``None`` for elements, dict values and untyped paths)."""
+        field = self._field
+        if field is _UNRESOLVED:
+            assert self._model is not None
+            field = schema_of(self._model).fields[self._python]
+            self._spec = field.type
+            self._field = field
+        return field
 
+    def _type(self) -> TypeSpec | None:
+        """The type of the path's values (``None``: untyped, any value)."""
+        spec = self._spec
+        if spec is _UNRESOLVED:
+            self._field_spec()
+            spec = self._spec
+        return spec
+
+    def _owner(self) -> str:
+        """What messages put before a path of a value (``"User."``)."""
+        return f"{self._model.__name__}." if self._model is not None and self._root != _FREE else ""
+
+    def _positional(self) -> bool:
+        return any(not isinstance(segment, str) for segment in self._stored)
+
+    def _child(
+        self, python: str, stored: _Segment, field: FieldSpec | None, spec: TypeSpec | None, *, through: bool = False
+    ) -> Path[Any]:
+        """A path inside this one; ``through``: a field of the elements of this array (any element)."""
+        return Path._make(self._model, self._root, python, (*self._stored, stored), field, spec, self._array or through)
+
+    def _untyped(self, python: str, stored: str) -> Path[Any]:
+        return Path._make(self._model, self._root, python, (*self._stored, stored), None, None, self._array)
+
+    def _element(self) -> Path[Any]:
+        """The path of the array's elements, relative to an element (for elem_match(), pull(), where())."""
+        spec = self._type()
+        base = _unwrap(spec)
+        if base is None or base.form == "any":
+            element = None
+        elif base.form in _ARRAYS:
+            element = base.element
+        else:
+            raise TypeError(f"{self!r} is {base.name}, not a list or a set")
+        return Path._make(self._model, _ELEMENT, f"{self._python}[*]", (), None, element, False)
+
+    def _check(self, value: Any) -> Any:
+        """``value`` checked by the path's type (normalized), without the field's constraints."""
+        spec = self._type()
+        if spec is None or spec.form == "any":
+            _no_pattern(self, value)
+            return value
+        try:
+            return spec.check(value)
+        except (ValueError, Invalid) as error:
+            raise _invalid(self, error, value) from None
+
+    def _encode(self, value: Any, spec: TypeSpec | None = _UNRESOLVED) -> EncodedValue:
+        """``value`` checked by the path's type (or ``spec``) and encoded as it is stored."""
+        if spec is _UNRESOLVED:
+            spec = self._type()
+        if spec is None or spec.form == "any":
+            _no_pattern(self, value)
+            return _ANY.encode(value, self)
+        try:
+            checked = spec.check(value)
+        except (ValueError, Invalid) as error:
+            raise _invalid(self, error, value) from None
+        return spec.encode(checked, self)
+
+    def _encode_element(self, value: Any, what: str) -> EncodedValue:
+        spec = _unwrap(self._type())
+        if spec is None or spec.form == "any":
+            return self._encode(value, None)
+        if spec.form not in _ARRAYS:
+            raise TypeError(f"{self!r}.{what}() is for lists and sets; {self!r} is {spec.name}")
+        element = self._element()
+        return element._encode(value)
+
+    # ---- paths into values ------------------------------------------------------------------
+
+    def __getattr__(self, name: str) -> Path[Any]:
+        """The path of a field of the embedded document (``User.address.city``)."""
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return self._attribute(name)
+
+    def _attribute(self, name: str) -> Path[Any]:
+        spec = self._type()
+        base = _unwrap(spec)
+        if spec is None or base is None or base.form == "any":
+            problem = check_key(name)
+            if problem is not None:
+                raise ValueError(f"{self!r}.{name}: {problem}")
+            return self._untyped(f"{self._python}.{name}", name)
+        classes = _documents_of(spec)
+        if not classes:
+            close = difflib.get_close_matches(name, _METHODS, n=1)
+            hint = f"; did you mean {close[0]}()?" if close else ""
+            raise AttributeError(f"{self!r} is {spec.name}, which has no fields{hint}")
+        found = []
+        for cls in classes:
+            field = schema_of(cls).fields.get(name)
+            if field is not None:
+                found.append(field)
+        if not found:
+            names = sorted({field for cls in classes for field in schema_of(cls).fields})
+            close = difflib.get_close_matches(name, [*names, *_METHODS], n=1)
+            hint = f"; did you mean {close[0]!r}?" if close else ""
+            owners = " | ".join(cls.__name__ for cls in classes)
+            raise AttributeError(f"{owners} has no field {name!r} ({self!r}.{name}){hint}")
+        field = found[0]
+        for other in found[1:]:
+            if other.stored != field.stored or other.type.name != field.type.name:
+                raise TypeError(
+                    f"{self!r}.{name}: the documents of {spec.name} declare {name!r} differently; "
+                    f'name it with bsonic.F("{".".join(map(str, self._stored))}.{other.stored}")'
+                )
+        return self._child(f"{self._python}.{name}", field.stored, field, field.type, through=base.form in _ARRAYS)
+
+    # Concrete self types rather than the protocols of the methods below: pyright does not match
+    # protocol self types in subscripts (`path[0]`), only in calls.
+    @overload
+    def __getitem__[E](self: Path[list[E]], key: int, /) -> Path[E]: ...
+    @overload
+    def __getitem__[E](self: Path[list[E] | None], key: int, /) -> Path[E]: ...
+    @overload
+    def __getitem__[E](self: Path[tuple[E, ...]], key: int, /) -> Path[E]: ...
+    @overload
+    def __getitem__[E](self: Path[tuple[E, ...] | None], key: int, /) -> Path[E]: ...
+    @overload
+    def __getitem__[V](self: Path[dict[str, V]], key: str, /) -> Path[V]: ...
+    @overload
+    def __getitem__[V](self: Path[dict[str, V] | None], key: str, /) -> Path[V]: ...
+    @overload
+    def __getitem__(self, key: int | str, /) -> Path[Any]: ...
+    def __getitem__(self, key: int | str, /) -> Path[Any]:
+        """An element, a dict's value, or a field by name: ``User.tags[0]``, ``User.labels["x"]``.
+
+        A field of an embedded document is reached by its name too (``User.shirt["size"]``), for
+        fields named like a method of paths.
+        """
+        spec = self._type()
+        base = _unwrap(spec)
+        if isinstance(key, bool) or not isinstance(key, (int, str)):
+            raise TypeError(f"{self!r}[...] takes an int index or a str key, got {type(key).__name__}")
+        if isinstance(key, int):
+            index = _index(key)
+            if base is None or base.form == "any":
+                return self._untyped(f"{self._python}[{index}]", str(index))
+            if base.form not in ("list", "tuple"):
+                raise TypeError(f"{self!r} is {base.name}: only lists and tuples have indexes")
+            return self._child(f"{self._python}[{index}]", str(index), None, base.element)
+        problem = check_key(key)
+        if problem is not None:
+            raise ValueError(f"{self!r}[...]: {problem}")
+        if base is None or base.form == "any":
+            return self._untyped(f"{self._python}[{key!r}]", key)
+        if base.form == "dict":
+            return self._child(f"{self._python}[{key!r}]", key, None, base.element)
+        if _documents_of(base) and base.form not in _ARRAYS:
+            return self._attribute(key)
+        raise TypeError(f"{self!r} is {base.name}: only dicts have keys")
+
+    # Not iterable, and no container: `x in User.tags` would iterate `__getitem__` forever. Use
+    # contains() and is_in().
+    __iter__: ClassVar[None] = None  # type: ignore[assignment]
+    __contains__: ClassVar[None] = None  # type: ignore[assignment]
+
+    def each[E](self: _Sequence[E]) -> Path[E]:
+        """Every element of the array, in an update: ``Order.lines.each().qty.increment()`` (``$[]``)."""
+        path = _path(self)
+        base = _unwrap(path._type())
+        if base is not None and base.form not in ("list", "tuple", "any"):
+            raise TypeError(f"{path!r} is {base.name}: each() is for lists")
+        element = base.element if base is not None and base.form != "any" else None
+        return path._child(f"{path._python}.each()", _EACH, None, element)
+
+    def where[E](self: _Sequence[E], condition: Condition | bool | Callable[[Path[E]], Condition | bool]) -> Path[E]:
+        """The elements that ``condition`` matches, in an update (``$[<identifier>]`` with an array filter).
+
+        ``Order.lines.where(Line.sku == "x").qty.set(0)``; for arrays of values, a function of the
+        element: ``User.tags.where(lambda tag: tag == "old").set("new")``.
+        """
+        path = _path(self)
+        element = path._element()
+        documents = _documents_of(element._type())
+        matched = _matching(element, condition, "where")
+        _compile(matched, _Context(None, documents=documents, prefix="l"))  # refuse bad paths now
+        return path._child(f"{path._python}.where(…)", _Matching(matched, documents), None, element._type())
+
+    # ---- conditions -------------------------------------------------------------------------
+
+    @overload  # type: ignore[override]
+    def __eq__(self: _Value[Decimal], other: Decimal | int | None, /) -> Condition: ...  # pyrefly: ignore[bad-override]
+    @overload
+    def __eq__(self, other: T | None, /) -> Condition: ...
+    def __eq__(self, other: Any, /) -> Condition:  # pyright: ignore[reportIncompatibleMethodOverride]
+        """``{path: {"$eq": value}}``: ``None`` matches null and missing; a set matches any order."""
+        if other is None:
+            return _Field(self, (("$eq", None),))
+        base = _unwrap(self._type())
+        if base is not None and base.form in _SETS:
+            checked = self._check(other)
+            elements = [self._element()._encode(item) for item in checked]
+            unique = list(dict.fromkeys(elements))
+            if not unique:
+                return _Field(self, (("$size", 0),))
+            return _Field(self, (("$size", len(unique)), ("$all", unique)))
+        return _Field(self, (("$eq", self._encode(other)),))
+
+    @overload  # type: ignore[override]
+    def __ne__(self: _Value[Decimal], other: Decimal | int | None, /) -> Condition: ...  # pyrefly: ignore[bad-override]
+    @overload
+    def __ne__(self, other: T | None, /) -> Condition: ...
+    def __ne__(self, other: Any, /) -> Condition:  # pyright: ignore[reportIncompatibleMethodOverride]
+        """``{path: {"$ne": value}}``, which also matches documents without the field."""
+        if other is None:
+            return _Field(self, (("$ne", None),))
+        base = _unwrap(self._type())
+        if base is not None and base.form in _SETS:
+            return _Not(self == other)
+        return _Field(self, (("$ne", self._encode(other)),))
+
+    __hash__ = object.__hash__
+
+    def _compare(self, operator: str, other: Any) -> Condition:
+        if other is None:
+            raise TypeError(f"{self!r} {operator} None: compare with None by == None, or use exists()")
+        return _Field(self, ((operator, self._encode(other)),))
+
+    @overload
+    def __lt__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
+    @overload
+    def __lt__(self, other: T, /) -> Condition: ...
+    def __lt__(self, other: Any, /) -> Condition:
+        """``{path: {"$lt": value}}``."""
+        return self._compare("$lt", other)
+
+    @overload
+    def __le__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
+    @overload
+    def __le__(self, other: T, /) -> Condition: ...
+    def __le__(self, other: Any, /) -> Condition:
+        """``{path: {"$lte": value}}``."""
+        return self._compare("$lte", other)
+
+    @overload
+    def __gt__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
+    @overload
+    def __gt__(self, other: T, /) -> Condition: ...
+    def __gt__(self, other: Any, /) -> Condition:
+        """``{path: {"$gt": value}}``."""
+        return self._compare("$gt", other)
+
+    @overload
+    def __ge__(self: _Value[Decimal], other: Decimal | int, /) -> Condition: ...
+    @overload
+    def __ge__(self, other: T, /) -> Condition: ...
+    def __ge__(self, other: Any, /) -> Condition:
+        """``{path: {"$gte": value}}``."""
+        return self._compare("$gte", other)
+
+    @overload
+    def between(self: _Value[Decimal], low: Decimal | int, high: Decimal | int) -> Condition: ...
+    @overload
+    def between(self, low: T, high: T) -> Condition: ...
+    def between(self, low: Any, high: Any) -> Condition:
+        """``low <= path <= high``: ``{path: {"$gte": low, "$lte": high}}``."""
+        if low is None or high is None:
+            raise TypeError(f"{self!r}.between() takes two values, not None")
+        return _Field(self, (("$gte", self._encode(low)), ("$lte", self._encode(high))))
+
+    def is_in(self, values: Iterable[T | None]) -> Condition:
+        """``{path: {"$in": [...]}}``: equals one of ``values``.
+
+        No values match nothing; ``None`` matches null and missing.
+        """
+        return _Field(self, (("$in", self._candidates(values, "is_in")),))
+
+    def not_in(self, values: Iterable[T | None]) -> Condition:
+        """``{path: {"$nin": [...]}}``: equals none of ``values`` (also matches documents without the field)."""
+        return _Field(self, (("$nin", self._candidates(values, "not_in")),))
+
+    def _candidates(self, values: Iterable[Any], what: str) -> list[Any]:
+        base = _unwrap(self._type())
+        if base is not None and base.form in _SETS:
+            raise TypeError(
+                f"{self!r} is {base.name}: a set's stored order is not its own, so {what}() of sets cannot match; "
+                "compare with ==, contains_all() or contains_any()"
+            )
+        return [None if value is None else self._encode(value) for value in _values(self, values, what)]
+
+    def exists(self) -> Condition:
+        """``{path: {"$exists": true}}``: the document has the field (even null)."""
+        return _Field(self, (("$exists", True),))
+
+    def not_exists(self) -> Condition:
+        """``{path: {"$exists": false}}``: the document has no such field."""
+        return _Field(self, (("$exists", False),))
+
+    def contains[E](self: _Elements[E], value: E) -> Condition:
+        """``{path: {"$eq": value}}`` on an array: an element equals ``value``."""
+        path = _path(self)
+        return _Field(path, (("$eq", path._encode_element(value, "contains")),))
+
+    def contains_all[E](self: _Elements[E], values: Iterable[E]) -> Condition:
+        """``{path: {"$all": [...]}}``: the array has every one of ``values``."""
+        path = _path(self)
+        items = [path._encode_element(value, "contains_all") for value in _values(path, values, "contains_all")]
+        if not items:
+            raise ValueError(
+                f"{path!r}.contains_all() needs at least one value (MongoDB's $all of none matches nothing)"
+            )
+        return _Field(path, (("$all", items),))
+
+    def contains_any[E](self: _Elements[E], values: Iterable[E]) -> Condition:
+        """``{path: {"$in": [...]}}`` on an array: some element equals one of ``values``."""
+        path = _path(self)
+        items = [path._encode_element(value, "contains_any") for value in _values(path, values, "contains_any")]
+        return _Field(path, (("$in", items),))
+
+    def size(self: _Elements[Any]) -> Size:
+        """The array's length, to compare with a number: ``User.tags.size() > 2``."""
+        path = _path(self)
+        base = _unwrap(path._type())
+        if base is not None and base.form not in (*_ARRAYS, "any"):
+            raise TypeError(f"{path!r} is {base.name}: size() is for lists and sets")
+        return Size(path)
+
+    def elem_match[E](
+        self: _Elements[E], *conditions: Condition | bool | Callable[[Path[E]], Condition | bool]
+    ) -> Condition:
+        """``{path: {"$elemMatch": ...}}``: one element satisfies every condition.
+
+        Conditions use the paths of the element's document class (``Order.lines.elem_match(
+        Line.sku == "x", Line.qty >= 2)``), or a function of the element
+        (``User.tags.elem_match(lambda tag: (tag >= "a") & (tag < "b"))``).
+        """
+        path = _path(self)
+        if not conditions:
+            raise ValueError(f"{path!r}.elem_match() needs at least one condition")
+        element = path._element()
+        parts = [_matching(element, condition, "elem_match") for condition in conditions]
+        return _ElemMatch(path, tuple(parts), _documents_of(element._type()))
+
+    def starts_with(self: _Value[str], text: str, *, ignore_case: bool = False) -> Condition:
+        """``$regex`` of the escaped ``text`` anchored at the start (the form for user input).
+
+        Only a case-sensitive ``starts_with()`` uses an index well.
+        """
+        return _path(self)._text("starts_with", text, "^{}", ignore_case)
+
+    def ends_with(self: _Value[str], text: str, *, ignore_case: bool = False) -> Condition:
+        """``$regex`` of the escaped ``text`` anchored at the end."""
+        return _path(self)._text("ends_with", text, "{}\\z", ignore_case)
+
+    def contains_text(self: _Value[str], text: str, *, ignore_case: bool = False) -> Condition:
+        """``$regex`` of the escaped ``text``: the value contains it."""
+        return _path(self)._text("contains_text", text, "{}", ignore_case)
+
+    def regex(
+        self: _Value[str],
+        pattern: LiteralString,
+        *,
+        ignore_case: bool = False,
+        multiline: bool = False,
+        dot_all: bool = False,
+        verbose: bool = False,
+    ) -> Condition:
+        """``{path: {"$regex": pattern}}`` (MongoDB's PCRE2).
+
+        ``pattern`` is a ``LiteralString``: a pattern built from user input could match more than
+        meant, or backtrack for long; use :meth:`starts_with`, :meth:`ends_with` or
+        :meth:`contains_text` for user input.
+        """
+        path = _path(self)
+        if not isinstance(pattern, str):
+            raise TypeError(f"{path!r}.regex() takes a str pattern, got {type(pattern).__name__}")
+        path._text_field("regex")
+        if "\0" in pattern:
+            raise ValueError(f"{path!r}.regex(): patterns cannot hold NUL characters")
+        flags = "".join(
+            flag for flag, wanted in (("i", ignore_case), ("m", multiline), ("s", dot_all), ("x", verbose)) if wanted
+        )
+        operators: tuple[tuple[str, Any], ...] = (("$regex", pattern),)
+        if flags:
+            operators += (("$options", flags),)
+        return _Field(path, operators)
+
+    def _text_field(self, what: str) -> None:
+        base = _unwrap(self._type())
+        if base is not None and not _is_text(base):
+            raise TypeError(f"{self!r} is {base.name}: {what}() is for str fields")
+
+    def _text(self, what: str, text: str, template: str, ignore_case: bool) -> Condition:
+        if not isinstance(text, str):
+            raise TypeError(f"{self!r}.{what}() takes a str, got {type(text).__name__}")
+        self._text_field(what)
+        if "\0" in text:
+            raise ValueError(f"{self!r}.{what}(): the text cannot hold NUL characters")
+        operators: tuple[tuple[str, Any], ...] = (("$regex", template.format(re.escape(text))),)
+        if ignore_case:
+            operators += (("$options", "i"),)
+        return _Field(self, operators)
+
+    # ---- sorting ----------------------------------------------------------------------------
+
+    def asc(self) -> SortKey:
+        """Sorts by the path, smallest first (a bare path sorts so too)."""
+        return SortKey(self, 1)
+
+    def desc(self) -> SortKey:
+        """Sorts by the path, largest first."""
+        return SortKey(self, -1)
+
+    # ---- update actions ---------------------------------------------------------------------
+
+    @overload
+    def set(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
+    @overload
+    def set(self, value: T, /) -> UpdateAction: ...
+    def set(self, value: Any, /) -> UpdateAction:
+        """``$set``: the value, validated by the field's type, constraints and validators."""
+        return UpdateAction("$set", self, self._validated(value, "set"), self._parent_guard())
+
+    @overload
+    def set_on_insert(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
+    @overload
+    def set_on_insert(self, value: T, /) -> UpdateAction: ...
+    def set_on_insert(self, value: Any, /) -> UpdateAction:
+        """``$setOnInsert``: the value, when an upsert inserts the document."""
+        return UpdateAction("$setOnInsert", self, self._validated(value, "set_on_insert"))
+
+    def remove(self) -> UpdateAction:
+        """``$unset``: removes the field; reads give its default (or ``None``) then.
+
+        Refused for required fields (documents without them could not be read), array elements
+        (MongoDB leaves a null: use ``pull()``), and dict keys of a dict with a minimum length.
+        """
+        self._writable("remove")
+        if len(self._stored) > 1:
+            holder, holder_type = _walk(self, self._stored[:-1])
+            holder_type = _unwrap(holder_type)
+            if holder_type is not None and holder_type.form in _ARRAYS:
+                raise _refuse(self, "remove() of an array element leaves a null in the array; use pull()")
+            if holder_type is not None and holder_type.form == "dict" and holder is not None and holder.info.min_length:
+                raise _refuse(self, f"remove() could leave fewer keys than min_length={holder.info.min_length}")
+        field = self._field_spec()
+        if field is not None and field.missing[0] == "required":
+            raise _refuse(self, "the field is required: documents without it could not be read")
+        return UpdateAction("$unset", self, "", self._parent_guard())
+
+    @overload
+    def increment(self: _Value[timedelta], amount: timedelta, /) -> UpdateAction: ...
+    @overload
+    def increment(self: _Value[int], amount: int = 1, /) -> UpdateAction: ...
+    @overload
+    def increment(self: _Value[float], amount: float = 1, /) -> UpdateAction: ...
+    @overload
+    def increment(self: _Value[Decimal], amount: Decimal | int = 1, /) -> UpdateAction: ...
+    def increment(self, amount: Any = 1, /) -> UpdateAction:
+        """``$inc``: adds ``amount`` (a missing field counts as 0).
+
+        A bound that the new value must keep (``le=``, or ``ge=`` for a negative amount) is
+        checked by a guard in the update's filter.
+        """
+        return self._increment(amount, negate=False, what="increment")
+
+    @overload
+    def decrement(self: _Value[timedelta], amount: timedelta, /) -> UpdateAction: ...
+    @overload
+    def decrement(self: _Value[int], amount: int = 1, /) -> UpdateAction: ...
+    @overload
+    def decrement(self: _Value[float], amount: float = 1, /) -> UpdateAction: ...
+    @overload
+    def decrement(self: _Value[Decimal], amount: Decimal | int = 1, /) -> UpdateAction: ...
+    def decrement(self, amount: Any = 1, /) -> UpdateAction:
+        """``$inc`` of ``-amount``; ``ge=0`` adds the guard ``{path: {"$gte": amount}}``."""
+        return self._increment(amount, negate=True, what="decrement")
+
+    @overload
+    def add[E](self: _Set[E], values: Iterable[E], /) -> UpdateAction: ...
+    @overload
+    def add(self: _Value[timedelta], amount: timedelta, /) -> UpdateAction: ...
+    @overload
+    def add(self: _Value[int], amount: int, /) -> UpdateAction: ...
+    @overload
+    def add(self: _Value[float], amount: float, /) -> UpdateAction: ...
+    @overload
+    def add(self: _Value[Decimal], amount: Decimal | int, /) -> UpdateAction: ...
+    def add(self, values: Any, /) -> UpdateAction:
+        """``$addToSet`` with ``$each`` on a set field; ``$inc`` on a number."""
+        base = _unwrap(self._type())
+        if base is not None and base.form in _SETS:
+            self._writable("add")
+            items = self._new_elements(values, "add")
+            return UpdateAction(
+                "$addToSet", self, {"$each": items}, self._grow_guard(len(items), "add") or self._parent_guard()
+            )
+        return self._increment(values, negate=False, what="add")
+
+    def discard[E](self: _Set[E], values: Iterable[E], /) -> UpdateAction:
+        """``$pull`` with ``$in``: removes ``values`` from a set field (those it has)."""
+        path = _path(self)
+        path._writable("discard")
+        path._shrinkable("discard")
+        items = [path._encode_element(value, "discard") for value in _values(path, values, "discard")]
+        return UpdateAction("$pull", path, {"$in": items}, path._parent_guard())
+
+    @overload
+    def mul(self: _Value[int], factor: int, /) -> UpdateAction: ...
+    @overload
+    def mul(self: _Value[float], factor: float, /) -> UpdateAction: ...
+    @overload
+    def mul(self: _Value[Decimal], factor: Decimal | int, /) -> UpdateAction: ...
+    def mul(self, factor: Any, /) -> UpdateAction:
+        """``$mul``: multiplies the number by ``factor`` (refused for fields with bounds: no guard can bound it)."""
+        self._writable("mul")
+        base = self._number("mul")
+        field = self._field_spec()
+        if field is not None and any(bound is not None for bound in _bounds(field)):
+            raise _refuse(self, "mul() of a field with bounds (ge=, gt=, le=, lt=) cannot be checked; set() the value")
+        return UpdateAction("$mul", self, self._encode(factor, base), self._parent_guard())
+
+    @overload
+    def min(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
+    @overload
+    def min(self, value: T, /) -> UpdateAction: ...
+    def min(self, value: Any, /) -> UpdateAction:
+        """``$min``: sets the field to ``value`` if it is smaller than the stored value."""
+        return UpdateAction("$min", self, self._validated(value, "min"), self._parent_guard())
+
+    @overload
+    def max(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
+    @overload
+    def max(self, value: T, /) -> UpdateAction: ...
+    def max(self, value: Any, /) -> UpdateAction:
+        """``$max``: sets the field to ``value`` if it is larger than the stored value."""
+        return UpdateAction("$max", self, self._validated(value, "max"), self._parent_guard())
+
+    def append[E](self: _Sequence[E], values: Iterable[E], /) -> UpdateAction:
+        """``$push`` with ``$each``: adds ``values`` at the end (creating the array if missing)."""
+        return _path(self)._push(_values(_path(self), values, "append"), "append", position=None, slice=None, sort=None)
+
+    def prepend[E](self: _Sequence[E], values: Iterable[E], /) -> UpdateAction:
+        """``$push`` with ``$each`` and ``$position: 0``: adds ``values`` at the start."""
+        return _path(self)._push(_values(_path(self), values, "prepend"), "prepend", position=0, slice=None, sort=None)
+
+    def push[E](
+        self: _Sequence[E],
+        *values: E,
+        slice: int | None = None,
+        sort: Literal[1, -1] | SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None = None,
+    ) -> UpdateAction:
+        """``$push`` with ``$each``, and ``$sort`` then ``$slice`` when given.
+
+        ``User.recent.push(item, slice=-100)`` keeps the last 100; ``sort`` is ``1`` or ``-1`` for
+        arrays of values, the paths of the element's document class for arrays of documents
+        (``Order.lines.push(line, sort=Line.qty.desc())``).
+        """
+        path = _path(self)
+        if slice is not None and (isinstance(slice, bool) or not isinstance(slice, int)):
+            raise TypeError(f"{path!r}.push(): slice takes an int, got {type(slice).__name__}")
+        return path._push(list(values), "push", position=None, slice=slice, sort=sort)
+
+    def pull[E](self: _Elements[E], value: E | Condition | Callable[[Path[E]], Condition | bool], /) -> UpdateAction:
+        """``$pull``: removes the elements equal to ``value``, or that a condition matches.
+
+        ``User.tags.pull("x")``, ``Order.lines.pull(Line.qty == 0)``,
+        ``User.scores.pull(lambda score: score < 10)``.
+        """
+        path = _path(self)
+        path._writable("pull")
+        path._shrinkable("pull")
+        element = path._element()
+        if isinstance(value, Condition) or (callable(value) and not isinstance(value, type)):
+            condition = _matching(element, value, "pull")
+            documents = _documents_of(element._type())
+            _compile(condition, _Context(None, documents=documents))  # refuse bad paths now
+            return UpdateAction("$pull", path, _Pull(condition, documents), path._parent_guard())
+        return UpdateAction("$pull", path, {"$eq": element._encode(value)}, path._parent_guard())
+
+    def pop_first(self: _Sequence[Any]) -> UpdateAction:
+        """``$pop`` of ``-1``: removes the first element."""
+        return _path(self)._pop(-1, "pop_first")
+
+    def pop_last(self: _Sequence[Any]) -> UpdateAction:
+        """``$pop`` of ``1``: removes the last element."""
+        return _path(self)._pop(1, "pop_last")
+
+    # ---- helpers of the update actions ------------------------------------------------------
+
+    def _writable(self, what: str) -> None:
+        """Refuses updates that MongoDB or bsonic cannot apply to this path."""
+        if self._array:
+            raise TypeError(
+                f"{self!r}.{what}(): the path goes through an array; update one element ([0]), every element "
+                "(each()) or those a condition matches (where(...))"
+            )
+        if self._root == _ELEMENT:
+            raise TypeError(f"{self!r}.{what}(): an element's path is for conditions only")
+        field = self._field_spec()
+        if field is not None and len(self._stored) == 1 and self._root == _ABSOLUTE:
+            if field.role == "id":
+                raise TypeError(f"{self!r}.{what}(): the id cannot change once stored")
+            if field.role in ("updated_at", "version"):
+                raise TypeError(f"{self!r}.{what}(): bsonic sets {field.role} on every update")
+
+    def _validated(self, value: Any, what: str) -> EncodedValue:
+        """``value`` validated by the field (type, constraints, validators) and encoded."""
+        self._writable(what)
+        field = self._field_spec()
+        if field is None:
+            return self._encode(value)
+        try:
+            checked = field.check(value)
+        except (ValueError, Invalid) as error:
+            raise _invalid(self, error, value) from None
+        return field.type.encode(checked, self)
+
+    def _number(self, what: str) -> TypeSpec | None:
+        base = _unwrap(self._type())
+        if base is not None and base.form not in ("int", "float", "decimal", "timedelta", "any"):
+            raise TypeError(f"{self!r} is {base.name}: {what}() is for numbers and timedeltas")
+        return base
+
+    def _increment(self, amount: Any, *, negate: bool, what: str) -> UpdateAction:
+        self._writable(what)
+        base = self._number(what)
+        if amount is None:
+            raise TypeError(f"{self!r}.{what}() takes an amount, not None")
+        if base is None or base.form == "any":
+            if isinstance(amount, bool) or not isinstance(amount, (int, float, Decimal)):
+                raise TypeError(f"{self!r}.{what}() takes a number, got {type(amount).__name__}")
+            checked = amount
+        else:
+            try:
+                checked = base.check(amount)
+            except (ValueError, Invalid) as error:
+                raise _invalid(self, error, amount) from None
+        delta = -checked if negate else checked
+        guard = self._bound_guard(delta) or self._parent_guard()
+        return UpdateAction("$inc", self, self._encode(delta, base), guard)
+
+    def _bound_guard(self, delta: Any) -> _Guard | None:
+        """The guard that keeps ``stored + delta`` within the field's bounds."""
+        field = self._field_spec()
+        if field is None:
+            return None
+        info = field.info
+        parts: list[Condition] = []
+        messages: list[str] = []
+        zero = type(delta)()
+        positive = delta > zero
+        negative = delta < zero
+        if positive:
+            for bound, operator, name in ((info.le, "$lte", "le"), (info.lt, "$lt", "lt")):
+                if bound is not None:
+                    parts.append(_Field(self, ((operator, self._encode(bound - delta)),)))
+                    messages.append(f"would be above its bound {name}={bound!r}")
+        if negative:
+            for bound, operator, name in ((info.ge, "$gte", "ge"), (info.gt, "$gt", "gt")):
+                if bound is not None:
+                    parts.append(_Field(self, ((operator, self._encode(bound - delta)),)))
+                    messages.append(f"would be below its bound {name}={bound!r}")
+        if not parts:
+            return None
+        if self._positional():
+            names = ", ".join(message.rsplit(" ", 1)[-1] for message in messages)
+            raise _refuse(
+                self,
+                f"the bounds ({names}) cannot be checked in several elements at once; update one element ([0]), or "
+                "set() the value",
+            )
+        parent = self._parent_guard()
+        if parent is not None:
+            parts.insert(0, parent.condition)
+        condition = parts[0] if len(parts) == 1 else _And(tuple(parts))
+        return _Guard(condition, FieldError(self._python, " and ".join(messages), delta))
+
+    def _parent_guard(self) -> _Guard | None:
+        """A guard that the document or array holding the path's field exists.
+
+        ``$set`` of ``address.city`` on a document without ``address`` would store an ``address``
+        of one field, and of ``tags.5`` on a shorter array would pad it with nulls.
+        """
+        if len(self._stored) < 2 or self._root == _FREE or self._positional():
+            return None  # $[] and $[x] name elements that exist, and filters cannot name them
+        parent = self._stored[:-1]
+        last = self._stored[-1]
+        parent_type = _unwrap(_type_at(self, parent))
+        if parent_type is not None and parent_type.form in _ARRAYS:
+            guard_path = Path._make(self._model, self._root, self._python, self._stored, None, None, False)
+            return _Guard(guard_path.exists(), FieldError(self._python, "the array has no such element"))
+        if isinstance(last, str):
+            parent_path = Path._make(self._model, self._root, self._python, parent, None, None, False)
+            return _Guard(
+                _Field(parent_path, (("$type", "object"),)),
+                FieldError(self._python, "the document that holds the field is missing or null"),
+            )
+        return None
+
+    def _new_elements(self, values: Any, what: str) -> list[EncodedValue]:
+        items = [self._encode_element(value, what) for value in _values(self, values, what)]
+        base = _unwrap(self._type())
+        if base is not None and base.form in _SETS:
+            items = list(dict.fromkeys(items))
+        return items
+
+    def _grow_guard(self, count: int, what: str) -> _Guard | None:
+        """The guard that an array with ``max_length=`` has room for ``count`` more elements."""
+        field = self._field_spec()
+        if field is None or field.info.max_length is None or count == 0:
+            return None
+        most = field.info.max_length
+        if count > most:
+            raise _refuse(self, f"{what}() of {count} elements exceeds max_length={most}")
+        if self._positional():
+            raise _refuse(self, f"{what}() cannot check max_length={most} of the arrays of several elements")
+        try:
+            condition = Size(self)._room(most - count, "")
+        except TypeError:
+            raise _refuse(self, f"{what}() cannot check max_length={most} {_UNCOUNTABLE}") from None
+        parent = self._parent_guard()
+        if parent is not None:
+            condition = _And((parent.condition, condition))
+        return _Guard(condition, FieldError(self._python, f"would have more elements than max_length={most}", count))
+
+    def _shrinkable(self, what: str) -> None:
+        field = self._field_spec()
+        if field is not None and field.info.min_length:
+            raise _refuse(
+                self, f"{what}() cannot check min_length={field.info.min_length}: no guard can count what it removes"
+            )
+
+    def _push(
+        self,
+        values: list[Any],
+        what: str,
+        *,
+        position: int | None,
+        slice: int | None,
+        sort: Any,
+    ) -> UpdateAction:
+        self._writable(what)
+        base = _unwrap(self._type())
+        if base is not None and base.form in _SETS:
+            raise TypeError(f"{self!r} is {base.name}: use add() and discard() on sets")
+        if base is not None and base.form not in ("list", "tuple", "any"):
+            raise TypeError(f"{self!r} is {base.name}: {what}() is for lists")
+        items = self._new_elements(values, what)
+        modifiers: dict[str, Any] = {"$each": items}
+        if position is not None:
+            modifiers["$position"] = position
+        if sort is not None:
+            modifiers["$sort"] = _PushSort(sort, _documents_of(self._element()._type()), self)
+        guard: _Guard | None
+        field = self._field_spec()
+        if slice is not None:
+            modifiers["$slice"] = slice
+            least = field.info.min_length if field is not None else None
+            if least is not None and abs(slice) < least:
+                raise _refuse(self, f"push(slice={slice}) keeps fewer elements than min_length={least}")
+            most = field.info.max_length if field is not None else None
+            guard = None if most is None or abs(slice) <= most else self._grow_guard(len(items), what)
+        else:
+            guard = self._grow_guard(len(items), what)
+        return UpdateAction("$push", self, modifiers, guard or self._parent_guard())
+
+    def _pop(self, side: int, what: str) -> UpdateAction:
+        self._writable(what)
+        base = _unwrap(self._type())
+        if base is not None and base.form not in ("list", "tuple", "any"):
+            raise TypeError(f"{self!r} is {base.name}: {what}() is for lists")
+        field = self._field_spec()
+        least = field.info.min_length if field is not None else None
+        guard = self._parent_guard()
+        if least:
+            if self._positional():
+                raise _refuse(self, f"{what}() cannot check min_length={least} of the arrays of several elements")
+            try:
+                condition = Size(self)._at_least(least + 1, "")
+            except TypeError:
+                raise _refuse(self, f"{what}() cannot check min_length={least} {_UNCOUNTABLE}") from None
+            if guard is not None:
+                condition = _And((guard.condition, condition))
+            guard = _Guard(condition, FieldError(self._python, f"would have fewer elements than min_length={least}"))
+        return UpdateAction("$pop", self, side, guard)
+
+    # ---- text -------------------------------------------------------------------------------
+
+    @override
     def __repr__(self) -> str:
-        return f"{self._model.__name__}.{self._name}"
+        if self._root == _FREE:
+            return f"F({self._python!r})"
+        assert self._model is not None
+        return f"{self._model.__name__}.{self._python}"
+
+    @override
+    def __str__(self) -> str:
+        return ".".join(segment if isinstance(segment, str) else repr(segment) for segment in self._stored)
+
+
+def _path(value: object) -> Path[Any]:
+    """``self`` of the methods whose ``self`` is a protocol (always a path at runtime)."""
+    assert isinstance(value, Path)
+    return value
+
+
+def _bounds(field: FieldSpec) -> tuple[Any, Any, Any, Any]:
+    info = field.info
+    return (info.ge, info.gt, info.le, info.lt)
+
+
+def _type_at(path: Path[Any], stored: tuple[_Segment, ...]) -> TypeSpec | None:
+    """The type of the value at ``stored`` (a prefix of ``path``'s stored path)."""
+    return _walk(path, stored)[1]
+
+
+def _field_at(path: Path[Any], stored: tuple[_Segment, ...]) -> FieldSpec | None:
+    return _walk(path, stored)[0]
+
+
+def _walk(path: Path[Any], stored: tuple[_Segment, ...]) -> tuple[FieldSpec | None, TypeSpec | None]:
+    """The field and type at ``stored``, walked from the root of ``path``."""
+    model = path._model
+    if model is None or path._root in (_FREE, _ELEMENT):
+        return None, None
+    schema = schema_of(model)
+    field = schema.by_stored.get(stored[0]) if isinstance(stored[0], str) else None
+    spec = field.type if field is not None else None
+    for segment in stored[1:]:
+        base = _unwrap(spec)
+        if base is None:
+            return None, None
+        if (base.form in _ARRAYS and (not isinstance(segment, str) or segment.isdigit())) or base.form == "dict":
+            field, spec = None, base.element
+        else:
+            classes = _documents_of(base)
+            found = None
+            for cls in classes:
+                found = schema_of(cls).by_stored.get(segment) if isinstance(segment, str) else None
+                if found is not None:
+                    break
+            if found is None:
+                return None, None
+            field, spec = found, found.type
+    return field, spec
+
+
+def _matching(element: Path[Any], condition: object, what: str) -> Condition:
+    """A condition given to ``elem_match()``, ``where()`` or ``pull()``: called with the element if a function."""
+    if callable(condition) and not isinstance(condition, Condition):
+        condition = condition(element)
+    if not isinstance(condition, Condition):
+        raise TypeError(
+            f"{what}() takes conditions (or a function of the element that returns one), got {type(condition).__name__}"
+        )
+    return condition
+
+
+_METHODS: Final = tuple(
+    sorted(name for name in vars(Path) if not name.startswith("_") and callable(getattr(Path, name, None)))
+)
 
 
 class Attr[T](Path[T]):
@@ -76,3 +1146,843 @@ class Attr[T](Path[T]):
         def __set__(self, instance: object, value: T, /) -> None:
             """Assigns a value (validated)."""
             raise NotImplementedError
+
+
+_UNCOUNTABLE: Final = (
+    "of this array: its elements may be documents, whose keys MongoDB cannot tell from indexes, and $expr counts "
+    "only the elements of a field at the top of a document; set() the array"
+)
+
+
+class Size:
+    """The length of an array path, to compare with a number: ``User.tags.size() > 2``.
+
+    ``==`` and ``!=`` are ``$size``. The other comparisons test whether the array has an element
+    at an index (``size() > 2`` is ``{"tags.2": {"$exists": true}}``), as MongoDB has no operator
+    for them. MongoDB reads such a path as an index or as a key of the elements, so for elements
+    that may be documents (embedded documents, dicts, untyped values) only the comparisons with
+    0 and 1 are offered, in forms that hold for any element.
+    """
+
+    __slots__ = ("_path",)
+
+    def __init__(self, path: Path[Any]) -> None:
+        self._path = path
+
+    def _at(self, index: int) -> Path[Any]:
+        path = self._path
+        return path._child(f"{path._python}[{index}]", str(index), None, None)
+
+    def _is_array(self) -> Condition:
+        return _Field(self._path, (("$type", "array"),))
+
+    def _documents(self) -> bool:
+        """Whether the elements may be documents, whose keys MongoDB cannot tell from indexes."""
+        base = _unwrap(self._path._type())
+        element = None if base is None or base.form == "any" else base.element
+        return element is None or not element.bson.isdisjoint(("object", "*"))
+
+    def _through(self) -> bool:
+        """Whether the path may go through an array (any element's), where ``$not`` means none."""
+        path = self._path
+        stored = path._stored
+        if path._array:
+            return True
+        if len(stored) < 2:
+            return False
+        if path._model is None or path._root in (_FREE, _ELEMENT):
+            return True
+        return any(
+            (base := _unwrap(_type_at(path, stored[:depth]))) is None or base.form == "any"
+            for depth in range(1, len(stored))
+        )
+
+    def _flat(self) -> bool:
+        """Whether ``$expr`` reads the path as filters do: from the top, through no array or untyped value."""
+        path = self._path
+        stored = path._stored
+        if path._array or path._positional():
+            return False
+        if path._root == _FREE:
+            return len(stored) == 1
+        if path._root != _ABSOLUTE:
+            return False
+        return all(
+            (base := _unwrap(_type_at(path, stored[:depth]))) is not None and base.form not in ("any", *_ARRAYS)
+            for depth in range(1, len(stored))
+        )
+
+    def _ambiguous(self, comparison: str, *, through: bool) -> TypeError:
+        path = self._path
+        if through:
+            return TypeError(
+                f"{self!r} {comparison}: {path!r} may go through an array, and its elements may be documents, whose "
+                "keys MongoDB cannot tell from indexes; compare in elem_match() of the outer array"
+            )
+        return TypeError(
+            f"{self!r} {comparison}: the elements of {path!r} may be documents, whose keys MongoDB cannot tell from "
+            "indexes, and only a field at the top of a filter can be counted ($expr); compare with ==, != or 0 "
+            "(size() > 0), or write the filter with bsonic.raw_filter()"
+        )
+
+    def _at_least(self, length: int, comparison: str) -> Condition:
+        if length == 0:
+            return self._is_array()
+        if not self._documents():
+            return self._at(length - 1).exists()
+        if length == 1:
+            if self._through():
+                raise self._ambiguous(comparison, through=True)
+            return _Field(self._path, (("$type", "array"), ("$not", {"$size": 0})))
+        if self._flat():
+            return _SizeExpression(self._path, "$gte", length)
+        raise self._ambiguous(comparison, through=False)
+
+    def _at_most(self, length: int, comparison: str) -> Condition:
+        if length == 0:
+            return _Field(self._path, (("$size", 0),))
+        if not self._documents():
+            return _And((self._is_array(), self._at(length).not_exists()))
+        if self._flat():
+            return _SizeExpression(self._path, "$lte", length)
+        raise self._ambiguous(comparison, through=False)
+
+    def _room(self, length: int, comparison: str) -> Condition:
+        """No array of more than ``length`` elements: missing, null, or short enough (for guards)."""
+        if not self._documents():
+            return self._at(length).not_exists()
+        return _Not(self._at_least(length + 1, comparison))
+
+    def __eq__(self, length: int) -> Condition:  # type: ignore[override]  # pyright: ignore[reportIncompatibleMethodOverride]
+        """``{path: {"$size": length}}``."""
+        return _Field(self._path, (("$size", _index(length)),))
+
+    def __ne__(self, length: int) -> Condition:  # type: ignore[override]  # pyright: ignore[reportIncompatibleMethodOverride]
+        """Not of that length (also matches documents without the array)."""
+        return _Not(self == length)
+
+    __hash__ = object.__hash__
+
+    def __gt__(self, length: int) -> Condition:
+        """An array with an element at index ``length``."""
+        length = _index(length)
+        return self._at_least(length + 1, f"> {length}")
+
+    def __ge__(self, length: int) -> Condition:
+        """An array with an element at index ``length - 1`` (any array for 0)."""
+        length = _index(length)
+        return self._at_least(length, f">= {length}")
+
+    def __lt__(self, length: int) -> Condition:
+        """An array without an element at index ``length - 1``."""
+        length = _index(length)
+        if length == 0:
+            raise ValueError(f"{self!r} < 0 never holds")
+        return self._at_most(length - 1, f"< {length}")
+
+    def __le__(self, length: int) -> Condition:
+        """An array without an element at index ``length``."""
+        length = _index(length)
+        return self._at_most(length, f"<= {length}")
+
+    def between(self, low: int, high: int) -> Condition:
+        """``low <= size <= high``."""
+        return _And((self >= low, self <= high))
+
+    @override
+    def __repr__(self) -> str:
+        return f"{self._path!r}.size()"
+
+
+def F(name: LiteralString) -> Path[Any]:  # noqa: N802 - the conventional name of field references
+    """An untyped path by its stored name: ``F("legacy.code")``.
+
+    For keys that no field declares, and for fields inside the class body that declares them.
+    Values compared with it are stored as given (keys checked). ``name`` is a ``LiteralString``:
+    a path that an API client chooses goes through :func:`path` and its allowlist.
+
+    Raises:
+        ValueError: A part of the name is empty, starts with ``$`` or holds a NUL.
+    """
+    if not isinstance(name, str):
+        raise TypeError(f"F() takes the path as a str, got {type(name).__name__}")
+    parts = tuple(name.split("."))
+    for part in parts:
+        if not part or part.startswith("$") or "\0" in part:
+            raise ValueError(f"F({name!r}): each part of a path is a non-empty key without a leading '$' or NUL")
+    return Path._make(None, _FREE, name, parts, None, None, False)
+
+
+def path(model: type, name: str, *, allow: Iterable[Path[Any]]) -> Path[Any]:
+    """The path of ``model`` named ``name``, if ``allow`` has it: for names that API clients choose.
+
+    ``query.sort(bsonic.path(User, params.sort, allow=(User.name, User.created_at)))``. Names
+    are the Python ones, dotted into embedded documents (``"address.city"``).
+
+    Raises:
+        ValueError: ``name`` is not one of ``allow``'s, or ``allow`` has a ``secret=True`` field
+            (whose order, in a sort, would reveal its values).
+        TypeError: ``allow`` has a path of another model.
+    """
+    if not isinstance(name, str):
+        raise TypeError(f"path() takes the name as a str, got {type(name).__name__}")
+    found: Path[Any] | None = None
+    names: list[str] = []
+    for candidate in allow:
+        if not isinstance(candidate, Path) or candidate._root != _ABSOLUTE or candidate._positional():
+            raise TypeError(f"path(): allow= takes paths of {model.__name__} (User.name), got {candidate!r}")
+        owner = candidate._model
+        assert owner is not None
+        if not (issubclass(owner, model) or issubclass(model, owner)):
+            raise TypeError(f"path(): {candidate!r} is not a path of {model.__name__}")
+        for depth in range(1, len(candidate._stored) + 1):
+            field = _field_at(candidate, candidate._stored[:depth])
+            if field is not None and field.info.secret:
+                raise ValueError(f"path(): {candidate!r} is a secret field, which cannot be allowed")
+        names.append(candidate._python)
+        if found is None and candidate._python == name:
+            found = candidate
+    if found is None:
+        shown = name if len(name) <= 64 else f"{name[:64]}…"
+        raise ValueError(f"{shown!r} is not one of the allowed paths of {model.__name__} ({', '.join(names)})")
+    return found
+
+
+# ---- conditions --------------------------------------------------------------------------------
+
+
+class Condition:
+    """A filter: combine with ``&`` (and), ``|`` (or) and ``~`` (not).
+
+    ``to_filter()`` gives the MongoDB filter. Using a condition as a boolean (``and``, ``or``,
+    ``not``, ``if``) raises ``TypeError``: it is always a mistake.
+    """
+
+    __slots__ = ()
+
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def __and__(self, other: Condition | bool) -> Condition:
+        return _And((self, _condition(other)))
+
+    def __rand__(self, other: Condition | bool) -> Condition:
+        return _And((_condition(other), self))
+
+    def __or__(self, other: Condition | bool) -> Condition:
+        return _Or((self, _condition(other)))
+
+    def __ror__(self, other: Condition | bool) -> Condition:
+        return _Or((_condition(other), self))
+
+    def __invert__(self) -> Condition:
+        return _Not(self)
+
+    def __bool__(self) -> bool:
+        raise TypeError(
+            "a bsonic condition is not a boolean: combine conditions with & | ~ (not `and`, `or`, `not`), and "
+            "pass them to find()"
+        )
+
+    def to_filter(self) -> dict[str, Any]:
+        """The MongoDB filter, with values as bsonic reads them back (for logs, tests and ``Collection``).
+
+        Raises:
+            TypeError: The condition uses a path relative to an embedded document outside
+                ``elem_match()``.
+        """
+        return _plain(_compile(self, _Context(None)))
+
+    @override
+    def __repr__(self) -> str:
+        try:
+            return f"Condition({_plain(_compile(self, _Context(None, lenient=True)))!r})"
+        except Exception as error:  # noqa: BLE001 - a repr never raises
+            return f"<Condition: {error}>"
+
+
+def _condition(value: object) -> Condition:
+    if isinstance(value, Condition):
+        return value
+    raise TypeError(
+        f"expected a bsonic condition, got {type(value).__name__}; did you compare two values rather than a path "
+        "(User.age == 3)?"
+    )
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, EncodedValue):
+        return value.decode()
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    return value
+
+
+def _is_operators(document: Mapping[str, Any]) -> bool:
+    """Whether a compiled filter tests a value itself (``{"$gte": 1}``), not fields."""
+    return bool(document) and all(key.startswith("$") and key not in _LOGICAL for key in document)
+
+
+def _merge(parts: list[dict[str, Any]], where: str) -> dict[str, Any]:
+    """Parts that must all hold, as one document, or ``$and`` when that cannot be.
+
+    Keys that differ go side by side, and the operators of one key together
+    (``{"qty": {"$gte": 1, "$lt": 5}}``).
+    """
+    if len(parts) == 1:
+        return parts[0]
+    operators = [_is_operators(part) for part in parts]
+    if any(operators) and not all(operators):
+        raise TypeError(f"{where}: conditions on the element itself and on its fields cannot combine")
+    merged: dict[str, Any] = {}
+    for part in parts:
+        for key, value in part.items():
+            known = merged.get(key)
+            if known is None:
+                merged[key] = value
+            elif (
+                isinstance(known, dict)
+                and isinstance(value, dict)
+                and _is_operators(known)
+                and _is_operators(value)
+                and not known.keys() & value.keys()
+            ):
+                merged[key] = {**known, **value}
+            elif all(operators):
+                raise TypeError(f"{where}: two conditions on the element itself use {key}; combine them in one")
+            else:
+                return {"$and": parts}
+    return merged
+
+
+class _Context:
+    """Where a condition, sort or update is compiled, and what its paths may be.
+
+    Attributes:
+        model: The model of the query (absolute paths must be of its class, a base or a subclass).
+        documents: Inside ``elem_match()``, ``pull()`` or ``where()``: the element's document
+            classes; ``None`` at the top level.
+        prefix: The identifier of a ``where()`` array filter, put before its paths.
+        update: Compiling an update: ``$[]`` and ``$[x]`` are allowed.
+        lenient: ``repr()``: no checks.
+        filters: The array filters of an update, by the ``where()`` they come from.
+    """
+
+    __slots__ = ("documents", "filters", "lenient", "model", "prefix", "update")
+
+    def __init__(
+        self,
+        model: type | None,
+        *,
+        documents: tuple[type, ...] | None = None,
+        prefix: str = "",
+        update: bool = False,
+        lenient: bool = False,
+        filters: dict[_Matching, tuple[str, dict[str, Any]]] | None = None,
+    ) -> None:
+        self.model = model
+        self.documents = documents
+        self.prefix = prefix
+        self.update = update
+        self.lenient = lenient
+        self.filters = filters
+
+    def inside(self, documents: tuple[type, ...], prefix: str = "") -> _Context:
+        return _Context(
+            self.model, documents=documents, prefix=prefix, update=False, lenient=self.lenient, filters=self.filters
+        )
+
+    def key(self, path: Path[Any]) -> str:
+        """The stored path to put in a filter or an update, checked for this context."""
+        if not self.lenient:
+            self._check(path)
+        parts: list[str] = []
+        for segment in path._stored:
+            if isinstance(segment, str):
+                parts.append(segment)
+            elif isinstance(segment, _Each):
+                parts.append("$[]")
+            else:
+                parts.append(f"$[{self._identifier(segment)}]")
+        key = ".".join(parts)
+        if self.prefix:
+            return f"{self.prefix}.{key}" if key else self.prefix
+        return key
+
+    def _identifier(self, matching: _Matching) -> str:
+        filters = self.filters
+        if filters is None:
+            return "…"
+        known = filters.get(matching)
+        if known is not None:
+            return known[0]
+        identifier = f"l{len(filters)}"
+        filters[matching] = (identifier, {})  # reserved before its own where()s get theirs
+        compiled = _compile(matching.condition, self.inside(matching.documents, identifier))
+        filters[matching] = (identifier, compiled)
+        return identifier
+
+    def _check(self, path: Path[Any]) -> None:
+        if not self.update and path._positional():
+            raise TypeError(f"{path!r} names elements for updates (each(), where()); in filters, use elem_match()")
+        root = path._root
+        if root in (_FREE, _ELEMENT):
+            return
+        owner = path._model
+        assert owner is not None
+        if self.documents is None:
+            if root == _RELATIVE:
+                raise TypeError(
+                    f"{path!r} is relative to {owner.__name__} documents: use it inside elem_match(), pull() or "
+                    f"where() of the array that holds them (Order.lines.elem_match(Line.sku == ...))"
+                )
+            model = self.model
+            if model is not None and not (issubclass(owner, model) or issubclass(model, owner)):
+                raise TypeError(f"{path!r} is a path of {owner.__name__}, not of {model.__name__}")
+            return
+        if root == _ABSOLUTE:
+            names = " | ".join(cls.__name__ for cls in self.documents) or "the element"
+            raise TypeError(
+                f"{path!r} is a path of {owner.__name__} documents; inside elem_match(), pull() and where() use "
+                f"the paths of {names}, or the element the function receives"
+            )
+        if not any(issubclass(owner, cls) or issubclass(cls, owner) for cls in self.documents):
+            names = " | ".join(cls.__name__ for cls in self.documents) or "values"
+            raise TypeError(f"{path!r} is not a field of the array's elements ({names})")
+
+
+def _compile(condition: Condition, context: _Context) -> dict[str, Any]:
+    return condition._compile(context)
+
+
+def compile_filter(condition: Condition | None, model: type | None = None) -> dict[str, Any]:
+    """The filter document of ``condition`` (``{}`` for ``None``) for a query of ``model``, values encoded."""
+    if condition is None:
+        return {}
+    return _compile(_condition(condition), _Context(model))
+
+
+class _Field(Condition):
+    """Operators on one path: ``{path: {op: value, ...}}``."""
+
+    __slots__ = ("operators", "path")
+
+    def __init__(self, path: Path[Any], operators: tuple[tuple[str, Any], ...]) -> None:
+        self.path = path
+        self.operators = operators
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        key = context.key(self.path)
+        document = dict(self.operators)
+        return {key: document} if key else document
+
+
+class _ElemMatch(Condition):
+    __slots__ = ("documents", "parts", "path")
+
+    def __init__(self, path: Path[Any], parts: tuple[Condition, ...], documents: tuple[type, ...]) -> None:
+        self.path = path
+        self.parts = parts
+        self.documents = documents
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        key = context.key(self.path)
+        inner = context.inside(self.documents)
+        merged = _merge([_compile(part, inner) for part in self.parts], f"{self.path!r}.elem_match()")
+        document = {"$elemMatch": merged}
+        return {key: document} if key else document
+
+
+class _And(Condition):
+    __slots__ = ("parts",)
+
+    def __init__(self, parts: Iterable[Condition]) -> None:
+        flat: list[Condition] = []
+        for part in parts:
+            flat.extend(part.parts if isinstance(part, _And) else (part,))
+        self.parts = tuple(flat)
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        parts = [_compile(part, context) for part in self.parts]
+        if context.documents is not None:  # inside elem_match(), pull() and where(): one document
+            return _merge(parts, "&")
+        return {"$and": parts}
+
+
+class _Or(Condition):
+    __slots__ = ("parts",)
+
+    def __init__(self, parts: Iterable[Condition]) -> None:
+        flat: list[Condition] = []
+        for part in parts:
+            flat.extend(part.parts if isinstance(part, _Or) else (part,))
+        self.parts = tuple(flat)
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        parts = [_compile(part, context) for part in self.parts]
+        if any(_is_operators(part) for part in parts):
+            raise TypeError(
+                "conditions on an element itself combine with & only: for one of several values use is_in() "
+                "(or contains_any() on the array)"
+            )
+        return {"$or": parts}
+
+
+class _Not(Condition):
+    __slots__ = ("inner",)
+
+    def __init__(self, inner: Condition) -> None:
+        self.inner = inner
+
+    @override
+    def __invert__(self) -> Condition:
+        return self.inner
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        inner = self.inner
+        if isinstance(inner, _Or):
+            parts = [_compile(part, context) for part in inner.parts]
+            if any(_is_operators(part) for part in parts):
+                raise TypeError("conditions on an element itself combine with & only: use not_in() for none of several")
+            return {"$nor": parts}
+        compiled = _compile(inner, context)
+        if _is_operators(compiled):  # the element itself, in elem_match()
+            return {"$not": compiled}
+        if len(compiled) == 1:
+            ((key, value),) = compiled.items()
+            if not key.startswith("$") and isinstance(value, dict) and _is_operators(value):
+                return {key: {"$not": value}}
+        return {"$nor": [compiled]}
+
+
+class _Raw(Condition):
+    __slots__ = ("document",)
+
+    def __init__(self, document: dict[str, Any]) -> None:
+        self.document = document
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        return dict(self.document)
+
+
+class _SizeExpression(Condition):
+    """A bound of an array's length, counted by ``$expr`` (elements that may be documents)."""
+
+    __slots__ = ("length", "operator", "path")
+
+    def __init__(self, path: Path[Any], operator: str, length: int) -> None:
+        self.path = path
+        self.operator = operator
+        self.length = length
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        key = context.key(self.path)
+        if context.documents is not None:
+            raise TypeError(
+                f"{self.path!r}.size() {'>=' if self.operator == '$gte' else '<='} {self.length}: $expr counts the "
+                "elements of a field at the top of a filter only; compare with ==, != or 0 (size() > 0) here"
+            )
+        field = f"${key}"
+        bound = {"$literal": self.length}  # constants in expressions are literals (api.md 4.2)
+        return {"$expr": {"$and": [{"$isArray": field}, {self.operator: [{"$size": field}, bound]}]}}
+
+
+def raw_filter(document: Mapping[str, Any]) -> Condition:
+    """A filter in MongoDB's own language, sent as given; it combines with typed conditions.
+
+    None of bsonic's checks apply to it: values in it are read as MongoDB reads them, operators
+    included. Keep user input out of it, or in ``{"$eq": value}``.
+    """
+    if not isinstance(document, Mapping):
+        raise TypeError(f"raw_filter() takes a mapping, got {type(document).__name__}")
+    for key in document:
+        if not isinstance(key, str):
+            raise TypeError(f"raw_filter(): keys must be str, got {type(key).__name__}")
+    return _Raw(dict(document))
+
+
+def and_(*conditions: Condition | bool) -> Condition:
+    """Every condition holds (``a & b & ...``).
+
+    Raises:
+        ValueError: No condition is given.
+    """
+    if not conditions:
+        raise ValueError("and_() needs at least one condition")
+    parts = [_condition(item) for item in conditions]
+    return parts[0] if len(parts) == 1 else _And(parts)
+
+
+def or_(*conditions: Condition | bool) -> Condition:
+    """Some condition holds (``a | b | ...``).
+
+    Raises:
+        ValueError: No condition is given.
+    """
+    if not conditions:
+        raise ValueError("or_() needs at least one condition")
+    parts = [_condition(item) for item in conditions]
+    return parts[0] if len(parts) == 1 else _Or(parts)
+
+
+def not_(condition: Condition | bool) -> Condition:
+    """The condition does not hold (``~condition``)."""
+    return _Not(_condition(condition))
+
+
+# ---- sorting -----------------------------------------------------------------------------------
+
+
+class SortKey:
+    """A path and a direction to sort by: ``User.age.desc()``.
+
+    Attributes:
+        path: The path.
+        direction: ``1`` (smallest first) or ``-1``.
+    """
+
+    __slots__ = ("direction", "path")
+
+    def __init__(self, path: Path[Any], direction: Literal[1, -1]) -> None:
+        if not isinstance(path, Path):
+            raise TypeError(f"SortKey() takes a path, got {type(path).__name__}")
+        if direction not in (1, -1) or isinstance(direction, bool):
+            raise ValueError(f"the direction of a sort is 1 or -1, got {direction!r}")
+        self.path = path
+        self.direction = direction
+
+    @override
+    def __repr__(self) -> str:
+        return f"{self.path!r}.{'asc' if self.direction == 1 else 'desc'}()"
+
+
+def compile_sort(keys: Iterable[SortKey | Path[Any]], model: type | None = None) -> dict[str, int]:
+    """The sort document of ``keys`` (bare paths sort ascending).
+
+    Raises:
+        ValueError: A path is given twice.
+    """
+    context = _Context(model)
+    document: dict[str, int] = {}
+    for key in keys:
+        sort_key = key if isinstance(key, SortKey) else SortKey(key, 1)
+        name = context.key(sort_key.path)
+        if name in document:
+            raise ValueError(f"sort(): {sort_key.path!r} is given twice")
+        document[name] = sort_key.direction
+    return document
+
+
+class _PushSort:
+    """The ``$sort`` of a ``push()``: a direction for values, or the element's paths for documents."""
+
+    __slots__ = ("documents", "path", "sort")
+
+    def __init__(self, sort: Any, documents: tuple[type, ...], path: Path[Any]) -> None:
+        if sort in (1, -1) and not isinstance(sort, bool):
+            pass
+        elif isinstance(sort, (SortKey, Path)):
+            sort = (sort,)
+        elif isinstance(sort, Sequence) and not isinstance(sort, str) and sort:
+            sort = tuple(sort)
+            if not all(isinstance(item, (SortKey, Path)) for item in sort):
+                raise TypeError(f"{path!r}.push(sort=...) takes 1, -1, or paths of the elements")
+        else:
+            raise TypeError(f"{path!r}.push(sort=...) takes 1, -1, or paths of the elements, got {sort!r}")
+        self.sort = sort
+        self.documents = documents
+        self.path = path
+        if isinstance(sort, tuple):
+            self.compile(_Context(None))  # refuse bad paths now
+
+    def compile(self, context: _Context) -> int | dict[str, int]:
+        if not isinstance(self.sort, tuple):
+            return self.sort
+        inner = context.inside(self.documents)
+        document: dict[str, int] = {}
+        for item in self.sort:
+            key = item if isinstance(item, SortKey) else SortKey(item, 1)
+            document[inner.key(key.path)] = key.direction
+        return document
+
+
+# ---- update actions ----------------------------------------------------------------------------
+
+
+class _Guard(NamedTuple):
+    """A condition that the document must meet for an action to keep its field valid."""
+
+    condition: Condition
+    error: FieldError
+
+
+class _Pull:
+    """The condition of a ``pull()``, compiled relative to the elements."""
+
+    __slots__ = ("condition", "documents")
+
+    def __init__(self, condition: Condition, documents: tuple[type, ...]) -> None:
+        self.condition = condition
+        self.documents = documents
+
+
+class UpdateAction:
+    """One change of an update, built by a path's methods: ``User.visits.increment()``.
+
+    Attributes:
+        operator: The update operator (``"$set"``, ``"$inc"``, ...).
+        path: The path it changes (``None`` for :func:`raw_update`).
+    """
+
+    __slots__ = ("_guard", "_value", "operator", "path")
+
+    def __init__(self, operator: str, path: Path[Any] | None, value: Any, guard: _Guard | None = None) -> None:
+        self.operator = operator
+        self.path = path
+        self._value = value
+        self._guard = guard
+
+    @override
+    def __repr__(self) -> str:
+        try:
+            update = compile_update((self,), None, lenient=True)
+            return f"UpdateAction({_plain(update.update)!r})"
+        except Exception as error:  # noqa: BLE001 - a repr never raises
+            return f"<UpdateAction {self.operator} {self.path!r}: {error}>"
+
+
+class _RawUpdate(UpdateAction):
+    __slots__ = ()
+
+
+def raw_update(document: Mapping[str, Mapping[str, Any]]) -> UpdateAction:
+    """Update operators in MongoDB's own language (``{"$currentDate": {"seen": True}}``), sent as given.
+
+    It combines with typed actions; none of bsonic's checks apply to its values.
+    """
+    if not isinstance(document, Mapping) or not document:
+        raise TypeError("raw_update() takes a non-empty mapping of update operators")
+    for operator, fields in document.items():
+        if not isinstance(operator, str) or not operator.startswith("$"):
+            raise ValueError(f"raw_update(): {operator!r} is not an update operator (they start with '$')")
+        if not isinstance(fields, Mapping):
+            raise TypeError(f"raw_update(): the value of {operator} must be a mapping of paths")
+    return _RawUpdate("$raw", None, {operator: dict(fields) for operator, fields in document.items()})
+
+
+class RawPipeline:
+    """An aggregation pipeline in MongoDB's own language, sent as given (``bsonic.raw_pipeline([...])``).
+
+    Attributes:
+        stages: The stages, each a mapping of one ``$stage`` key.
+    """
+
+    __slots__ = ("stages",)
+
+    def __init__(self, stages: Sequence[Mapping[str, Any]]) -> None:
+        if isinstance(stages, (str, bytes, Mapping)) or not isinstance(stages, Sequence):
+            raise TypeError("raw_pipeline() takes a list of stages")
+        checked: list[dict[str, Any]] = []
+        for stage in stages:
+            if not isinstance(stage, Mapping) or len(stage) != 1:
+                raise ValueError("raw_pipeline(): each stage is a mapping of one key ({'$match': {...}})")
+            (name,) = stage
+            if not isinstance(name, str) or not name.startswith("$"):
+                raise ValueError(f"raw_pipeline(): {name!r} is not a stage (stages start with '$')")
+            checked.append(dict(stage))
+        self.stages = tuple(checked)
+
+    @override
+    def __repr__(self) -> str:
+        return f"raw_pipeline({list(self.stages)!r})"
+
+
+def raw_pipeline(stages: Sequence[Mapping[str, Any]]) -> RawPipeline:
+    """An aggregation pipeline in MongoDB's own language, sent as given."""
+    return RawPipeline(stages)
+
+
+class CompiledUpdate(NamedTuple):
+    """An update, ready to send.
+
+    Attributes:
+        update: The update document (``{"$set": {...}, ...}``), values encoded.
+        array_filters: The ``arrayFilters`` of its ``where()`` paths (empty without).
+        guards: Conditions the document must meet, each with the error to raise when it does not.
+    """
+
+    update: dict[str, dict[str, Any]]
+    array_filters: list[dict[str, Any]]
+    guards: list[tuple[Condition, FieldError]]
+
+
+def _wildcards(key: str) -> tuple[str, ...]:
+    return tuple("*" if part == "$" or part.startswith("$[") else part for part in key.split("."))
+
+
+def _overlap(first: tuple[str, ...], second: tuple[str, ...]) -> bool:
+    return all(a == b or "*" in (a, b) for a, b in zip(first, second, strict=False))
+
+
+def compile_update(
+    actions: Iterable[UpdateAction], model: type | None = None, *, lenient: bool = False
+) -> CompiledUpdate:
+    """The update document, array filters and guards of ``actions``, for documents of ``model``.
+
+    Raises:
+        ValueError: Two actions change the same field, or one changes a field inside another's.
+    """
+    filters: dict[_Matching, tuple[str, dict[str, Any]]] = {}
+    context = _Context(model, update=True, lenient=lenient, filters=filters)
+    update: dict[str, dict[str, Any]] = {}
+    guards: list[tuple[Condition, FieldError]] = []
+    # The fields written so far, with what writes them (described only for an error).
+    written: list[tuple[tuple[str, ...], str, Path[Any] | str]] = []
+
+    def describe(operator: str, target: Path[Any] | str) -> str:
+        return f"{operator} of {target!r}" if isinstance(target, Path) else f"{operator} of {target!r} (raw_update)"
+
+    def claim(key: str, operator: str, target: Path[Any] | str) -> None:
+        parts = _wildcards(key)
+        for other, other_operator, other_target in written:
+            if _overlap(parts, other):
+                raise ValueError(
+                    f"{describe(operator, target)} and {describe(other_operator, other_target)} change the same "
+                    "field: MongoDB refuses such an update"
+                )
+        written.append((parts, operator, target))
+
+    for action in actions:
+        if not isinstance(action, UpdateAction):
+            raise TypeError(f"expected update actions (User.name.set(...)), got {type(action).__name__}")
+        if isinstance(action, _RawUpdate):
+            for operator, fields in action._value.items():
+                for key, value in fields.items():
+                    claim(key, operator, key)
+                    update.setdefault(operator, {})[key] = value
+            continue
+        path = action.path
+        assert path is not None
+        key = context.key(path)
+        claim(key, action.operator, path)
+        value = action._value
+        if isinstance(value, _Pull):
+            value = _compile(value.condition, context.inside(value.documents))
+        elif isinstance(value, dict) and isinstance(value.get("$sort"), _PushSort):
+            value = {**value, "$sort": value["$sort"].compile(context)}
+        update.setdefault(action.operator, {})[key] = value
+        if action._guard is not None:
+            guards.append((action._guard.condition, action._guard.error))
+    if not update:
+        raise ValueError("an update needs at least one action")
+    array_filters = [compiled for _, compiled in filters.values()]
+    return CompiledUpdate(update, array_filters, guards)

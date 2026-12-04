@@ -1,0 +1,195 @@
+# Queries and updates
+
+A model's class attributes are typed paths: `User.age` is the path of the `age` field. Comparing
+a path builds a condition, and its methods build conditions, sort keys and update actions. Each
+value is checked by its field and stored as the field stores it, so a value from user input is
+never read by MongoDB as an operator.
+
+```python
+from datetime import timedelta
+
+import bsonic
+from bsonic import Attr, field
+
+
+class Address(bsonic.Document):
+    city: Attr[str]
+
+
+class Line(bsonic.Document):
+    sku: Attr[str]
+    qty: Attr[int] = field(default=1, ge=0)
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str]
+    age: Attr[int | None] = field(default=None, ge=0, le=150)
+    tags: Attr[list[str]] = field(default_factory=list, max_length=20)
+    address: Attr[Address | None] = field(default=None)
+    lines: Attr[list[Line]] = field(default_factory=list)
+
+
+adults_in_oslo = (User.age >= 18) & (User.address.city == "Oslo")
+adults_in_oslo.to_filter()
+# {"$and": [{"age": {"$gte": 18}}, {"address.city": {"$eq": "Oslo"}}]}
+```
+
+Repositories, which take conditions, sort keys and update actions, come in the next release.
+Until then, `condition.to_filter()` gives the filter for a `Collection`'s methods:
+`users.find(adults_in_oslo.to_filter())`.
+
+## Conditions
+
+| Python | MongoDB filter |
+| --- | --- |
+| `User.age > 3` (`>=`, `<`, `<=`) | `{"age": {"$gt": 3}}` |
+| `User.age == 3` | `{"age": {"$eq": 3}}` |
+| `User.age != 3` | `{"age": {"$ne": 3}}`, which also matches a missing key |
+| `User.age.between(18, 65)` | `{"age": {"$gte": 18, "$lte": 65}}` |
+| `User.age == None`, `!= None` | `{"age": {"$eq": null}}`: null or missing; `$ne`: neither |
+| `User.age.is_in([...])`, `.not_in([...])` | `$in`, `$nin` |
+| `User.age.exists()`, `.not_exists()` | `$exists` |
+| `User.address.city == "Oslo"` | `{"address.city": {"$eq": "Oslo"}}` |
+| `User.roles == {"a", "b"}` (a set field) | `{"roles": {"$size": 2, "$all": ["a", "b"]}}`: in any order |
+| `User.tags.contains("admin")` | `{"tags": {"$eq": "admin"}}`: an element equals it |
+| `User.tags.contains_all([...])`, `.contains_any([...])` | `$all`, `$in` |
+| `User.tags[0] == "admin"` | `{"tags.0": {"$eq": "admin"}}` |
+| `User.labels["de"] > 1` (a dict field) | `{"labels.de": {"$gt": 1}}` |
+| `User.tags.size() == 2` | `{"tags": {"$size": 2}}` ([sizes](#sizes)) |
+| `User.lines.elem_match(Line.sku == "x", Line.qty >= 2)` | `{"lines": {"$elemMatch": {"sku": {"$eq": "x"}, "qty": {"$gte": 2}}}}` |
+| `User.tags.elem_match(lambda tag: (tag >= "a") & (tag < "b"))` | `{"tags": {"$elemMatch": {"$gte": "a", "$lt": "b"}}}` |
+| `User.email.starts_with(text)`, `.ends_with(text)`, `.contains_text(text)` | `$regex` of the escaped text ([text](#text)) |
+| `User.email.regex("^ada", ignore_case=True)` | `{"email": {"$regex": "^ada", "$options": "i"}}` |
+| `a & b`, `bsonic.and_(a, b)` | `{"$and": [a, b]}` |
+| `a \| b`, `bsonic.or_(a, b)` | `{"$or": [a, b]}` |
+| `~(User.age > 3)`, `bsonic.not_(...)` | `{"age": {"$not": {"$gt": 3}}}`, which also matches a missing key |
+| `~(a \| b)` | `{"$nor": [a, b]}`: neither |
+| `~(a & b)` | `{"$nor": [{"$and": [a, b]}]}`: not both |
+
+Values are checked by the field's type when the condition is built: `User.age > "3"` raises
+`ValidationError`, and so does `User.email == {"$ne": None}`, the classic injection. They are
+compared as the field stores them: a `date` as midnight UTC, a `timedelta` in milliseconds, an
+enum member by its value, a `datetime` to the millisecond. `None` compares only with `==` and
+`!=`. A condition is not a boolean: `if condition`, `and`, `or` and `not` raise `TypeError`, since
+they are always a mistake; combine conditions with `&`, `|` and `~`.
+
+`to_filter()` gives the filter with values as bsonic reads them back, for logs and tests, and
+`repr(condition)` shows it.
+
+## Embedded documents and arrays
+
+* **Nested paths** (`User.address.city`) are checked against the embedded document's class when
+  they are built: a typo raises `AttributeError` with a suggestion. Type checkers see them as
+  `Path[Any]`, since Python's type system cannot map a class's attributes to paths; top-level
+  paths, elements (`User.tags[0]` is `Path[str]`) and dict values are typed.
+* **Methods of paths come first.** A field named like one (`size`, `set`, ...) is reached by its
+  name: `User.address["size"] == 3`.
+* **Paths into arrays of documents** (`User.lines.sku == "x"`) match when any element matches.
+  Two such conditions can be met by different elements; `elem_match()` asks one element to meet
+  them all. A document class's own paths (`Line.sku`) are relative to its documents: they work in
+  `elem_match()`, `pull()` and `where()` of an array of them, and anywhere else raise
+  `TypeError`. A function gets the element's path: `User.tags.elem_match(lambda tag: tag > "a")`.
+* **Conditions on an element itself** (`lambda tag: ...`) combine with `&` only, since MongoDB
+  has no `$or` there: use `is_in()` for one of several values.
+
+### Sizes
+
+MongoDB compares an array's length only for equality (`$size`). The other comparisons test
+whether the array has an element at an index: `User.tags.size() > 2` is
+`{"tags.2": {"$exists": true}}`, and `size() <= 2` is an array without an element at index 2.
+
+MongoDB reads such a path (`lines.2`) as an index or as a key of the elements, so a document
+element with a key `"2"` would match too. For arrays whose elements may be documents (embedded
+documents, dicts, `Any`), bsonic uses forms that hold for any element:
+
+| Python | MongoDB filter |
+| --- | --- |
+| `User.lines.size() > 0` (`>= 1`) | `{"lines": {"$type": "array", "$not": {"$size": 0}}}` |
+| `User.lines.size() < 1` (`<= 0`) | `{"lines": {"$size": 0}}` |
+| `User.lines.size() > 2` | `{"$expr": {"$and": [{"$isArray": "$lines"}, {"$gte": [{"$size": "$lines"}, {"$literal": 3}]}]}}` |
+
+`$expr` reads only fields from the top of the document, so other bounds on such arrays raise
+`TypeError` inside `elem_match()` and after an index (`User.orders[0].lines`). Through an array
+(`User.orders.lines`), where `$not` would mean that no element's array matches, compare inside
+`elem_match()` of the outer array: `User.orders.elem_match(Order.lines.size() > 0)`.
+
+## Text
+
+`starts_with()`, `ends_with()` and `contains_text()` escape the text they are given, so they are
+the forms for user input: `User.email.starts_with("a.b")` is `{"email": {"$regex": "^a\\.b"}}`,
+which `"axb"` does not match. `ends_with()` anchors at the very end (`\z`), not before a final
+newline as `$` does. Each takes `ignore_case=True`.
+
+`regex(pattern)` takes its pattern as a `LiteralString`, so pyright and pyrefly flag a pattern
+built from user input, which could match more than intended or take long to run (mypy does not
+check `LiteralString`). It takes `ignore_case`, `multiline`, `dot_all` and `verbose`. A regular
+expression is never a value: `User.email == re.compile("^a")` raises `ValidationError`.
+
+Only a case-sensitive `starts_with()` can use an index efficiently, and `$regex` ignores
+collations, so a case-insensitive index does not help a case-insensitive pattern.
+
+## Values from user input
+
+* **Equality is always `$eq`**, the form MongoDB advises for user input.
+* **Values are checked by their field first.** A `str` field refuses a dict, and the keys of
+  dicts, embedded documents and `Any` values may not start with `$` or contain `.` or NUL, at any
+  depth.
+* **Paths come from code.** `bsonic.F("legacy.code")` names a key that no field declares (or a
+  field inside the class body that declares it); its name is a `LiteralString` and may not start
+  with `$`. A path that an API client chooses goes through an allowlist:
+  `bsonic.path(User, params["sort"], allow=(User.email, User.age))` returns the allowed path of
+  that name, or raises `ValueError`. Fields declared `secret=True` cannot be allowed.
+* **Raw MongoDB is marked as such.** `bsonic.raw_filter({...})` is a filter in MongoDB's
+  language, which combines with conditions; `bsonic.raw_update({...})` and
+  `bsonic.raw_pipeline([...])` are the same for updates. Their contents are sent as given, none
+  of the rules above apply to them, and code reviews can search for `raw_`.
+
+## Sort keys
+
+`User.age.desc()` and `User.age.asc()` are sort keys; a bare path sorts ascending. Inside
+`push(sort=...)`, the paths of an array's documents sort its elements (`Line.qty.desc()`).
+
+## Update actions
+
+Paths build update actions. Values are checked by the field's type, constraints and validators
+when the action is built, before any I/O:
+
+| Python | MongoDB |
+| --- | --- |
+| `User.email.set("ada@example.com")` | `$set` |
+| `User.age.remove()` | `$unset` |
+| `User.visits.increment(n)`, `.decrement(n)`, `.add(n)` on numbers | `$inc` |
+| `User.score.mul(2)` | `$mul` |
+| `User.age.min(v)`, `.max(v)` | `$min`, `$max` |
+| `User.tags.append(["a", "b"])` | `$push` with `$each` |
+| `User.tags.prepend(["a"])` | `$push` with `$each` and `$position: 0` |
+| `User.tags.push("a", "b", slice=-100, sort=1)` | `$push` with `$each`, `$slice` and `$sort` |
+| `User.roles.add({"admin"})` on set fields | `$addToSet` with `$each` |
+| `User.roles.discard({"admin"})` on set fields | `$pull` with `$in` |
+| `User.tags.pull("x")` | `{"$pull": {"tags": {"$eq": "x"}}}`: the elements equal to it |
+| `User.lines.pull(Line.qty == 0)` | `{"$pull": {"lines": {"qty": {"$eq": 0}}}}`: the elements that match |
+| `User.tags.pop_first()`, `.pop_last()` | `$pop` |
+| `User.email.set_on_insert("ada@example.com")` | `$setOnInsert`: when an upsert inserts the document |
+| `User.lines[0].qty.set(3)` | `$set` of `lines.0.qty` |
+| `User.lines.each().qty.increment()` | `$inc` of `lines.$[].qty` |
+| `User.lines.where(Line.sku == "x").qty.set(0)` | `$set` of `lines.$[l0].qty`, with `arrayFilters: [{"l0.sku": {"$eq": "x"}}]` |
+
+* **What an update cannot change is refused when the action is built**: the id, `updated_at`
+  and `version` (which bsonic sets), a required field's `remove()`, an array element's
+  `remove()` (MongoDB would leave a null: use `pull()`), and paths through an array
+  (`User.lines.qty.set(0)`: name one element, `each()` or `where()`).
+* **Actions whose paths overlap are refused**, since MongoDB refuses such an update.
+* **`pull()` of a value removes the elements equal to it** (`$eq`), also for a document, which
+  MongoDB would otherwise read as a query of its fields. `pull()` of a condition removes the
+  elements that match it.
+* **Bounds that depend on the stored value are guarded.** An action whose result depends on the
+  stored value comes with a condition that the document must meet, which repositories add to the
+  update's filter: `User.age.increment(10)` with `le=150` needs `{"age": {"$lte": 140}}`,
+  `decrement(n)` with `ge=0` needs `{"$gte": n}`, `append()` to an array with `max_length=` needs
+  room for its elements, and `pop_first()` of one with `min_length=` needs one element more.
+  Setting a field of an embedded document needs the document (`{"address": {"$type": "object"}}`),
+  and setting an element needs the element. An update whose guard fails changes nothing, and
+  raises `ValidationError` for the field.
+* **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
+  `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which
+  change several elements at once.
