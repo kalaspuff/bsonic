@@ -638,7 +638,8 @@ async def test_signup(client: bsonic.Client) -> None:
   for one fails at the first operation with `ConfigurationError`. TLS uses rustls, which does not
   take `tlsAllowInvalidHostnames` or `tlsDisableOCSPEndpointCheck`.
 - Batches report an unknown outcome and do not settle it (section 8; issue #38).
-- A task cancelled just after its native call finished drops the call's outcome: the write may be
-  applied with no `operation.cancelled` event (issue #52): `refresh()` an instance whose write
-  was cancelled before writing it again.
+- A write whose task is cancelled just after its native call finished reports no
+  `operation.cancelled` event, although it may have been applied (issue #52); its instance
+  remembers it, as after any cancellation (section 7). Reads lose nothing this way: a cursor or a
+  change stream keeps the batch for its next read.
 - No client-side field level encryption or queryable encryption, and no GridFS API.
