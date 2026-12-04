@@ -1,0 +1,184 @@
+"""What type checkers infer for the public names no other part of the suite uses (``scripts/check_typing.py``).
+
+Errors and their attributes, the hooks' decorators, pydantic's markers, results, BSON types and
+the aliases that annotate application code. ``scripts/check_consistency.py`` checks that every
+name of ``bsonic.__all__`` appears somewhere in the suite.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Annotated, Any, assert_type
+from uuid import UUID
+
+import bsonic
+from bsonic import Attr, Client, Collection
+
+
+def errors(
+    error: bsonic.BsonicError,
+    duplicate: bsonic.DuplicateKeyError,
+    unique: bsonic.UniqueConstraintError,
+    conflict: bsonic.VersionConflictError,
+    exists: bsonic.DocumentAlreadyExistsError,
+    refused: bsonic.ConditionalCheckFailedError,
+    missing: bsonic.DocumentNotFoundError,
+    decode: bsonic.DocumentDecodeError,
+    change: bsonic.ChangeDecodeError,
+    invalidated: bsonic.ChangeStreamInvalidatedError,
+    invalid: bsonic.ValidationError,
+) -> None:
+    assert_type(error.retryable, bool)
+    assert_type(error.code, int | None)
+    assert_type(error.code_name, str | None)
+    assert_type(error.labels, tuple[str, ...])
+    assert_type(error.message, str | None)
+    assert_type(error.operation, str | None)
+    error.labels.append("x")  # type: ignore[attr-defined]
+    assert_type(duplicate.index_name, str | None)
+    assert_type(duplicate.key_value, dict[str, Any] | None)
+    assert_type(unique.field, str | None)
+    assert_type(unique.fields, tuple[str, ...])
+    assert_type(unique.index, str | None)
+    assert_type(conflict.expected_version, str | None)
+    assert_type(refused.document, Any)
+    assert_type(exists.id, Any)
+    assert_type(missing.model, type | None)
+    assert_type(decode.errors, tuple[bsonic.FieldError, ...])
+    assert_type(decode.errors[0].path, str)
+    assert_type(change.resume_token, Any)
+    assert_type(invalidated.resume_token, Any)
+    assert_type(invalid.errors, tuple[bsonic.FieldError, ...])
+    # The hierarchy: catching a base class catches its subclasses.
+    server_errors: list[bsonic.ServerError] = [
+        bsonic.CommandError("x"),
+        bsonic.WriteError("x"),
+        bsonic.WriteConcernError("x"),
+        bsonic.TransactionConflictError("x"),
+        refused,
+    ]
+    validation_errors: list[bsonic.ValidationError] = [bsonic.InvalidDocumentError("x"), decode, change]
+    configuration_errors: list[bsonic.ConfigurationError] = [bsonic.UnsupportedTopologyError("x")]
+    network_errors: list[bsonic.NetworkError] = [bsonic.ServerSelectionError("x")]
+    not_implemented: NotImplementedError = bsonic.UnsupportedFeatureError("x")
+    attribute_error: AttributeError = bsonic.FieldNotLoadedError("x")
+    others: list[bsonic.BsonicError] = [
+        bsonic.OperationTimeoutError("x"),
+        bsonic.WriteOutcomeUnknownError("x"),
+        bsonic.AuthenticationError("x"),
+        bsonic.InvalidResponseError("x"),
+        bsonic.ShutdownError("x"),
+        invalidated,
+        missing,
+    ]
+    del server_errors, validation_errors, configuration_errors, network_errors, not_implemented, attribute_error
+    del others
+    server_error: bsonic.ServerError = bsonic.NetworkError("x")  # type: ignore[assignment]
+    del server_error
+
+
+class Ticket(bsonic.Model, collection="tickets"):
+    title: Attr[str]
+
+    @bsonic.after_load
+    def loaded(self) -> None:
+        pass
+
+    @bsonic.after_save
+    async def saved(self) -> None:
+        pass
+
+    @bsonic.before_update
+    def updating(self) -> None:
+        pass
+
+    @bsonic.after_update
+    async def updated(self) -> None:
+        pass
+
+    @bsonic.before_delete
+    def deleting(self) -> None:
+        pass
+
+    @bsonic.after_delete
+    async def deleted(self) -> None:
+        pass
+
+
+def hooks(ticket: Ticket) -> None:
+    # The decorators return the method as it is.
+    assert_type(ticket.loaded(), None)
+    assert_type(ticket.deleting(), None)
+
+
+class Account(bsonic.PydanticModel, collection="accounts"):
+    # Markers are values in Annotated, whose arguments are checked.
+    email: Annotated[str, bsonic.Indexed(), bsonic.StoredName("e", read_names=("mail",))]
+    external_id: Annotated[UUID, bsonic.UseCodec(bsonic.UUIDCodec(legacy="java"))]
+    changed: Annotated[datetime | None, bsonic.UpdatedAt()] = None
+    expires: Annotated[datetime, bsonic.TTL()]
+
+
+def pydantic_markers(account: Account) -> None:
+    assert_type(account.external_id, UUID)
+    bsonic.StoredName(5)  # type: ignore[arg-type]
+    bsonic.UseCodec("uuid")  # type: ignore[arg-type]
+
+
+async def results(users: Collection, client: Client) -> None:
+    inserted = await users.insert_many([{"name": "Ada"}])
+    assert_type(inserted, bsonic.InsertManyResult)
+    assert_type(inserted.inserted_ids, tuple[Any, ...])
+    deleted = await users.delete_many({})
+    assert_type(deleted, bsonic.DeleteResult)
+    assert_type(deleted.deleted_count, int)
+    finds = client.metrics().operations["find"]
+    assert_type(finds, bsonic.OperationMetrics)
+    assert_type(finds.retries, int)
+    Client(logging=bsonic.LoggingConfig(levels={"operation.slow": "ERROR"}, disabled=("pool.*",)))
+    bsonic.LoggingConfig(disabled="pool.*")  # type: ignore[arg-type]
+
+
+def bson_types() -> None:
+    assert_type(bsonic.Binary(b"\x00", 4).subtype, int)
+    assert_type(bsonic.Regex("^a", "i").flags, str)
+    assert_type(bsonic.Code("function () {}").scope, Mapping[str, Any] | None)
+    assert_type(bsonic.MinKey() < bsonic.MaxKey(), bool)
+    bsonic.Binary("text")  # type: ignore[arg-type]
+
+
+def aliases() -> None:
+    document: bsonic.DocumentDict = {"name": "Ada"}
+    query: bsonic.Filter = {"name": "Ada"}
+    order: bsonic.Sort = [("name", 1), ("age", -1)]
+    fields: bsonic.Projection = ["name"]
+    keys: bsonic.IndexKeys = [("name", 1), ("location", "2dsphere")]
+    compressor: bsonic.Compressor = "zlib"
+    policy: bsonic.DecodeErrorPolicy = "skip"
+    full: bsonic.FullDocument = "update_lookup"
+    before: bsonic.FullDocumentBeforeChange = "required"
+    concern: bsonic.TransactionReadConcern = "snapshot"
+    value: bsonic.JsonValue = {"tags": ["a", 1, None]}
+    del document, query, order, fields, keys, compressor, policy, full, before, concern, value
+    unknown: bsonic.Compressor = "zstd"  # type: ignore[assignment]
+    lenient: bsonic.DecodeErrorPolicy = "ignore"  # type: ignore[assignment]
+    later: bsonic.TransactionReadConcern = "linearizable"  # type: ignore[assignment]
+    del unknown, lenient, later
+
+
+def hook(event: bsonic.Event) -> None:
+    pass
+
+
+async def call_through(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
+    return await call_next(request)
+
+
+def callables(client: Client) -> None:
+    on_event: bsonic.EventHook = hook
+    middleware: bsonic.Middleware = call_through
+    client.on("*", on_event)
+    client.use(middleware)
+    not_a_hook: bsonic.EventHook = call_through  # type: ignore[assignment]
+    del not_a_hook
