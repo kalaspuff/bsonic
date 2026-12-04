@@ -79,8 +79,10 @@ asyncio.run(main())
 
 - **Observable.** Structured events and logs, OpenTelemetry spans and metrics in the database
   conventions, usage records per request, and middleware. Document contents are never logged.
-- **Fast.** A third less client CPU than PyMongo's dicts to read documents into models, a quarter
-  of what pydantic's validation takes ([numbers](#performance)).
+- **Fast.** Reading 100,000 documents into models takes a third less client CPU than PyMongo's
+  dicts of them, and under a quarter of what pydantic's validation takes. Every read and single
+  insert measured costs less than PyMongo's dicts; inserting 1,000 checked models costs more than
+  inserting dicts, and less than PyMongo with dataclasses ([numbers](#performance)).
 - **No required dependencies.** pydantic and OpenTelemetry are optional extras.
 
 Also covered: typed aggregations, transactions of models and of functions, sessions, change
