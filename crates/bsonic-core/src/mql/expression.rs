@@ -1779,7 +1779,7 @@ fn abs(a: &Option<Bson>) -> Result<Option<Bson>> {
         .ok_or_else(|| Error::server(28765, format!("$abs only supports numeric types, not {}", type_of(a))))?;
     Ok(Some(match number {
         Num::Double(number) => Bson::Double(number.abs()),
-        Num::Decimal(number) => decimal(if number.is_negative() { number.negate() } else { number }),
+        Num::Decimal(number) => decimal(number.abs()),
         Num::Int(number) => int_or_long(i64::from(number).abs()),
         Num::Long(number) => {
             if number == i64::MIN {

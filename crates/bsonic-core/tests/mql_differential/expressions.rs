@@ -88,6 +88,18 @@ fn arithmetic() -> Vec<Case> {
         computed("abs", &numbers, doc! {"$abs": "$a"}),
         computed("abs-of-the-least-long", &[doc! {"_id": 1, "a": i64::MIN}], doc! {"$abs": "$a"}),
         computed("abs-of-a-string", &values, doc! {"$abs": "$s"}),
+        computed(
+            "abs-clears-the-sign-of-zeros-and-infinities",
+            &[
+                doc! {"_id": 1, "a": decimal("-0")},
+                doc! {"_id": 2, "a": decimal("-0E+3")},
+                doc! {"_id": 3, "a": -0.0},
+                doc! {"_id": 4, "a": decimal("-Infinity")},
+                doc! {"_id": 5, "a": decimal("-NaN")},
+            ],
+            doc! {"$abs": "$a"},
+        ),
+        computed("abs-of-a-constant-negative-zero", &values, doc! {"$abs": decimal("-0E-2")}),
         computed("abs-arity", &numbers, doc! {"$abs": ["$a", 1]}),
         computed("ceil", &numbers, doc! {"$ceil": "$b"}),
         computed("floor", &numbers, doc! {"$floor": "$a"}),

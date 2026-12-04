@@ -133,12 +133,12 @@ impl Dec {
         matches!(self, Dec::NaN)
     }
 
-    /// Whether this is negative (zeros and NaN are not).
-    pub fn is_negative(&self) -> bool {
-        match *self {
-            Dec::NaN => false,
-            Dec::Infinity { negative } => negative,
-            Dec::Finite { negative, coefficient, .. } => negative && coefficient != 0,
+    /// The absolute value: the sign cleared, of zeros too.
+    pub fn abs(self) -> Self {
+        match self {
+            Dec::NaN => Dec::NaN,
+            Dec::Infinity { .. } => Dec::Infinity { negative: false },
+            Dec::Finite { coefficient, exponent, .. } => Dec::Finite { negative: false, coefficient, exponent },
         }
     }
 
