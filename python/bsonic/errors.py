@@ -38,6 +38,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     ├── AuthenticationError         the server refused the credentials
     ├── InvalidResponseError        a reply bsonic cannot read
     ├── ShutdownError               the client is closed or the interpreter is exiting
+    ├── UnsupportedFeatureError     (also a NotImplementedError) what the in-memory MongoDB does not implement
     └── FieldNotLoadedError         (also an AttributeError) a field that a partial read left out
 
 Validation errors of models carry ``.errors``, a :class:`FieldError` for each field that failed (its
@@ -45,7 +46,7 @@ path, such as ``"address.city"`` or ``"tags[2]"``, and what is wrong). Messages 
 values or ids: errors carry them as attributes (``.id``, ``.document``). :class:`DuplicateKeyError`
 names the index and its fields;
 the duplicated key is in ``.key_value`` (when the server's reply reaches bsonic: updates and
-replacements; for inserts the driver keeps only the index name).
+replacements; for inserts and the writes of a batch the driver keeps only the index name).
 """
 
 from __future__ import annotations
@@ -70,6 +71,7 @@ from bsonic._core import (
     ServerSelectionError,
     ShutdownError,
     TransactionConflictError,
+    UnsupportedFeatureError,
     UnsupportedTopologyError,
     ValidationError,
     WriteConcernError,
@@ -107,6 +109,7 @@ __all__ = [
     "ShutdownError",
     "TransactionConflictError",
     "UniqueConstraintError",
+    "UnsupportedFeatureError",
     "UnsupportedTopologyError",
     "ValidationError",
     "VersionConflictError",

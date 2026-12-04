@@ -10,7 +10,9 @@
 
 use bson::{Bson, Document};
 
+use crate::mql::Options;
 use crate::mql::dependencies::{Changes, Dependencies, Modified, is_path_prefix_of, overlap};
+use crate::mql::expression::Expression;
 use crate::mql::path::is_strict_position;
 
 /// A part of a filter: a field and its condition, or a top-level operator (`$or`, `$nor`, ...).
@@ -40,9 +42,18 @@ fn add_part_dependencies(name: &str, value: &Bson, dependencies: &mut Dependenci
             }
         }
         "$where" => dependencies.whole_document = true,
+        "$expr" => match expression_of(value) {
+            Some(expression) => expression.add_dependencies(dependencies),
+            None => dependencies.whole_document = true,
+        },
         _ if name.starts_with('$') => {}
         _ => dependencies.add(&dependency_of(name)),
     }
+}
+
+/// The expression of a `$expr` (which parsed with the filter; `None` should it not parse again).
+fn expression_of(value: &Bson) -> Option<Expression> {
+    Expression::parse(value.into(), &Options::default()).ok()
 }
 
 /// The path a condition on `path` reads (`visitPathExpression`): up to its first numeric part
@@ -179,7 +190,17 @@ fn renameable(filter: &Document, renames: &[(String, String)]) -> bool {
             _ => false,
         },
         "$comment" => true,
-        "$expr" => true,
+        // The engine moves a `$expr` only past stages that rename none of what it reads, so
+        // that its field paths stay as they are.
+        "$expr" => expression_of(value).is_some_and(|expression| {
+            let mut dependencies = Dependencies::new();
+            expression.add_dependencies(&mut dependencies);
+            !dependencies.whole_document
+                && dependencies
+                    .paths()
+                    .iter()
+                    .all(|path| rename_path(path, false, renames).as_deref() == Some(path.as_str()))
+        }),
         _ if name.starts_with('$') => false,
         _ => rename_path(name, is_elem_match(value), renames).is_some(),
     })

@@ -3,8 +3,8 @@
 bsonic is a typed, async MongoDB ORM for Python with a Rust core. This release has the client,
 databases, collections, cursors, sessions, transactions and change streams, typed models and the
 indexes they declare, the typed paths that build their conditions, sort keys and update actions,
-and the repositories that read and write models, one document or a batch at a time. See the
-[README](../README.md) for what exists so far.
+the repositories that read and write models, one document or a batch at a time, and an in-memory
+MongoDB for tests. See the [README](../README.md) for what exists so far.
 
 ## Guides
 
@@ -28,6 +28,8 @@ and the repositories that read and write models, one document or a batch at a ti
   metrics, usage records per request, middleware.
 - [Performance](guides/performance.md): what reads and writes cost the client, against PyMongo,
   and how to measure it again.
+- [Testing](guides/testing.md): the in-memory MongoDB, what it covers and refuses, faults,
+  time to live, events and costs in tests.
 
 ## Reference
 

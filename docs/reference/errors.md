@@ -43,7 +43,8 @@ BsonicError
 ├── WriteOutcomeUnknownError    a write of a batch, or a commit, whose outcome is unknown (not retryable)
 ├── AuthenticationError         the server refused the credentials
 ├── InvalidResponseError        a reply bsonic cannot read
-└── ShutdownError               the client is closed, or used in a forked child, or the interpreter is exiting
+├── ShutdownError               the client is closed, or used in a forked child, or the interpreter is exiting
+└── UnsupportedFeatureError     what the in-memory MongoDB does not implement (also a NotImplementedError)
 ```
 
 | Error | When | What to do |
@@ -59,7 +60,7 @@ BsonicError
 | `ServerError` | Base class of the server's refusals | Check `.code` and `.code_name` |
 | `CommandError` | A command failed (an unknown index name in a hint, a conflicting index, a bad operator, `shard_collection()` off a sharded cluster) | Fix the command; `.code` says why |
 | `WriteError` | A write was refused (document validation, say); `.index` is the position in an `insert_many` | Check `.code` and `.details` |
-| `DuplicateKeyError` | A write would store a second document with the same key in a unique index (`_id` included) | `.index_name` names the index; `.key_value` has the key for updates and replacements (inserts only name the index) |
+| `DuplicateKeyError` | A write would store a second document with the same key in a unique index (`_id` included) | `.index_name` names the index; `.key_value` has the key for updates and replacements (inserts and batches only name the index) |
 | `BulkWriteError` | Some documents of an `insert_many` were refused | `.write_errors` says which (`.index`) and why; `.inserted` lists the positions inserted |
 | `WriteConcernError` | The write was applied but not acknowledged by enough members in time | The write stays applied: check before writing again |
 | `ConditionalCheckFailedError` | `condition=` of `save()`, `update()` or `delete()` did not hold, so nothing was written; its subclasses are the version and the id | `.document` is the document as stored then: decide again from it |
@@ -76,6 +77,7 @@ BsonicError
 | `AuthenticationError` | The server refused the credentials (code 18) | Check the user, password and `auth_source` |
 | `InvalidResponseError` | A reply bsonic cannot read (a datetime outside years 1-9999, a DBPointer) | Convert the stored value, or report a bug |
 | `ShutdownError` | The client is closed, was created before `fork()`, or the interpreter is exiting | Create a new `Client` |
+| `UnsupportedFeatureError` | The in-memory MongoDB of `bsonic.testing` does not implement what the call asks for (a query operator, a pipeline stage, an expression operator, an option such as a collation, change streams); the message names it. It is a `NotImplementedError` too | Run the test against a MongoDB server (see [Testing](../guides/testing.md)) |
 
 Validation errors of models list their problems in `.errors`, one `FieldError` each:
 

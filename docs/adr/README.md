@@ -28,3 +28,4 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0016](0016-observability.md) | Every operation runs through one path that observes it only when something asks: spans per command in OpenTelemetry's conventions, three measurements, retries from connection checkouts, never values | Accepted |
 | [0017](0017-batch-writes.md) | Batches give each write its own outcome on every MongoDB version: one `bulkWrite` on 8.0, a request per conditional write before | Accepted |
 | [0018](0018-no-unsafe-code.md) | No `unsafe` code in either crate: instances are built with safe PyO3 calls, since a bug must raise rather than crash | Accepted |
+| [0019](0019-in-memory-mongodb.md) | An in-memory MongoDB behind the backend port, answering what bsonic sends and refusing the rest by name | Accepted |

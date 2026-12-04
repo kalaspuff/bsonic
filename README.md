@@ -6,8 +6,9 @@
 
 > Status: **pre-alpha**. What exists: an async client of databases, collections and cursors on
 > the official MongoDB Rust driver, BSON conversion in Rust, typed errors, events, metrics and
-> OpenTelemetry, typed models with the indexes they declare, and repositories that read and write
-> them, one document or a batch at a time. Nothing is published to PyPI yet.
+> OpenTelemetry, typed models with the indexes they declare, repositories that read and write
+> them, one document or a batch at a time, and an in-memory MongoDB for tests. Nothing is
+> published to PyPI yet.
 
 ```python
 import asyncio
@@ -88,6 +89,11 @@ what is sent.
   a version check, and applies typed updates whose guards keep fields within their bounds;
   instances it read write themselves (`await user.save()`). Batches of writes, of any models, go
   in one request, and each write gets its own outcome (`client.batch_writer()`).
+- **An in-memory MongoDB for tests** ([testing guide](docs/guides/testing.md)):
+  `bsonic.testing.memory_client()` runs what bsonic sends in the process, answered as MongoDB 7.0
+  or 8.0 answers it (errors included) by a query engine that differential tests hold to real
+  servers: documents, models, unique and partial indexes, cursors, sessions and transactions,
+  with faults to inject. What it does not implement it refuses by name, never with a guess.
 - **Fast:** reading 100,000 documents into models takes 241 ms of the client's CPU, against
   365 ms for PyMongo's dicts and 1.05 s for PyMongo with pydantic's `model_validate()`, in safe
   Rust ([performance](#performance)).
@@ -120,7 +126,7 @@ it again.
 | | |
 | --- | --- |
 | [Getting started](docs/guides/getting-started.md) | Connecting, the first documents |
-| [Guides](docs/index.md) | Modeling, queries and updates, reading and writing models and documents, transactions and sessions, change streams, read preference and concerns, errors and retries, observability, performance |
+| [Guides](docs/index.md) | Modeling, queries and updates, reading and writing models and documents, transactions and sessions, change streams, read preference and concerns, errors and retries, observability, performance, testing |
 | [Examples](examples/README.md) | Runnable programs |
 | [Reference](docs/reference/configuration.md) | Configuration, [errors](docs/reference/errors.md), [events](docs/reference/events.md), [BSON types](docs/reference/bson-types.md) |
 | [Architecture](docs/architecture.md) | How it works, invariants, [decisions](docs/adr/README.md) |

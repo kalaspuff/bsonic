@@ -3,6 +3,11 @@
 ``BSONIC_TEST_EVENT_LOOP=uvloop`` runs every async test on uvloop's event loop instead of
 asyncio's.
 
+``BSONIC_TEST_BACKEND=memory`` runs the integration tests on bsonic's in-memory MongoDB
+(``bsonic.testing``) rather than a server: ``BSONIC_TEST_MEMORY_VERSION`` (``7.0`` or ``8.0``, the
+default) and ``BSONIC_TEST_MEMORY_TOPOLOGY`` (``replica_set``, the default, or ``standalone``)
+choose the deployment it acts as. Tests marked ``server`` (what it does not implement) are skipped.
+
 The integration and end-to-end tests run against ``BSONIC_TEST_URI`` when it is set
 (``python scripts/mongodb.py run --topology replset -- uv run pytest`` sets it, with
 ``BSONIC_TEST_TOPOLOGY`` and ``BSONIC_TEST_SERVER_VERSION``). Otherwise a test run that includes
@@ -21,6 +26,7 @@ from typing import Any
 import pytest
 
 EVENT_LOOPS = ("asyncio", "uvloop")
+BACKENDS = ("mongodb", "memory")
 ROOT = Path(__file__).resolve().parents[1]
 #: Suites that need a MongoDB deployment.
 SERVER_SUITES = (ROOT / "tests" / "integration", ROOT / "tests" / "e2e")
@@ -81,6 +87,10 @@ def pytest_configure(config: pytest.Config) -> None:
         except ImportError as error:
             raise pytest.UsageError("BSONIC_TEST_EVENT_LOOP=uvloop needs uvloop installed (not on Windows)") from error
         config.pluginmanager.register(UvloopLoops(), "bsonic-uvloop")
+    backend = os.environ.get("BSONIC_TEST_BACKEND", "mongodb")
+    if backend not in BACKENDS:
+        raise pytest.UsageError(f"BSONIC_TEST_BACKEND must be one of {', '.join(BACKENDS)}, not {backend!r}")
     is_worker = hasattr(config, "workerinput")
-    if not is_worker and "BSONIC_TEST_URI" not in os.environ and _selects_server_suites(config):
+    on_server = backend == "mongodb"
+    if on_server and not is_worker and "BSONIC_TEST_URI" not in os.environ and _selects_server_suites(config):
         _start_mongodb(config)

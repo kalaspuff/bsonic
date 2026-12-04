@@ -24,6 +24,34 @@ async def test_command_errors_keep_the_servers_code(collection: bsonic.Collectio
     assert str(error).startswith("find_one: ")
 
 
+async def test_duplicate_keys_carry_the_key_where_the_servers_reply_reaches_bsonic(
+    collection: bsonic.Collection,
+) -> None:
+    await collection.create_index("email", unique=True)
+    await collection.insert_many([{"_id": 1, "email": "a@example.com"}, {"_id": 2, "email": "b@example.com"}])
+    # Inserts name the index only: the driver keeps nothing else of the server's reply to them.
+    with pytest.raises(bsonic.DuplicateKeyError) as inserted:
+        await collection.insert_one({"_id": 3, "email": "a@example.com"})
+    assert (inserted.value.index_name, inserted.value.key_pattern, inserted.value.key_value) == ("email_1", None, None)
+    with pytest.raises(bsonic.BulkWriteError) as many:
+        await collection.insert_many([{"_id": 3, "email": "a@example.com"}])
+    (refused,) = many.value.write_errors
+    assert isinstance(refused, bsonic.DuplicateKeyError)
+    assert (refused.index_name, refused.key_pattern, refused.key_value) == ("email_1", None, None)
+    # Updates, replacements and findAndModify carry the key pattern and the key.
+    changes = [
+        lambda: collection.update_one({"_id": 2}, {"$set": {"email": "a@example.com"}}),
+        lambda: collection.replace_one({"_id": 2}, {"email": "a@example.com"}),
+        lambda: collection.find_one_and_update({"_id": 2}, {"$set": {"email": "a@example.com"}}),
+    ]
+    for change in changes:
+        with pytest.raises(bsonic.DuplicateKeyError) as changed:
+            await change()
+        assert (changed.value.index_name, changed.value.key_pattern) == ("email_1", {"email": 1})
+        assert changed.value.key_value == {"email": "a@example.com"}
+        assert "a@example.com" not in str(changed.value)
+
+
 async def test_reads_are_retried_once_after_a_network_error(
     collection: bsonic.Collection, fail_points: FailPoints
 ) -> None:

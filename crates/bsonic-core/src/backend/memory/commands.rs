@@ -1,0 +1,689 @@
+//! The database commands an in-memory deployment answers (`Database.command`), and the changes
+//! of indexes and collections that commands and the backend's operations share.
+//!
+//! It answers the commands bsonic itself sends (`count`, `collMod` of an index), those of
+//! deployments' metadata (`ping`, `buildInfo`, `hello`, `listCollections`, `listDatabases`,
+//! `listIndexes`, `dbStats`), `create`, `drop` and `dropDatabase`, and `configureFailPoint` with
+//! the `failCommand` fail point. Other commands MongoDB has are refused as not implemented, and
+//! unknown ones as a server refuses them (59, `CommandNotFound`).
+
+use bson::{Bson, RawArrayBuf, RawBson, RawBsonRef, RawDocument, RawDocumentBuf, cstr, rawdoc};
+
+use super::faults::Fault;
+use super::index::Index;
+use super::session::MemorySession;
+use super::state::{Reader, State};
+use super::{Command, MemoryBackend, Retry, Step, Topology, engine_error, not_implemented};
+use crate::backend::Namespace;
+use crate::error::{Error, Result};
+use crate::mql;
+use crate::mql::display::{self, Length};
+use crate::mql::find::{Find, FindSpec};
+use crate::mql::value::Doc;
+
+/// The commands of MongoDB the in-memory deployment does not answer: refused as not implemented
+/// rather than as unknown. bsonic sends the commands of documents through its own operations.
+const NOT_IMPLEMENTED: &[&str] = &[
+    "abortTransaction",
+    "aggregate",
+    "applyOps",
+    "authenticate",
+    "bulkWrite",
+    "collStats",
+    "commitTransaction",
+    "compact",
+    "connectionStatus",
+    "convertToCapped",
+    "createIndexes",
+    "createRole",
+    "createUser",
+    "currentOp",
+    "dataSize",
+    "delete",
+    "distinct",
+    "dropIndexes",
+    "dropUser",
+    "explain",
+    "find",
+    "findAndModify",
+    "fsync",
+    "getCmdLineOpts",
+    "getLog",
+    "getParameter",
+    "hostInfo",
+    "insert",
+    "killOp",
+    "logout",
+    "mapReduce",
+    "profile",
+    "refreshSessions",
+    "renameCollection",
+    "replSetGetStatus",
+    "saslStart",
+    "serverStatus",
+    "setParameter",
+    "startSession",
+    "top",
+    "update",
+    "usersInfo",
+    "validate",
+];
+
+/// The fields of a command that every command takes and none of them reads here.
+const GENERIC_FIELDS: &[&str] = &[
+    "$db",
+    "lsid",
+    "txnNumber",
+    "autocommit",
+    "startTransaction",
+    "writeConcern",
+    "readConcern",
+    "comment",
+    "maxTimeMS",
+    "$readPreference",
+    "apiVersion",
+    "apiStrict",
+    "apiDeprecationErrors",
+];
+
+/// Runs a database command.
+pub(super) async fn run(
+    backend: &MemoryBackend,
+    database: &str,
+    command: &RawDocument,
+    session: Option<&mut MemorySession>,
+) -> Result<RawDocumentBuf> {
+    let Some(Ok((name, argument))) = command.iter().next() else {
+        return Err(Error::invalid_argument("a command is a document whose first field names it"));
+    };
+    let name = name.as_str();
+    let argument = RawBson::from(argument);
+    let namespace = argument.as_str().map(|collection| Namespace::new(database, collection));
+    let store = &backend.store;
+    let call = |retry| Command::read(name, namespace.as_ref(), retry);
+    match name {
+        "ping" => backend.run(call(Retry::Never), session, |_, _| Step::Done(Ok(ok()))).await,
+        "buildInfo" | "buildinfo" => {
+            let version = store.options.server_version;
+            backend
+                .run(call(Retry::Never), session, |_, _| {
+                    Step::Done(Ok(rawdoc! {
+                        "version": version.to_string(),
+                        "gitVersion": "bsonic-memory",
+                        "versionArray": [version.major as i32, version.minor as i32, version.patch as i32, 0],
+                        "bits": 64,
+                        "maxBsonObjectSize": 16_777_216,
+                        "ok": 1.0,
+                    }))
+                })
+                .await
+        }
+        "hello" | "isMaster" | "ismaster" => {
+            let reply = hello(store.options.topology, store.options.server_version, name != "hello");
+            backend.run(call(Retry::Never), session, |_, _| Step::Done(Ok(reply.clone()))).await
+        }
+        "count" => {
+            let namespace = collection_namespace(namespace.as_ref(), name)?;
+            let parsed = count_find(command, backend.engine());
+            backend
+                .run(call(Retry::Never), session, |state, session| {
+                    let find = match &parsed {
+                        Ok(find) => find,
+                        Err(error) => return Step::Done(Err(error.clone())),
+                    };
+                    let reader = match super::reader_of(state, session) {
+                        Ok(reader) => reader,
+                        Err(error) => return Step::Done(Err(error)),
+                    };
+                    let empty = RawDocumentBuf::new();
+                    let filter = command.get_document("query").unwrap_or(&empty);
+                    let hint = hint_of(command);
+                    let found =
+                        backend.select(state, namespace, find, filter, hint.as_ref(), reader, super::Query::Other);
+                    Step::Done(found.map(|found| rawdoc! { "n": found.len() as i32, "ok": 1.0 }))
+                })
+                .await
+        }
+        "collMod" => {
+            let namespace = collection_namespace(namespace.as_ref(), name)?;
+            check_fields(command, &["collMod", "index"])?;
+            let change = match command.get("index") {
+                Ok(Some(RawBsonRef::Document(change))) => Some(change.to_owned()),
+                Ok(None) => None,
+                _ => return Err(bad_value("collMod's index must be a document")),
+            };
+            let write = Command::write(name, Some(namespace), Retry::Never);
+            backend.run(write, session, |state, _| Step::Done(coll_mod(state, namespace, change.as_deref()))).await
+        }
+        "create" => {
+            let namespace = collection_namespace(namespace.as_ref(), name)?;
+            check_fields(command, &["create"])?;
+            let write = Command::write(name, Some(namespace), Retry::Never);
+            backend
+                .run(write, session, |state, _| {
+                    state.collection_mut(namespace);
+                    Step::Done(Ok(ok()))
+                })
+                .await
+        }
+        "drop" => {
+            let namespace = collection_namespace(namespace.as_ref(), name)?;
+            let write = Command::write(name, Some(namespace), Retry::Never);
+            backend
+                .run(write, session, |state, _| {
+                    let dropped = drop_collection(state, namespace);
+                    store.changed.notify_waiters();
+                    Step::Done(Ok(match dropped {
+                        Some(indexes) => {
+                            rawdoc! { "nIndexesWas": indexes as i32, "ns": namespace.to_string(), "ok": 1.0 }
+                        }
+                        None => ok(),
+                    }))
+                })
+                .await
+        }
+        "dropDatabase" => {
+            backend
+                .run(Command::write(name, None, Retry::Never), session, |state, _| {
+                    state.abort_writers(database, None);
+                    state.databases.remove(database);
+                    store.changed.notify_waiters();
+                    Step::Done(Ok(ok()))
+                })
+                .await
+        }
+        "listCollections" => {
+            let name_only = command.get_bool("nameOnly").unwrap_or(false);
+            let filter = match command.get("filter") {
+                Ok(Some(RawBsonRef::Document(filter))) => {
+                    Some(mql::filter::Filter::parse(Doc::Raw(filter), backend.engine()).map_err(engine_error)?)
+                }
+                Ok(None) => None,
+                _ => return Err(type_mismatch("listCollections' filter must be a document")),
+            };
+            backend
+                .run(call(Retry::Never), session, |state, _| {
+                    let mut batch = RawArrayBuf::new();
+                    if let Some(collections) = state.databases.get(database) {
+                        for name in collections.collections.keys() {
+                            let entry = if name_only {
+                                rawdoc! { "name": name.as_str(), "type": "collection" }
+                            } else {
+                                rawdoc! {
+                                    "name": name.as_str(),
+                                    "type": "collection",
+                                    "options": {},
+                                    "info": { "readOnly": false },
+                                    "idIndex": { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
+                                }
+                            };
+                            let keep = match &filter {
+                                Some(filter) => match filter.matches(Doc::Raw(&entry)) {
+                                    Ok(keep) => keep,
+                                    Err(error) => return Step::Done(Err(engine_error(error))),
+                                },
+                                None => true,
+                            };
+                            if keep {
+                                batch.push(entry);
+                            }
+                        }
+                    }
+                    Step::Done(Ok(cursor_reply(&format!("{database}.$cmd.listCollections"), batch)))
+                })
+                .await
+        }
+        "listDatabases" => {
+            if database != "admin" {
+                return Err(unauthorized("listDatabases may only be run against the admin database."));
+            }
+            let name_only = command.get_bool("nameOnly").unwrap_or(false);
+            backend
+                .run(call(Retry::Never), session, |state, _| {
+                    let mut databases = RawArrayBuf::new();
+                    for (name, database) in &state.databases {
+                        if database.collections.is_empty() {
+                            continue;
+                        }
+                        if name_only {
+                            databases.push(rawdoc! { "name": name.as_str() });
+                        } else {
+                            databases.push(rawdoc! { "name": name.as_str(), "sizeOnDisk": 0_i64, "empty": false });
+                        }
+                    }
+                    let mut reply = rawdoc! { "databases": databases };
+                    if !name_only {
+                        reply.append(cstr!("totalSize"), 0_i64);
+                        reply.append(cstr!("totalSizeMb"), 0_i64);
+                    }
+                    reply.append(cstr!("ok"), 1.0);
+                    Step::Done(Ok(reply))
+                })
+                .await
+        }
+        "listIndexes" => {
+            let namespace = collection_namespace(namespace.as_ref(), name)?;
+            backend
+                .run(call(Retry::Never), session, |state, _| {
+                    let Some(collection) = state.collection(namespace) else {
+                        return Step::Done(Err(Error::server(
+                            26,
+                            Some("NamespaceNotFound".to_owned()),
+                            format!("ns does not exist: {namespace}"),
+                        )));
+                    };
+                    let mut batch = RawArrayBuf::new();
+                    for index in &collection.indexes {
+                        batch.push(index.spec.clone());
+                    }
+                    Step::Done(Ok(cursor_reply(&namespace.to_string(), batch)))
+                })
+                .await
+        }
+        "dbStats" => {
+            backend.run(call(Retry::Never), session, |state, _| Step::Done(Ok(db_stats(state, database)))).await
+        }
+        "configureFailPoint" => {
+            if database != "admin" {
+                return Err(unauthorized("configureFailPoint may only be run against the admin database."));
+            }
+            let fault = Fault::from_fail_point(command)?;
+            backend
+                .run(call(Retry::Never), session, |_, _| {
+                    store.faults.lock().fail_command = fault.clone();
+                    Step::Done(Ok(rawdoc! { "count": 0, "ok": 1.0 }))
+                })
+                .await
+        }
+        "endSessions" | "killSessions" | "killAllSessions" => {
+            backend.run(call(Retry::Never), session, |_, _| Step::Done(Ok(ok()))).await
+        }
+        "killCursors" => {
+            let cursors = command.get_array("cursors").map(ToOwned::to_owned).unwrap_or_default();
+            backend
+                .run(call(Retry::Never), session, |_, _| {
+                    Step::Done(Ok(rawdoc! {
+                        "cursorsKilled": [],
+                        "cursorsNotFound": cursors.clone(),
+                        "cursorsAlive": [],
+                        "cursorsUnknown": [],
+                        "ok": 1.0,
+                    }))
+                })
+                .await
+        }
+        "getMore" => {
+            let id = match command.get("getMore") {
+                Ok(Some(RawBsonRef::Int64(id))) => id,
+                _ => return Err(type_mismatch("getMore's cursor id must be a 64-bit integer")),
+            };
+            Err(Error::server(43, Some("CursorNotFound".to_owned()), format!("cursor id {id} not found")))
+        }
+        _ if NOT_IMPLEMENTED.contains(&name) => Err(not_implemented(format!(
+            "the {name} command (bsonic sends the commands of documents, indexes and transactions through its own \
+             methods, which it implements)"
+        ))),
+        _ => Err(Error::server(59, Some("CommandNotFound".to_owned()), format!("no such command: '{name}'"))),
+    }
+}
+
+/// A command's `{ok: 1}`.
+fn ok() -> RawDocumentBuf {
+    rawdoc! { "ok": 1.0 }
+}
+
+/// A command's reply with a cursor of one batch.
+fn cursor_reply(namespace: &str, batch: RawArrayBuf) -> RawDocumentBuf {
+    rawdoc! { "cursor": { "id": 0_i64, "ns": namespace, "firstBatch": batch }, "ok": 1.0 }
+}
+
+/// `hello` (or the legacy `isMaster`, which says `ismaster` rather than `isWritablePrimary`).
+fn hello(topology: Topology, version: crate::backend::ServerVersion, legacy: bool) -> RawDocumentBuf {
+    let mut reply = RawDocumentBuf::new();
+    let host = "memory:27017";
+    if topology == Topology::ReplicaSet {
+        reply.append(cstr!("hosts"), {
+            let mut hosts = RawArrayBuf::new();
+            hosts.push(host);
+            hosts
+        });
+        reply.append(cstr!("setName"), "bsonic-memory");
+        reply.append(cstr!("setVersion"), 1);
+    }
+    if legacy {
+        reply.append(cstr!("ismaster"), true);
+    } else {
+        reply.append(cstr!("isWritablePrimary"), true);
+    }
+    if topology == Topology::ReplicaSet {
+        reply.append(cstr!("secondary"), false);
+        reply.append(cstr!("primary"), host);
+        reply.append(cstr!("me"), host);
+    }
+    reply.append(cstr!("maxBsonObjectSize"), 16_777_216);
+    reply.append(cstr!("maxMessageSizeBytes"), 48_000_000);
+    reply.append(cstr!("maxWriteBatchSize"), 100_000);
+    reply.append(cstr!("localTime"), bson::DateTime::now());
+    reply.append(cstr!("logicalSessionTimeoutMinutes"), 30);
+    reply.append(cstr!("connectionId"), 1);
+    reply.append(cstr!("minWireVersion"), 0);
+    reply.append(cstr!("maxWireVersion"), if version.major >= 8 { 25 } else { 21 });
+    reply.append(cstr!("readOnly"), false);
+    reply.append(cstr!("ok"), 1.0);
+    reply
+}
+
+/// `dbStats` of a database: its collections, documents, their sizes, and its indexes.
+fn db_stats(state: &State, database: &str) -> RawDocumentBuf {
+    let (mut collections, mut objects, mut size, mut indexes) = (0_i64, 0_i64, 0_i64, 0_i64);
+    if let Some(found) = state.databases.get(database) {
+        for collection in found.collections.values() {
+            collections += 1;
+            indexes += collection.indexes.len() as i64;
+            for (_, document) in collection.scan(Reader::Latest) {
+                objects += 1;
+                size += document.as_bytes().len() as i64;
+            }
+        }
+    }
+    let average = if objects > 0 { size as f64 / objects as f64 } else { 0.0 };
+    rawdoc! {
+        "db": database,
+        "collections": collections,
+        "views": 0_i64,
+        "objects": objects,
+        "avgObjSize": average,
+        "dataSize": size as f64,
+        "storageSize": size as f64,
+        "indexes": indexes,
+        "indexSize": 0.0,
+        "totalSize": size as f64,
+        "scaleFactor": 1,
+        "fsUsedSize": 0.0,
+        "fsTotalSize": 0.0,
+        "ok": 1.0,
+    }
+}
+
+/// The collection a command names (as its first field's value).
+fn collection_namespace<'n>(namespace: Option<&'n Namespace>, command: &str) -> Result<&'n Namespace> {
+    namespace.ok_or_else(|| {
+        Error::server(
+            73,
+            Some("InvalidNamespace".to_owned()),
+            format!("collection name has invalid type for the {command} command: give the collection's name"),
+        )
+    })
+}
+
+/// Refuses the fields of a command that the in-memory deployment does not implement.
+fn check_fields(command: &RawDocument, known: &[&str]) -> Result<()> {
+    for element in command.iter() {
+        let (key, _) = element.map_err(|error| bad_value(format!("invalid command: {error}")))?;
+        let key = key.as_str();
+        if !known.contains(&key) && !GENERIC_FIELDS.contains(&key) {
+            let command = command.iter().next().and_then(|element| element.ok()).map_or("", |(name, _)| name.as_str());
+            return Err(not_implemented(format!("the {key:?} option of the {command} command")));
+        }
+    }
+    Ok(())
+}
+
+/// The find of a `count` command: its query, skip and limit (a negative limit counts as its
+/// absolute value).
+fn count_find(command: &RawDocument, options: &mql::Options) -> Result<Find> {
+    check_fields(command, &["count", "query", "skip", "limit", "hint", "collation"])?;
+    if let Ok(Some(collation)) = command.get("collation") {
+        let collation = collation.as_document().map(ToOwned::to_owned);
+        super::check_collation(collation.as_ref())?;
+    }
+    let number = |field: &str| -> Result<Option<i64>> {
+        match command.get(field) {
+            Ok(None) => Ok(None),
+            Ok(Some(RawBsonRef::Int32(value))) => Ok(Some(i64::from(value))),
+            Ok(Some(RawBsonRef::Int64(value))) => Ok(Some(value)),
+            Ok(Some(RawBsonRef::Double(value))) if value.fract() == 0.0 => Ok(Some(value as i64)),
+            _ => Err(type_mismatch(format!("count's {field} must be a number"))),
+        }
+    };
+    let skip = number("skip")?;
+    if skip.is_some_and(|skip| skip < 0) {
+        return Err(bad_value("skip value is negative in count query"));
+    }
+    let limit = number("limit")?;
+    let filter = match command.get("query") {
+        Ok(Some(RawBsonRef::Document(filter))) => Some(filter),
+        Ok(None | Some(RawBsonRef::Null)) => None,
+        _ => return Err(type_mismatch("count's query must be a document")),
+    };
+    Find::parse(
+        FindSpec {
+            filter: filter.map(Doc::Raw),
+            sort: None,
+            projection: None,
+            skip: skip.map(|skip| skip as u64),
+            limit: limit.map(i64::unsigned_abs),
+        },
+        options,
+    )
+    .map_err(engine_error)
+}
+
+/// The hint of a command (`hint`: a name or a key pattern).
+fn hint_of(command: &RawDocument) -> Option<crate::backend::Hint> {
+    match command.get("hint") {
+        Ok(Some(RawBsonRef::String(name))) => Some(crate::backend::Hint::Name(name.to_owned())),
+        Ok(Some(RawBsonRef::Document(keys))) if !keys.is_empty() => Some(crate::backend::Hint::Keys(keys.to_owned())),
+        _ => None,
+    }
+}
+
+/// `collMod` of an index: hides it (or shows it), or sets its TTL.
+fn coll_mod(state: &mut State, namespace: &Namespace, change: Option<&RawDocument>) -> Result<RawDocumentBuf> {
+    let Some(collection) = state.existing_mut(namespace) else {
+        return Err(Error::server(26, Some("NamespaceNotFound".to_owned()), "ns does not exist"));
+    };
+    let Some(change) = change else { return Ok(ok()) };
+    let mut name = None;
+    let mut keys = None;
+    let mut hidden = None;
+    let mut expire_after = None;
+    for element in change.iter() {
+        let (key, value) = element.map_err(|error| bad_value(format!("invalid collMod index: {error}")))?;
+        match (key.as_str(), value) {
+            ("name", RawBsonRef::String(value)) => name = Some(value.to_owned()),
+            ("keyPattern", RawBsonRef::Document(value)) => keys = Some(value.to_owned()),
+            ("hidden", RawBsonRef::Boolean(value)) => hidden = Some(value),
+            ("expireAfterSeconds", value) => match value {
+                RawBsonRef::Int32(_) | RawBsonRef::Int64(_) | RawBsonRef::Double(_) => {
+                    expire_after = Some(Bson::try_from(value).unwrap_or(Bson::Null));
+                }
+                _ => return Err(type_mismatch("expireAfterSeconds must be a number")),
+            },
+            ("name" | "keyPattern" | "hidden", _) => {
+                return Err(type_mismatch(format!("collMod's index {} has the wrong type", key.as_str())));
+            }
+            (other, _) => return Err(not_implemented(format!("the {other:?} option of collMod's index"))),
+        }
+    }
+    let position = collection.indexes.iter().position(|index| match (&name, &keys) {
+        (Some(name), _) => &index.name == name,
+        (None, Some(keys)) => index.keys == *keys,
+        (None, None) => false,
+    });
+    let Some(position) = position else {
+        let which = name
+            .unwrap_or_else(|| keys.map(|keys| display::document(Doc::Raw(&keys), Length::Short)).unwrap_or_default());
+        return Err(Error::server(
+            27,
+            Some("IndexNotFound".to_owned()),
+            format!("cannot find index {which} for ns {namespace}"),
+        ));
+    };
+    let index = &mut collection.indexes[position];
+    let mut reply = RawDocumentBuf::new();
+    if let Some(seconds) = expire_after {
+        let old = index.spec.get("expireAfterSeconds").ok().flatten().map(RawBson::from);
+        let new = RawBson::try_from(seconds.clone()).unwrap_or(RawBson::Null);
+        if old.as_ref() != Some(&new) {
+            if let Some(old) = old {
+                reply.append(cstr!("expireAfterSeconds_old"), old);
+            }
+            reply.append(cstr!("expireAfterSeconds_new"), new);
+            index.set_expire_after(seconds);
+        }
+    }
+    if let Some(hidden) = hidden {
+        if index.name == "_id_" {
+            return Err(bad_value("can't hide _id index"));
+        }
+        if index.hidden() != hidden {
+            reply.append(cstr!("hidden_old"), index.hidden());
+            reply.append(cstr!("hidden_new"), hidden);
+            index.set_hidden(hidden);
+        }
+    }
+    reply.append(cstr!("ok"), 1.0);
+    Ok(reply)
+}
+
+/// Creates indexes on a collection (created if it does not exist), all or none: an index that
+/// exists with the same specification is left as it is; one that conflicts with an index of the
+/// same name, or of the same keys under another name, is refused as MongoDB refuses it, and so is
+/// a unique index of keys that repeat. Returns the names of the indexes.
+pub(super) fn add_indexes(state: &mut State, namespace: &Namespace, indexes: Vec<Index>) -> Result<Vec<String>> {
+    let collection = state.collection_mut(namespace);
+    let mut names = Vec::with_capacity(indexes.len());
+    let mut added: Vec<String> = Vec::new();
+    let mut outcome = Ok(());
+    for index in indexes {
+        names.push(index.name.clone());
+        if let Some(existing) = collection.index(&index.name) {
+            if existing.same_spec(&index) {
+                continue;
+            }
+            outcome = Err(if existing.same_keys(&index) {
+                Error::server(
+                    85,
+                    Some("IndexOptionsConflict".to_owned()),
+                    format!(
+                        "An equivalent index already exists with the same name but different options. Requested \
+                         index: {}, existing index: {}",
+                        show(&index.spec),
+                        show(&existing.spec)
+                    ),
+                )
+            } else {
+                Error::server(
+                    86,
+                    Some("IndexKeySpecsConflict".to_owned()),
+                    format!(
+                        "An existing index has the same name as the requested index. When index names are not \
+                         specified, they are auto generated and can cause conflicts. Please refer to our \
+                         documentation. Requested index: {}, existing index: {}",
+                        show(&index.spec),
+                        show(&existing.spec)
+                    ),
+                )
+            });
+            break;
+        }
+        if let Some(existing) = collection.indexes.iter().find(|existing| existing.same_keys(&index)) {
+            outcome = Err(if without_name(&existing.spec) == without_name(&index.spec) {
+                Error::server(
+                    85,
+                    Some("IndexOptionsConflict".to_owned()),
+                    format!("Index already exists with a different name: {}", existing.name),
+                )
+            } else {
+                Error::server(
+                    85,
+                    Some("IndexOptionsConflict".to_owned()),
+                    format!(
+                        "An equivalent index already exists with a different name and options. Requested index: {}, \
+                         existing index: {}",
+                        show(&index.spec),
+                        show(&existing.spec)
+                    ),
+                )
+            });
+            break;
+        }
+        let name = index.name.clone();
+        if let Err(error) = collection.add_index(index) {
+            outcome = Err(error);
+            break;
+        }
+        added.push(name);
+    }
+    match outcome {
+        Ok(()) => Ok(names),
+        Err(error) => {
+            collection.indexes.retain(|index| !added.contains(&index.name));
+            Err(error)
+        }
+    }
+}
+
+/// An index specification as MongoDB prints it.
+fn show(spec: &RawDocument) -> String {
+    display::document(Doc::Raw(spec), Length::Short)
+}
+
+/// An index specification without its name.
+fn without_name(spec: &RawDocument) -> RawDocumentBuf {
+    let mut rest = RawDocumentBuf::new();
+    for (key, value) in spec.iter().flatten() {
+        if key.as_str() != "name" {
+            rest.append(key, RawBson::from(value));
+        }
+    }
+    rest
+}
+
+/// Drops an index by name (`"*"`: every index but that of `_id`); returns how many indexes the
+/// collection had.
+pub(super) fn drop_indexes(state: &mut State, namespace: &Namespace, name: &str) -> Result<usize> {
+    let Some(collection) = state.existing_mut(namespace) else {
+        return Err(Error::server(26, Some("NamespaceNotFound".to_owned()), format!("ns not found {namespace}")));
+    };
+    let count = collection.indexes.len();
+    if name == "*" {
+        collection.indexes.truncate(1);
+        return Ok(count);
+    }
+    if name == "_id_" {
+        return Err(Error::server(72, Some("InvalidOptions".to_owned()), "cannot drop _id index"));
+    }
+    match collection.indexes.iter().position(|index| index.name == name) {
+        Some(position) => {
+            collection.indexes.remove(position);
+            Ok(count)
+        }
+        None => Err(Error::server(27, Some("IndexNotFound".to_owned()), format!("index not found with name [{name}]"))),
+    }
+}
+
+/// Drops a collection, aborting the open transactions that changed it; returns how many indexes
+/// it had, or `None` when it did not exist. A database without collections is gone.
+pub(super) fn drop_collection(state: &mut State, namespace: &Namespace) -> Option<usize> {
+    state.abort_writers(&namespace.database, Some(&namespace.collection));
+    let database = state.databases.get_mut(&namespace.database)?;
+    let collection = database.collections.remove(&namespace.collection)?;
+    if database.collections.is_empty() {
+        state.databases.remove(&namespace.database);
+    }
+    Some(collection.indexes.len())
+}
+
+fn bad_value(message: impl Into<String>) -> Error {
+    Error::server(2, Some("BadValue".to_owned()), message)
+}
+
+fn type_mismatch(message: impl Into<String>) -> Error {
+    Error::server(14, Some("TypeMismatch".to_owned()), message)
+}
+
+fn unauthorized(message: &str) -> Error {
+    Error::server(13, Some("Unauthorized".to_owned()), message)
+}
