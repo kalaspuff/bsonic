@@ -65,7 +65,8 @@ function that unsubscribes the hook; as a decorator it returns the hook. A hook 
 events of the connection pool and server monitoring arrive in the background while the client is
 in `async with` (otherwise with the next call). Hooks registered before the client connects see
 its first events too, such as each server's discovery (`server.changed` from `Unknown`).
-`await client.close()` waits for the async hooks still running. The core records only the event
+`await client.close()` waits for the async hooks still running, for up to 5 seconds: then it
+closes the client without them, and says so with `client.hooks_timed_out`. The core records only the event
 kinds that logging or a hook wants, so unused kinds cost nothing.
 
 ## OpenTelemetry

@@ -82,6 +82,8 @@ type BulkWriteAnswer = tuple[list[BulkWriteOutcome], BsonicError | None, BsonicE
 
 # Events taken from the core at a time; a call's events are all delivered, in such batches.
 _DRAIN_BATCH = 1024
+#: How long close() waits for async event hooks that are still running (seconds).
+_HOOKS_WAIT = 5.0
 
 
 class Client:
@@ -525,15 +527,19 @@ class Client:
     async def close(self) -> None:
         """Waits for async hooks, delivers the remaining events and closes the connections.
 
-        Calls in progress are interrupted (they raise :class:`~bsonic.errors.ShutdownError`), and
-        later calls are refused. Async hooks of this event loop that are still running may use
-        the client until they finish: the client closes after them. Closing waits for the
-        connections to close for up to 5 seconds; whatever is left closes in the background, and
-        the ``client.close_timed_out`` event (a warning) says so. Safe to repeat.
+        Later calls are refused (they raise :class:`~bsonic.errors.ShutdownError`). Calls in
+        progress are not interrupted: closing waits for the connections they hold. Async hooks
+        of this event loop that are still running may use the client until they finish, for up
+        to 5 seconds: the client closes after them, or without them, which the
+        ``client.hooks_timed_out`` event (a warning) says. Closing waits for the connections to
+        close for up to 5 seconds; whatever is left closes in the background, and the
+        ``client.close_timed_out`` event (a warning) says so. Safe to repeat.
         """
         if self._closed or self._closing:
             return
         self._closing = True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _HOOKS_WAIT
         try:
             # Deliver what the core buffered, and wait for the hooks it starts, until none is left.
             while True:
@@ -542,7 +548,16 @@ class Client:
                 pending = self.events.pending()
                 if not pending:
                     break
-                await asyncio.wait(pending)
+                left = deadline - loop.time()
+                if left <= 0:
+                    self.events.emit(
+                        EventKind.CLIENT_HOOKS_TIMED_OUT,
+                        f"close() waited {_HOOKS_WAIT:g} s for {len(pending)} async event hook(s) still running, "
+                        "and closes the client without them",
+                        {"hooks": str(len(pending))},
+                    )
+                    break
+                await asyncio.wait(pending, timeout=left)
         finally:
             self._closing = False
         with self._lock:  # see _core(): a client stored after this is closed by its creator
@@ -560,7 +575,12 @@ class Client:
             await core.close()
             self._dispatch_buffered(core)
         self.events.emit(EventKind.CLIENT_CLOSED, "client closed")
-        await self.events.drain()
+        # The hooks of the last events, within what is left of the wait.
+        while pending := self.events.pending():
+            left = deadline - loop.time()
+            if left <= 0:
+                break
+            await asyncio.wait(pending, timeout=left)
 
     @property
     def closed(self) -> bool:

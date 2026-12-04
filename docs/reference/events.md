@@ -23,6 +23,7 @@ contents.
 | `operation.cancelled` | `bsonic.operation` | warning | core | A write was cancelled (task.cancel(), asyncio.timeout()) after its request was sent: it finished on its own, within the client's timeout, and the event says its outcome: applied, refused (with the error and its code) or unknown. |
 | `client.connected` | `bsonic.client` | info | Python | The client created its connection pool (servers are contacted in the background; operations wait for one). |
 | `client.closed` | `bsonic.client` | info | Python | The client was closed. |
+| `client.hooks_timed_out` | `bsonic.client` | warning | Python | close() waited 5 s for async event hooks that were still running, and closed the client without them: they go on, and calls they make on the client raise ShutdownError. |
 | `hook.failed` | `bsonic.hook` | error | Python | An event hook raised an exception (the operation was not affected). |
 | `events.dropped` | `bsonic.events` | warning | Python | Core events were dropped because the event buffer was full. |
 | `transaction.retry` | `bsonic.transaction` | info | Python | run_transaction() runs a transaction again after MongoDB aborted it, or sends its commit again after an unknown outcome. |

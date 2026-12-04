@@ -298,6 +298,33 @@ async def test_async_hooks_run_as_tasks_and_close_waits_for_them() -> None:
     assert finished.is_set()
 
 
+async def test_close_waits_for_async_hooks_for_a_bounded_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bsonic.client, "_HOOKS_WAIT", 0.2, raising=False)
+    release = asyncio.Event()
+    finished: list[str] = []
+    warnings: list[bsonic.Event] = []
+    client = bsonic.Client(UNREACHABLE)
+    client.on("client.hooks_timed_out", warnings.append)
+
+    async def stuck(event: bsonic.Event) -> None:
+        await release.wait()
+        finished.append(event.kind)
+
+    client.on("client.connected", stuck)
+    client.on("client.closed", stuck)
+    await client.connect()
+    async with asyncio.timeout(2):  # without a bound, close() would wait for the hooks for good
+        await client.close()
+    assert client.closed
+    assert [event.kind for event in warnings] == [EventKind.CLIENT_HOOKS_TIMED_OUT]
+    assert warnings[0].level == "warning"
+    assert warnings[0].fields == {"hooks": "1"}
+    # The hooks were left running, and finish on their own.
+    release.set()
+    await asyncio.sleep(0.01)
+    assert sorted(finished) == [EventKind.CLIENT_CLOSED, EventKind.CLIENT_CONNECTED]
+
+
 async def test_failing_hooks_never_break_calls(caplog: pytest.LogCaptureFixture) -> None:
     failures: list[bsonic.Event] = []
     client = bsonic.Client(UNREACHABLE)

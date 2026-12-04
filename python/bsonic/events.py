@@ -58,6 +58,7 @@ class EventKind(StrEnum):
     # Emitted by the Python layer:
     CLIENT_CONNECTED = "client.connected"
     CLIENT_CLOSED = "client.closed"
+    CLIENT_HOOKS_TIMED_OUT = "client.hooks_timed_out"
     HOOK_FAILED = "hook.failed"
     EVENTS_DROPPED = "events.dropped"
     TRANSACTION_RETRY = "transaction.retry"
@@ -74,6 +75,11 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
         "The client created its connection pool (servers are contacted in the background; operations wait for one).",
     ),
     EventKind.CLIENT_CLOSED: ("info", "The client was closed."),
+    EventKind.CLIENT_HOOKS_TIMED_OUT: (
+        "warning",
+        "close() waited 5 s for async event hooks that were still running, and closed the client without them: they "
+        "go on, and calls they make on the client raise ShutdownError.",
+    ),
     EventKind.HOOK_FAILED: ("error", "An event hook raised an exception (the operation was not affected)."),
     EventKind.EVENTS_DROPPED: ("warning", "Core events were dropped because the event buffer was full."),
     EventKind.TRANSACTION_RETRY: (
