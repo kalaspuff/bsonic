@@ -65,13 +65,18 @@ class Puppy(Dog, entity="puppy"):
 
 
 class CityStats(bsonic.Document):
-    city: Attr[str] = field(stored_name="_id")
+    city: Attr[str | None] = field(stored_name="_id")
     users: Attr[int]
     average_age: Attr[float | None] = field(default=None)
 
 
 class Strict(bsonic.Document, undeclared="forbid"):
-    city: Attr[str] = field(stored_name="_id")
+    city: Attr[str | None] = field(stored_name="_id")
+
+
+class Named(bsonic.Document):
+    key: Attr[str] = field(stored_name="_id")
+    users: Attr[int] = field(default=0)
 
 
 class Card(bsonic.Document):
@@ -354,6 +359,94 @@ def test_into_checks_that_the_documents_fit_the_result_model(client: bsonic.Clie
         users.into(dict)
     with pytest.raises(TypeError, match="got int"):
         users.into(3)  # type: ignore[arg-type]
+
+
+def test_a_value_that_can_be_none_needs_a_field_that_holds_none(client: bsonic.Client) -> None:
+    users = client.model(User).aggregate()
+    # User.address is optional: the cities of users without one group under None.
+    message = (
+        "into(Named): Named.key is str, which cannot hold None, and the _id of group() is None for the documents "
+        "where User.address is None or missing: declare it as str | None"
+    )
+    with pytest.raises(TypeError, match=re.escape(message)):
+        users.group(User.address.city, users=bsonic.count()).into(Named)
+    with pytest.raises(TypeError, match=re.escape("project(Named): Named.key is str, which cannot hold None")):
+        users.group(User.address.city).project(Named)
+    with pytest.raises(
+        TypeError, match=re.escape("into(Named): Named.key is str, which cannot hold None, and group(None)")
+    ):
+        users.group(None, users=bsonic.count()).into(Named)
+    # A field that holds None takes them, and so does a key that is never None.
+    users.group(User.address.city, users=bsonic.count()).into(CityStats)
+    users.group(User.name, users=bsonic.count()).into(Named)
+    users.group(User.name).unwind(F("tags")).into(Named)
+    # The check follows the documents through later stages.
+    with pytest.raises(TypeError, match=re.escape("Named.key is str, which cannot hold None")):
+        users.group(User.address.city).lookup(Order, local=F("_id"), foreign=Order.customer_id, into="o").into(Named)
+    # A projected path: None where it holds None, missing (the default applies) where a field it goes through is.
+    message = (
+        "project(Card, name=...): Card.name is required, and User.address.city is missing where User.address is "
+        "None or missing: declare it as str | None, or give it a default"
+    )
+    with pytest.raises(TypeError, match=re.escape(message)):
+        users.project(Card, name=User.address.city)
+    with pytest.raises(TypeError, match=re.escape("Card.kind is str, which cannot hold None, and User.age is None")):
+        users.project(Card, name=User.name, kind=User.age)
+    users.project(Card, name=User.name, kind=User.address.city)  # kind has a default
+
+
+class Tagged(bsonic.Document):
+    tags: Attr[list[str]] = field(default_factory=list)
+    city: Attr[str] = field(default="")
+
+
+class Listed(bsonic.Model, collection="listed"):
+    tags: Attr[list[str] | None] = field(default=None)
+    maybe: Attr[list[str | None]] = field(default_factory=list)
+    labels: Attr[dict[str, int]] = field(default_factory=dict)
+    scores: Attr[dict[str, int | None]] = field(default_factory=dict)
+    place: Attr[Tagged | None] = field(default=None)
+
+
+class Counted(bsonic.Document):
+    key: Attr[int] = field(stored_name="_id")
+
+
+def test_unwound_arrays_and_dict_keys_can_make_a_value_none(client: bsonic.Client) -> None:
+    listed = client.model(Listed).aggregate()
+    # unwind() drops the documents whose array is None, missing or empty: the element is never None...
+    listed.unwind(Listed.tags).group(Listed.tags).into(Named)
+    listed.unwind(Listed.tags).project(Named, key=Listed.tags)
+    # ...unless it keeps them, or the elements can be None.
+    with pytest.raises(TypeError, match=re.escape("where Listed.tags is empty, None or missing (unwind() with")):
+        listed.unwind(Listed.tags, preserve_empty=True).group(Listed.tags).into(Named)
+    with pytest.raises(
+        TypeError, match=re.escape("Named.key is str, which cannot hold None, and Listed.tags is None where")
+    ):
+        listed.unwind(Listed.tags, preserve_empty=True).project(Named, key=Listed.tags)
+    listed.unwind(Listed.tags, preserve_empty=True).unwind(Listed.tags).group(Listed.tags).into(Named)
+    # It keeps a None array as None: into a field with a default too.
+    with pytest.raises(TypeError, match=re.escape("Card.kind is str, which cannot hold None, and Listed.tags is None")):
+        listed.unwind(Listed.tags, preserve_empty=True).project(Card, name=F("name"), kind=Listed.tags)
+    with pytest.raises(TypeError, match=re.escape("where an element of Listed.maybe is None")):
+        listed.unwind(Listed.maybe).group(Listed.maybe).into(Named)
+    with pytest.raises(
+        TypeError, match=re.escape("Named.key is str, which cannot hold None, and Listed.maybe is None")
+    ):
+        listed.unwind(Listed.maybe).project(Named, key=Listed.maybe)
+    # A dict without the key: None in a group, missing in a projection.
+    with pytest.raises(TypeError, match=re.escape("the _id of group() is None for the documents where Listed.labels")):
+        listed.group(Listed.labels["de"]).into(Counted)
+    with pytest.raises(TypeError, match=re.escape("is missing where Listed.labels has no key 'de'")):
+        listed.project(Counted, key=Listed.labels["de"])
+    # A value of the dict that can be None is None, even into a field with a default.
+    with pytest.raises(TypeError, match=re.escape("Card.kind is str, which cannot hold None, and Listed.scores['de']")):
+        listed.project(Card, name=F("name"), kind=Listed.scores["de"])
+    # unwind() of an array inside an optional field drops the documents without that field.
+    listed.unwind(Listed.place.tags).group(Listed.place.tags).into(Named)
+    listed.unwind(Listed.place.tags).group(Listed.place.city).into(Named)
+    with pytest.raises(TypeError, match=re.escape("where Listed.place is None or missing")):
+        listed.unwind(Listed.place.tags, preserve_empty=True).group(Listed.place.city).into(Named)
 
 
 def test_unwind_takes_an_array(client: bsonic.Client) -> None:

@@ -63,7 +63,9 @@ supports MongoDB 7.0 and later (standalone servers, replica sets and sharded clu
 - **Change streams** of collections, databases and clients, which resume after failovers and lose
   no change when a read is cancelled, and of models (`client.model(Order).watch()`) with typed changes and pre- and post-images.
 - **Aggregations of models**: a pipeline builder with typed paths and accumulators, `$lookup` of
-  models, paths checked through each stage, and results as dicts or result models decoded in Rust.
+  models, paths checked through each stage, and results as dicts or result models decoded in Rust,
+  checked when the pipeline is built against what its stages give (a group's `_id` that can be
+  `None` needs a field that holds `None`).
 - **Read preference, read concern and write concern** on a database, a collection or a call,
   checked before anything is sent.
 - **Unknown outcomes**: a write sent without an answer raises `WriteOutcomeUnknownError`, not a

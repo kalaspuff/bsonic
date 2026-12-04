@@ -704,6 +704,39 @@ async def test_decode_errors_raise_skip_or_call_a_function(models: bsonic.Client
     assert titles == ["good", "replaced"]
 
 
+async def test_first_and_one_follow_the_decode_error_policy(models: bsonic.Client) -> None:
+    notes = models.model(Note)
+    await notes.collection.insert_one({"_id": ObjectId(), "title": 1})  # the first in id order: does not fit
+    good = await notes.create(Note(title="good"))
+    ordered = notes.find().sort(Note.id)
+    with pytest.raises(bsonic.DocumentDecodeError):
+        await ordered.first()
+    with pytest.raises(bsonic.DocumentDecodeError):
+        await ordered.one()
+    skipped: list[bsonic.Event] = []
+    models.on("document.skipped", skipped.append)
+    # As all() would: the first document that fits, and the only one.
+    first = await ordered.on_decode_error("skip").first()
+    assert first is not None
+    assert first.id == good.id
+    assert (await ordered.on_decode_error("skip").one()).id == good.id
+    assert len(skipped) == 2
+    replaced = await ordered.on_decode_error(lambda error: Note(id=error.id, title="replaced")).first()
+    assert replaced is not None
+    assert replaced.title == "replaced"
+    with pytest.raises(ValueError, match=r"one\(\) expects a single Note document, and several match the query"):
+        await ordered.on_decode_error(lambda error: Note(id=error.id, title="replaced")).one()
+    assert await notes.find(bsonic.raw_filter({"title": 1})).on_decode_error("skip").first() is None
+    with pytest.raises(bsonic.DocumentNotFoundError):
+        await notes.find(Note.id != good.id).on_decode_error("skip").one()
+    # When the documents fit, the policy costs nothing: one() reads two documents.
+    await notes.create(Note(title="other"))
+    fitting = notes.find(bsonic.raw_filter({"title": {"$type": "string"}})).on_decode_error("skip")
+    with bsonic.collect() as usage, pytest.raises(ValueError, match="several match"):
+        await fitting.one()
+    assert usage.documents_read == 2
+
+
 class Lenient(bsonic.Model, collection="notes", on_decode_error="skip"):
     title: Attr[str]
 
@@ -713,6 +746,10 @@ async def test_models_declare_what_queries_do_with_documents_that_do_not_fit(mod
     assert [item.title for item in await Lenient.find(models).all()] == ["a"]
     with pytest.raises(bsonic.DocumentDecodeError):
         await Lenient.find(models).on_decode_error("raise").all()
+    first = await Lenient.find(models).sort(Lenient.title).first()  # numbers sort before strings: 1 first
+    assert first is not None
+    assert first.title == "a"
+    assert (await Lenient.find(models).one()).title == "a"
 
 
 # ---- polymorphic models --------------------------------------------------------------------------

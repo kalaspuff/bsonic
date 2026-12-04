@@ -97,7 +97,7 @@ class ModelOptions:
         entity: The name stored in the type attribute for this class's documents.
         type_attribute: The stored name of the entity (``"_type"`` by default).
         undeclared: ``"keep"`` or ``"forbid"`` keys that no field declares.
-        on_decode_error: What reads of several documents do with one that does not fit
+        on_decode_error: What the reads of queries do with a document that does not fit
             (``None``: ``"raise"``).
         validate_reads: Documents are validated as they are read, as constructing them would.
         change_stream_images: The collection keeps pre- and post-images for change streams
@@ -1586,10 +1586,11 @@ class Model(Document, _Persistence, abstract=True):
             collection is.
         undeclared: ``"keep"`` (the default) keeps the keys that no field declares and writes them
             back; ``"forbid"`` makes reading a document with one raise ``DocumentDecodeError``.
-        on_decode_error: What reads of several documents (queries) do with one that does not fit:
-            ``"raise"`` (the default) :class:`~bsonic.DocumentDecodeError`, ``"skip"`` it (with a
-            ``document.skipped`` event), or call a function with the error, which returns an
-            instance in its place or ``None``. ``get()`` and ``refresh()`` always raise.
+        on_decode_error: What the reads of queries (``first()`` and ``one()`` too) do with a
+            document that does not fit: ``"raise"`` (the default)
+            :class:`~bsonic.DocumentDecodeError`, ``"skip"`` it (with a ``document.skipped``
+            event), or call a function with the error, which returns an instance in its place or
+            ``None``. ``get()`` and ``refresh()`` always raise.
         validate_reads: ``True`` validates each document read as constructing it would (field
             constraints and validators, model validators, embedded documents too); one that
             fails is a :class:`~bsonic.DocumentDecodeError`. For collections that other writers
