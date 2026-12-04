@@ -101,10 +101,12 @@ class Client:
             await users.insert_one({"email": "ada@example.com", "name": "Ada"})
             ada = await users.find_one({"email": "ada@example.com"})
 
-    The connection string (``mongodb://`` or ``mongodb+srv://``) can say everything MongoDB's
-    connection string format defines: hosts, TLS, credentials, the replica set, read and write
-    concerns, ... The keyword arguments override it when given; ``None`` keeps what it says, else
-    the default.
+    The connection string (``mongodb://`` or ``mongodb+srv://``) can say what MongoDB's connection
+    string format defines: hosts, TLS, credentials, the replica set, read and write concerns, ...,
+    but for the options of features bsonic is built without (``authMechanism=MONGODB-AWS`` and
+    ``GSSAPI``, ``MONGODB-OIDC`` in Azure and GCP environments, SOCKS5 proxies,
+    ``tlsCertificateKeyFilePassword``, ``zstd`` compression), which raise ``ConfigurationError``.
+    The keyword arguments override it when given; ``None`` keeps what it says, else the default.
 
     Args:
         uri: The connection string.

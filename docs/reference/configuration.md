@@ -9,9 +9,10 @@ other types raise `TypeError`, values out of range `ValueError`, and settings th
 
 ## `Client(...)`
 
-The connection string can say everything MongoDB's
+The connection string can say what MongoDB's
 [connection string format](https://www.mongodb.com/docs/manual/reference/connection-string/)
-defines; a keyword argument given overrides it, `None` keeps what it says (else the default).
+defines, but for the options of features bsonic is built without (listed below the table); a
+keyword argument given overrides it, `None` keeps what it says (else the default).
 
 | Parameter | Default | Description |
 | --- | --- | --- |
@@ -41,6 +42,17 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `collection_prefix` | `""` | Put before the collection name of every model and of `client.collection(name)` (`"dev_"`), to keep environments that share a deployment apart |
 | `collection_names` | `None` | Collection names in place of the ones models declare (`{"users": "users_v2"}`); they take no prefix |
 | `store` | `None` | A `bsonic.testing.MemoryStore`: the client uses that in-memory MongoDB instead of a server, and ignores the connection's settings (see [Testing](../guides/testing.md)) |
+
+The connection string takes the options of MongoDB's connection string specification, as the
+official Rust driver reads them, except those of features bsonic is built without, which raise
+`ConfigurationError` on first use: `authMechanism=MONGODB-AWS` and `authMechanism=GSSAPI`
+(Kerberos), `authMechanism=MONGODB-OIDC` in Azure and GCP environments
+(`authMechanismProperties=ENVIRONMENT:azure` or `gcp`; `ENVIRONMENT:k8s` works), SOCKS5 proxies
+(`proxyHost`, `proxyPort`, `proxyUsername`, `proxyPassword`), encrypted client keys
+(`tlsCertificateKeyFilePassword`) and `zstd` compression. TLS is on with
+`tls=true`, and with `mongodb+srv://` unless the string says `tls=false`; `tlsInsecure=true` and
+`tlsAllowInvalidCertificates=true` turn the check of the server's certificate off, which only a
+test deployment should do.
 
 ## `bsonic.testing.MemoryStore(...)`
 
