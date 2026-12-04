@@ -130,7 +130,9 @@ uv add 'bsonic[otel]'       # OpenTelemetry
 
 Wheels for CPython 3.12 to 3.15, and the free-threaded 3.14t and 3.15t (beta), on Linux (x86_64
 and aarch64, glibc and musl), macOS and Windows. bsonic supports MongoDB 7.0 and later, and is tested
-on 7.0, 8.0 and 9.0: standalone servers, replica sets and sharded clusters.
+on 7.0, 8.0 and 9.0: standalone servers, replica sets and sharded clusters. What 0.1.0 does not
+do yet is listed in the
+[documentation](https://github.com/kalaspuff/bsonic/blob/main/docs/index.md#what-010-does-not-do).
 
 ## Documentation
 
@@ -165,7 +167,11 @@ integration tests run on both, and on every topology of a real deployment.
 
 A Rust core speaks MongoDB through the [official Rust driver](https://www.mongodb.com/docs/drivers/rust/)
 (connection strings, SRV, TLS, authentication, server selection, pooling, sessions, retryable
-reads and writes), and converts BSON. Python owns what you touch: models, validation,
+reads and writes), and converts BSON. It authenticates with SCRAM-SHA-256 and SCRAM-SHA-1,
+MONGODB-X509, PLAIN (LDAP) and MONGODB-OIDC on Kubernetes; it is built without AWS, Kerberos
+(GSSAPI) and Azure or GCP OIDC authentication, SOCKS5 proxies, encrypted client keys and zstd
+compression, and a connection string that asks for one raises `ConfigurationError`, saying what
+to use instead. Python owns what you touch: models, validation,
 repositories, hooks and telemetry. A few choices worth knowing:
 
 - **Instances are built in Rust.** A cursor's batch arrives as raw BSON, and a plan made once per

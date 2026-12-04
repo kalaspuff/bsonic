@@ -105,6 +105,42 @@ def test_invalid_settings_are_refused_at_once(arguments: dict[str, Any], error: 
         bsonic.Client(uri, **arguments)
 
 
+@pytest.mark.parametrize(
+    ("query", "message"),
+    [
+        ("authMechanism=MONGODB-AWS", "authMechanism=MONGODB-AWS is not supported"),
+        ("authMechanism=GSSAPI", "authMechanism=GSSAPI .Kerberos. is not supported"),
+        ("proxyHost=proxy.example.com", "proxyHost, proxyPort, proxyUsername and proxyPassword are not supported"),
+        (
+            "tls=true&tlsCertificateKeyFile=/client.pem&tlsCertificateKeyFilePassword=s3cret",
+            "tlsCertificateKeyFilePassword is not supported",
+        ),
+        ("compressors=zstd", "bsonic supports the compressors snappy and zlib"),
+    ],
+)
+async def test_options_bsonic_is_built_without_are_refused_with_what_to_do(query: str, message: str) -> None:
+    # The driver's messages name the Cargo features bsonic is built without, which an application cannot act on.
+    with pytest.raises(bsonic.ConfigurationError, match=message) as caught:
+        async with bsonic.Client(f"mongodb://user:s3cret@127.0.0.1:1/?{query}") as client:
+            await client.ping()
+    assert "feature" not in str(caught.value)
+    assert "s3cret" not in str(caught.value)
+
+
+@pytest.mark.parametrize("environment", ["azure", "gcp"])
+async def test_oidc_in_environments_bsonic_is_built_without_is_refused_with_what_to_do(environment: str) -> None:
+    # The driver would fail each handshake with an authentication error that names a Cargo feature.
+    uri = (
+        "mongodb://127.0.0.1:1/?authMechanism=MONGODB-OIDC&serverSelectionTimeoutMS=200"
+        f"&authMechanismProperties=ENVIRONMENT:{environment},TOKEN_RESOURCE:api"
+    )
+    message = f"MONGODB-OIDC with ENVIRONMENT:{environment} is not supported"
+    with pytest.raises(bsonic.ConfigurationError, match=message) as caught:
+        async with bsonic.Client(uri) as client:
+            await client.ping()
+    assert "feature" not in str(caught.value)
+
+
 async def test_an_app_name_in_the_connection_string_too_long_for_the_server_is_refused() -> None:
     # The server would refuse every handshake: the client would wait for server selection, then
     # say that no server was found.

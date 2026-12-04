@@ -37,24 +37,33 @@ bsonic is a typed, async MongoDB ORM for Python with a Rust core. Start with
 bsonic is alpha: the API may change in 0.x minor versions, and the
 [changelog](../CHANGELOG.md) says what changed. Known limits of this release:
 
-- Batches don't settle an instance's earlier write whose outcome was unknown, and a cancelled
-  batch leaves no trace on its instances ([issue #38](https://github.com/kalaspuff/bsonic/issues/38);
+- Batches don't settle an instance's earlier write whose outcome was unknown (they refuse an
+  `update()` that could then apply twice, until `refresh()`), and a cancelled batch, or a
+  cancelled `insert_many()` that the driver split into several commands, is dropped where it is
+  and leaves no trace on its instances ([issue #38](https://github.com/kalaspuff/bsonic/issues/38);
   [Batches](guides/repositories.md#batches)).
 - A write whose task is cancelled just after its native call finished reports no
   `operation.cancelled` event
   ([issue #52](https://github.com/kalaspuff/bsonic/issues/52);
   [Errors and retries](guides/errors-and-retries.md)).
-- The driver is built without MONGODB-AWS and GSSAPI (Kerberos) authentication, SOCKS5 proxies,
-  password-protected client keys and zstd compression: connection strings that ask for them fail
-  at first use with `ConfigurationError`.
+- Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
+  Kubernetes (`ENVIRONMENT:k8s`). The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and
+  Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client keys and zstd
+  compression: a connection string that asks for one fails at first use with
+  `ConfigurationError`, which says what to use instead
+  ([configuration](reference/configuration.md)).
 - No client-side field level encryption, queryable encryption or GridFS.
 - The in-memory MongoDB refuses by name what it does not implement: change streams, collations
   other than the simple one and `let` variables
   ([issue #44](https://github.com/kalaspuff/bsonic/issues/44) tracks them in pipelines),
   pipeline-style updates, text, geospatial and wildcard indexes, and many aggregation stages and
-  expression operators ([Testing](guides/testing.md) lists them).
+  expression operators ([Testing](guides/testing.md) lists them). It also accepts a few things
+  a server refuses: `system.*` collection names and names that start with `.`, the read concerns
+  `linearizable` and `snapshot` on a standalone topology, and results nested deeper than a server
+  can return ([issue #66](https://github.com/kalaspuff/bsonic/issues/66)).
 - Free-threaded Python (3.14t, 3.15t) is beta: the test suite passes without the GIL, but it has
-  seen less use.
+  seen less use, and uvloop's event loop crashed once on 3.15t as it closed
+  ([issue #65](https://github.com/kalaspuff/bsonic/issues/65)).
 
 ## Design
 

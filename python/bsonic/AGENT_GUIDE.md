@@ -632,12 +632,20 @@ async def test_signup(client: bsonic.Client) -> None:
 
 - Alpha: the API may change in minor versions (0.x); breaking changes are listed in the changelog.
 - MongoDB 7.0 and later; CPython 3.12 to 3.15. Free-threaded 3.14t and 3.15t are supported and
-  tested, as Python's free-threaded build is: treat them as beta.
-- The driver is built without MONGODB-AWS and GSSAPI (Kerberos) authentication, SOCKS5 proxies,
-  password-protected client certificate keys and zstd compression: a connection string that asks
-  for one fails at the first operation with `ConfigurationError`. TLS uses rustls, which does not
+  tested, as Python's free-threaded build is: treat them as beta. uvloop's event loop crashed
+  once on 3.15t as it closed (issue #65).
+- Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
+  Kubernetes (`ENVIRONMENT:k8s`). The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and
+  Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client certificate keys
+  and zstd compression: a connection string that asks for one fails at the first operation with
+  `ConfigurationError`, which says what to use instead. TLS uses rustls, which does not
   take `tlsAllowInvalidHostnames` or `tlsDisableOCSPEndpointCheck`.
-- Batches report an unknown outcome and do not settle it (section 8; issue #38).
+- Batches report an unknown outcome and do not settle it, and refuse an `update()` that could
+  then apply twice; a cancelled batch, or a cancelled `insert_many()` the driver split into
+  several commands, is dropped where it is (section 8; issue #38).
+- The in-memory MongoDB accepts a few things a server refuses: `system.*` collection names and
+  names that start with `.`, the read concerns `linearizable` and `snapshot` on a standalone
+  topology, and results nested deeper than a server can return (issue #66).
 - A write whose task is cancelled just after its native call finished reports no
   `operation.cancelled` event, although it may have been applied (issue #52); its instance
   remembers it, as after any cancellation (section 7). Reads lose nothing this way: a cursor or a
