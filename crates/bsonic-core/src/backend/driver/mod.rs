@@ -170,19 +170,21 @@ impl DeploymentState {
                 (kind, _) => available.push(format!("{address} ({kind:?})")),
             }
         }
-        if seen.servers.iter().any(|(_, kind, error)| *kind == ServerType::Unknown && error.is_some()) {
-            reasons.push(
-                "is each server running and reachable from here, and are the connection string's hosts and ports \
-                 right?"
-                    .to_owned(),
-            );
-        }
         if !available.is_empty() {
             reasons.push(format!(
                 "none of {} suits the operation (a write, or a read of the primary, needs a primary; a read \
                  preference with tags or max_staleness may exclude members)",
                 available.join(", ")
             ));
+        }
+        if seen.servers.iter().any(|(address, kind, _)| {
+            *kind == ServerType::Unknown && !seen.other_sets.iter().any(|(other, _)| other == address)
+        }) {
+            reasons.push(
+                "is each server running and reachable from here, and are the connection string's hosts and ports \
+                 right?"
+                    .to_owned(),
+            );
         }
         if reasons.is_empty() {
             return None;
@@ -1393,7 +1395,8 @@ mod tests {
         assert_eq!(
             secondaries.selection_failure().unwrap(),
             "b:2 has not answered yet; none of a:1 (RsSecondary) suits the operation (a write, or a read of the \
-             primary, needs a primary; a read preference with tags or max_staleness may exclude members)"
+             primary, needs a primary; a read preference with tags or max_staleness may exclude members); is each \
+             server running and reachable from here, and are the connection string's hosts and ports right?"
         );
         let other = state(Some("wrong"), vec![]);
         let address = ServerAddress::Tcp { host: "a".into(), port: Some(1) };

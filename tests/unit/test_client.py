@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -266,8 +267,11 @@ async def test_an_unreachable_server_fails_server_selection() -> None:
         assert caught.value.operation == "ping"
         assert isinstance(caught.value, bsonic.NetworkError)
         # What was tried and why it failed, without the driver's labels of a refused connection.
-        assert "127.0.0.1:1 could not be reached (network error: " in str(caught.value)
-        assert "labels" not in str(caught.value)
+        # (Windows takes longer than the 50 ms to refuse it: the server has not answered yet.)
+        message = str(caught.value)
+        assert re.search(r"127\.0\.0\.1:1 (could not be reached \(network error: |has not answered yet)", message)
+        assert "is each server running and reachable from here" in message
+        assert "labels" not in message
         metrics = client.metrics()
         assert metrics.operations["ping"].calls == 1
         assert metrics.operations["ping"].errors == 1
