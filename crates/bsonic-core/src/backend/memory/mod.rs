@@ -962,6 +962,27 @@ fn id_first(document: RawDocumentBuf) -> RawDocumentBuf {
     ordered
 }
 
+/// Inserts `document` as a new record, refused as the server refuses an `_id` that is not valid
+/// for storage (`fixDocumentForInsert`): an array, a regular expression, undefined, or a document
+/// with `$`-prefixed fields but those of DBRefs.
+fn insert(state: &mut State, namespace: &Namespace, document: &Stored, writer: Writer) -> Result<u64, Failure> {
+    if let Ok(Some(id)) = document.get("_id")
+        && matches!(
+            id,
+            RawBsonRef::Document(_) | RawBsonRef::Array(_) | RawBsonRef::RegularExpression(_) | RawBsonRef::Undefined
+        )
+    {
+        let checked = Bson::try_from(RawBson::from(id))
+            .map_err(|error| Error::new(ErrorKind::InvalidArgument, error.to_string()))
+            .and_then(|id| mql::update::check_insert_id(&id).map_err(engine_error));
+        if let Err(error) = checked {
+            state.check_writer(writer)?;
+            return Err(Failure::Refused(error));
+        }
+    }
+    state.write(namespace, None, Some(Arc::clone(document)), writer)
+}
+
 /// The `_id` of a stored document.
 fn id_of(document: &RawDocument) -> Option<RawBson> {
     document.get("_id").ok().flatten().map(RawBson::from)
@@ -1446,7 +1467,7 @@ impl Backend for MemoryBackend {
                 Ok(writer) => writer,
                 Err(error) => return Step::Done(Err(error)),
             };
-            match state.write(namespace, None, Some(Arc::clone(&document)), writer) {
+            match insert(state, namespace, &document, writer) {
                 Ok(_) => Step::Done(Ok(())),
                 Err(Failure::Refused(error)) if error.code != Some(251) => {
                     Step::Done(Err(as_write_error(named_only(error), None)))
@@ -1479,7 +1500,7 @@ impl Backend for MemoryBackend {
                 Err(error) => return Step::Done(Err(error)),
             };
             while next < documents.len() {
-                match state.write(namespace, None, Some(Arc::clone(&documents[next])), writer) {
+                match insert(state, namespace, &documents[next], writer) {
                     Ok(_) => {}
                     Err(Failure::Refused(error)) if error.code != Some(251) => {
                         write_errors.push(as_write_error(named_only(error), Some(next)));
@@ -1759,15 +1780,11 @@ impl Backend for MemoryBackend {
                                 None,
                             ))
                         }
-                        (Ok(Planned::Insert(document)), _) => {
-                            match state.write(namespace, None, Some(Arc::clone(document)), writer) {
-                                Ok(_) => Ok(WriteOutcome::Inserted),
-                                Err(Failure::Refused(error)) if error.code != Some(251) => {
-                                    Err(as_write_error(error, None))
-                                }
-                                Err(failure) => return refused(failure, Some(next)),
-                            }
-                        }
+                        (Ok(Planned::Insert(document)), _) => match insert(state, namespace, document, writer) {
+                            Ok(_) => Ok(WriteOutcome::Inserted),
+                            Err(Failure::Refused(error)) if error.code != Some(251) => Err(as_write_error(error, None)),
+                            Err(failure) => return refused(failure, Some(next)),
+                        },
                         (Ok(Planned::Update { find, update }), WriteModel::Update(request)) => {
                             let hint = request.options.hint.as_ref();
                             let (upsert, many) = (request.upsert, request.many);
