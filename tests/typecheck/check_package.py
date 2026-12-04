@@ -140,6 +140,26 @@ async def transactions(client: Client, session: Session, accounts: Collection) -
     await client.run_transaction(transfer, write_concern={"w": 1})  # type: ignore[arg-type]
 
 
+async def change_streams(client: Client, users: Collection) -> None:
+    async with users.watch([{"$match": {"operationType": "insert"}}], full_document="update_lookup") as stream:
+        assert_type(stream, bsonic.ChangeStream)
+        async for change in stream:
+            assert_type(change, dict[str, Any])
+        assert_type(await stream.try_next(), dict[str, Any] | None)
+        assert_type(stream.resume_token, dict[str, Any] | None)
+        token = stream.resume_token
+    assert_type(users.database.watch(resume_after=token), bsonic.ChangeStream)
+    assert_type(client.watch(start_at_operation_time=bsonic.Timestamp(1, 0)), bsonic.ChangeStream)
+    raw = users.watch_raw_batches(full_document_before_change="when_available", max_await_time=timedelta(seconds=1))
+    assert_type(raw, bsonic.RawBatchChangeStream)
+    async for batch in raw:
+        assert_type(batch, bsonic.RawBatch)
+    assert_type(await raw.try_next(), bsonic.RawBatch | None)
+    users.watch(full_document="updateLookup")  # type: ignore[arg-type]
+    users.watch(start_at_operation_time=5)  # type: ignore[arg-type]
+    client.watch(batch_size="10")  # type: ignore[arg-type]
+
+
 def errors(error: bsonic.DuplicateKeyError, bulk: bsonic.BulkWriteError) -> None:
     assert_type(error.code, int | None)
     assert_type(error.index_name, str | None)

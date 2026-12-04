@@ -1,0 +1,123 @@
+"""Change streams without a server: arguments, resume tokens, buffering and closing."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+import bsonic
+
+#: Nothing listens on port 1: nothing in these tests connects.
+UNREACHABLE = "mongodb://127.0.0.1:1/"
+
+
+class ScriptedStream:
+    """Stands in for the native change stream: returns the scripted batches, then ends."""
+
+    def __init__(self, *batches: tuple[list[dict[str, Any]], dict[str, Any] | None]) -> None:
+        self.batches = list(batches)
+        self.exhausted = False
+        self.closed = False
+
+    async def next_batch(self) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        if not self.batches:
+            self.exhausted = True
+            return [], None
+        batch = self.batches.pop(0)
+        self.exhausted = not self.batches
+        return batch
+
+    def close(self) -> None:
+        self.closed = True
+        self.exhausted = True
+
+
+def event(number: int) -> dict[str, Any]:
+    return {"_id": {"_data": f"event-{number}"}, "operationType": "insert", "documentKey": {"_id": number}}
+
+
+type Batch = tuple[list[dict[str, Any]], dict[str, Any] | None]
+
+
+def scripted(*batches: Batch) -> tuple[bsonic.ChangeStream, ScriptedStream]:
+    client = bsonic.Client(UNREACHABLE)
+    native = ScriptedStream(*batches)
+
+    async def open_stream() -> Any:
+        return native
+
+    return bsonic.ChangeStream(client, open_stream), native
+
+
+async def test_the_resume_token_follows_each_change_returned() -> None:
+    stream, _ = scripted(
+        ([], {"_data": "start"}),
+        ([event(1), event(2)], {"_data": "after-2"}),
+        ([], {"_data": "later"}),
+        ([event(3)], {"_data": "after-3"}),
+    )
+    assert repr(stream) == "<bsonic.ChangeStream not started>"
+    assert stream.resume_token is None
+    await stream.start()
+    assert stream.resume_token == {"_data": "start"}
+    assert (await anext(stream))["documentKey"] == {"_id": 1}
+    assert stream.resume_token == {"_data": "event-1"}  # not past event 2, which was not read yet
+    assert repr(stream) == "<bsonic.ChangeStream open, 1 buffered>"
+    await anext(stream)
+    assert stream.resume_token == {"_data": "after-2"}
+    assert await stream.try_next() is None  # a batch without changes
+    assert stream.resume_token == {"_data": "later"}
+    assert [change["documentKey"]["_id"] async for change in stream] == [3]
+    assert stream.resume_token == {"_data": "after-3"}
+    assert not stream.alive
+    assert repr(stream) == "<bsonic.ChangeStream ended>"
+
+
+async def test_closing_drops_what_is_buffered_and_closes_the_native_stream() -> None:
+    stream, native = scripted(([event(1), event(2)], {"_data": "after-2"}), ([], None))
+    async with stream:
+        assert await anext(stream)
+    assert native.closed
+    assert not stream.alive
+    assert await stream.try_next() is None
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+    assert repr(stream) == "<bsonic.ChangeStream closed>"
+
+
+async def test_a_stream_closed_before_it_started_never_opens() -> None:
+    opened: list[bool] = []
+    client = bsonic.Client(UNREACHABLE)
+
+    async def open_stream() -> Any:
+        opened.append(True)
+        return ScriptedStream()
+
+    stream = bsonic.ChangeStream(client, open_stream)
+    await stream.close()
+    assert [change async for change in stream] == []
+    assert opened == []
+
+
+def test_arguments_are_checked_before_anything_is_sent() -> None:
+    items = bsonic.Client(UNREACHABLE)["app"]["items"]
+    with pytest.raises(ValueError, match="at most one of resume_after, start_after"):
+        items.watch(resume_after={"_data": "00"}, start_after={"_data": "00"})
+    with pytest.raises(ValueError, match="at most one of"):
+        items.watch(resume_after={"_data": "00"}, start_at_operation_time=bsonic.Timestamp(1, 1))
+    with pytest.raises(ValueError, match="full_document must be one of"):
+        items.watch(full_document="updateLookup")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="full_document_before_change must be one of"):
+        items.database.watch(full_document_before_change="yes")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"start_at_operation_time must be a bsonic\.Timestamp"):
+        items.database.client.watch(start_at_operation_time=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="resume_after must be a resume token"):
+        items.watch_raw_batches(resume_after="token")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="pipeline must be a list of stages"):
+        items.watch({"$match": {}})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_await_time"):
+        items.watch(max_await_time=-1)
+    with pytest.raises(ValueError, match="batch_size"):
+        items.watch(batch_size=0)
+    assert repr(items.watch_raw_batches()) == "<bsonic.RawBatchChangeStream not started>"

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 # Public submodules: `from x import m as m` makes type checkers see `bsonic.errors` and the
 # others after `import bsonic`; `from bsonic.errors import ...` alone does not.
+from bsonic import change_stream as change_stream
 from bsonic import client as client
 from bsonic import collection as collection
 from bsonic import cursor as cursor
@@ -32,6 +33,13 @@ from bsonic import results as results
 from bsonic import session as session
 from bsonic import types as types
 from bsonic._core import __version__ as __version__
+from bsonic.change_stream import (
+    ChangeStream,
+    FullDocument,
+    FullDocumentBeforeChange,
+    RawBatchChangeStream,
+    ResumeToken,
+)
 from bsonic.client import Client, Compressor, ReadConcern, ReadPreference, WriteConcern
 from bsonic.collection import Collection, Document, Filter, Index, IndexKeys, Projection, Sort
 from bsonic.cursor import Cursor, RawBatch, RawBatchCursor
@@ -75,6 +83,7 @@ __all__ = [
     "Binary",
     "BsonicError",
     "BulkWriteError",
+    "ChangeStream",
     "Client",
     "Code",
     "Collection",
@@ -90,6 +99,8 @@ __all__ = [
     "EventHook",
     "EventKind",
     "Filter",
+    "FullDocument",
+    "FullDocumentBeforeChange",
     "Index",
     "IndexKeys",
     "InsertManyResult",
@@ -107,10 +118,12 @@ __all__ = [
     "OperationTimeoutError",
     "Projection",
     "RawBatch",
+    "RawBatchChangeStream",
     "RawBatchCursor",
     "ReadConcern",
     "ReadPreference",
     "Regex",
+    "ResumeToken",
     "ServerError",
     "ServerSelectionError",
     "ServerVersion",
