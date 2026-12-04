@@ -172,11 +172,11 @@ Collections take the session as `session=`:
 
 ```python
 async def transfer(session: bsonic.Session) -> int:
-    source = await accounts.find_one({"_id": source_id}, session=session)
+    source = await accounts.find_one({"_id": {"$eq": source_id}}, session=session)
     if source is None or source["balance"] < amount:
         raise InsufficientFunds(source_id)  # aborts the transaction, and is raised
-    await accounts.update_one({"_id": source_id}, {"$inc": {"balance": -amount}}, session=session)
-    await accounts.update_one({"_id": target_id}, {"$inc": {"balance": amount}}, session=session)
+    await accounts.update_one({"_id": {"$eq": source_id}}, {"$inc": {"balance": -amount}}, session=session)
+    await accounts.update_one({"_id": {"$eq": target_id}}, {"$inc": {"balance": amount}}, session=session)
     return source["balance"] - amount
 
 
@@ -253,7 +253,7 @@ async with client.start_session() as session:
     await session.start_transaction()
     try:
         await orders.insert_one(order, session=session)
-        await stock.update_one({"_id": item}, {"$inc": {"count": -1}}, session=session)
+        await stock.update_one({"_id": {"$eq": item}}, {"$inc": {"count": -1}}, session=session)
     except BaseException:
         await session.abort_transaction()
         raise
@@ -301,7 +301,8 @@ async with client.start_session(snapshot=True) as session:
 
 A session runs one operation at a time. Await each operation, and each batch of a cursor opened
 in the session, before the next one; an operation given a session that another one is using
-raises `ValidationError` at once rather than waiting. Tasks that run at the same time
+raises `ValidationError` at once rather than waiting. (A cursor read that was cancelled, by a
+timeout around it, leaves its batch on its way: the session's next operation waits for it.) Tasks that run at the same time
 (`asyncio.gather`, a `TaskGroup`) each need a session of their own:
 
 ```python

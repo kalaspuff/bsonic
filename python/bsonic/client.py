@@ -1096,8 +1096,8 @@ class Client:
         retries) in a session of its own::
 
             async def transfer(session: bsonic.Session) -> None:
-                await accounts.update_one({"_id": source}, {"$inc": {"balance": -amount}}, session=session)
-                await accounts.update_one({"_id": target}, {"$inc": {"balance": amount}}, session=session)
+                await accounts.update_one({"_id": {"$eq": source}}, {"$inc": {"balance": -amount}}, session=session)
+                await accounts.update_one({"_id": {"$eq": target}}, {"$inc": {"balance": amount}}, session=session)
 
 
             await client.run_transaction(transfer, timeout=30)

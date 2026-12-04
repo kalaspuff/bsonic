@@ -60,7 +60,7 @@ Annotate each field `Attr[T]`, and give it options with `field()`:
 | `validators=` | Callables `value -> value` that check, and may normalize, a value; they raise `ValueError`. |
 | `unique=`, `index=` | Indexes on the field (see [Indexes](#indexes)). |
 | `immutable=` | The value cannot change once stored. |
-| `secret=`, `repr=` | Keep the value out of `repr()`. |
+| `secret=`, `repr=` | Keep the value out of `repr()`. A secret value is also kept out of the reprs of conditions, updates, queries and change descriptions (they show `<secret>`), of page cursors and of paths that API clients choose. |
 | `codec=` | How a type bsonic does not store itself is stored (see [Codecs](#codecs)). |
 | `discriminator=` | Which field tells the documents of a union apart (see [Unions](#unions)). |
 | `description=` | Documentation. |

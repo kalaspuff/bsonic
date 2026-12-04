@@ -229,7 +229,7 @@ made keep pre- and post-images for change streams, as models declared with
 | `batch_size` | `None` (the server's) | Documents per batch |
 | `max_time` | `None` | The server's time limit for the pipeline |
 | `allow_disk_use` | `None` | Let large stages use temporary files on the server |
-| `let` | `None` | Variables for the pipeline (`$$name` in expressions) |
+| `let` | `None` | Variables for the pipeline (`$$name` in expressions); their values are expressions too, so a value from user input goes in `{"$literal": value}` |
 | `hint` | `None` | The index to use: its name or its keys |
 | `collation` | `None` | Language-aware string comparison |
 | `comment` | `None` | Shown with the operation in the server's logs and profiler |

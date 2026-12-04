@@ -404,8 +404,9 @@ These are relied upon across layers; tests cover each of them.
    failed too) raises `WriteOutcomeUnknownError`, and bsonic never sends it again by itself
    ([ADR 0021](adr/0021-unknown-write-outcomes.md)).
 6. **Errors are actionable and keep the server's code.** Errors carry `.code`, `.code_name`,
-   `.labels` and `.retryable`; messages name the operation and the index of a duplicate key,
-   never document values (`.key_value` carries the key).
+   `.labels` and `.retryable`; messages name the operation and the index of a duplicate key, and
+   bsonic's own text never quotes document values (`.key_value` carries the key). The server's
+   message, kept in the errors it returned, may quote them; events and telemetry never carry it.
 7. **Documents read back as stored.** Every BSON type maps to one Python type and back
    ([ADR 0005](adr/0005-bson-type-mapping.md)); key order is kept; datetimes are aware and in
    UTC. A model instance holds what its annotations declare: values are checked when they are
@@ -446,7 +447,11 @@ These are relied upon across layers; tests cover each of them.
 * Cancelling an awaitable aborts its Tokio task, except a write that may have been sent: that one
   finishes on a task of its own, within the client's `timeout`, and reports its outcome as an
   `operation.cancelled` event ([ADR 0021](adr/0021-unknown-write-outcomes.md)). A cursor read by
-  several tasks fetches one batch at a time and hands each document to one task.
+  several tasks fetches one batch at a time and hands each document to one task. Cursors and
+  change streams fetch each batch in a task of their own, which a read waits for with
+  `asyncio.wait()`: a cancelled read leaves it to the next read (the server has moved past the
+  batch, which aborting it would lose), and the next operation in the cursor's session waits
+  for it.
 
 ## Extension points
 

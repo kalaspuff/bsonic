@@ -11,7 +11,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, F, ObjectId, field
-from tests.integration.conftest import FailPoints
+from tests.integration.conftest import FailPoints, cancel_once_answered
 
 
 class Address(bsonic.Document):
@@ -624,14 +624,21 @@ async def test_iteration_reads_batches_ahead_and_closes(models: bsonic.Client) -
             if user.email == "005@example.com":
                 break
     assert cursor._closed
-    waiting = users.find().batch_size(2).cursor()
-    task = asyncio.create_task(waiting.__anext__())
-    await asyncio.sleep(0)  # the read waits for its first batch
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert waiting._closed
-    assert [user async for user in waiting] == []
+    # A cancelled read leaves the cursor open, and loses nothing: the next read goes on.
+    everyone = [user.id for user in made]
+    for prefetch in (0, 1):
+        waiting = users.find().sort(User.email).batch_size(2).prefetch(prefetch).cursor()
+        task = asyncio.create_task(waiting.__anext__())
+        await asyncio.sleep(0)  # the read waits for its first batch
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not waiting._closed
+        assert [user.id async for user in waiting] == everyone
+        reading = users.find().sort(User.email).batch_size(4).prefetch(prefetch).cursor()
+        first = [await anext(reading) for _ in range(4)]
+        await cancel_once_answered(anext(reading))
+        assert [user.id for user in first] + [user.id async for user in reading] == everyone
 
 
 @pytest.mark.parametrize("direction", [1, -1])

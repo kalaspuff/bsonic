@@ -437,6 +437,151 @@ def test_repr_shows_the_filter() -> None:
     assert repr(User.age.set(3)) == "UpdateAction({'$set': {'age': 3}})"
 
 
+class Login(bsonic.Document):
+    name: Attr[str] = field(default="")
+    password: Attr[str] = field(default="", secret=True)
+
+
+class Holder(bsonic.Document):
+    login: Attr[Login | None] = field(default=None)
+
+
+class Voucher(bsonic.Document):
+    kind: Attr[Literal["voucher"]] = field(default="voucher")
+    code: Attr[str] = field(default="", secret=True)
+
+
+class Ticket(bsonic.Document):
+    kind: Attr[Literal["ticket"]] = field(default="ticket")
+    number: Attr[str] = field(default="")
+
+
+class Seal(bsonic.Document):
+    kind: Attr[Literal["seal"]] = field(default="seal")
+    number: Attr[str] = field(default="", secret=True)
+
+
+class Account(bsonic.Model, collection="accounts"):
+    name: Attr[str] = field(default="")
+    token: Attr[str] = field(default="", secret=True)
+    flagged: Attr[bool] = field(default=False, secret=True)
+    tokens: Attr[list[str]] = field(default_factory=list, secret=True)
+    login: Attr[Login | None] = field(default=None)
+    logins: Attr[list[Login]] = field(default_factory=list)
+    holder: Attr[Holder | None] = field(default=None)
+    holders: Attr[list[Holder]] = field(default_factory=list)
+    payment: Attr[Card | Voucher | None] = field(default=None, discriminator="kind")
+    pass_: Attr[Ticket | Seal | None] = field(default=None, discriminator="kind", stored_name="pass")
+
+
+SENTINEL = "S3NTINEL"
+
+
+def test_reprs_hide_the_values_of_secret_fields() -> None:
+    login = Login(name="ada", password=SENTINEL)
+    conditions = [
+        Account.token == SENTINEL,
+        Account.token.is_in([SENTINEL, "other"]),
+        Account.token.starts_with(SENTINEL),
+        Account.tokens.contains(SENTINEL),
+        Account.tokens.elem_match(lambda token: token == SENTINEL),
+        Account.login.password == SENTINEL,
+        Account.login == login,
+        Account.holder == Holder(login=login),
+        Account.logins.elem_match(Login.password == SENTINEL),
+        Account.logins.elem_match(lambda each: each.password == SENTINEL),
+        Account.logins.elem_match(lambda each: each.password.starts_with(SENTINEL) & (each.name == "ada")),
+        Account.logins.elem_match(lambda each: each == login),
+        Account.holders.elem_match(lambda each: each.login.password == SENTINEL),
+        Account.logins.contains(login),
+        Account.payment == Voucher(code=SENTINEL),
+        Account.payment.code == SENTINEL,
+        (Account.name == "ada") & ~(Account.token == SENTINEL),
+    ]
+    for condition in conditions:
+        shown = repr(condition)
+        assert SENTINEL not in shown, shown
+        assert "<secret>" in shown
+        assert SENTINEL in repr(condition.to_filter())  # what is sent keeps the value
+    assert repr(Account.token == SENTINEL) == "Condition({'token': {'$eq': <secret>}})"
+    assert repr(Account.flagged == True) == "Condition({'flagged': {'$eq': <secret>}})"  # noqa: E712
+    assert repr(Account.flagged.is_in([True])) == "Condition({'flagged': {'$in': <secret>}})"
+    assert repr((Account.name == "ada") & (Account.token.exists())) == (
+        "Condition({'$and': [{'name': {'$eq': 'ada'}}, {'token': {'$exists': True}}]})"
+    )
+    actions = [
+        Account.token.set(SENTINEL),
+        Account.tokens.push(SENTINEL),
+        Account.tokens.pull(SENTINEL),
+        Account.login.set(login),
+        Account.login.password.set(SENTINEL),
+        Account.logins.push(login),
+        Account.logins.pull(Login.password == SENTINEL),
+        Account.logins.pull(lambda each: each.password == SENTINEL),
+    ]
+    for action in actions:
+        shown = repr(action)
+        assert SENTINEL not in shown, shown
+        assert "<secret>" in shown
+    assert SENTINEL not in repr(Account.logins.where(Login.password == SENTINEL).name.set("x"))
+    assert SENTINEL not in repr(Account.logins.where(lambda each: each.password == SENTINEL).name.set("x"))
+    # The other fields of the element show.
+    assert repr(Account.logins.elem_match(lambda each: each.name == "ada")) == (
+        "Condition({'logins': {'$elemMatch': {'name': {'$eq': 'ada'}}}})"
+    )
+    assert repr(Account.token.set(SENTINEL)) == "UpdateAction({'$set': {'token': <secret>}})"
+    assert repr(Account.name.set("ada")) == "UpdateAction({'$set': {'name': 'ada'}})"
+
+
+def test_a_field_that_one_document_of_a_union_keeps_secret_is_secret_on_the_path() -> None:
+    # Ticket.number is not secret, Seal.number is: the path stands for both.
+    for shown in (
+        repr(Account.pass_.number == SENTINEL),
+        repr(Account.pass_.number.is_in([SENTINEL])),
+        repr(Account.pass_.number.set(SENTINEL)),
+    ):
+        assert SENTINEL not in shown, shown
+        assert "<secret>" in shown
+    with pytest.raises(ValueError, match="is a secret field"):
+        bsonic.path(Account, "pass.number", allow=(Account.pass_.number,))
+
+
+class Box(bsonic.Document):
+    nested: Attr[dict[str, dict[str, Login]]] = field(default_factory=dict)
+
+
+class Vault(bsonic.Model, collection="vaults"):
+    maps: Attr[list[dict[str, Login]]] = field(default_factory=list)
+    boxes: Attr[list[Box]] = field(default_factory=list)
+    grids: Attr[list[list[Login]]] = field(default_factory=list)
+
+
+def test_secret_values_stay_hidden_in_dicts_and_arrays_of_the_element() -> None:
+    shown = [
+        repr(Vault.maps.elem_match(lambda each: each["a"].password == SENTINEL)),
+        repr(Vault.boxes.elem_match(lambda each: each.nested["a"]["b"].password == SENTINEL)),
+        repr(Vault.grids.elem_match(lambda each: each[0].password == SENTINEL)),
+        repr(Vault.maps.pull(lambda each: each["a"].password == SENTINEL)),
+        repr(Vault.boxes.pull(lambda each: each.nested["a"]["b"].password.starts_with(SENTINEL))),
+        repr(Vault.maps.where(lambda each: each["a"].password == SENTINEL).set({})),
+        repr(Vault.boxes.where(lambda each: each.nested["a"]["b"].password == SENTINEL).nested.set({})),
+    ]
+    for text in shown:
+        assert SENTINEL not in text, text
+        assert "<secret>" in text
+    # The other fields show.
+    assert repr(Vault.maps.elem_match(lambda each: each["a"].name == "ada")) == (
+        "Condition({'maps': {'$elemMatch': {'a.name': {'$eq': 'ada'}}}})"
+    )
+
+
+def test_paths_through_documents_that_hold_secrets_cannot_be_allowed() -> None:
+    for path in (Account.login, Account.holder, Account.holder.login, Account.logins, Account.payment):
+        with pytest.raises(ValueError, match="holds a secret field"):
+            bsonic.path(Account, "name", allow=(Account.name, path))
+    assert str(bsonic.path(Account, "login.name", allow=(Account.login.name,))) == "login.name"
+
+
 # ---- paths -----------------------------------------------------------------------------------
 
 

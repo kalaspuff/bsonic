@@ -225,7 +225,9 @@ def field(
             ``ValueError`` for an invalid one (``validators=(str.lower,)``).
         immutable: The value cannot change once stored: a write of a loaded instance whose value
             changed, and an update of it, raise ``ValueError``.
-        secret: Keep the value out of ``repr()``.
+        secret: Keep the value out of ``repr()``, and out of the reprs of conditions, updates,
+            queries and change descriptions (``<secret>``). Page cursors and ``bsonic.path()``
+            refuse the field, and embedded documents that hold it.
         discriminator: For a union of embedded documents: the field whose ``Literal`` value tells
             which class a stored document is (``field(discriminator="kind")``).
         description: Documentation of the field.

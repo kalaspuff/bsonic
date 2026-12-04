@@ -11,7 +11,7 @@ import bsonic
 from bsonic import Attr, field
 from bsonic._core import decode, encode
 from bsonic.batch import Answered, Part, Queued, prepare, requests, write_batch
-from bsonic.repository import _Prepared
+from bsonic.repository import _Prepared, _Unresolved
 
 URI = "mongodb://127.0.0.1:9/app"  # nothing listens: every test here fails if it sends a request
 
@@ -89,6 +89,31 @@ def test_a_batch_writer_refuses_what_it_cannot_write(client: bsonic.Client) -> N
         client.batch_writer(ordered="yes")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match=r"write_concern must be a bsonic\.WriteConcern"):
         client.batch_writer(write_concern="majority")  # type: ignore[arg-type]
+
+
+def test_a_batch_update_is_refused_while_an_unguarded_earlier_update_is_unknown(client: bsonic.Client) -> None:
+    # A write of its own reads the document to settle the earlier update; a batch does not, and
+    # without a version check the same update sent again could apply twice.
+    def unresolved(instance: Any, *, kind: str = "update", checked: bool = False) -> Any:
+        object.__setattr__(
+            instance,
+            "_bsonic_unresolved",
+            _Unresolved(kind, instance.id, None, None, checked, None, {}, None, False),
+        )
+        return instance
+
+    note = unresolved(client.model(Note)._load(encode({"_id": bsonic.ObjectId(), "title": "a"})))
+    with pytest.raises(bsonic.WriteOutcomeUnknownError, match=r"batch\.update\(\) of a Note: .* refresh\(\)"):
+        client.batch_writer().update(note, Note.title.set("b"))
+    unread = unresolved(Member(email="ada@example.com"))  # a version it did not check: never read
+    with pytest.raises(bsonic.WriteOutcomeUnknownError, match="could apply twice"):
+        client.batch_writer().update(unread, Member.loud.set(True))
+    # A version checked, or another kind of write, is safe to send.
+    batch = client.batch_writer()
+    batch.update(unresolved(loaded(client, email="a@example.com"), checked=True), Member.loud.set(True))
+    batch.update(unresolved(loaded(client, email="b@example.com"), kind="put"), Member.loud.set(True))
+    batch.save(unresolved(client.model(Note)._load(encode({"_id": bsonic.ObjectId(), "title": "a"}))))
+    assert len(batch) == 3
 
 
 async def test_repository_batches_refuse_what_they_cannot_write(client: bsonic.Client) -> None:
