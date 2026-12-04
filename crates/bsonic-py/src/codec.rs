@@ -391,17 +391,32 @@ impl<'py> Encoder<'py> {
             + i64::from(datetime.get_minute()) * 60_000_000
             + i64::from(datetime.get_second()) * 1_000_000
             + i64::from(datetime.get_microsecond());
-        Ok((local - offset).div_euclid(1000))
+        let millis = (local - offset).div_euclid(1000);
+        if !(FIRST_MILLIS..=LAST_MILLIS).contains(&millis) {
+            // A read could not return it: Python's datetime has no year 0 or 10000.
+            return Err(refuse(
+                "the datetime is outside the years 1 to 9999 in UTC, which Python's datetime holds: bsonic could \
+                 not read it back",
+            ));
+        }
+        Ok(millis)
     }
 
     pub(crate) fn decimal(&mut self, value: &Bound<'py, PyAny>) -> Encoded<u8> {
         let text = value.str().map_err(python)?;
         let text = text.to_str().map_err(python)?;
-        let decimal = Decimal128::from_str(text).map_err(|_| {
+        let inexact = || {
             refuse(format!(
-                "{text} cannot be stored exactly as a BSON decimal128 (34 significant digits, exponents -6176 to 6111)"
+                "{text} cannot be stored exactly as a BSON decimal128 (34 significant digits, exponents -6176 to \
+                 6111, and a NaN that is quiet, unsigned and without a payload)"
             ))
-        })?;
+        };
+        // decimal128 would round more than 34 digits (zeros too), clamp an exponent beyond its range,
+        // and store every NaN as the same one.
+        if !exact_decimal128(value).map_err(python)? {
+            return Err(inexact());
+        }
+        let decimal = Decimal128::from_str(text).map_err(|_| inexact())?;
         self.buffer.extend_from_slice(&decimal.bytes());
         Ok(0x13)
     }
@@ -610,7 +625,35 @@ impl<'py> Encoder<'py> {
     }
 }
 
-/// The length of a `timedelta` in microseconds.
+/// The first and last instants Python's `datetime` holds (0001-01-01 and 9999-12-31 in UTC), in
+/// milliseconds since 1970.
+const FIRST_MILLIS: i64 = -62_135_596_800_000;
+const LAST_MILLIS: i64 = 253_402_300_799_999;
+
+/// Whether a `Decimal` is one that decimal128 stores as it is: finite with at most 34 digits and an
+/// exponent from -6176 to 6111, an infinity, or the quiet NaN without sign or payload.
+fn exact_decimal128(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = value.py();
+    let parts = value.call_method0(intern!(py, "as_tuple"))?;
+    let (sign, digits, exponent): (u8, Bound<'_, PyTuple>, Bound<'_, PyAny>) = parts.extract()?;
+    if let Ok(exponent) = exponent.extract::<i64>() {
+        return Ok(digits.len() <= 34 && (-6176..=6111).contains(&exponent));
+    }
+    // "F" (an infinity), "n" (a quiet NaN) or "N" (a signaling NaN).
+    let kind: String = exponent.extract()?;
+    Ok(kind == "F" || (kind == "n" && sign == 0 && digits.is_empty()))
+}
+
+/// The length of a `timedelta` in whole milliseconds, rounded down: every `timedelta` has a number
+/// of them that fits in 64 bits (its microseconds may not).
+pub(crate) fn millis_of(delta: &Bound<'_, PyDelta>) -> i64 {
+    // Python keeps 0 <= seconds < 86,400 and 0 <= microseconds < 1,000,000.
+    i64::from(delta.get_days()) * 86_400_000
+        + i64::from(delta.get_seconds()) * 1000
+        + i64::from(delta.get_microseconds()) / 1000
+}
+
+/// The length of a `timedelta` of less than a day or so (a UTC offset) in microseconds.
 pub(crate) fn micros_of(delta: &Bound<'_, PyDelta>) -> i64 {
     i64::from(delta.get_days()) * 86_400_000_000
         + i64::from(delta.get_seconds()) * 1_000_000

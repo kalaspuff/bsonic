@@ -247,6 +247,9 @@ def _check_decimal(value: Any) -> Decimal:
             raise ValueError(
                 "cannot be stored exactly as a BSON decimal128 (34 significant digits, exponents -6176 to 6111)"
             )
+    elif value.is_nan() and (value.is_snan() or value.is_signed() or value.as_tuple().digits):
+        # decimal128 stores every NaN as the same quiet one.
+        raise ValueError("cannot be stored exactly as a BSON decimal128: use Decimal('NaN'), quiet, unsigned, plain")
     return value
 
 
@@ -273,7 +276,12 @@ def _check_datetime(value: Any) -> _dt.datetime:
                 "datetimes must be aware (have a time zone), such as datetime.now(UTC): "
                 "BSON stores UTC, and a naive datetime does not say which time it is"
             )
-        value = value.astimezone(UTC)
+        try:
+            value = value.astimezone(UTC)
+        except OverflowError:
+            raise ValueError(
+                "is outside the years 1 to 9999 in UTC, which Python's datetime holds: bsonic could not read it back"
+            ) from None
     microsecond = value.microsecond
     if microsecond % 1000:  # BSON dates hold milliseconds: the instance holds what a read returns
         value = value.replace(microsecond=microsecond - microsecond % 1000)

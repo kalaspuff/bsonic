@@ -26,10 +26,12 @@ Decoding gives the type in the second column; encoding accepts the third.
 | symbol (deprecated) | `str` | - |
 | DBPointer (deprecated) | refused (`InvalidResponseError`) | - |
 
-Refused when storing (`InvalidDocumentError`, with the value's path): naive datetimes, `date`,
-`set` and `frozenset`, integers beyond 64 bits, decimals beyond decimal128, `str` keys or
-patterns with NUL characters, non-`str` keys, documents nested more than 100 levels, and every
-other type.
+Refused when storing (`InvalidDocumentError`, with the value's path): naive datetimes, datetimes
+outside the years 1 to 9999 in UTC (which a read could not return), `date`, `set` and
+`frozenset`, integers beyond 64 bits, decimals that decimal128 would change (more than 34 digits,
+zeros included, an exponent outside -6176 to 6111, or a NaN that is signaling, negative or has a
+payload), `str` keys or patterns with NUL characters, non-`str` keys, documents nested more than
+100 levels, and every other type.
 
 `ObjectId(oid=None)` creates a new id, or parses 24 hexadecimal digits, 12 bytes or another
 ObjectId; it has `.binary`, `.generation_time` (aware, UTC), `ObjectId.from_datetime(dt)` (the
