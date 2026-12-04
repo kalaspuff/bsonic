@@ -20,6 +20,8 @@ def load(name: str) -> ModuleType:
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    # Registered as an import would: before Python 3.15, @dataclass looks the module up there.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
