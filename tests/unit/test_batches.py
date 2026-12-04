@@ -10,7 +10,7 @@ import pytest
 import bsonic
 from bsonic import Attr, field
 from bsonic._core import decode, encode
-from bsonic.batch import Part, Queued, prepare, requests, write_batch
+from bsonic.batch import Answered, Part, Queued, prepare, requests, write_batch
 from bsonic.repository import _Prepared
 
 URI = "mongodb://127.0.0.1:9/app"  # nothing listens: every test here fails if it sends a request
@@ -175,7 +175,7 @@ async def test_each_write_is_settled_by_its_outcome(client: bsonic.Client) -> No
     refusal = bsonic.WriteError("Document failed validation")
     cause = bsonic.NetworkError("the connection broke")
 
-    async def send(part: Part) -> tuple[list[Any], Any, Any]:
+    async def send(part: Part, answered: Answered) -> tuple[list[Any], Any, Any]:
         sent = requests(part)
         assert [request[0] for request in sent] == ["insert", "replace", "replace", "insert", "insert", "insert"]
         assert {request[1:3] for request in sent} == {("app", "members")}
@@ -215,7 +215,7 @@ async def test_a_write_concern_error_leaves_the_writes_written(client: bsonic.Cl
     prepared = await prepare([Queued("create", client.model(Member), member)])
     concern = bsonic.WriteConcernError("waiting for replication timed out")
 
-    async def send(part: Part) -> tuple[list[Any], Any, Any]:
+    async def send(part: Part, answered: Answered) -> tuple[list[Any], Any, Any]:
         return [(0, None)], concern, None
 
     with pytest.raises(bsonic.BatchWriteError, match="not acknowledged as the write concern asks") as caught:
@@ -232,7 +232,7 @@ async def test_hooks_after_the_writes_all_run_before_one_that_raised_is_raised(c
     refused = Member(email="r@example.com")
     prepared = await prepare([Queued("create", members, loud), Queued("create", members, quiet)])
 
-    async def inserted(part: Part) -> tuple[list[Any], Any, Any]:
+    async def inserted(part: Part, answered: Answered) -> tuple[list[Any], Any, Any]:
         return [(0, None)] * len(part), None, None
 
     with pytest.raises(RuntimeError, match=r"after_save of loud@example\.com"):
@@ -243,7 +243,7 @@ async def test_hooks_after_the_writes_all_run_before_one_that_raised_is_raised(c
     loud = Member(email="loud2@example.com", loud=True)
     prepared = await prepare([Queued("create", members, loud), Queued("create", members, refused)])
 
-    async def one_refused(part: Part) -> tuple[list[Any], Any, Any]:
+    async def one_refused(part: Part, answered: Answered) -> tuple[list[Any], Any, Any]:
         return [(0, None), (3, bsonic.WriteError("refused"))], None, None
 
     with pytest.raises(bsonic.BatchWriteError) as caught:
@@ -264,7 +264,7 @@ async def test_a_delete_of_a_document_that_is_gone_is_no_error(client: bsonic.Cl
     assert decode(bytes(encode(prepared[0][1].filter or {}))) == {"_id": {"$eq": by_id}}
     assert decode(bytes(encode(prepared[1][1].filter or {}))) == {"_id": {"$eq": gone.id}, "version": {"$eq": "v1"}}
 
-    async def deleted(part: Part) -> tuple[list[Any], Any, Any]:
+    async def deleted(part: Part, answered: Answered) -> tuple[list[Any], Any, Any]:
         return [(2, 0), (2, 1)], None, None
 
     assert await write_batch(prepared, deleted) == bsonic.BatchWriteResult(deleted=1)
@@ -287,7 +287,7 @@ async def test_an_ordered_batch_goes_in_parts_that_end_at_writes_that_may_match_
 
     parts: list[list[str]] = []
 
-    async def matched(part: Part) -> tuple[list[Any], Any, Any]:
+    async def matched(part: Part, answered: Answered) -> tuple[list[Any], Any, Any]:
         parts.append([request[0] for request in requests(part)])
         return [(0, None) if request[0] == "insert" else (1, (1, 1, None)) for request in requests(part)], None, None
 
@@ -308,7 +308,7 @@ async def test_an_ordered_batch_goes_in_parts_that_end_at_writes_that_may_match_
     monkeypatch.setattr(_Prepared, "refusal", refusal)
     queued = batch()
 
-    async def stale(part: Part) -> tuple[list[Any], Any, Any]:
+    async def stale(part: Part, answered: Answered) -> tuple[list[Any], Any, Any]:
         parts.append([request[0] for request in requests(part)])
         return [(0, None), (1, (0, 0, None))], None, None
 
@@ -341,7 +341,7 @@ async def test_an_ordered_batch_goes_on_after_a_delete_of_a_document_that_is_gon
     ]
     parts: list[list[str]] = []
 
-    async def send(part: Part) -> tuple[list[Any], Any, Any]:
+    async def send(part: Part, answered: Answered) -> tuple[list[Any], Any, Any]:
         parts.append([request[0] for request in requests(part)])
         return [(2, 0) if request[0] == "delete" else (0, None) for request in requests(part)], None, None
 
@@ -359,7 +359,9 @@ async def test_an_ordered_batch_writer_keeps_no_write_queued_once_a_part_was_sen
         calls += 1
         if calls == 2:
             raise bsonic.ServerSelectionError("no server")
-        return [(0, None) if request[0] == "insert" else (1, (1, 1, None)) for request in requests], None, None
+        answer = [(0, None) if request[0] == "insert" else (1, (1, 1, None)) for request in requests], None, None
+        options["answered"](answer)  # as Client._bulk_write does, before middleware sees it
+        return answer
 
     monkeypatch.setattr(bsonic.Client, "_bulk_write", bulk_write)
     changed = loaded(client, email="b@example.com")
@@ -414,7 +416,7 @@ async def test_a_batch_goes_in_a_part_for_each_database(client: bsonic.Client) -
 
     parts: list[list[tuple[str, str]]] = []
 
-    async def inserted(part: Part) -> tuple[list[Any], Any, Any]:
+    async def inserted(part: Part, answered: Answered) -> tuple[list[Any], Any, Any]:
         parts.append([request[1:3] for request in requests(part)])
         return [(0, None)] * len(part), None, None
 
@@ -432,7 +434,7 @@ async def test_a_part_of_a_batch_that_is_not_sent_leaves_the_others_written(clie
     prepared = await prepare([Queued("create", members, member), Queued("create", entries, entry)])
     refused = PermissionError("not this database")
 
-    async def guarded(part: Part) -> tuple[list[Any], Any, Any]:
+    async def guarded(part: Part, answered: Answered) -> tuple[list[Any], Any, Any]:
         if requests(part)[0][1] == "audit":
             raise refused
         return [(0, None)] * len(part), None, None
@@ -448,6 +450,77 @@ async def test_a_part_of_a_batch_that_is_not_sent_leaves_the_others_written(clie
     prepared = await prepare([Queued("create", entries, Entry(note="b"))])
     with pytest.raises(PermissionError):
         await write_batch(prepared, guarded)
+
+
+async def test_a_part_whose_middleware_raised_after_the_answer_is_settled_from_it(client: bsonic.Client) -> None:
+    members, entries = client.model(Member), client.model(Entry)
+    late = RuntimeError("the audit failed after the write")
+
+    async def audited(part: Part, answered: Answered) -> tuple[list[Any], Any, Any]:
+        answer = [(0, None)] * len(part), None, None
+        answered(answer)  # the server answered; then middleware raises
+        if requests(part)[0][1] == "app":
+            raise late
+        return answer
+
+    # Unordered, every part goes and is settled from its answer; then the middleware's exception.
+    member, entry = Member(email="a@example.com"), Entry(note="a")
+    prepared = await prepare([Queued("create", members, member), Queued("create", entries, entry)])
+    settled: list[bsonic.BatchWriteResult] = []
+    with pytest.raises(RuntimeError) as caught:
+        await write_batch(prepared, audited, settled=settled.append)
+    assert caught.value is late
+    assert settled == [bsonic.BatchWriteResult(created=2)]
+    assert member.is_loaded
+    assert member.events == ["before_save", "after_save"]
+    assert entry.is_loaded
+    # In order, the batch stops after that part: the writes that follow are not sent.
+    first, second = Member(email="b@example.com"), Entry(note="b")
+    prepared = await prepare([Queued("create", members, first), Queued("create", entries, second)])
+    with pytest.raises(bsonic.BatchWriteError) as stopped:
+        await write_batch(prepared, audited, ordered=True)
+    assert stopped.value.__cause__ is late
+    assert [write.target for write in stopped.value.unsent] == [second]
+    assert stopped.value.result == bsonic.BatchWriteResult(created=1)
+    assert first.is_loaded
+    assert not second.is_loaded
+
+
+async def test_a_batch_writer_never_queues_again_what_the_server_answered(
+    client: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def bulk_write(self: bsonic.Client, writes: list[Any], **options: Any) -> tuple[list[Any], Any, Any]:
+        options["answered"](([(0, None)] * len(writes), None, None))
+        raise RuntimeError("middleware raised after the server answered")
+
+    monkeypatch.setattr(bsonic.Client, "_bulk_write", bulk_write)
+    member = Member(email="a@example.com")
+    batch = client.batch_writer()
+    batch.create(member)
+    with pytest.raises(RuntimeError, match="after the server answered"):
+        await batch.flush()
+    assert len(batch) == 0
+    assert batch.result == bsonic.BatchWriteResult(created=1)
+    assert member.is_loaded
+    assert await batch.flush() == bsonic.BatchWriteResult()  # nothing is sent again
+
+
+async def test_a_batch_writer_counts_what_it_wrote_when_a_hook_raises(
+    client: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def bulk_write(self: bsonic.Client, writes: list[Any], **options: Any) -> tuple[list[Any], Any, Any]:
+        answer = [(0, None)] * len(writes), None, None
+        options["answered"](answer)
+        return answer
+
+    monkeypatch.setattr(bsonic.Client, "_bulk_write", bulk_write)
+    batch = client.batch_writer()
+    batch.create(Member(email="loud@example.com", loud=True))
+    batch.create(Member(email="quiet@example.com"))
+    with pytest.raises(RuntimeError, match=r"after_save of loud@example\.com"):
+        await batch.flush()
+    assert batch.result == bsonic.BatchWriteResult(created=2)
+    assert len(batch) == 0
 
 
 async def test_middleware_sees_what_each_request_of_a_batch_writer_writes_to(

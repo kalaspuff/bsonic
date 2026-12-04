@@ -74,6 +74,10 @@ DEFAULT_URI = "mongodb://localhost:27017"
 #: Wire compressors this build supports.
 type Compressor = Literal["snappy", "zlib"]
 
+#: What ``CoreClient.bulk_write`` answers: an outcome for each write, the write concern error, and
+#: the failure that left writes without an answer.
+type BulkWriteAnswer = tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]
+
 # Events taken from the core at a time; a call's events are all delivered, in such batches.
 _DRAIN_BATCH = 1024
 
@@ -929,12 +933,15 @@ class Client:
         concerns: Concerns,
         target: Database | Collection,
         session: Session | None = None,
-    ) -> tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]:
+        answered: Callable[[BulkWriteAnswer], object] | None = None,
+    ) -> BulkWriteAnswer:
         """Writes on collections, an outcome each, in ``session`` (and its transaction) if given.
 
         ``target`` is what middleware and spans see the writes act on: their collection, or the
         database of their collections (a call writes to one database, so that guards of the
-        database see every write).
+        database see every write). ``answered`` gets the core's answer as it comes, before
+        middleware does: middleware that raises after ``call_next`` returned raises once the
+        writes were applied, and batches settle them from that answer.
 
         See ``CoreClient.bulk_write``: it raises only when nothing was sent.
         """
@@ -943,12 +950,14 @@ class Client:
 
         core = await scoped_core(self, concerns)
         native = await _native(self, session)
-        return await self._call(
-            "bulk_write",
-            target,
-            lambda stats: core.bulk_write(writes, ordered=ordered, session=native, stats=stats),
-            session=session,
-        )
+
+        async def perform(stats: CallStats | None) -> BulkWriteAnswer:
+            answer = await core.bulk_write(writes, ordered=ordered, session=native, stats=stats)
+            if answered is not None:
+                answered(answer)
+            return answer
+
+        return await self._call("bulk_write", target, perform, session=session)
 
     # ---- sessions and transactions -------------------------------------------------------
 
