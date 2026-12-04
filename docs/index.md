@@ -24,7 +24,10 @@ and the repositories that read and write models, one document or a batch at a ti
 - [Read preference and concerns](guides/read-preference-and-concerns.md): which members serve
   reads, what data they see, how writes are acknowledged, per database, collection and call.
 - [Errors and retries](guides/errors-and-retries.md): what fails, and what to do about it.
-- [Observability](guides/observability.md): events, logging and metrics.
+- [Observability](guides/observability.md): events and logging, OpenTelemetry spans and
+  metrics, usage records per request, middleware.
+- [Performance](guides/performance.md): what reads and writes cost the client, against PyMongo,
+  and how to measure it again.
 
 ## Reference
 

@@ -189,6 +189,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   MongoDB 7.0 or 8.0 does (errors included, and 8.0's slot-based engine where 8.0 uses it) and
   refusing what it does not implement. Differential tests hold it to real servers of both
   releases ([docs/parity](docs/parity/README.md)).
+- `scripts/benchmark.py` measures the client's CPU per call against PyMongo's async client, with
+  dicts, dataclasses and pydantic models: reading 100,000 documents into models took 241 ms of
+  CPU, against 365 ms for PyMongo's dicts and 1.05 s with pydantic's `model_validate()`
+  ([Performance](docs/guides/performance.md)). Both crates forbid `unsafe` code, and a contained
+  `unsafe` module for building instances was declined ([ADR 0018](docs/adr/0018-no-unsafe-code.md)).
 
 ## [0.1.0] - Unreleased
 

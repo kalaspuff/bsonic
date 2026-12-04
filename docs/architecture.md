@@ -246,7 +246,7 @@ defaults, and the plans of the documents it embeds ([ADR 0010](adr/0010-models-i
   keys that MongoDB would read as operators or paths.
 * **Instances** are built and read through `instance.rs` only: `object.__new__`,
   `object.__setattr__` and `object.__delattr__` on the instance's slots, and attribute reads. No
-  `unsafe` code touches objects.
+  `unsafe` code touches objects: both crates forbid it ([ADR 0018](adr/0018-no-unsafe-code.md)).
 
 ### Queries and updates
 

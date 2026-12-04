@@ -1807,12 +1807,12 @@ Python. bsonic does that work once, in Rust, from the bytes the server sent.
 
    Instance building sits behind one narrow interface in the binding: create an instance, set a
    field, set a pydantic model's state, and read a field for encoding. Both crates keep
-   `forbid(unsafe_code)`, so for now these four functions are safe PyO3 calls (`object.__new__`,
+   `forbid(unsafe_code)`, so these four functions are safe PyO3 calls (`object.__new__`,
    `object.__setattr__`, `getattr`). In the spike, they decoded 2 to 4.4 times faster than
-   PyMongo plus Python. They took 21 to 61% longer than a contained `unsafe` module would, with
-   the class's `tp_alloc` and slot writes at offsets into new instances. Whether to allow that
-   module is the maintainer's decision. If it is allowed, it replaces those four functions and
-   nothing else ([performance.md](performance.md#unsafe-in-the-binding)).
+   PyMongo plus Python. They took 21 to 61% longer than a contained `unsafe` module would have,
+   with the class's `tp_alloc` and slot writes at offsets into new instances; that module was
+   declined, since a bug in it would crash the process rather than raise
+   ([ADR 0018](../adr/0018-no-unsafe-code.md), [performance.md](performance.md#unsafe-in-the-binding)).
 5. **The loop stays responsive.** A batch is converted on the event loop's thread, which holds
    the GIL anyway, in steps bounded by a time budget. Between steps, other tasks run, as in
    dynamoxy's asyncio bridge ([dynamoxy ADR 0010][dynamoxy-adr-0010]). bsonic's budget is about
@@ -1840,15 +1840,17 @@ objects that Python needs anyway.
 The spike behind these choices, with its numbers and how to reproduce them, is in
 [performance.md](performance.md).
 
-**Measuring.** `scripts/benchmark.py` will compare bsonic with PyMongo's async client
-(`AsyncMongoClient`) on the same server. It measures CPU per call and per document, for `get`
-of one document, `find` of 100 and of 10,000 documents of a 10-field model with an embedded
-document, `insert` of one, and a batch insert of 1,000. Each is measured as native models,
-pydantic models, PyMongo's dicts, and pydantic's `model_validate()` of those dicts. These are
-targets, not results: building instances should cost no more CPU than PyMongo spends building
-dicts of the same documents, and exact pydantic models read without `validate_reads` should
-cost a fraction of `model_validate()`. Performance claims in docs and pull requests come from this
-benchmark, with how it was run.
+**Measuring.** `scripts/benchmark.py` compares bsonic with PyMongo's async client
+(`AsyncMongoClient`) on the same server. It measures the client's CPU per call for `get` of one
+document, `find` of 100, 10,000 and 100,000 documents of a 10-field model with an embedded
+document, `insert` of one, and a batch insert of 1,000, as native models and dicts in bsonic, and
+as PyMongo's dicts, dataclasses built from them, and pydantic's `model_validate()` of them. The
+target was that building instances should cost no more CPU than PyMongo spends building dicts of
+the same documents: native models read 100,000 documents with 241 ms of CPU, against 365 ms for
+PyMongo's dicts and 1.05 s for `model_validate()`
+([the performance guide](../guides/performance.md)). The target for exact pydantic models that
+bsonic's plans read without `validate_reads` is a fraction of `model_validate()`'s CPU.
+Performance claims in docs and pull requests come from this benchmark, with how it was run.
 
 ## 16. Left out on purpose
 
@@ -1922,10 +1924,11 @@ Each has a recommendation, which this document assumes until someone decides oth
     **Decided:** one request for each write other than an insert, sent concurrently, until 7.0 is
     dropped ([ADR 0017](../adr/0017-batch-writes.md)).
 14. **Index names.** MongoDB's key-based names let bsonic recognize indexes made by hand, but
-    collide when partial filters or collations differ. **Recommendation:** key-based names for
-    plain indexes, and a hash suffix for those with a partial filter or a collation
-    ([section 3.11](#311-indexes-declared-on-the-model)), rather than bsonic's own names for every
-    index.
+    collide when partial filters or collations differ. **Decided:** key-based names for plain
+    indexes, and a hash suffix for those with a partial filter or a collation
+    ([section 3.11](#311-indexes-declared-on-the-model),
+    [ADR 0015](../adr/0015-indexes-declared-on-models.md)), rather than bsonic's own names for
+    every index.
 
 ## 18. Names: dynamoxy and bsonic
 
