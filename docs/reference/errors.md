@@ -39,7 +39,8 @@ BsonicError
 ├── NetworkError                the connection failed (retryable)
 │   └── ServerSelectionError    no suitable server within server_selection_timeout
 ├── OperationTimeoutError       the server's time limit or the client's timeout (retryable)
-├── WriteOutcomeUnknownError    a commit whose outcome is unknown (not retryable)
+├── BatchWriteError             writes of a batch failed, each with its error  .failed .unsent .result .write_concern_error
+├── WriteOutcomeUnknownError    a write of a batch, or a commit, whose outcome is unknown (not retryable)
 ├── AuthenticationError         the server refused the credentials
 ├── InvalidResponseError        a reply bsonic cannot read
 └── ShutdownError               the client is closed, or used in a forked child, or the interpreter is exiting
@@ -67,7 +68,8 @@ BsonicError
 | `UniqueConstraintError` | A write of a model (`create()`, `save()`, `put()`, `update()`, `get_or_create()`, writes by filter) would give a unique index of the model's collection a value another document has. The message names the model's fields and the index, not the value; it keeps the server's code (11000) | `.field` (or `.fields` of a compound index) and `.index` say which, `.value` holds the value (a dict by field for a compound index): ask for another value, or read the document that has it |
 | `IndexConflictError` | `client.ensure_indexes()` (or `plan_indexes()`) found an index with a declared index's name but other keys or options, or MongoDB refused to build one beside an existing index (codes 85 and 86); nothing was changed | Declare the index under another name, build it, then drop the old one; a TTL or `hidden` changes in place with `ensure_indexes(modify=True)` |
 | `TransactionConflictError` | `run_transaction` gave up: MongoDB aborted the transaction (`TransientTransactionError`: a write conflict, a failover) on every attempt until its `timeout`, or after a commit whose outcome was unknown; nothing was applied. `.code` and `.labels` are the last error's | Run it again later, or make transactions conflict less |
-| `WriteOutcomeUnknownError` | `run_transaction` could not find out whether the commit was applied (`UnknownTransactionCommitResult` until its `timeout`, or another error after it); `.code` and `.labels` are the last error's | Read the transaction's writes back before running it again |
+| `BatchWriteError` | Writes of a batch (`batch_create()`, `batch_put()`, `batch_delete()`, a batch writer) failed, were not sent (after the first failure of an ordered batch), or were applied without the acknowledgement the write concern asks for; the others were written, bound their instances and ran their hooks | `.failed` lists each failed write with its own error (`UniqueConstraintError`, `VersionConflictError`, ...), `.unsent` the writes that are safe to send again, `.result` counts what was written, `.write_concern_error` is the `WriteConcernError` |
+| `WriteOutcomeUnknownError` | A write of a batch whose request was sent and lost its answer (a broken connection after the driver's retry, the client's `timeout`), in `BatchWriteError.failed`, with the cause as `__cause__`; or `run_transaction` could not find out whether the commit was applied (`UnknownTransactionCommitResult` until its `timeout`, or another error after it), with `.code` and `.labels` of the last error | The write may have been applied, and bsonic does not send it again: read the document (or the transaction's writes) back before writing again |
 | `NetworkError` | The connection failed (after the driver's one retry of retryable operations) | Retry later; a write may have been applied |
 | `ServerSelectionError` | No suitable server within `server_selection_timeout` (none reachable, no primary) | Check the deployment and the connection string |
 | `OperationTimeoutError` | The client's `timeout` or the server's `max_time` (code 50) ran out | Retry, or give it more time; a write may have been applied |
@@ -84,6 +86,17 @@ Validation errors of models list their problems in `.errors`, one `FieldError` e
 | `.value` | The offending value, when known (left out of `str()` and `repr()`) |
 
 Messages mask the keys of dicts (`labels[…]`), which may be data; `.path` keeps them.
+
+`BatchWriteError` lists the writes of the batch as `BatchWrite` records (`.unsent`), and the
+failed ones as `FailedWrite`, a `BatchWrite` with its error (`.failed`), in the order of the
+batch:
+
+| `BatchWrite`, `FailedWrite` | |
+| --- | --- |
+| `.kind` | `"create"`, `"put"`, `"save"`, `"update"` or `"delete"`: the method that queued it |
+| `.target` | The instance, or the id of a delete by id |
+| `.model` | The model class |
+| `.error` | (`FailedWrite`) The write's error, as the repository's method of the same name raises it |
 
 Errors pickle and copy with their attributes, so they cross process boundaries
 (`multiprocessing`, task queues) intact.

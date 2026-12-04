@@ -8,7 +8,10 @@
 
 use std::time::Duration;
 
-use bsonic_core::backend::{CountRequest, FindRequest, IndexSpec, ReplaceRequest, Update, UpdateRequest};
+use bsonic_core::backend::{
+    CountRequest, DeleteRequest, FindRequest, IndexSpec, ReplaceRequest, Update, UpdateOutput, UpdateRequest, Write,
+    WriteModel, WriteOutcome,
+};
 use bsonic_core::bson::{RawBson, RawDocumentBuf, rawdoc};
 use bsonic_core::config::{Acknowledgment, WriteConcernConfig};
 use bsonic_core::events::EventKind;
@@ -130,6 +133,100 @@ async fn crud_round_trip_with_batches() {
     assert!(metrics.operations.iter().any(|(name, counters)| *name == "get_more" && counters.calls == 2));
     client.shutdown().await;
     assert_eq!(client.ping().await.unwrap_err().kind, ErrorKind::Shutdown);
+}
+
+fn delete(filter: RawDocumentBuf) -> WriteModel {
+    WriteModel::Delete(DeleteRequest { filter, many: false, options: Default::default() })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bulk_writes_answer_each_write() {
+    // MongoDB 8.0 and later run one bulkWrite command; 7.0 a request per collection and kind.
+    let Some(uri) = uri() else { return };
+    let client = client(ClientConfig { uri, ..Default::default() }).await;
+    let items = namespace("bulk");
+    let others = Namespace::new(items.database.clone(), "others");
+    let existing = (1..=3).map(|id| rawdoc! { "_id": id, "n": id }).collect();
+    client.insert_many(&items, existing, true, None).await.unwrap();
+
+    let replace = ReplaceRequest {
+        filter: rawdoc! { "_id": 5 },
+        replacement: rawdoc! { "x": 1 },
+        upsert: true,
+        options: Default::default(),
+    };
+    let writes = vec![
+        Write::new(items.clone(), WriteModel::Insert(rawdoc! { "_id": 4 })),
+        Write::new(items.clone(), WriteModel::Insert(rawdoc! { "_id": 1 })),
+        Write::new(others.clone(), WriteModel::Insert(rawdoc! { "_id": 1 })),
+        Write::new(items.clone(), WriteModel::Update(set(rawdoc! { "_id": 1 }, rawdoc! { "n": 10 }))),
+        Write::new(items.clone(), WriteModel::Update(set(rawdoc! { "_id": 99 }, rawdoc! { "n": 10 }))),
+        Write::new(others.clone(), WriteModel::Replace(replace)),
+        Write::new(items.clone(), delete(rawdoc! { "_id": 3 })),
+        Write::new(items.clone(), delete(rawdoc! { "_id": 98 })),
+    ];
+    let output = client.bulk_write(writes, false, None).await.unwrap();
+    assert_eq!(output.error, None);
+    assert_eq!(output.write_concern_error, None);
+    let outcomes = output.outcomes;
+    assert_eq!(outcomes[0], WriteOutcome::Inserted);
+    let WriteOutcome::Failed(refused) = &outcomes[1] else { panic!("{:?}", outcomes[1]) };
+    let ErrorKind::DuplicateKey { index, index_name, .. } = &refused.kind else { panic!("{refused:?}") };
+    assert_eq!((*index, index_name.as_deref()), (Some(1), Some("_id_")));
+    assert_eq!(refused.operation, Some("bulk_write"));
+    assert_eq!(outcomes[2], WriteOutcome::Inserted);
+    let updated = |matched_count, upserted_id| {
+        WriteOutcome::Updated(UpdateOutput { matched_count, modified_count: matched_count, upserted_id })
+    };
+    assert_eq!(outcomes[3], updated(1, None));
+    assert_eq!(outcomes[4], updated(0, None));
+    assert_eq!(outcomes[5], updated(0, Some(RawBson::Int32(5))));
+    assert_eq!(outcomes[6], WriteOutcome::Deleted(1));
+    assert_eq!(outcomes[7], WriteOutcome::Deleted(0));
+    assert_eq!(client.count_documents(&items, count_all(), None).await.unwrap(), 3);
+    assert_eq!(client.count_documents(&others, count_all(), None).await.unwrap(), 2);
+
+    // In order, the writes after a refused one are not sent.
+    let writes = vec![
+        Write::new(items.clone(), WriteModel::Insert(rawdoc! { "_id": 6 })),
+        Write::new(items.clone(), WriteModel::Insert(rawdoc! { "_id": 6 })),
+        Write::new(items.clone(), delete(rawdoc! { "_id": 6 })),
+    ];
+    let outcomes = client.bulk_write(writes, true, None).await.unwrap().outcomes;
+    assert_eq!(outcomes[0], WriteOutcome::Inserted);
+    assert!(
+        matches!(&outcomes[1], WriteOutcome::Failed(error) if matches!(error.kind, ErrorKind::DuplicateKey { index: Some(1), .. }))
+    );
+    assert_eq!(outcomes[2], WriteOutcome::NotSent);
+    assert_eq!(client.count_documents(&items, count_all(), None).await.unwrap(), 4);
+
+    // Invalid writes are refused before anything is sent.
+    let mut request = set(rawdoc! {}, rawdoc! {});
+    request.update = Update::Document(rawdoc! { "n": 1 });
+    let error =
+        client.bulk_write(vec![Write::new(items.clone(), WriteModel::Update(request))], false, None).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidArgument, "{error:?}");
+    assert_eq!(client.bulk_write(Vec::new(), false, None).await.unwrap_err().kind, ErrorKind::InvalidArgument);
+
+    // In a transaction, the writes are the transaction's.
+    if topology().as_deref() != Some("standalone") {
+        let session = client.start_session(SessionOptions::default()).await.unwrap();
+        session.start_transaction(TransactionOptions::default()).await.unwrap();
+        let writes = vec![
+            Write::new(items.clone(), WriteModel::Insert(rawdoc! { "_id": 7 })),
+            Write::new(others.clone(), delete(rawdoc! { "_id": 1 })),
+        ];
+        let outcomes = client.bulk_write(writes, false, Some(&session)).await.unwrap().outcomes;
+        assert_eq!(outcomes, [WriteOutcome::Inserted, WriteOutcome::Deleted(1)]);
+        client.abort_transaction(&session).await.unwrap();
+        assert_eq!(client.count_documents(&items, count_all(), None).await.unwrap(), 4);
+        assert_eq!(client.count_documents(&others, count_all(), None).await.unwrap(), 2);
+    }
+    // A call each (the transaction's too); the invalid ones were refused before any call.
+    let calls = if topology().as_deref() == Some("standalone") { 2 } else { 3 };
+    let metrics = client.metrics().snapshot();
+    assert!(metrics.operations.iter().any(|(name, counters)| *name == "bulk_write" && counters.calls == calls));
+    client.drop_database(&items.database).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

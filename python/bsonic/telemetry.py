@@ -59,6 +59,7 @@ COMMANDS: Final[dict[str, str]] = {
     "list_collection_names": "listCollections",
     "insert_one": "insert",
     "insert_many": "insert",
+    "bulk_write": "bulkWrite",
     "find": "find",
     "find_one": "find",
     "get_more": "getMore",

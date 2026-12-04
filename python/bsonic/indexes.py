@@ -735,7 +735,8 @@ def _report(plans: Sequence[_CollectionPlan]) -> IndexReport:
 
 async def plan_indexes(client: Client, models: Sequence[type]) -> IndexReport:
     """What :func:`ensure_indexes` would do, without changing anything."""
-    return _report(await _plans(client, models, modify=True))
+    with client._model_span(models[0] if len(models) == 1 else None, "plan_indexes"):
+        return _report(await _plans(client, models, modify=True))
 
 
 async def ensure_indexes(client: Client, models: Sequence[type], *, modify: bool = False) -> IndexReport:
@@ -745,6 +746,11 @@ async def ensure_indexes(client: Client, models: Sequence[type], *, modify: bool
         IndexConflictError: An index exists with other keys or options than declared (before
             anything is changed), or MongoDB refuses one beside an existing index.
     """
+    with client._model_span(models[0] if len(models) == 1 else None, "ensure_indexes"):
+        return await _ensure(client, models, modify=modify)
+
+
+async def _ensure(client: Client, models: Sequence[type], *, modify: bool) -> IndexReport:
     from bsonic.errors import CommandError, IndexConflictError
 
     plans = await _plans(client, models, modify=modify)

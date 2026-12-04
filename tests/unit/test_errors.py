@@ -14,7 +14,7 @@ from bsonic import errors
 def test_every_error_derives_from_the_base_class() -> None:
     for name in errors.__all__:
         error_class = getattr(errors, name)
-        if name == "FieldError":  # a problem with one field, which errors list
+        if name in ("FieldError", "BatchWrite", "FailedWrite"):  # what errors list: problems, writes
             assert getattr(bsonic, name) is error_class
             continue
         assert issubclass(error_class, bsonic.BsonicError), name
@@ -33,6 +33,8 @@ def test_the_hierarchy_groups_errors_by_what_to_do() -> None:
     assert issubclass(errors.CommandError, errors.ServerError)
     assert issubclass(errors.ServerSelectionError, errors.NetworkError)
     assert not issubclass(errors.OperationTimeoutError, errors.ServerError)
+    assert not issubclass(errors.BatchWriteError, errors.ServerError)  # its writes failed each for a reason
+    assert issubclass(errors.FailedWrite, errors.BatchWrite)
 
 
 def test_attributes_have_defaults() -> None:

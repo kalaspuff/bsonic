@@ -493,7 +493,7 @@ async def test_a_model_operation_span_is_the_parent_of_its_commands(
     ) as client:
         gadgets = client.model(Gadget)
         with client._model_span(Gadget, "save"):
-            await gadgets.create(Gadget(name="lamp"))
+            await gadgets.collection.insert_one({"_id": "lamp", "name": "lamp"})
         await gadgets.collection.insert_one({"_id": "a", "name": "secret"})
         with pytest.raises(bsonic.DuplicateKeyError), client._model_span(Gadget, "import"):
             await gadgets.collection.insert_one({"_id": "a", "name": "secret"})
@@ -512,6 +512,45 @@ async def test_a_model_operation_span_is_the_parent_of_its_commands(
     assert failed.status.status_code is StatusCode.ERROR
     assert dict(failed.attributes or {})["error.type"] == "DuplicateKeyError"
     assert "secret" not in failed.to_json()
+
+
+async def test_model_operations_that_send_several_commands_are_their_parent_span(
+    mongodb_uri: str, app_name: str, database: bsonic.Database, telemetry: Telemetry
+) -> None:
+    async with bsonic.Client(
+        mongodb_uri, app_name=app_name, default_database=database.name, telemetry=telemetry.settings
+    ) as client:
+        gadgets = client.model(Gadget)
+        lamp = await gadgets.create(Gadget(name="lamp"))
+        lamp.name = "desk lamp"
+        with pytest.raises(bsonic.ConditionalCheckFailedError):
+            await gadgets.save(lamp, condition=Gadget.name == "chair")  # matches nothing: a read says why
+        _, created = await gadgets.get_or_create(Gadget.id == bsonic.ObjectId(), name="chair")
+        assert created
+        await gadgets.batch_create([Gadget(name="a"), Gadget(name="b")])
+        async with client.batch_writer() as batch:
+            batch.create(Gadget(name="c"))
+        assert len(await gadgets.find().batch_size(2).all()) == 5
+    spans = telemetry.spans()
+
+    def children(name: str) -> list[str]:
+        (parent,) = [span for span in spans if span.name == name]
+        assert parent.kind is SpanKind.INTERNAL
+        return [span.name for span in spans if span.parent is not None and span.parent.span_id == span_id(parent)]
+
+    # The update matched nothing: a read by id, and one of the condition, say why.
+    assert children("Gadget.save") == ["update gadgets", "find gadgets", "find gadgets"]
+    assert children("Gadget.get_or_create") == ["findAndModify gadgets"]
+    assert children("Gadget.batch_create") == ["bulkWrite gadgets"]
+    assert children("Gadget.batch_write") == ["bulkWrite gadgets"]
+    assert children("Gadget.find") == ["find gadgets", "getMore gadgets", "getMore gadgets"]
+    (save,) = [span for span in spans if span.name == "Gadget.save"]
+    assert save.status.status_code is StatusCode.ERROR
+    assert dict(save.attributes or {})["error.type"] == "ConditionalCheckFailedError"
+    # Each command is in one model operation's span, or none.
+    commands = [span for span in spans if span.kind is SpanKind.CLIENT]
+    internal = {span_id(span) for span in spans if span.kind is SpanKind.INTERNAL}
+    assert all(span.parent is None or span.parent.span_id in internal for span in commands)
 
 
 async def test_a_model_operation_span_costs_nothing_without_tracing(client: bsonic.Client) -> None:

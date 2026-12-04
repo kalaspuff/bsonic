@@ -31,6 +31,7 @@ from __future__ import annotations
 # Public submodules: `from x import m as m` makes type checkers see `bsonic.errors` and the
 # others after `import bsonic`; `from bsonic.errors import ...` alone does not.
 from bsonic import attributes as attributes
+from bsonic import batch as batch
 from bsonic import change_stream as change_stream
 from bsonic import client as client
 from bsonic import codecs as codecs
@@ -52,6 +53,7 @@ from bsonic import telemetry as telemetry
 from bsonic import types as types
 from bsonic._core import __version__ as __version__
 from bsonic.attributes import created_at, field, id_field, ttl, updated_at, version
+from bsonic.batch import BatchWriter
 from bsonic.change_stream import (
     ChangeStream,
     FullDocument,
@@ -68,6 +70,8 @@ from bsonic.cursor import Cursor, RawBatch, RawBatchCursor
 from bsonic.database import Database
 from bsonic.errors import (
     AuthenticationError,
+    BatchWrite,
+    BatchWriteError,
     BsonicError,
     BulkWriteError,
     CommandError,
@@ -77,6 +81,7 @@ from bsonic.errors import (
     DocumentDecodeError,
     DocumentNotFoundError,
     DuplicateKeyError,
+    FailedWrite,
     FieldError,
     FieldNotLoadedError,
     IndexConflictError,
@@ -132,6 +137,7 @@ from bsonic.models import (
 from bsonic.query import DecodeErrorPolicy, Page, Query, QueryCursor
 from bsonic.repository import Repository
 from bsonic.results import (
+    BatchWriteResult,
     DeleteResult,
     InsertManyResult,
     InsertOneResult,
@@ -149,6 +155,10 @@ from bsonic.types import Binary, Code, Int64, JsonValue, MaxKey, MinKey, ObjectI
 __all__ = [
     "Attr",
     "AuthenticationError",
+    "BatchWrite",
+    "BatchWriteError",
+    "BatchWriteResult",
+    "BatchWriter",
     "Binary",
     "BsonicError",
     "BulkWriteError",
@@ -178,6 +188,7 @@ __all__ = [
     "EventHook",
     "EventKind",
     "F",
+    "FailedWrite",
     "FieldError",
     "FieldNotLoadedError",
     "Filter",
