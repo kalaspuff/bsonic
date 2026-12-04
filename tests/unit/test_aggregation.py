@@ -413,6 +413,19 @@ def test_subclasses_of_polymorphic_models_aggregate_their_own_documents(client: 
     assert client.model(Dog).aggregate().sort(Dog.name).to_pipeline()[0] == {
         "$match": {"_type": {"$in": ["dog", "puppy"]}}
     }
+    # Stages that MongoDB takes only first stay first: the scope follows them.
+    near = bsonic.raw_pipeline([{"$geoNear": {"near": [0, 0], "distanceField": "d"}}])
+    assert Dog.aggregate(client, near).limit(5).to_pipeline() == [
+        {"$geoNear": {"near": [0, 0], "distanceField": "d"}},
+        {"$match": {"_type": {"$in": ["dog", "puppy"]}}},
+        {"$limit": 5},
+    ]
+    assert Dog.aggregate(client, near).match(Dog.breed == "pug").to_pipeline() == [
+        {"$geoNear": {"near": [0, 0], "distanceField": "d"}},
+        {"$match": {"breed": {"$eq": "pug"}, "_type": {"$in": ["dog", "puppy"]}}},
+    ]
+    search = bsonic.raw_pipeline([{"$search": {"text": {"query": "rex", "path": "name"}}}])
+    assert next(iter(Dog.aggregate(client, search).to_pipeline()[0])) == "$search"
     looked_up = client.model(User).aggregate().lookup(Dog, local=User.id, foreign=Dog.owner_id, into="dogs")
     assert looked_up.to_pipeline() == [
         {"$lookup": {"from": "animals", "localField": "_id", "foreignField": "owner_id", "as": "dogs"}},

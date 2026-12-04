@@ -54,7 +54,8 @@ repository.
   into="name")` emits `$lookup` with `localField` and `foreignField`; a model stored in another
   database is refused, as `$lookup` cannot read it. A subclass of a polymorphic model keeps its
   own entities with a `$filter` of the added list by the type attribute; an aggregation of a
-  subclass starts with the `$match` of its entities, merged into the first `$match`.
+  subclass starts with the `$match` of its entities, merged into the first `$match`, or put
+  right after a raw stage that MongoDB takes only first (`$geoNear`, `$search`, ...).
 * **Values stay values.** Conditions compile as queries' do; `project()` constants are checked
   by their field and sent as `$literal`; `let()` variables are `$literal`s for raw stages; names
   of accumulators, lookups and unwind indexes are checked as keys. Raw stages are sent as given.

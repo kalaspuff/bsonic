@@ -66,6 +66,19 @@ class Cat(Animal, entity="cat"):
     pass
 
 
+class Place(bsonic.Model, collection="places"):
+    name: Attr[str]
+    location: Attr[list[float]]
+
+
+class Cafe(Place, entity="cafe"):
+    pass
+
+
+class Shop(Place, entity="shop"):
+    pass
+
+
 class CityStats(bsonic.Document):
     city: Attr[str] = field(stored_name="_id")
     users: Attr[int]
@@ -432,6 +445,19 @@ async def test_let_variables_pass_values_to_raw_stages(models: bsonic.Client) ->
     )
     found = await User.aggregate(models).let(minimum=minimum, label=label).stage(stage).sort(User.age).into(Card).all()
     assert found == [Card(name="Edsger", label="$name"), Card(name="Grace", label="$name")]
+
+
+@pytest.mark.server("the in-memory MongoDB has no geospatial stages")
+async def test_subclasses_keep_their_entities_after_stages_that_must_come_first(models: bsonic.Client) -> None:
+    await models.model(Place).collection.create_indexes([bsonic.Index({"location": "2d"})])
+    await models.model(Cafe).create(Cafe(name="far cafe", location=[3.0, 3.0]))
+    await models.model(Shop).create(Shop(name="shop", location=[0.0, 0.0]))
+    await models.model(Cafe).create(Cafe(name="cafe", location=[1.0, 1.0]))
+    near = bsonic.raw_pipeline([{"$geoNear": {"near": [0, 0], "distanceField": "distance"}}])
+    # $geoNear must be the first stage: the $match of the subclass's entities follows it.
+    cafes = await Cafe.aggregate(models, near).all()
+    assert [cafe["name"] for cafe in cafes] == ["cafe", "far cafe"]
+    assert [place["name"] for place in await Place.aggregate(models, near).all()] == ["shop", "cafe", "far cafe"]
 
 
 @pytest.mark.server("the in-memory MongoDB compares strings by their bytes only (the simple collation)")

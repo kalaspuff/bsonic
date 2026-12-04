@@ -96,6 +96,21 @@ _UNJUDGED: Final = frozenset({"any", "union", "tagged", "codec", "python"})
 _ARRAY_FORMS: Final = frozenset({"list", "tuple", "set", "frozenset"})
 _DOCUMENT_FORMS: Final = frozenset({"document", "dict"})
 _NUMBER_FORMS: Final = frozenset({"int", "float", "decimal"})
+#: Stages that MongoDB takes only as the first of a pipeline (of a collection's aggregate).
+_FIRST_STAGES: Final = frozenset(
+    {
+        "$collStats",
+        "$geoNear",
+        "$indexStats",
+        "$listSearchIndexes",
+        "$planCacheStats",
+        "$rankFusion",
+        "$scoreFusion",
+        "$search",
+        "$searchMeta",
+        "$vectorSearch",
+    }
+)
 
 
 # ---- accumulators ------------------------------------------------------------------------------
@@ -1054,10 +1069,12 @@ class Aggregation[R]:
         stages = list(self._stages)
         repository = self._repository
         if repository._scope is not None:  # a subclass of a polymorphic model: its own entities
-            if stages and "$match" in stages[0]:
-                stages[0] = {"$match": repository._scoped(stages[0]["$match"])}
+            # The scope's $match goes first, or right after a stage that MongoDB takes only first.
+            at = 1 if stages and next(iter(stages[0])) in _FIRST_STAGES else 0
+            if len(stages) > at and "$match" in stages[at]:
+                stages[at] = {"$match": repository._scoped(stages[at]["$match"])}
             else:
-                stages.insert(0, {"$match": dict(repository._scope)})
+                stages.insert(at, {"$match": dict(repository._scope)})
         return stages
 
     def to_pipeline(self) -> list[dict[str, Any]]:

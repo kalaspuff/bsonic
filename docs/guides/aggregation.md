@@ -251,7 +251,8 @@ indexes are checked so that MongoDB never reads them as operators or paths.
 | `on_decode_error(policy)` | the result model's, else `"raise"` | What to do with a result that does not fit |
 
 A subclass of a polymorphic model aggregates its own entities: its pipeline starts with a
-`$match` of their entity names.
+`$match` of their entity names, or has it right after a raw first stage that MongoDB takes only
+first (`$geoNear`, `$search`, `$vectorSearch`, ...).
 
 The aggregation of a session's repository (`User.aggregate(session)`,
 `session.model(User).aggregate()`) reads in the session, and in its transaction, where it takes
