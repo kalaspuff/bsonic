@@ -701,10 +701,10 @@ def _compile_init(cls: type, schema: Schema, generic: Callable[..., None]) -> Ca
     It takes the fields as keyword parameters, and the same steps in the same order, with the
     same checks and errors; but it sets a value that its field's check would return as it is
     without calling the check (:func:`~bsonic._schema.exact_test`), as most values are. Building
-    1,000 instances of a model of ten fields took a fifth of the time less. An instance of a
-    subclass that has no ``__init__`` of its own yet goes through ``generic``, which compiles the
-    subclass's. ``None`` for a class with a field that no parameter can be named after (a
-    keyword, in a class built with ``type()``).
+    1,000 instances of the model of ``scripts/benchmark.py`` (ten fields) took a third less time:
+    2.1 ms, against 3.1 ms. An instance of a subclass that has no ``__init__`` of its own yet goes
+    through ``generic``, which compiles the subclass's. ``None`` for a class with a field that no
+    parameter can be named after (a keyword, in a class built with ``type()``).
 
     Field names never start with ``_`` (the metaclass refuses them), so the names of the code, all
     of which do, never meet one; builtins are bound to such names too, since a field may be named

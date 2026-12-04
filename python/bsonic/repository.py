@@ -2149,7 +2149,7 @@ async def _run_hooks(instance: Any, schema: Schema, kind: str) -> None:
 def _stamps(kind: _Kind, now: datetime | None, *, created: datetime | None) -> dict[str, Any]:
     """The automatic fields a write sets, by attribute name (``created``: the creation time, if it sets it).
 
-    ``now`` is the client's time, which a model that stores none (``kind.timed``) needs not read.
+    ``now`` is the client's time: ``None`` for a model that stores none (``kind.timed`` is false).
     """
     stamps: dict[str, Any] = {}
     if created is not None and kind.created_at is not None:

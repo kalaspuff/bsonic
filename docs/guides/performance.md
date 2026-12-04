@@ -19,8 +19,8 @@ dict, and `model_dump()` to write):
 | find 100 | 296 µs | 321 µs | 400 µs | 262 µs | 335 µs | 456 µs | 520 µs |
 | find 10,000 | 21.1 ms | 30.7 ms | 37.7 ms | 19.5 ms | 26.1 ms | 41.3 ms | 60.4 ms |
 | find 100,000 | 251 ms | 388 ms | 470 ms | 230 ms | 373 ms | 518 ms | 1,066 ms |
-| insert one | 103 µs | 105 µs | | 90 µs | 128 µs | 147 µs | 137 µs |
-| insert 1,000 in one call | 7.6 ms | 8.0 ms | | 1.3 ms | 3.9 ms | 11.8 ms | 7.5 ms |
+| insert one | 102 µs | 107 µs | | 90 µs | 129 µs | 146 µs | 139 µs |
+| insert 1,000 in one call | 6.0 ms | 7.6 ms | | 1.4 ms | 3.8 ms | 11.9 ms | 7.6 ms |
 
 **Reads.** bsonic builds 100,000 models with 251 ms of the client's CPU: a third less than PyMongo
 spends on dicts of the same documents (373 ms), less than half of what dataclasses built from them
@@ -40,10 +40,12 @@ takes 470 ms: Rust decodes the values as for the others, and pydantic's validati
 
 **Writes** build their objects first, as an application does: bsonic's models and pydantic's
 check every value as they are made, and a dataclass becomes a dict with `asdict()`. Of the
-7.6 ms that 1,000 bsonic models took, building and checking the instances took about 3.3 ms and
-`batch_create()` 4.3 ms (measured apart, with the same documents): it runs each instance's hooks
+6.0 ms that 1,000 bsonic models took, building and checking the instances took about 2.1 ms and
+`batch_create()` 3.5 ms (measured apart, with the same documents): it runs each instance's hooks
 and model validators, sets its automatic fields, encodes it, and binds it to the document it
-stored, which an `insert_many()` of dicts (1.3 ms) does not. Pydantic models write in 8.0 ms,
+stored, which an `insert_many()` of dicts (1.4 ms) does not. A model's constructor is written out
+for its fields as its first instance is built, and sets a value that its check would keep as it is
+(a `str` for a `str` field, say) without running the check. Pydantic models write in 7.6 ms,
 pydantic validating them as they are built.
 
 The documents have 10 fields, one of them an embedded document of four (about 310 bytes of BSON
@@ -59,8 +61,8 @@ per call, round trips to a server on the same machine included, follows the same
 | find 100 | 375 µs | 401 µs | 481 µs | 355 µs | 404 µs | 525 µs | 590 µs |
 | find 10,000 | 23.0 ms | 32.6 ms | 39.7 ms | 21.0 ms | 28.0 ms | 43.2 ms | 62.3 ms |
 | find 100,000 | 270 ms | 409 ms | 488 ms | 249 ms | 391 ms | 537 ms | 1,085 ms |
-| insert one | 171 µs | 172 µs | | 157 µs | 182 µs | 203 µs | 192 µs |
-| insert 1,000 in one call | 9.4 ms | 9.7 ms | | 2.9 ms | 5.5 ms | 13.3 ms | 9.1 ms |
+| insert one | 161 µs | 164 µs | | 152 µs | 179 µs | 197 µs | 190 µs |
+| insert 1,000 in one call | 7.7 ms | 9.3 ms | | 3.0 ms | 5.4 ms | 13.4 ms | 9.1 ms |
 
 Measured with bsonic 0.1.0, PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15.0, against a
 standalone MongoDB 9.0.8 on the same machine, a VM on Apple silicon with 4 CPUs, with bsonic built
