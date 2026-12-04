@@ -172,7 +172,7 @@ async def change_streams(client: Client, users: Collection) -> None:
         async for change in stream:
             assert_type(change, dict[str, Any])
         assert_type(await stream.try_next(), dict[str, Any] | None)
-        assert_type(stream.resume_token, dict[str, Any] | None)
+        assert_type(stream.resume_token, bsonic.ResumeToken | None)
         token = stream.resume_token
     assert_type(users.database.watch(resume_after=token), bsonic.ChangeStream)
     assert_type(client.watch(start_at_operation_time=bsonic.Timestamp(1, 0)), bsonic.ChangeStream)
@@ -183,7 +183,7 @@ async def change_streams(client: Client, users: Collection) -> None:
     assert_type(await raw.try_next(), bsonic.RawBatch | None)
     users.watch(full_document="updateLookup")  # type: ignore[arg-type]
     users.watch(start_at_operation_time=5)  # type: ignore[arg-type]
-    client.watch(batch_size="10")  # type: ignore[arg-type]
+    client.watch(batch_size="10")  # type: ignore[call-overload]
 
 
 def errors(error: bsonic.DuplicateKeyError, bulk: bsonic.BulkWriteError) -> None:

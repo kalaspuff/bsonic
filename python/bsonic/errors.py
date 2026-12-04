@@ -18,6 +18,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     ├── ValidationError             an invalid request or value, refused before it is sent (.errors)
     │   ├── InvalidDocumentError    a value that cannot be stored as BSON
     │   └── DocumentDecodeError     a stored document that does not fit its model (.model, .id)
+    │       └── ChangeDecodeError   a change of a model's change stream that does not decode (.resume_token)
     ├── DocumentNotFoundError       no document of the model has the id (.model, .id)
     ├── ServerError                 MongoDB refused the operation
     │   ├── ConditionalCheckFailedError a write of one document whose condition did not hold (.document)
@@ -35,6 +36,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     │   └── ServerSelectionError    no suitable server within server_selection_timeout
     ├── OperationTimeoutError       the server's time limit or the client's timeout
     ├── BatchWriteError             writes of a batch failed, each with its error (.failed, .unsent, .result)
+    ├── ChangeStreamInvalidatedError a model's change stream ended: its collection was dropped (.resume_token)
     ├── WriteOutcomeUnknownError    a write or a commit whose outcome is unknown (not retryable)
     ├── AuthenticationError         the server refused the credentials
     ├── InvalidResponseError        a reply bsonic cannot read
@@ -90,6 +92,8 @@ __all__ = [
     "BatchWriteError",
     "BsonicError",
     "BulkWriteError",
+    "ChangeDecodeError",
+    "ChangeStreamInvalidatedError",
     "CommandError",
     "ConditionalCheckFailedError",
     "ConfigurationError",
@@ -202,6 +206,49 @@ class DocumentDecodeError(ValidationError):
         self.model = model
         self.id = id
         self.errors = tuple(errors)
+
+
+class ChangeDecodeError(DocumentDecodeError):
+    """A change of a model's change stream whose document (or update) does not fit the model.
+
+    The stream goes on after it: store ``.resume_token`` to resume after it, or read on. A change
+    of a subclass's stream that carries no document to tell its entity by (an image that expired,
+    an ``"update_lookup"`` that found the document deleted) raises it too.
+
+    Attributes:
+        resume_token: The token to resume after this change (``resume_after=``).
+        model: The model class the document was read as.
+        id: The id of the changed document, when known.
+        errors: A :class:`FieldError` for each field that does not fit.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        resume_token: Any = None,
+        model: type | None = None,
+        id: Any = None,
+        errors: Sequence[FieldError] = (),
+    ) -> None:
+        super().__init__(message, model=model, id=id, errors=errors)
+        self.resume_token = resume_token
+
+
+class ChangeStreamInvalidatedError(BsonicError):
+    """A model's change stream ended: its collection (or database) was dropped or renamed.
+
+    Go on after the invalidation with ``watch(start_after=error.resume_token)``, which works on
+    the collection created again.
+
+    Attributes:
+        resume_token: The token of the invalidation, for ``start_after=``.
+    """
+
+    def __init__(self, message: str, *, resume_token: Any = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.resume_token = resume_token
 
 
 class FieldNotLoadedError(BsonicError, AttributeError):

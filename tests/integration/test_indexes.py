@@ -458,3 +458,43 @@ async def test_mongodb_7_0_needs_the_shard_key_for_find_and_modify(models: bsoni
         (Order.customer_id == customer) & (Order.id == order.id), Order.status.set("packing")
     )
     assert claimed is not None
+
+
+# ---- change stream images ------------------------------------------------------------------------
+
+
+class Ledger(bsonic.Model, collection="ledgers", change_stream_images=True):
+    total: Attr[int] = field(default=0)
+
+
+class Entry(bsonic.Model, collection="entries", type_attribute="kind", change_stream_images=True):
+    amount: Attr[int] = field(default=0)
+
+
+class Credit(Entry, entity="credit"):
+    pass
+
+
+async def _images(models: bsonic.Client, name: str) -> Any:
+    reply = await models.model(Ledger).collection.database.command(
+        {"listCollections": 1, "filter": {"name": {"$eq": name}}}
+    )
+    (entry,) = reply["cursor"]["firstBatch"]
+    return entry["options"].get("changeStreamPreAndPostImages")
+
+
+async def test_ensure_indexes_makes_collections_keep_change_stream_images(models: bsonic.Client) -> None:
+    ledgers = models.model(Ledger).collection
+    report = await models.ensure_indexes(Ledger, Member)
+    assert report.change_stream_images == (ledgers.full_name,)  # created so
+    assert await _images(models, "ledgers") == {"enabled": True}
+    assert (await models.plan_indexes(Ledger)).change_stream_images == ()
+    assert (await models.ensure_indexes(Ledger)).change_stream_images == ()
+    # A collection that exists without images is changed (collMod); a subclass stands for its base.
+    entries = models.model(Credit).collection
+    await entries.insert_one({"amount": 1})
+    assert (await models.plan_indexes(Credit)).change_stream_images == (entries.full_name,)
+    assert await _images(models, "entries") is None  # planning changes nothing
+    assert (await models.ensure_indexes(Credit)).change_stream_images == (entries.full_name,)
+    assert await _images(models, "entries") == {"enabled": True}
+    assert (await models.ensure_indexes(Member)).change_stream_images == ()

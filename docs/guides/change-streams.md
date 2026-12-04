@@ -6,9 +6,91 @@ or a sharded cluster; for development, a single-node replica set will do (`mongo
 then `rs.initiate()`, or `python scripts/mongodb.py serve --topology replset` in a checkout of
 bsonic).
 
-## Watching
+## Models
 
-`collection.watch()`, `database.watch()` and `client.watch()` return a `ChangeStream`. Nothing is
+`client.model(Order).watch()` reports the changes to a model's documents as `Change[Order]`
+objects, with the documents as instances of the model:
+
+```python
+class Order(bsonic.Model, collection="orders", change_stream_images=True):
+    status: Attr[str]
+    total: Attr[int]
+
+
+async with client.model(Order).watch(full_document="when_available") as stream:
+    async for change in stream:
+        match change.operation_type:
+            case "insert" | "replace":
+                await index(change.new)  # an Order
+            case "update":
+                if change.update.touches(Order.status):
+                    await notify(change.new)
+            case "delete":
+                await unindex(change.id)
+        await checkpoints.store(change.resume_token.to_text())  # after the effect: at least once
+```
+
+A `Change` has:
+
+| Attribute | What it holds |
+| --- | --- |
+| `operation_type` | `"insert"`, `"update"`, `"replace"` or `"delete"` (`operations=` chooses which are reported; MongoDB may report an update as a replace, so handlers of updates take replaces too) |
+| `id`, `key` | The document's id, typed as the model's, and its whole key (`documentKey`: the `_id`, and the shard key's fields on a sharded collection) |
+| `new` | The document after the change: what an insert or a replace wrote; for an update, what `full_document=` asks for (else `None`) |
+| `old` | The document before an update, a replace or a delete, with `full_document_before_change=` (else `None`) |
+| `update` | What an update changed (`None` for other operations): `updated` (the values set, by stored path, typed as the model's fields read them), `removed`, `truncated`, `touches(path)` and `get(path)` |
+| `model` | The model watched; `type(change.new)` is the document's class |
+| `resume_token`, `cluster_time`, `wall_time`, `namespace` | Where to resume after the change, when it was made, and its collection (`"shop.orders"`) |
+| `event` | MongoDB's change event, without the documents decoded above |
+
+`change.update.touches(Order.address)` is true when the update set the address, a field inside
+it (`address.city`), or removed or truncated one; `change.update.get(Order.status)` is the value
+it set there, typed (`str | None`). Instances of `change.new` and `change.old` are bound to the
+repository, as those a read returns.
+
+**Images.** `full_document="update_lookup"` reads the document as it is when the change is read
+(it may hold later writes, and is `None` once the document was deleted). `"when_available"` and
+`"required"` read the document as the update left it (the post-image), and
+`full_document_before_change="when_available"` or `"required"` the document before the change
+(the pre-image), which the collection keeps when the model declares
+`change_stream_images=True` and `client.ensure_indexes()` has run. Asking for images of a model
+without it raises `ConfigurationError` before anything is sent. With `"when_available"` a
+missing image is `None`; with `"required"` the server fails the stream.
+
+**Polymorphic models.** A base model's stream reads each document as its entity's class. A
+subclass's stream reports its own entities' changes and drops the others', telling them apart by
+the document's type attribute: an update tells its entity only with `full_document=` or
+`full_document_before_change=`, and a delete only with `full_document_before_change=`, so a
+subclass's `watch()` without them for those operations raises `ConfigurationError`. A change that
+comes without any document (an image that expired, an `"update_lookup"` of a deleted document)
+raises `ChangeDecodeError`, rather than being taken for another entity's.
+
+**Several models.** `client.watch(Order, Payment)` watches several models' collections in one
+stream of `Change[Order | Payment]`: one collection's stream, their database's, or the
+deployment's, filtered on the server to the models' collections. `change.model` says which model
+a change is of. A model and its subclass cannot be watched together: the model's stream reports
+the subclass's changes already.
+
+**Errors.** A change whose document, key or updated fields do not fit the model raises
+`ChangeDecodeError` (a `DocumentDecodeError`, with `.errors` naming the fields), and the stream
+goes on after it: `.resume_token` is the token after the change. Dropping or renaming the
+collection raises `ChangeStreamInvalidatedError`, and the stream ends; go on with
+`watch(start_after=error.resume_token)`. A stream of several collections is not invalidated by
+dropping one of them.
+
+**Large events.** A change event over 16 MiB (a large document with both images) is sent in
+fragments (`$changeStreamSplitLargeEvent`, which bsonic adds to every model stream); the stream
+joins them into one change, and its resume token never stops between fragments.
+
+**Resume tokens** are `bsonic.ResumeToken`s, read-only mappings that `to_text()` turns into text
+to store and `ResumeToken.from_text()` reads back. `resume_after=`, `start_after=` and
+`start_at=` (a `Timestamp`, such as `change.cluster_time`) say where a stream starts, as below;
+`raw_pipeline=` adds stages after bsonic's own, raw MongoDB.
+
+## Watching documents
+
+`collection.watch()`, `database.watch()` and `client.watch()` return a `ChangeStream` of change
+events as dicts. Nothing is
 sent until it starts: when it is entered (`async with`), started (`await stream.start()`) or first
 read. Changes made after it started are reported, so start it before the writes you want to see:
 
@@ -68,7 +150,8 @@ with `full_document=`:
 `"required"` adds `fullDocumentBeforeChange` to update, replace and delete events (the
 pre-image).
 
-Post- and pre-images are kept only for collections that ask for them:
+Post- and pre-images are kept only for collections that ask for them (for models, declare
+`change_stream_images=True` and run `client.ensure_indexes()`):
 
 ```python
 await database.command({"collMod": "orders", "changeStreamPreAndPostImages": {"enabled": True}})
@@ -147,7 +230,8 @@ A standalone server has no change streams: starting one raises `UnsupportedTopol
 `ConfigurationError`, not retryable) with MongoDB's code 40573, refused before anything is sent
 when the client already knows it is connected to a standalone server.
 
-See the [configuration reference](../reference/configuration.md#collectionwatch) for every
-option, and the [examples](../../examples/README.md).
+See the configuration reference for every option ([`Repository.watch`](../reference/configuration.md#repositorywatch),
+[`Collection.watch`](../reference/configuration.md#collectionwatch)), and the
+[examples](../../examples/README.md).
 
 [change-events]: https://www.mongodb.com/docs/v8.0/reference/change-events/

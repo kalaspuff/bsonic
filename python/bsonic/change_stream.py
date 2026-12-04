@@ -15,11 +15,13 @@ replica set or a sharded cluster. See ``docs/guides/change-streams.md``.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import deque
-from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Literal, Self, override
+from collections.abc import Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, Literal, Self, final, override
 
-from bsonic._core import RawBatch
+from bsonic import _core
+from bsonic._core import BsonicError, RawBatch
 from bsonic._utils import count, seconds
 from bsonic.concerns import NONE, Concerns, scoped_core
 from bsonic.types import Timestamp
@@ -37,10 +39,6 @@ if TYPE_CHECKING:
 __all__ = ["ChangeStream", "FullDocument", "FullDocumentBeforeChange", "RawBatchChangeStream", "ResumeToken"]
 
 type Document = dict[str, Any]
-#: A resume token: the ``_id`` of a change event (``{"_data": "8263..."}``), or the token of a
-#: batch. Store it as it is (it is BSON: a dict of strings) and pass it to ``resume_after=`` or
-#: ``start_after=``.
-type ResumeToken = dict[str, Any]
 #: What update events carry as their ``fullDocument``: ``"default"`` (nothing; inserts and
 #: replaces carry the document anyway), ``"update_lookup"`` (the document as it is when the event
 #: is read), ``"when_available"`` or ``"required"`` (the post-image the update left, which the
@@ -107,8 +105,8 @@ def watch_arguments(
     return list(pipeline), {
         "full_document": full_document,
         "full_document_before_change": full_document_before_change,
-        "resume_after": resume_after,
-        "start_after": start_after,
+        "resume_after": None if resume_after is None else dict(resume_after),
+        "start_after": None if start_after is None else dict(start_after),
         "start_at_operation_time": operation_time,
         "batch_size": count(batch_size, "batch_size"),
         "max_await_time": seconds(max_await_time, "max_await_time"),
@@ -116,6 +114,97 @@ def watch_arguments(
         "collation": collation,
         "comment": comment,
     }
+
+
+@final
+class ResumeToken(Mapping[str, Any]):
+    """Where a change stream goes on: pass it to ``resume_after=`` or ``start_after=``.
+
+    It is MongoDB's resume token (the ``_id`` of a change event, or the token of a batch), a BSON
+    document such as ``{"_data": "8263..."}``, as a read-only mapping that equals the dict it
+    holds. Store it as text, which :meth:`to_text` makes and :meth:`from_text` reads back::
+
+        await checkpoints.store(stream.resume_token.to_text())
+        ...
+        token = bsonic.ResumeToken.from_text(await checkpoints.load())
+        async with orders.watch(resume_after=token) as stream:
+            ...
+
+    Args:
+        document: The token's document (``change["_id"]``, or a dict that a token was stored as).
+    """
+
+    __slots__ = ("_document",)
+
+    _document: dict[str, Any]
+
+    def __init__(self, document: Mapping[str, Any]) -> None:
+        if not isinstance(document, Mapping):
+            raise TypeError(f"a resume token is a mapping (such as change['_id']), got {type(document).__name__}")
+        self._document = dict(document)
+
+    @classmethod
+    def _of(cls, document: dict[str, Any]) -> ResumeToken:
+        """A token of a document the server sent (kept, not copied)."""
+        token = object.__new__(cls)
+        token._document = document
+        return token
+
+    @classmethod
+    def from_text(cls, text: str) -> ResumeToken:
+        """The token that :meth:`to_text` wrote.
+
+        Raises:
+            ValueError: ``text`` is not the text of a resume token.
+        """
+        if not isinstance(text, str):
+            raise TypeError(f"from_text() takes a str, got {type(text).__name__}")
+        try:
+            data = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+            document = _core.decode(data)
+        except (ValueError, BsonicError) as error:
+            raise ValueError("not the text of a resume token (ResumeToken.to_text() writes it)") from error
+        return cls._of(document)
+
+    def to_text(self) -> str:
+        """The token as text (URL-safe base64 of its BSON, without padding), for :meth:`from_text`."""
+        return base64.urlsafe_b64encode(_core.encode(self._document)).rstrip(b"=").decode("ascii")
+
+    @override
+    def __getitem__(self, key: str) -> Any:
+        return self._document[key]
+
+    @override
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._document)
+
+    @override
+    def __len__(self) -> int:
+        return len(self._document)
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, ResumeToken):
+            return self._document == other._document
+        if isinstance(other, Mapping):
+            return self._document == dict(other)
+        return NotImplemented
+
+    @override
+    def __hash__(self) -> int:
+        return hash(self.to_text())
+
+    @override
+    def __repr__(self) -> str:
+        return f"ResumeToken({self._document!r})"
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (ResumeToken, (self._document,))
+
+
+def _token(value: Any) -> ResumeToken | None:
+    """The resume token of a document the server sent (``None`` when it is not one)."""
+    return ResumeToken._of(value) if isinstance(value, dict) else None
 
 
 class _Stream[T]:
@@ -180,7 +269,7 @@ class _Stream[T]:
                 self._core = None
         if self._closed:  # closed while the batch was on its way
             return None
-        return batch, token
+        return batch, _token(token)
 
     async def start(self) -> Self:
         """Opens the stream on the server: changes from now on are reported.
@@ -264,8 +353,9 @@ class ChangeStream(_Stream[list[Document]]):
         buffer = self._buffer
         change = buffer.popleft()
         if buffer:
-            token = change.get("_id")
-            self._resume_token = token if isinstance(token, dict) else self._resume_token
+            token = _token(change.get("_id"))
+            if token is not None:
+                self._resume_token = token
         else:
             self._resume_token = self._batch_token
         return change
@@ -442,14 +532,14 @@ def change_stream(
     return ChangeStream(client, open_stream, target)
 
 
-def raw_batch_change_stream(
+def raw_opener(
     client: Client,
     target: Database | Collection | None,
     pipeline: list[Mapping[str, Any]],
     options: dict[str, Any],
     concerns: Concerns = NONE,
-) -> RawBatchChangeStream:
-    """A :class:`RawBatchChangeStream` of a collection, a database or (``None``) the deployment."""
+) -> Open[RawBatch]:
+    """Opens a stream of raw batches of a collection, a database or (``None``) the deployment."""
     database, collection = _names(target)
 
     async def open_stream() -> CoreChangeStream[RawBatch]:
@@ -460,4 +550,15 @@ def raw_batch_change_stream(
             lambda stats: core.watch(database, collection, pipeline, raw=True, stats=stats, **options),
         )
 
-    return RawBatchChangeStream(client, open_stream, target)
+    return open_stream
+
+
+def raw_batch_change_stream(
+    client: Client,
+    target: Database | Collection | None,
+    pipeline: list[Mapping[str, Any]],
+    options: dict[str, Any],
+    concerns: Concerns = NONE,
+) -> RawBatchChangeStream:
+    """A :class:`RawBatchChangeStream` of a collection, a database or (``None``) the deployment."""
+    return RawBatchChangeStream(client, raw_opener(client, target, pipeline, options, concerns), target)

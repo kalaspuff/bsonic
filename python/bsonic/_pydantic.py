@@ -1190,6 +1190,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         undeclared: Literal["keep", "forbid"] | None = None,
         on_decode_error: DecodeErrorPolicy | None = None,
         validate_reads: bool | None = None,
+        change_stream_images: bool | None = None,
         **kwargs: Any,
     ) -> None:
         # The class keywords that are not pydantic's configuration (ConfigDict) come here.
@@ -1206,6 +1207,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
             undeclared=undeclared,
             on_decode_error=on_decode_error,
             validate_reads=validate_reads,
+            change_stream_images=change_stream_images,
         )
         check_concrete_bases(cls.__name__, bases)
         type.__setattr__(cls, "__bsonic_options__", options)

@@ -112,6 +112,8 @@ class IndexReport:
         modified: Indexes whose TTL or ``hidden`` changed in place (``modify=True``).
         unchanged: Declared indexes that exist as declared.
         undeclared: Indexes of the collections that no model declares: left alone.
+        change_stream_images: The collections (full names) that now keep pre- and post-images
+            for change streams, as their models declare (``change_stream_images=True``).
     """
 
     created: tuple[IndexEntry, ...] = ()
@@ -119,6 +121,7 @@ class IndexReport:
     modified: tuple[IndexEntry, ...] = ()
     unchanged: tuple[IndexEntry, ...] = ()
     undeclared: tuple[IndexEntry, ...] = ()
+    change_stream_images: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -653,6 +656,22 @@ class _CollectionPlan:
     adopted: list[IndexEntry]
     unchanged: list[IndexEntry]
     undeclared: list[IndexEntry]
+    #: Whether pre- and post-images are to be turned on, and whether the collection exists.
+    images: bool = False
+    exists: bool = True
+
+
+#: The collection option that keeps pre- and post-images for change streams.
+_IMAGES: Final = "changeStreamPreAndPostImages"
+
+
+async def _collection_info(collection: Collection) -> Mapping[str, Any] | None:
+    """The collection's entry of ``listCollections`` (its options), ``None`` when it does not exist."""
+    reply = await collection.database.command(
+        {"listCollections": 1, "filter": {"name": {"$eq": collection.name}}, "nameOnly": False}
+    )
+    batch = (reply.get("cursor") or {}).get("firstBatch") or []
+    return batch[0] if batch else None
 
 
 def _entry(collection: Collection, name: str, keys: Any) -> IndexEntry:
@@ -678,6 +697,11 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
         declared = model_indexes(model)
         existing = {index["name"]: index for index in await collection.list_indexes()}
         plan = _CollectionPlan(collection, [], [], [], [], [])
+        if type.__getattribute__(model, "__bsonic_options__").change_stream_images:
+            info = await _collection_info(collection)
+            plan.exists = info is not None
+            options = (info or {}).get("options") or {}
+            plan.images = (options.get(_IMAGES) or {}).get("enabled") is not True
         claimed: set[str] = {"_id_"}
         for index in declared:
             found = existing.get(index.name)
@@ -730,6 +754,7 @@ def _report(plans: Sequence[_CollectionPlan]) -> IndexReport:
         modified=tuple(_entry(plan.collection, index.name, index.keys) for plan in plans for index, _ in plan.modify),
         unchanged=tuple(entry for plan in plans for entry in plan.unchanged),
         undeclared=tuple(entry for plan in plans for entry in plan.undeclared),
+        change_stream_images=tuple(plan.collection.full_name for plan in plans if plan.images),
     )
 
 
@@ -756,6 +781,8 @@ async def _ensure(client: Client, models: Sequence[type], *, modify: bool) -> In
     plans = await _plans(client, models, modify=modify)
     for plan in plans:
         collection = plan.collection
+        if plan.images:
+            await _keep_images(collection, exists=plan.exists)
         if plan.create:
             try:
                 await collection.create_indexes([index.to_index() for index in plan.create])
@@ -776,3 +803,19 @@ async def _ensure(client: Client, models: Sequence[type], *, modify: bool) -> In
                 change["hidden"] = index.hidden
             await collection.database.command({"collMod": collection.name, "index": change})
     return _report(plans)
+
+
+async def _keep_images(collection: Collection, *, exists: bool) -> None:
+    """Makes the collection keep pre- and post-images: creates it so, or changes it (``collMod``)."""
+    from bsonic.errors import CommandError
+
+    option = {_IMAGES: {"enabled": True}}
+    if not exists:
+        try:
+            await collection.database.command({"create": collection.name, **option})
+        except CommandError as error:
+            if error.code != 48:  # NamespaceExists: created meanwhile, changed below
+                raise
+        else:
+            return
+    await collection.database.command({"collMod": collection.name, **option})
