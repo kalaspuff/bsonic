@@ -250,14 +250,85 @@ def test_fields_may_be_named_as_builtins_and_as_the_constructors_own_names() -> 
 
 
 def test_the_constructor_takes_the_fields_as_keyword_arguments_only() -> None:
-    parameters = inspect.signature(Country).parameters
-    assert [(name, parameter.kind) for name, parameter in parameters.items()] == [
-        ("id", inspect.Parameter.KEYWORD_ONLY),
-        ("name", inspect.Parameter.KEYWORD_ONLY),
-        ("_values", inspect.Parameter.VAR_KEYWORD),
-    ]
+    class Region(bsonic.Model, collection="regions"):
+        id: Attr[str] = bsonic.id_field()
+        name: Attr[str]
+        population: Attr[int] = field(default=0)
+        tags: Attr[list[str]] = field(default_factory=list)
+        created_at: Attr[datetime] = bsonic.created_at()
+
+    # The same before the class's first instance is built (it compiles its __init__) and after (#39).
+    for _ in range(2):
+        assert str(inspect.signature(Region)) == (
+            "(*, id: str, name: str, population: int = 0, tags: list[str] = <factory>) -> None"
+        )
+        Region(id="eu", name="Europe")
     with pytest.raises(TypeError, match="positional argument"):
         Country("SE", name="Sweden")  # type: ignore[misc]
+
+
+def test_the_signature_of_an_embedded_document_and_of_a_model_with_an_object_id() -> None:
+    class Place(bsonic.Document):
+        city: Attr[str]
+        zone: Attr[str | None] = field(default=None)
+
+    class Visit(bsonic.Model, collection="visits"):
+        place: Attr[Place]
+
+    assert str(inspect.signature(Place)) == "(*, city: str, zone: str | None = None) -> None"
+    parameters = inspect.signature(Visit).parameters
+    assert [(name, parameter.annotation, repr(parameter.default)) for name, parameter in parameters.items()] == [
+        ("id", ObjectId, "<factory>"),
+        ("place", Place, repr(inspect.Parameter.empty)),
+    ]
+
+
+def test_abstract_classes_and_classes_that_define_init_keep_their_signatures() -> None:
+    class Greeting(bsonic.Model, collection="greetings"):
+        text: Attr[str]
+
+        def __init__(self, *, text: str = "hello") -> None:
+            values: dict[str, Any] = {"text": text}
+            super().__init__(**values)
+
+    assert str(inspect.signature(Greeting)) == "(*, text: 'str' = 'hello') -> 'None'"
+    assert list(inspect.signature(Named).parameters) == ["values"]
+    assert list(inspect.signature(bsonic.Model).parameters) == ["values"]
+
+    class Signed(bsonic.Model, collection="signed"):
+        text: Attr[str]
+        __signature__ = inspect.Signature([inspect.Parameter("words", inspect.Parameter.KEYWORD_ONLY)])
+
+    assert str(inspect.signature(Signed)) == "(*, words)"
+
+
+def test_the_signature_shows_a_copy_of_a_mutable_default() -> None:
+    class Shelf(bsonic.Model, collection="shelves"):
+        tags: Attr[list[str]] = field(default=["a"])
+
+    inspect.signature(Shelf).parameters["tags"].default.append("x")
+    assert Shelf().tags == ["a"]
+    assert inspect.signature(Shelf).parameters["tags"].default == ["a"]
+
+
+def test_the_signature_waits_for_the_classes_that_annotations_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    namespace: dict[str, Any] = {"__annotations__": {"stop": "Attr[LaterStop]"}, "__module__": __name__}
+    trip = type(bsonic.Model)("Trip", (bsonic.Model,), namespace, collection="trips")
+    assert list(inspect.signature(trip).parameters) == ["values"]
+
+    class Stop(bsonic.Document):
+        name: Attr[str]
+
+    monkeypatch.setitem(globals(), "LaterStop", Stop)
+    parameters = inspect.signature(trip).parameters
+    assert (list(parameters), parameters["stop"].annotation) == (["id", "stop"], Stop)
+
+
+def test_a_field_named_like_a_keyword_leaves_the_generic_signature() -> None:
+    namespace: dict[str, Any] = {"__annotations__": {"name": "Attr[str]", "class": "Attr[str]"}, "__module__": __name__}
+    lesson = type(bsonic.Model)("Lesson", (bsonic.Model,), namespace, collection="lessons")
+    assert list(inspect.signature(lesson).parameters) == ["values"]
+    assert getattr(lesson(name="a", **{"class": "b"}), "class") == "b"
 
 
 def test_a_class_that_defines_init_keeps_it() -> None:

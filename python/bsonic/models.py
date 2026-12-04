@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import copy as _copy
 import difflib
+import inspect
 import keyword
 import linecache
 import re
@@ -446,6 +447,61 @@ def _refuse_indexes_of_embedded(name: str, infos: Mapping[str, Declared]) -> Non
         )
 
 
+class _Factory:
+    """The default of a parameter whose field has a default factory, shown as ``dataclasses`` shows it."""
+
+    __slots__ = ()
+
+    @override
+    def __repr__(self) -> str:
+        return "<factory>"
+
+
+_FACTORY: Final = _Factory()
+
+
+class _ConstructorSignature:
+    """``inspect.signature()`` of a model or document class: the fields its constructor takes.
+
+    A concrete class compiles its ``__init__`` as its first instance is built; before that,
+    ``inspect.signature()`` would read the generic constructor's ``(**values)``. As a descriptor
+    of the metaclass, this answers for the class from the start, the same before and after (#39).
+    A class whose body, or a base's, defines ``__signature__`` or ``__init__`` keeps its own.
+    """
+
+    def __get__(self, cls: type | None, meta: type | None = None) -> inspect.Signature | None:
+        return None if cls is None else _constructor_signature(cls)
+
+
+def _constructor_signature(cls: type) -> inspect.Signature | None:
+    """The fields that ``cls()`` takes, as keyword-only parameters; ``None``: the constructor's own."""
+    options = type.__getattribute__(cls, "__dict__").get("__bsonic_options__")
+    if options is None or options.abstract:
+        return None
+    init = type.__getattribute__(cls, "__init__")
+    if init is not Document.__dict__["__init__"] and not getattr(init, "__bsonic_compiled__", False):
+        return None  # a class of the application's defines __init__
+    try:
+        schema = schema_of(cls)
+    except NameError:  # an annotation names a class not defined yet: the generic signature until it is
+        return None
+    if not all(spec.name.isidentifier() and not keyword.iskeyword(spec.name) for spec in schema.init_fields):
+        return None  # a field no parameter can be named after (a keyword, in a class built with type())
+    parameters = []
+    for spec in schema.init_fields:
+        _, _, how, payload = spec.step
+        if how == REQUIRED:
+            default = inspect.Parameter.empty
+        elif how == FACTORY:
+            default = _FACTORY
+        else:  # a copy of a mutable default, which each instance gets a copy of
+            default = _copy.deepcopy(payload) if how == COPY else payload
+        parameters.append(
+            inspect.Parameter(spec.name, inspect.Parameter.KEYWORD_ONLY, default=default, annotation=spec.annotation)
+        )
+    return inspect.Signature(parameters, return_annotation=None)
+
+
 class ModelMeta(type):
     """The metaclass of models and embedded documents.
 
@@ -453,6 +509,8 @@ class ModelMeta(type):
     class a metaclass of its own whose properties return the fields' paths, and checks the class
     keywords.
     """
+
+    __signature__ = _ConstructorSignature()
 
     def __new__(  # noqa: D102 - the class's documentation covers it
         mcs,
