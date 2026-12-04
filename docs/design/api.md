@@ -431,13 +431,14 @@ class User(bsonic.Model, collection="users", on_decode_error="skip"):
 
 - `on_decode_error=`, a class keyword and a query method, says what a read of several documents
   does with one that fails: `"raise"` (the default) raises `DocumentDecodeError`, `"skip"` leaves
-  it out and emits a `document.skipped` event naming the model, the id and the field, and a
-  function receives the error and returns an instance or `None`. `get()` and `refresh()` always
-  raise.
+  it out and emits a `document.skipped` event naming the model, the collection and the fields
+  (not the id: events are logged, and ids can be personal data), and a function receives the
+  error and returns an instance or `None`. `get()` and `refresh()` always raise.
 - An `@bsonic.upgrade` classmethod receives a document that failed to decode, as a `dict`, and
   returns it upgraded for bsonic to decode again. It runs only on documents that fail, so those
-  of the current shape stay on the fast path. `save()` of an upgraded instance writes every
-  field, so a background job that saves each document migrates the collection.
+  of the current shape stay on the fast path. `save()` of an upgraded instance compares it with
+  the stored bytes rather than with their decoding, so it writes what the upgrade changed, and a
+  background job that saves each document migrates the collection.
 - `read_names=` reads a renamed field from its old stored names too. `save()` of an instance read
   that way writes the field under its stored name and removes the old key. Filters use the stored
   name only, so queries by it miss documents not yet rewritten.
@@ -635,8 +636,9 @@ cards = await Card.find(client).all()  # adds {kind: {$eq: "card"}}
 
 - The entity name is stored in `type_attribute` (`"_type"` by default), dynamoxy's names for
   the same idea.
-- A read through a subclass filters on its entity, and on its subclasses' entities. A read
-  through a base class decodes each document as its entity's class. A document whose entity no
+- A read through a subclass filters on its entity, and on its subclasses' entities, as do its
+  writes by id and by filter (`put()`, which replaces by id, does not). A read through a base
+  class decodes each document as its entity's class. A document whose entity no
   class declares decodes as the base, or raises `DocumentDecodeError` when the base is
   `abstract=True`.
 - A subclass's indexes and unique fields cover its own documents: bsonic adds a partial filter on
@@ -1091,6 +1093,8 @@ sends nothing and returns.
 - Why `save()` of a new instance never overwrites: an instance built from a request body can
   carry any id, and saving it must not replace someone else's document. Overwriting is `put()`,
   by name. dynamoxy's `save()` of a new unversioned instance is `put()`.
+- `delete()` of an instance leaves it not loaded (`is_loaded` is false): `save()` would create
+  the document again.
 - Why a loaded instance whose document is gone raises `DocumentNotFoundError` instead of
   writing the document again, versioned or not: `save()` writes changes to the document that was
   read, and a deleted document stays deleted. `put()` writes it again. This differs from dynamoxy,
@@ -1167,10 +1171,14 @@ user, created = await users.get_or_create(User.email == email, name="Ada")
   `condition=`. When nothing matches, one read by id tells which error to raise:
   `DocumentNotFoundError`, `VersionConflictError` or `ConditionalCheckFailedError`. The extra
   read happens only on failure.
+- `update(instance)` with no actions sets `updated_at` and a new version only, which proves
+  that the version is still the one read.
 - `upsert=True` must create a complete document. Fields that the actions leave alone get their
-  defaults through `$setOnInsert`, as do `created_at` and the version. A required field without a
-  default must be set by an action, or bsonic raises `ValueError` before any I/O, as dynamoxy
-  does.
+  defaults (an instance's values) through `$setOnInsert`, as do `created_at`, the version and the
+  type attribute of a polymorphic model. A required field without a default must be set by an
+  action, or bsonic raises `ValueError` before any I/O, as dynamoxy does. An action on part of a
+  field (`User.address.city.set(...)`, except a key of a dict field) is refused too, since the
+  insert would create the field with that part only.
 - MongoDB's `findOneAndUpdate` copies the document to a side collection on every replica set
   member so that it can be retried, and recommends `updateOne` where the result is not needed
   ([`findOneAndUpdate`][find-one-and-update]). `update(..., returning=False)` sends `updateOne`,
@@ -1193,11 +1201,16 @@ order = await orders.find_one_and_update(
     Order.status == "placed", Order.status.set("packing"), sort=Order.placed_at
 )  # claims the oldest placed order atomically
 gone = await orders.find_one_and_delete(Order.status == "cancelled", sort=Order.placed_at)
-result = await users.update_many(User.last_seen < cutoff, User.active.set(False))  # .matched, .modified
+result = await users.update_many(User.last_seen < cutoff, User.active.set(False))  # .matched_count, .modified_count
 removed = await users.delete_many(User.active == False)  # a count
 ```
 
 - Writes by filter run no instance hooks, as dynamoxy's writes by key run none.
+- The guards of their actions join the filter, so a document that an action would take out of
+  its field's bounds is not matched, rather than refused.
+- `find_one_and_update(..., upsert=True)` completes the document as `update()` does, with the
+  filter's equalities, and an id from the id field's default.
+- `delete_many()` takes a condition: `bsonic.raw_filter({})` deletes every document.
 - On a sharded model and a 7.0 server, `find_one_and_update()` and `find_one_and_delete()` need
   the full shard key in the filter ([section 3.12](#312-shard-keys)).
 - `update_many()` and `delete_many()` are not retryable writes ([retryable writes][retryable-writes]).

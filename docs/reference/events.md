@@ -22,3 +22,4 @@ contents.
 | `hook.failed` | `bsonic.hook` | error | Python | An event hook raised an exception (the operation was not affected). |
 | `events.dropped` | `bsonic.events` | warning | Python | Core events were dropped because the event buffer was full. |
 | `transaction.retry` | `bsonic.transaction` | info | Python | run_transaction() runs a transaction again after MongoDB aborted it, or sends its commit again after an unknown outcome. |
+| `document.skipped` | `bsonic.document` | warning | Python | A query left out a document that does not fit its model (on_decode_error="skip"); the event names the model, the collection and the fields, never the id or the values. |

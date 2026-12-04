@@ -37,9 +37,9 @@ instances (`ada.age` is `int | None`) and the paths on the class (`User.age` is
 `Attr[int | None]`), which build conditions and updates ([Queries and updates](queries.md)).
 Reading a value runs no Python code: values live in the instance's `__slots__`.
 
-Reading and writing models through a client (repositories) comes in the next release. Until
-then, `to_document()` and `from_document()` convert to and from the documents that the client's
-collections take.
+A client's repositories read and write them ([Reading and writing models](repositories.md));
+`to_document()` and `from_document()` convert to and from the documents that collections of
+dicts take.
 
 ## Fields
 
@@ -291,7 +291,7 @@ that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).
 | `instance.to_dict()` | The values by Python name, embedded documents as dicts |
 | `instance.copy(**changes)` | A new instance with the same values and the same id; `copy(id=bsonic.ObjectId())` for a new document |
 | `instance.validate()` | Every field and model validator again |
-| `copy.copy()`, `copy.deepcopy()`, `copy.replace()`, `pickle` | Exact duplicates |
+| `copy.copy()`, `copy.deepcopy()`, `copy.replace()`, `pickle` | Exact duplicates (an unpickled one is not bound to a repository) |
 | `==` | The same class and the same values; instances are not hashable |
 
 Instances that bsonic reads are built without `__init__` and without validation: Rust checks

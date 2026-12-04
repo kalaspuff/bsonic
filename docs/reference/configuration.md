@@ -15,7 +15,7 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `uri` | `"mongodb://localhost:27017"` | The connection string (`mongodb://` or `mongodb+srv://`): hosts, TLS, credentials, `replicaSet`, read and write concerns, ... |
+| `uri` | `"mongodb://localhost:27017"` | The connection string (`mongodb://` or `mongodb+srv://`): hosts, TLS, credentials, `replicaSet`, read and write concerns, ...; its database (`mongodb://host/app`) holds the collections of models whose class names none |
 | `app_name` | `None` | The application name the server shows in its logs, `currentOp` and the profiler |
 | `username` | `None` | The user to authenticate as (instead of the connection string's) |
 | `password` | `None` | The user's password; needs `username`; never shown by `repr()` or in messages |
@@ -36,6 +36,8 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `slow_operation_threshold` | `None` (off) | Operations slower than this emit `operation.slow` |
 | `logging` | `None` | `LoggingConfig`; default: every event to the `bsonic.*` loggers at its default level |
 | `event_buffer` | `10000` | Core events buffered for hooks and logging before new ones are dropped (`events.dropped`) |
+| `collection_prefix` | `""` | Put before the collection name of every model and of `client.collection(name)` (`"dev_"`), to keep environments that share a deployment apart |
+| `collection_names` | `None` | Collection names in place of the ones models declare (`{"users": "users_v2"}`); they take no prefix |
 
 ## `WriteConcern(...)`
 

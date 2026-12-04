@@ -1,0 +1,255 @@
+# Reading and writing models
+
+A repository reads a model's documents into instances, finds them with typed queries, and writes
+instances back. `client.model(User)` is the repository of `User` on that client; instances that a
+repository read or wrote remember it, so they write themselves.
+
+```python
+from datetime import datetime
+
+import bsonic
+from bsonic import Attr, field
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str]
+    name: Attr[str] = field(min_length=1)
+    age: Attr[int | None] = field(default=None, ge=0)
+    visits: Attr[int] = field(default=0, ge=0)
+    tags: Attr[list[str]] = field(default_factory=list, max_length=20)
+    created_at: Attr[datetime] = bsonic.created_at()
+    updated_at: Attr[datetime] = bsonic.updated_at()
+    version: Attr[str] = bsonic.version()
+
+
+client = bsonic.Client("mongodb://localhost:27017/app")  # the database of the models: app
+users = client.model(User)  # the same repository on every call
+
+ada = await User.create(client, email="ada@example.com", name="Ada")  # a new document only
+ada.name = "Ada Lovelace"
+await ada.save()  # {"$set": {"name": ...}}, if nobody wrote ada since it was read
+await ada.increment(User.visits)  # atomic; ada holds the stored result
+adults = await users.find(User.age >= 18).sort(User.name).limit(50).all()
+```
+
+## Repositories
+
+| | |
+| --- | --- |
+| `client.model(User)` | The repository of `User` on the client, built on first use without I/O |
+| `User.get(client, id)`, `User.find(client, ...)`, `User.create(client, **values)` | `client.model(User).get(id)`, `.find(...)`, `.create(User(**values))`: the client comes first, so a field can be named `client` |
+| `instance.create(client)` | Inserts an instance built elsewhere and binds it |
+| `client.model(User).with_options(read_preference=..., ...)` | The repository with other settings for its collection |
+| `class UserRepository(bsonic.Repository[User])` | A repository of your own, for the queries of an aggregate: `UserRepository(client)` |
+
+A model's collection is in the database its class names (`database="..."`), else in the connection
+string's (`mongodb://host/app`). `Client(collection_prefix="dev_")` puts a prefix before every
+collection name, and `collection_names={"users": "users_v2"}` maps a name to another (which takes
+no prefix), to keep environments that share a deployment apart. `client.collection("audit")` is a
+collection of dicts under the same rules, for data without a model.
+
+## Reads by id
+
+```python
+user = await users.get(user_id)  # None when missing
+user = await users.get_or_raise(user_id)  # DocumentNotFoundError (with .id) when missing
+present = await users.exists(user_id)  # reads only the _id
+await users.refresh(user)  # reads it again, in place, from the primary
+many = await users.batch_get([id1, id2, id3])  # in the order given; missing ones left out
+```
+
+An id is checked by the id field's type, and sent as `{"_id": {"$eq": id}}`. `batch_get()` sends
+`$in` for every thousand ids.
+
+## Queries
+
+`find(*conditions)` returns a `Query`: nothing is read until it is iterated or one of its reads is
+awaited. Queries are immutable, so they can be kept and extended; each builder returns a new one.
+
+| Builder | |
+| --- | --- |
+| `filter(*conditions)` | More conditions, all of which must hold |
+| `sort(*keys)` | The order (`User.name`, `User.age.desc()`), replacing any before it |
+| `limit(n)`, `skip(n)` | At most `n` documents; skip the first `n` (the server walks them all: use pages) |
+| `batch_size(n)` | Documents per batch from the server |
+| `prefetch(n)` | Batches read ahead while iterating (default 1; `0` reads each when it is needed) |
+| `hint(index)`, `comment(text)`, `timeout(seconds)` | MongoDB's `hint`, `comment` and `maxTimeMS` |
+| `on_decode_error(policy)` | What to do with a document that does not fit the model ([below](#documents-that-do-not-fit)) |
+| `page_size(n)`, `after(cursor)` | [Pages](#pages) |
+
+| Read | Returns |
+| --- | --- |
+| `async for user in query` | Each instance, batch by batch |
+| `await query.first()` | The first instance in the query's order, or `None` |
+| `await query.one()` | The only instance; `DocumentNotFoundError` for none, `ValueError` for several |
+| `await query.all()` | A list of every instance |
+| `await query.count()` | How many documents match (`countDocuments`: exact; `skip` and `limit` apply) |
+| `await query.exists()` | Whether any document matches |
+| `await query.page()` | A `Page` ([below](#pages)) |
+| `await users.estimated_count()` | The collection's document count from its metadata: fast, not exact |
+
+Iteration keeps the next batch in flight while the application works through the current one, so
+its round trip overlaps with decoding and with the loop's own work. Memory stays bounded at the
+batch being read and those read ahead. A loop that stops early leaves its server cursor to be
+closed when the iterator is freed; to close it at a known point, use a block:
+
+```python
+async with users.find(User.age >= 18).cursor() as cursor:
+    async for user in cursor:
+        if done(user):
+            break  # the server cursor is closed as the block ends
+```
+
+A read that is cancelled (`task.cancel()`, `asyncio.timeout()`) closes its server cursor and
+drops the batch read ahead. `first()`, `one()`, `all()` and `page()` close theirs.
+
+## Pages
+
+Pages for API clients follow keyset cursors: the next page starts after the last document of the
+page before, so documents written meanwhile are neither skipped nor repeated.
+
+```python
+recent = users.find(User.age >= 18).sort(User.created_at.desc()).page_size(50)
+page = await recent.page()
+page.items  # up to 50 users (a Page iterates them too)
+page.cursor  # opaque text for the next page; None on the last page
+next_page = await recent.after(page.cursor).page()
+```
+
+- bsonic adds `_id` to the sort, in the direction of the last key, so the order is total.
+- The cursor holds the sort values of the page's last document, as BSON, and a fingerprint of the
+  order. `after()` refuses a cursor of another order or one that bsonic did not write
+  (`ValueError`), and uses the values only as operands of `$gt`, `$lt` and `$eq`: a cursor from
+  an API client can move the page, never change the filter.
+- The range follows MongoDB's sort order, in which null and a missing key come before every
+  other value: a descending page that ends on a value continues with the nulls after it.
+- Cursors are not signed, and show the sort values of the last document. `page()` refuses, with
+  `TypeError` before any request, a sort on a field declared `secret=True`, on one whose values
+  may fall in several of MongoDB's type brackets (`str | int`, `Any`; numbers of all kinds are one)
+  or be arrays, which no range condition orders as MongoDB sorts them, and on untyped paths
+  (`bsonic.F()`). Iteration, `first()` and `all()` sort
+  on such fields as MongoDB does.
+
+## Documents that do not fit
+
+Decoding is exact ([Modeling](modeling.md#changing-shapes)): a document whose value does not fit
+its field raises `DocumentDecodeError`. `@bsonic.upgrade` methods get a chance first. What a query
+does with the documents they cannot fix is its `on_decode_error`, or the model's class keyword
+(`class User(bsonic.Model, collection="users", on_decode_error="skip")`):
+
+| Policy | |
+| --- | --- |
+| `"raise"` (the default) | `DocumentDecodeError`, naming the fields; the document's id is in `.id` |
+| `"skip"` | Leaves it out and emits `document.skipped`, which names the model, the collection and the fields (never the id or the values) |
+| a function | Receives the error and returns an instance in its place, or `None` to leave it out |
+
+`get()` and `refresh()` always raise. A document read through an upgrade keeps its stored bytes,
+so `save()` writes what the upgrade changed: a job that saves each document migrates a collection.
+
+## Writes of one document
+
+| Call | MongoDB | Refused with |
+| --- | --- | --- |
+| `create(user)` | `insertOne` | `DocumentAlreadyExistsError` when a document has the id |
+| `put(user)` | `replaceOne` with `upsert`, by id; a loaded instance writes back its undeclared keys and keeps its `created_at` | |
+| `save(user)`, new instance | `create()`: a new instance never overwrites a document | as `create()` |
+| `save(user)`, loaded instance | `updateOne` of what changed, filtered on the id and the version read | `DocumentNotFoundError` (gone), `VersionConflictError` (written by another writer since) |
+| `update(user or id, *actions)` | `findOneAndUpdate`, returning the document after the update | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard) |
+| `delete(user or id)` | `findOneAndDelete`, returning the deleted document, or `None` when it was gone | `VersionConflictError` |
+
+`save()`, `update()` and `delete()` take `condition=`, a condition the document must meet; when
+it does not hold, the write raises `ConditionalCheckFailedError`, with the stored document in
+`.document`. When a write's filter matches nothing, one read by id tells which error to raise:
+the extra read happens only on failure.
+
+`create()`, `put()` and `save()` run the `before_save` hooks and the model validators, set
+`created_at` (on creation), `updated_at` and a new `version`, and bind the instance. The times come
+from the client's clock, truncated to the millisecond as BSON stores them.
+
+**Saves send a diff.** `save()` compares the instance's encoding with the encoding of its state
+as read, and sends `$set` and `$unset` of what differs: paths into embedded documents and dicts
+(`address.city`), arrays whole. What decoding normalizes, such as a missing key read as its
+default, never looks like a change, and other writers' changes to other fields are not
+overwritten. Keys the model does not declare are left alone; a field read under one of its
+`read_names=` is written under its stored name, and the old key removed. When nothing changed,
+nothing is sent. A field declared `immutable=True` cannot change once stored: `save()` and `put()`
+of a changed one raise `ValueError`.
+
+## Updates
+
+```python
+await users.update(user, User.visits.increment(), User.tags.append(["vip"]))  # user is refreshed
+user = await users.update(user_id, User.name.set("Bob"))  # by id: the stored result
+await users.update(user, User.visits.increment(), condition=User.visits < 100)
+await users.update(user_id, User.visits.increment(), returning=False)  # updateOne: no document back
+await users.update(user, bsonic.raw_pipeline([{"$set": {"name": {"$toUpper": "$name"}}}]))
+```
+
+- `update()` reads nothing first and returns the document as stored after the write, so the
+  instance holds the result even when other writers changed the document meanwhile. Since that
+  would discard unsaved assignments, `update()` of an instance with unsaved changes raises
+  `ValueError` naming the fields, before any I/O: `save()` them first, or `refresh()`.
+- The filter is the id, the version an instance was read with, `condition=` and the guards of the
+  actions ([Queries and updates](queries.md#update-actions)): a guard that fails raises
+  `ValidationError` for its field, and changes nothing.
+- Every update sets `updated_at` and a new `version`; `update(user)` with no action does only that,
+  which checks that the version is still the one read.
+- `returning=False` sends `updateOne`, which costs the server less than `findOneAndUpdate`, and
+  returns `None`; an instance is left as it was, so `refresh()` it before saving it again.
+
+**Upserts** (`upsert=True`) create the document when none has the id. It must be complete: fields
+that the actions leave alone get their defaults (or, for an instance, its values) through
+`$setOnInsert`, as do `created_at` and the type attribute of a polymorphic model. A required field
+without a default must be set by an action (`User.email.set_on_insert(email)`), and an action that
+changes part of a field (`address.city`, but not a key of a dict field) is refused, since an
+insert would create the field with that part only; both raise `ValueError` before any I/O.
+
+## Writes by filter
+
+```python
+order = await orders.find_one_and_update(
+    Order.status == "placed", Order.status.set("packing"), sort=Order.placed_at
+)  # claims the oldest placed order atomically (return_document="before" for the old one)
+gone = await orders.find_one_and_delete(Order.status == "cancelled", sort=Order.placed_at)
+result = await users.update_many(User.age < 18, User.visits.set(0))  # .matched_count, .modified_count
+removed = await users.delete_many(User.visits == 0)  # how many
+```
+
+They run no instance hooks. The guards of their actions join the filter: a document whose field
+an action would take out of its bounds is not matched. `delete_many()` needs a condition;
+`bsonic.raw_filter({})` deletes every document of the model. `update_many()` and `delete_many()`
+are not retryable writes.
+
+## Instances write themselves
+
+```python
+user = await users.get_or_raise(user_id)
+user.name = "Robert"
+await user.save()  # users.save(user)
+await user.increment(User.visits)  # users.update(user, User.visits.increment())
+await user.add(User.roles, "admin")  # an element of a set, an element of a list, or to a number
+await user.update(User.tags.pull("old"))
+await user.refresh()
+await user.delete()  # no longer loaded afterwards: save() would create it again
+user.is_loaded  # whether a repository read or wrote it
+```
+
+Instances that no repository read or wrote (new ones, `from_document()`, `copy()`, unpickled
+ones) are not bound: their methods raise `RuntimeError` before any I/O, naming the call to use.
+
+## Hooks
+
+Methods marked `@bsonic.before_save`, `after_save`, `before_update`, `after_update`,
+`before_delete` and `after_delete` (sync or async) run around the writes of instances: a `before_*`
+hook that raises aborts the write, an `after_*` one raises after it. `@bsonic.after_load` methods (sync) run on each instance read by `get()`,
+`refresh()` and queries. Writes by filter and by id run no instance hooks.
+
+## Polymorphic models
+
+The repository of the class that declares the collection reads every document as the class its
+type attribute names. The repository of a subclass sees only the documents of its entity and of
+its subclasses' entities: its queries, reads and writes by id add
+`{"_type": {"$in": [those entities]}}` (or the model's `type_attribute`), so
+`client.model(Dog).get(cat_id)` is `None`, and an upsert writes the type attribute.
+`estimated_count()` counts the whole collection, and `put()` replaces the document with the
+instance's id whatever its entity.

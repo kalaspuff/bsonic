@@ -4,10 +4,10 @@
 [dynamoxy](https://github.com/kalaspuff/dynamoxy), the typed async DynamoDB ORM: the same layers
 (a Rust core, a thin PyO3 binding, a typed Python API), the same tooling and the same conventions.
 
-> Status: **pre-alpha**. What exists is the foundation: an async client of databases,
-> collections and cursors on the official MongoDB Rust driver, BSON conversion in Rust, typed
-> errors, events and metrics, and typed models. Reading and writing models through the client
-> (the ORM itself) comes next. Nothing is published to PyPI yet.
+> Status: **pre-alpha**. What exists: an async client of databases, collections and cursors on
+> the official MongoDB Rust driver, BSON conversion in Rust, typed errors, events and metrics,
+> typed models, and repositories that read and write them. Indexes declared on models and batch
+> writes of models come next. Nothing is published to PyPI yet.
 
 ```python
 import asyncio
@@ -65,6 +65,11 @@ asyncio.run(main())
   validated on construction and assignment, stored as their annotations say, embedded documents,
   unions, enums, polymorphic models and codecs; a Rust plan per class reads documents straight
   into instances.
+- **Repositories** ([reading and writing models](docs/guides/repositories.md)): `client.model(User)`
+  creates, reads and finds instances with typed conditions ([queries](docs/guides/queries.md)),
+  iterates with the next batch read ahead, pages with keyset cursors, saves only what changed with
+  a version check, and applies typed updates whose guards keep fields within their bounds;
+  instances it read write themselves (`await user.save()`).
 - **Typed** for pyright, mypy and pyrefly, and **no required dependencies**.
 - **CPython 3.12 to 3.15, and free-threaded 3.14t and 3.15t** without the GIL: the native module
   is built for each interpreter, which encodes in less than half the time the stable ABI takes
@@ -75,7 +80,7 @@ asyncio.run(main())
 | | |
 | --- | --- |
 | [Getting started](docs/guides/getting-started.md) | Connecting, the first documents |
-| [Guides](docs/index.md) | Modeling, reading and writing, transactions and sessions, change streams, read preference and concerns, errors and retries, observability |
+| [Guides](docs/index.md) | Modeling, queries and updates, reading and writing models and documents, transactions and sessions, change streams, read preference and concerns, errors and retries, observability |
 | [Examples](examples/README.md) | Runnable programs |
 | [Reference](docs/reference/configuration.md) | Configuration, [errors](docs/reference/errors.md), [events](docs/reference/events.md), [BSON types](docs/reference/bson-types.md) |
 | [Architecture](docs/architecture.md) | How it works, invariants, [decisions](docs/adr/README.md) |

@@ -23,13 +23,17 @@ BsonicError
 │   ├── InvalidDocumentError    a value that cannot be stored as BSON
 │   └── DocumentDecodeError     a stored document that does not fit its model     .model .id .errors
 ├── FieldNotLoadedError         a field without a value (also an AttributeError)
+├── DocumentNotFoundError       no document of the model has the id               .model .id
 ├── ServerError                 MongoDB refused the operation
 │   ├── CommandError            a command failed
 │   ├── WriteError              a write was refused                  .index
 │   │   ├── DuplicateKeyError                                       .index_name .key_pattern .key_value
 │   │   └── BulkWriteError      documents of an insert_many refused  .write_errors .write_concern_error .inserted
 │   ├── WriteConcernError       applied, but not acknowledged as the write concern asks
-│   └── TransactionConflictError MongoDB aborted a transaction on every attempt (retryable)
+│   ├── TransactionConflictError MongoDB aborted a transaction on every attempt (retryable)
+│   └── ConditionalCheckFailedError a write of one document whose condition did not hold  .document
+│       ├── VersionConflictError    another writer changed it since it was read  .expected_version
+│       └── DocumentAlreadyExistsError create() of an id another document has    .id
 ├── NetworkError                the connection failed (retryable)
 │   └── ServerSelectionError    no suitable server within server_selection_timeout
 ├── OperationTimeoutError       the server's time limit or the client's timeout (retryable)
@@ -44,7 +48,8 @@ BsonicError
 | `BsonicError` | Base class | Catch it to handle every bsonic failure |
 | `ConfigurationError` | `Client(...)` with invalid settings, or a connection string that does not parse (the password is hidden in the message) | Fix the setting the message names |
 | `UnsupportedTopologyError` | A transaction (code 20, `IllegalOperation`), a snapshot read (code 123, `NotAReplicaSet`) or a change stream (code 40573) on a standalone server: refused when the client knows it is connected to one, else as the server refuses | Run a replica set (a single-node one will do for development) or a sharded cluster |
-| `ValidationError` | A value that a model's field refuses (`.errors` lists each problem), an update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many`; a session in use by another operation, ended, or a snapshot session given a write; read concern `"available"` or `"linearizable"` in a causally consistent session; a commit or abort without a transaction | Fix the value or the request; to replace a document use `replace_one`, to change fields `update_one`; give each task a session of its own |
+| `ValidationError` | A value that a model's field refuses (`.errors` lists each problem), an update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many`; a session in use by another operation, ended, or a snapshot session given a write; read concern `"available"` or `"linearizable"` in a causally consistent session; a commit or abort without a transaction; an update whose guard refuses it, since a field would leave its bounds (`.errors` names the field) | Fix the value or the request; to replace a document use `replace_one`, to change fields `update_one`; give each task a session of its own |
+| `DocumentNotFoundError` | `get_or_raise()`, `refresh()` or `query.one()` found no document, or a write of one (`save()`, `update()`) found none with the id: deleted, never stored, or, in the repository of a polymorphic subclass, of another entity | `.id` is the id looked for: create the document, or treat it as gone |
 | `DocumentDecodeError` | A stored document does not fit its model: a value of another type, a required field missing, a key that an `undeclared="forbid"` model does not declare. The message names the model, the fields and the stored BSON types, never the values | `.errors` lists the fields, `.id` is the document's `_id`: fix the document, or read it with an `@bsonic.upgrade` method |
 | `FieldNotLoadedError` | A field without a value was read: a projection left it out, or bsonic sets it on the first write (`created_at`). It is an `AttributeError`, so `getattr(user, "email", None)` and `hasattr()` work | Read the document with the field, or write it first |
 | `InvalidDocumentError` | A value BSON cannot store (a naive datetime, a set, an int over 64 bits, a key with NUL), named by its path (`document.tags[1]`) | Convert the value as the message says |
@@ -54,6 +59,9 @@ BsonicError
 | `DuplicateKeyError` | A write would store a second document with the same key in a unique index (`_id` included) | `.index_name` names the index; `.key_value` has the key for updates and replacements (inserts only name the index) |
 | `BulkWriteError` | Some documents of an `insert_many` were refused | `.write_errors` says which (`.index`) and why; `.inserted` lists the positions inserted |
 | `WriteConcernError` | The write was applied but not acknowledged by enough members in time | The write stays applied: check before writing again |
+| `ConditionalCheckFailedError` | `condition=` of `save()`, `update()` or `delete()` did not hold, so nothing was written; its subclasses are the version and the id | `.document` is the document as stored then: decide again from it |
+| `VersionConflictError` | `save()`, `update()` or `delete()` of an instance of a versioned model (`bsonic.version()`) that another writer changed since it was read | `refresh()` the instance, apply the change again and write it; `.document` is the stored one, `.expected_version` the version read |
+| `DocumentAlreadyExistsError` | `create()`, or `save()` of a new instance, of an id that another document has; it keeps the server's code (11000) | Use another id, or `put()` to replace the document |
 | `TransactionConflictError` | `run_transaction` gave up: MongoDB aborted the transaction (`TransientTransactionError`: a write conflict, a failover) on every attempt until its `timeout`, or after a commit whose outcome was unknown; nothing was applied. `.code` and `.labels` are the last error's | Run it again later, or make transactions conflict less |
 | `WriteOutcomeUnknownError` | `run_transaction` could not find out whether the commit was applied (`UnknownTransactionCommitResult` until its `timeout`, or another error after it); `.code` and `.labels` are the last error's | Read the transaction's writes back before running it again |
 | `NetworkError` | The connection failed (after the driver's one retry of retryable operations) | Retry later; a write may have been applied |

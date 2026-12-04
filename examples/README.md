@@ -13,6 +13,7 @@ The test suite runs each one against every topology (`tests/integration/test_exa
 | Example | Shows |
 | --- | --- |
 | [quickstart.py](quickstart.py) | A unique index, inserts, queries with sort and projection, updates, duplicate keys, deletes |
+| [models.py](models.py) | Models in a repository: creates, reads by id, saves of what changed with a version check, guarded and conditional updates, typed queries, keyset pages |
 | [aggregation.py](aggregation.py) | Cursors read in batches, `to_list(length)`, an aggregation pipeline, `$literal` for untrusted values |
 | [observability.py](observability.py) | Event hooks, logging configuration, slow operations and metrics |
 | [read_preference_and_concerns.py](read_preference_and_concerns.py) | Settings on a database, a collection and a call; reading your own writes from secondaries in a causally consistent session |
