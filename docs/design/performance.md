@@ -400,7 +400,8 @@ offsets on two conditions:
   `__class__`, which `Mock(spec=User)` fakes.
 * **The GIL is enabled.** On free-threaded Python, another thread may replace and free a slot's
   value between a raw read and its reference count increment. There, encoding should read values
-  through the member descriptors (`getattr`, 39% slower than offsets).
+  through the member descriptors (`getattr`): 9% slower than offsets on 3.15t (1,473 against
+  1,350 ns), where it is needed, and 39% slower on 3.15.
 
 If the maintainer prefers to keep `forbid(unsafe_code)`, the safe design is still 2 to 4.4
 times faster than PyMongo plus Python.
