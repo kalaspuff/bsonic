@@ -89,8 +89,9 @@ pub enum Doc<'a> {
 /// A borrowed array.
 #[derive(Clone, Copy, Debug)]
 pub enum Arr<'a> {
-    /// An owned array.
-    Owned(&'a [Bson]),
+    /// An owned array. The `Vec` rather than its slice: two empty slices may share an address,
+    /// and the address tells the arrays of a document apart (sorts refuse two of them).
+    Owned(&'a Vec<Bson>),
     /// A raw array.
     Raw(&'a RawArray),
 }

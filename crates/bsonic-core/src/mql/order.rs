@@ -359,5 +359,14 @@ mod tests {
             SortSpec::parse((&doc! {"a": 1, "b": 1}).into(), SortSource::Find, &Options::default()).expect("a sort");
         let document = doc! {"a": [1], "b": [2]};
         assert!(spec.key((&document).into()).is_err());
+        // Empty arrays too, owned or raw: they are different arrays.
+        let document = doc! {"a": [], "b": []};
+        assert!(spec.key((&document).into()).is_err());
+        let raw = bson::RawDocumentBuf::try_from(&document).expect("raw");
+        assert!(spec.key((&*raw).into()).is_err());
+        // One array read by both fields is no parallel array.
+        let spec = SortSpec::parse((&doc! {"a.b": 1, "a.c": 1}).into(), SortSource::Find, &Options::default())
+            .expect("a sort");
+        assert!(spec.key((&doc! {"a": [{"b": 1, "c": 2}]}).into()).is_ok());
     }
 }

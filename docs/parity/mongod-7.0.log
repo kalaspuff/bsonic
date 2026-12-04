@@ -1702,6 +1702,192 @@ documents: as above
 find: { filter: { s: /a{ 1}/ } }
 answer: []
 
+### filter/regex-syntax/angle-brackets-are-literal
+documents: [ { _id: 1, s: "a<b" }, { _id: 2, s: "c>d" }, { _id: 3, s: "abbb" }, { _id: 4, s: "abab" }, { _id: 5, s: "aA" }, { _id: 6, s: "Aa" }, { _id: 7, s: "a" }, { _id: 8, s: "É" }, { _id: 9, s: "é" }, { _id: 10, s: "ab" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" }, { _id: 13, s: "x" } ]
+find: { filter: { s: /a<b|c>/ } }
+answer: [ { _id: 1, s: "a<b" }, { _id: 2, s: "c>d" } ]
+
+### filter/regex-syntax/angle-brackets-in-a-class
+documents: as above
+find: { filter: { s: /[<>]/ } }
+answer: [ { _id: 1, s: "a<b" }, { _id: 2, s: "c>d" } ]
+
+### filter/regex-syntax/quantifier-after-a-quotation-repeats-its-last-character
+documents: as above
+find: { filter: { s: /^\Qab\E+$/ } }
+answer: [ { _id: 3, s: "abbb" }, { _id: 10, s: "ab" } ]
+
+### filter/regex-syntax/quantifier-after-an-empty-quotation
+documents: as above
+find: { filter: { s: /^a\Q\E+$/ } }
+answer: [ { _id: 7, s: "a" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/quantifier-after-a-comment
+documents: as above
+find: { filter: { s: /^a(?#c)+$/ } }
+answer: [ { _id: 7, s: "a" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/quantifier-after-extended-space
+documents: as above
+find: { filter: { s: /^a +$/x } }
+answer: [ { _id: 7, s: "a" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/lazy-modifier-after-a-comment
+documents: as above
+find: { filter: { s: /^(a+(?#c)?)(a*)$/ } }
+answer: [ { _id: 7, s: "a" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/quantified-option-setting-is-refused
+documents: as above
+find: { filter: { s: /^a(?i)+$/ } }
+answer: error 51091: Regular expression is invalid: quantifier does not follow a repeatable item
+
+### filter/regex-syntax/back-reference-follows-the-i-option
+documents: as above
+find: { filter: { s: /^(a)\1$/i } }
+answer: [ { _id: 5, s: "aA" }, { _id: 6, s: "Aa" }, { _id: 11, s: "aa" } ]
+
+### filter/regex-syntax/back-reference-follows-inline-i
+documents: as above
+find: { filter: { s: /^(a)(?i)\1$/ } }
+answer: [ { _id: 5, s: "aA" }, { _id: 11, s: "aa" } ]
+
+### filter/regex-syntax/back-reference-outside-inline-i
+documents: as above
+find: { filter: { s: /^(?i:(a))\1$/ } }
+answer: [ { _id: 11, s: "aa" } ]
+
+### filter/regex-syntax/named-back-reference-follows-the-i-option
+documents: as above
+find: { filter: { s: /^(?<n>a)\k<n>$/i } }
+answer: [ { _id: 5, s: "aA" }, { _id: 6, s: "Aa" }, { _id: 11, s: "aa" } ]
+
+### filter/regex-syntax/any-property
+documents: as above
+find: { filter: { s: /^\p{Any}$/ } }
+answer: [ { _id: 7, s: "a" }, { _id: 8, s: "É" }, { _id: 9, s: "é" }, { _id: 13, s: "x" } ]
+
+### filter/regex-syntax/any-property-in-a-class
+documents: as above
+find: { filter: { s: /^[\p{Any}]$/ } }
+answer: [ { _id: 7, s: "a" }, { _id: 8, s: "É" }, { _id: 9, s: "é" }, { _id: 13, s: "x" } ]
+
+### filter/regex-syntax/negated-any-property-in-a-class
+documents: as above
+find: { filter: { s: /^[^\p{Any}]$/ } }
+answer: []
+
+### filter/regex-syntax/not-any-property-beside-a-character
+documents: as above
+find: { filter: { s: /^[x\P{Any}]$/ } }
+answer: [ { _id: 13, s: "x" } ]
+
+### filter/regex-syntax/properties-ignore-the-i-option
+documents: as above
+find: { filter: { s: /^\p{Lu}$/i } }
+answer: [ { _id: 8, s: "É" } ]
+
+### filter/regex-syntax/properties-in-a-class-ignore-the-i-option
+documents: as above
+find: { filter: { s: /^[\p{Lu}x]$/i } }
+answer: [ { _id: 8, s: "É" }, { _id: 13, s: "x" } ]
+
+### filter/regex-syntax/negated-class-of-a-property-and-a-character
+documents: as above
+find: { filter: { s: /^[^\p{Lu}a]$/i } }
+answer: [ { _id: 9, s: "é" }, { _id: 13, s: "x" } ]
+
+### filter/regex-syntax/groups-nest-40-deep
+documents: as above
+find: { filter: { s: /((((((((((((((((((((((((((((((((((((((((a))))))))))))))))))))))))))))))))))))))))/ } }
+answer: [ { _id: 1, s: "a<b" }, { _id: 3, s: "abbb" }, { _id: 4, s: "abab" }, { _id: 5, s: "aA" }, { _id: 6, s: "Aa" }, { _id: 7, s: "a" }, { _id: 10, s: "ab" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/groups-nested-251-deep-are-refused
+documents: as above
+find: { filter: { s: /(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))/ } }
+answer: error 51091: Regular expression is invalid: parentheses are too deeply nested
+
+### filter/regex-syntax/groups-nested-10000-deep-are-refused
+documents: as above
+find: { filter: { s: /(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((( ... (20028 characters in all)
+answer: error 51091: Regular expression is invalid: parentheses are too deeply nested
+
+### filter/regex-syntax/quantified-caret-is-refused
+documents: as above
+find: { filter: { s: /^+a/ } }
+answer: error 51091: Regular expression is invalid: quantifier does not follow a repeatable item
+
+### filter/regex-syntax/quantified-start-of-subject-is-refused
+documents: as above
+find: { filter: { s: /\A{2}a/ } }
+answer: error 51091: Regular expression is invalid: quantifier does not follow a repeatable item
+
+### filter/regex-syntax/quantified-dollar-is-refused
+documents: as above
+find: { filter: { s: /a$+/ } }
+answer: error 51091: Regular expression is invalid: quantifier does not follow a repeatable item
+
+### filter/regex-syntax/quantified-word-boundary-is-refused
+documents: as above
+find: { filter: { s: /\b*a/ } }
+answer: error 51091: Regular expression is invalid: quantifier does not follow a repeatable item
+
+### filter/regex-syntax/quantified-assertion-after-a-comment-is-refused
+documents: as above
+find: { filter: { s: /a\z(?#c)?/ } }
+answer: error 51091: Regular expression is invalid: quantifier does not follow a repeatable item
+
+### filter/regex-syntax/quantified-lookahead
+documents: as above
+find: { filter: { s: /^(?=a)+a/ } }
+answer: [ { _id: 1, s: "a<b" }, { _id: 3, s: "abbb" }, { _id: 4, s: "abab" }, { _id: 5, s: "aA" }, { _id: 7, s: "a" }, { _id: 10, s: "ab" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/optional-negative-lookahead
+documents: as above
+find: { filter: { s: /^(?!b)?a/ } }
+answer: [ { _id: 1, s: "a<b" }, { _id: 3, s: "abbb" }, { _id: 4, s: "abab" }, { _id: 5, s: "aA" }, { _id: 7, s: "a" }, { _id: 10, s: "ab" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/lookahead-repeated-at-least-twice
+documents: as above
+find: { filter: { s: /^(?=a){2,5}.b/ } }
+answer: [ { _id: 3, s: "abbb" }, { _id: 4, s: "abab" }, { _id: 10, s: "ab" } ]
+
+### filter/regex-syntax/lookahead-repeated-zero-times-is-never-obeyed
+documents: as above
+find: { filter: { s: /^(?=b){0}a/ } }
+answer: [ { _id: 1, s: "a<b" }, { _id: 3, s: "abbb" }, { _id: 4, s: "abab" }, { _id: 5, s: "aA" }, { _id: 7, s: "a" }, { _id: 10, s: "ab" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/optional-lookahead-sets-its-group
+documents: as above
+find: { filter: { s: /^(?=(a))?\1/ } }
+answer: [ { _id: 1, s: "a<b" }, { _id: 3, s: "abbb" }, { _id: 4, s: "abab" }, { _id: 5, s: "aA" }, { _id: 7, s: "a" }, { _id: 10, s: "ab" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/lazy-optional-lookahead-sets-its-group
+documents: as above
+find: { filter: { s: /^(?=(a))??\1/ } }
+answer: [ { _id: 1, s: "a<b" }, { _id: 3, s: "abbb" }, { _id: 4, s: "abab" }, { _id: 5, s: "aA" }, { _id: 7, s: "a" }, { _id: 10, s: "ab" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/lookahead-never-obeyed-keeps-its-group-number
+documents: as above
+find: { filter: { s: /^(?=(b)){0}(a)\2/ } }
+answer: [ { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/repeated-lookbehind
+documents: as above
+find: { filter: { s: /b(?<=b)+$/ } }
+answer: [ { _id: 1, s: "a<b" }, { _id: 3, s: "abbb" }, { _id: 4, s: "abab" }, { _id: 10, s: "ab" } ]
+
+### filter/regex-syntax/repeated-named-group
+documents: as above
+find: { filter: { s: /^(?<n>a)+$/ } }
+answer: [ { _id: 7, s: "a" }, { _id: 11, s: "aa" }, { _id: 12, s: "aaa" } ]
+
+### filter/regex-syntax/groups-nest-250-deep
+documents: [ { _id: 1, s: "a" } ]
+find: { filter: { s: /((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))/ } }
+answer: [ { _id: 1, s: "a" } ]
+the engine refuses this on purpose
+
 ### filter/dbref/dbref-field-id
 documents: [ { _id: 1, r: { $ref: "c", $id: 1 } }, { _id: 2, r: { $ref: "c", $id: 2, $db: "d" } }, { _id: 3, r: [ { $ref: "c", $id: 1 }, { $ref: "o", $id: 3 } ] }, { _id: 4, r: { $id: 1 } } ]
 find: { filter: { "r.$id": 1 } }
@@ -1785,7 +1971,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 8 }, { _id: 12, a: [] }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 21, a: /ab/i }, { _id: 23, a: "abc" }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 31, a: Long(9007199254740993) }, { _id: 33, a: Decimal128('0.1') }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 40, a: Long(-1) } ]
+answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 8 }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 18, a: Date(0) }, { _id: 24, a: -0.0 }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 30, a: Code("x") }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 39, a: [ MinKey, 5 ] } ]
 the engine refuses this on purpose
 
 ## find
@@ -2095,6 +2281,16 @@ documents: [ { _id: 1, a: [ { b: 3 }, { b: 1 } ], c: 1 }, { _id: 2, a: [ { b: 2 
 find: { filter: {}, sort: { a: 1, c: 1 }, limit: 1 }
 answer: error 2: Executor error during find command :: caused by :: cannot sort with keys that are parallel arrays
 
+### find/sort/two-empty-arrays-are-parallel
+documents: [ { _id: 1, a: 1, c: 2 }, { _id: 2, a: [], c: [] } ]
+find: { filter: {}, sort: { a: 1, c: 1 } }
+answer: error 2: Executor error during find command :: caused by :: cannot sort with keys that are parallel arrays
+
+### find/sort/an-empty-array-and-another-are-parallel
+documents: [ { _id: 1, a: [], c: [ 1 ] } ]
+find: { filter: { _id: { $gte: 1 } }, sort: { a: 1, c: 1 } }
+answer: error 2: Executor error during find command :: caused by :: cannot sort with keys that are parallel arrays
+
 ### find/sort/meta-text-score
 documents: [ { _id: 1, a: "b" }, { _id: 2, a: 2 }, { _id: 3, a: null }, { _id: 4 }, { _id: 5, a: [] }, { _id: 6, a: [ 3, 1 ] }, { _id: 7, a: { b: 1 } }, { _id: 8, a: true }, { _id: 9, a: Date(5) }, { _id: 10, a: 1.5 }, { _id: 11, a: Decimal128('-1') }, { _id: 12, a: MinKey }, { _id: 13, a: MaxKey }, { _id: 14, a: /a/ }, { _id: 15, a: [ [ 0 ], 5 ] }, { _id: 16, a: undefined }, { _id: 17, a: NaN }, { _id: 18, a: "A" } ]
 find: { filter: {}, sort: { a: { $meta: "textScore" } } }
@@ -2245,6 +2441,61 @@ answer: error 15974: Illegal key in $sort specification: $a: "x"
 documents: as above
 find: { filter: {}, sort: { $a: 1, b: 0 } }
 answer: error 16410: FieldPath field names may not start with '$'. Consider using $getField or $setField.
+
+### find/nesting/filter-200-levels-below-the-command
+documents: as above
+find: { filter: { x: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+answer: []
+
+### find/nesting/filter-201-levels-below-the-command-is-refused
+documents: as above
+find: { filter: { x: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'filter.x.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### find/nesting/arrays-are-levels
+documents: as above
+find: { filter: { x: [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ [ 1 ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'filter.x.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0' in object with unknown _id
+
+### find/nesting/and-99-deep
+documents: as above
+find: { filter: { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { k: 1 } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } }
+answer: [ { _id: 1, k: 1, j: 1 } ]
+
+### find/nesting/and-100-deep-is-refused
+documents: as above
+find: { filter: { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { k: 1 } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'filter.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0' in object with unknown _id
+
+### find/nesting/code-with-scope-is-a-level-and-its-scope-another
+documents: as above
+find: { filter: { x: Code("f", { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }) } }
+answer: []
+
+### find/nesting/code-with-scope-nested-too-deep-is-refused
+documents: as above
+find: { filter: { x: Code("f", { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }) } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'filter.x..a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### find/nesting/sort-nested-too-deep-is-refused
+documents: as above
+find: { filter: {}, sort: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'sort.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### find/nesting/projection-nested-too-deep-is-refused
+documents: as above
+find: { filter: {}, projection: { x: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'projection.x.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### find/nesting/refused-before-the-filter-is-parsed
+documents: as above
+find: { filter: { $bad: 1 }, projection: { x: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'projection.x.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### find/nesting/refused-before-natural-is-checked
+documents: as above
+find: { filter: { x: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }, sort: { $natural: 2 } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'filter.x.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
 
 ## update
 
@@ -4010,6 +4261,81 @@ answer: matched 0, modified 0, upserted ObjectId('eeeeeeeeeeeeeeeeeeeeeeee'); do
 documents: as above
 update: { q: { _id: { $in: [ 5 ] }, a: { $all: [ 3 ] }, $or: [ { b: 4 } ] }, u: { $set: { z: 1 } }, upsert: true }
 answer: matched 0, modified 0, upserted 5; documents: [ { _id: 0 }, { _id: 5, a: 3, b: 4, z: 1 } ]
+
+### update/nesting/update-200-levels-below-the-command
+documents: [ { _id: 1, a: 1 } ]
+update: { q: {}, u: { $set: { v: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+answer: error 15: Document exceeds maximum nesting depth of 180; documents: [ { _id: 1, a: 1 } ]
+
+### update/nesting/update-201-levels-below-the-command-is-refused
+documents: as above
+update: { q: {}, u: { $set: { v: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'updates.0.u.$set.v.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### update/nesting/filter-nested-too-deep-is-refused
+documents: as above
+update: { q: { x: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }, u: { $set: { v: 1 } } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'updates.0.q.x.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### update/nesting/refused-before-the-update-is-parsed
+documents: as above
+update: { q: { x: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }, u: { $bad: { v: 1 } } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'updates.0.q.x.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### update/nesting/replacement-nested-too-deep-is-refused
+documents: as above
+update: { q: {}, u: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'updates.0.u.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### update/nesting/pipeline-nested-too-deep-is-refused
+documents: as above
+update: { q: {}, u: [ { $set: { v: { $literal: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } ] }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'updates.0.u.0.$set.v.$literal.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### update/nesting/array-filter-nested-too-deep-is-refused
+documents: as above
+update: { q: {}, u: { $set: { "a.$[e]": 1 } }, arrayFilters: [ { e: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } ] }
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'updates.0.arrayFilters.0.e.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a' in object with unknown _id
+
+### update/nesting/path-of-255-parts
+documents: as above
+update: { q: {}, u: { $set: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (509 bytes): 1 } } }
+answer: error 28: Cannot create field 'a' in element {a: 1}; documents: [ { _id: 1, a: 1 } ]
+
+### update/nesting/path-of-256-parts-is-refused
+documents: as above
+update: { q: {}, u: { $set: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (511 bytes): 1 } } }
+answer: error 10396001: Field paths cannot contain more than 255 '.'; documents: [ { _id: 1, a: 1 } ]
+
+### update/nesting/path-of-256-empty-parts-is-refused
+documents: as above
+update: { q: {}, u: { $set: { "..........................................." (255 bytes): 1 } } }
+answer: error 10396001: Field paths cannot contain more than 255 '.'; documents: [ { _id: 1, a: 1 } ]
+
+### update/nesting/path-of-255-empty-parts
+documents: as above
+update: { q: {}, u: { $set: { "..........................................." (254 bytes): 1 } } }
+answer: error 56: The update path '..............................................................................................................................................................................................................................................................' contains an empty field name, which is not allowed.; documents: [ { _id: 1, a: 1 } ]
+
+### update/nesting/rename-to-256-parts-is-refused
+documents: as above
+update: { q: {}, u: { $rename: { a: "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (511 bytes) } } }
+answer: error 10396001: Field paths cannot contain more than 255 '.'; documents: [ { _id: 1, a: 1 } ]
+
+### update/nesting/path-length-before-the-value
+documents: as above
+update: { q: {}, u: { $inc: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (511 bytes): "x" } } }
+answer: error 10396001: Field paths cannot contain more than 255 '.'; documents: [ { _id: 1, a: 1 } ]
+
+### update/nesting/path-length-before-a-conflict
+documents: as above
+update: { q: {}, u: { $set: { a: 1, "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (511 bytes): 1 } } }
+answer: error 10396001: Field paths cannot contain more than 255 '.'; documents: [ { _id: 1, a: 1 } ]
+
+### update/nesting/path-length-before-an-unused-array-filter
+documents: as above
+update: { q: {}, u: { $set: { "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a...." (511 bytes): 1 } }, arrayFilters: [ { e: 1 } ] }
+answer: error 10396001: Field paths cannot contain more than 255 '.'; documents: [ { _id: 1, a: 1 } ]
 
 ### update/multi/every-match
 documents: [ { _id: 1, a: 1 }, { _id: 2, a: 2 }, { _id: 3, a: "x" }, { _id: 4, a: 4 } ]

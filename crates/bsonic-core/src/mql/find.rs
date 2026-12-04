@@ -1,17 +1,19 @@
 //! The `find` command over a collection's documents: a filter, a sort, a skip, a limit and a
 //! projection, checked in the order the server checks them and run the way it runs them.
 //!
-//! The server checks `$natural` in the sort first, then parses the filter, the projection and
-//! the sort, so that a find with several mistakes reports the same one. Sorting can still fail
-//! while the find runs (two sort fields that both go through arrays), and the server reports
-//! such errors inside an "Executor error". A find on `_id` equality alone, without a skip and
-//! with the collection's collation, reads the document by its `_id` and sorts nothing (the
-//! server's `IDHACK` plan), so its sort never fails.
+//! The server refuses a find that nests too deep first ([`depth`](super::depth)), then checks
+//! `$natural` in the sort, then parses the filter, the projection and the sort, so that a find
+//! with several mistakes reports the same one. Sorting can still fail while the find runs (two
+//! sort fields that both go through arrays), and the server reports such errors inside an
+//! "Executor error". A find on `_id` equality alone, without a skip and with the collection's
+//! collation, reads the document by its `_id` and sorts nothing (the server's `IDHACK` plan),
+//! so its sort never fails.
 
 use bson::Document;
 
 use super::collation::Collator;
 use super::compare::compare;
+use super::depth;
 use super::error::{Error, Result};
 use super::filter::Filter;
 use super::order::{SortSource, SortSpec};
@@ -58,13 +60,19 @@ enum Order {
 impl Find {
     /// Parses a find, with the server's errors in the server's order.
     pub fn parse(spec: FindSpec<'_>, options: &Options) -> Result<Find> {
+        // What nests too deep is refused before anything is read.
+        for (field, document) in [("filter", spec.filter), ("sort", spec.sort), ("projection", spec.projection)] {
+            if let Some(document) = document {
+                depth::check(document, field)?;
+            }
+        }
         let natural = match spec.sort {
             Some(sort) => natural_direction(sort)?,
             None => None,
         };
         let empty = Document::new();
         let filter_document = spec.filter.unwrap_or(Doc::Owned(&empty));
-        let filter = Filter::parse(filter_document, options)?;
+        let filter = Filter::parse_checked(filter_document, options)?;
         if let Some(projection) = spec.projection
             && !projection.is_empty()
         {
@@ -106,13 +114,12 @@ impl Find {
     pub fn select(&self, documents: &[Doc<'_>], namespace: &str) -> Result<Vec<usize>> {
         let skip = usize::try_from(self.skip).unwrap_or(usize::MAX);
         let limit = self.limit.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
-        let matches = |index: &usize| self.filter.matches(documents[*index]);
         let found: Vec<usize> = match &self.order {
-            Order::Natural { forward: false } => (0..documents.len()).rev().filter(matches).collect(),
-            Order::Natural { forward: true } => (0..documents.len()).filter(matches).collect(),
-            Order::Sort(_) if self.id_lookup => (0..documents.len()).filter(matches).collect(),
+            Order::Natural { forward: false } => self.matching(documents, (0..documents.len()).rev())?,
+            Order::Natural { forward: true } => self.matching(documents, 0..documents.len())?,
+            Order::Sort(_) if self.id_lookup => self.matching(documents, 0..documents.len())?,
             Order::Sort(sort) => {
-                let matched: Vec<usize> = (0..documents.len()).filter(matches).collect();
+                let matched = self.matching(documents, 0..documents.len())?;
                 // The sort keeps the documents the find skips too.
                 let keep = limit.map(|limit| limit.saturating_add(skip));
                 let order = sort
@@ -122,6 +129,17 @@ impl Find {
             }
         };
         Ok(found.into_iter().skip(skip).take(limit.unwrap_or(usize::MAX)).collect())
+    }
+
+    /// The positions of the documents the filter matches, in the order given.
+    fn matching(&self, documents: &[Doc<'_>], positions: impl Iterator<Item = usize>) -> Result<Vec<usize>> {
+        let mut found = Vec::new();
+        for position in positions {
+            if self.filter.matches(documents[position])? {
+                found.push(position);
+            }
+        }
+        Ok(found)
     }
 }
 

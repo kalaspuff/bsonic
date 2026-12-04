@@ -9,6 +9,7 @@
 use std::hint::black_box;
 
 use bson::{Bson, DateTime, Document, RawDocumentBuf, doc};
+use bsonic_core::mql::depth;
 use bsonic_core::mql::filter::Filter;
 use bsonic_core::mql::find::{Find, FindSpec};
 use bsonic_core::mql::update::{Clock, Update};
@@ -78,10 +79,10 @@ fn bench_filters(c: &mut Criterion) {
     for (name, filter) in filters() {
         let parsed = Filter::parse(&filter, &options).expect("a valid filter");
         group.bench_function(BenchmarkId::new("documents", name), |b| {
-            b.iter(|| documents.iter().filter(|document| parsed.matches(*document)).count());
+            b.iter(|| documents.iter().filter(|document| parsed.matches(*document).unwrap_or(false)).count());
         });
         group.bench_function(BenchmarkId::new("raw", name), |b| {
-            b.iter(|| raw.iter().filter(|document| parsed.matches(document.as_ref())).count());
+            b.iter(|| raw.iter().filter(|document| parsed.matches(document.as_ref()).unwrap_or(false)).count());
         });
     }
     group.finish();
@@ -89,6 +90,19 @@ fn bench_filters(c: &mut Criterion) {
     let mut group = c.benchmark_group("filter-parse");
     for (name, filter) in filters() {
         group.bench_function(name, |b| b.iter(|| Filter::parse(black_box(&filter), &options).expect("a valid filter")));
+    }
+    group.finish();
+
+    // The check of how deep a filter nests, which parsing makes first.
+    let mut group = c.benchmark_group("depth-check");
+    for (name, filter) in filters() {
+        let raw = RawDocumentBuf::try_from(&filter).expect("a valid document");
+        group.bench_function(BenchmarkId::new("document", name), |b| {
+            b.iter(|| depth::check(black_box(&filter).into(), "filter").expect("not too deep"));
+        });
+        group.bench_function(BenchmarkId::new("raw", name), |b| {
+            b.iter(|| depth::check(black_box(raw.as_ref()).into(), "filter").expect("not too deep"));
+        });
     }
     group.finish();
 }
@@ -185,7 +199,7 @@ fn bench_updates(c: &mut Criterion) {
         b.iter(|| {
             documents
                 .iter()
-                .filter(|document| filter.matches(*document))
+                .filter(|document| filter.matches(*document).unwrap_or(false))
                 .filter_map(|document| update.apply(document, &mut FixedClock).expect("a valid update"))
                 .count()
         });

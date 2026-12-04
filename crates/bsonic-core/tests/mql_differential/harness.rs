@@ -706,6 +706,21 @@ fn engine_update(documents: &[Document], update: &Update, options: &mql::Options
     };
     let array_filters: Vec<mql::value::Doc<'_>> =
         update.array_filters.iter().flatten().map(mql::value::Doc::from).collect();
+    // The server refuses the command when it nests too deep, before it reads any of it.
+    // `run_on_server` sends the statement in the command, whose body is the root (drivers send
+    // statements beside it, each a root of its own), with its fields in this order.
+    let mut nesting = vec![
+        ("updates.0.q".to_owned(), mql::value::Value::Document((&update.filter).into())),
+        ("updates.0.u".to_owned(), (&update.update).into()),
+    ];
+    for (index, filter) in array_filters.iter().enumerate() {
+        nesting.push((format!("updates.0.arrayFilters.{index}"), mql::value::Value::Document(*filter)));
+    }
+    for (field, value) in nesting {
+        if let Err(error) = mql::depth::check_value(value, &field) {
+            return Answer::from(error);
+        }
+    }
     let parsed = match mql::update::Update::parse((&update.update).into(), &array_filters, update.multi, options) {
         Ok(parsed) => parsed,
         Err(error) => return failed(error, documents.to_vec()),
@@ -721,8 +736,10 @@ fn engine_update(documents: &[Document], update: &Update, options: &mql::Options
     let mut clock = mql::update::SystemClock::default();
     let (mut matched, mut modified) = (0, 0);
     for index in 0..documents.len() {
-        if !filter.matches(&documents[index]) {
-            continue;
+        match filter.matches(&documents[index]) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => return failed(error, documents),
         }
         matched += 1;
         match parsed.apply(&documents[index], &mut clock) {

@@ -9,6 +9,7 @@
 pub mod collation;
 pub mod compare;
 pub mod decimal;
+pub mod depth;
 pub mod display;
 pub mod error;
 pub mod field_path;

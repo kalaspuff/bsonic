@@ -9,8 +9,8 @@
 //! - [`backend`]: the port to a deployment ([`backend::Backend`]) and its implementation on the
 //!   official MongoDB driver.
 //! - [`error`]: the small, typed set of errors that the Python layer maps to exceptions.
-//! - [`mql`]: the in-memory query engine (filters, updates, projections, sorts, pipelines) that
-//!   answers like a real mongod.
+//! - [`mql`]: the in-memory query engine (filters, updates, sorts; projections and pipelines are
+//!   refused for now) that answers like a real mongod.
 //! - [`config`], [`datetime`], [`events`], [`metrics`], [`oid`] (fork-safe ObjectIds) and [`validate`].
 //!
 //! Documents are raw BSON ([`bson::RawDocumentBuf`]) from end to end: the Python binding encodes

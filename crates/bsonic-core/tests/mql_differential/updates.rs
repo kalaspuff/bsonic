@@ -4,6 +4,7 @@
 use bson::{Bson, Document, Timestamp, doc};
 
 use crate::filters::{date, decimal, regex};
+use crate::finds::nested_value;
 use crate::harness::{Case, update};
 
 fn one(document: Document) -> Vec<Document> {
@@ -645,6 +646,8 @@ pub fn cases() -> Vec<Case> {
         .unordered(),
     );
 
+    cases.extend(nesting());
+
     let many =
         vec![doc! {"_id": 1, "a": 1}, doc! {"_id": 2, "a": 2}, doc! {"_id": 3, "a": "x"}, doc! {"_id": 4, "a": 4}];
     cases.extend([
@@ -655,4 +658,50 @@ pub fn cases() -> Vec<Case> {
         update("update/multi/no-match", &many, doc! {"a": 9}, doc! {"$inc": {"b": 1}}).multi(),
     ]);
     cases
+}
+
+/// The server refuses an update that nests objects or arrays more than 200 levels below the
+/// command (whose `updates` hold the statement here: `updates.0.u` is three levels down), before
+/// it reads any of it; and a path of more than 255 parts, before anything else it checks of a
+/// path.
+fn nesting() -> Vec<Case> {
+    let documents = one(doc! {"_id": 1, "a": 1});
+    let case = |rule: &str, filter: Document, change: Bson| {
+        update(format!("update/nesting/{rule}"), &documents, filter, change)
+    };
+    let path = |parts: usize| vec!["a"; parts].join(".");
+    let Bson::Document(replacement) = nested_value(201) else { unreachable!("a document") };
+    vec![
+        case("update-200-levels-below-the-command", doc! {}, ops(doc! {"$set": {"v": nested_value(196)}})),
+        case("update-201-levels-below-the-command-is-refused", doc! {}, ops(doc! {"$set": {"v": nested_value(197)}})),
+        case("filter-nested-too-deep-is-refused", doc! {"x": nested_value(200)}, ops(doc! {"$set": {"v": 1}})),
+        case("refused-before-the-update-is-parsed", doc! {"x": nested_value(200)}, ops(doc! {"$bad": {"v": 1}})),
+        case("replacement-nested-too-deep-is-refused", doc! {}, ops(replacement)),
+        case(
+            "pipeline-nested-too-deep-is-refused",
+            doc! {},
+            Bson::Array(vec![Bson::Document(doc! {"$set": {"v": {"$literal": nested_value(197)}}})]),
+        ),
+        update(
+            "update/nesting/array-filter-nested-too-deep-is-refused",
+            &documents,
+            doc! {},
+            doc! {"$set": {"a.$[e]": 1}},
+        )
+        .array_filters(vec![doc! {"e": nested_value(199)}]),
+        case("path-of-255-parts", doc! {}, ops(doc! {"$set": {path(255): 1}})),
+        case("path-of-256-parts-is-refused", doc! {}, ops(doc! {"$set": {path(256): 1}})),
+        case("path-of-256-empty-parts-is-refused", doc! {}, ops(doc! {"$set": {".".repeat(255): 1}})),
+        case("path-of-255-empty-parts", doc! {}, ops(doc! {"$set": {".".repeat(254): 1}})),
+        case("rename-to-256-parts-is-refused", doc! {}, ops(doc! {"$rename": {"a": path(256)}})),
+        case("path-length-before-the-value", doc! {}, ops(doc! {"$inc": {path(256): "x"}})),
+        case("path-length-before-a-conflict", doc! {}, ops(doc! {"$set": {"a": 1, path(256): 1}})),
+        update(
+            "update/nesting/path-length-before-an-unused-array-filter",
+            &documents,
+            doc! {},
+            doc! {"$set": {path(256): 1}},
+        )
+        .array_filters(vec![doc! {"e": 1}]),
+    ]
 }

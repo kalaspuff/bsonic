@@ -3,10 +3,11 @@
 //!
 //! The pattern is translated to the syntax of [`fancy_regex`], spelling out what differs: the
 //! ASCII classes, `$` (which matches before a final newline), multiline `^` (which does not match
-//! after a final newline), and the options, which the translation applies itself. Constructs
-//! that PCRE2 has and the translation does not (recursion, conditionals, verbs, `\K`, relative
-//! back-references) are refused with [`Error::NotImplemented`], so that no pattern is answered
-//! with a guess.
+//! after a final newline), and the options, which the translation applies itself (`i` leaves
+//! Unicode properties alone, as in PCRE2). Constructs that PCRE2 has and the translation does not
+//! (recursion, conditionals, verbs, `\K`, relative back-references) are refused with
+//! [`Error::NotImplemented`], so that no pattern is answered with a guess; so is a match that
+//! takes more backtracking steps than [`BACKTRACK_LIMIT`].
 
 use super::error::{Error, Result};
 
@@ -14,6 +15,13 @@ use super::error::{Error, Result};
 const MAX_PATTERN_LENGTH: usize = 32_764;
 /// The largest count of a `{n,m}` quantifier.
 const MAX_REPEAT: u32 = 65_535;
+/// How deep groups nest at most (PCRE2's default `parens_nest_limit`).
+const MAX_GROUP_DEPTH: usize = 250;
+/// How many backtracking steps a match may take (the magnitude of PCRE2's default match limit).
+/// Assertions (`\b`, `$`, lookarounds) run in `fancy_regex`'s backtracking engine, whose steps add
+/// up over the start positions of a long text; a match that needs more is refused rather than
+/// answered.
+pub const BACKTRACK_LIMIT: usize = 10_000_000;
 
 /// The ASCII word characters (`\w` without Unicode properties).
 const WORD: &str = "0-9A-Za-z_";
@@ -56,7 +64,7 @@ impl Regex {
         }
         let translated = Translator::new(pattern, flags).translate()?;
         let compiled = fancy_regex::RegexBuilder::new(&translated)
-            .backtrack_limit(1_000_000)
+            .backtrack_limit(BACKTRACK_LIMIT)
             .delegate_size_limit(64 << 20)
             .build()
             .map_err(|error| Error::not_implemented(format!("the regular expression /{pattern}/ ({error})")))?;
@@ -73,29 +81,64 @@ impl Regex {
         &self.options
     }
 
-    /// Whether the pattern matches somewhere in the text.
-    pub fn is_match(&self, text: &str) -> bool {
-        // The backtracking limit is only reached by catastrophic patterns; they match nothing.
-        self.compiled.is_match(text).unwrap_or(false)
+    /// Whether the pattern matches somewhere in the text. A match that takes more than
+    /// [`BACKTRACK_LIMIT`] steps is refused: the server's PCRE2 might still find one.
+    pub fn is_match(&self, text: &str) -> Result<bool> {
+        self.compiled.is_match(text).map_err(|_| self.exhausted())
+    }
+
+    /// The refusal of a match that took more than [`BACKTRACK_LIMIT`] steps.
+    pub(crate) fn exhausted(&self) -> Error {
+        Error::not_implemented(format!(
+            "matching /{}/ on a text that takes more than {BACKTRACK_LIMIT} backtracking steps",
+            self.pattern
+        ))
     }
 }
 
 /// Refuses the counts of a `{n,m}` quantifier as PCRE2 does: too big, or out of order.
-fn check_counts(quantifier: &str) -> Result<()> {
+fn check_counts(quantifier: &str) -> Result<(u32, Option<u32>)> {
     let inside = quantifier.trim_start_matches('{').trim_end_matches('}');
-    let mut counts = Vec::new();
-    for count in inside.split(',').filter(|count| !count.is_empty()) {
-        match count.parse::<u32>() {
-            Ok(count) if count <= MAX_REPEAT => counts.push(count),
-            _ => return Err(invalid("number too big in {} quantifier")),
+    let count = |text: &str| match text.parse::<u32>() {
+        Ok(count) if count <= MAX_REPEAT => Ok(count),
+        _ => Err(invalid("number too big in {} quantifier")),
+    };
+    let (low, high) = match inside.split_once(',') {
+        None => {
+            let low = count(inside)?;
+            (low, Some(low))
         }
-    }
-    if let [low, high] = counts[..]
-        && high < low
-    {
+        Some((low, "")) => (count(low)?, None),
+        Some((low, high)) => (count(low)?, Some(count(high)?)),
+    };
+    if high.is_some_and(|high| high < low) {
         return Err(invalid("numbers out of order in {} quantifier"));
     }
-    Ok(())
+    Ok((low, high))
+}
+
+/// Whether a translated atom is a lookaround, which PCRE2 lets a quantifier follow.
+fn is_lookaround(atom: &str) -> bool {
+    ["(?=", "(?!", "(?<=", "(?<!"].iter().any(|start| atom.starts_with(start))
+}
+
+/// A quantified lookaround, without the quantifier `fancy_regex` refuses. PCRE2 obeys it once
+/// when the quantifier's least count is 1 or more; when it is 0, it tries the rest of the
+/// pattern with the assertion and without it, in the order the quantifier's greed says; and
+/// `{0}` it never obeys. The assertion's text stays, for the numbers of its groups.
+fn repeated_lookaround(atom: String, low: u32, high: Option<u32>, modifier: Option<char>) -> String {
+    if high == Some(0) {
+        // `(?!)` fails before the assertion runs.
+        return format!("(?:(?!){atom}|)");
+    }
+    if low > 0 {
+        return atom;
+    }
+    match modifier {
+        Some('?') => format!("(?:|{atom})"),
+        Some(_) => format!("(?>{atom}|)"),
+        None => format!("(?:{atom}|)"),
+    }
 }
 
 /// `Regular expression is invalid: <PCRE2's message>` (51091).
@@ -119,11 +162,21 @@ struct Translator<'a> {
     groups: usize,
     names: Vec<String>,
     pattern: &'a str,
+    /// How deep the group being read nests.
+    depth: usize,
 }
 
 impl<'a> Translator<'a> {
     fn new(pattern: &'a str, flags: Flags) -> Self {
-        Translator { chars: pattern.chars().collect(), position: 0, flags, groups: 0, names: Vec::new(), pattern }
+        Translator {
+            chars: pattern.chars().collect(),
+            position: 0,
+            flags,
+            groups: 0,
+            names: Vec::new(),
+            pattern,
+            depth: 0,
+        }
     }
 
     fn translate(mut self) -> Result<String> {
@@ -147,25 +200,48 @@ impl<'a> Translator<'a> {
         Error::not_implemented(format!("{what} in the regular expression /{}/", self.pattern))
     }
 
-    /// Skips white space and comments in extended mode.
-    fn skip_extended(&mut self) {
-        if !self.flags.extended {
-            return;
-        }
-        while let Some(c) = self.peek() {
-            if matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r') {
-                self.position += 1;
-            } else if c == '#' {
-                while let Some(c) = self.peek() {
-                    self.position += 1;
-                    if c == '\n' {
-                        break;
+    /// Skips what stands for nothing: `\E`, an empty `\Q\E`, `(?#...)` comments, and white space
+    /// and `#` comments in extended mode. PCRE2 applies a quantifier after them (and a `?` or `+`
+    /// after its quantifier) as if they were not there.
+    fn skip_invisible(&mut self) -> Result<()> {
+        loop {
+            match (self.peek(), self.peek_at(1), self.peek_at(2)) {
+                (Some('\\'), Some('E'), _) => self.position += 2,
+                (Some('\\'), Some('Q'), None) => self.position += 2,
+                (Some('\\'), Some('Q'), Some('\\')) if self.peek_at(3) == Some('E') => self.position += 4,
+                (Some('('), Some('?'), Some('#')) => {
+                    self.position += 3;
+                    loop {
+                        let Some(c) = self.peek() else { return Err(invalid("missing ) at end of (?# comment")) };
+                        self.position += 1;
+                        if c == ')' {
+                            break;
+                        }
                     }
                 }
-            } else {
-                break;
+                (Some(' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r'), ..) if self.flags.extended => self.position += 1,
+                (Some('#'), ..) if self.flags.extended => {
+                    while let Some(c) = self.peek() {
+                        self.position += 1;
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                _ => return Ok(()),
             }
         }
+    }
+
+    /// The alternation inside a group, refused beyond PCRE2's depth of nesting.
+    fn nested(&mut self) -> Result<String> {
+        self.depth += 1;
+        if self.depth > MAX_GROUP_DEPTH {
+            return Err(invalid("parentheses are too deeply nested"));
+        }
+        let inner = self.alternation()?;
+        self.depth -= 1;
+        Ok(inner)
     }
 
     fn alternation(&mut self) -> Result<String> {
@@ -183,14 +259,25 @@ impl<'a> Translator<'a> {
     fn sequence(&mut self) -> Result<String> {
         let mut atoms: Vec<String> = Vec::new();
         loop {
-            self.skip_extended();
+            self.skip_invisible()?;
             let Some(c) = self.peek() else { break };
             if c == '|' || c == ')' {
                 break;
             }
+            // `^`, `$`, `\A`, `\z`, `\Z`, `\b` and `\B` cannot be repeated (lookarounds can).
+            let assertion =
+                matches!(c, '^' | '$') || (c == '\\' && matches!(self.peek_at(1), Some('A' | 'z' | 'Z' | 'b' | 'B')));
             if let Some(atom) = self.atom()? {
-                let atom = self.quantified(atom)?;
-                atoms.push(atom);
+                if assertion {
+                    self.skip_invisible()?;
+                    if self.quantifier_follows() {
+                        return Err(invalid("quantifier does not follow a repeatable item"));
+                    }
+                    atoms.push(atom);
+                } else {
+                    let atom = self.quantified(atom)?;
+                    atoms.push(atom);
+                }
             }
         }
         Ok(atoms.concat())
@@ -240,49 +327,52 @@ impl<'a> Translator<'a> {
         if self.flags.caseless && c.to_lowercase().ne(c.to_uppercase()) { format!("(?i:{escaped})") } else { escaped }
     }
 
+    /// Whether a quantifier comes next.
+    fn quantifier_follows(&self) -> bool {
+        match self.peek() {
+            Some('*' | '+' | '?') => true,
+            Some('{') => self.counted_quantifier_at(self.position).is_some(),
+            _ => false,
+        }
+    }
+
     /// Applies a quantifier, if one follows.
     fn quantified(&mut self, atom: String) -> Result<String> {
-        self.skip_extended();
-        let quantifier = match self.peek() {
+        self.skip_invisible()?;
+        let (quantifier, low, high) = match self.peek() {
             Some(c @ ('*' | '+' | '?')) => {
                 self.position += 1;
-                c.to_string()
+                (c.to_string(), u32::from(c == '+'), if c == '?' { Some(1) } else { None })
             }
             Some('{') => match self.counted_quantifier_at(self.position) {
                 Some((text, length)) => {
-                    check_counts(&text)?;
+                    let (low, high) = check_counts(&text)?;
                     self.position += length;
-                    text
+                    (text, low, high)
                 }
                 None => return Ok(atom),
             },
             _ => return Ok(atom),
         };
-        let atom =
-            if atom.starts_with("(?=") || atom.starts_with("(?!") || atom == r"\A" || atom == r"(?:\A|(?<=\n)(?!\z))" {
-                // PCRE2 accepts a quantified assertion; repeating one changes nothing but `{0}`, `?` and `*`.
-                format!("(?:{atom})")
-            } else {
-                atom
-            };
-        match self.peek() {
-            Some('?') => {
+        self.skip_invisible()?;
+        let modifier = match self.peek() {
+            Some(c @ ('?' | '+')) => {
                 self.position += 1;
-                Ok(format!("{atom}{quantifier}?"))
+                Some(c)
             }
-            Some('+') => {
-                self.position += 1;
-                Ok(format!("(?>{atom}{quantifier})"))
-            }
-            _ => {
-                if matches!(self.peek(), Some('*' | '+' | '?' | '{'))
-                    && (self.peek() != Some('{') || self.counted_quantifier_at(self.position).is_some())
-                {
-                    return Err(invalid("quantifier does not follow a repeatable item"));
-                }
-                Ok(format!("{atom}{quantifier}"))
-            }
+            _ => None,
+        };
+        if modifier.is_none() && self.quantifier_follows() {
+            return Err(invalid("quantifier does not follow a repeatable item"));
         }
+        if is_lookaround(&atom) {
+            return Ok(repeated_lookaround(atom, low, high, modifier));
+        }
+        Ok(match modifier {
+            Some('?') => format!("{atom}{quantifier}?"),
+            Some(_) => format!("(?>{atom}{quantifier})"),
+            None => format!("{atom}{quantifier}"),
+        })
     }
 
     /// A `{n}`, `{n,}` or `{n,m}` quantifier at `start`: its translation and length in characters.
@@ -315,7 +405,7 @@ impl<'a> Translator<'a> {
         }
         if self.peek() != Some('?') {
             self.groups += 1;
-            let inner = self.alternation()?;
+            let inner = self.nested()?;
             self.close_group()?;
             return Ok(Some(format!("({inner})")));
         }
@@ -375,7 +465,7 @@ impl<'a> Translator<'a> {
                 let name = self.name_until(close)?;
                 self.groups += 1;
                 self.names.push(name.clone());
-                let inner = self.alternation()?;
+                let inner = self.nested()?;
                 self.close_group()?;
                 return Ok(Some(format!("(?P<{name}>{inner})")));
             }
@@ -388,7 +478,7 @@ impl<'a> Translator<'a> {
             Some('C') => return Err(self.not_implemented("a callout")),
             _ => return Err(invalid("unrecognized character after (? or (?-")),
         };
-        let inner = self.alternation()?;
+        let inner = self.nested()?;
         self.close_group()?;
         Ok(Some(format!("{opener}{inner})")))
     }
@@ -425,10 +515,16 @@ impl<'a> Translator<'a> {
 
     fn named_reference(&self, name: &str) -> Result<String> {
         if self.names.iter().any(|known| known == name) {
-            Ok(format!("\\k<{name}>"))
+            Ok(self.back_reference(format!("\\k<{name}>")))
         } else {
             Err(invalid("reference to non-existent subpattern"))
         }
+    }
+
+    /// A back-reference, matched without case when `i` is in force where it stands (as PCRE2
+    /// matches it; `fancy_regex` takes the option from around the reference).
+    fn back_reference(&self, reference: String) -> String {
+        if self.flags.caseless { format!("(?i:{reference})") } else { reference }
     }
 
     /// `(?imsx-imsx)` or `(?imsx-imsx:...)`.
@@ -461,7 +557,7 @@ impl<'a> Translator<'a> {
                     self.position += 1;
                     let saved = self.flags;
                     self.flags = flags;
-                    let inner = self.alternation()?;
+                    let inner = self.nested()?;
                     self.flags = saved;
                     self.close_group()?;
                     return Ok(Some(format!("(?:{inner})")));
@@ -508,11 +604,16 @@ impl<'a> Translator<'a> {
                     self.position += 1;
                     literal.push_str(&self.literal(c));
                 }
-                // A quantifier after \Q...\E applies to the last character only.
-                return Ok(if literal.is_empty() { None } else { Some(format!("(?:{literal})")) });
+                // The characters stay separate atoms: a quantifier after \Q...\E applies to the
+                // last one only, as in PCRE2.
+                return Ok(if literal.is_empty() { None } else { Some(literal) });
             }
             'E' => return Ok(None),
-            'p' | 'P' => self.property(c == 'P')?,
+            'p' | 'P' => match self.property(c == 'P')? {
+                Some(items) => format!("[{items}]"),
+                // `\P{Any}`: no character.
+                None => r"[^\s\S]".to_owned(),
+            },
             'g' | 'k' => self.reference(c)?,
             '1'..='9' => {
                 let digits = self.digits_from(c);
@@ -522,7 +623,7 @@ impl<'a> Translator<'a> {
                         // A forward reference: PCRE2 allows it, the translation does not.
                         return Err(self.not_implemented("a forward back-reference"));
                     }
-                    format!("\\{number}")
+                    self.back_reference(format!("\\{number}"))
                 } else if digits.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
                     // An octal escape: up to three octal digits.
                     self.position -= digits.len() - 1;
@@ -587,7 +688,7 @@ impl<'a> Translator<'a> {
             if number == 0 || number > self.groups {
                 return Err(self.not_implemented("a forward or relative back-reference"));
             }
-            return Ok(format!("\\{number}"));
+            return Ok(self.back_reference(format!("\\{number}")));
         }
         if name.starts_with('-') || name.starts_with('+') {
             return Err(self.not_implemented("a relative back-reference"));
@@ -595,8 +696,9 @@ impl<'a> Translator<'a> {
         self.named_reference(&name)
     }
 
-    /// `\p{..}`, `\pL`, `\P{..}`.
-    fn property(&mut self, negated: bool) -> Result<String> {
+    /// `\p{..}`, `\pL`, `\P{..}`: what it stands for inside a class, or `None` for `\P{Any}`,
+    /// which stands for no character.
+    fn property(&mut self, negated: bool) -> Result<Option<String>> {
         let name = match self.peek() {
             Some('{') => {
                 self.position += 1;
@@ -627,14 +729,14 @@ impl<'a> Translator<'a> {
             None => (negated, name),
         };
         if name == "Any" {
-            return Ok(if negated { "[^\\s\\S]".to_owned() } else { "(?s:.)".to_owned() });
+            return Ok(if negated { None } else { Some(r"\s\S".to_owned()) });
         }
         if name.contains('&') || name.starts_with('X') || name.contains('=') || name.contains(':') {
             return Err(self.not_implemented(&format!("the property \\p{{{name}}}")));
         }
-        let class = format!("\\{}{{{name}}}", if negated { 'P' } else { 'p' });
-        // Unknown names: refused by the compilation, as unsupported rather than guessed.
-        Ok(if self.flags.caseless { format!("(?i:{class})") } else { class })
+        // Unknown names: refused by the compilation, as unsupported rather than guessed. The `i`
+        // option does not apply: `\p{Lu}` matches only upper case letters, as in PCRE2.
+        Ok(Some(format!("\\{}{{{name}}}", if negated { 'P' } else { 'p' })))
     }
 
     /// The character an escape outside a class stands for.
@@ -726,7 +828,9 @@ impl<'a> Translator<'a> {
             negated = true;
             self.position += 1;
         }
+        // What the `i` option applies to, and the Unicode properties, which it leaves alone.
         let mut items = String::new();
+        let mut properties = String::new();
         let mut first = true;
         loop {
             let Some(c) = self.peek() else { return Err(invalid("missing terminating ] for character class")) };
@@ -759,7 +863,7 @@ impl<'a> Translator<'a> {
                         items.push_str(&format!("{}-{}", class_escape(low), class_escape(high)));
                         continue;
                     }
-                    ClassAtom::Set(_) => {
+                    ClassAtom::Set(_) | ClassAtom::Property(_) => {
                         // `[a-\d]`: PCRE2 refuses a class as a range end.
                         self.position = saved;
                         return Err(invalid("invalid range in character class"));
@@ -769,14 +873,28 @@ impl<'a> Translator<'a> {
             match start {
                 ClassAtom::Char(c) => items.push_str(&class_escape(c)),
                 ClassAtom::Set(set) => items.push_str(&set),
+                ClassAtom::Property(Some(property)) => properties.push_str(&property),
+                ClassAtom::Property(None) => {}
             }
         }
-        if items.is_empty() {
-            // `[]` cannot happen (the first `]` is literal); an empty translation cannot either.
-            return Err(invalid("missing terminating ] for character class"));
+        Ok(self.class_of(negated, &items, &properties))
+    }
+
+    /// A class of `items`, which the `i` option applies to, and `properties`, which it does not.
+    fn class_of(&self, negated: bool, items: &str, properties: &str) -> String {
+        let negation = if negated { "^" } else { "" };
+        if !self.flags.caseless || items.is_empty() {
+            return match format!("{items}{properties}") {
+                // Only `\P{Any}`: no character, or any with `^`.
+                all if all.is_empty() => if negated { r"[\s\S]" } else { r"[^\s\S]" }.to_owned(),
+                all => format!("[{negation}{all}]"),
+            };
         }
-        let class = format!("[{}{items}]", if negated { "^" } else { "" });
-        Ok(if self.flags.caseless { format!("(?i:{class})") } else { class })
+        match (negated, properties.is_empty()) {
+            (_, true) => format!("(?i:[{negation}{items}])"),
+            (false, false) => format!("(?:(?i:[{items}])|[{properties}])"),
+            (true, false) => format!("(?:(?!(?i:[{items}]))[^{properties}])"),
+        }
     }
 
     fn posix_class(&mut self) -> Result<Option<String>> {
@@ -821,10 +939,7 @@ impl<'a> Translator<'a> {
             'H' => ClassAtom::Set(format!("[^{HSPACE}]")),
             'v' => ClassAtom::Set(VSPACE.to_owned()),
             'V' => ClassAtom::Set(format!("[^{VSPACE}]")),
-            'p' | 'P' => {
-                let property = self.property(e == 'P')?;
-                ClassAtom::Set(property.trim_start_matches("(?i:").trim_end_matches(')').to_owned())
-            }
+            'p' | 'P' => ClassAtom::Property(self.property(e == 'P')?),
             'b' => ClassAtom::Char('\x08'),
             'Q' | 'E' => return Err(self.not_implemented("\\Q...\\E inside a character class")),
             'N' | 'R' | 'X' | 'B' | 'A' | 'z' | 'Z' | 'G' | 'K' => {
@@ -851,15 +966,18 @@ impl<'a> Translator<'a> {
 enum ClassAtom {
     Char(char),
     Set(String),
+    /// A Unicode property: its class items, or `None` for `\P{Any}`.
+    Property(Option<String>),
 }
 
-/// A character escaped for `fancy_regex` outside a class.
+/// A character escaped for `fancy_regex`, inside a class or not.
 fn fancy_escape(c: char) -> String {
     if c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace()) {
         c.to_string()
-    } else if c.is_ascii_graphic() {
+    } else if c.is_ascii_graphic() && !matches!(c, '<' | '>') {
         format!("\\{c}")
     } else {
+        // `\<` and `\>` are word boundaries in `fancy_regex`: those are written by their code.
         format!("\\x{{{:X}}}", u32::from(c))
     }
 }
@@ -874,7 +992,7 @@ mod tests {
     use super::*;
 
     fn matches(pattern: &str, options: &str, text: &str) -> bool {
-        Regex::new(pattern, options).unwrap().is_match(text)
+        Regex::new(pattern, options).unwrap().is_match(text).unwrap()
     }
 
     #[test]
@@ -907,6 +1025,123 @@ mod tests {
         assert!(matches(r"a\.b\*\(", "", "a.b*("));
         assert!(matches(r"\Qa.b\E", "", "a.b"));
         assert!(!matches(r"\Qa.b\E", "", "axb"));
+    }
+
+    #[test]
+    fn angle_brackets_are_literal() {
+        assert!(matches("a<b", "", "a<b"));
+        assert!(matches("1 > 0", "", "1 > 0"));
+        assert!(matches(r"1 \< 2", "", "1 < 2"));
+        assert!(matches("[<>]", "", ">"));
+        assert!(!matches("a<", "", "a b"));
+    }
+
+    #[test]
+    fn a_quantifier_after_a_quotation_applies_to_its_last_character() {
+        assert!(matches(r"^\Qab\E+$", "", "abbb"));
+        assert!(!matches(r"^\Qab\E+$", "", "abab"));
+        assert!(matches(r"^\Qa\E{2}b$", "", "aab"));
+        assert!(matches(r"^\Qa+", "", "a+"));
+    }
+
+    #[test]
+    fn quantifiers_skip_what_stands_for_nothing() {
+        assert!(matches(r"^a\Q\E+$", "", "aaa"));
+        assert!(matches(r"^a(?#c)+$", "", "aaa"));
+        assert!(matches(r"^a\E{2}$", "", "aa"));
+        assert!(matches(r"^a +$", "x", "aaa"));
+        // Lazy and possessive after a comment.
+        assert!(matches(r"^a+(?#c)?$", "", "a"));
+        assert!(!matches(r"^a+(?#c)+a$", "", "aa"));
+        for pattern in
+            [r"^\Q\E+$", r"^(?#c)+$", r"^a(?i)+$", r"^a{2}(?#c){1}b$", r"\A+a", r"a$+", r"\b*a", r"a(?m)${2}"]
+        {
+            let error = Regex::new(pattern, "").unwrap_err();
+            assert_eq!(error.message(), "Regular expression is invalid: quantifier does not follow a repeatable item");
+        }
+    }
+
+    #[test]
+    fn lookarounds_take_quantifiers_as_pcre2_obeys_them() {
+        // A least count of 1 or more: obeyed once.
+        assert!(matches(r"^(?=a)+a", "", "ab"));
+        assert!(!matches(r"^(?=b){2,5}a", "", "ab"));
+        assert!(matches(r"b(?<=b)+$", "", "ab"));
+        // 0: the rest is tried with the assertion and without it.
+        assert!(matches(r"^(?!a)?a", "", "ab"));
+        assert!(matches(r"^(?=b)*a", "", "ab"));
+        assert!(matches(r"^(?=(a))?\1", "", "ab"));
+        assert!(matches(r"^(?=(a))??\1", "", "ab"));
+        assert!(!matches(r"^(?=(b))?\1", "", "ab"));
+        assert!(matches(r"^(?=b)?+a", "", "ab"));
+        // `{0}`: never obeyed, and its groups keep their numbers.
+        assert!(matches(r"^(?=b){0}a", "", "ab"));
+        assert!(matches(r"^(?=(b)){0}(a)\2", "", "aa"));
+        // A named group is no lookbehind.
+        assert!(matches(r"^(?<n>a)+$", "", "aaa"));
+    }
+
+    #[test]
+    fn back_references_follow_the_i_option() {
+        assert!(matches(r"(a)\1", "i", "aA"));
+        assert!(matches(r"(?<n>a)\k<n>", "i", "aA"));
+        assert!(matches(r"(?P<n>a)(?P=n)", "i", "aA"));
+        assert!(matches(r"(a)\g{1}", "i", "aA"));
+        assert!(!matches(r"(?i)(a)(?-i)\1", "", "aA"));
+        assert!(!matches(r"(a)\1", "", "aA"));
+    }
+
+    #[test]
+    fn groups_nest_at_most_250_deep() {
+        let nested = |depth: usize| format!("{}a{}", "(".repeat(depth), ")".repeat(depth));
+        assert!(matches(&nested(40), "", "a"));
+        // PCRE2 takes 250 levels, `fancy_regex` fewer: refused, not answered.
+        assert!(matches!(Regex::new(&nested(250), ""), Err(Error::NotImplemented { .. })));
+        for depth in [251, 10_000] {
+            let error = Regex::new(&nested(depth), "").unwrap_err();
+            assert_eq!(error.message(), "Regular expression is invalid: parentheses are too deeply nested");
+        }
+        let lookaheads = format!("{}a{}", "(?=".repeat(251), ")".repeat(251));
+        assert!(Regex::new(&lookaheads, "").is_err());
+    }
+
+    #[test]
+    fn properties_ignore_the_i_option() {
+        assert!(!matches(r"^\p{Lu}$", "i", "a"));
+        assert!(matches(r"^\p{Lu}$", "i", "É"));
+        assert!(matches(r"^\P{Lu}$", "i", "a"));
+        assert!(!matches(r"^\P{Lu}$", "i", "A"));
+        assert!(matches(r"^[a\p{Lu}]$", "i", "A"));
+        assert!(matches(r"^[a\p{Lu}]$", "i", "B"));
+        assert!(!matches(r"^[a\p{Lu}]$", "i", "b"));
+        assert!(matches(r"^[^\p{Lu}]$", "i", "a"));
+        assert!(!matches(r"^[^a\p{Lu}]$", "i", "A"));
+        assert!(matches(r"^[^a\p{Lu}]$", "i", "b"));
+        assert!(!matches(r"^[^a\p{Lu}]$", "i", "B"));
+    }
+
+    #[test]
+    fn any_property() {
+        for text in ["a", "(", "é", "\n"] {
+            assert!(matches(r"^[\p{Any}]$", "", text), "{text}");
+            assert!(matches(r"^\p{Any}$", "", text), "{text}");
+            assert!(matches(r"^[^\P{Any}]$", "", text), "{text}");
+            assert!(!matches(r"[^\p{Any}]", "", text), "{text}");
+            assert!(!matches(r"[\P{Any}]", "", text), "{text}");
+            assert!(!matches(r"\P{Any}", "", text), "{text}");
+        }
+        assert!(matches(r"^[\P{Any}a]$", "", "a"));
+        assert!(!matches(r"^[\P{Any}a]$", "", "b"));
+    }
+
+    #[test]
+    fn a_match_that_takes_too_many_steps_is_refused() {
+        // `\b` runs in the backtracking engine, whose steps add up over the start positions.
+        let long = format!("{} foo", "x".repeat(600_000));
+        assert!(matches(r"\bfoo", "", &long));
+        let catastrophic = Regex::new(r"^((?=\w)\w+)+$", "").unwrap();
+        let error = catastrophic.is_match(&format!("{}!", "a".repeat(40))).unwrap_err();
+        assert!(matches!(error, Error::NotImplemented { .. }), "{error}");
     }
 
     #[test]
