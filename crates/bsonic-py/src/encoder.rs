@@ -362,7 +362,7 @@ impl<'py> Encoder<'py> {
                     _ => Err(refuse(format!("{} has a member whose value cannot be stored", choices.name))),
                 }
             }
-            Kind::Literal(choices) => match Tag::of(value).map_err(python)? {
+            Kind::Literal(choices) => match literal_tag(py, value).map_err(python)? {
                 Some(tag) if choices.by_tag.contains_key(&tag) => Ok(self.tag(&tag)),
                 _ => Err(refuse(format!("expected one of {}", choices.name))),
             },
@@ -443,6 +443,18 @@ impl<'py> Encoder<'py> {
     }
 }
 
+/// The tag a `Literal` field stores `value` as: a str, int or bool is its own, and an enum member
+/// stands for its value (`Literal[Color.RED]` holds the member, and stores `"red"`).
+fn literal_tag(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Option<Tag>> {
+    if let Some(tag) = Tag::of(value)? {
+        return Ok(Some(tag));
+    }
+    if value.is_instance(crate::codec::types(py)?.enumeration.bind(py))? {
+        return Tag::of(&value.getattr(intern!(py, "value"))?);
+    }
+    Ok(None)
+}
+
 /// Whether a union's member takes `value`: `strict` takes only its own type (an int is not a
 /// float's), else ints are taken by floats and decimals too.
 fn accepts(py: Python<'_>, kind: &Kind, value: &Bound<'_, PyAny>, strict: bool) -> PyResult<bool> {
@@ -464,7 +476,7 @@ fn accepts(py: Python<'_>, kind: &Kind, value: &Bound<'_, PyAny>, strict: bool) 
             Some(class) => value.is_instance(class.bind(py))?,
             None => false,
         },
-        Kind::Literal(choices) => Tag::of(value)?.is_some_and(|tag| choices.by_tag.contains_key(&tag)),
+        Kind::Literal(choices) => literal_tag(py, value)?.is_some_and(|tag| choices.by_tag.contains_key(&tag)),
         Kind::List(_) | Kind::Tuple(_) => value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>(),
         Kind::Set(_) | Kind::FrozenSet(_) => value.is_instance_of::<PySet>() || value.is_instance_of::<PyFrozenSet>(),
         Kind::Dict(_) => value.is_instance_of::<PyDict>() || value.is_instance(types.mapping.bind(py))?,
