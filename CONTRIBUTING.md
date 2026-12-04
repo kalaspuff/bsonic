@@ -39,8 +39,10 @@ Each release:
 1. With main green, run a dry run of the release workflow on it and wait for it to pass:
    `gh workflow run release.yml --ref main -f dry_run=true`.
 2. Run "Prepare release" with the version (`gh workflow run prepare-release.yml -f
-   version=0.1.0` for the first release; later `patch`, `minor` or an exact version). It opens
-   the PR `chore(release): vX.Y.Z` with the version bump and the CHANGELOG section.
+   version=minor`: `patch`, `minor`, `major` or an exact version; a version of `Cargo.toml` that
+   has no tag yet, such as the first, 0.1.0, is released as it is). It opens the PR
+   `chore(release): vX.Y.Z` with the version bump and the CHANGELOG section. It fails first if
+   GitHub refuses the `RELEASE_TOKEN` secret or the token cannot push here: save a new one.
 3. Polish the CHANGELOG section in that PR (it becomes the release notes), let CI pass (close and
    reopen the PR if it has no checks) and squash-merge it with its title unchanged.
 4. Merging tags `vX.Y.Z` and runs `release.yml`: wheels for every platform and interpreter, the

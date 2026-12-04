@@ -4,7 +4,9 @@
     uv run --no-project scripts/release.py minor      # or patch / major
 
 While the version is 0.x, ``major`` bumps the minor version (0.4.2 → 0.5.0); pass ``1.0.0``
-explicitly to leave 0.x.
+explicitly to leave 0.x. A bump releases the version of Cargo.toml as it is while it has no tag
+(``v<version>``): the first release, 0.1.0, whatever bump the workflow is given. A version that has
+a tag already is refused.
 
 The changelog section for the new version is generated from conventional commits since the last
 tag with git-cliff (``cliff.toml``); notes written by hand under ``## [Unreleased]`` move into it.
@@ -33,17 +35,32 @@ def current_version() -> str:
     return tomllib.loads(CARGO.read_text(encoding="utf-8"))["workspace"]["package"]["version"]
 
 
-def next_version(current: str, requested: str) -> str:
+def released(version: str) -> bool:
+    """Whether the tag ``v<version>`` exists."""
+    result = subprocess.run(
+        ["git", "rev-parse", "--quiet", "--verify", f"refs/tags/v{version}"], cwd=ROOT, capture_output=True, check=False
+    )
+    return result.returncode == 0
+
+
+def next_version(current: str, requested: str, *, current_released: bool = True) -> str:
+    """The version to release: ``requested`` itself, or ``current`` bumped by it.
+
+    A bump of a version that was never released (no tag, such as 0.1.0 before the first release)
+    releases ``current`` as it is.
+    """
     if re.fullmatch(r"\d+\.\d+\.\d+", requested):
         return requested
+    if requested not in ("major", "minor", "patch"):
+        raise SystemExit(f"invalid version {requested!r}: use X.Y.Z, patch, minor or major")
+    if not current_released:
+        return current
     major, minor, patch = (int(part) for part in current.split("."))
     if requested == "major":
         return f"{major + 1}.0.0" if major > 0 else f"0.{minor + 1}.0"
     if requested == "minor":
         return f"{major}.{minor + 1}.0"
-    if requested == "patch":
-        return f"{major}.{minor}.{patch + 1}"
-    raise SystemExit(f"invalid version {requested!r}: use X.Y.Z, patch, minor or major")
+    return f"{major}.{minor}.{patch + 1}"
 
 
 def bump_cargo(old: str, new: str, *, path: Path = CARGO, update_lock: bool = True) -> None:
@@ -113,7 +130,9 @@ def main() -> int:
     parser.add_argument("--skip-changelog", action="store_true")
     args = parser.parse_args()
     old = current_version()
-    new = next_version(old, args.version)
+    new = next_version(old, args.version, current_released=released(old))
+    if released(new):
+        raise SystemExit(f"{new} is released already (tag v{new}): pass a later version or patch, minor or major")
     if new != old:
         bump_cargo(old, new)
     if not args.skip_changelog:

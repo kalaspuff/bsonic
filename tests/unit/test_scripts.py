@@ -44,9 +44,28 @@ def test_next_version(current: str, requested: str, expected: str) -> None:
     assert load("release").next_version(current, requested) == expected
 
 
+@pytest.mark.parametrize("requested", ["patch", "minor", "major"])
+def test_a_bump_of_a_version_never_released_releases_it(requested: str) -> None:
+    # Before the first release: Cargo.toml says 0.1.0 and there is no tag v0.1.0.
+    assert load("release").next_version("0.1.0", requested, current_released=False) == "0.1.0"
+    assert load("release").next_version("0.1.0", "0.2.0", current_released=False) == "0.2.0"
+
+
 def test_invalid_versions_are_refused() -> None:
     with pytest.raises(SystemExit, match="invalid version"):
         load("release").next_version("0.1.0", "huge")
+    with pytest.raises(SystemExit, match="invalid version"):
+        load("release").next_version("0.1.0", "huge", current_released=False)
+
+
+def test_a_released_version_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    release = load("release")
+    tags = {"v0.1.0"}
+    monkeypatch.setattr(release, "released", lambda version: f"v{version}" in tags)
+    monkeypatch.setattr(release, "current_version", lambda: "0.1.0")
+    monkeypatch.setattr(sys, "argv", ["release.py", "0.1.0", "--skip-changelog"])
+    with pytest.raises(SystemExit, match=r"0\.1\.0 is released already \(tag v0\.1\.0\)"):
+        release.main()
 
 
 def test_first_release_dates_the_placeholder(tmp_path: Path) -> None:

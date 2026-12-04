@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "New version (e.g. 0.2.0) or bump: patch | minor | major (0.x: major bumps the minor)"
+        description: "New version (e.g. 0.2.0) or bump: patch | minor | major (0.x: major bumps the minor; a version without a tag, such as the first, 0.1.0, is released as it is)"
         required: true
         default: minor
 
@@ -18,6 +18,29 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     steps:
+      # GitHub refuses a RELEASE_TOKEN that expired, was revoked or cannot push here only when the
+      # release branch is pushed, and git then says "could not read Username": check it first. The
+      # endpoint git pushes through answers 200 to a token that may push, 401 to a token GitHub
+      # refuses and 403 to one without write access to this repository.
+      - name: Check RELEASE_TOKEN
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if [ -z "$RELEASE_TOKEN" ]; then
+            echo "::notice::No RELEASE_TOKEN secret: the release PR is opened with the workflow token, and its checks run once it is closed and reopened."
+            exit 0
+          fi
+          basic=$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+            --header "Authorization: basic $basic" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git/info/refs?service=git-receive-pack")
+          case "$status" in
+            200) echo "RELEASE_TOKEN may push to $GITHUB_REPOSITORY." ;;
+            401) echo "::error title=RELEASE_TOKEN refused::GitHub refuses the RELEASE_TOKEN secret: it has expired, been revoked or was saved wrong. Save a new token (contents and pull requests write on $GITHUB_REPOSITORY) as RELEASE_TOKEN, or delete the secret to open the release PR with the workflow token."; exit 1 ;;
+            403) echo "::error title=RELEASE_TOKEN cannot push::The RELEASE_TOKEN secret cannot push to $GITHUB_REPOSITORY: give the token access to this repository with contents and pull requests write, or delete the secret to open the release PR with the workflow token."; exit 1 ;;
+            *) echo "::error title=RELEASE_TOKEN unchecked::GitHub answered $status when RELEASE_TOKEN was checked: run the workflow again."; exit 1 ;;
+          esac
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
