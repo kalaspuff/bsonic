@@ -50,9 +50,15 @@ fn redact_uri(uri: &str) -> String {
     bsonic_core::config::redact_uri(uri)
 }
 
-/// Encodes a mapping as BSON (the bytes of one document).
+/// Encodes a mapping as BSON (the bytes of one document). `strict` refuses keys that MongoDB
+/// would read as operators or paths (empty, `$...`, with a `.`) at every level, as for a document
+/// that comes from the application rather than from a read.
 #[pyfunction]
-fn encode<'py>(py: Python<'py>, document: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
+#[pyo3(signature = (document, *, strict = false))]
+fn encode<'py>(py: Python<'py>, document: &Bound<'py, PyAny>, strict: bool) -> PyResult<Bound<'py, PyBytes>> {
+    if strict {
+        return Ok(PyBytes::new(py, &codec::encode_strict(document, "document")?));
+    }
     let encoded = codec::encode(document, "document", false)?;
     Ok(PyBytes::new(py, encoded.as_bytes()))
 }
