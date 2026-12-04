@@ -93,6 +93,7 @@ def test_a_connection_string_without_its_scheme_is_refused_without_its_password(
         ({"compressors": ["zstd"]}, bsonic.ConfigurationError, "snappy and zlib"),
         ({"compressors": "zlib"}, TypeError, r"list of names, such as \['zlib'\]"),
         ({"password": "x"}, bsonic.ConfigurationError, "password requires username"),
+        ({"app_name": "x" * 129}, bsonic.ConfigurationError, "app_name is 129 bytes long"),
         ({"write_concern": {"w": 1}}, TypeError, "WriteConcern"),
         ({"event_buffer": 0}, ValueError, "event_buffer"),
         ({"slow_operation_threshold": -0.1}, ValueError, "slow_operation_threshold"),
@@ -102,6 +103,18 @@ def test_invalid_settings_are_refused_at_once(arguments: dict[str, Any], error: 
     uri = arguments.pop("uri", UNREACHABLE)
     with pytest.raises(error, match=message):
         bsonic.Client(uri, **arguments)
+
+
+async def test_an_app_name_in_the_connection_string_too_long_for_the_server_is_refused() -> None:
+    # The server would refuse every handshake: the client would wait for server selection, then
+    # say that no server was found.
+    client = bsonic.Client(f"{UNREACHABLE}?appName={'y' * 129}&serverSelectionTimeoutMS=30000")
+    async with asyncio.timeout(5):
+        with pytest.raises(bsonic.ConfigurationError, match="the connection string's appName is 129 bytes long"):
+            await client.connect()
+    await client.close()
+    async with bsonic.Client(f"{UNREACHABLE}?appName={'y' * 129}", app_name="short") as named:
+        assert named.closed is False  # app_name= takes its place
 
 
 async def test_settings_are_accepted_by_the_driver() -> None:
