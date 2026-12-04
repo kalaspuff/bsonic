@@ -528,9 +528,11 @@ class Client:
         """Waits for async hooks, delivers the remaining events and closes the connections.
 
         Later calls are refused (they raise :class:`~bsonic.errors.ShutdownError`). Calls in
-        progress are not interrupted: closing waits for the connections they hold. Async hooks
-        of this event loop that are still running may use the client until they finish, for up
-        to 5 seconds: the client closes after them, or without them, which the
+        progress are not interrupted: on a server they finish, and closing waits for the
+        connections they hold (on the in-memory MongoDB they raise ``ShutdownError`` as they
+        answer). Async hooks of this event loop that are still running may use the client until
+        they finish, for up to 5 seconds, and those of ``client.closed`` get up to 5 seconds
+        more: the client closes after them, or without them, which the
         ``client.hooks_timed_out`` event (a warning) says. Closing waits for the connections to
         close for up to 5 seconds; whatever is left closes in the background, and the
         ``client.close_timed_out`` event (a warning) says so. Safe to repeat.
@@ -538,26 +540,9 @@ class Client:
         if self._closed or self._closing:
             return
         self._closing = True
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _HOOKS_WAIT
         try:
             # Deliver what the core buffered, and wait for the hooks it starts, until none is left.
-            while True:
-                if self._core_client is not None:
-                    self._dispatch_buffered(self._core_client)
-                pending = self.events.pending()
-                if not pending:
-                    break
-                left = deadline - loop.time()
-                if left <= 0:
-                    self.events.emit(
-                        EventKind.CLIENT_HOOKS_TIMED_OUT,
-                        f"close() waited {_HOOKS_WAIT:g} s for {len(pending)} async event hook(s) still running, "
-                        "and closes the client without them",
-                        {"hooks": str(len(pending))},
-                    )
-                    break
-                await asyncio.wait(pending, timeout=left)
+            await self._wait_for_hooks(deliver=True)
         finally:
             self._closing = False
         with self._lock:  # see _core(): a client stored after this is closed by its creator
@@ -575,11 +560,30 @@ class Client:
             await core.close()
             self._dispatch_buffered(core)
         self.events.emit(EventKind.CLIENT_CLOSED, "client closed")
-        # The hooks of the last events, within what is left of the wait.
-        while pending := self.events.pending():
+        await self._wait_for_hooks(deliver=False)  # those of the last events, with a wait of their own
+
+    async def _wait_for_hooks(self, *, deliver: bool) -> None:
+        """Waits up to ``_HOOKS_WAIT`` for the async hooks still running, delivering what the core buffered first.
+
+        Gives up on those left with a ``client.hooks_timed_out`` event (whose own hooks it does not wait for).
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _HOOKS_WAIT
+        while True:
+            if deliver and self._core_client is not None:
+                self._dispatch_buffered(self._core_client)
+            pending = self.events.pending()
+            if not pending:
+                return
             left = deadline - loop.time()
             if left <= 0:
-                break
+                self.events.emit(
+                    EventKind.CLIENT_HOOKS_TIMED_OUT,
+                    f"close() waited {_HOOKS_WAIT:g} s for {len(pending)} async event hook(s) still running, "
+                    + ("and closes the client without them" if deliver else "and returns without them"),
+                    {"hooks": str(len(pending))},
+                )
+                return
             await asyncio.wait(pending, timeout=left)
 
     @property

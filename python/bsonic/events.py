@@ -77,8 +77,9 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
     EventKind.CLIENT_CLOSED: ("info", "The client was closed."),
     EventKind.CLIENT_HOOKS_TIMED_OUT: (
         "warning",
-        "close() waited 5 s for async event hooks that were still running, and closed the client without them: they "
-        "go on, and calls they make on the client raise ShutdownError.",
+        "close() waited 5 s for async event hooks that were still running (before it closed the connections, or "
+        "for those of client.closed after), and went on without them: they go on, and calls they make on the client "
+        "raise ShutdownError.",
     ),
     EventKind.HOOK_FAILED: ("error", "An event hook raised an exception (the operation was not affected)."),
     EventKind.EVENTS_DROPPED: ("warning", "Core events were dropped because the event buffer was full."),

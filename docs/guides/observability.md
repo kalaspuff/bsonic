@@ -38,7 +38,7 @@ formatters can emit structured logs.
 | `pool` | `cleared`, `checkout_failed` | connections dropped after errors, a pool that cannot give a connection |
 | `transaction`, `change_stream` | `transaction.retry`, `change_stream.resumed` | transactions run again, streams that resumed after a failover |
 | `document` | `skipped` | documents a query left out because they do not fit their model |
-| `client` | `connected`, `closed`, `close_timed_out` | lifecycle; a driver that did not stop within `close()`'s 5 s |
+| `client` | `connected`, `closed`, `close_timed_out`, `hooks_timed_out` | lifecycle; a driver that did not stop within `close()`'s 5 s; async hooks `close()` stopped waiting for |
 | `hook`, `events` | `hook.failed`, `events.dropped` | problems in your hooks, or an overloaded event buffer |
 
 `close()` waits up to 5 s for the MongoDB driver to stop; a driver that has not stopped by then
@@ -65,9 +65,10 @@ function that unsubscribes the hook; as a decorator it returns the hook. A hook 
 events of the connection pool and server monitoring arrive in the background while the client is
 in `async with` (otherwise with the next call). Hooks registered before the client connects see
 its first events too, such as each server's discovery (`server.changed` from `Unknown`).
-`await client.close()` waits for the async hooks still running, for up to 5 seconds: then it
-closes the client without them, and says so with `client.hooks_timed_out`. The core records only the event
-kinds that logging or a hook wants, so unused kinds cost nothing.
+`await client.close()` waits for the async hooks still running, for up to 5 seconds (and for
+those of `client.closed` up to 5 seconds more): then it goes on without them, and says so with
+`client.hooks_timed_out`. The core records only the event kinds that logging or a hook wants, so
+unused kinds cost nothing.
 
 ## OpenTelemetry
 
