@@ -69,6 +69,7 @@ from bsonic.expressions import (
 from bsonic.indexes import index_named, model_indexes, shard_key_fields
 from bsonic.models import _get, _Persistence, _run_validators, _schema
 from bsonic.query import DecodeErrorPolicy, Query
+from bsonic.session import Session
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
@@ -214,19 +215,24 @@ class _Prepared:
         """Whether the filter checks more than the id and the shard key (a version, conditions, guards)."""
         return self.expected is not _UNCHECKED or bool(self.conditions) or bool(self.guards)
 
-    async def refusal(self, what: str) -> BsonicError:
-        """The error of the write, whose filter matched nothing: one read by id tells why."""
-        return await self.repository._refusal(
+    async def refusal(self, what: str, *, refused: bool = False) -> BsonicError:
+        """The error of the write, whose filter matched nothing: one read by id tells why.
+
+        After MongoDB refused the write (``refused``), a transaction it ran in is aborted: the
+        read goes outside it, and sees what was committed.
+        """
+        repository = self.repository._outside() if refused else self.repository
+        return await repository._refusal(
             self.cls, self.id_value, self.info, self.expected, self.conditions, self.guards, what, self.shard
         )
 
     async def duplicate(self, error: DuplicateKeyError, what: str) -> BsonicError:
-        """The error of the write, which a unique index refused."""
+        """The error of the write, which a unique index refused (read outside its transaction, which that aborted)."""
         if self.upsert and self.kind == "update" and error.index_name == "_id_":
             # The document exists, and the filter's other conditions do not hold.
-            return await self.refusal(what)
+            return await self.refusal(what, refused=True)
         sent = self.document if self.kind in ("create", "put", "save") else None
-        return await self.repository._duplicate(self.cls, self.id_value, error, sent)
+        return await self.repository._outside()._duplicate(self.cls, self.id_value, error, sent)
 
 
 #: The hooks that run after a write of each kind.
@@ -340,7 +346,8 @@ def _sending(write: _Prepared, method: str) -> Generator[None]:
         _remember(write)
         raise _unknown_outcome(write, method, error) from error
     except asyncio.CancelledError:
-        _remember(write)
+        if not write.repository._in_transaction():  # a transaction cancelled is aborted: nothing applied
+            _remember(write)
         raise
 
 
@@ -413,12 +420,18 @@ class Repository[M: _Persistence]:
         await users.update(ada, User.visits.increment())  # atomic; ada holds the result
         adults = await users.find(User.age >= 18).sort(User.name).all()
 
+    A repository of a :class:`~bsonic.Session` (``session.model(User)``, or
+    ``Repository(session, User)``) runs its operations in the session, and in its transaction
+    when one is in progress: instances it reads or writes are bound to it until the session
+    ends, and to the client's repository afterwards.
+
     Args:
-        client: The client.
+        client: The client, or a session of it.
         model: The model class (optional in subclasses of ``Repository[Model]``).
 
     Attributes:
         client: The client.
+        session: The session its operations run in (``None``: none).
         model_class: The model class.
         collection: The collection of its documents (``client.collection()`` naming applies).
     """
@@ -427,10 +440,11 @@ class Repository[M: _Persistence]:
     model: ClassVar[type[Any] | None] = None
 
     client: Client
+    session: Session | None
     model_class: type[M]
     collection: Collection
 
-    def __init__(self, client: Client, model: type[M] | None = None) -> None:
+    def __init__(self, client: Client | Session, model: type[M] | None = None) -> None:
         resolved = model if model is not None else _model_of_class(type(self))
         if resolved is None:
             raise TypeError(
@@ -446,16 +460,24 @@ class Repository[M: _Persistence]:
             raise TypeError(f"{resolved.__name__} is abstract and has no collection; use a model that declares one")
         from bsonic.client import Client
 
-        if not isinstance(client, Client):
-            raise TypeError(f"a repository takes a bsonic.Client, got {type(client).__name__}")
+        session: Session | None = None
+        if isinstance(client, Session):
+            session, client = client, client.client
+        elif not isinstance(client, Client):
+            raise TypeError(f"a repository takes a bsonic.Client or a bsonic.Session, got {type(client).__name__}")
         schema = schema_of(resolved)
         self.client = client
+        self.session = session
         self.model_class = typing.cast("type[M]", resolved)
         self.collection = client._database_of(options.database, resolved.__name__).collection(
             client._physical_name(options.collection)
         )
         # Its operations name the model to middleware, spans and usage records (bsonic.telemetry).
         self.collection._model = resolved
+        if session is not None:
+            self.collection = self.collection._in_session(session)
+        # The repository without the session, once built (see `_outside`).
+        self._without_session: Repository[M] | None = None
         self._plan = schema.plan
         self._binding = (("_bsonic_repo", self),)
         self._id_path: Path[Any] = type.__getattribute__(resolved, "__bsonic_paths__")["id"]
@@ -482,7 +504,49 @@ class Repository[M: _Persistence]:
 
     @override
     def __repr__(self) -> str:
-        return f"<{type(self).__name__} {self.model_class.__name__} @ {self.collection.full_name}>"
+        where = " in a session" if self.session is not None else ""
+        return f"<{type(self).__name__} {self.model_class.__name__} @ {self.collection.full_name}{where}>"
+
+    def _outside(self) -> Repository[M]:
+        """This repository without its session: what instances it bound use once the session ended.
+
+        Writes that must not run in the session use it too: batches, and the reads that explain
+        a write MongoDB refused in a transaction, which aborted it.
+        """
+        if self.session is None:
+            return self
+        outside = self._without_session
+        if outside is None:
+            outside = object.__new__(type(self))
+            outside.__dict__.update(self.__dict__)
+            outside.session = None
+            outside._binding = (("_bsonic_repo", outside),)
+            outside.collection = self.collection._in_session(None)
+            outside._without_session = None
+            self._without_session = outside
+        return outside
+
+    def _within(self, session: Session) -> Repository[M]:
+        """This repository in ``session``: a transaction's reads of why one of its writes matched nothing."""
+        inside = object.__new__(type(self))
+        inside.__dict__.update(self.__dict__)
+        inside.session = session
+        inside._binding = (("_bsonic_repo", inside),)
+        inside.collection = self.collection._in_session(session)
+        inside._without_session = self._outside()
+        return inside
+
+    def _in_transaction(self) -> bool:
+        """Whether its operations run in a transaction now."""
+        session = self.session
+        return session is not None and session.in_transaction
+
+    def _primary(self) -> ReadPreferenceMode | None:
+        """The read preference of reads that must see the latest write: the primary's.
+
+        In a transaction none: its reads go to the primary, and take no read preference of their own.
+        """
+        return None if self._in_transaction() else "primary"
 
     def with_options(
         self,
@@ -503,6 +567,7 @@ class Repository[M: _Persistence]:
         clone.collection = self.collection.with_options(
             read_preference=read_preference, read_concern=read_concern, write_concern=write_concern
         )
+        clone._without_session = None
         return clone
 
     # ---- what the repository knows of its classes ----------------------------------------------
@@ -818,7 +883,7 @@ class Repository[M: _Persistence]:
         filter = self._id_filter(id_value)
         if self._shard:
             filter.update(self._shard_of(instance))
-        data = await self.collection._find_one_raw(filter, read_preference="primary")
+        data = await self.collection._find_one_raw(filter, read_preference=self._primary())
         if data is None:
             _forget(instance)  # gone: what a write of it whose outcome was unknown did no longer matters
             raise DocumentNotFoundError(
@@ -933,6 +998,11 @@ class Repository[M: _Persistence]:
             ValueError: An unknown operation, or more than one of ``resume_after``,
                 ``start_after`` and ``start_at``.
         """
+        if self.session is not None:
+            raise ValueError(
+                f"watch() of {self.model_class.__name__}: change streams do not run in a session; use "
+                f"client.model({self.model_class.__name__}).watch()"
+            )
         return _watch(
             self.client,
             [self],
@@ -1255,7 +1325,7 @@ class Repository[M: _Persistence]:
         filter = self._id_filter(unresolved.id_value)
         if unresolved.shard:
             filter.update(unresolved.shard)
-        data = await self.collection._find_one_raw(filter, read_preference="primary")
+        data = await self.collection._find_one_raw(filter, read_preference=self._primary())
         if unversioned:
             if data is None:  # gone: whatever the write did, the call goes on without it
                 _forget(instance)
@@ -1443,10 +1513,7 @@ class Repository[M: _Persistence]:
                         written = result.matched_count > 0 or result.upserted_id is not None
                         data = None
             except DuplicateKeyError as error:
-                if upsert and error.index_name == "_id_":
-                    # The document exists, and the filter's other conditions do not hold.
-                    raise await write.refusal("update") from error
-                raise await self._duplicate(write.cls, write.id_value, error) from error
+                raise await write.duplicate(error, "update") from error
             if not written:
                 if instance is not None and (settled := await self._settle(instance, "update", write)) is not None:
                     # Its earlier write was applied since: done, or this one goes on from there.
@@ -1839,6 +1906,64 @@ class Repository[M: _Persistence]:
             write.filter = self._scoped(self._write_filter(target, kind, _UNCHECKED, write.conditions, write.shard))
         return write
 
+    def _plan_check(
+        self, target: Any, condition: Condition | bool | None, shard_key: Mapping[str, Any], method: str
+    ) -> _Prepared:
+        """The check of ``target`` in a transaction: an update that replaces its version alone.
+
+        Its filter is the id, the version the instance was read with, and ``condition``. It runs
+        no hooks, and leaves ``updated_at`` alone: the document's data does not change.
+
+        Raises:
+            TypeError: The model has no version (``bsonic.version()``), or ``target`` is an
+                instance of another model.
+        """
+        model = self.model_class
+        instance: Any = target if isinstance(target, model) else None
+        cls: type = type(instance) if instance is not None else model
+        if instance is not None and shard_key:
+            raise TypeError(f"{method}() of a {cls.__name__} instance takes its shard key from the instance")
+        if instance is None and isinstance(target, _Persistence):
+            raise TypeError(f"{method}() of {model.__name__} got a {type(target).__name__}: use client.model() of it")
+        kind = self._kind(cls)
+        if kind.version is None:
+            raise TypeError(
+                f"{method}() of {cls.__name__}: a check replaces the document's version, so that a writer that "
+                f"changes it meanwhile conflicts with the transaction, and {cls.__name__} has no version field; "
+                "declare one (version: Attr[str] = bsonic.version())"
+            )
+        conditions = _compiled(condition, model)
+        write = _Prepared(
+            "update", self, cls, kind, instance, update={"$set": {kind.version.stored: _token()}}, conditions=conditions
+        )
+        if instance is None:
+            write.id_value = target
+            write.shard = self._shard_given(shard_key, method)
+            write.filter = self._scoped(self._write_filter(target, kind, _UNCHECKED, conditions, write.shard))
+            return write
+        raw = _get(instance, "_bsonic_raw")
+        write.id_value = _get(instance, "id")
+        write.expected = _version_of(instance, kind) if raw is not MISSING and raw is not None else _UNCHECKED
+        write.shard = self._shard_of(instance)
+        write.filter = self._write_filter(write.id_value, kind, write.expected, conditions, write.shard)
+        return write
+
+    def _checked(self, write: _Prepared) -> None:
+        """Gives an instance that a committed check wrote the version it set (its other fields are as they were)."""
+        instance = write.instance
+        version = write.info.version
+        if instance is None or version is None:
+            return
+        raw = _get(instance, "_bsonic_raw")
+        if raw is MISSING or raw is None:
+            return
+        token = write.update["$set"][version.stored]
+        document = _core.decode(raw)
+        document[version.stored] = token
+        object.__setattr__(instance, version.name, token)
+        object.__setattr__(instance, "_bsonic_raw", _core.encode(document))
+        object.__setattr__(instance, "_bsonic_repo", self)
+
     async def _prepare_delete(self, write: _Prepared) -> _Prepared:
         """Completes a planned delete of an instance: runs its ``before_delete`` hooks, and builds the filter."""
         instance = write.instance
@@ -2047,6 +2172,12 @@ class Repository[M: _Persistence]:
         with self.client._model_span(self.model_class, method):
             from bsonic.batch import Queued, prepare, requests, write_batch
 
+            if self._in_transaction():
+                raise ValueError(
+                    f"{method}() in a transaction: the writes of a batch each have their own outcome, and a "
+                    "transaction's succeed or fail together; write them one by one in the transaction, or batch "
+                    f"them outside it (client.model({self.model_class.__name__}).{method}(...))"
+                )
             if isinstance(targets, (str, bytes, Mapping, _Persistence)) or not isinstance(targets, Iterable):
                 raise TypeError(f"{method}() takes an iterable of instances, got {type(targets).__name__}")
             if not isinstance(ordered, bool):
@@ -2141,7 +2272,7 @@ class Repository[M: _Persistence]:
         if shard:
             by_id.update(shard)
         collection = self.collection
-        data = await collection._find_one_raw(by_id, read_preference="primary")
+        data = await collection._find_one_raw(by_id, read_preference=self._primary())
         if data is None:
             where = "with this id and shard key" if shard else "(deleted, or never stored; the id is in .id)"
             message = f"{what}(): the {name} document does not exist {where}"
@@ -2165,7 +2296,7 @@ class Repository[M: _Persistence]:
         for condition in conditions:
             if (
                 await collection._find_one_raw(
-                    {"$and": [by_id, condition]}, projection={"_id": 1}, read_preference="primary"
+                    {"$and": [by_id, condition]}, projection={"_id": 1}, read_preference=self._primary()
                 )
                 is None
             ):
@@ -2177,7 +2308,7 @@ class Repository[M: _Persistence]:
             guard_filter = compile_filter(guard, self.model_class)
             if (
                 await collection._find_one_raw(
-                    {"$and": [by_id, guard_filter]}, projection={"_id": 1}, read_preference="primary"
+                    {"$and": [by_id, guard_filter]}, projection={"_id": 1}, read_preference=self._primary()
                 )
                 is None
             ):

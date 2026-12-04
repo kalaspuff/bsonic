@@ -34,6 +34,7 @@ BsonicError
 │   │   └── BulkWriteError      documents of an insert_many refused  .write_errors .write_concern_error .inserted
 │   ├── WriteConcernError       applied, but not acknowledged as the write concern asks
 │   ├── TransactionConflictError MongoDB aborted a transaction on every attempt (retryable)
+│   ├── TransactionCanceledError a write of client.transaction() failed: nothing applied  .cancellation_reasons .errors
 │   └── ConditionalCheckFailedError a write of one document whose condition did not hold  .document
 │       ├── VersionConflictError    another writer changed it since it was read  .expected_version
 │       ├── DocumentAlreadyExistsError create() of an id another document has    .id
@@ -74,6 +75,7 @@ BsonicError
 | `UniqueConstraintError` | A write of a model (`create()`, `save()`, `put()`, `update()`, `get_or_create()`, writes by filter) would give a unique index of the model's collection a value another document has. The message names the model's fields and the index, not the value; it keeps the server's code (11000) | `.field` (or `.fields` of a compound index) and `.index` say which, `.value` holds the value (a dict by field for a compound index): ask for another value, or read the document that has it |
 | `IndexConflictError` | `client.ensure_indexes()` (or `plan_indexes()`) found an index with a declared index's name but other keys or options, or MongoDB refused to build one beside an existing index (codes 85 and 86); nothing was changed | Declare the index under another name, build it, then drop the old one; a TTL or `hidden` changes in place with `ensure_indexes(modify=True)` |
 | `TransactionConflictError` | `run_transaction` gave up: MongoDB aborted the transaction (`TransientTransactionError`: a write conflict, a failover) on every attempt until its `timeout`, or after a commit whose outcome was unknown; nothing was applied. `.code` and `.labels` are the last error's | Run it again later, or make transactions conflict less |
+| `TransactionCanceledError` | A write of a transaction of `client.transaction()` failed: its condition or version did not hold, its document was gone, a unique index refused it, or MongoDB refused it otherwise. The transaction was aborted, and nothing was applied. It keeps the code of MongoDB's error, when MongoDB refused the write | `.errors` has the error of each write that failed, as the same write of one document raises it (`VersionConflictError`, `UniqueConstraintError`, `DocumentNotFoundError`, ...), `.cancellation_reasons` what each write did: decide again, and run a new transaction |
 | `BatchWriteError` | Writes of a batch (`batch_create()`, `batch_put()`, `batch_delete()`, a batch writer) failed, were not sent (after the first failure of an ordered batch), or were applied without the acknowledgement the write concern asks for; the others were written, bound their instances and ran their hooks | `.failed` lists each failed write with its own error (`UniqueConstraintError`, `VersionConflictError`, ...), `.unsent` the writes that are safe to send again, `.result` counts what was written, `.write_concern_error` is the `WriteConcernError` |
 | `WriteOutcomeUnknownError` | A write whose request was sent and got no answer (a broken connection after the driver's retry, the client's `timeout`, a retry that failed with a retryable error), with the failure as `__cause__`: of one document or by filter, or of a batch, in `BatchWriteError.failed`; or `run_transaction` could not find out whether the commit was applied (`UnknownTransactionCommitResult` until its `timeout`, or another error after it), with `.code` and `.labels` of the last error | The write may have been applied, and bsonic does not send it again: read the document (or the transaction's writes) back before writing again. A model instance remembers its write, and its next write settles it ([Unknown outcomes](../guides/repositories.md#unknown-outcomes-and-cancelled-writes)) |
 | `NetworkError` | The connection failed (after the driver's one retry of retryable operations) during a read, or before a write was sent; a write sent without an answer raises `WriteOutcomeUnknownError` instead | Retry later (a write was not applied) |
@@ -104,6 +106,19 @@ batch:
 | `.target` | The instance, or the id of a delete by id |
 | `.model` | The model class |
 | `.error` | (`FailedWrite`) The write's error, as the repository's method of the same name raises it |
+
+`TransactionCanceledError` lists what each write of the transaction did as
+`CancellationReason` records (`.cancellation_reasons`), in the order the writes were
+registered:
+
+| `CancellationReason` | |
+| --- | --- |
+| `.index` | The write's position in the transaction |
+| `.operation` | What it was: `"update Account"`, `"check Account"`, ... |
+| `.code` | `"ConditionalCheckFailed"` (its condition or version did not hold, or its document was gone), `"DuplicateKey"` (a unique index refused it), MongoDB's code name of another error, `"None"` (it did not fail; it was undone with the rest) or `"NotSent"` (it came after the write that failed) |
+| `.error` | The error of a write that failed, as the repository's method of the same name raises it; `None` for the others |
+| `.failed` | Whether it failed |
+| `.target` | The instance, or the id of a write by id |
 
 Errors pickle and copy with their attributes, so they cross process boundaries
 (`multiprocessing`, task queues) intact.

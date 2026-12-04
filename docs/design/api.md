@@ -1970,7 +1970,8 @@ Each has a recommendation, which this document assumes until someone decides oth
 12. **`check()` on unversioned models.** A check must modify the document to make a concurrent
     writer conflict. The alternative to refusing it is to write a lock key, as the manual's
     example does with `lockId` ([production considerations][transactions-production]), which adds
-    a key that other readers see. **Recommendation:** refuse it, and point at `version()`.
+    a key that other readers see. **Decided:** refuse it with `TypeError` when it is registered,
+    and point at `version()` ([ADR 0023](../adr/0023-model-transactions.md)).
 13. **Conditional writes in batches on 7.0.** One request each gives every write its own answer;
     one request per collection is faster but can only report how many matched nothing.
     **Decided:** one request for each write other than an insert, sent concurrently, until 7.0 is

@@ -139,9 +139,9 @@ async def test_unbound_instances_name_the_call_to_use(client: bsonic.Client) -> 
         await user.increment(User.score)  # type: ignore[call-overload]
     with pytest.raises(RuntimeError, match=r"client\.model\(User\)\.delete\(instance\)"):
         await user.delete()
-    with pytest.raises(TypeError, match=r"User\.get\(\) takes a bsonic\.Client first"):
+    with pytest.raises(TypeError, match=r"User\.get\(\) takes a bsonic\.Client \(or a bsonic\.Session\) first"):
         await User.get("client", ObjectId())  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match=r"User\.find\(\) takes a bsonic\.Client first"):
+    with pytest.raises(TypeError, match=r"User\.find\(\) takes a bsonic\.Client \(or a bsonic\.Session\) first"):
         User.find(None)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match=r"keyword arguments"):
         await User.create(client, "a")  # type: ignore[call-arg]

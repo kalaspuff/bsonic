@@ -6,16 +6,170 @@ snapshot. Transactions and snapshot reads need a replica set or a sharded cluste
 development, a single-node replica set will do (`mongod --replSet rs0`, then `rs.initiate()`, or
 `python scripts/mongodb.py serve --topology replset` in a checkout of bsonic).
 
-## Transactions
+bsonic has two forms of transactions, and both retry as MongoDB recommends:
 
-`client.run_transaction(function)` runs an async function of the session in a transaction,
-commits it, and returns what the function returned. Pass the session to every operation that
-belongs to the transaction:
+* `async with client.transaction() as tx:` registers writes of model instances and checks, and
+  sends them in one transaction when the block ends. bsonic retries by sending the same writes
+  again, and never runs your code twice. Use it when you know what to write.
+* `client.run_transaction(function)` runs an async function of a session in a transaction, and
+  runs it again when MongoDB aborts it. Use it to read in the transaction and decide what to
+  write. A session is accepted wherever a client is: `Account.get(session, id)`.
+
+## Transactions of models
 
 ```python
 import bsonic
 
+async with client.transaction() as tx:
+    tx.update(source, Account.balance.decrement(amount), condition=Account.balance >= amount)
+    tx.update(target, Account.balance.increment(amount))
+    tx.check(fees, Account.status == "active")  # a write: it replaces the version of fees
+    tx.create(Transfer(source=source.id, target=target.id, amount=amount))
+```
 
+The block registers writes and sends nothing. When it ends without an exception, the writes go
+in one transaction, which commits; a block that raises sends nothing. `await tx.commit()` does
+the same without `async with`. Each method returns the transaction, so calls chain:
+`await client.transaction().update(a, ...).create(b).commit()`.
+
+| Method | What it writes |
+| --- | --- |
+| `tx.create(instance)` | The instance as a new document, as `Repository.create` does |
+| `tx.put(instance)` | The whole instance, creating or replacing its document, as `Repository.put` does |
+| `tx.save(instance, condition=...)` | What changed since it was read, as `Repository.save` does (nothing when nothing changed) |
+| `tx.update(instance, *actions, condition=..., upsert=...)` | Update actions, as `Repository.update` does; `tx.update(id, *actions, model=Account)` by id |
+| `tx.delete(instance, condition=...)` | The delete, as `Repository.delete` does; `tx.delete(id, model=Account)` by id. A document gone already is no error |
+| `tx.check(instance, condition)` | Nothing but a new version: the transaction commits only if the document exists, has the version the instance was read with, and meets `condition` (see [Checks](#checks)); `tx.check(id, condition, model=Account)` by id |
+
+Each write is the write of one document that the repository's method of the same name makes,
+with the same checks, automatic fields (`created_at`, `updated_at`, `version`) and unique
+indexes. Registering checks what can be checked at once (the update actions and conditions
+against the model, a check's model has a version) and raises `TypeError` or `ValueError` before
+anything is sent. A transaction writes each instance once, through the repository that last read
+or wrote it (or `client.model()` of its class). Writes by id take the values of the model's
+shard key as keywords, as the repository's methods do.
+
+As the transaction commits, the `before_*` hooks and model validators of its writes run once, in
+the order the writes were registered. The writes go in as few requests as MongoDB allows: on
+MongoDB 8.0 and later, one `bulkWrite` command for the writes to each database; before 8.0, the
+inserts into each collection as one request and every other write as one of its own. Once the
+transaction committed, every instance it wrote is bound and holds what its write left it (an
+updated instance is read again in the transaction, after its writes: one read per collection),
+and its `after_*` hooks run.
+
+### Checks
+
+A transaction reads one snapshot, and MongoDB aborts it only when another writer changes a
+document that it **writes** too. A document it only reads may change before the commit, and
+both commit: reading `fees` and deciding from it protects nothing. So `tx.check(fees, condition)`
+is a write: an update of the document's version alone, whose filter is the id, the version the
+instance was read with and the condition. A writer that changes `fees` while the transaction
+runs then conflicts with it, and whichever is retried sees the other's write. MongoDB's manual
+locks a document in a transaction the same way, with an update that must modify it.
+
+A check needs a model with a version (`version: Attr[str] = bsonic.version()`), and raises
+`TypeError` before any request on another. It runs no hooks and leaves `updated_at` alone; once
+the transaction committed, the instance gets the new version, and its other fields stay as they
+were (unsaved changes too).
+
+### When a write fails
+
+A write whose condition or version does not hold, whose document is gone, or that a unique index
+refuses aborts the transaction, and nothing is applied: `TransactionCanceledError` is raised.
+`.errors` has the error of each write that failed, as the repository's method raises it, and
+`.cancellation_reasons` says what each write did:
+
+```python
+try:
+    async with client.transaction() as tx:
+        tx.update(source, Account.balance.decrement(amount), condition=Account.balance >= amount)
+        tx.update(target, Account.balance.increment(amount))
+except bsonic.TransactionCanceledError as error:
+    for reason in error.cancellation_reasons:
+        print(reason.index, reason.operation, reason.code, reason.error)
+    # 0 update Account ConditionalCheckFailed ConditionalCheckFailedError(...)
+    # 1 update Account None None
+```
+
+| `.code` | The write |
+| --- | --- |
+| `"ConditionalCheckFailed"` | Matched nothing: its condition or version did not hold (`ConditionalCheckFailedError`, `VersionConflictError`), its document is gone (`DocumentNotFoundError`), or a guard of an update action refused it (`ValidationError`) |
+| `"DuplicateKey"` | A unique index refused it (`DocumentAlreadyExistsError`, `UniqueConstraintError`); the error keeps MongoDB's code, 11000 |
+| MongoDB's code name | MongoDB refused it otherwise (document validation, say) |
+| `"None"` | Did not fail; it was undone with the rest |
+| `"NotSent"` | Came after a write that MongoDB refused, which stopped the request |
+
+bsonic reads why a write matched nothing in the transaction, which sees what the write saw. A
+write that MongoDB refused aborted the transaction, and that read goes outside it. The instances
+are left as they were before the commit (their `before_*` hooks ran).
+
+### Retries
+
+When MongoDB aborts the transaction (`TransientTransactionError`: a write conflict, a failover),
+or its commit fails with that label, bsonic sends the same writes again in a new transaction.
+The block's code, the hooks and the validators do not run again: the writes were prepared once.
+Retries follow the rules of [`run_transaction`](#retries-of-a-function), for up to `timeout` seconds (120 by
+default), and raise `TransactionConflictError` when the transaction still conflicts then
+(nothing was applied).
+
+When the commit's outcome is unknown at the end (`WriteOutcomeUnknownError`: no answer, a
+failover), the writes may have been applied. Each instance remembers its write, and its next
+write reads the document first to settle it, as after a write of one document whose outcome is
+unknown ([unknown outcomes](repositories.md#unknown-outcomes-and-cancelled-writes)). Cancelling
+the task while the commit is in flight does the same; cancelling it before aborts the
+transaction, and nothing is applied.
+
+### Options
+
+`client.transaction()` takes the options of `run_transaction`:
+
+```python
+async with client.transaction(timeout=30, read_concern="majority", max_commit_time=5) as tx:
+    ...
+```
+
+Transactions need a replica set or a sharded cluster: on a standalone server the commit raises
+`UnsupportedTopologyError`, before any hook runs when the client knows what it is connected to.
+
+## Transactions of a function
+
+`client.run_transaction(function)` runs an async function of the session in a transaction,
+commits it, and returns what the function returned. The session goes wherever a client goes, so
+models read and write in the transaction:
+
+```python
+async def transfer(session: bsonic.Session) -> Account:
+    source = await Account.get(session, source_id)  # read in the transaction
+    if source is None or source.balance < amount:
+        raise InsufficientFunds(source_id)  # aborts the transaction, and is raised
+    await source.update(Account.balance.decrement(amount))
+    await session.model(Account).update(target_id, Account.balance.increment(amount))
+    return source
+
+
+source = await client.run_transaction(transfer, timeout=30)
+```
+
+`Account.get(session, ...)`, `Account.find(session, ...)`, `Account.create(session, ...)`,
+`session.model(Account)` and `Repository(session, Account)` give the session's repository of the
+model: its reads and writes run in the session, and in its transaction. Instances it reads or
+writes are bound to it, so that `await source.update(...)` above runs in the transaction too,
+until the session ends; then they write themselves through the client's repository. A
+repository of a session raises `ValueError` for batches in a transaction (`batch_create()`; a
+batch's writes each have their own outcome, and `client.batch_writer()` writes outside any
+session), and for change streams (`watch()`), which do not run in a session.
+
+Writes that MongoDB refuses in the transaction raise the same errors as outside one: a unique
+index (`UniqueConstraintError`), a version (`VersionConflictError`). Documents the function only
+reads are not protected from other writers: `await instance.update()` without actions replaces
+the version of a versioned instance, which makes a concurrent writer conflict, as a check does.
+An instance written in a transaction that is then aborted holds what the write left it, which
+was not applied: read it again (`refresh()`) before writing it again (its version no longer
+matches, so a write raises `VersionConflictError` rather than writing over another's).
+
+Collections take the session as `session=`:
+
+```python
 async def transfer(session: bsonic.Session) -> int:
     source = await accounts.find_one({"_id": source_id}, session=session)
     if source is None or source["balance"] < amount:
@@ -35,7 +189,7 @@ checkers see the function's result type as `run_transaction`'s.
 An operation without `session=` runs outside the transaction: it does not see the transaction's
 writes, and it is applied even when the transaction is aborted.
 
-### Retries
+### Retries of a function
 
 MongoDB aborts a transaction when it conflicts with another one (two transactions write the same
 document) or when the primary changes, and labels the error `TransientTransactionError`: nothing
@@ -63,7 +217,7 @@ Each retry emits a `transaction.retry` event (`retry` is `"transaction"` or `"co
 
 `timeout` limits the retries, not an attempt: the client's `timeout` limits each operation.
 
-### Options
+### Options of a function
 
 ```python
 await client.run_transaction(
@@ -177,6 +331,7 @@ sessions work everywhere (a standalone server is consistent anyway).
 
 | Error | Meaning | What to do |
 | --- | --- | --- |
+| `TransactionCanceledError` | A write of `client.transaction()` failed: a condition, a version, a document gone, a unique index; nothing was applied | `.errors` and `.cancellation_reasons` say which and why: decide again |
 | `TransactionConflictError` | MongoDB aborted the transaction on every attempt until `timeout`; nothing was applied | Run it again later, or make transactions conflict less (smaller, fewer writes to the same documents) |
 | `WriteOutcomeUnknownError` | The commit's outcome could not be found out; the transaction may have been applied | Read its writes back before running it again |
 | `UnsupportedTopologyError` | A transaction or a snapshot read on a standalone server | Run a replica set |

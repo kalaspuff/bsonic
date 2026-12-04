@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from bsonic.expressions import Condition, RawPipeline, UpdateAction, _Sequence, _Set, _Value
     from bsonic.query import DecodeErrorPolicy, Query
     from bsonic.repository import Repository
+    from bsonic.session import Session
 
 #: The ``condition=`` of the persistence methods.
 type _Condition = Condition | bool | None
@@ -1194,23 +1195,27 @@ _USAGE: Final = {
 
 
 def _model_on[M: _Persistence](model: type[M], client: object, method: str) -> Repository[M]:
-    """``client.model(model)``, for the classmethod ``method`` of ``model``.
+    """``client.model(model)`` (or ``session.model(model)``), for the classmethod ``method`` of ``model``.
 
     Raises:
-        TypeError: ``client`` is not a ``bsonic.Client``.
+        TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``.
     """
     from bsonic.client import Client
+    from bsonic.session import Session
 
-    if not isinstance(client, Client):
+    if not isinstance(client, (Client, Session)):
         usage = _USAGE[method].format(name=model.__name__)
         raise TypeError(
-            f"{model.__name__}.{method}() takes a bsonic.Client first, got {type(client).__name__}: {usage}"
+            f"{model.__name__}.{method}() takes a bsonic.Client (or a bsonic.Session) first, got "
+            f"{type(client).__name__}: {usage}"
         )
     return client.model(model)
 
 
 def _repository_of(instance: _Persistence, method: str) -> Repository[Any]:
     """The repository that last read or wrote ``instance``.
+
+    A session's repository until the session ended, then the same repository without it.
 
     Raises:
         RuntimeError: No repository read or wrote it.
@@ -1227,6 +1232,9 @@ def _repository_of(instance: _Persistence, method: str) -> Repository[Any]:
             f"{name}.{method}(): this instance is not bound to a repository (none read or wrote it; new instances, "
             f"copies and unpickled instances are not): use `await client.model({name}).{call}` once, which binds it"
         )
+    session = repository.session
+    if session is not None and session.ended:
+        return repository._outside()
     return repository
 
 
@@ -1239,7 +1247,7 @@ def _path_of(instance: _Persistence, path: object, method: str) -> Path[Any]:
     return path
 
 
-async def _create_from_values(model: Any, client: Client, /, *args: Any, **kwargs: Any) -> Any:
+async def _create_from_values(model: Any, client: Client | Session, /, *args: Any, **kwargs: Any) -> Any:
     """``Model.create(client, **values)``: builds an instance and inserts it as a new document.
 
     It is ``await client.model(Model).create(Model(**values))``: the values are validated as
@@ -1259,7 +1267,7 @@ async def _create_from_values(model: Any, client: Client, /, *args: Any, **kwarg
     return await repository.create(model(**kwargs))
 
 
-async def _create_instance(instance: Any, client: Client, /) -> Any:
+async def _create_instance(instance: Any, client: Client | Session, /) -> Any:
     """``instance.create(client)``: inserts this instance as a new document and binds it.
 
     Raises:
@@ -1302,32 +1310,35 @@ class _Persistence:
         # `instance.create(client)`, which takes no values.
         @overload
         @classmethod
-        async def create[**P, M](cls: Callable[P, M], client: Client, /, *args: P.args, **kwargs: P.kwargs) -> M: ...
+        async def create[**P, M](
+            cls: Callable[P, M], client: Client | Session, /, *args: P.args, **kwargs: P.kwargs
+        ) -> M: ...
         @overload
         @classmethod
-        async def create[M](cls: type[M], client: Client, /) -> M: ...
+        async def create[M](cls: type[M], client: Client | Session, /) -> M: ...
         @classmethod
-        async def create(cls, client: Client, /, *args: Any, **kwargs: Any) -> Any:
+        async def create(cls, client: Client | Session, /, *args: Any, **kwargs: Any) -> Any:
             """``Model.create(client, **values)`` or ``instance.create(client)``: inserts a new document."""
     else:
         create = _CreateMethod()
 
     @classmethod
-    async def get(cls, client: Client, id: Any, /, **shard_key: Any) -> Self | None:
+    async def get(cls, client: Client | Session, id: Any, /, **shard_key: Any) -> Self | None:
         """The document with this id, or ``None`` (``client.model(Model).get(id)``).
 
-        The instance returned is bound to ``client.model(Model)``. A sharded model takes the
+        The instance returned is bound to ``client.model(Model)``; given a session, it is read
+        in the session (and its transaction) and bound to ``session.model(Model)``. A sharded model takes the
         values of its shard key fields as keywords, so that the read goes to one shard
         (``Order.get(client, order_id, customer_id=...)``).
 
         Raises:
-            TypeError: ``client`` is not a ``bsonic.Client``, or a keyword is not a field of the
-                shard key.
+            TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``, or a keyword
+                is not a field of the shard key.
         """
         return await _model_on(cls, client, "get").get(id, **shard_key)
 
     @classmethod
-    def find(cls, client: Client, /, *conditions: Condition | bool) -> Query[Self]:
+    def find(cls, client: Client | Session, /, *conditions: Condition | bool) -> Query[Self]:
         """A query of the documents that meet every condition (``client.model(Model).find(...)``).
 
         Example::

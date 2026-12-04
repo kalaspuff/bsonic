@@ -464,13 +464,18 @@ async def _explained(reason: Awaitable[BsonicError]) -> Explained:
 
 
 def _target(part: Part) -> Database | Collection:
-    """What a request of a batch writer acts on, as middleware and spans see it.
+    """What a request of a batch writer acts on, as middleware and spans see it (see :func:`target_of`)."""
+    return target_of([write for _, write in part])
+
+
+def target_of(writes: Sequence[_Prepared]) -> Database | Collection:
+    """What a request of writes acts on, as middleware and spans see it.
 
     The collection it writes to (named with its model, when the writes are of one model's
     repository), or the database of the collections it writes to.
     """
-    collection = part[0][1].repository.collection
-    collections = [write.repository.collection for _, write in part]
+    collection = writes[0].repository.collection
+    collections = [write.repository.collection for write in writes]
     if any(other != collection for other in collections):
         return collection.database
     if any(other._model is not collection._model for other in collections):
@@ -575,7 +580,7 @@ class BatchWriter:
             )
         bound = _get(instance, "_bsonic_repo")
         if isinstance(bound, Repository) and bound.client is self.client:
-            return bound
+            return bound._outside()  # a batch's writes each have their outcome: never in a transaction
         return self.client.model(type(instance))
 
     def _queue(self, entry: Queued) -> None:

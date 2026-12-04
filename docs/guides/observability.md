@@ -131,8 +131,9 @@ several commands is an `INTERNAL` span named `{model}.{operation}` (`User.save`)
 their spans: `create()`, `put()`, `save()`, `update()` and `delete()` (which read why a write was
 refused), `get_or_create()`, `find_one_and_update()`, `find_one_and_delete()`, `batch_get()`, the
 batches (`User.batch_create`; a batch writer's is `batch_write`, or `User.batch_write` when it
-writes one model's instances), a query's `all()` (`User.find`), `plan_indexes()` and
-`ensure_indexes()`. With tracing off, it costs about 0.2 µs (Python 3.15 on the sandbox VM).
+writes one model's instances), a transaction of `client.transaction()` (`transact`, or
+`User.transact` when it writes one model's instances: the parent of the `run_transaction` span), a query's
+`all()` (`User.find`), `plan_indexes()` and `ensure_indexes()`. With tracing off, it costs about 0.2 µs (Python 3.15 on the sandbox VM).
 
 ### Metrics
 

@@ -4,7 +4,8 @@
 dumps, serializes to JSON and describes itself with a JSON schema as any pydantic model does, so
 the same class can be a FastAPI request or response model. It also has everything a
 `bsonic.Model` has: repositories, typed paths for queries and updates, saves of what changed with
-a version check, unique errors, indexes, batches and hooks. It needs pydantic 2.11 or later:
+a version check, unique errors, indexes, batches, transactions, change streams and hooks. It
+needs pydantic 2.11 or later:
 
 ```sh
 uv add 'bsonic[pydantic]'
@@ -163,9 +164,9 @@ or replace them, when `on_decode_error=` says so ([repositories](repositories.md
 
 - **Assignments are validated** by pydantic (`validate_assignment=True`): a wrong value raises
   `pydantic.ValidationError`, as on any pydantic model.
-- **Model validators run again before each write** (`create()`, `save()`, `put()`, batches), on
-  the values the write stores, since pydantic does not see a list changed in place. One that fails
-  raises `bsonic.ValidationError`, and nothing is sent.
+- **Model validators run again before each write** (`create()`, `save()`, `put()`, batches,
+  transactions), on the values the write stores, since pydantic does not see a list changed in
+  place. One that fails raises `bsonic.ValidationError`, and nothing is sent.
 - **Update actions** (`bsonic.attr(Customer.name).set("Ada")`) check their values as the field
   validates them: its type, constraints and field validators (but those that take a
   `ValidationInfo`, which may read other fields). A wrong value raises `bsonic.ValidationError`

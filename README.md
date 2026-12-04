@@ -76,9 +76,11 @@ ada.model_dump_json()  # '{"id":"…","email":"ada@example.com","name":"Ada","vi
   `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `count_documents`,
   `aggregate`, indexes and commands. Every topology, authentication mechanism, TLS and retryable reads and writes come
   from the [official Rust driver](https://www.mongodb.com/docs/drivers/rust/).
-- **Transactions and sessions:** `client.run_transaction(function)` retries as MongoDB's drivers
-  do and never runs the function again after a commit whose outcome is unknown; causally
-  consistent sessions and snapshot reads.
+- **Transactions and sessions:** `async with client.transaction() as tx:` writes model instances
+  together, with checks that make concurrent writers conflict, and retries by sending the same
+  writes again; `client.run_transaction(function)` retries as MongoDB's drivers do and never runs
+  the function again after a commit whose outcome is unknown, and a session goes wherever a
+  client goes (`Account.get(session, id)`); causally consistent sessions and snapshot reads.
 - **Change streams** of collections, databases and the deployment, with resume tokens that follow
   each change read, resumed by themselves after failovers; changes decoded in Rust, or raw
   batches.

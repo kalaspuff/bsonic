@@ -255,6 +255,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - `bsonic.ResumeToken` is a class: a read-only mapping that equals the token's dict and converts
   to and from text (`to_text()`, `ResumeToken.from_text()`) for storage. It was a `dict` alias:
   use `dict(token)` where a dict is needed.
+- Transactions of models: `async with client.transaction() as tx:` registers `tx.create`,
+  `tx.put`, `tx.save`, `tx.update`, `tx.delete` and `tx.check` of `bsonic.Model` and
+  `bsonic.PydanticModel` instances (or ids with `model=`), and sends them in one transaction when
+  the block ends: hooks and validators run once, and when MongoDB aborts the transaction the same
+  writes are sent again, never the block's code. `tx.check(instance, condition)` replaces the
+  document's version, so that a concurrent writer conflicts with the transaction (versioned
+  models only). A write that fails cancels the transaction with `TransactionCanceledError`, whose
+  `.cancellation_reasons` (`CancellationReason`) say what each write did and `.errors` are the
+  errors the same writes of one document raise ([Transactions of
+  models](docs/guides/transactions-and-sessions.md#transactions-of-models), [ADR
+  0023](docs/adr/0023-model-transactions.md)).
+- A `bsonic.Session` is accepted wherever a client is: `Account.get(session, id)`,
+  `Account.find(session, ...)`, `session.model(Account)` and `Repository(session, Account)` read
+  and write in the session and its transaction, and bind the instances to it until the session
+  ends. A session's repository refuses batches in a transaction, and change streams.
 
 ## [0.1.0] - Unreleased
 
