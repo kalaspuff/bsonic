@@ -1,0 +1,486 @@
+"""Sessions and transactions: operations that see each other's writes, and writes applied together.
+
+::
+
+    async with client.start_session() as session:  # causally consistent
+        await users.insert_one({"email": "ada@example.com"}, session=session)
+        ada = await users.find_one({"email": "ada@example.com"}, session=session)
+
+
+    async def transfer(session: bsonic.Session) -> None:
+        await accounts.update_one({"_id": source}, {"$inc": {"balance": -amount}}, session=session)
+        await accounts.update_one({"_id": target}, {"$inc": {"balance": amount}}, session=session)
+
+
+    await client.run_transaction(transfer)  # retried as MongoDB's drivers retry transactions
+
+Transactions need a replica set or a sharded cluster: on a standalone server they raise
+:class:`~bsonic.errors.UnsupportedTopologyError`. See ``docs/guides/transactions-and-sessions.md``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import random
+from typing import TYPE_CHECKING, Any, Literal, Self, override
+
+from bsonic._core import ValidationError
+from bsonic._utils import seconds
+from bsonic.errors import BsonicError, TransactionConflictError, WriteOutcomeUnknownError
+from bsonic.events import EventKind
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+    from datetime import timedelta
+    from types import TracebackType
+
+    from bsonic._core import CoreSession
+    from bsonic.client import Client, WriteConcern
+
+__all__ = ["DEFAULT_TRANSACTION_TIMEOUT", "Session", "TransactionReadConcern"]
+
+#: The read concerns a transaction may have: what its reads see.
+type TransactionReadConcern = Literal["snapshot", "majority", "local"]
+
+#: How long :meth:`Session.run_transaction` retries a transaction, in seconds: 120, as MongoDB's
+#: drivers do.
+DEFAULT_TRANSACTION_TIMEOUT = 120.0
+
+#: The read concerns a transaction may have.
+_TRANSACTION_READ_CONCERNS = ("snapshot", "majority", "local")
+
+#: MongoDB aborted the transaction: running it again from its start is safe.
+_TRANSIENT = "TransientTransactionError"
+#: The commit's outcome is open: committing again is safe.
+_UNKNOWN_COMMIT = "UnknownTransactionCommitResult"
+#: The server's time limit ran out (``MaxTimeMSExpired``): for a commit, ``max_commit_time``.
+_MAX_TIME_EXPIRED = 50
+
+# Waits between attempts (as MongoDB's drivers wait): a random fraction of 5 ms * 1.5**attempt,
+# at most 500 ms, so that transactions that conflicted do not meet again at once.
+_BACKOFF_INITIAL = 0.005
+_BACKOFF_GROWTH = 1.5
+_BACKOFF_MAX = 0.5
+
+
+def _ended() -> ValidationError:
+    error = ValidationError("the session has ended: start a new session")
+    error.message = "the session has ended: start a new session"
+    return error
+
+
+def _consume(future: asyncio.Future[Any]) -> None:
+    """Retrieves the outcome of a call nobody awaits (so that asyncio does not report it)."""
+    if not future.cancelled():
+        future.exception()
+
+
+def _backoff(attempt: int) -> float:
+    """How long to wait before attempt ``attempt + 1``, in seconds."""
+    return random.random() * min(_BACKOFF_INITIAL * _BACKOFF_GROWTH**attempt, _BACKOFF_MAX)  # noqa: S311
+
+
+def _derived[E: BsonicError](kind: type[E], message: str, cause: BsonicError) -> E:
+    """An error of ``kind`` that carries ``cause``'s code, labels and details."""
+    error = kind(message)
+    error.message = message
+    error.operation = cause.operation
+    error.code = cause.code
+    error.code_name = cause.code_name
+    error.labels = cause.labels
+    error.details = cause.details
+    return error
+
+
+class Session:
+    """A session of a :class:`~bsonic.Client`: operations that see each other's writes, in order.
+
+    A session runs one transaction at a time.
+    Start one with :meth:`Client.start_session() <bsonic.Client.start_session>` and pass it to
+    operations as ``session=``. It is causally consistent by default, as with MongoDB's drivers: a
+    read sees the session's earlier writes, whichever member of the replica set serves it. A
+    snapshot session (``snapshot=True``) reads all its data as of one point in time.
+
+    A session runs one operation at a time: an operation given a session that another one is
+    using raises :class:`~bsonic.errors.ValidationError` at once. Await each operation (and each
+    batch of a cursor opened in the session) before the next, and give tasks that run
+    concurrently sessions of their own.
+
+    Nothing is sent until the first operation; the session ends at the end of ``async with``, or
+    with :meth:`end` (or when it is garbage collected), and a transaction still in progress then is
+    aborted::
+
+        async with client.start_session() as session:
+            await session.run_transaction(transfer)
+    """
+
+    __slots__ = ("_causal_consistency", "_client", "_ended", "_native", "_snapshot")
+
+    def __init__(self, client: Client, *, causal_consistency: bool, snapshot: bool) -> None:
+        self._client = client
+        self._causal_consistency = causal_consistency
+        self._snapshot = snapshot
+        self._native: CoreSession | None = None
+        self._ended = False
+
+    @override
+    def __repr__(self) -> str:
+        if self._ended:
+            state = "ended"
+        elif self.in_transaction:
+            state = "in a transaction"
+        else:
+            state = "snapshot" if self._snapshot else "causally consistent" if self._causal_consistency else "open"
+        return f"<bsonic.Session {state}>"
+
+    @property
+    def client(self) -> Client:
+        """The client that started the session."""
+        return self._client
+
+    @property
+    def causal_consistency(self) -> bool:
+        """Whether reads see the session's earlier writes, in order."""
+        return self._causal_consistency
+
+    @property
+    def snapshot(self) -> bool:
+        """Whether this is a snapshot session (reads only, all as of one point in time)."""
+        return self._snapshot
+
+    @property
+    def in_transaction(self) -> bool:
+        """Whether a transaction is in progress: started, and neither committed nor aborted.
+
+        Once a commit is sent, the transaction is no longer in progress, whatever its outcome.
+        """
+        native = self._native
+        return native is not None and native.in_transaction
+
+    @property
+    def ended(self) -> bool:
+        """Whether the session has ended."""
+        return self._ended
+
+    async def _core_session(self, client: Client) -> CoreSession:
+        """The native session, started on first use. Refuses another client's session."""
+        if client is not self._client:
+            raise ValueError("the session was started by another client: use it with the client that started it")
+        native = self._native
+        if native is not None and not self._ended:
+            return native
+        if self._ended:
+            raise _ended()
+        core = client._core_client or await client._core()
+        created = await client._run(
+            core.start_session(causal_consistency=self._causal_consistency, snapshot=self._snapshot or None)
+        )
+        if self._native is None and not self._ended:
+            self._native = created
+        else:  # another task started it meanwhile, or it ended
+            await created.end()
+        if self._ended or self._native is None:
+            raise _ended()
+        return self._native
+
+    # ---- transactions ---------------------------------------------------------------------
+
+    def _transaction_options(
+        self,
+        read_concern: TransactionReadConcern,
+        write_concern: WriteConcern | None,
+        max_commit_time: float | timedelta | None,
+    ) -> dict[str, Any]:
+        from bsonic.client import WriteConcern
+
+        if self._snapshot:
+            raise ValueError("a snapshot session runs no transactions: start a session without snapshot=True")
+        if read_concern not in _TRANSACTION_READ_CONCERNS:
+            raise ValueError(
+                f"a transaction's read_concern is one of {', '.join(map(repr, _TRANSACTION_READ_CONCERNS))}, "
+                f"got {read_concern!r}"
+            )
+        if write_concern is not None and not isinstance(write_concern, WriteConcern):
+            raise TypeError(f"write_concern must be a WriteConcern, got {type(write_concern).__name__}")
+        return {
+            "read_concern": read_concern,
+            "write_concern": None if write_concern is None else write_concern.to_core(),
+            "max_commit_time": seconds(max_commit_time, "max_commit_time"),
+        }
+
+    async def start_transaction(
+        self,
+        *,
+        read_concern: TransactionReadConcern = "snapshot",
+        write_concern: WriteConcern | None = None,
+        max_commit_time: float | timedelta | None = None,
+    ) -> None:
+        """Starts a transaction: the session's operations until the commit are applied together.
+
+        Until :meth:`commit_transaction` (or :meth:`abort_transaction`), they are applied
+        together, or not at all.
+        :meth:`run_transaction` starts, commits and retries transactions as MongoDB recommends;
+        use these methods when you need to control each step. Reads in a transaction see its
+        snapshot and its own writes, and go to the primary.
+
+        Args:
+            read_concern: What the transaction's reads see: ``"snapshot"`` (the default: one
+                point in time, majority-committed), ``"majority"`` or ``"local"``.
+            write_concern: How the commit is acknowledged (default: the client's, else
+                MongoDB's, ``"majority"``). Operations in a transaction take none of their own.
+            max_commit_time: The server's time limit for the commit (seconds or ``timedelta``).
+
+        Raises:
+            UnsupportedTopologyError: The client is connected to a standalone server (or, when
+                it has not found out yet, the transaction's first operation raises it).
+            ValidationError: A transaction is in progress already, or the session has ended.
+            ValueError: An invalid option, or a snapshot session.
+        """
+        options = self._transaction_options(read_concern, write_concern, max_commit_time)
+        native = await self._core_session(self._client)
+        await self._client._run(native.start_transaction(**options))
+
+    async def commit_transaction(self) -> None:
+        """Commits the transaction: its writes are applied together.
+
+        The commit runs to its end even when the task awaiting it is cancelled. An error labelled
+        ``UnknownTransactionCommitResult`` (``"UnknownTransactionCommitResult" in error.labels``)
+        leaves the outcome open: commit again, which applies the transaction at most once. One
+        labelled ``TransientTransactionError`` means that MongoDB aborted the transaction.
+
+        Raises:
+            ValidationError: No transaction was started, or it was aborted.
+        """
+        native = await self._core_session(self._client)
+        await self._client._run(native.commit_transaction())
+
+    async def abort_transaction(self) -> None:
+        """Aborts the transaction: its writes are discarded.
+
+        Waits for the operation using the session, if any; runs to its end even when the task
+        awaiting it is cancelled.
+
+        Raises:
+            ValidationError: No transaction was started, or its commit was sent.
+        """
+        native = await self._core_session(self._client)
+        await self._client._run(native.abort_transaction())
+
+    def _abort_in_background(self) -> None:
+        """Starts aborting the transaction without waiting (a cancelled task must not wait)."""
+        native = self._native
+        if native is None or not native.in_transaction:
+            return
+        future = asyncio.ensure_future(native.abort_transaction())
+        future.add_done_callback(_consume)
+
+    async def run_transaction[R](
+        self,
+        function: Callable[[Session], Awaitable[R]],
+        /,
+        *,
+        timeout: float | timedelta = DEFAULT_TRANSACTION_TIMEOUT,
+        read_concern: TransactionReadConcern = "snapshot",
+        write_concern: WriteConcern | None = None,
+        max_commit_time: float | timedelta | None = None,
+    ) -> R:
+        """Runs ``function`` in a transaction and commits it, retrying as MongoDB recommends.
+
+        ``function`` receives this session, to pass to its operations as ``session=``; its other
+        arguments come from a closure or a lambda. It may run more than once, so it must not have
+        effects outside the database. Its result is returned once the commit succeeded.
+
+        Retries follow MongoDB's drivers, for up to ``timeout`` seconds after the first attempt:
+
+        - When ``function`` raises an error labelled ``TransientTransactionError`` (MongoDB
+          aborted the transaction: a write conflict, a failover), the transaction is aborted and
+          ``function`` runs again in a new one. Any other exception aborts the transaction and is
+          raised.
+        - When the commit fails with ``TransientTransactionError``, ``function`` runs again.
+        - When the commit's outcome is unknown (``UnknownTransactionCommitResult``: no answer,
+          a failover), only the commit is sent again (after a short wait, as between attempts),
+          which applies the transaction at most once.
+          ``function`` never runs again after that: when the outcome is still unknown at the end,
+          :class:`~bsonic.errors.WriteOutcomeUnknownError` is raised.
+
+        If ``function`` commits or aborts the transaction itself, its result is returned as is.
+        A ``transaction.retry`` event reports each retry. Cancelling the task aborts the
+        transaction; a commit already sent finishes.
+
+        Example::
+
+            async def transfer(session: bsonic.Session) -> int:
+                source = await accounts.find_one({"_id": source_id}, session=session)
+                if source is None or source["balance"] < amount:
+                    raise InsufficientFunds(source_id)  # aborts, and is raised
+                await accounts.update_one({"_id": source_id}, {"$inc": {"balance": -amount}}, session=session)
+                await accounts.update_one({"_id": target_id}, {"$inc": {"balance": amount}}, session=session)
+                return source["balance"] - amount
+
+
+            balance = await session.run_transaction(transfer)
+
+        Args:
+            function: An async function of the session.
+            timeout: How long to retry, in seconds or as a ``timedelta`` (default 120): no attempt
+                starts and no commit is sent again after it. It does not interrupt an attempt
+                (the client's ``timeout`` limits each operation).
+            read_concern: The transactions' read concern (see :meth:`start_transaction`).
+            write_concern: The commit's write concern (see :meth:`start_transaction`).
+            max_commit_time: The server's time limit for each commit.
+
+        Returns:
+            What ``function`` returned.
+
+        Raises:
+            TransactionConflictError: MongoDB aborted the transaction on every attempt until
+                ``timeout`` (nothing was applied; ``.retryable``).
+            WriteOutcomeUnknownError: The commit's outcome was still unknown at ``timeout``, or
+                when an error ended the retries of the commit: the transaction may have been
+                applied (not ``.retryable``).
+            UnsupportedTopologyError: The client is connected to a standalone server.
+        """
+        limit = seconds(timeout, "timeout")
+        options = self._transaction_options(read_concern, write_concern, max_commit_time)
+        if not callable(function):
+            raise TypeError(f"run_transaction() takes an async function of the session, got {type(function).__name__}")
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        deadline = started + limit
+        attempt = 0
+        while True:
+            attempt += 1
+            native = await self._core_session(self._client)
+            await self._client._run(native.start_transaction(**options))
+            try:
+                result = await function(self)
+            except BaseException as error:
+                if self.in_transaction:
+                    if isinstance(error, Exception):
+                        await self._abort_quietly(native)
+                    else:  # cancelled (or interrupted): abort without waiting
+                        self._abort_in_background()
+                if isinstance(error, BsonicError) and _TRANSIENT in error.labels:
+                    await self._before_retry(attempt, error, "transaction", started, deadline, limit)
+                    continue
+                raise
+            if not self.in_transaction:  # the function committed or aborted it
+                return result
+            if await self._commit(native, attempt, started, deadline, limit):
+                return result
+
+    async def _commit(self, native: CoreSession, attempt: int, started: float, deadline: float, limit: float) -> bool:
+        """Commits, again while the outcome is unknown; ``False`` when the transaction is to run again."""
+        loop = asyncio.get_running_loop()
+        unknown: BsonicError | None = None
+        commits = 0
+        while True:
+            commits += 1
+            try:
+                await self._client._run(native.commit_transaction())
+            except BsonicError as error:
+                labels = error.labels
+                if _UNKNOWN_COMMIT in labels and error.code != _MAX_TIME_EXPIRED:
+                    unknown = error
+                    backoff = _backoff(commits)
+                    if loop.time() + backoff < deadline:
+                        self._retry_event(attempt, error, "commit", started)
+                        await asyncio.sleep(backoff)
+                        continue
+                    raise _outcome_unknown(error, limit) from error
+                if unknown is None and _TRANSIENT in labels:
+                    await self._before_retry(attempt, error, "transaction", started, deadline, limit)
+                    return False
+                if unknown is not None and _TRANSIENT in labels:
+                    # MongoDB now says the transaction was aborted, but an earlier commit got no
+                    # answer: bsonic never runs the function again after that.
+                    message = (
+                        "the transaction's commit got no answer, and when it was sent again MongoDB reported the "
+                        "transaction aborted, so nothing was applied; run_transaction() does not run the function "
+                        "again after a commit's outcome was unknown: run it again if that is safe"
+                    )
+                    raise _derived(TransactionConflictError, message, error) from error
+                if unknown is not None or _UNKNOWN_COMMIT in labels:
+                    raise _outcome_unknown(error, limit) from error
+                raise
+            return True
+
+    async def _abort_quietly(self, native: CoreSession) -> None:
+        # The function's error is what the caller needs to see; MongoDB aborts the transaction
+        # by itself when the abort does not reach it.
+        with contextlib.suppress(BsonicError):
+            await self._client._run(native.abort_transaction())
+
+    async def _before_retry(
+        self, attempt: int, error: BsonicError, what: str, started: float, deadline: float, limit: float
+    ) -> None:
+        """Waits before the next attempt, or raises ``TransactionConflictError`` when time is up."""
+        loop = asyncio.get_running_loop()
+        backoff = _backoff(attempt)
+        if loop.time() + backoff >= deadline:
+            reason = error.code_name or (f"code {error.code}" if error.code is not None else type(error).__name__)
+            message = (
+                f"MongoDB aborted the transaction ({reason}) on each of {attempt} attempts in {limit:g} s, so nothing "
+                "was applied; run it again later, or reduce what conflicts with it"
+            )
+            raise _derived(TransactionConflictError, message, error) from error
+        self._retry_event(attempt, error, what, started)
+        await asyncio.sleep(backoff)
+
+    def _retry_event(self, attempt: int, error: BsonicError, what: str, started: float) -> None:
+        events = self._client.events
+        if not events.wants(EventKind.TRANSACTION_RETRY):
+            return
+        reason = error.code_name or (f"code {error.code}" if error.code is not None else type(error).__name__)
+        retry = "the commit" if what == "commit" else "the transaction"
+        events.emit(
+            EventKind.TRANSACTION_RETRY,
+            f"retrying {retry} after {reason} (attempt {attempt})",
+            {
+                "retry": what,
+                "attempt": attempt,
+                "error": type(error).__name__,
+                "code": error.code,
+                "code_name": error.code_name,
+                "elapsed": asyncio.get_running_loop().time() - started,
+            },
+        )
+
+    # ---- lifecycle ------------------------------------------------------------------------
+
+    async def end(self) -> None:
+        """Ends the session: aborts its transaction, if one is in progress. Safe to repeat.
+
+        The server's session goes back to the pool, and later operations given this one raise
+        :class:`~bsonic.errors.ValidationError`.
+
+        Waits for the operation using the session, if any; runs to its end even when the task
+        awaiting it is cancelled.
+        """
+        if self._ended:
+            return
+        self._ended = True
+        native = self._native
+        if native is not None:
+            await native.end()
+
+    async def __aenter__(self) -> Self:
+        if self._ended:
+            raise _ended()
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        await self.end()
+
+
+def _outcome_unknown(error: BsonicError, limit: float) -> WriteOutcomeUnknownError:
+    reason = error.code_name or (f"code {error.code}" if error.code is not None else type(error).__name__)
+    message = (
+        f"the transaction's commit got no answer that says whether it was applied ({reason}), and committing "
+        f"again did not settle it (run_transaction() retries for {limit:g} s): the transaction may have been "
+        "applied, so it is not run again; check its writes before running it again"
+    )
+    return _derived(WriteOutcomeUnknownError, message, error)

@@ -23,6 +23,11 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
         and {row["label"] for row in totals} == {"$total"}
     ),
     "observability": lambda calls: calls["insert_many"] == 1 and calls["find"] == 1 and calls["get_more"] == 2,
+    "transactions": lambda balances: balances == {"ada": 70, "grace": 50},
+}
+#: What an example returns on a standalone server, where it differs (no transactions).
+STANDALONE: dict[str, Callable[[Any], bool]] = {
+    "transactions": lambda balances: balances is None,
 }
 
 
@@ -31,7 +36,8 @@ def test_every_example_is_checked() -> None:
 
 
 @pytest.mark.parametrize("name", EXAMPLES)
-async def test_example_runs(name: str, client: bsonic.Client, database: bsonic.Database) -> None:
+async def test_example_runs(name: str, client: bsonic.Client, database: bsonic.Database, topology: str) -> None:
     module = importlib.import_module(f"examples.{name}")
     result = await module.main(client, database.name)
-    assert EXPECTED[name](result), result
+    expected = STANDALONE.get(name, EXPECTED[name]) if topology == "standalone" else EXPECTED[name]
+    assert expected(result), result

@@ -1269,7 +1269,9 @@ write that must apply once needs a version.
 ## 7. Transactions and sessions
 
 Transactions need a replica set or a sharded cluster ([transactions][transactions]). On a
-standalone server, bsonic raises `UnsupportedTopologyError` before sending anything. A
+standalone server, bsonic raises `UnsupportedTopologyError` (code 20) when the transaction
+starts, or, when the client has not yet found out what it is connected to, as the server refuses
+its first operation ([ADR 0009](../adr/0009-sessions-and-transactions.md)). A
 transaction that fails with MongoDB's `TransientTransactionError` label can be retried as a
 whole; a commit labelled `UnknownTransactionCommitResult` can be committed again
 ([drivers API][transactions-drivers]). bsonic offers two forms, and both retry:
@@ -1326,7 +1328,9 @@ await client.run_transaction(transfer, timeout=30.0)
   after an attempt that MongoDB aborted, nothing was applied, and the error is
   `TransactionConflictError`, which is `.retryable`. When the last commit's outcome is unknown,
   the error is `WriteOutcomeUnknownError` ([section 6.7](#67-cancellation-and-unknown-outcomes)),
-  which is not: running the function again could apply its writes twice.
+  which is not: running the function again could apply its writes twice. Once a commit's outcome
+  was unknown, the function never runs again, even when a later commit reports the transaction
+  aborted (`TransactionConflictError` then says so).
 - **Concerns are set per transaction.** Operations in a transaction use the transaction's read
   concern, write concern and read preference, and MongoDB refuses a write concern on an
   operation inside one ([transactions][transactions]). bsonic raises `ValueError` before sending
@@ -1344,7 +1348,7 @@ await client.run_transaction(transfer, timeout=30.0)
 **Sessions** give causal consistency outside transactions:
 
 ```python
-async with client.session() as session:  # causally consistent by default
+async with client.start_session() as session:  # causally consistent by default
     await User.create(session, email="a@example.com", name="Ada")
     secondary = bsonic.ReadPreference.secondary()
     user = await User.find(session, User.email == "a@example.com").read_preference(secondary).first()
@@ -1352,7 +1356,10 @@ async with client.session() as session:  # causally consistent by default
 
 From 8.0, a `w: "majority"` write is acknowledged before the secondaries apply it, so a read from
 a secondary right after the write needs a causally consistent session to see it
-([write concern][write-concern]). `read_concern="snapshot"` also works outside transactions, on
+([write concern][write-concern]). A session runs one operation at a time, as MongoDB requires: an
+operation given a session another one is using raises `ValidationError` at once rather than
+waiting, so that tasks that share a session by mistake fail instead of hanging.
+`client.start_session(snapshot=True)` reads as of one point in time outside a transaction. `read_concern="snapshot"` also works outside transactions, on
 `find`, `aggregate`, and `distinct` of unsharded collections ([read concern][read-concern]).
 
 ## 8. Change streams

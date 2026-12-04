@@ -13,7 +13,8 @@ Quick start::
             async for user in users.find({"name": {"$eq": "Ada"}}, sort={"email": 1}):
                 print(user["_id"], user["email"])
 
-This release has the client, databases, collections and cursors; the model layer comes next.
+This release has the client, databases, collections, cursors, sessions and transactions; the
+model layer comes next.
 See the README and ``docs/`` for what exists so far.
 """
 
@@ -28,6 +29,7 @@ from bsonic import database as database
 from bsonic import errors as errors
 from bsonic import events as events
 from bsonic import results as results
+from bsonic import session as session
 from bsonic import types as types
 from bsonic._core import __version__ as __version__
 from bsonic.client import Client, Compressor, ReadConcern, ReadPreference, WriteConcern
@@ -48,9 +50,12 @@ from bsonic.errors import (
     ServerError,
     ServerSelectionError,
     ShutdownError,
+    TransactionConflictError,
+    UnsupportedTopologyError,
     ValidationError,
     WriteConcernError,
     WriteError,
+    WriteOutcomeUnknownError,
 )
 from bsonic.events import Event, EventHook, EventKind, LoggingConfig
 from bsonic.results import (
@@ -62,6 +67,7 @@ from bsonic.results import (
     ServerVersion,
     UpdateResult,
 )
+from bsonic.session import Session, TransactionReadConcern
 from bsonic.types import Binary, Code, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
 
 __all__ = [
@@ -108,13 +114,18 @@ __all__ = [
     "ServerError",
     "ServerSelectionError",
     "ServerVersion",
+    "Session",
     "ShutdownError",
     "Sort",
     "Timestamp",
+    "TransactionConflictError",
+    "TransactionReadConcern",
+    "UnsupportedTopologyError",
     "UpdateResult",
     "ValidationError",
     "WriteConcern",
     "WriteConcernError",
     "WriteError",
+    "WriteOutcomeUnknownError",
     "__version__",
 ]

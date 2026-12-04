@@ -17,3 +17,4 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0005](0005-bson-type-mapping.md) | Every BSON type maps to one Python type bsonic owns, without pymongo | Accepted |
 | [0006](0006-version-specific-wheels.md) | Version-specific wheels for CPython 3.12 to 3.15 and free-threaded 3.14t and 3.15t, not abi3 | Accepted |
 | [0007](0007-mongodb-versions.md) | MongoDB 7.0 and later, tested on each supported series, and the version reported up | Accepted |
+| [0009](0009-sessions-and-transactions.md) | Sessions that run one operation at a time, and transactions retried as MongoDB's drivers do, never re-running after an unknown commit | Accepted |

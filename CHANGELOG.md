@@ -38,6 +38,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - Wheels for each interpreter, CPython 3.12 to 3.15 and the free-threaded 3.14t and 3.15t, on
   which bsonic runs without the GIL. Under the stable ABI (abi3), encoding took 2.3 times as long
   and decoding batches a quarter longer, and it has no free-threaded variant before 3.15.
+- Sessions and transactions: `client.start_session()` (causally consistent by default;
+  `snapshot=True` for snapshot reads) as `async with`, and `session=` on every operation on
+  documents, their cursors and `database.command`. A session runs one operation at a time: an
+  operation given a session in use raises `ValidationError` at once instead of waiting.
+  `session.start_transaction()`, `commit_transaction()` and `abort_transaction()`, and
+  `client.run_transaction(function)` (and `session.run_transaction`), typed by the function's
+  result, which retries as MongoDB's drivers do for up to `timeout` (120 s): the function again
+  after `TransientTransactionError`, only the commit after `UnknownTransactionCommitResult`,
+  and never the function after a commit whose outcome was unknown. It raises
+  `TransactionConflictError` or `WriteOutcomeUnknownError` when it gives up, emits
+  `transaction.retry` for each retry, and aborts the transaction when its task is cancelled.
+  Transactions and snapshot reads on a standalone server raise `UnsupportedTopologyError`
+  (MongoDB's code 20, or 123 for snapshot reads), which says to run a replica set; transactions
+  read from the primary whatever the client's read preference
+  ([ADR 0009](docs/adr/0009-sessions-and-transactions.md)).
 
 ## [0.1.0] - Unreleased
 
