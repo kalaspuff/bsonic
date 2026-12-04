@@ -29,7 +29,10 @@ async hooks still running.
 
 The [events reference](../reference/events.md) lists every kind: slow operations, connection
 pools cleared after errors, servers that changed their role (a new primary) or stopped
-answering, and the client's own lifecycle.
+answering, and the client's own lifecycle. `close()` waits up to 5 s for the MongoDB driver to
+stop; a driver that has not stopped by then (a race in the driver can deadlock its shutdown) is
+reported as `client.close_timed_out`, a warning on `bsonic.client`: the client is closed, and the
+driver's tasks are left behind with their connections.
 
 ## Logging
 

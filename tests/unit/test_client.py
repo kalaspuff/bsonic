@@ -11,6 +11,7 @@ import pytest
 
 import bsonic
 from bsonic import EventKind, LoggingConfig, WriteConcern
+from bsonic.events import EventDispatcher
 
 #: Nothing listens on port 1: connections are refused at once.
 UNREACHABLE = "mongodb://127.0.0.1:1/"
@@ -335,6 +336,22 @@ async def test_events_are_logged_to_bsonic_loggers(caplog: pytest.LogCaptureFixt
             pass
     records = [record for record in caplog.records if record.name == "bsonic.client"]
     assert [record.getMessage().split(" ")[0:2] for record in records] == [["client", "created"], ["client", "closed"]]
+
+
+def test_a_driver_that_does_not_stop_in_time_is_logged_as_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    # The core's report (crates/bsonic-core/src/client.rs tests make the driver hang), as close()
+    # delivers it: logged on bsonic.client at WARNING, and delivered to hooks.
+    dispatcher = EventDispatcher()
+    seen: list[bsonic.Event] = []
+    dispatcher.subscribe("client.*", seen.append)
+    message = "the mongodb backend did not stop within 5 s of close(); its tasks are left behind"
+    with caplog.at_level(logging.WARNING, logger="bsonic"):
+        dispatcher.dispatch([("client.close_timed_out", message, {"backend": "mongodb", "wait": "5"})])
+    (record,) = [record for record in caplog.records if record.name == "bsonic.client"]
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == f"{message} backend=mongodb wait=5"
+    assert [event.kind for event in seen] == [EventKind.CLIENT_CLOSE_TIMED_OUT]
+    assert seen[0].level == "warning"
 
 
 def test_the_python_event_kinds_mirror_the_core() -> None:
