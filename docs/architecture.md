@@ -171,8 +171,8 @@ These are relied upon across layers; tests cover each of them.
 * Free-threaded Python (3.14t, 3.15t) runs bsonic without the GIL
   ([ADR 0006](adr/0006-version-specific-wheels.md)): the binding's classes are frozen and what
   threads share is behind locks and atomics, so loops on several threads run in parallel. The
-  native module is built for each interpreter, not for the stable ABI, whose calls made decoding
-  24 to 34% slower.
+  native module is built for each interpreter, not for the stable ABI, under which encoding took
+  2.3 times as long and decoding batches a quarter longer.
 * Cancelling an awaitable aborts its Tokio task; a cursor read by several tasks fetches one
   batch at a time and hands each document to one task.
 

@@ -114,8 +114,9 @@ jobs:
           uv python install "${pythons[@]}"
           interpreters=()
           for python in "${pythons[@]}"; do
+            # +gil: `3.14` alone may find 3.14t. --system: not a virtual environment.
             case $python in *t) request=$python ;; *) request=$python+gil ;; esac
-            interpreters+=("$(uv python find --no-project "$request")")
+            interpreters+=("$(uv python find --system "$request")")
           done
           uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --target ${{ matrix.target }} --out dist -i "${interpreters[@]}"
         env:
@@ -151,8 +152,9 @@ jobs:
           uv python install "${pythons[@]}"
           interpreters=()
           for python in "${pythons[@]}"; do
+            # +gil: `3.14` alone may find 3.14t. --system: not a virtual environment.
             case $python in *t) request=$python ;; *) request=$python+gil ;; esac
-            interpreters+=("$(uv python find --no-project "$request")")
+            interpreters+=("$(uv python find --system "$request")")
           done
           uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist -i "${interpreters[@]}"
       - name: A wheel for each interpreter
@@ -189,8 +191,9 @@ jobs:
           interpreters=()
           for python in $PYTHONS; do
             uv python install "$python" || { echo "::warning::no Python $python for Windows on Arm"; continue; }
+            # +gil: `3.14` alone may find 3.14t. --system: not a virtual environment.
             case $python in *t) request=$python ;; *) request=$python+gil ;; esac
-            interpreters+=("$(uv python find --no-project "$request")")
+            interpreters+=("$(uv python find --system "$request")")
           done
           uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist -i "${interpreters[@]}"
       - name: Smoke test

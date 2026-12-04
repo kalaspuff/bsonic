@@ -54,7 +54,8 @@ asyncio.run(main())
   `bsonic.*` loggers and delivered to hooks; metrics per operation.
 - **Typed** for pyright, mypy and pyrefly, and **no required dependencies**.
 - **CPython 3.12 to 3.15, and free-threaded 3.14t and 3.15t** without the GIL: the native module
-  is built for each interpreter, for speed ([ADR 0006](docs/adr/0006-version-specific-wheels.md)).
+  is built for each interpreter, which encodes in less than half the time the stable ABI takes
+  ([ADR 0006](docs/adr/0006-version-specific-wheels.md)).
 
 ## Documentation
 

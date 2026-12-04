@@ -212,8 +212,9 @@ jobs:
           uv python install "${pythons[@]}"
           interpreters=()
           for python in "${pythons[@]}"; do
+            # +gil: `3.14` alone may find 3.14t. --system: not a virtual environment.
             case $python in *t) request=$python ;; *) request=$python+gil ;; esac
-            interpreters+=("$(uv python find --no-project "$request")")
+            interpreters+=("$(uv python find --system "$request")")
           done
           uvx --from "maturin==$MATURIN_VERSION" maturin build --release --locked --out dist -i "${interpreters[@]}"
       - name: Install each wheel and run the smoke test
