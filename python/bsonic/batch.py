@@ -489,7 +489,7 @@ def _unknown(entry: Queued, cause: BsonicError | None) -> WriteOutcomeUnknownErr
     reason = type(cause).__name__ if cause is not None else "no answer"
     error = WriteOutcomeUnknownError(
         f"{entry.kind}() of a {entry.model.__name__}: its request got no answer ({reason}), so it may "
-        "have been applied; bsonic does not send it again: read the document to see whether it was"
+        "have been applied; bsonic does not send it again: read the document to see whether it was applied"
     )
     error.message = str(error)
     error.operation = "bulk_write"

@@ -231,7 +231,9 @@ async def test_validated_models_run_their_validators_on_reads(models: bsonic.Cli
     await teams.collection.insert_many(
         [{"name": "LOUD", "members": []}, {"name": "big", "members": ["a", "b", "c", "d"]}]
     )
-    with pytest.raises(bsonic.DocumentDecodeError, match="__model__: Value error, a team has at most 3 members"):
+    with pytest.raises(
+        bsonic.DocumentDecodeError, match="does not fit the model: Value error, a team has at most 3 members"
+    ):
         await teams.find().all()
     names = [team.name for team in await teams.find().on_decode_error("skip").all()]
     assert names == ["loud"]

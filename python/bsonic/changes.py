@@ -43,7 +43,7 @@ from bsonic.change_stream import (
     watch_arguments,
 )
 from bsonic.concerns import NONE
-from bsonic.errors import ChangeDecodeError, ChangeStreamInvalidatedError, DocumentDecodeError, FieldError
+from bsonic.errors import ChangeDecodeError, ChangeStreamInvalidatedError, DocumentDecodeError, FieldError, problem_text
 from bsonic.expressions import _SECRET, Path, _secret_inside, _Value
 from bsonic.types import Timestamp
 
@@ -556,7 +556,7 @@ class ModelChangeStream[M](_Stream[RawBatch]):
             problems = [FieldError(path, message) for path, message in errors]
             raise ChangeDecodeError(
                 f"a change of {cls.__name__} does not fit the model: "
-                + "; ".join(f"{problem.path}: {problem.message}" for problem in problems),
+                + "; ".join(problem_text(problem.path, problem.message) for problem in problems),
                 resume_token=token,
                 model=cls,
                 id=keys.get("_id"),

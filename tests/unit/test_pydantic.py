@@ -444,7 +444,7 @@ def test_models_that_validation_changes_are_validated_on_reads() -> None:
     document = {"_id": ObjectId(), "name": "ada"}
     assert Shouty.from_document(document).name == "ADA"
     with pytest.raises(
-        DocumentDecodeError, match=r"Shouty: a stored document does not fit the model: __model__: Value error, no Bob"
+        DocumentDecodeError, match=r"Shouty: a stored document does not fit the model: Value error, no Bob"
     ):
         Shouty.from_document({"_id": ObjectId(), "name": "bob"})
     with pytest.raises(DocumentDecodeError, match="name: Field required"):

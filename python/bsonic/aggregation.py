@@ -1197,12 +1197,16 @@ def _decode_batch(repository: Repository[Any], cls: type, batch: RawBatch, polic
     schema = schema_of(cls)
     plan = plan_of(cls)
     if policy == "raise" and not schema.upgrades:
-        instances: list[Any] = _core.decode_models(plan, batch, keep_raw=False)
+        try:
+            instances: list[Any] = _core.decode_models(plan, batch, keep_raw=False)
+        except DocumentDecodeError as error:
+            raise _of_result(error) from None
     else:
         failures: list[tuple[int, BaseException]] = []
         instances = _core.decode_models(plan, batch, keep_raw=False, errors=failures)
         if failures:
-            instances = _recover(repository, cls, schema, batch, instances, dict(failures), policy)
+            found = {position: _of_result(failure) for position, failure in failures}
+            instances = _recover(repository, cls, schema, batch, instances, found, policy)
     hooks = schema.hooks.get("after_load")
     if hooks:
         from bsonic.repository import _after_load
@@ -1210,6 +1214,16 @@ def _decode_batch(repository: Repository[Any], cls: type, batch: RawBatch, polic
         for instance in instances:
             _after_load(instance)
     return instances
+
+
+def _of_result(error: BaseException) -> BaseException:
+    """The decoder's error of a result that does not fit, which it words for a stored document."""
+    if not isinstance(error, DocumentDecodeError) or type(error) is not DocumentDecodeError:
+        return error
+    message = error.message.replace(
+        ": a stored document does not fit the model: ", ": a result of the aggregation does not fit the model: ", 1
+    )
+    return DocumentDecodeError(message, model=error.model, id=error.id, errors=error.errors)
 
 
 def _recover(

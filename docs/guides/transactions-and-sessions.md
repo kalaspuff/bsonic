@@ -87,8 +87,10 @@ try:
         tx.update(target, Account.balance.increment(amount))
 except bsonic.TransactionCanceledError as error:
     for reason in error.cancellation_reasons:
-        print(reason.index, reason.operation, reason.code, reason.error)
-    # 0 update Account ConditionalCheckFailed ConditionalCheckFailedError(...)
+        print(reason.index, reason.operation, reason.code, repr(reason.error))
+    # 0 update Account ConditionalCheckFailed ConditionalCheckFailedError('update(): the condition does
+    #   not hold for the Account document, so nothing was written (the error's .document is the
+    #   document as stored)')
     # 1 update Account None None
 ```
 

@@ -399,9 +399,11 @@ def test_tracebacks_show_the_line_of_the_compiled_constructor() -> None:
 def test_model_validators_run_on_construction_and_validate() -> None:
     start = datetime(2026, 1, 1, tzinfo=UTC)
     booking = Booking(starts=start, ends=start.replace(hour=1))
-    with pytest.raises(ValidationError, match="__model__: ends must be after starts") as caught:
+    with pytest.raises(ValidationError, match="Booking is invalid: ends must be after starts") as caught:
         Booking(starts=start, ends=start)
     assert caught.value.errors[0].path == "__model__"
+    assert str(caught.value.errors[0]) == "ends must be after starts"
+    assert str(bsonic.FieldError("slot.__model__", "too short")) == "slot: too short"
     booking.ends = start  # assignment checks the field only
     with pytest.raises(ValidationError, match="ends must be after starts"):
         booking.validate()
@@ -739,7 +741,7 @@ def test_validate_reads_checks_documents_as_constructing_them_would() -> None:
         ("age", "must be >= 0"),
         ("zips[0].code", "must have a length of at least 4"),
     ]
-    with pytest.raises(bsonic.DocumentDecodeError, match="__model__: too old"):
+    with pytest.raises(bsonic.DocumentDecodeError, match="does not fit the model: too old"):
         Checked.from_document({"_id": ObjectId(), "email": "a", "age": 200})
     # Without it, reads check types only: constraints hold for what the application sets.
     assert User.from_document({"_id": ObjectId(), "email": "A", "name": "", "age": -1}).age == -1

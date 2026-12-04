@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from bsonic._core import DocumentPlan, EncodedValue, ObjectId, ValueKind
 from bsonic.attributes import MISSING, FieldInfo, Role
-from bsonic.errors import FieldError, validation_error
+from bsonic.errors import FieldError, problem_text, validation_error
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -101,7 +101,7 @@ def field_errors(name: str, error: ValueError | Invalid, value: Any) -> list[Fie
 
 def raise_invalid(model: type, errors: Sequence[FieldError]) -> typing.NoReturn:
     """Raises the :class:`~bsonic.ValidationError` of ``errors`` (dict keys masked in the message)."""
-    summary = "; ".join(f"{mask_keys(error.path)}: {error.message}" for error in errors)
+    summary = "; ".join(problem_text(mask_keys(error.path), error.message) for error in errors)
     raise validation_error(f"{model.__name__} is invalid: {summary}", errors)
 
 

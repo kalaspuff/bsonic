@@ -152,6 +152,16 @@ fn problems_of(found: &Bound<'_, PyAny>) -> PyResult<Vec<FieldProblem>> {
     Ok(problems)
 }
 
+/// A problem as messages show it: `path: message`, and a model validator's (whose path ends in
+/// `__model__`) at the document it validates, as `bsonic.errors.problem_text` writes it.
+fn problem_text(path: &str, message: &str) -> String {
+    match path.strip_suffix("__model__") {
+        Some("") => message.to_owned(),
+        Some(document) => format!("{}: {message}", document.trim_end_matches('.')),
+        None => format!("{path}: {message}"),
+    }
+}
+
 /// `bsonic.errors.DocumentDecodeError` and `bsonic.errors.FieldError`.
 static ERRORS: PyOnceLock<(Py<PyAny>, Py<PyAny>)> = PyOnceLock::new();
 
@@ -174,7 +184,7 @@ pub fn decode_error(py: Python<'_>, plan: &DocumentPlan, doc: &[u8], problems: V
             |key: &str| PyString::new(py, key).repr().map_or_else(|_| format!("{key:?}"), |text| text.to_string());
         for problem in &problems {
             let path = problem.render(repr);
-            summary.push(format!("{}: {}", problem.render(|_| "…".to_owned()), problem.message));
+            summary.push(problem_text(&problem.render(|_| "…".to_owned()), &problem.message));
             errors.append(field_error.bind(py).call1((path, problem.message.as_str()))?)?;
         }
         let id = match reader::find(doc, b"_id") {
