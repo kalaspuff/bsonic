@@ -2,10 +2,18 @@ name: Dependency audit
 
 # Known vulnerabilities in the locked Rust and Python dependencies, and the licenses of the Rust
 # ones (deny.toml). It runs when the dependencies change, and weekly for advisories published
-# since, so that a new advisory does not fail pull requests that change nothing of them.
+# since, so that a new advisory does not fail pull requests or pushes that change nothing of them.
 on:
   push:
     branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - crates/*/Cargo.toml
+      - deny.toml
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/audit.yml
   pull_request:
     paths:
       - Cargo.lock
