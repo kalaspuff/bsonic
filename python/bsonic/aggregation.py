@@ -849,14 +849,9 @@ class Aggregation[R]:
         if fields is not None:
             names = {**fields.names, name: None}
             fields = _Fields(names, f"lookup({model.__name__})", exact=fields.exact)
-        joined = tuple(
-            (known, None if issubclass(known, model) or issubclass(model, known) else field)
-            for known, field in self._joined
-        )
-        if any(field is None for known, field in joined if issubclass(known, model) or issubclass(model, known)):
-            joined = (*joined, (model, None))  # looked up twice: its paths are ambiguous
-        else:
-            joined = (*joined, (model, name))
+        # A model looked up twice: its paths are ambiguous.
+        twice = any(issubclass(known, model) or issubclass(model, known) for known, _ in self._joined)
+        joined = (*self._joined, (model, None if twice else name))
         return cast("Aggregation[dict[str, Any]]", aggregation._replace(_fields=fields, _joined=joined, _result=None))
 
     def stage(self, pipeline: RawPipeline, /) -> Aggregation[dict[str, Any]]:
