@@ -24,10 +24,12 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
     ),
     "observability": lambda calls: calls["insert_many"] == 1 and calls["find"] == 1 and calls["get_more"] == 2,
     "transactions": lambda balances: balances == {"ada": 70, "grace": 50},
+    "change_streams": lambda reported: reported == ["insert 1 new", "update 1 shipped", "insert 2 resumed"],
 }
 #: What an example returns on a standalone server, where it differs (no transactions).
 STANDALONE: dict[str, Callable[[Any], bool]] = {
     "transactions": lambda balances: balances is None,
+    "change_streams": lambda reported: reported is None,
 }
 
 

@@ -1384,7 +1384,10 @@ async for change in client.model(Order).watch(
 ```
 
 - Change streams need a replica set or a sharded cluster ([change streams][change-streams]). On a
-  standalone server, `watch()` raises `UnsupportedTopologyError`.
+  standalone server, `watch()` raises `UnsupportedTopologyError`. The model layer builds on the
+  low-level `ChangeStream` (`collection.watch()`, [ADR 0010](../adr/0010-change-streams.md)),
+  which hands out MongoDB's events as dicts, ends after an invalidation event, and resumes by
+  itself after resumable errors.
 - `Change[M]` has `operation_type`, `id` (from `documentKey`, typed as the model's id), `key`
   (the whole `documentKey`, with the shard key on sharded collections), `new`, `old`, `update`,
   `resume_token`, `cluster_time`, `wall_time` and `namespace`. This is dynamoxy's `Change`, with

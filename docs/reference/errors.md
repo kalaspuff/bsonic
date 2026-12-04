@@ -18,7 +18,7 @@ carry them as attributes: `DuplicateKeyError.key_value`.
 ```text
 BsonicError
 ├── ConfigurationError          invalid settings or connection string
-│   └── UnsupportedTopologyError transactions or snapshot reads on a standalone server
+│   └── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
 ├── ValidationError             an invalid request, refused before it is sent
 │   └── InvalidDocumentError    a value that cannot be stored as BSON
 ├── ServerError                 MongoDB refused the operation
@@ -41,7 +41,7 @@ BsonicError
 | --- | --- | --- |
 | `BsonicError` | Base class | Catch it to handle every bsonic failure |
 | `ConfigurationError` | `Client(...)` with invalid settings, or a connection string that does not parse (the password is hidden in the message) | Fix the setting the message names |
-| `UnsupportedTopologyError` | A transaction (code 20, `IllegalOperation`) or a snapshot read (code 123, `NotAReplicaSet`) on a standalone server: refused when the client knows it is connected to one, else as the server refuses | Run a replica set (a single-node one will do for development) or a sharded cluster |
+| `UnsupportedTopologyError` | A transaction (code 20, `IllegalOperation`), a snapshot read (code 123, `NotAReplicaSet`) or a change stream (code 40573) on a standalone server: refused when the client knows it is connected to one, else as the server refuses | Run a replica set (a single-node one will do for development) or a sharded cluster |
 | `ValidationError` | An update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many`; a session in use by another operation, ended, or a snapshot session given a write; a commit or abort without a transaction | Fix the request; to replace a document use `replace_one`, to change fields `update_one`; give each task a session of its own |
 | `InvalidDocumentError` | A value BSON cannot store (a naive datetime, a set, an int over 64 bits, a key with NUL), named by its path (`document.tags[1]`) | Convert the value as the message says |
 | `ServerError` | Base class of the server's refusals | Check `.code` and `.code_name` |

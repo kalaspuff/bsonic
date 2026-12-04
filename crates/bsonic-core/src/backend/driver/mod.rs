@@ -52,7 +52,7 @@ pub const DEFAULT_MAX_POOL_SIZE: u32 = 100;
 enum Deployment {
     /// Not known yet: no server has answered.
     Unknown = 0,
-    /// A standalone server: no transactions and no snapshot reads.
+    /// A standalone server: no transactions, no snapshot reads and no change streams.
     Standalone = 1,
     /// A replica set, a sharded cluster or a load balancer in front of one.
     Cluster = 2,
