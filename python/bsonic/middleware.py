@@ -72,5 +72,9 @@ class Response:
     record: OperationRecord
 
 
+#: What a middleware awaits to run the operation (and the middleware after it): takes the request,
+#: returns the response.
 type CallNext = Callable[[Request], Awaitable[Response]]
+#: An async function around every operation of a client (``client.use(middleware)``): it gets the
+#: request and the next step, and returns the response, or raises to refuse the operation.
 type Middleware = Callable[[Request, CallNext], Awaitable[Response]]

@@ -243,6 +243,15 @@ def public_api_defined() -> Iterator[str]:
 
 
 @check
+def public_api_type_checked() -> Iterator[str]:
+    # The typing suite pins what type checkers infer for the public API: every public name in it.
+    suite = "\n".join(path.read_text(encoding="utf-8") for path in sorted((ROOT / "tests" / "typecheck").glob("*.py")))
+    for name in [*bsonic.__all__, "PydanticModel"]:
+        if name != "__version__" and not re.search(rf"\b{re.escape(name)}\b", suite):
+            yield f"the typing suite (tests/typecheck) never uses `bsonic.{name}`: add it to check_public.py"
+
+
+@check
 def submodules_typed() -> Iterator[str]:
     # Runtime binds every imported submodule on the package; type checkers only see the ones
     # `__init__.py` imports as `from bsonic import m as m` or lists in `__all__`.

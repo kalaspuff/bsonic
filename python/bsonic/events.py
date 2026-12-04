@@ -132,6 +132,7 @@ class Event:
         return self.kind.value.split(".", 1)[0]
 
 
+#: A function (sync or async) that a client calls with each event it subscribed to (``client.on()``).
 type EventHook = Callable[[Event], None] | Callable[[Event], Awaitable[None]]
 
 
