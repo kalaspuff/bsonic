@@ -404,8 +404,9 @@ These are relied upon across layers; tests cover each of them.
    failed too) raises `WriteOutcomeUnknownError`, and bsonic never sends it again by itself
    ([ADR 0021](adr/0021-unknown-write-outcomes.md)).
 6. **Errors are actionable and keep the server's code.** Errors carry `.code`, `.code_name`,
-   `.labels` and `.retryable`; messages name the operation and the index of a duplicate key,
-   never document values (`.key_value` carries the key).
+   `.labels` and `.retryable`; messages name the operation and the index of a duplicate key, and
+   bsonic's own text never quotes document values (`.key_value` carries the key). The server's
+   message, kept in the errors it returned, may quote them; events and telemetry never carry it.
 7. **Documents read back as stored.** Every BSON type maps to one Python type and back
    ([ADR 0005](adr/0005-bson-type-mapping.md)); key order is kept; datetimes are aware and in
    UTC. A model instance holds what its annotations declare: values are checked when they are
