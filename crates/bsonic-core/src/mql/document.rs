@@ -103,6 +103,23 @@ impl Fields {
         self.entries.iter_mut().find(|(key, _)| key == name).and_then(|(_, value)| value.take())
     }
 
+    /// Takes the value at a dotted path through documents out, leaving its place (to put a value
+    /// back with [`Fields::set_nested`]).
+    pub fn take_nested(&mut self, path: &[String]) -> Option<Val> {
+        let (first, rest) = path.split_first()?;
+        if rest.is_empty() {
+            return self.take(first);
+        }
+        let slot = self.entries.iter_mut().find(|(key, _)| key == first)?.1.as_mut()?;
+        if let Val::Bson(Bson::Document(document)) = slot {
+            *slot = Val::Doc(Fields::from(std::mem::take(document)));
+        }
+        match slot {
+            Val::Doc(fields) => fields.take_nested(rest),
+            _ => None,
+        }
+    }
+
     /// Sets a field (`MutableDocument::setField`): in the place of the field, removed or not, or
     /// else at the end. A missing value removes the field and keeps its place.
     pub fn set(&mut self, name: &str, value: Option<Val>) {

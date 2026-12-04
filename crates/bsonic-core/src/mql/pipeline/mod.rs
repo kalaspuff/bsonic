@@ -1,0 +1,529 @@
+//! Aggregation pipelines (`aggregate`), parsed, optimized and run as a MongoDB 7.0 or 8.0 server
+//! runs them.
+//!
+//! The server parses a pipeline in passes: every stage must be an object, the whole must not
+//! nest too deep, every stage must have one known name, and then each stage is parsed in turn.
+//! It optimizes the stages ([`optimize`]): a `$match` moves ahead of the stages whose changes it
+//! does not read, a `$sort` takes in the `$limit` after it, a `$skip` moves ahead of a
+//! projection, and so on. It hands the first stages to its query layer, which runs them as a
+//! find (the leading `$match`, a `$sort`, and the `$skip` and `$limit` that can move up to it),
+//! and pulls the documents through the other stages one at a time. The engine does the same, so
+//! that a pipeline that fails on some document fails on the same one with the same error, and a
+//! `$limit` keeps the stages before it from reading documents it would not pass on.
+//!
+//! MongoDB 8.0 runs the `$group` and `$lookup` stages at the front of a pipeline, with the query
+//! before them, in its slot-based engine when that engine compiles every expression the pipeline
+//! parsed up to them; the engine answers as it does there ([`Engine`]), and as the classic engine
+//! everywhere else.
+//!
+//! The server returns the groups of `$group` in the order of its hash table, which differs
+//! between releases; the engine returns them in the order their first documents arrived.
+
+mod group;
+mod lookup;
+mod optimize;
+mod split;
+mod stage;
+
+use bson::{Bson, Document};
+
+use self::stage::Stage;
+use super::dependencies::{Dependencies, Modified, is_path_prefix_of};
+use super::depth;
+use super::document::{Fields, Val};
+use super::error::{Error, Result};
+use super::expression::{Context, Engine, Expression};
+use super::field_path;
+use super::find::is_simple_id_query;
+use super::path::is_strict_position;
+use super::projection::{self, Policy, Projection};
+use super::value::{Arr, Doc, Value};
+use super::{Options, Version};
+
+/// The most stages a pipeline may have (`internalPipelineLengthLimit`).
+const MAX_STAGES: usize = 1000;
+
+/// The collections of the database a pipeline runs in, which `$lookup` reads.
+pub trait Catalog {
+    /// Calls `read` with the documents of a collection, in the collection's order; a collection
+    /// that does not exist has none.
+    fn read(&self, collection: &str, read: &mut dyn FnMut(&[Doc<'_>]) -> Result<()>) -> Result<()>;
+}
+
+/// A database without collections: every `$lookup` finds nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoCollections;
+
+impl Catalog for NoCollections {
+    fn read(&self, _collection: &str, read: &mut dyn FnMut(&[Doc<'_>]) -> Result<()>) -> Result<()> {
+        read(&[])
+    }
+}
+
+impl Catalog for std::collections::HashMap<String, Vec<Document>> {
+    fn read(&self, collection: &str, read: &mut dyn FnMut(&[Doc<'_>]) -> Result<()>) -> Result<()> {
+        let documents: Vec<Doc<'_>> =
+            self.get(collection).map(|documents| documents.iter().map(Doc::Owned).collect()).unwrap_or_default();
+        read(&documents)
+    }
+}
+
+/// A document on its way through a pipeline.
+#[derive(Clone, Debug)]
+pub(crate) enum Item<'a> {
+    /// A document as the collection stores it.
+    Stored(Doc<'a>),
+    /// A document a stage built from stored ones without changing them (a projection of a stored
+    /// document, a document inside one): it keeps no places of removed fields either.
+    Bson(Document),
+    /// A document a stage changed.
+    Fields(Fields),
+}
+
+impl<'a> Item<'a> {
+    /// A view of the document.
+    pub fn doc(&self) -> Doc<'_> {
+        match self {
+            Item::Stored(document) => *document,
+            Item::Bson(document) => Doc::Owned(document),
+            Item::Fields(fields) => Doc::Fields(fields),
+        }
+    }
+
+    /// Whether the document is as stored (`Document::toBsonIfTriviallyConvertible`): projections
+    /// then leave out the fields they remove rather than keeping their places.
+    pub fn is_stored(&self) -> bool {
+        !matches!(self, Item::Fields(_))
+    }
+
+    /// A document a stage made, from its value; `None` if the value is not a document.
+    pub fn from_val(value: Val) -> Option<Item<'a>> {
+        match value {
+            Val::Doc(fields) => Some(Item::Fields(fields)),
+            Val::Bson(Bson::Document(document)) => Some(Item::Bson(document)),
+            Val::Bson(_) | Val::Array(_) => None,
+        }
+    }
+
+    /// A document a stage made, from its value, or the value if it is not a document.
+    pub fn from_val_or_value(value: Val) -> Result<Item<'a>, Val> {
+        match value {
+            Val::Doc(fields) => Ok(Item::Fields(fields)),
+            Val::Bson(Bson::Document(document)) => Ok(Item::Bson(document)),
+            other => Err(other),
+        }
+    }
+
+    /// The fields of the document, to change.
+    pub fn into_fields(self) -> Fields {
+        match self {
+            Item::Stored(document) => Fields::from_doc(document),
+            Item::Bson(document) => Fields::from(document),
+            Item::Fields(fields) => fields,
+        }
+    }
+
+    /// The document as the pipeline returns it: removed fields left out.
+    pub fn into_document(self) -> Document {
+        match self {
+            Item::Stored(document) => document.to_document(),
+            Item::Bson(document) => document,
+            Item::Fields(fields) => fields.into_document(),
+        }
+    }
+}
+
+/// The documents a stage passes on, pulled one at a time.
+pub(crate) type Stream<'a> = Box<dyn Iterator<Item = Result<Item<'a>>> + 'a>;
+
+/// A parsed and optimized pipeline.
+#[derive(Clone, Debug)]
+pub struct Pipeline {
+    /// The stages the query layer runs: a `$match`, a `$sort`, a `$skip` and a `$limit` (which
+    /// may be 0 here: `[{$limit: 2}, {$skip: 5}]` returns nothing).
+    query: Vec<Stage>,
+    /// What the query layer fetches of each document.
+    fetch: Fetch,
+    /// The other stages.
+    stages: Vec<Stage>,
+    /// How many of `stages`, from the first, MongoDB 8.0's slot-based engine runs, with the
+    /// query; none in the classic engine.
+    slots: usize,
+}
+
+/// What the query layer fetches of the documents (`buildProjectionForPushdown`): the fields the
+/// stages read, which shows only in the messages of `$replaceRoot`, whose errors print the
+/// document they read.
+#[derive(Clone, Debug)]
+enum Fetch {
+    /// Whole documents.
+    Whole,
+    /// The fields the stages read (`{a: 1, b.c: 1, _id: 0}`).
+    Fields(Box<Projection>),
+    /// Empty documents: the stages read no field.
+    Nothing,
+}
+
+impl Pipeline {
+    /// Parses a pipeline for a collection of `database` (for the messages of `$lookup`), with
+    /// the server's errors in the server's order, and optimizes it as the server does.
+    pub fn parse(pipeline: Arr<'_>, database: &str, options: &Options) -> Result<Pipeline> {
+        for stage in pipeline.iter() {
+            if !matches!(stage, Value::Document(_)) {
+                return Err(Error::type_mismatch("Each element of the 'pipeline' array must be an object"));
+            }
+        }
+        depth::check_value(Value::Array(pipeline), "pipeline")?;
+        let mut named = Vec::with_capacity(pipeline.len());
+        for stage in pipeline.iter() {
+            if let Value::Document(stage) = stage {
+                named.push(stage::lite_parse(stage, database, options)?);
+            }
+        }
+        // 8.0 counts the stages before it parses them, both releases after (a `$count` is two).
+        if options.version >= Version::V8_0 && named.len() > MAX_STAGES {
+            return Err(Error::server(
+                7_749_501,
+                format!("Pipeline length must be no longer than {MAX_STAGES} stages."),
+            ));
+        }
+        let mut stages = Vec::with_capacity(named.len());
+        for (name, value) in named {
+            stages.extend(stage::parse(name, value, database, options)?);
+        }
+        if stages.len() > MAX_STAGES {
+            let message = format!("Pipeline length must be no longer than {MAX_STAGES} stages");
+            return Err(match options.version {
+                Version::V7_0 => Error::failed_to_parse(message),
+                Version::V8_0 => Error::server(5_054_701, message),
+            });
+        }
+        mark_slots(&mut stages);
+        optimize::optimize(&mut stages, options)?;
+        let (query, id_lookup) = query_layer(&mut stages, options)?;
+        let (fetch, no_fields) = fetch(&stages, options)?;
+        let slots =
+            if id_lookup || options.version < Version::V8_0 { 0 } else { slot_stages(&query, &stages, no_fields) };
+        Ok(Pipeline { query, fetch, stages, slots })
+    }
+
+    /// Runs the pipeline over a collection's documents, given in the collection's order, reading
+    /// the collections `$lookup` names from `catalog`. Errors are the server's, which reports
+    /// those of running the pipeline inside a "PlanExecutor error".
+    pub fn run(&self, documents: &[Doc<'_>], catalog: &dyn Catalog, context: &Context) -> Result<Vec<Document>> {
+        self.stream(documents, catalog, context)
+            .map(|item| item.map(Item::into_document))
+            .collect::<Result<Vec<_>>>()
+            .map_err(|error| projection::context(error, "PlanExecutor error during aggregation"))
+    }
+
+    /// The documents the pipeline returns, pulled through its stages one at a time.
+    fn stream<'a>(&'a self, documents: &'a [Doc<'a>], catalog: &'a dyn Catalog, context: &'a Context) -> Stream<'a> {
+        let classic = context.in_engine(Engine::Classic);
+        let slots = context.in_engine(Engine::Slots);
+        let mut stream: Stream<'a> = Box::new(documents.iter().map(|document| Ok(Item::Stored(*document))));
+        for stage in &self.query {
+            stream = run_stage(stage, stream, catalog, if self.slots > 0 { slots } else { classic });
+        }
+        stream = match &self.fetch {
+            Fetch::Whole => stream,
+            Fetch::Fields(projection) => Box::new(stream.map(move |item| {
+                let item = item?;
+                let projected = projection.apply(item.doc(), item.is_stored(), &classic)?;
+                Ok(Item::from_val(projected).unwrap_or_else(|| Item::Bson(Document::new())))
+            })),
+            Fetch::Nothing => Box::new(stream.map(|item| item.map(|_| Item::Bson(Document::new())))),
+        };
+        for (index, stage) in self.stages.iter().enumerate() {
+            stream = run_stage(stage, stream, catalog, if index < self.slots { slots } else { classic });
+        }
+        stream
+    }
+}
+
+/// Takes the stages the query layer runs off the front of the pipeline (`createCanonicalQuery`):
+/// the leading `$match`, then the `$limit`s and `$skip`s that can move to the front, or a leading
+/// `$sort` with the `$skip`s after it. Also returns whether the query reads one document by its
+/// `_id` (`IDHACK`: an `_id` equality and no skip), which sorts nothing.
+fn query_layer(stages: &mut Vec<Stage>, options: &Options) -> Result<(Vec<Stage>, bool)> {
+    let mut query = Vec::new();
+    let mut simple_id = false;
+    if let Some(Stage::Match(stage)) = stages.first() {
+        simple_id = options.collator.is_simple() && is_simple_id_query(Doc::Owned(&stage.spec), options.version);
+        query.push(stages.remove(0));
+    }
+    let leading_sort = matches!(stages.first(), Some(Stage::Sort(_)));
+    let limit = optimize::extract_limit_for_pushdown(stages, 0);
+    let skip = optimize::extract_skip_for_pushdown(stages, 0);
+    let (mut skip, mut limit) = flip(limit, skip);
+    if skip.is_some() || limit.is_some() {
+        // Removing stages may let others move.
+        optimize::optimize(stages, options)?;
+    }
+    if leading_sort && let Some(Stage::Sort(_)) = stages.first() {
+        let sort = stages.remove(0);
+        let after = optimize::extract_skip_for_pushdown(stages, 0);
+        if after.is_some() {
+            optimize::optimize(stages, options)?;
+        }
+        let Stage::Sort(sort) = sort else { unreachable!("the stage is a $sort") };
+        (skip, limit) = flip(sort.limit, after);
+        if !(simple_id && skip.is_none()) {
+            query.push(Stage::Sort(sort));
+        }
+    }
+    if let Some(skip) = skip {
+        query.push(Stage::Skip(skip));
+    }
+    if let Some(limit) = limit {
+        query.push(Stage::Limit(limit));
+    }
+    Ok((query, simple_id && skip.is_none()))
+}
+
+/// Marks the `$group` and `$lookup` stages that MongoDB 8.0's slot-based engine compiles, as the
+/// server marks them while it parses (`ExpressionContext::sbeCompatibility`): those that it
+/// compiles every expression parsed before them, and their own. The expressions of `$match` and
+/// `$replaceRoot` do not count; those of a `$project` or a `$set` count for every later stage.
+fn mark_slots(stages: &mut [Stage]) {
+    let mut compatible = true;
+    for stage in stages {
+        match stage {
+            Stage::Project(projection) | Stage::AddFields(projection) => {
+                compatible &= projection.expressions().into_iter().all(Expression::is_sbe_compatible);
+            }
+            Stage::Group(group) => {
+                compatible &= group.is_sbe_compatible();
+                group.slots = compatible;
+            }
+            Stage::Lookup(lookup) => lookup.slots = compatible,
+            _ => {}
+        }
+    }
+}
+
+/// How many of the stages after the query MongoDB 8.0 runs in its slot-based engine, with the
+/// query (`findSbeCompatibleStagesForPushdown` and `isQuerySbeCompatible`, in its default
+/// `trySbeRestricted` mode): the `$group` and `$lookup` stages at the front that it compiles,
+/// once optimized too, and before them a leading inclusion `$project` that the query layer takes
+/// in. None when no such stage is at the front, or the query sorts by a position in an array.
+fn slot_stages(query: &[Stage], stages: &[Stage], no_fields: bool) -> usize {
+    let positional_sort = query.iter().any(|stage| {
+        matches!(stage, Stage::Sort(sort) if sort.spec.pattern().any(|(path, _)| path.split('.').any(is_strict_position)))
+    });
+    if positional_sort {
+        return 0;
+    }
+    // The query layer takes in a leading inclusion (`buildProjectionForPushdown`) when the stages
+    // read fields, and computes nothing after a sort, a skip or a limit of its own.
+    let projection = match stages.first() {
+        Some(Stage::Project(projection)) if projection.is_inclusion() && !no_fields => {
+            projection.is_plain()
+                || !query.iter().any(|stage| matches!(stage, Stage::Sort(_) | Stage::Skip(_) | Stage::Limit(_)))
+        }
+        _ => false,
+    };
+    let from = usize::from(projection);
+    let pushed = stages[from..]
+        .iter()
+        .take_while(|stage| match stage {
+            Stage::Group(group) => group.slots && group.is_sbe_compatible(),
+            Stage::Lookup(lookup) => lookup.slots && lookup.is_sbe_compatible(),
+            _ => false,
+        })
+        .count();
+    if pushed == 0 { 0 } else { from + pushed }
+}
+
+/// A limit followed by a skip as the skip and limit that do the same (`LimitThenSkip::flip`): a
+/// skip of more than the limit skips the limit's documents, leaving a limit of 0.
+fn flip(limit: Option<u64>, skip: Option<u64>) -> (Option<u64>, Option<u64>) {
+    let skip = skip.map(|skip| limit.map_or(skip, |limit| skip.min(limit)));
+    let limit = limit.map(|limit| limit - skip.unwrap_or(0));
+    (skip, limit)
+}
+
+/// What the query layer fetches for the stages (`getDependenciesForContainer` and
+/// `buildProjectionForPushdown`). Only a `$replaceRoot` shows it, in the document its error
+/// prints. Elsewhere the engine fetches whole documents, which the stages read in place, unless a
+/// stage would copy the fields no stage reads; it checks the paths as the server does either way.
+///
+/// Also returns whether the stages read no field at all, when the query layer passes empty
+/// documents (`shouldProduceEmptyDocs`).
+fn fetch(stages: &[Stage], options: &Options) -> Result<(Fetch, bool)> {
+    let mut dependencies = Dependencies::new();
+    let mut generated: Vec<String> = Vec::new();
+    let mut exhaustive = None;
+    for (index, stage) in stages.iter().enumerate() {
+        let mut local = Dependencies::new();
+        let stops = stage.add_dependencies(&mut local);
+        for path in local.paths() {
+            if !generated.iter().any(|made| made == path || is_path_prefix_of(made, path)) {
+                dependencies.add(path);
+            }
+        }
+        dependencies.whole_document |= local.whole_document;
+        if stops {
+            exhaustive = Some(index);
+            break;
+        }
+        let changes = stage.changes();
+        let exclusion = matches!(stage, Stage::Project(projection) if projection.is_exclusion());
+        if let Modified::Paths(paths) = &changes.modified
+            && !exclusion
+        {
+            generated.extend(paths.iter().cloned());
+            generated.extend(changes.renames.iter().map(|(new, _)| new.clone()));
+        }
+    }
+    let Some(exhaustive) = exhaustive else { return Ok((Fetch::Whole, false)) };
+    if dependencies.whole_document {
+        return Ok((Fetch::Whole, false));
+    }
+    // Fetching fewer fields pays when a stage before the last that reads copies documents.
+    let shown = matches!(stages[exhaustive], Stage::ReplaceRoot(_));
+    let narrow = shown || stages[..exhaustive].iter().any(Stage::copies_documents);
+    if dependencies.paths().is_empty() {
+        return Ok((if narrow { Fetch::Nothing } else { Fetch::Whole }, true));
+    }
+    // A leading inclusion goes to the query layer in place of the fields read.
+    if matches!(stages.first(), Some(Stage::Project(projection)) if projection.is_inclusion()) {
+        return Ok((Fetch::Whole, false));
+    }
+    let mut spec = Document::new();
+    let mut has_id = false;
+    for path in dependencies.simplified() {
+        field_path::validate(&path, options.version)?;
+        has_id |= path == "_id" || path.starts_with("_id.");
+        spec.insert(path, 1);
+    }
+    if !narrow {
+        return Ok((Fetch::Whole, false));
+    }
+    if !has_id {
+        spec.insert("_id", 0);
+    }
+    let projection = Projection::parse(Doc::Owned(&spec), Policy::Project, options)?;
+    Ok((Fetch::Fields(Box::new(projection)), false))
+}
+
+/// A stage over the documents of the stage before it.
+fn run_stage<'a>(stage: &'a Stage, upstream: Stream<'a>, catalog: &'a dyn Catalog, context: Context) -> Stream<'a> {
+    match stage {
+        Stage::Match(stage) => Box::new(upstream.filter_map(move |item| match item {
+            Ok(item) => match stage.filter.matches(item.doc()) {
+                Ok(true) => Some(Ok(item)),
+                Ok(false) => None,
+                Err(error) => Some(Err(error)),
+            },
+            Err(error) => Some(Err(error)),
+        })),
+        Stage::Sort(sort) => Box::new(Blocking::new(upstream, move |upstream| sort.run(upstream))),
+        Stage::Skip(count) => Box::new(Skip { upstream, remaining: *count }),
+        Stage::Limit(count) => Box::new(upstream.take(usize::try_from(*count).unwrap_or(usize::MAX))),
+        Stage::Project(projection) | Stage::AddFields(projection) => Box::new(upstream.map(move |item| {
+            let item = item?;
+            let projected = projection.apply(item.doc(), item.is_stored(), &context)?;
+            Ok(Item::from_val(projected).unwrap_or_else(|| Item::Bson(Document::new())))
+        })),
+        Stage::ReplaceRoot(replace) => Box::new(upstream.map(move |item| replace.apply(item?, &context))),
+        Stage::Unwind(unwind) => Box::new(Expand::new(upstream, move |item, out| {
+            unwind.apply(item, out);
+            Ok(())
+        })),
+        Stage::Group(group) => Box::new(Blocking::new(upstream, move |upstream| group.run(upstream, &context))),
+        Stage::Lookup(lookup) => Box::new(Expand::new(upstream, move |item, out| lookup.apply(item, catalog, out))),
+    }
+}
+
+/// `$skip`: the documents after the first ones, whose errors still stop the pipeline.
+struct Skip<'a> {
+    upstream: Stream<'a>,
+    remaining: u64,
+}
+
+impl<'a> Iterator for Skip<'a> {
+    type Item = Result<Item<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.remaining > 0 {
+            match self.upstream.next()? {
+                Ok(_) => self.remaining -= 1,
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        self.upstream.next()
+    }
+}
+
+/// A stage that reads all its documents before it passes any on (`$sort`, `$group`).
+struct Blocking<'a, F> {
+    pending: Option<(Stream<'a>, F)>,
+    output: std::vec::IntoIter<Item<'a>>,
+}
+
+impl<'a, F> Blocking<'a, F>
+where
+    F: FnOnce(Stream<'a>) -> Result<Vec<Item<'a>>>,
+{
+    fn new(upstream: Stream<'a>, run: F) -> Self {
+        Blocking { pending: Some((upstream, run)), output: Vec::new().into_iter() }
+    }
+}
+
+impl<'a, F> Iterator for Blocking<'a, F>
+where
+    F: FnOnce(Stream<'a>) -> Result<Vec<Item<'a>>>,
+{
+    type Item = Result<Item<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some((upstream, run)) = self.pending.take() {
+            match run(upstream) {
+                Ok(items) => self.output = items.into_iter(),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        self.output.next().map(Ok)
+    }
+}
+
+/// A stage that passes on any number of documents for each it reads (`$unwind`, `$lookup`).
+struct Expand<'a, F> {
+    upstream: Stream<'a>,
+    apply: F,
+    pending: std::vec::IntoIter<Item<'a>>,
+}
+
+impl<'a, F> Expand<'a, F>
+where
+    F: FnMut(Item<'a>, &mut Vec<Item<'a>>) -> Result<()>,
+{
+    fn new(upstream: Stream<'a>, apply: F) -> Self {
+        Expand { upstream, apply, pending: Vec::new().into_iter() }
+    }
+}
+
+impl<'a, F> Iterator for Expand<'a, F>
+where
+    F: FnMut(Item<'a>, &mut Vec<Item<'a>>) -> Result<()>,
+{
+    type Item = Result<Item<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.pending.next() {
+                return Some(Ok(item));
+            }
+            let item = match self.upstream.next()? {
+                Ok(item) => item,
+                Err(error) => return Some(Err(error)),
+            };
+            let mut out = Vec::new();
+            if let Err(error) = (self.apply)(item, &mut out) {
+                return Some(Err(error));
+            }
+            self.pending = out.into_iter();
+        }
+    }
+}

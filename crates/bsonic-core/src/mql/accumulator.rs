@@ -3,8 +3,13 @@
 //!
 //! Sums follow the server's summation: integers and doubles add in double-double arithmetic
 //! (`DoubleDoubleSummation`, about 106 bits), decimals apart, and the result takes the widest
-//! type of the inputs. MongoDB 8.0 adds a literal constant (`{$sum: 1}`) without it, as plain
-//! integers that widen on overflow.
+//! type of the inputs. MongoDB 8.0's classic engine adds a literal constant (`{$sum: 1}`) without
+//! it, as plain integers that widen on overflow.
+//!
+//! MongoDB 8.0's slot-based engine, which runs the `$group` stages at the front of most
+//! pipelines, differs ([`Engine::Slots`]): it adds constants in double-double arithmetic too,
+//! evaluates the argument of `$first` for every document, keeps the last of equal values in
+//! `$min` and `$max`, and refuses what `$mergeObjects` cannot merge with an error of its own.
 
 use std::cmp::Ordering;
 
@@ -17,6 +22,7 @@ use super::decimal::{Dec, Precision};
 use super::display::{self, Length};
 use super::document::{Fields, Val};
 use super::error::{Error, Result};
+use super::expression::Engine;
 use super::value::{Value, type_name};
 
 /// An accumulator operator.
@@ -79,6 +85,7 @@ impl Kind {
 #[derive(Clone, Debug)]
 pub struct Accumulator {
     state: State,
+    engine: Engine,
 }
 
 #[derive(Clone, Debug)]
@@ -104,18 +111,24 @@ impl Accumulator {
     /// A new accumulator. `constant` is the literal argument of a `$sum` (`{$sum: 1}`), which
     /// MongoDB 8.0 adds without double-double arithmetic.
     pub fn new(kind: Kind, constant: Option<&Bson>, version: Version) -> Accumulator {
+        Accumulator::in_engine(kind, constant, version, Engine::Classic)
+    }
+
+    /// A new accumulator that answers as `engine` does.
+    pub(crate) fn in_engine(kind: Kind, constant: Option<&Bson>, version: Version, engine: Engine) -> Accumulator {
+        let constant = if version >= Version::V8_0 && engine == Engine::Classic { constant } else { None };
         let state = match kind {
-            Kind::Sum => Sum::new(if version >= Version::V8_0 { constant } else { None }),
-            Kind::Avg => return Accumulator { state: State::Avg { sum: Sum::new(None), count: 0 } },
-            Kind::Min => return Accumulator { state: State::MinMax { value: None, max: false } },
-            Kind::Max => return Accumulator { state: State::MinMax { value: None, max: true } },
-            Kind::First => return Accumulator { state: State::First(None) },
-            Kind::Last => return Accumulator { state: State::Last(None) },
-            Kind::Push => return Accumulator { state: State::Push(Vec::new()) },
-            Kind::AddToSet => return Accumulator { state: State::AddToSet(Vec::new()) },
-            Kind::MergeObjects => return Accumulator { state: State::MergeObjects(Fields::new()) },
+            Kind::Sum => State::Sum(Sum::new(constant)),
+            Kind::Avg => State::Avg { sum: Sum::new(None), count: 0 },
+            Kind::Min => State::MinMax { value: None, max: false },
+            Kind::Max => State::MinMax { value: None, max: true },
+            Kind::First => State::First(None),
+            Kind::Last => State::Last(None),
+            Kind::Push => State::Push(Vec::new()),
+            Kind::AddToSet => State::AddToSet(Vec::new()),
+            Kind::MergeObjects => State::MergeObjects(Fields::new()),
         };
-        Accumulator { state: State::Sum(state) }
+        Accumulator { state, engine }
     }
 
     /// Takes one input; `None` is a missing value.
@@ -139,11 +152,17 @@ impl Accumulator {
                 if matches!(input.as_value(), Value::Null | Value::Undefined) {
                     return Ok(());
                 }
+                // The classic engine keeps the first of equal values, the slot-based engine the
+                // last (`aggMin` and `aggMax`).
                 let replace = match value {
                     None => true,
                     Some(current) => {
                         let order = compare(current.as_value(), input.as_value(), collator);
-                        if *max { order == Ordering::Less } else { order == Ordering::Greater }
+                        let keep = if *max { Ordering::Greater } else { Ordering::Less };
+                        match self.engine {
+                            Engine::Classic => order == keep.reverse(),
+                            Engine::Slots => order != keep,
+                        }
                     }
                 };
                 if replace {
@@ -177,6 +196,9 @@ impl Accumulator {
                             out.set(name, Some(Val::from_value(value)));
                         }
                     }
+                    _ if self.engine == Engine::Slots => {
+                        return Err(Error::server(5911200, "$mergeObjects only supports objects"));
+                    }
                     other => {
                         return Err(Error::server(
                             40400,
@@ -191,6 +213,13 @@ impl Accumulator {
             }
         }
         Ok(())
+    }
+
+    /// Whether the accumulator still reads its input: `$first` stops after the first document
+    /// of its group, and the classic engine does not evaluate its argument for the others (the
+    /// slot-based engine does).
+    pub fn needs_input(&self) -> bool {
+        self.engine == Engine::Slots || !matches!(self.state, State::First(Some(_)))
     }
 
     /// The result; `None` is missing (a `$first` or `$last` of a missing value).

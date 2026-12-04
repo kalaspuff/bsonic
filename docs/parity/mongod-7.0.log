@@ -2370,7 +2370,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 31, a: Long(9007199254740993) }, { _id: 33, a: Decimal128('0.1') }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 8 }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 18, a: Date(0) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 22, a: BinData(0, '0102') }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 26, a: Decimal128('NaN') }, { _id: 27, a: [ null ] }, { _id: 31, a: Long(9007199254740993) }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] } ]
 the engine refuses this on purpose
 
 ## find
@@ -4147,8 +4147,28 @@ documents: as above
 find: { filter: {}, projection: { r: { $toUpper: [ "$arr" ] } } }
 answer: error 16007: Executor error during find command :: caused by :: can't convert from BSON type array to String
 
+### expression/to-upper-of-a-timestamp-prints-its-seconds-as-a-date
+documents: [ { _id: 1, t: Timestamp(5, 1) }, { _id: 2, t: Timestamp(1700000000, 7) }, { _id: 3, t: Timestamp(4294967295, 4294967295) } ]
+find: { filter: {}, projection: { r: { $toUpper: "$t" } } }
+answer: [ { _id: 1, r: "JAN  1 00:00:05:1" }, { _id: 2, r: "NOV 14 22:13:20:7" }, { _id: 3, r: "FEB  7 06:28:15:4294967295" } ]
+
+### expression/to-lower-of-dates-of-years-0-to-9999
+documents: [ { _id: 1, d: Date(-62167219200000) }, { _id: 2, d: Date(253402300799999) }, { _id: 3, d: Date(-1) } ]
+find: { filter: {}, projection: { r: { $toLower: "$d" } } }
+answer: [ { _id: 1, r: "0000-01-01t00:00:00.000z" }, { _id: 2, r: "9999-12-31t23:59:59.999z" }, { _id: 3, r: "1969-12-31t23:59:59.999z" } ]
+
+### expression/to-lower-of-a-date-after-year-9999
+documents: [ { _id: 1, d: Date(253402300800000) } ]
+find: { filter: {}, projection: { r: { $toLower: "$d" } } }
+answer: error 18537: Executor error during find command :: caused by :: failed while coercing date to string :: caused by :: Could not convert date to string: date component was outside the supported range of 0-9999: 10000
+
+### expression/to-upper-of-a-date-before-year-0
+documents: [ { _id: 1, d: Date(-62167219200001) } ]
+find: { filter: {}, projection: { r: { $toUpper: "$d" } } }
+answer: error 18537: Executor error during find command :: caused by :: failed while coercing date to string :: caused by :: Could not convert date to string: date component was outside the supported range of 0-9999: -1
+
 ### expression/str-len-bytes
-documents: as above
+documents: [ { _id: 1, a: 1, b: 2.5, s: "Hello", arr: [ 1, 2, 3 ], o: { x: 1 } }, { _id: 2, a: Long(5), b: Decimal128('1.5'), s: "ÄÖ ü", arr: [], o: {} }, { _id: 3, a: null, b: -0.0, s: "", arr: [ [ 1 ], { x: 2 }, null ], o: null }, { _id: 4 }, { _id: 5, a: 2147483647, b: NaN, s: "x", arr: [ "b", "a" ], o: { x: { y: [ 1, 2 ] } } } ]
 find: { filter: {}, projection: { r: { $strLenBytes: "$s" } } }
 answer: error 34473: Executor error during find command :: caused by :: $strLenBytes requires a string argument, found: missing
 
@@ -6602,4 +6622,1545 @@ answer: matched 1, modified 1; documents: [ { _id: 1, a: 1, b: 1 }, { _id: 2, a:
 documents: as above
 update: { q: { a: 9 }, u: { $inc: { b: 1 } }, multi: true }
 answer: matched 0, modified 0; documents: [ { _id: 1, a: 1 }, { _id: 2, a: 2 }, { _id: 3, a: "x" }, { _id: 4, a: 4 } ]
+
+## pipeline
+
+### pipeline/parse/empty-pipeline-returns-the-collection
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: []
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### pipeline/parse/stage-must-be-an-object
+documents: as above
+aggregate: [ 1 ]
+answer: error 14: Each element of the 'pipeline' array must be an object
+
+### pipeline/parse/objects-are-checked-before-names
+documents: as above
+aggregate: [ { $nope: 1 }, "x" ]
+answer: error 14: Each element of the 'pipeline' array must be an object
+
+### pipeline/parse/stage-with-two-fields
+documents: as above
+aggregate: [ { $match: {}, $limit: 1 } ]
+answer: error 40323: A pipeline stage specification object must contain exactly one field.
+
+### pipeline/parse/empty-stage
+documents: as above
+aggregate: [ {} ]
+answer: error 40323: A pipeline stage specification object must contain exactly one field.
+
+### pipeline/parse/unknown-stage
+documents: as above
+aggregate: [ { $nope: 1 } ]
+answer: error 40324: Unrecognized pipeline stage name: '$nope'
+
+### pipeline/parse/stage-without-dollar
+documents: as above
+aggregate: [ { match: {} } ]
+answer: error 40324: Unrecognized pipeline stage name: 'match'
+
+### pipeline/parse/names-are-checked-before-stages
+documents: as above
+aggregate: [ { $match: 1 }, { $nope: 1 } ]
+answer: error 40324: Unrecognized pipeline stage name: '$nope'
+
+### pipeline/parse/stages-parse-in-order
+documents: as above
+aggregate: [ { $limit: 0 }, { $match: 1 } ]
+answer: error 15958: the limit must be positive
+
+### pipeline/parse/too-deep
+documents: as above
+aggregate: [ { $match: { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: ... (2835 characters in all)
+answer: error 15: BSONObj exceeds maximum nested object depth in element with field name 'pipeline.0.$match.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0.$and.0' in object with unknown _id
+
+### pipeline/parse/deep-enough
+documents: as above
+aggregate: [ { $match: { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { $and: [ { a: 1 } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 } ]
+
+### pipeline/parse/a-thousand-stages
+documents: as above
+aggregate: [ { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $ ... (16013 characters in all)
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### pipeline/parse/more-than-a-thousand-stages
+documents: as above
+aggregate: [ { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $ ... (16029 characters in all)
+answer: error 9: Pipeline length must be no longer than 1000 stages
+
+### pipeline/parse/stage-names-are-checked-before-the-length
+documents: as above
+aggregate: [ { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $ ... (16027 characters in all)
+answer: error 40324: Unrecognized pipeline stage name: '$nope'
+
+### pipeline/parse/stages-parse-after-the-length-in-8.0
+documents: as above
+aggregate: [ { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $ ... (16038 characters in all)
+answer: error 2: unknown top level operator: $bad. If you have a field name that starts with a '$' symbol, consider using $getField or $setField.
+
+### pipeline/parse/a-count-is-two-stages-of-the-length
+documents: as above
+aggregate: [ { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $ ... (16014 characters in all)
+answer: error 9: Pipeline length must be no longer than 1000 stages
+
+### pipeline/parse/a-count-within-the-length
+documents: as above
+aggregate: [ { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $match: {} }, { $ ... (15998 characters in all)
+answer: [ { n: 5 } ]
+
+### pipeline/parse/internal-stage
+documents: as above
+aggregate: [ { $_internalInhibitOptimization: {} } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+the engine refuses this on purpose
+
+### pipeline/parse/unimplemented-stage
+documents: as above
+aggregate: [ { $facet: { a: [] } } ]
+answer: [ { a: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ] } ]
+the engine refuses this on purpose
+
+### pipeline/match/not-an-object
+documents: as above
+aggregate: [ { $match: 1 } ]
+answer: error 15959: the match filter must be an expression in an object
+
+### pipeline/match/where-is-refused
+documents: as above
+aggregate: [ { $match: { $where: "true" } } ]
+answer: error 2: $where is not allowed in this context
+
+### pipeline/match/unknown-operator
+documents: as above
+aggregate: [ { $match: { $nope: 1 } } ]
+answer: error 2: unknown top level operator: $nope. If you have a field name that starts with a '$' symbol, consider using $getField or $setField.
+
+### pipeline/match/filters
+documents: as above
+aggregate: [ { $match: { team: "x" } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 } ]
+
+### pipeline/match/two-matches-join
+documents: as above
+aggregate: [ { $match: { team: "x" } }, { $match: { a: 2 } } ]
+answer: [ { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 } ]
+
+### pipeline/sort/not-an-object
+documents: as above
+aggregate: [ { $sort: 1 } ]
+answer: error 15973: the $sort key specification must be an object
+
+### pipeline/sort/empty
+documents: as above
+aggregate: [ { $sort: {} } ]
+answer: error 15976: $sort stage must have at least one sort key
+
+### pipeline/sort/bad-direction
+documents: as above
+aggregate: [ { $sort: { a: 2 } } ]
+answer: error 15975: $sort key ordering must be 1 (for ascending) or -1 (for descending)
+
+### pipeline/sort/dollar-field
+documents: as above
+aggregate: [ { $sort: { $a: 1 } } ]
+answer: error 16410: FieldPath field names may not start with '$'. Consider using $getField or $setField.
+
+### pipeline/sort/by-two-fields
+documents: as above
+aggregate: [ { $sort: { a: 1, _id: -1 } } ]
+answer: [ { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### pipeline/sort/parallel-arrays
+documents: [ { _id: 1, x: [ 1 ], y: [ 2 ] } ]
+aggregate: [ { $sort: { x: 1, y: 1 } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: cannot sort with keys that are parallel arrays
+
+### pipeline/skip/negative
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $skip: -1 } ]
+answer: error 5107200: invalid argument to $skip stage: Expected a non-negative number in: $skip: -1
+
+### pipeline/skip/string
+documents: as above
+aggregate: [ { $skip: "1" } ]
+answer: error 5107200: invalid argument to $skip stage: Expected a number in: $skip: "1"
+
+### pipeline/skip/fraction
+documents: as above
+aggregate: [ { $skip: 1.5 } ]
+answer: error 5107200: invalid argument to $skip stage: Expected an integer: $skip: 1.5
+
+### pipeline/skip/integral-double
+documents: as above
+aggregate: [ { $skip: 2.0 } ]
+answer: [ { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### pipeline/skip/decimal
+documents: as above
+aggregate: [ { $skip: Decimal128('2') } ]
+answer: [ { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### pipeline/skip/too-large
+documents: as above
+aggregate: [ { $skip: 1e30 } ]
+answer: error 5107200: invalid argument to $skip stage: Cannot represent as a 64-bit integer: $skip: 1e+30.0
+
+### pipeline/skip/long
+documents: as above
+aggregate: [ { $skip: Long(3) } ]
+answer: [ { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### pipeline/skip/zero
+documents: as above
+aggregate: [ { $skip: 0 } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### pipeline/skip/more-than-there-are
+documents: as above
+aggregate: [ { $skip: 10 } ]
+answer: []
+
+### pipeline/limit/zero
+documents: as above
+aggregate: [ { $limit: 0 } ]
+answer: error 15958: the limit must be positive
+
+### pipeline/limit/negative
+documents: as above
+aggregate: [ { $limit: -2 } ]
+answer: error 5107201: invalid argument to $limit stage: Expected a non-negative number in: $limit: -2
+
+### pipeline/limit/null
+documents: as above
+aggregate: [ { $limit: null } ]
+answer: error 5107201: invalid argument to $limit stage: Expected a number in: $limit: null
+
+### pipeline/limit/fraction
+documents: as above
+aggregate: [ { $limit: 0.5 } ]
+answer: error 5107201: invalid argument to $limit stage: Expected an integer: $limit: 0.5
+
+### pipeline/limit/limits
+documents: as above
+aggregate: [ { $limit: 2 } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 } ]
+
+### pipeline/limit/then-skip
+documents: as above
+aggregate: [ { $limit: 3 }, { $skip: 2 } ]
+answer: [ { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 } ]
+
+### pipeline/limit/then-larger-skip
+documents: as above
+aggregate: [ { $limit: 2 }, { $skip: 5 } ]
+answer: []
+
+### pipeline/limit/then-equal-skip
+documents: as above
+aggregate: [ { $limit: 2 }, { $skip: 2 } ]
+answer: []
+
+### pipeline/limit/skip-limit-skip
+documents: as above
+aggregate: [ { $skip: 1 }, { $limit: 3 }, { $skip: 1 } ]
+answer: [ { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 } ]
+
+### pipeline/limit/two-limits
+documents: as above
+aggregate: [ { $limit: 4 }, { $limit: 2 } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 } ]
+
+### pipeline/skip/two-skips
+documents: as above
+aggregate: [ { $skip: 1 }, { $skip: 2 } ]
+answer: [ { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### pipeline/optimize/match-moves-ahead-of-set
+documents: as above
+aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $match: { b: 1 } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1, x: 1.0 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1, x: 0.5 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1, x: 0.25 } ]
+
+### pipeline/optimize/match-on-what-set-makes-stays
+documents: as above
+aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $match: { x: { $gt: 0 } } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### pipeline/optimize/match-splits-its-and
+documents: as above
+aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $match: { b: 1, x: { $gt: 0 } } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1, x: 1.0 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1, x: 0.5 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1, x: 0.25 } ]
+
+### pipeline/optimize/or-moves-whole-or-not-at-all
+documents: as above
+aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $match: { $or: [ { b: 1 }, { x: 1 } ] } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### pipeline/optimize/nor-children-move-apart
+documents: as above
+aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $match: { $nor: [ { b: { $ne: 1 } }, { x: 5 } ] } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1, x: 1.0 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1, x: 0.5 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1, x: 0.25 } ]
+
+### pipeline/optimize/match-renamed-through-project
+documents: as above
+aggregate: [ { $project: { y: "$b", z: { $divide: [ 1, "$a" ] } } }, { $match: { y: 1 } } ]
+answer: [ { _id: 1, y: 1, z: 1.0 }, { _id: 3, y: 1, z: 0.5 }, { _id: 5, y: 1, z: 0.25 } ]
+
+### pipeline/optimize/match-after-inclusion-reads-dropped-fields
+documents: as above
+aggregate: [ { $project: { a: 1, z: { $divide: [ 1, "$a" ] } } }, { $match: { b: 1 } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### pipeline/optimize/match-moves-ahead-of-exclusion
+documents: as above
+aggregate: [ { $project: { tags: 0 } }, { $match: { team: "x" } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, a: 1, b: 1 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 } ]
+
+### pipeline/optimize/match-moves-ahead-of-unwind
+documents: as above
+aggregate: [ { $unwind: "$tags" }, { $match: { team: "x" } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: "p", a: 1, b: 1 }, { _id: 1, name: "ann", team: "x", score: 10, tags: "q", a: 1, b: 1 } ]
+
+### pipeline/optimize/match-on-unwound-path-stays
+documents: as above
+aggregate: [ { $unwind: "$tags" }, { $match: { tags: "q" } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: "q", a: 1, b: 1 }, { _id: 5, name: "eve", score: 7, tags: "q", a: 4, b: 1 } ]
+
+### pipeline/optimize/match-renamed-through-group
+documents: as above
+aggregate: [ { $group: { _id: "$b", r: { $sum: { $divide: [ 1, "$a" ] } } } }, { $match: { _id: 1 } } ]
+answer: [ { _id: 1, r: 1.75 } ]
+
+### pipeline/optimize/existence-of-group-id-stays
+documents: as above
+aggregate: [ { $group: { _id: "$team" } }, { $match: { _id: { $exists: true } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: null }, { _id: "x" }, { _id: "y" } ]
+
+### pipeline/optimize/match-does-not-pass-a-limit
+documents: as above
+aggregate: [ { $limit: 2 }, { $match: { b: 1 } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 } ]
+
+### pipeline/optimize/match-does-not-pass-a-skip
+documents: as above
+aggregate: [ { $skip: 1 }, { $match: { b: 1 } } ]
+answer: [ { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### pipeline/optimize/match-passes-a-sort
+documents: [ { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] }, { _id: 2, k: 2, j: 0, arr: [ 2, -2 ] }, { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 4, k: 1, j: 0, arr: [ 4, -4 ] }, { _id: 5, k: 2, j: 1, arr: [ 5, -5 ] } ]
+aggregate: [ { $sort: { k: 1 } }, { $match: { j: 1 } } ]
+answer: [ { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] }, { _id: 5, k: 2, j: 1, arr: [ 5, -5 ] } ]
+
+### pipeline/optimize/match-does-not-pass-a-top-k-sort
+documents: as above
+aggregate: [ { $sort: { k: 1 } }, { $limit: 3 }, { $match: { j: 1 } } ]
+answer: [ { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] } ]
+
+### pipeline/optimize/skip-moves-ahead-of-a-projection
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $project: { x: { $divide: [ 1, "$a" ] } } }, { $skip: 4 } ]
+answer: [ { _id: 5, x: 0.25 } ]
+
+### pipeline/optimize/limit-moves-ahead-of-a-projection
+documents: as above
+aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $limit: 1 } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1, x: 1.0 } ]
+
+### pipeline/optimize/limit-stops-at-an-unwind
+documents: as above
+aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $unwind: "$tags" }, { $limit: 1 } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: "p", a: 1, b: 1, x: 1.0 } ]
+
+### pipeline/optimize/limit-after-a-skip-after-a-projection
+documents: as above
+aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $skip: 2 }, { $limit: 2 } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### pipeline/optimize/a-thousand-matches-join
+documents: as above
+aggregate: [ { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $match: { a: { $gte: 0 } } }, { $ ... (32013 characters in all)
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### pipeline/optimize/matches-of-several-fields-and-ands-join
+documents: as above
+aggregate: [ { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a: { $gte: 0 }, $and: [ { _id: { $gte: 0 } }, {} ] } }, { $match: { a:  ... (47613 characters in all)
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### pipeline/optimize/top-k-sort
+documents: [ { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] }, { _id: 2, k: 2, j: 0, arr: [ 2, -2 ] }, { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 4, k: 1, j: 0, arr: [ 4, -4 ] }, { _id: 5, k: 2, j: 1, arr: [ 5, -5 ] }, { _id: 6, k: 0, j: 0, arr: [ 6, -6 ] }, { _id: 7, k: 1, j: 1, arr: [ 7, -7 ] }, { _id: 8, k: 2, j: 0, arr: [ 8, -8 ] }, { _id: 9, k: 0, j: 1, arr: [ 9, -9 ] }, { _id: 10, k: 1, j: 0, arr: [ 10, -10 ] }, { _id: 11, k: 2, j: 1, arr: [ 11, -11 ] } ]
+aggregate: [ { $sort: { k: 1 } }, { $limit: 5 } ]
+answer: [ { _id: 6, k: 0, j: 0, arr: [ 6, -6 ] }, { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 9, k: 0, j: 1, arr: [ 9, -9 ] }, { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] } ]
+
+### pipeline/optimize/top-k-sort-counts-skips
+documents: as above
+aggregate: [ { $sort: { k: 1 } }, { $skip: 3 }, { $limit: 4 } ]
+answer: [ { _id: 6, k: 0, j: 0, arr: [ 6, -6 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] }, { _id: 4, k: 1, j: 0, arr: [ 4, -4 ] }, { _id: 7, k: 1, j: 1, arr: [ 7, -7 ] } ]
+
+### pipeline/optimize/top-k-sort-through-a-projection
+documents: as above
+aggregate: [ { $sort: { k: 1 } }, { $project: { k: 1 } }, { $limit: 4 } ]
+answer: [ { _id: 9, k: 0 }, { _id: 3, k: 0 }, { _id: 6, k: 0 }, { _id: 0, k: 0 } ]
+
+### pipeline/optimize/full-sort
+documents: as above
+aggregate: [ { $sort: { k: 1 } } ]
+answer: [ { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] }, { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 6, k: 0, j: 0, arr: [ 6, -6 ] }, { _id: 9, k: 0, j: 1, arr: [ 9, -9 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] }, { _id: 4, k: 1, j: 0, arr: [ 4, -4 ] }, { _id: 7, k: 1, j: 1, arr: [ 7, -7 ] }, { _id: 10, k: 1, j: 0, arr: [ 10, -10 ] }, { _id: 2, k: 2, j: 0, arr: [ 2, -2 ] }, { _id: 5, k: 2, j: 1, arr: [ 5, -5 ] }, { _id: 8, k: 2, j: 0, arr: [ 8, -8 ] }, { _id: 11, k: 2, j: 1, arr: [ 11, -11 ] } ]
+
+### pipeline/optimize/second-sort-replaces-the-first
+documents: as above
+aggregate: [ { $sort: { k: 1 } }, { $sort: { j: 1 } } ]
+answer: [ { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] }, { _id: 2, k: 2, j: 0, arr: [ 2, -2 ] }, { _id: 4, k: 1, j: 0, arr: [ 4, -4 ] }, { _id: 6, k: 0, j: 0, arr: [ 6, -6 ] }, { _id: 8, k: 2, j: 0, arr: [ 8, -8 ] }, { _id: 10, k: 1, j: 0, arr: [ 10, -10 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] }, { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 5, k: 2, j: 1, arr: [ 5, -5 ] }, { _id: 7, k: 1, j: 1, arr: [ 7, -7 ] }, { _id: 9, k: 0, j: 1, arr: [ 9, -9 ] }, { _id: 11, k: 2, j: 1, arr: [ 11, -11 ] } ]
+
+### pipeline/optimize/sorts-with-the-same-keys-merge
+documents: as above
+aggregate: [ { $sort: { k: 1 } }, { $limit: 6 }, { $sort: { k: 1 } }, { $limit: 4 } ]
+answer: [ { _id: 9, k: 0, j: 1, arr: [ 9, -9 ] }, { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 6, k: 0, j: 0, arr: [ 6, -6 ] }, { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] } ]
+
+### pipeline/optimize/sort-with-a-limit-stays-before-another
+documents: as above
+aggregate: [ { $sort: { k: 1 } }, { $limit: 6 }, { $sort: { j: 1 } } ]
+answer: [ { _id: 6, k: 0, j: 0, arr: [ 6, -6 ] }, { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] }, { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 9, k: 0, j: 1, arr: [ 9, -9 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] }, { _id: 7, k: 1, j: 1, arr: [ 7, -7 ] } ]
+
+### pipeline/optimize/sort-moves-ahead-of-unwind
+documents: [ { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] }, { _id: 2, k: 2, j: 0, arr: [ 2, -2 ] }, { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 4, k: 1, j: 0, arr: [ 4, -4 ] }, { _id: 5, k: 2, j: 1, arr: [ 5, -5 ] } ]
+aggregate: [ { $unwind: "$arr" }, { $sort: { k: 1 } } ]
+answer: [ { _id: 0, k: 0, j: 0, arr: 0 }, { _id: 0, k: 0, j: 0, arr: 0 }, { _id: 3, k: 0, j: 1, arr: 3 }, { _id: 3, k: 0, j: 1, arr: -3 }, { _id: 1, k: 1, j: 1, arr: 1 }, { _id: 1, k: 1, j: 1, arr: -1 }, { _id: 4, k: 1, j: 0, arr: 4 }, { _id: 4, k: 1, j: 0, arr: -4 }, { _id: 2, k: 2, j: 0, arr: 2 }, { _id: 2, k: 2, j: 0, arr: -2 }, { _id: 5, k: 2, j: 1, arr: 5 }, { _id: 5, k: 2, j: 1, arr: -5 } ]
+
+### pipeline/optimize/sort-on-unwound-path-stays
+documents: as above
+aggregate: [ { $unwind: "$arr" }, { $sort: { arr: 1 } } ]
+answer: [ { _id: 5, k: 2, j: 1, arr: -5 }, { _id: 4, k: 1, j: 0, arr: -4 }, { _id: 3, k: 0, j: 1, arr: -3 }, { _id: 2, k: 2, j: 0, arr: -2 }, { _id: 1, k: 1, j: 1, arr: -1 }, { _id: 0, k: 0, j: 0, arr: 0 }, { _id: 0, k: 0, j: 0, arr: 0 }, { _id: 1, k: 1, j: 1, arr: 1 }, { _id: 2, k: 2, j: 0, arr: 2 }, { _id: 3, k: 0, j: 1, arr: 3 }, { _id: 4, k: 1, j: 0, arr: 4 }, { _id: 5, k: 2, j: 1, arr: 5 } ]
+
+### pipeline/optimize/top-k-sort-and-unwind
+documents: as above
+aggregate: [ { $unwind: "$arr" }, { $sort: { k: 1 } }, { $limit: 3 } ]
+answer: [ { _id: 0, k: 0, j: 0, arr: 0 }, { _id: 0, k: 0, j: 0, arr: 0 }, { _id: 3, k: 0, j: 1, arr: 3 } ]
+
+### pipeline/optimize/limit-copied-ahead-of-a-preserving-unwind
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $unwind: { path: "$tags", preserveNullAndEmptyArrays: true } }, { $limit: 1 } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: "p", a: 1, b: 1, x: 1.0 } ]
+
+### pipeline/optimize/constant-error-fails-before-running
+documents: []
+aggregate: [ { $project: { x: { $divide: [ 1, 0 ] } } } ]
+answer: error 2: Failed to optimize pipeline :: caused by :: can't $divide by zero
+
+### pipeline/optimize/constant-error-in-a-later-stage-first
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $project: { x: { $divide: [ 1, "$a" ] } } }, { $set: { y: { $divide: [ 1, 0 ] } } } ]
+answer: error 2: Failed to optimize pipeline :: caused by :: can't $divide by zero
+
+### pipeline/run/first-failing-document-wins
+documents: as above
+aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $set: { y: { $add: [ "$name", 1 ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### pipeline/run/sort-reads-everything-first
+documents: as above
+aggregate: [ { $set: { x: { $divide: [ 1, "$a" ] } } }, { $sort: { score: 1 } }, { $set: { y: { $add: [ "$name", 1 ] } } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### pipeline/run/sort-key-fails-before-a-later-document-fails
+documents: [ { _id: 1, x: [ 1, 2 ], y: [ 3, 4 ] }, { _id: 2, a: 0 } ]
+aggregate: [ { $set: { q: { $divide: [ 1, "$a" ] } } }, { $sort: { x: 1, y: 1 } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: cannot sort with keys that are parallel arrays
+
+### pipeline/run/document-fails-before-a-later-sort-key-fails
+documents: [ { _id: 1, a: 0 }, { _id: 2, x: [ 1, 2 ], y: [ 3, 4 ] } ]
+aggregate: [ { $set: { q: { $divide: [ 1, "$a" ] } } }, { $sort: { x: 1, y: 1 } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### pipeline/query/id-equality-sorts-nothing
+documents: [ { _id: 1, x: [ 1 ], y: [ 2 ] } ]
+aggregate: [ { $match: { _id: 1 } }, { $sort: { x: 1, y: 1 } } ]
+answer: [ { _id: 1, x: [ 1 ], y: [ 2 ] } ]
+
+### pipeline/query/id-range-sorts
+documents: as above
+aggregate: [ { $match: { _id: { $gte: 1 } } }, { $sort: { x: 1, y: 1 } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: cannot sort with keys that are parallel arrays
+
+### pipeline/query/fetches-what-replace-root-reads
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $replaceRoot: { newRoot: "$a" } } ]
+answer: error 40228: PlanExecutor error during aggregation :: caused by :: 'newRoot' expression  must evaluate to an object, but resulting value was: 1. Type of resulting value: 'int'. Input document: {a: 1}
+
+### pipeline/query/fetches-what-the-stages-before-read
+documents: as above
+aggregate: [ { $set: { x: "$score" } }, { $replaceRoot: { newRoot: "$a" } } ]
+answer: error 40228: PlanExecutor error during aggregation :: caused by :: 'newRoot' expression  must evaluate to an object, but resulting value was: 1. Type of resulting value: 'int'. Input document: {score: 10, a: 1, x: 10}
+
+### pipeline/query/fetches-nothing-for-a-constant
+documents: as above
+aggregate: [ { $replaceRoot: { newRoot: { $literal: 5 } } } ]
+answer: error 40228: PlanExecutor error during aggregation :: caused by :: 'newRoot' expression  must evaluate to an object, but resulting value was: 5. Type of resulting value: 'int'. Input document: {}
+
+### pipeline/query/fetches-id-when-read
+documents: as above
+aggregate: [ { $replaceRoot: { newRoot: "$_id" } } ]
+answer: error 40228: PlanExecutor error during aggregation :: caused by :: 'newRoot' expression  must evaluate to an object, but resulting value was: 1. Type of resulting value: 'int'. Input document: {_id: 1}
+
+### pipeline/query/fetches-parents-of-paths
+documents: [ { _id: 1, a: { b: 1, c: 2 }, d: 3 } ]
+aggregate: [ { $replaceRoot: { newRoot: { $add: [ "$a.b", "$a" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not object
+
+### pipeline/query/fetches-whole-documents-for-root
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $replaceRoot: { newRoot: { $cond: [ { $eq: [ "$$ROOT", 1 ] }, {}, 1 ] } } } ]
+answer: error 40228: PlanExecutor error during aggregation :: caused by :: 'newRoot' expression  must evaluate to an object, but resulting value was: 1. Type of resulting value: 'int'. Input document: {_id: 1, name: "ann", team: "x", score: 10, tags: ["p", "q"], a: 1, b: 1}
+
+### pipeline/query/match-paths-count
+documents: as above
+aggregate: [ { $sort: { a: 1 } }, { $limit: 2 }, { $match: { b: 1 } }, { $replaceRoot: { newRoot: "$name" } } ]
+answer: []
+
+### pipeline/query/fetch-keeps-the-id-of-an-inclusion
+documents: [ { _id: 1, a: 1, b: 2, c: { d: 1, e: 2 }, tags: [ "x", "y" ], name: "n1", o: [ 1, { s: "a", q: 2 }, [ { s: "b" } ], { q: 3 } ], z: "unread" }, { _id: 2, a: 2, b: 3, c: [ { d: 2 }, { d: 3 } ], tags: [], name: "n2", o: { s: "c" }, z: [ 1 ] }, { _id: 3, a: 1, b: 4, tags: "solo", name: "n3", z: { q: 1 } } ]
+aggregate: [ { $unwind: "$tags" }, { $project: { tags: 1 } } ]
+answer: [ { _id: 1, tags: "x" }, { _id: 1, tags: "y" }, { _id: 3, tags: "solo" } ]
+
+### pipeline/query/fetch-without-the-id-of-an-inclusion
+documents: as above
+aggregate: [ { $unwind: "$tags" }, { $project: { tags: 1, _id: 0 } } ]
+answer: [ { tags: "x" }, { tags: "y" }, { tags: "solo" } ]
+
+### pipeline/query/fetch-keeps-what-a-computed-field-reads
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", preserveNullAndEmptyArrays: true } }, { $project: { _id: 0, t: { $concat: [ "$tags", "-", "$name" ] } } } ]
+answer: [ { t: "x-n1" }, { t: "y-n1" }, { t: null }, { t: "solo-n3" } ]
+
+### pipeline/query/fetch-keeps-what-is-read-after-a-set
+documents: as above
+aggregate: [ { $set: { x: "$a" } }, { $group: { _id: "$x", s: { $sum: "$b" }, f: { $push: "$c.d" } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: 1, s: 6, f: [ 1 ] }, { _id: 2, s: 3, f: [ [ 2, 3 ] ] } ]
+
+### pipeline/query/fetch-of-paths-through-arrays
+documents: as above
+aggregate: [ { $set: { n: 1 } }, { $group: { _id: null, s: { $push: "$o.s" }, q: { $push: "$o.q" } } } ]
+answer: [ { _id: null, s: [ [ "a" ], "c" ], q: [ [ 2, 3 ] ] } ]
+
+### pipeline/query/fetch-after-an-exclusion
+documents: as above
+aggregate: [ { $unset: "a" }, { $group: { _id: "$a", b: { $push: "$b" } } } ]
+answer: [ { _id: null, b: [ 2, 3, 4 ] } ]
+
+### pipeline/query/fetch-nothing-before-a-count
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", preserveNullAndEmptyArrays: true } }, { $count: "n" } ]
+answer: [ { n: 4 } ]
+
+### pipeline/query/fetch-whole-documents-for-root-after-a-set
+documents: as above
+aggregate: [ { $set: { x: 1 } }, { $group: { _id: null, docs: { $push: "$$ROOT" } } } ]
+answer: [ { _id: null, docs: [ { _id: 1, a: 1, b: 2, c: { d: 1, e: 2 }, tags: [ "x", "y" ], name: "n1", o: [ 1, { s: "a", q: 2 }, [ { s: "b" } ], { q: 3 } ], z: "unread", x: 1 }, { _id: 2, a: 2, b: 3, c: [ { d: 2 }, { d: 3 } ], tags: [], name: "n2", o: { s: "c" }, z: [ 1 ], x: 1 }, { _id: 3, a: 1, b: 4, tags: "solo", name: "n3", z: { q: 1 }, x: 1 } ] } ]
+
+### pipeline/query/fetch-with-an-unwind-index
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", includeArrayIndex: "i" } }, { $group: { _id: "$i", tags: { $push: "$tags" } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: null, tags: [ "solo" ] }, { _id: Long(0), tags: [ "x" ] }, { _id: Long(1), tags: [ "y" ] } ]
+
+### pipeline/optimize/top-k-of-twenty
+documents: [ { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] }, { _id: 2, k: 2, j: 0, arr: [ 2, -2 ] }, { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 4, k: 1, j: 0, arr: [ 4, -4 ] }, { _id: 5, k: 2, j: 1, arr: [ 5, -5 ] }, { _id: 6, k: 0, j: 0, arr: [ 6, -6 ] }, { _id: 7, k: 1, j: 1, arr: [ 7, -7 ] }, { _id: 8, k: 2, j: 0, arr: [ 8, -8 ] }, { _id: 9, k: 0, j: 1, arr: [ 9, -9 ] }, { _id: 10, k: 1, j: 0, arr: [ 10, -10 ] }, { _id: 11, k: 2, j: 1, arr: [ 11, -11 ] }, { _id: 12, k: 0, j: 0, arr: [ 12, -12 ] }, { _id: 13, k: 1, j: 1, arr: [ 13, -13 ] }, { _id: 14, k: 2, j: 0, arr: [ 14, -14 ] }, { _id: 15, k: 0, j: 1, arr: [ 15, -15 ] }, { _id: 16, k: 1, j: 0, arr: [ 16, -16 ] }, { _id: 17, k: 2, j: 1, arr: [ 17, -17 ] }, { _id: 18, k: 0, j: 0, arr: [ 18, -18 ] }, { _id: 19, k: 1, j: 1, arr: [ 19, -19 ] } ]
+aggregate: [ { $sort: { k: -1 } }, { $limit: 7 } ]
+answer: [ { _id: 11, k: 2, j: 1, arr: [ 11, -11 ] }, { _id: 5, k: 2, j: 1, arr: [ 5, -5 ] }, { _id: 14, k: 2, j: 0, arr: [ 14, -14 ] }, { _id: 17, k: 2, j: 1, arr: [ 17, -17 ] }, { _id: 2, k: 2, j: 0, arr: [ 2, -2 ] }, { _id: 8, k: 2, j: 0, arr: [ 8, -8 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] } ]
+
+### pipeline/optimize/skip-past-top-k
+documents: as above
+aggregate: [ { $sort: { k: -1 } }, { $limit: 7 }, { $skip: 9 } ]
+answer: []
+
+### pipeline/optimize/skip-inside-top-k
+documents: as above
+aggregate: [ { $sort: { k: -1 } }, { $limit: 7 }, { $skip: 4 } ]
+answer: [ { _id: 2, k: 2, j: 0, arr: [ 2, -2 ] }, { _id: 8, k: 2, j: 0, arr: [ 8, -8 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] } ]
+
+### pipeline/optimize/match-then-top-k
+documents: as above
+aggregate: [ { $match: { j: 0 } }, { $sort: { k: 1 } }, { $limit: 3 } ]
+answer: [ { _id: 12, k: 0, j: 0, arr: [ 12, -12 ] }, { _id: 6, k: 0, j: 0, arr: [ 6, -6 ] }, { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] } ]
+
+## stage
+
+### stage/project/not-an-object
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $project: 1 } ]
+answer: error 15969: $project specification must be an object
+
+### stage/project/empty
+documents: as above
+aggregate: [ { $project: {} } ]
+answer: error 51272: Invalid $project :: caused by :: projection specification must have at least one field
+
+### stage/project/inclusion
+documents: as above
+aggregate: [ { $project: { name: 1, tags: 1 } } ]
+answer: [ { _id: 1, name: "ann", tags: [ "p", "q" ] }, { _id: 2, name: "bob", tags: [] }, { _id: 3, name: "cid" }, { _id: 4, name: "dan", tags: "solo" }, { _id: 5, name: "eve", tags: [ "q" ] } ]
+
+### stage/project/exclusion
+documents: as above
+aggregate: [ { $project: { name: 0, _id: 0 } } ]
+answer: [ { team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { team: "y", score: 5, tags: [], a: 0, b: 2 }, { team: "x", score: 7.5, a: 2, b: 1 }, { team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### stage/project/computed
+documents: as above
+aggregate: [ { $project: { _id: 0, n: { $toUpper: "$name" }, s: "$score" } } ]
+answer: [ { n: "ANN", s: 10 }, { n: "BOB", s: 5 }, { n: "CID", s: 7.5 }, { n: "DAN", s: Long(3) }, { n: "EVE", s: 7 } ]
+
+### stage/project/mixed-is-refused
+documents: as above
+aggregate: [ { $project: { a: 1, b: 0 } } ]
+answer: error 31254: Invalid $project :: caused by :: Cannot do exclusion on field b in inclusion projection
+
+### stage/project/positional-is-refused
+documents: as above
+aggregate: [ { $project: { "tags.$": 1 } } ]
+answer: error 31324: Invalid $project :: caused by :: Cannot use positional projection in aggregation projection
+
+### stage/unset/one-field
+documents: as above
+aggregate: [ { $unset: "tags" } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, a: 4, b: 1 } ]
+
+### stage/unset/fields
+documents: as above
+aggregate: [ { $unset: [ "tags", "score", "_id" ] } ]
+answer: [ { name: "ann", team: "x", a: 1, b: 1 }, { name: "bob", team: "y", a: 0, b: 2 }, { name: "cid", team: "x", a: 2, b: 1 }, { name: "dan", team: null, a: 0, b: 3 }, { name: "eve", a: 4, b: 1 } ]
+
+### stage/unset/not-a-string
+documents: as above
+aggregate: [ { $unset: 1 } ]
+answer: error 31002: $unset specification must be a string or an array
+
+### stage/unset/empty-array
+documents: as above
+aggregate: [ { $unset: [] } ]
+answer: error 31119: $unset specification must be a string or an array with at least one field
+
+### stage/unset/array-of-other-values
+documents: as above
+aggregate: [ { $unset: [ "a", 1 ] } ]
+answer: error 31120: $unset specification must be a string or an array containing only string values
+
+### stage/unset/dollar-path
+documents: as above
+aggregate: [ { $unset: "$a" } ]
+answer: error 16410: Invalid $unset :: caused by :: FieldPath field names may not start with '$'. Consider using $getField or $setField.
+
+### stage/set/not-an-object
+documents: as above
+aggregate: [ { $set: 1 } ]
+answer: error 40272: $set specification stage must be an object, got int
+
+### stage/add-fields/not-an-object
+documents: as above
+aggregate: [ { $addFields: [] } ]
+answer: error 40272: $addFields specification stage must be an object, got array
+
+### stage/set/empty
+documents: as above
+aggregate: [ { $set: {} } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### stage/set/adds-at-the-end
+documents: as above
+aggregate: [ { $set: { z: 1, a: "$score" } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 10, b: 1, z: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 5, b: 2, z: 1 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 7.5, b: 1, z: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: Long(3), b: 3, z: 1 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 7, b: 1, z: 1 } ]
+
+### stage/set/nested
+documents: as above
+aggregate: [ { $set: { "o.p": 1, "name.q": 2 } } ]
+answer: [ { _id: 1, name: { q: 2 }, team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1, o: { p: 1 } }, { _id: 2, name: { q: 2 }, team: "y", score: 5, tags: [], a: 0, b: 2, o: { p: 1 } }, { _id: 3, name: { q: 2 }, team: "x", score: 7.5, a: 2, b: 1, o: { p: 1 } }, { _id: 4, name: { q: 2 }, team: null, score: Long(3), tags: "solo", a: 0, b: 3, o: { p: 1 } }, { _id: 5, name: { q: 2 }, score: 7, tags: [ "q" ], a: 4, b: 1, o: { p: 1 } } ]
+
+### stage/add-fields/remove
+documents: as above
+aggregate: [ { $addFields: { name: "$$REMOVE" } } ]
+answer: [ { _id: 1, team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### stage/add-fields/dollar-name
+documents: as above
+aggregate: [ { $addFields: { $x: 1 } } ]
+answer: error 16410: Invalid $addFields :: caused by :: FieldPath field names may not start with '$'. Consider using $getField or $setField.
+
+### stage/set/after-unset-of-stored
+documents: as above
+aggregate: [ { $unset: "name" }, { $set: { name: 1 } } ]
+answer: [ { _id: 1, team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1, name: 1 }, { _id: 2, team: "y", score: 5, tags: [], a: 0, b: 2, name: 1 }, { _id: 3, team: "x", score: 7.5, a: 2, b: 1, name: 1 }, { _id: 4, team: null, score: Long(3), tags: "solo", a: 0, b: 3, name: 1 }, { _id: 5, score: 7, tags: [ "q" ], a: 4, b: 1, name: 1 } ]
+
+### stage/set/after-unset-of-changed
+documents: as above
+aggregate: [ { $set: { x: 1 } }, { $unset: "name" }, { $set: { name: 1 } } ]
+answer: [ { _id: 1, name: 1, team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1, x: 1 }, { _id: 2, name: 1, team: "y", score: 5, tags: [], a: 0, b: 2, x: 1 }, { _id: 3, name: 1, team: "x", score: 7.5, a: 2, b: 1, x: 1 }, { _id: 4, name: 1, team: null, score: Long(3), tags: "solo", a: 0, b: 3, x: 1 }, { _id: 5, name: 1, score: 7, tags: [ "q" ], a: 4, b: 1, x: 1 } ]
+
+### stage/set/after-remove
+documents: as above
+aggregate: [ { $set: { name: "$$REMOVE" } }, { $set: { name: 2 } } ]
+answer: [ { _id: 1, name: 2, team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: 2, team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: 2, team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: 2, team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: 2, score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### stage/replace-root/not-an-object
+documents: as above
+aggregate: [ { $replaceRoot: 1 } ]
+answer: error 40229: expected an object as specification for $replaceRoot stage, got int
+
+### stage/replace-root/missing-new-root
+documents: as above
+aggregate: [ { $replaceRoot: {} } ]
+answer: error 40414: BSON field '$replaceRoot.newRoot' is missing but a required field
+
+### stage/replace-root/unknown-field
+documents: as above
+aggregate: [ { $replaceRoot: { newRoot: "$a", x: 1 } } ]
+answer: error 40415: BSON field '$replaceRoot.x' is an unknown field.
+
+### stage/replace-root/unknown-field-first
+documents: as above
+aggregate: [ { $replaceRoot: { x: 1, newRoot: "$a" } } ]
+answer: error 40415: BSON field '$replaceRoot.x' is an unknown field.
+
+### stage/replace-root/bad-expression
+documents: as above
+aggregate: [ { $replaceRoot: { newRoot: { $nope: 1 } } } ]
+answer: error 168: Unrecognized expression '$nope'
+
+### stage/replace-root/sub-document
+documents: [ { _id: 1, o: { x: 1, y: [ 1 ] } }, { _id: 2, o: {} } ]
+aggregate: [ { $replaceRoot: { newRoot: "$o" } } ]
+answer: [ { x: 1, y: [ 1 ] }, {} ]
+
+### stage/replace-root/missing-value
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $replaceRoot: { newRoot: "$nope" } } ]
+answer: error 40228: PlanExecutor error during aggregation :: caused by :: 'newRoot' expression  must evaluate to an object, but resulting value was: MISSING. Type of resulting value: 'missing'. Input document: {}
+
+### stage/replace-root/array-value
+documents: as above
+aggregate: [ { $match: { _id: 1 } }, { $replaceRoot: { newRoot: "$tags" } } ]
+answer: error 40228: PlanExecutor error during aggregation :: caused by :: 'newRoot' expression  must evaluate to an object, but resulting value was: ["p", "q"]. Type of resulting value: 'array'. Input document: {tags: ["p", "q"]}
+
+### stage/replace-root/object-expression
+documents: as above
+aggregate: [ { $replaceRoot: { newRoot: { n: "$name", t: "$team", m: "$missing" } } } ]
+answer: [ { n: "ann", t: "x" }, { n: "bob", t: "y" }, { n: "cid", t: "x" }, { n: "dan", t: null }, { n: "eve" } ]
+
+### stage/replace-root/root
+documents: as above
+aggregate: [ { $replaceRoot: { newRoot: "$$ROOT" } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+
+### stage/replace-with/value
+documents: as above
+aggregate: [ { $replaceWith: { n: "$name" } } ]
+answer: [ { n: "ann" }, { n: "bob" }, { n: "cid" }, { n: "dan" }, { n: "eve" } ]
+
+### stage/replace-with/not-an-object
+documents: as above
+aggregate: [ { $replaceWith: "$name" } ]
+answer: error 40228: PlanExecutor error during aggregation :: caused by :: 'replacement document'  must evaluate to an object, but resulting value was: "ann". Type of resulting value: 'string'. Input document: {name: "ann"}
+
+### stage/replace-with/after-a-change
+documents: as above
+aggregate: [ { $set: { x: { y: 1 } } }, { $unset: "name" }, { $replaceWith: "$score" } ]
+answer: error 40228: PlanExecutor error during aggregation :: caused by :: 'replacement document'  must evaluate to an object, but resulting value was: 10. Type of resulting value: 'int'. Input document: {score: 10, x: {y: 1}}
+
+### stage/unwind/not-a-string-or-object
+documents: as above
+aggregate: [ { $unwind: 1 } ]
+answer: error 15981: expected either a string or an object as specification for $unwind stage, got int
+
+### stage/unwind/without-dollar
+documents: as above
+aggregate: [ { $unwind: "tags" } ]
+answer: error 28818: path option to $unwind stage should be prefixed with a '$': tags
+
+### stage/unwind/empty-path
+documents: as above
+aggregate: [ { $unwind: "" } ]
+answer: error 28812: no path specified to $unwind stage
+
+### stage/unwind/no-path
+documents: as above
+aggregate: [ { $unwind: {} } ]
+answer: error 28812: no path specified to $unwind stage
+
+### stage/unwind/path-not-a-string
+documents: as above
+aggregate: [ { $unwind: { path: 1 } } ]
+answer: error 28808: expected a string as the path for $unwind stage, got int
+
+### stage/unwind/unknown-option
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", x: 1 } } ]
+answer: error 28811: unrecognized option to $unwind stage: x
+
+### stage/unwind/preserve-not-a-boolean
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", preserveNullAndEmptyArrays: 1 } } ]
+answer: error 28809: expected a boolean for the preserveNullAndEmptyArrays option to $unwind stage, got int
+
+### stage/unwind/index-not-a-string
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", includeArrayIndex: 1 } } ]
+answer: error 28810: expected a non-empty string for the includeArrayIndex  option to $unwind stage, got int
+
+### stage/unwind/index-empty
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", includeArrayIndex: "" } } ]
+answer: error 28810: expected a non-empty string for the includeArrayIndex  option to $unwind stage, got string
+
+### stage/unwind/index-with-dollar
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", includeArrayIndex: "$i" } } ]
+answer: error 28822: includeArrayIndex option to $unwind stage should not be prefixed with a '$': $i
+
+### stage/unwind/bad-path
+documents: as above
+aggregate: [ { $unwind: "$a..b" } ]
+answer: error 15998: FieldPath field names may not be empty strings.
+
+### stage/unwind/dollar-part
+documents: as above
+aggregate: [ { $unwind: "$a.$b" } ]
+answer: error 16410: FieldPath field names may not start with '$'. Consider using $getField or $setField.
+
+### stage/unwind/string
+documents: as above
+aggregate: [ { $unwind: "$tags" } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: "p", a: 1, b: 1 }, { _id: 1, name: "ann", team: "x", score: 10, tags: "q", a: 1, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: "q", a: 4, b: 1 } ]
+
+### stage/unwind/document
+documents: as above
+aggregate: [ { $unwind: { path: "$tags" } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: "p", a: 1, b: 1 }, { _id: 1, name: "ann", team: "x", score: 10, tags: "q", a: 1, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: "q", a: 4, b: 1 } ]
+
+### stage/unwind/preserving
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", preserveNullAndEmptyArrays: true } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: "p", a: 1, b: 1 }, { _id: 1, name: "ann", team: "x", score: 10, tags: "q", a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: "q", a: 4, b: 1 } ]
+
+### stage/unwind/with-index
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", includeArrayIndex: "i" } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: "p", a: 1, b: 1, i: Long(0) }, { _id: 1, name: "ann", team: "x", score: 10, tags: "q", a: 1, b: 1, i: Long(1) }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3, i: null }, { _id: 5, name: "eve", score: 7, tags: "q", a: 4, b: 1, i: Long(0) } ]
+
+### stage/unwind/preserving-with-index
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", includeArrayIndex: "i", preserveNullAndEmptyArrays: true } } ]
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, tags: "p", a: 1, b: 1, i: Long(0) }, { _id: 1, name: "ann", team: "x", score: 10, tags: "q", a: 1, b: 1, i: Long(1) }, { _id: 2, name: "bob", team: "y", score: 5, a: 0, b: 2, i: null }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1, i: null }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3, i: null }, { _id: 5, name: "eve", score: 7, tags: "q", a: 4, b: 1, i: Long(0) } ]
+
+### stage/unwind/index-replaces-a-field-in-place
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", includeArrayIndex: "name", preserveNullAndEmptyArrays: true } } ]
+answer: [ { _id: 1, name: Long(0), team: "x", score: 10, tags: "p", a: 1, b: 1 }, { _id: 1, name: Long(1), team: "x", score: 10, tags: "q", a: 1, b: 1 }, { _id: 2, name: null, team: "y", score: 5, a: 0, b: 2 }, { _id: 3, name: null, team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: null, team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: Long(0), score: 7, tags: "q", a: 4, b: 1 } ]
+
+### stage/unwind/nested-index
+documents: as above
+aggregate: [ { $unwind: { path: "$tags", includeArrayIndex: "name.i", preserveNullAndEmptyArrays: true } } ]
+answer: [ { _id: 1, name: { i: Long(0) }, team: "x", score: 10, tags: "p", a: 1, b: 1 }, { _id: 1, name: { i: Long(1) }, team: "x", score: 10, tags: "q", a: 1, b: 1 }, { _id: 2, name: { i: null }, team: "y", score: 5, a: 0, b: 2 }, { _id: 3, name: { i: null }, team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: { i: null }, team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: { i: Long(0) }, score: 7, tags: "q", a: 4, b: 1 } ]
+
+### stage/unwind/nested-path
+documents: [ { _id: 1, a: { b: [ 1, { c: 2 }, [ 3, 4 ] ], d: 1 } }, { _id: 2, a: [ { b: [ 5 ] } ] }, { _id: 3, a: { b: null } }, { _id: 4, a: { b: 7 } }, { _id: 5, a: 1 } ]
+aggregate: [ { $unwind: { path: "$a.b", preserveNullAndEmptyArrays: true, includeArrayIndex: "a.i" } } ]
+answer: [ { _id: 1, a: { b: 1, d: 1, i: Long(0) } }, { _id: 1, a: { b: { c: 2 }, d: 1, i: Long(1) } }, { _id: 1, a: { b: [ 3, 4 ], d: 1, i: Long(2) } }, { _id: 2, a: { i: null } }, { _id: 3, a: { b: null, i: null } }, { _id: 4, a: { b: 7, i: null } }, { _id: 5, a: { i: null } } ]
+
+### stage/unwind/twice
+documents: [ { _id: 1, a: [ [ 1, 2 ], [ 3 ] ] } ]
+aggregate: [ { $unwind: "$a" }, { $unwind: { path: "$a", includeArrayIndex: "i" } } ]
+answer: [ { _id: 1, a: 1, i: Long(0) }, { _id: 1, a: 2, i: Long(1) }, { _id: 1, a: 3, i: Long(0) } ]
+
+### stage/unwind/undefined-is-null
+documents: [ { _id: 1, a: undefined }, { _id: 2, a: null } ]
+aggregate: [ { $unwind: { path: "$a", preserveNullAndEmptyArrays: true, includeArrayIndex: "i" } } ]
+answer: [ { _id: 1, a: undefined, i: null }, { _id: 2, a: null, i: null } ]
+
+### stage/unwind/empty-array-then-set
+documents: [ { _id: 1, a: [], b: 1 } ]
+aggregate: [ { $unwind: { path: "$a", preserveNullAndEmptyArrays: true } }, { $set: { a: 1 } } ]
+answer: [ { _id: 1, a: 1, b: 1 } ]
+
+### stage/count/counts
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $count: "n" } ]
+answer: [ { n: 5 } ]
+
+### stage/count/after-match
+documents: as above
+aggregate: [ { $match: { team: "x" } }, { $count: "n" } ]
+answer: [ { n: 2 } ]
+
+### stage/count/nothing
+documents: []
+aggregate: [ { $count: "n" } ]
+answer: []
+
+### stage/count/not-a-string
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $count: 1 } ]
+answer: error 40156: the count field must be a non-empty string
+
+### stage/count/empty
+documents: as above
+aggregate: [ { $count: "" } ]
+answer: error 40157: the count field must be a non-empty string
+
+### stage/count/dollar
+documents: as above
+aggregate: [ { $count: "$n" } ]
+answer: error 40158: the count field cannot be a $-prefixed path
+
+### stage/count/dot
+documents: as above
+aggregate: [ { $count: "a.b" } ]
+answer: error 40160: the count field cannot contain '.'
+
+### stage/count/id
+documents: as above
+aggregate: [ { $count: "_id" } ]
+answer: error 15948: a group's _id may only be specified once
+
+### stage/count/nul
+documents: as above
+aggregate: [ { $count: "a\u0000b" } ]
+answer: error 40159: the count field cannot contain a null byte
+
+## group
+
+### group/parse/not-an-object
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $group: 1 } ]
+answer: error 15947: a group's fields must be specified in an object
+
+### group/parse/without-id
+documents: as above
+aggregate: [ { $group: { n: { $sum: 1 } } } ]
+answer: error 15955: a group specification must include an _id
+
+### group/parse/inclusion-style-id
+documents: as above
+aggregate: [ { $group: { _id: { a: 1 } } } ]
+answer: error 17390: $group does not support inclusion-style expressions
+
+### group/parse/dotted-field
+documents: as above
+aggregate: [ { $group: { _id: 1, "a.b": { $sum: 1 } } } ]
+answer: error 40235: The field name 'a.b' cannot contain '.'
+
+### group/parse/dollar-field
+documents: as above
+aggregate: [ { $group: { _id: 1, $a: { $sum: 1 } } } ]
+answer: error 40236: The field name '$a' cannot be an operator name
+
+### group/parse/accumulator-not-an-object
+documents: as above
+aggregate: [ { $group: { _id: 1, n: 1 } } ]
+answer: error 40234: The field 'n' must be an accumulator object
+
+### group/parse/two-accumulators
+documents: as above
+aggregate: [ { $group: { _id: 1, n: { $sum: 1, $avg: 1 } } } ]
+answer: error 40238: The field 'n' must specify one accumulator
+
+### group/parse/unknown-accumulator
+documents: as above
+aggregate: [ { $group: { _id: 1, n: { $nope: 1 } } } ]
+answer: error 15952: unknown group operator '$nope'
+
+### group/parse/expression-as-accumulator
+documents: as above
+aggregate: [ { $group: { _id: 1, n: { $add: [ 1, 2 ] } } } ]
+answer: error 40237: The $add accumulator is a unary operator
+
+### group/parse/empty-accumulator
+documents: as above
+aggregate: [ { $group: { _id: 1, n: {} } } ]
+answer: error 40234: The field 'n' must be an accumulator object
+
+### group/parse/bad-id-field-name
+documents: as above
+aggregate: [ { $group: { _id: { "a.b": "$a" } } } ]
+answer: error 16412: FieldPath field names may not contain '.'. Consider using $getField or $setField.
+
+### group/parse/bad-id-expression
+documents: as above
+aggregate: [ { $group: { _id: { $nope: 1 } } } ]
+answer: error 168: Unrecognized expression '$nope'
+
+### group/parse/unimplemented-accumulator
+documents: as above
+aggregate: [ { $group: { _id: 1, n: { $topN: { n: 1, sortBy: { a: 1 }, output: "$a" } } } } ]
+answer: [ { _id: 1, n: [ 0 ] } ]
+the engine refuses this on purpose
+
+### group/id/null
+documents: as above
+aggregate: [ { $group: { _id: null, n: { $sum: 1 } } } ]
+answer: [ { _id: null, n: 5 } ]
+
+### group/id/constant
+documents: as above
+aggregate: [ { $group: { _id: "x", n: { $sum: 1 } } } ]
+answer: [ { _id: "x", n: 5 } ]
+
+### group/id/empty-object
+documents: as above
+aggregate: [ { $group: { _id: {}, n: { $sum: 1 } } } ]
+answer: [ { _id: {}, n: 5 } ]
+
+### group/id/field
+documents: as above
+aggregate: [ { $group: { _id: "$team", n: { $sum: 1 } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: null, n: 2 }, { _id: "x", n: 2 }, { _id: "y", n: 1 } ]
+
+### group/id/numbers-of-every-type-are-one-group
+documents: [ { _id: 1, k: 1, v: 1 }, { _id: 2, k: 1.0, v: 2 }, { _id: 3, k: Long(1), v: 3.5 }, { _id: 4, k: Decimal128('1.00'), v: Long(4) }, { _id: 5, k: null, v: 5 }, { _id: 6, v: 6 }, { _id: 7, k: "1", v: "x" }, { _id: 8, k: { a: 1, b: 2 }, v: [ 1 ] }, { _id: 9, k: { b: 2, a: 1 }, v: null }, { _id: 10, k: [ 1, 2 ], v: 10 }, { _id: 11, k: [ 1, 2.0 ], v: 11 }, { _id: 12, k: -0.0, v: 12 }, { _id: 13, k: 0, v: 13 }, { _id: 14, k: NaN, v: 14 }, { _id: 15, k: Decimal128('NaN'), v: 15 } ]
+aggregate: [ { $group: { _id: "$k", ids: { $push: "$_id" } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: null, ids: [ 5, 6 ] }, { _id: NaN, ids: [ 14, 15 ] }, { _id: -0.0, ids: [ 12, 13 ] }, { _id: 1, ids: [ 1, 2, 3, 4 ] }, { _id: "1", ids: [ 7 ] }, { _id: { a: 1, b: 2 }, ids: [ 8 ] }, { _id: { b: 2, a: 1 }, ids: [ 9 ] }, { _id: [ 1, 2 ], ids: [ 10, 11 ] } ]
+
+### group/id/fields
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $group: { _id: { t: "$team", b: "$b" }, n: { $sum: 1 } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: { t: null, b: 3 }, n: 1 }, { _id: { b: 1 }, n: 1 }, { _id: { t: "x", b: 1 }, n: 2 }, { _id: { t: "y", b: 2 }, n: 1 } ]
+
+### group/id/one-field-with-missing-values
+documents: as above
+aggregate: [ { $group: { _id: { t: "$team" }, n: { $sum: 1 } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: { t: null }, n: 2 }, { _id: { t: "x" }, n: 2 }, { _id: { t: "y" }, n: 1 } ]
+
+### group/id/expression
+documents: as above
+aggregate: [ { $group: { _id: { $mod: [ "$a", 2 ] }, n: { $sum: 1 } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: 0, n: 4 }, { _id: 1, n: 1 } ]
+
+### group/id/expression-error
+documents: as above
+aggregate: [ { $group: { _id: { $divide: [ 1, "$a" ] } } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### group/accumulate/sum
+documents: [ { _id: 1, k: 1, v: 1 }, { _id: 2, k: 1.0, v: 2 }, { _id: 3, k: Long(1), v: 3.5 }, { _id: 4, k: Decimal128('1.00'), v: Long(4) }, { _id: 5, k: null, v: 5 }, { _id: 6, v: 6 }, { _id: 7, k: "1", v: "x" }, { _id: 8, k: { a: 1, b: 2 }, v: [ 1 ] }, { _id: 9, k: { b: 2, a: 1 }, v: null }, { _id: 10, k: [ 1, 2 ], v: 10 }, { _id: 11, k: [ 1, 2.0 ], v: 11 }, { _id: 12, k: -0.0, v: 12 }, { _id: 13, k: 0, v: 13 }, { _id: 14, k: NaN, v: 14 }, { _id: 15, k: Decimal128('NaN'), v: 15 } ]
+aggregate: [ { $group: { _id: null, s: { $sum: "$v" }, c: { $sum: 1 } } } ]
+answer: [ { _id: null, s: 96.5, c: 15 } ]
+
+### group/accumulate/sum-overflows-to-long-then-double
+documents: [ { _id: 1, v: 2147483647 }, { _id: 2, v: 2147483647 }, { _id: 3, v: Long(9223372036854775807) } ]
+aggregate: [ { $group: { _id: null, two: { $sum: { $cond: [ { $lt: [ "$_id", 3 ] }, "$v", 0 ] } }, all: { $sum: "$v" } } } ]
+answer: [ { _id: null, two: Long(4294967294), all: 9.223372041149743e18 } ]
+
+### group/accumulate/avg
+documents: [ { _id: 1, k: 1, v: 1 }, { _id: 2, k: 1.0, v: 2 }, { _id: 3, k: Long(1), v: 3.5 }, { _id: 4, k: Decimal128('1.00'), v: Long(4) }, { _id: 5, k: null, v: 5 }, { _id: 6, v: 6 }, { _id: 7, k: "1", v: "x" }, { _id: 8, k: { a: 1, b: 2 }, v: [ 1 ] }, { _id: 9, k: { b: 2, a: 1 }, v: null }, { _id: 10, k: [ 1, 2 ], v: 10 }, { _id: 11, k: [ 1, 2.0 ], v: 11 }, { _id: 12, k: -0.0, v: 12 }, { _id: 13, k: 0, v: 13 }, { _id: 14, k: NaN, v: 14 }, { _id: 15, k: Decimal128('NaN'), v: 15 } ]
+aggregate: [ { $group: { _id: null, a: { $avg: "$v" }, none: { $avg: "$nope" } } } ]
+answer: [ { _id: null, a: 8.041666666666666, none: null } ]
+
+### group/accumulate/first-and-last
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $group: { _id: "$b", f: { $first: "$team" }, l: { $last: "$tags" } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: 1, f: "x", l: [ "q" ] }, { _id: 2, f: "y", l: [] }, { _id: 3, f: null, l: "solo" } ]
+
+### group/accumulate/min-and-max
+documents: [ { _id: 1, k: 1, v: 1 }, { _id: 2, k: 1.0, v: 2 }, { _id: 3, k: Long(1), v: 3.5 }, { _id: 4, k: Decimal128('1.00'), v: Long(4) }, { _id: 5, k: null, v: 5 }, { _id: 6, v: 6 }, { _id: 7, k: "1", v: "x" }, { _id: 8, k: { a: 1, b: 2 }, v: [ 1 ] }, { _id: 9, k: { b: 2, a: 1 }, v: null }, { _id: 10, k: [ 1, 2 ], v: 10 }, { _id: 11, k: [ 1, 2.0 ], v: 11 }, { _id: 12, k: -0.0, v: 12 }, { _id: 13, k: 0, v: 13 }, { _id: 14, k: NaN, v: 14 }, { _id: 15, k: Decimal128('NaN'), v: 15 } ]
+aggregate: [ { $group: { _id: null, min: { $min: "$k" }, max: { $max: "$k" }, none: { $max: "$nope" } } } ]
+answer: [ { _id: null, min: NaN, max: [ 1, 2 ], none: null } ]
+
+### group/accumulate/push
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $group: { _id: "$b", p: { $push: "$tags" } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: 1, p: [ [ "p", "q" ], [ "q" ] ] }, { _id: 2, p: [ [] ] }, { _id: 3, p: [ "solo" ] } ]
+
+### group/accumulate/add-to-set-of-one
+documents: as above
+aggregate: [ { $group: { _id: "$b", s: { $addToSet: "$b" } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: 1, s: [ 1 ] }, { _id: 2, s: [ 2 ] }, { _id: 3, s: [ 3 ] } ]
+
+### group/accumulate/merge-objects
+documents: [ { _id: 1, g: 1, o: { a: 1, b: 1 } }, { _id: 2, g: 1, o: { b: 2, c: 3 } }, { _id: 3, g: 1 }, { _id: 4, g: 2, o: null } ]
+aggregate: [ { $group: { _id: "$g", m: { $mergeObjects: "$o" } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: 1, m: { a: 1, b: 2, c: 3 } }, { _id: 2, m: {} } ]
+
+### group/accumulate/merge-objects-of-a-number
+documents: [ { _id: 1, o: 5 } ]
+aggregate: [ { $group: { _id: null, m: { $mergeObjects: "$o" } } } ]
+answer: error 40400: PlanExecutor error during aggregation :: caused by :: $mergeObjects requires object inputs, but input 5 is of type int
+
+### group/accumulate/argument-error
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, tags: [ "p", "q" ], a: 1, b: 1 }, { _id: 2, name: "bob", team: "y", score: 5, tags: [], a: 0, b: 2 }, { _id: 3, name: "cid", team: "x", score: 7.5, a: 2, b: 1 }, { _id: 4, name: "dan", team: null, score: Long(3), tags: "solo", a: 0, b: 3 }, { _id: 5, name: "eve", score: 7, tags: [ "q" ], a: 4, b: 1 } ]
+aggregate: [ { $group: { _id: null, s: { $sum: { $divide: [ 1, "$a" ] } } } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### group/accumulate/first-stops-reading-in-the-classic-engine
+documents: as above
+aggregate: [ { $sort: { a: -1 } }, { $group: { _id: null, f: { $first: { $divide: [ 1, "$a" ] } } } } ]
+answer: [ { _id: null, f: 0.25 } ]
+
+### group/accumulate/after-a-stage
+documents: as above
+aggregate: [ { $unwind: "$tags" }, { $group: { _id: "$tags", who: { $push: "$name" }, n: { $sum: 1 } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: "p", who: [ "ann" ], n: 1 }, { _id: "q", who: [ "ann", "eve" ], n: 2 }, { _id: "solo", who: [ "dan" ], n: 1 } ]
+
+### group/order/any
+documents: as above
+aggregate: [ { $group: { _id: "$name" } } ]
+answer: [ { _id: "ann" }, { _id: "bob" }, { _id: "cid" }, { _id: "dan" }, { _id: "eve" } ]
+
+### group/then/project
+documents: as above
+aggregate: [ { $group: { _id: "$team", n: { $sum: 1 } } }, { $project: { _id: 0, team: "$_id", n: 1 } }, { $sort: { team: 1 } } ]
+answer: [ { n: 2, team: null }, { n: 2, team: "x" }, { n: 1, team: "y" } ]
+
+## lookup
+
+### lookup/parse/not-an-object
+documents: [ { _id: 1, item: "a", qty: 2 }, { _id: 2, item: [ "b", "c" ], qty: 1 }, { _id: 3, qty: 5 }, { _id: 4, item: null }, { _id: 5, item: "z" }, { _id: 6, item: /^a/ }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c" } } ]
+aggregate: [ { $lookup: 1 } ]
+answer: error 9: the $lookup stage specification must be an object, but found int
+
+### lookup/parse/from-not-a-string
+documents: as above
+aggregate: [ { $lookup: { from: 1, as: "r", localField: "a", foreignField: "b" } } ]
+answer: error 9: $lookup 'from' field must be a string, but found int
+
+### lookup/parse/from-empty
+documents: as above
+aggregate: [ { $lookup: { from: "", as: "r", localField: "a", foreignField: "b" } } ]
+answer: error 73: invalid $lookup namespace: bsonic_mql_lookup.
+
+### lookup/parse/without-from-or-pipeline
+documents: as above
+aggregate: [ { $lookup: { as: "r", localField: "a", foreignField: "b" } } ]
+answer: error 9: must specify 'pipeline' when 'from' is empty
+
+### lookup/parse/without-as
+documents: as above
+aggregate: [ { $lookup: { from: "items", localField: "a", foreignField: "b" } } ]
+answer: error 9: must specify 'as' field for a $lookup
+
+### lookup/parse/empty-as
+documents: as above
+aggregate: [ { $lookup: { from: "items", as: "", localField: "a", foreignField: "b" } } ]
+answer: error 9: must specify 'as' field for a $lookup
+
+### lookup/parse/without-foreign-field
+documents: as above
+aggregate: [ { $lookup: { from: "items", as: "r", localField: "a" } } ]
+answer: error 9: $lookup requires either 'pipeline' or both 'localField' and 'foreignField' to be specified
+
+### lookup/parse/field-not-a-string
+documents: as above
+aggregate: [ { $lookup: { from: "items", as: "r", localField: 1, foreignField: "b" } } ]
+answer: error 9: $lookup argument 'localField' must be a string, found localField: 1: int
+
+### lookup/parse/unknown-argument
+documents: as above
+aggregate: [ { $lookup: { from: "items", as: "r", localField: "a", foreignField: "b", x: 1 } } ]
+answer: error 9: $lookup argument 'x' must be a string, found x: 1: int
+
+### lookup/parse/dollar-as
+documents: as above
+aggregate: [ { $lookup: { from: "items", as: "$r", localField: "a", foreignField: "b" } } ]
+answer: error 16410: FieldPath field names may not start with '$'. Consider using $getField or $setField.
+
+### lookup/parse/dollar-local-field
+documents: as above
+aggregate: [ { $lookup: { from: "items", as: "r", localField: "$a", foreignField: "b" } } ]
+answer: error 16410: FieldPath field names may not start with '$'. Consider using $getField or $setField.
+
+### lookup/parse/let-without-pipeline
+documents: as above
+aggregate: [ { $lookup: { from: "items", as: "r", localField: "a", foreignField: "b", let: {} } } ]
+answer: error 9: $lookup with a 'let' argument must also specify 'pipeline'
+
+### lookup/parse/pipeline
+documents: as above
+aggregate: [ { $lookup: { from: "items", as: "r", pipeline: [] } } ]
+answer: [ { _id: 1, item: "a", qty: 2, r: [] }, { _id: 2, item: [ "b", "c" ], qty: 1, r: [] }, { _id: 3, qty: 5, r: [] }, { _id: 4, item: null, r: [] }, { _id: 5, item: "z", r: [] }, { _id: 6, item: /^a/, r: [] }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c" }, r: [] } ]
+the engine refuses this on purpose
+
+### lookup/joins/equal-values
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku", as: "found" } } ]
+answer: [ { _id: 1, item: "a", qty: 2, found: [ { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 2, item: [ "b", "c" ], qty: 1, found: [ { _id: 10, sku: "c", n: 1 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 3, qty: 5, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 4, item: null, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 5, item: "z", found: [] }, { _id: 6, item: /^a/, found: [ { _id: 15, sku: /^a/, n: 6 } ] }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c" }, found: [] } ]
+
+### lookup/joins/missing-local-is-null
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $match: { _id: { $in: [ 3, 4 ] } } }, { $lookup: { from: "items", localField: "item", foreignField: "sku", as: "found" } } ]
+answer: [ { _id: 3, qty: 5, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 4, item: null, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] } ]
+
+### lookup/joins/nested-as
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku", as: "o.found" } } ]
+answer: [ { _id: 1, item: "a", qty: 2, o: { found: [ { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] } }, { _id: 2, item: [ "b", "c" ], qty: 1, o: { found: [ { _id: 10, sku: "c", n: 1 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] } }, { _id: 3, qty: 5, o: { found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] } }, { _id: 4, item: null, o: { found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] } }, { _id: 5, item: "z", o: { found: [] } }, { _id: 6, item: /^a/, o: { found: [ { _id: 15, sku: /^a/, n: 6 } ] } }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c", found: [] } } ]
+
+### lookup/joins/as-replaces-a-field-in-place
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku", as: "qty" } } ]
+answer: [ { _id: 1, item: "a", qty: [ { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 2, item: [ "b", "c" ], qty: [ { _id: 10, sku: "c", n: 1 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 3, qty: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 4, item: null, qty: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 5, item: "z", qty: [] }, { _id: 6, item: /^a/, qty: [ { _id: 15, sku: /^a/, n: 6 } ] }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c" }, qty: [] } ]
+
+### lookup/joins/local-path-through-arrays
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item.x", foreignField: "sku", as: "found" } } ]
+answer: [ { _id: 1, item: "a", qty: 2, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 2, item: [ "b", "c" ], qty: 1, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 3, qty: 5, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 4, item: null, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 5, item: "z", found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 6, item: /^a/, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c" }, found: [ { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] } ]
+
+### lookup/joins/local-path-into-a-document
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "o.item", foreignField: "sku", as: "found" } } ]
+answer: [ { _id: 1, item: "a", qty: 2, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 2, item: [ "b", "c" ], qty: 1, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 3, qty: 5, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 4, item: null, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 5, item: "z", found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 6, item: /^a/, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c" }, found: [ { _id: 10, sku: "c", n: 1 } ] } ]
+
+### lookup/joins/foreign-path-through-arrays
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku.0", as: "found" } } ]
+answer: [ { _id: 1, item: "a", qty: 2, found: [ { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 2, item: [ "b", "c" ], qty: 1, found: [] }, { _id: 3, qty: 5, found: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ] }, { _id: 4, item: null, found: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ] }, { _id: 5, item: "z", found: [] }, { _id: 6, item: /^a/, found: [] }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c" }, found: [] } ]
+
+### lookup/joins/collection-that-does-not-exist
+documents: as above
+aggregate: [ { $lookup: { from: "nothing_here", localField: "item", foreignField: "sku", as: "found" } } ]
+answer: [ { _id: 1, item: "a", qty: 2, found: [] }, { _id: 2, item: [ "b", "c" ], qty: 1, found: [] }, { _id: 3, qty: 5, found: [] }, { _id: 4, item: null, found: [] }, { _id: 5, item: "z", found: [] }, { _id: 6, item: /^a/, found: [] }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c" }, found: [] } ]
+
+### lookup/joins/self
+documents: as above
+aggregate: [ { $lookup: { from: "c", localField: "item", foreignField: "item", as: "same" } }, { $project: { "same._id": 1 } } ]
+answer: [ { _id: 1, same: [ { _id: 1 } ] }, { _id: 2, same: [ { _id: 2 } ] }, { _id: 3, same: [ { _id: 3 }, { _id: 4 } ] }, { _id: 4, same: [ { _id: 3 }, { _id: 4 } ] }, { _id: 5, same: [ { _id: 5 } ] }, { _id: 6, same: [ { _id: 6 } ] }, { _id: 7, same: [ { _id: 7 } ] } ]
+
+### lookup/unwind/taken-in
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku", as: "found" } }, { $unwind: "$found" } ]
+answer: [ { _id: 1, item: "a", qty: 2, found: { _id: 11, sku: "a", n: 2 } }, { _id: 1, item: "a", qty: 2, found: { _id: 12, sku: [ "a", "b" ], n: 3 } }, { _id: 2, item: [ "b", "c" ], qty: 1, found: { _id: 10, sku: "c", n: 1 } }, { _id: 2, item: [ "b", "c" ], qty: 1, found: { _id: 12, sku: [ "a", "b" ], n: 3 } }, { _id: 3, qty: 5, found: { _id: 13, n: 4 } }, { _id: 3, qty: 5, found: { _id: 14, sku: null, n: 5 } }, { _id: 4, item: null, found: { _id: 13, n: 4 } }, { _id: 4, item: null, found: { _id: 14, sku: null, n: 5 } }, { _id: 6, item: /^a/, found: { _id: 15, sku: /^a/, n: 6 } } ]
+
+### lookup/unwind/taken-in-preserving-with-index
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku", as: "found" } }, { $unwind: { path: "$found", preserveNullAndEmptyArrays: true, includeArrayIndex: "i" } } ]
+answer: [ { _id: 1, item: "a", qty: 2, found: { _id: 11, sku: "a", n: 2 }, i: Long(0) }, { _id: 1, item: "a", qty: 2, found: { _id: 12, sku: [ "a", "b" ], n: 3 }, i: Long(1) }, { _id: 2, item: [ "b", "c" ], qty: 1, found: { _id: 10, sku: "c", n: 1 }, i: Long(0) }, { _id: 2, item: [ "b", "c" ], qty: 1, found: { _id: 12, sku: [ "a", "b" ], n: 3 }, i: Long(1) }, { _id: 3, qty: 5, found: { _id: 13, n: 4 }, i: Long(0) }, { _id: 3, qty: 5, found: { _id: 14, sku: null, n: 5 }, i: Long(1) }, { _id: 4, item: null, found: { _id: 13, n: 4 }, i: Long(0) }, { _id: 4, item: null, found: { _id: 14, sku: null, n: 5 }, i: Long(1) }, { _id: 5, item: "z", i: null }, { _id: 6, item: /^a/, found: { _id: 15, sku: /^a/, n: 6 }, i: Long(0) }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c" }, i: null } ]
+
+### lookup/unwind/of-another-path
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku", as: "found" } }, { $unwind: "$item" } ]
+answer: [ { _id: 1, item: "a", qty: 2, found: [ { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 2, item: "b", qty: 1, found: [ { _id: 10, sku: "c", n: 1 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 2, item: "c", qty: 1, found: [ { _id: 10, sku: "c", n: 1 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 5, item: "z", found: [] }, { _id: 6, item: /^a/, found: [ { _id: 15, sku: /^a/, n: 6 } ] }, { _id: 7, item: { x: "a" }, o: { item: "c" }, found: [] }, { _id: 7, item: { x: "b" }, o: { item: "c" }, found: [] } ]
+
+### lookup/sort/moves-ahead
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku", as: "found" } }, { $sort: { qty: -1 } } ]
+answer: [ { _id: 3, qty: 5, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 1, item: "a", qty: 2, found: [ { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 2, item: [ "b", "c" ], qty: 1, found: [ { _id: 10, sku: "c", n: 1 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 4, item: null, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 5, item: "z", found: [] }, { _id: 6, item: /^a/, found: [ { _id: 15, sku: /^a/, n: 6 } ] }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c" }, found: [] } ]
+
+### lookup/sort/on-results-stays
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku", as: "found" } }, { $sort: { "found.n": -1, _id: 1 } } ]
+answer: [ { _id: 6, item: /^a/, found: [ { _id: 15, sku: /^a/, n: 6 } ] }, { _id: 3, qty: 5, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 4, item: null, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] }, { _id: 1, item: "a", qty: 2, found: [ { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 2, item: [ "b", "c" ], qty: 1, found: [ { _id: 10, sku: "c", n: 1 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 5, item: "z", found: [] }, { _id: 7, item: [ { x: "a" }, { x: "b" } ], o: { item: "c" }, found: [] } ]
+
+### lookup/match/on-other-fields-moves-ahead
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku", as: "found" } }, { $match: { qty: { $gte: 2 } } } ]
+answer: [ { _id: 1, item: "a", qty: 2, found: [ { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] }, { _id: 3, qty: 5, found: [ { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 } ] } ]
+
+### lookup/match/on-results
+documents: as above
+collection items: [ { _id: 10, sku: "c", n: 1 }, { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 }, { _id: 13, n: 4 }, { _id: 14, sku: null, n: 5 }, { _id: 15, sku: /^a/, n: 6 }, { _id: 16, sku: "A", n: 7 } ]
+aggregate: [ { $lookup: { from: "items", localField: "item", foreignField: "sku", as: "found" } }, { $match: { "found.n": 2 } } ]
+answer: [ { _id: 1, item: "a", qty: 2, found: [ { _id: 11, sku: "a", n: 2 }, { _id: 12, sku: [ "a", "b" ], n: 3 } ] } ]
+
+## slots
+
+### slots/add-is-null-before-it-checks-types
+documents: [ { _id: 1, a: 1, s: "x", n: null, z: 0, imin: -2147483648, lmin: Long(-9223372036854775808), d: Date(0), latest: Date(9223372036854775807), before: Date(-1), year10000: Date(253402300800000), t: Timestamp(5, 1), arr: [ 1, 2 ], mk: MinKey } ]
+aggregate: [ { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/multiply-is-null-before-it-checks-types
+documents: as above
+aggregate: [ { $group: { _id: { $multiply: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $multiply only supports numeric types, not string
+
+### slots/concat-is-null-before-it-checks-types
+documents: as above
+aggregate: [ { $group: { _id: { $concat: [ "$s", "$a", "$n" ] } } } ]
+answer: error 16702: PlanExecutor error during aggregation :: caused by :: $concat only supports strings, not int
+
+### slots/concat-arrays-is-null-before-it-checks-types
+documents: as above
+aggregate: [ { $group: { _id: { $concatArrays: [ "$a", "$n" ] } } } ]
+answer: error 28664: PlanExecutor error during aggregation :: caused by :: $concatArrays only supports arrays, not int
+
+### slots/arguments-evaluate-last-first
+documents: as above
+aggregate: [ { $group: { _id: { $add: [ { $divide: [ 1, "$z" ] }, { $mod: [ 1, "$z" ] } ] } } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### slots/concat-arguments-evaluate-last-first
+documents: as above
+aggregate: [ { $group: { _id: { $concat: [ { $toUpper: "$arr" }, { $divide: [ 1, "$z" ] } ] } } } ]
+answer: error 16007: PlanExecutor error during aggregation :: caused by :: can't convert from BSON type array to String
+
+### slots/add-widens-at-each-step
+documents: as above
+aggregate: [ { $group: { _id: { $add: [ "$imin", -1, 1 ] } } } ]
+answer: [ { _id: -2147483648 } ]
+
+### slots/multiply-widens-at-each-step
+documents: as above
+aggregate: [ { $group: { _id: { $multiply: [ "$imin", -1, -1 ] } } } ]
+answer: [ { _id: -2147483648 } ]
+
+### slots/dates-that-differ-by-more-than-a-long-overflow
+documents: as above
+aggregate: [ { $group: { _id: { $subtract: [ "$latest", "$before" ] } } } ]
+answer: [ { _id: Long(-9223372036854775808) } ]
+
+### slots/a-number-and-a-date-add-up-to-a-date
+documents: as above
+aggregate: [ { $group: { _id: { $add: [ 1.5, "$d", 2 ] } } } ]
+answer: [ { _id: Date(4) } ]
+
+### slots/missing-is-below-min-key
+documents: as above
+aggregate: [ { $group: { _id: { $lt: [ "$nope", "$mk" ] } } } ]
+answer: [ { _id: false } ]
+
+### slots/missing-compares-below-min-key
+documents: as above
+aggregate: [ { $group: { _id: { $cmp: [ "$nope", "$mk" ] } } } ]
+answer: [ { _id: 1 } ]
+
+### slots/to-upper-of-a-timestamp
+documents: as above
+aggregate: [ { $group: { _id: { $toUpper: "$t" } } } ]
+answer: [ { _id: "JAN  1 00:00:05:1" } ]
+
+### slots/to-lower-of-a-date-it-cannot-print
+documents: as above
+aggregate: [ { $group: { _id: { $toLower: "$year10000" } } } ]
+answer: error 18537: PlanExecutor error during aggregation :: caused by :: failed while coercing date to string :: caused by :: Could not convert date to string: date component was outside the supported range of 0-9999: 10000
+
+### slots/add-of-100-arguments-refuses-null
+documents: as above
+aggregate: [ { $group: { _id: { $add: [ "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$n" ] } } } ]
+answer: [ { _id: null } ]
+
+### slots/add-of-100-arguments-with-two-dates
+documents: as above
+aggregate: [ { $group: { _id: { $add: [ "$d", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$d" ] } } } ]
+answer: error 16612: PlanExecutor error during aggregation :: caused by :: only one date allowed in an $add expression
+
+### slots/multiply-of-100-arguments-refuses-null
+documents: as above
+aggregate: [ { $group: { _id: { $multiply: [ "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$n" ] } } } ]
+answer: [ { _id: null } ]
+
+### slots/add-of-99-arguments-is-null
+documents: as above
+aggregate: [ { $group: { _id: { $add: [ "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$a", "$n" ] } } } ]
+answer: [ { _id: null } ]
+
+### slots/error-add
+documents: as above
+aggregate: [ { $group: { _id: { $add: [ "$s", 1 ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/error-add-two-dates
+documents: as above
+aggregate: [ { $group: { _id: { $add: [ "$d", "$d" ] } } } ]
+answer: error 16612: PlanExecutor error during aggregation :: caused by :: only one date allowed in an $add expression
+
+### slots/error-add-types-before-dates
+documents: as above
+aggregate: [ { $group: { _id: { $add: [ "$d", "$d", "$s" ] } } } ]
+answer: error 16612: PlanExecutor error during aggregation :: caused by :: only one date allowed in an $add expression
+
+### slots/error-subtract
+documents: as above
+aggregate: [ { $group: { _id: { $subtract: [ "$a", "$d" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: can't $subtract date from int
+
+### slots/error-multiply
+documents: as above
+aggregate: [ { $group: { _id: { $multiply: [ "$d", 1 ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $multiply only supports numeric types, not date
+
+### slots/error-divide
+documents: as above
+aggregate: [ { $group: { _id: { $divide: [ "$d", 1 ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $divide only supports numeric types, not date and int
+
+### slots/error-divide-by-zero
+documents: as above
+aggregate: [ { $group: { _id: { $divide: [ "$a", "$z" ] } } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### slots/error-mod
+documents: as above
+aggregate: [ { $group: { _id: { $mod: [ "$s", 2 ] } } } ]
+answer: error 16611: PlanExecutor error during aggregation :: caused by :: $mod only supports numeric types, not string and int
+
+### slots/error-mod-by-zero
+documents: as above
+aggregate: [ { $group: { _id: { $mod: [ "$a", "$z" ] } } } ]
+answer: error 16610: PlanExecutor error during aggregation :: caused by :: can't $mod by zero
+
+### slots/error-abs
+documents: as above
+aggregate: [ { $group: { _id: { $abs: "$s" } } } ]
+answer: error 28765: PlanExecutor error during aggregation :: caused by :: $abs only supports numeric types, not string
+
+### slots/error-abs-of-the-least-long
+documents: as above
+aggregate: [ { $group: { _id: { $abs: "$lmin" } } } ]
+answer: error 28680: PlanExecutor error during aggregation :: caused by :: can't take $abs of long long min
+
+### slots/error-ceil
+documents: as above
+aggregate: [ { $group: { _id: { $ceil: "$s" } } } ]
+answer: error 28765: PlanExecutor error during aggregation :: caused by :: $ceil only supports numeric types, not string
+
+### slots/error-floor
+documents: as above
+aggregate: [ { $group: { _id: { $floor: "$s" } } } ]
+answer: error 28765: PlanExecutor error during aggregation :: caused by :: $floor only supports numeric types, not string
+
+### slots/error-switch
+documents: as above
+aggregate: [ { $group: { _id: { $switch: { branches: [ { case: "$n", then: 1 } ] } } } } ]
+answer: error 40066: PlanExecutor error during aggregation :: caused by :: $switch could not find a matching branch for an input, and no default was specified.
+
+### slots/error-concat
+documents: as above
+aggregate: [ { $group: { _id: { $concat: [ "$s", "$a" ] } } } ]
+answer: error 16702: PlanExecutor error during aggregation :: caused by :: $concat only supports strings, not int
+
+### slots/error-concat-arrays
+documents: as above
+aggregate: [ { $group: { _id: { $concatArrays: [ "$arr", "$a" ] } } } ]
+answer: error 28664: PlanExecutor error during aggregation :: caused by :: $concatArrays only supports arrays, not int
+
+### slots/error-to-upper
+documents: as above
+aggregate: [ { $group: { _id: { $toUpper: "$arr" } } } ]
+answer: error 16007: PlanExecutor error during aggregation :: caused by :: can't convert from BSON type array to String
+
+### slots/error-str-len-bytes
+documents: as above
+aggregate: [ { $group: { _id: { $strLenBytes: "$n" } } } ]
+answer: error 34473: PlanExecutor error during aggregation :: caused by :: $strLenBytes requires a string argument, found: null
+
+### slots/error-reverse-array
+documents: as above
+aggregate: [ { $group: { _id: { $reverseArray: "$s" } } } ]
+answer: error 34435: PlanExecutor error during aggregation :: caused by :: The argument to $reverseArray must be an array, but was of type: string
+
+### slots/min-and-max-keep-the-last-of-equal-values
+documents: [ { _id: 1, x: 1 }, { _id: 2, x: 1.0 }, { _id: 3, x: Long(1) }, { _id: 4, x: Decimal128('1.0') } ]
+aggregate: [ { $group: { _id: null, min: { $min: "$x" }, max: { $max: "$x" } } } ]
+answer: [ { _id: null, min: 1, max: 1 } ]
+
+### slots/first-reads-every-document
+documents: [ { _id: 1, z: 1 }, { _id: 2, z: 0 } ]
+aggregate: [ { $group: { _id: null, f: { $first: { $divide: [ 1, "$z" ] } } } } ]
+answer: [ { _id: null, f: 1.0 } ]
+
+### slots/sum-of-a-constant-adds-in-double-double
+documents: [ { _id: 0, k: 0, j: 0, arr: [ 0, 0 ] }, { _id: 1, k: 1, j: 1, arr: [ 1, -1 ] }, { _id: 2, k: 2, j: 0, arr: [ 2, -2 ] }, { _id: 3, k: 0, j: 1, arr: [ 3, -3 ] }, { _id: 4, k: 1, j: 0, arr: [ 4, -4 ] }, { _id: 5, k: 2, j: 1, arr: [ 5, -5 ] }, { _id: 6, k: 0, j: 0, arr: [ 6, -6 ] }, { _id: 7, k: 1, j: 1, arr: [ 7, -7 ] }, { _id: 8, k: 2, j: 0, arr: [ 8, -8 ] }, { _id: 9, k: 0, j: 1, arr: [ 9, -9 ] } ]
+aggregate: [ { $group: { _id: null, s: { $sum: 0.1 } } } ]
+answer: [ { _id: null, s: 1.0 } ]
+
+### slots/a-set-before-the-group-keeps-it-classic
+documents: as above
+aggregate: [ { $set: { k: 1 } }, { $group: { _id: null, s: { $sum: 0.1 } } } ]
+answer: [ { _id: null, s: 1.0 } ]
+
+### slots/an-expression-it-does-not-compile-before-the-group
+documents: [ { _id: 1, a: 1, s: "x", n: null, z: 0, imin: -2147483648, lmin: Long(-9223372036854775808), d: Date(0), latest: Date(9223372036854775807), before: Date(-1), year10000: Date(253402300800000), t: Timestamp(5, 1), arr: [ 1, 2 ], mk: MinKey } ]
+aggregate: [ { $project: { s: 1, n: 1, size: { $size: "$arr" } } }, { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/an-expression-it-does-not-compile-after-the-group
+documents: as above
+aggregate: [ { $group: { _id: { $add: [ "$s", "$n" ] } } }, { $project: { t: { $type: "$_id" } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/an-expression-it-does-not-compile-in-the-group
+documents: as above
+aggregate: [ { $group: { _id: { $add: [ "$s", "$n" ] }, f: { $first: { $size: "$arr" } } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/a-leading-projection-runs-in-it
+documents: as above
+aggregate: [ { $project: { v: { $add: [ "$s", "$n" ] } } }, { $group: { _id: "$v" } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/a-computing-projection-after-a-limit-keeps-it-classic
+documents: as above
+aggregate: [ { $limit: 5 }, { $project: { v: { $add: [ "$s", "$n" ] } } }, { $group: { _id: "$v" } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/a-plain-projection-after-a-limit-runs-in-it
+documents: as above
+aggregate: [ { $limit: 5 }, { $project: { s: 1, n: 1 } }, { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/a-read-of-one-id-keeps-it-classic
+documents: as above
+aggregate: [ { $match: { _id: 1 } }, { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/a-read-of-ids-runs-in-it
+documents: as above
+aggregate: [ { $match: { _id: { $in: [ 1 ] } } }, { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/a-sort-by-a-position-keeps-it-classic
+documents: as above
+aggregate: [ { $sort: { "arr.0": 1 } }, { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/a-sort-by-a-field-runs-in-it
+documents: as above
+aggregate: [ { $sort: { a: 1 } }, { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/an-and-the-optimizer-shortens-keeps-it-classic
+documents: as above
+aggregate: [ { $group: { _id: { $and: [ true, { $add: [ "$s", "$n" ] } ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/an-and-of-two-runs-in-it
+documents: as above
+aggregate: [ { $group: { _id: { $and: [ "$a", { $add: [ "$s", "$n" ] } ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/a-group-after-a-classic-group-is-classic
+documents: as above
+aggregate: [ { $group: { _id: { $size: "$arr" }, s: { $first: "$s" }, n: { $first: "$n" } } }, { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/two-groups-run-in-it
+documents: as above
+aggregate: [ { $group: { _id: "$s", n: { $first: "$n" } } }, { $group: { _id: { $add: [ "$_id", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/a-group-after-a-lookup-runs-in-it
+documents: as above
+collection items: [ { _id: 1, k: 1 } ]
+aggregate: [ { $lookup: { from: "items", localField: "a", foreignField: "k", as: "j" } }, { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/a-lookup-by-a-position-keeps-it-classic
+documents: as above
+collection items: [ { _id: 1, k: 1 } ]
+aggregate: [ { $lookup: { from: "items", localField: "arr.0", foreignField: "k", as: "j" } }, { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### slots/a-lookup-with-an-unwind-keeps-it-classic
+documents: as above
+collection items: [ { _id: 1, k: 1 } ]
+aggregate: [ { $lookup: { from: "items", localField: "a", foreignField: "k", as: "j" } }, { $unwind: "$j" }, { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
 

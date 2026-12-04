@@ -187,7 +187,7 @@ fn natural_direction(sort: Doc<'_>) -> Result<Option<bool>> {
 
 /// Whether a filter is `_id` equality alone (`CanonicalQuery::isSimpleIdQuery`): `{_id: 5}`,
 /// `{_id: {a: 1}}`, but not `{_id: {$eq: 5}}` or `{_id: null}`.
-fn is_simple_id_query(filter: Doc<'_>, version: Version) -> bool {
+pub(crate) fn is_simple_id_query(filter: Doc<'_>, version: Version) -> bool {
     let mut has_id = false;
     for (name, value) in filter.iter() {
         if name != "_id" || (has_id && version >= Version::V8_0) {
