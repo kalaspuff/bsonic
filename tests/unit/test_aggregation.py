@@ -488,7 +488,7 @@ def test_options_are_checked_when_given(client: bsonic.Client) -> None:
 
 def test_models_aggregate_through_their_repository(client: bsonic.Client) -> None:
     assert User.aggregate(client)._repository is client.model(User)
-    with pytest.raises(TypeError, match=r"User.aggregate\(\) takes a bsonic.Client first"):
+    with pytest.raises(TypeError, match=re.escape("aggregate() takes a bsonic.Client (or a bsonic.Session) first")):
         User.aggregate("client")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="aggregate is a name of the model API"):
 
