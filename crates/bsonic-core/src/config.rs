@@ -1,9 +1,11 @@
 //! Client configuration, deserialized from the dictionaries that the Python layer builds
 //! (`Client.to_core()`): field names are the Python names, durations are float seconds.
 //!
-//! The connection string (`uri`) carries everything MongoDB's connection string format
-//! defines (hosts, SRV, TLS, authentication, the replica set, read and write concerns, ...);
-//! the other fields override what it says when they are given.
+//! The connection string (`uri`) carries what MongoDB's connection string format defines
+//! (hosts, SRV, TLS, authentication, the replica set, read and write concerns, ...), but for the
+//! options of features bsonic is built without (`authMechanism=MONGODB-AWS` and `GSSAPI`, SOCKS5
+//! proxies, `tlsCertificateKeyFilePassword`, `zstd` compression), which fail with a configuration
+//! error; the other fields override what it says when they are given.
 
 use std::collections::BTreeMap;
 use std::fmt;
