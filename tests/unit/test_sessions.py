@@ -44,13 +44,13 @@ class ScriptedSession:
         self.options = options
         self.in_transaction = True
 
-    async def commit_transaction(self) -> None:
+    async def commit_transaction(self, *, stats: object = None) -> None:
         self.calls.append("commit")
         self.in_transaction = False
         if self.commits and (error := self.commits.pop(0)) is not None:
             raise error
 
-    async def abort_transaction(self) -> None:
+    async def abort_transaction(self, *, stats: object = None) -> None:
         self.calls.append("abort")
         self.in_transaction = False
 

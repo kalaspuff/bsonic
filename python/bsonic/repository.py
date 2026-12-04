@@ -204,6 +204,8 @@ class Repository[M: Model]:
         self.collection = client._database_of(options.database, resolved.__name__).collection(
             client._physical_name(options.collection)
         )
+        # Its operations name the model to middleware, spans and usage records (bsonic.telemetry).
+        self.collection._model = resolved
         self._plan = schema.plan
         self._binding = (("_bsonic_repo", self),)
         self._id_path: Path[Any] = type.__getattribute__(resolved, "__bsonic_paths__")["id"]

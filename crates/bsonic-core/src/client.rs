@@ -20,7 +20,7 @@ use crate::backend::{
 use crate::config::{ClientConfig, Concerns};
 use crate::error::{Error, ErrorKind, Result, UNKNOWN_TRANSACTION_COMMIT_RESULT};
 use crate::events::{Event, EventBus, EventKind};
-use crate::metrics::{Metrics, Operation};
+use crate::metrics::{self, Metrics, Operation};
 use crate::{oid, validate};
 
 /// How long the server waits for changes before it answers a change stream's `getMore` with an
@@ -191,18 +191,34 @@ where
 {
     let Turn { _busy: busy, mut port } = turn;
     let inner = Arc::clone(inner);
-    let task = tokio::spawn(async move {
+    let task = tokio::spawn(counting_attempts(async move {
         let session = port.as_mut().ok_or_else(ended)?;
         let result = work(session.as_mut()).await;
         inner.in_transaction.store(session.in_transaction(), Ordering::Release);
         result
-    });
-    let result = joined(task.await);
+    }));
+    let result = joined_counted(task.await);
     drop(busy);
     result
 }
 
 /// The outcome of a session task: the runtime stopped it (it is shutting down), or it panicked.
+/// Runs `future` on a task of its own counting its attempts ([`metrics::counting_attempts`], which
+/// a spawned task does not inherit), so that they count for the caller's operation.
+async fn counting_attempts<F: Future>(future: F) -> (F::Output, u32) {
+    metrics::counting_attempts(future).await
+}
+
+/// [`joined`] for a task that counted its attempts: they count for the caller's operation too.
+fn joined_counted<T>(outcome: std::result::Result<(Result<T>, u32), tokio::task::JoinError>) -> Result<T> {
+    joined(outcome.map(|(result, attempts)| {
+        for _ in 0..attempts {
+            metrics::attempt_started();
+        }
+        result
+    }))
+}
+
 fn joined<T>(outcome: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
     match outcome {
         Ok(result) => result,
@@ -225,12 +241,17 @@ impl Client {
         config.validate()?;
         let events = Arc::new(EventBus::new(config.event_capacity));
         events.set_enabled(kinds);
-        let backend = DriverBackend::connect(&config, events.clone()).await?;
-        Ok(Self::with_backend(&config, Arc::new(backend), events))
+        let metrics = Metrics::default();
+        let backend = DriverBackend::connect(&config, events.clone(), Arc::clone(metrics.pools())).await?;
+        Ok(Self::assemble(&config, Arc::new(backend), events, metrics))
     }
 
     /// A client of `backend`, whose events go to `events`.
     pub fn with_backend(config: &ClientConfig, backend: Arc<dyn Backend>, events: Arc<EventBus>) -> Self {
+        Self::assemble(config, backend, events, Metrics::default())
+    }
+
+    fn assemble(config: &ClientConfig, backend: Arc<dyn Backend>, events: Arc<EventBus>, metrics: Metrics) -> Self {
         let read_concern: Option<Arc<str>> = config.read_concern.as_deref().map(Arc::from);
         Self {
             backend: Arc::clone(&backend),
@@ -240,7 +261,7 @@ impl Client {
                 backend,
                 read_concern,
                 events,
-                metrics: Metrics::default(),
+                metrics,
                 timeout: config.timeout(),
                 slow_operation_threshold: config.slow_operation_threshold(),
                 closed: AtomicBool::new(false),
@@ -377,14 +398,14 @@ impl Client {
             }
             let port = Arc::clone(&session.inner.port);
             let inner = Arc::clone(&session.inner);
-            let task = tokio::spawn(async move {
+            let task = tokio::spawn(counting_attempts(async move {
                 let mut port = port.lock_owned().await;
                 let session = port.as_mut().ok_or_else(ended)?;
                 let result = session.abort_transaction().await;
                 inner.in_transaction.store(session.in_transaction(), Ordering::Release);
                 result
-            });
-            joined(task.await)
+            }));
+            joined_counted(task.await)
         })
         .await
     }
@@ -495,8 +516,9 @@ impl Client {
         }
         let _in_flight = self.inner.metrics.start();
         let started = Instant::now();
-        let result = match self.inner.timeout {
-            Some(limit) => tokio::time::timeout(limit.saturating_add(wait), future).await.unwrap_or_else(|_| {
+        let limited = async {
+            match self.inner.timeout {
+                Some(limit) => tokio::time::timeout(limit.saturating_add(wait), future).await.unwrap_or_else(|_| {
                 let message = if wait.is_zero() {
                     format!(
                         "the operation did not finish within the client's timeout ({} s); a write may have been applied",
@@ -509,28 +531,53 @@ impl Client {
                         wait.as_secs_f64()
                     )
                 };
-                Err(Error::new(ErrorKind::Timeout, message))
-            }),
-            None => future.await,
+                    Err(Error::new(ErrorKind::Timeout, message))
+                }),
+                None => future.await,
+            }
         };
+        let (result, attempts) = metrics::counting_attempts(limited).await;
         let elapsed = started.elapsed();
-        self.inner.metrics.record(operation, elapsed, result.is_err());
+        self.inner.metrics.record(operation, elapsed, result.is_err(), attempts);
+        metrics::finished(elapsed, attempts);
+        let events = &self.inner.events;
         // A change stream's batch waits for changes on purpose: that is not slow.
         if let Some(threshold) = self.inner.slow_operation_threshold
             && elapsed >= threshold
             && operation != Operation::WatchGetMore
         {
-            self.inner.events.emit(EventKind::OperationSlow, || {
-                let mut event = Event::new(
+            events.emit(EventKind::OperationSlow, || {
+                let event = Event::new(
                     EventKind::OperationSlow,
                     format!("{} took {:.3} s", operation.as_str(), elapsed.as_secs_f64()),
                 )
                 .field("operation", operation.as_str())
-                .field("duration", elapsed.as_secs_f64());
-                if let Some(namespace) = namespace {
-                    event = event.field("database", &namespace.database).field("collection", &namespace.collection);
+                .field("duration", elapsed.as_secs_f64())
+                .field("attempts", attempts);
+                with_namespace(event, namespace)
+            });
+        }
+        if attempts > 1 {
+            events.emit(EventKind::OperationRetried, || {
+                let outcome = match &result {
+                    Ok(_) => "succeeded",
+                    Err(error) => error.kind.name(),
+                };
+                let event = Event::new(
+                    EventKind::OperationRetried,
+                    format!("{} sent {attempts} commands ({outcome})", operation.as_str()),
+                )
+                .field("operation", operation.as_str())
+                .field("attempts", attempts)
+                .field("outcome", outcome);
+                let event = with_namespace(event, namespace);
+                match &result {
+                    Err(error) => match error.code {
+                        Some(code) => event.field("code", code),
+                        None => event,
+                    },
+                    Ok(_) => event,
                 }
-                event
             });
         }
         result.map_err(|error| error.with_operation(operation.as_str()))
@@ -576,6 +623,7 @@ impl Client {
             self.backend.command(database, command, port(&mut turn)).await
         })
         .await
+        .inspect(|reply| metrics::read(0, reply.as_bytes().len()))
     }
 
     /// The names of the databases.
@@ -601,11 +649,13 @@ impl Client {
         session: Option<&Session>,
     ) -> Result<RawBson> {
         let (document, id) = with_id(document).map_err(|error| error.with_operation("insert_one"))?;
+        metrics::sent(document.as_bytes().len());
         self.call(Operation::InsertOne, Some(namespace), async {
             let mut turn = self.lock_for_write(session).await?;
             self.backend.insert_one(namespace, document, port(&mut turn)).await
         })
         .await?;
+        metrics::written(1);
         Ok(id)
     }
 
@@ -631,15 +681,20 @@ impl Client {
             .map_err(|error| error.with_operation("insert_many"))?
             .into_iter()
             .unzip();
+        metrics::sent(documents.iter().map(|document| document.as_bytes().len()).sum());
         let inserting = async {
             let mut turn = self.lock_for_write(session).await?;
             self.backend.insert_many(namespace, documents, ordered, port(&mut turn)).await
         };
         match self.call(Operation::InsertMany, Some(namespace), inserting).await {
-            Ok(()) => Ok(ids),
+            Ok(()) => {
+                metrics::written(count as u64);
+                Ok(ids)
+            }
             Err(mut error) => {
                 if let ErrorKind::BulkWrite { write_errors, inserted, .. } = &mut error.kind {
                     *inserted = inserted_positions(count, ordered, write_errors);
+                    metrics::written(inserted.len() as u64);
                 }
                 Err(error)
             }
@@ -659,6 +714,7 @@ impl Client {
             snapshot.as_ref().unwrap_or(&self.backend).find(namespace, request, port(&mut turn)).await
         })
         .await
+        .inspect(|page| read_batch(&page.batch))
     }
 
     /// Finds the first matching document.
@@ -673,6 +729,7 @@ impl Client {
             snapshot.as_ref().unwrap_or(&self.backend).find_one(namespace, request, port(&mut turn)).await
         })
         .await
+        .inspect(|document| read_document(document.as_ref()))
     }
 
     /// The next batch of a cursor, or `None` when there are no more. `session` is the session the
@@ -683,6 +740,11 @@ impl Client {
             cursor.next_batch(port(&mut turn)).await
         })
         .await
+        .inspect(|batch| {
+            if let Some(batch) = batch {
+                read_batch(batch);
+            }
+        })
     }
 
     /// Updates the first (or, with `request.many`, every) matching document.
@@ -698,11 +760,13 @@ impl Client {
             Update::Pipeline(stages) => validate::pipeline(stages.iter().map(AsRef::as_ref)),
         }
         .map_err(|error| error.with_operation(operation.as_str()))?;
+        metrics::sent(update_size(&request.update));
         self.call(operation, Some(namespace), async {
             let mut turn = self.lock_for_write(session).await?;
             self.backend.update(namespace, request, port(&mut turn)).await
         })
         .await
+        .inspect(wrote)
     }
 
     /// Replaces the first matching document.
@@ -713,11 +777,13 @@ impl Client {
         session: Option<&Session>,
     ) -> Result<UpdateOutput> {
         validate::replacement(&request.replacement).map_err(|error| error.with_operation("replace_one"))?;
+        metrics::sent(request.replacement.as_bytes().len());
         self.call(Operation::ReplaceOne, Some(namespace), async {
             let mut turn = self.lock_for_write(session).await?;
             self.backend.replace_one(namespace, request, port(&mut turn)).await
         })
         .await
+        .inspect(wrote)
     }
 
     /// Changes one document atomically and returns it, before or after the change as the request
@@ -742,11 +808,24 @@ impl Client {
             Modification::Delete => Ok(()),
         }
         .map_err(|error| error.with_operation(operation.as_str()))?;
+        metrics::sent(match &request.modification {
+            Modification::Update { update, .. } => update_size(update),
+            Modification::Replace(replacement) => replacement.as_bytes().len(),
+            Modification::Delete => 0,
+        });
         self.call(operation, Some(namespace), async {
             let mut turn = self.lock_for_write(session).await?;
             self.inner.backend.find_and_modify(namespace, request, port(&mut turn)).await
         })
         .await
+        .inspect(|document| {
+            // The document it returns is the one it changed (or, returned after the change, the
+            // one an upsert inserted).
+            if document.is_some() {
+                read_document(document.as_ref());
+                metrics::written(1);
+            }
+        })
     }
 
     /// Deletes the first (or, with `request.many`, every) matching document and returns how many
@@ -763,6 +842,7 @@ impl Client {
             self.backend.delete(namespace, request, port(&mut turn)).await
         })
         .await
+        .inspect(|deleted| metrics::written(*deleted))
     }
 
     /// Counts the matching documents (`request.limit` 0 is no limit).
@@ -798,6 +878,7 @@ impl Client {
             snapshot.as_ref().unwrap_or(&self.backend).aggregate(namespace, request, port(&mut turn)).await
         })
         .await
+        .inspect(|page| read_batch(&page.batch))
     }
 
     /// Creates indexes and returns their names.
@@ -818,7 +899,9 @@ impl Client {
 
     /// The indexes of a collection (none when it does not exist).
     pub async fn list_indexes(&self, namespace: &Namespace) -> Result<CursorPage> {
-        self.call(Operation::ListIndexes, Some(namespace), self.backend.list_indexes(namespace)).await
+        self.call(Operation::ListIndexes, Some(namespace), self.backend.list_indexes(namespace))
+            .await
+            .inspect(|page| read_batch(&page.batch))
     }
 
     /// Drops an index by name.
@@ -864,6 +947,9 @@ impl Client {
     ) -> Result<Option<ChangeBatch>> {
         let wait = max_await_time.unwrap_or(DEFAULT_MAX_AWAIT_TIME);
         let batch = self.call_waiting(Operation::WatchGetMore, None, wait, stream.next_batch()).await?;
+        if let Some(batch) = &batch {
+            read_batch(&batch.batch);
+        }
         for error in batch.iter().flat_map(|batch| &batch.resumed_after) {
             self.inner.events.emit(EventKind::ChangeStreamResumed, || {
                 let mut event = Event::new(
@@ -882,6 +968,43 @@ impl Client {
         }
         Ok(batch)
     }
+}
+
+/// `event` with the database and the collection of `namespace`, when there is one.
+fn with_namespace(event: Event, namespace: Option<&Namespace>) -> Event {
+    match namespace {
+        Some(namespace) => event.field("database", &namespace.database).field("collection", &namespace.collection),
+        None => event,
+    }
+}
+
+/// The documents of a batch and its size, for an observed call.
+fn read_batch(batch: &Batch) {
+    if metrics::observed()
+        && let Ok(documents) = batch.documents()
+    {
+        metrics::read(documents.into_iter().count() as u64, documents.as_bytes().len());
+    }
+}
+
+/// The document a call returned, for an observed call.
+fn read_document(document: Option<&RawDocumentBuf>) {
+    if let Some(document) = document {
+        metrics::read(1, document.as_bytes().len());
+    }
+}
+
+/// The size of an update (a document of operators, or a pipeline), for an observed call.
+fn update_size(update: &Update) -> usize {
+    match update {
+        Update::Document(update) => update.as_bytes().len(),
+        Update::Pipeline(stages) => stages.iter().map(|stage| stage.as_bytes().len()).sum(),
+    }
+}
+
+/// The documents an update or a replacement changed or inserted, for an observed call.
+fn wrote(output: &UpdateOutput) {
+    metrics::written(output.modified_count + u64::from(output.upserted_id.is_some()));
 }
 
 fn other_client() -> Error {

@@ -21,7 +21,7 @@ class ScriptedStream:
         self.exhausted = False
         self.closed = False
 
-    async def next_batch(self) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    async def next_batch(self, *, stats: object = None) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         if not self.batches:
             self.exhausted = True
             return [], None

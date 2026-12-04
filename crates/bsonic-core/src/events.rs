@@ -85,6 +85,8 @@ event_kinds! {
     ServerChanged => ("server.changed", Info, "A server changed its role (a new primary was elected, a member became a secondary or unreachable)."),
     ServerHeartbeatFailed => ("server.heartbeat_failed", Warning, "A server did not answer the monitor's heartbeat: it is unreachable or not responding."),
     ChangeStreamResumed => ("change_stream.resumed", Info, "A change stream was opened again from its last resume token after a resumable error (a failover, a network error)."),
+    OperationRetried => ("operation.retried", Info, "The driver sent an operation again after a retryable error (a network error, a failover, a cleared pool): the event says how many commands it sent, and its outcome."),
+    TopologyChanged => ("topology.changed", Info, "The deployment's topology changed its type (a replica set lost or found its primary, servers were discovered)."),
     ClientCloseTimedOut => ("client.close_timed_out", Warning, "close() waited 5 s for the MongoDB driver to stop and it had not (a race in the driver can deadlock its shutdown): the client is closed, and the driver's tasks are left behind with the connections they hold, until they stop or the process exits."),
 }
 

@@ -13,6 +13,7 @@ from bsonic.change_stream import (
 )
 from bsonic.collection import Collection, _native
 from bsonic.concerns import NONE, scoped_core
+from bsonic.telemetry import command_name
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -183,13 +184,21 @@ class Database:
         client = self._client
         core = client._core_client or await client._core()
         native = await _native(client, session)
-        return await client._run(core.command(self._name, command, session=native))
+        return await client._call(
+            "command",
+            self,
+            lambda stats: core.command(self._name, command, session=native, stats=stats),
+            command=command_name(command),
+            session=session,
+        )
 
     async def list_collection_names(self) -> list[str]:
         """The names of the database's collections and views."""
         client = self._client
         core = client._core_client or await client._core()
-        return await client._run(core.list_collection_names(self._name))
+        return await client._call(
+            "list_collection_names", self, lambda stats: core.list_collection_names(self._name, stats=stats)
+        )
 
     def watch(
         self,
@@ -260,7 +269,7 @@ class Database:
             collation=collation,
             comment=comment,
         )
-        return change_stream(self._client, self._name, None, stages, options, self._concerns)
+        return change_stream(self._client, self, stages, options, self._concerns)
 
     def watch_raw_batches(
         self,
@@ -298,7 +307,7 @@ class Database:
             collation=collation,
             comment=comment,
         )
-        return raw_batch_change_stream(self._client, self._name, None, stages, options, self._concerns)
+        return raw_batch_change_stream(self._client, self, stages, options, self._concerns)
 
     async def drop(self) -> None:
         """Deletes the database and everything in it (nothing happens if it does not exist).
@@ -306,4 +315,4 @@ class Database:
         With the database's write concern.
         """
         core = self._core_view or await self._core()
-        await self._client._run(core.drop_database(self._name))
+        await self._client._call("drop_database", self, lambda stats: core.drop_database(self._name, stats=stats))

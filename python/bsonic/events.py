@@ -1,9 +1,10 @@
 """Events: what bsonic does, for logging and hooks.
 
-The Rust core records its events (slow operations, connection pool and server changes) in a
-bounded buffer; the client pulls them and dispatches them on the event loop, so Rust threads
-never call into Python. The Python layer adds its own events (the client's lifecycle, hook
-failures, dropped events).
+The Rust core records its events (slow and retried operations, connection pool, server and
+topology changes) in a bounded buffer; the client pulls them and dispatches them on the event
+loop, so Rust threads never call into Python. The Python layer adds its own events (every
+operation's outcome, the client's lifecycle, transaction retries, hook failures, dropped
+events).
 
 Subscribe with :meth:`bsonic.Client.on`::
 
@@ -50,6 +51,8 @@ class EventKind(StrEnum):
     SERVER_CHANGED = "server.changed"
     SERVER_HEARTBEAT_FAILED = "server.heartbeat_failed"
     CHANGE_STREAM_RESUMED = "change_stream.resumed"
+    OPERATION_RETRIED = "operation.retried"
+    TOPOLOGY_CHANGED = "topology.changed"
     CLIENT_CLOSE_TIMED_OUT = "client.close_timed_out"
     # Emitted by the Python layer:
     CLIENT_CONNECTED = "client.connected"
@@ -58,6 +61,8 @@ class EventKind(StrEnum):
     EVENTS_DROPPED = "events.dropped"
     TRANSACTION_RETRY = "transaction.retry"
     DOCUMENT_SKIPPED = "document.skipped"
+    OPERATION_SUCCEEDED = "operation.succeeded"
+    OPERATION_FAILED = "operation.failed"
 
 
 #: Default level and description of the kinds the Python layer emits (the Rust kinds come from
@@ -79,6 +84,16 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
         "warning",
         'A query left out a document that does not fit its model (on_decode_error="skip"); the event names the '
         "model, the collection and the fields, never the id or the values.",
+    ),
+    EventKind.OPERATION_SUCCEEDED: (
+        "debug",
+        "An operation succeeded: the operation, its command, database, collection and model, its duration and "
+        "attempts, and the documents and bytes it read and wrote.",
+    ),
+    EventKind.OPERATION_FAILED: (
+        "info",
+        "An operation failed: the fields of operation.succeeded, with the exception's class and the server's code "
+        "(never its message, which can quote values).",
     ),
 }
 
@@ -270,6 +285,10 @@ class EventDispatcher:
             return True
         logger = route.logger
         return logger is not None and logger.isEnabledFor(route.level)
+
+    def wants_operations(self) -> bool:
+        """Whether ``operation.succeeded`` or ``operation.failed`` would be logged or reach a hook."""
+        return self.wants(EventKind.OPERATION_SUCCEEDED) or self.wants(EventKind.OPERATION_FAILED)
 
     def wanted(self) -> list[EventKind]:
         """The core kinds somebody listens to (only these are recorded by the core).

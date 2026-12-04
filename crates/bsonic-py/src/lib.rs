@@ -89,6 +89,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     errors::register(m)?;
     m.add_class::<types::PyObjectId>()?;
     m.add_class::<client::PyCoreClient>()?;
+    m.add_class::<client::PyCallStats>()?;
     m.add_class::<client::PyCoreCursor>()?;
     m.add_class::<client::PyCoreSession>()?;
     m.add_class::<client::PyCoreChangeStream>()?;

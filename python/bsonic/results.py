@@ -17,6 +17,8 @@ __all__ = [
     "InsertOneResult",
     "MetricsSnapshot",
     "OperationMetrics",
+    "OperationRecord",
+    "PoolMetrics",
     "ServerVersion",
     "UpdateResult",
 ]
@@ -104,17 +106,118 @@ class OperationMetrics:
         errors: Calls that failed.
         duration: Seconds spent in calls, in total.
         latency_buckets: Calls per latency bucket (see ``MetricsSnapshot.latency_buckets_ms``).
+        attempts: Commands sent: one per call, and one more for each time the driver sent it
+            again after a retryable error (a call that sends none, such as a cached
+            ``server_version()``, counts none).
+        retries: Commands sent again: the attempts beyond the first of each call.
     """
 
     calls: int
     errors: int
     duration: float
     latency_buckets: tuple[int, ...]
+    attempts: int = 0
+    retries: int = 0
 
     @property
     def average_latency(self) -> float:
         """Mean seconds per call."""
         return self.duration / self.calls if self.calls else 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class PoolMetrics:
+    """The connection pool of one server, at the time of a snapshot (``client.metrics().pools``).
+
+    The gauges (``connections``, ``in_use``, ``pending``) are what the pool holds now; the
+    counters count since the client connected (or ``reset_metrics()``).
+
+    Attributes:
+        address: The server, ``"host:port"``.
+        max_size: The most connections the pool opens (``max_pool_size``; 0: no limit).
+        connections: Connections open, or being opened.
+        in_use: Connections checked out by operations.
+        pending: Operations waiting for a connection: a pool under pressure has some.
+        checkouts: Connections checked out.
+        checkout_failures: Checkouts that got no connection (the server could not be reached,
+            the pool was cleared or closed, or none was free in time).
+        timeouts: Checkouts that got no connection because none was free in time.
+        wait_time: Seconds operations spent waiting for connections, in total.
+        cleared: Times the pool was cleared after an error (a network error, a failover).
+    """
+
+    address: str
+    max_size: int
+    connections: int
+    in_use: int
+    pending: int
+    checkouts: int
+    checkout_failures: int
+    timeouts: int
+    wait_time: float
+    cleared: int
+
+    @property
+    def idle(self) -> int:
+        """Connections open and not in use."""
+        return max(self.connections - self.in_use, 0)
+
+    @property
+    def average_wait(self) -> float:
+        """Mean seconds a checkout waited for a connection."""
+        waits = self.checkouts + self.checkout_failures
+        return self.wait_time / waits if waits else 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class OperationRecord:
+    """One operation, as :func:`bsonic.collect` records it, events report it and middleware sees it.
+
+    Attributes:
+        operation: bsonic's name of the operation (``"insert_one"``, ``"find"``, and
+            ``"get_more"`` for each further batch of a cursor).
+        command: The MongoDB command it sends (``"insert"``, ``"find"``, ``"getMore"``).
+        database: The database, when the operation has one.
+        collection: The collection, when the operation has one.
+        model: The model class's name, when a repository ran it.
+        duration: Seconds it took (in the core; retries included).
+        attempts: Commands sent: one, and one more for each time the driver sent it again after
+            a retryable error (none for an operation that sends no command).
+        documents_read: Documents the server returned.
+        bytes_read: The BSON size of the documents the server returned.
+        documents_written: Documents the server reported inserted, modified, replaced, upserted
+            or deleted (a ``find_one_and_*`` counts the document it returns).
+        bytes_written: The BSON size of the documents, replacements and updates sent to be
+            written (counted when they are sent, whether or not the write was applied).
+        error: The exception's class name (``"DuplicateKeyError"``), if it failed.
+        code: The server's error code, if it failed with one.
+        timestamp: When it finished (seconds since the epoch).
+    """
+
+    operation: str
+    command: str
+    database: str | None
+    collection: str | None
+    model: str | None
+    duration: float
+    attempts: int
+    documents_read: int
+    bytes_read: int
+    documents_written: int
+    bytes_written: int
+    error: str | None
+    code: int | None
+    timestamp: float
+
+    @property
+    def retries(self) -> int:
+        """Commands sent again: the attempts beyond the first."""
+        return max(self.attempts - 1, 0)
+
+    @property
+    def failed(self) -> bool:
+        """Whether the operation raised an exception."""
+        return self.error is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,11 +230,14 @@ class MetricsSnapshot:
         in_flight: Calls in progress.
         latency_buckets_ms: Upper bounds of the latency buckets in milliseconds (``None`` for the
             last one, which has none).
+        pools: The connection pool of each server the client knows, in the order they were
+            created.
     """
 
     operations: Mapping[str, OperationMetrics]
     in_flight: int
     latency_buckets_ms: tuple[float | None, ...]
+    pools: tuple[PoolMetrics, ...] = ()
 
     @classmethod
     def from_core(cls, raw: _core.MetricsDict) -> MetricsSnapshot:
@@ -143,11 +249,14 @@ class MetricsSnapshot:
                     errors=entry["errors"],
                     duration=entry["duration"],
                     latency_buckets=tuple(entry["latency_buckets"]),
+                    attempts=entry["attempts"],
+                    retries=entry["retries"],
                 )
                 for name, entry in raw["operations"].items()
             },
             in_flight=raw["in_flight"],
             latency_buckets_ms=tuple(None if math.isinf(bound) else bound for bound in raw["latency_buckets_ms"]),
+            pools=tuple(PoolMetrics(**pool) for pool in raw["pools"]),
         )
 
     @property

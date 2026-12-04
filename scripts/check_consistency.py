@@ -33,6 +33,7 @@ CONFIGURATION: dict[str, Any] = {
     "`ReadPreference(...)`": bsonic.ReadPreference,
     "`Collection.with_options(...)`": bsonic.Collection.with_options,
     "`LoggingConfig(...)`": bsonic.LoggingConfig,
+    "`Telemetry(...)`": bsonic.Telemetry,
     "`Index(...)`": bsonic.Index,
     "`Collection.find(...)`": bsonic.Collection.find,
     "`Collection.aggregate(...)`": bsonic.Collection.aggregate,
