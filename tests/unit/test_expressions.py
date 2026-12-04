@@ -546,6 +546,35 @@ def test_a_field_that_one_document_of_a_union_keeps_secret_is_secret_on_the_path
         bsonic.path(Account, "pass.number", allow=(Account.pass_.number,))
 
 
+class Box(bsonic.Document):
+    nested: Attr[dict[str, dict[str, Login]]] = field(default_factory=dict)
+
+
+class Vault(bsonic.Model, collection="vaults"):
+    maps: Attr[list[dict[str, Login]]] = field(default_factory=list)
+    boxes: Attr[list[Box]] = field(default_factory=list)
+    grids: Attr[list[list[Login]]] = field(default_factory=list)
+
+
+def test_secret_values_stay_hidden_in_dicts_and_arrays_of_the_element() -> None:
+    shown = [
+        repr(Vault.maps.elem_match(lambda each: each["a"].password == SENTINEL)),
+        repr(Vault.boxes.elem_match(lambda each: each.nested["a"]["b"].password == SENTINEL)),
+        repr(Vault.grids.elem_match(lambda each: each[0].password == SENTINEL)),
+        repr(Vault.maps.pull(lambda each: each["a"].password == SENTINEL)),
+        repr(Vault.boxes.pull(lambda each: each.nested["a"]["b"].password.starts_with(SENTINEL))),
+        repr(Vault.maps.where(lambda each: each["a"].password == SENTINEL).set({})),
+        repr(Vault.boxes.where(lambda each: each.nested["a"]["b"].password == SENTINEL).nested.set({})),
+    ]
+    for text in shown:
+        assert SENTINEL not in text, text
+        assert "<secret>" in text
+    # The other fields show.
+    assert repr(Vault.maps.elem_match(lambda each: each["a"].name == "ada")) == (
+        "Condition({'maps': {'$elemMatch': {'a.name': {'$eq': 'ada'}}}})"
+    )
+
+
 def test_paths_through_documents_that_hold_secrets_cannot_be_allowed() -> None:
     for path in (Account.login, Account.holder, Account.holder.login, Account.logins, Account.payment):
         with pytest.raises(ValueError, match="holds a secret field"):
