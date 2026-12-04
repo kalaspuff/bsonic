@@ -76,7 +76,7 @@ awaited. Queries are immutable, so they can be kept and extended; each builder r
 | `sort(*keys)` | The order (`User.name`, `User.age.desc()`), replacing any before it |
 | `limit(n)`, `skip(n)` | At most `n` documents; skip the first `n` (the server walks them all: use pages) |
 | `batch_size(n)` | Documents per batch from the server |
-| `prefetch(n)` | Batches read ahead while iterating (default 1; `0` reads each when it is needed) |
+| `prefetch(n)` | Batches read ahead while iterating (default 1; `0` reads each when it is needed). A session's repository reads no batch ahead: a session runs one operation at a time |
 | `hint(index)`, `comment(text)`, `timeout(seconds)` | MongoDB's `hint` (an index declared on the model, `hint(User.by_email)`, its name or its keys), `comment` and `maxTimeMS` |
 | `on_decode_error(policy)` | What to do with a document that does not fit the model ([below](#documents-that-do-not-fit)) |
 | `page_size(n)`, `after(cursor)` | [Pages](#pages) |
@@ -154,9 +154,12 @@ does with the documents they cannot fix is its `on_decode_error`, or the model's
 | `"skip"` | Leaves it out and emits `document.skipped`, which names the model, the collection and the fields (never the id or the values) |
 | a function | Receives the error and returns an instance in its place, or `None` to leave it out |
 
-`get()`, `refresh()` and deletes (once the document is deleted) always raise. A document read
-through an upgrade keeps its stored bytes, so `save()` writes what the upgrade changed: a job that
-saves each document migrates a collection.
+Iteration, `all()`, `one()`, `page()` and `batch_get()` follow the policy. The calls that return
+one document ignore it and always raise: `query.first()` (whatever the query's or the class's
+policy), `get()` and `refresh()`, deletes (once the document is deleted), and the writes that
+return a document, `update()`, `find_one_and_update()` and `get_or_create()` (once the write is
+applied). A document read through an upgrade keeps its stored bytes, so `save()` writes what the
+upgrade changed: a job that saves each document migrates a collection.
 
 ## Writes of one document
 
@@ -208,8 +211,9 @@ await users.update(user, bsonic.raw_pipeline([{"$set": {"name": {"$toUpper": "$n
 - Every update sets `updated_at` and a new `version`; `update(user)` with no action does only that,
   which checks that the version is still the one read.
 - `returning=False` sends `updateOne`, which costs the server less than `findOneAndUpdate`, and
-  returns `None`; an instance is left as it was (its `after_update` hooks run), so `refresh()` it
-  before saving it again.
+  returns `None`; an instance is left as it was (its `after_update` hooks run), with the version it
+  was read with, so `refresh()` it before writing it again: on a versioned model, its next
+  `save()` of a change, `update()` or `delete()` raises `VersionConflictError`.
 
 **Upserts** (`upsert=True`) create the document when none has the id. It must be complete: fields
 that the actions leave alone get their defaults (or, for an instance, its values) through
@@ -293,6 +297,16 @@ outcome is unknown (in `BatchWriteError.failed`) is remembered in the same way. 
 writes without settling an instance's earlier one; one that succeeds forgets it when it created,
 replaced or deleted the document, or checked the version the instance was read with.
 
+In 0.1.0 that has consequences ([issue #38](https://github.com/kalaspuff/bsonic/issues/38)). An
+`update()` of a model without a version (an increment, a push) that was applied although its answer
+was lost is applied again when the instance is queued in a batch. A versioned write fails with
+`VersionConflictError`, and a repeated `create()` with `DocumentAlreadyExistsError`, even when the
+earlier write was the instance's own. A batch that is cancelled leaves no trace on its instances.
+So after `WriteOutcomeUnknownError` or a cancellation, `refresh()` the instance, or write it once
+on its own (which settles it, or raises `WriteOutcomeUnknownError` again until `refresh()`), before
+queueing it in a batch. `WriteOutcomeUnknownError` carries no `.document`: the id is the
+instance's, or the `target` of the batch's `FailedWrite`.
+
 ```python
 try:
     await user.save()
@@ -311,11 +325,15 @@ result = await users.update_many(User.age < 18, User.visits.set(0))  # .matched_
 removed = await users.delete_many(User.visits == 0)  # how many
 ```
 
-They run no instance hooks. The guards of their actions join the filter: a document whose field
-an action would take out of its bounds is not matched. `delete_many()` needs a condition;
-`bsonic.raw_filter({})` deletes every document of the model. `update_many()` and `delete_many()`
-are not retryable writes. They settle nothing: a write by filter whose outcome is unknown raises
-`WriteOutcomeUnknownError`, and reading the documents is up to the caller.
+They run no instance hooks. `find_one_and_update()` returns the document after the update unless
+`return_document="before"`, while a collection's `find_one_and_update()` returns it before by
+default, as MongoDB does
+([Reading and writing](reading-and-writing.md#updating-replacing-and-deleting)). The guards of
+their actions join the filter: a document whose field an action would take out of its bounds is not
+matched. `delete_many()` needs a condition; `bsonic.raw_filter({})` deletes every document of the
+model. `update_many()` and `delete_many()` are not retryable writes. They settle nothing: a write
+by filter whose outcome is unknown raises `WriteOutcomeUnknownError`, and reading the documents is
+up to the caller.
 
 ## Batches
 
@@ -368,15 +386,17 @@ refused document too, for a quarter of the client's CPU.
   instance's next write of its own settles it ([above](#unknown-outcomes-and-cancelled-writes)). A
   batch that is cancelled while it is sent is dropped where it is: the requests not sent yet are
   never sent, a batch writer does not queue its writes again, and their instances do not remember
-  them (read the documents to know what was written).
+  them (read the documents to know what was written). A batch does not settle an instance's
+  earlier unknown write either: `refresh()` such an instance before queueing it
+  ([above](#unknown-outcomes-and-cancelled-writes), issue #38).
 - **Answered is settled.** [Middleware](observability.md#middleware) that raises after the server
   answered does not make the writes look unsent: they are settled from the answer (bound, hooks
   run, counted in the result), a batch writer does not queue them again, and the exception is raised
   then. An ordered batch sends nothing after that request; the writes it did not send are in
   `BatchWriteError.unsent`, whose cause is the middleware's exception.
 - **Updates** send `updateOne`, as `update(returning=False)` does: the instance is left as it was
-  (`refresh()` it before saving it). A delete of a document that is gone already is no error, and
-  counts as no delete.
+  (`refresh()` it before writing it again, or a versioned write raises `VersionConflictError`). A
+  delete of a document that is gone already is no error, and counts as no delete.
 - **Write concern.** `batch_create()`, `batch_put()` and `batch_delete()` use the write concern of
   the repository's collection (`users.with_options(write_concern=...)`); a batch writer, whose
   writes span collections, the client's or its own (`client.batch_writer(write_concern=...)`).

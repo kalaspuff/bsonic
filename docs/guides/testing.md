@@ -36,8 +36,8 @@ Configure pytest with `asyncio_mode = "auto"` (pytest-asyncio) for async tests.
 `memory_client(topology="standalone")` as a standalone server, which has no transactions,
 snapshot reads or retryable writes (the default is a replica set of one member). Every other
 `Client` option applies: `app_name`, `timeout`, `retry_reads` and `retry_writes`, concerns,
-hooks, telemetry, `collection_prefix`. Models whose class names no database go to `"test"`
-(`default_database=`).
+telemetry, `collection_prefix`; hooks registered with `client.on()` see its events. Models whose
+class names no database go to `"test"` (`default_database=`).
 
 Each memory client has a deployment of its own unless clients share one: a
 `bsonic.testing.MemoryStore`, given as `store=` (to `memory_client()` or to `bsonic.Client`),
@@ -63,8 +63,8 @@ What bsonic sends, the way a server answers it:
 
 - **Documents**: `insert_one` and `insert_many` (ordered or not), `find` with filters, sorts,
   projections, `skip`, `limit`, `batch_size`, hints and `max_time`, cursors read batch by batch,
-  `find_one`, `update_one` and `update_many` with every update operator and array filters,
-  `replace_one`, upserts, `delete_one` and `delete_many`, `find_one_and_update`,
+  `find_one`, `update_one` and `update_many` with every update operator but `$bit`, and array
+  filters, `replace_one`, upserts, `delete_one` and `delete_many`, `find_one_and_update`,
   `find_one_and_replace` and `find_one_and_delete`, `count_documents`, and aggregation
   pipelines. The query engine and its parity with MongoDB are described in
   [Parity of the query engine](../parity/README.md): query operators (`$expr` included), update
@@ -78,7 +78,8 @@ What bsonic sends, the way a server answers it:
   [aggregations of models](aggregation.md) (but their `let()` variables and collations).
 - **Batches**: `batch_create()`, `batch_put()`, `batch_delete()` and `client.batch_writer()`,
   as one `bulkWrite` command as MongoDB 8.0 (an outcome for each write, ordered or not), and as
-  a request per write as 7.0, which has no `bulkWrite`.
+  a request per write as 7.0, which has no `bulkWrite`; a batch of inserts alone goes as `insert`
+  commands on both.
 - **Indexes**: `ensure_indexes()` and `create_indexes()` with unique, compound, partial,
   sparse, hashed, hidden and TTL indexes; the duplicate key errors of unique indexes
   (`DuplicateKeyError`, `UniqueConstraintError`) as the driver reports a server's, with the
@@ -97,10 +98,13 @@ What bsonic sends, the way a server answers it:
 - **Write concerns**: as a replica set of one member answers them (`w` above 1 is applied, then
   reported as `UnsatisfiableWriteConcern`; an unknown tag as `UnknownReplWriteConcern`), or as a
   standalone server refuses them.
-- **Commands** through `database.command()`: `ping`, `hello`, `buildInfo`, `count`, `create`,
-  `drop`, `dropDatabase`, `listCollections`, `listDatabases`, `listIndexes`, `collMod` of
-  indexes, `dbStats`, `killCursors`, `endSessions` and `configureFailPoint` with MongoDB's
-  `failCommand` fail point. An unknown command fails with `CommandNotFound` (59), as on a server.
+- **Commands** through `database.command()`: `ping`, `hello`, `buildInfo`, `count`, `create`
+  (of a collection that keeps change stream images, `changeStreamPreAndPostImages`, or of none),
+  `drop`, `dropDatabase`, `listCollections`, `listDatabases`, `listIndexes`, `collMod` (of
+  `changeStreamPreAndPostImages`, and of an index by `name` or `keyPattern`: its `hidden` and
+  `expireAfterSeconds`), `dbStats`, `killCursors`, `endSessions` and `configureFailPoint` with
+  MongoDB's `failCommand` fail point. An unknown command fails with `CommandNotFound` (59), as on
+  a server.
 - **Telemetry**: events, spans, metrics, `bsonic.collect()` and middleware see its operations as
   they see a server's.
 
@@ -112,16 +116,42 @@ answers with a guess.
 
 - Change streams (`watch()`).
 - Collations other than the simple one in queries, updates and pipelines; unique indexes with
-  one, and hints of indexes with one. Other indexes may have one, since no query uses it.
-- Pipeline-style updates (an update given as a list of stages), `let` variables of
-  `aggregate()` (and of a model aggregation's `let()`), and `$lookup` with a `pipeline`.
+  one, TTL indexes with one and a partial filter, and hints of indexes with one. Other indexes may
+  have one, since no query uses it.
+- Pipeline-style updates (an update given as a list of stages), the `$bit` update operator,
+  positional (`$`) updates and projections, and sorts by `$meta`.
 - The query operators `$where`, `$text`, `$jsonSchema`, `$sampleRate`, the geospatial and the
   bitwise ones; text, geospatial and wildcard indexes.
-- Pipeline stages, accumulators and expression operators it does not implement yet, positional
-  (`$`) updates and projections, and sorts by `$meta`.
+- Stages other than those [above](#what-it-covers): among them `$facet`, `$bucket`,
+  `$bucketAuto`, `$sortByCount`, `$sample`, `$out`, `$merge`, `$unionWith`, `$graphLookup`,
+  `$geoNear`, `$setWindowFields`, `$densify`, `$fill`, `$redact`, `$search` and
+  `$vectorSearch`; `$lookup` with a `pipeline` (and so with `let`), without `from`, or from
+  another database; and `let` variables of `aggregate()` (and of a model aggregation's `let()`).
+- Accumulators other than `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`,
+  `$addToSet` and `$mergeObjects`: `$count`, `$firstN`, `$lastN`, `$minN`, `$maxN`, `$top`,
+  `$topN`, `$bottom`, `$bottomN`, `$median`, `$percentile`, `$stdDevPop`, `$stdDevSamp` and
+  `$accumulator`.
+- Expression operators, in pipelines and in `$expr` filters alike: every date operator
+  (`$year`, `$dateToString`, `$dateAdd`, ...); type conversions (`$convert`, `$toString`,
+  `$toDate`, `$toInt`, ...); `$round`, `$trunc`, `$pow`, `$sqrt`, `$exp`, `$ln`, `$log` and the
+  trigonometric ones; the string operators `$split`, `$substr`, `$substrBytes`, `$substrCP`,
+  `$trim`, `$ltrim`, `$rtrim`, `$regexMatch`, `$regexFind`, `$regexFindAll`, `$replaceOne`,
+  `$replaceAll`, `$indexOfBytes`, `$indexOfCP` and `$strcasecmp`; the set operators (`$setUnion`,
+  `$setIntersection`, ...); and `$objectToArray`, `$arrayToObject`, `$zip`, `$range`, `$reduce`,
+  `$sortArray`, `$indexOfArray`, `$getField`, `$setField`, `$rand` and `$function`.
+- Regular expressions that use what PCRE has and the engine does not: `\C`, `\G`, `\K`,
+  `\X`, recursion, subroutine calls, conditional groups, backtracking control verbs, branch
+  reset groups, the inline options `(?n)`, `(?U)`, `(?J)` and `(?xx)`, and more than about 60
+  nested groups; and a match that takes more than 10 million backtracking steps, which depends on
+  the text matched as well as the pattern.
 - Through `database.command()`: the commands bsonic sends through its own methods (`find`,
-  `insert`, `aggregate`, `createIndexes`, ...), and others such as `distinct`, `explain`,
-  `currentOp` and `profile`.
+  `insert`, `update`, `aggregate`, `createIndexes`, `dropIndexes`, ...), the options of `create`
+  and `collMod` other than those above (`validator`, `capped`, `timeseries`, `viewOn`, ...), and
+  other commands such as `mapReduce`, `distinct`, `explain`, `collStats`, `dataSize`, `validate`,
+  `renameCollection`, `serverStatus`, `getParameter`, `replSetGetStatus`, `currentOp`, `profile`,
+  and the commands of users and roles.
+- Fail points other than `failCommand`, and modes other than `"off"`, `"alwaysOn"`, `{times: n}`
+  and `{skip: n}`.
 
 ## Where it differs from a server
 
@@ -177,8 +207,9 @@ raises `WriteOutcomeUnknownError`, as against a server, and so does a write whos
 
 Faults match `commands`, `database`, `collection` and `app_name` (of the client), and apply to
 every client of the store. A batch of writes is one `bulkWrite` command as MongoDB 8.0, which a
-fault's `database` and `collection` match when every write of the batch goes to them. MongoDB's `failCommand` fail point works too, through the `admin`
-database, as tests against a server set it:
+fault's `database` and `collection` match when every write of the batch goes to them; a batch of
+inserts alone is `insert` commands, as on 7.0. MongoDB's `failCommand` fail point works too,
+through the `admin` database, as tests against a server set it:
 
 ```python
 await client["admin"].command({
@@ -223,10 +254,8 @@ bsonic), the medians of 2,000 calls of each, in four runs (a range where the run
 | `find` of 10 of 2,001 documents, by a field without an index | 218-219 µs | 288-303 µs |
 
 Most of the in-memory time is the trip between asyncio and the Rust runtime that every call
-makes, as it does to a server. The 159 of bsonic's integration tests that run on both take 1.6 s
-on the in-memory MongoDB, 3.7 to 3.9 s on a replica set of three `mongod` 8.0 members, and 3.4 s on
-a standalone `mongod` 8.0, which skips the 11 of them that need transactions (`pytest -n 4`, the
-servers started beforehand by `scripts/mongodb.py`).
+makes, as it does to a server. bsonic's integration tests take about 3.5 s on the in-memory
+MongoDB (`pytest -n 4`: 224 passed, and 76 that need a server or another topology skipped).
 
 ## Testing models without I/O
 

@@ -60,7 +60,8 @@ Annotate each field `Attr[T]`, and give it options with `field()`:
 | `validators=` | Callables `value -> value` that check, and may normalize, a value; they raise `ValueError`. |
 | `unique=`, `index=` | Indexes on the field (see [Indexes](#indexes)). |
 | `immutable=` | The value cannot change once stored. |
-| `secret=`, `repr=` | Keep the value out of `repr()`. |
+| `secret=` | Keep the value out of `repr()`. |
+| `repr=` | Whether `repr()` shows the field (default `True`). |
 | `codec=` | How a type bsonic does not store itself is stored (see [Codecs](#codecs)). |
 | `discriminator=` | Which field tells the documents of a union apart (see [Unions](#unions)). |
 | `description=` | Documentation. |
@@ -94,7 +95,8 @@ A field's annotation decides how its values are stored:
 | `bsonic.ObjectId` | ObjectId | its 24 hexadecimal digits |
 | an `Enum` of `str`, `int` or `bool` values | the member's value | the value |
 | `Literal["a", "b"]` | the value | |
-| `list[T]`, `tuple[T, ...]`, `set[T]`, `frozenset[T]` | array | any of these (sets refuse duplicates when read) |
+| `list[T]`, `tuple[T, ...]` | array | lists and tuples |
+| `set[T]`, `frozenset[T]` | array | lists, tuples, sets and frozensets (sets refuse duplicates when read) |
 | `dict[str, T]` | document | any `Mapping` with `str` keys |
 | a `bsonic.Document` class | document | |
 | `X \| None` | `X`, or null | |
@@ -127,7 +129,9 @@ except bsonic.ValidationError as error:
 ```
 
 Rules across fields are methods marked `@bsonic.validator`. They run after the fields are
-checked, on construction and in `instance.validate()`, and raise `ValueError`:
+checked, on construction, in `instance.validate()` and before each write (`create()`, `save()`,
+`put()`), and raise `ValueError`; a write of an instance they refuse raises `ValidationError` and
+sends nothing:
 
 ```python
 class Booking(bsonic.Model, collection="bookings"):
@@ -141,7 +145,8 @@ class Booking(bsonic.Model, collection="bookings"):
 ```
 
 Assigning checks the assigned field only; `validate()` checks every field again (a list appended
-to after validation, say) and the model validators.
+to after validation, say) and the model validators. An assignment that breaks a rule across fields
+(`booking.ends = booking.starts`) is refused when the instance is next written.
 
 Reads do not validate again: what bsonic wrote was validated, and decoding checks every type
 exactly ([Changing shapes](#changing-shapes)), so a read keeps values as they were stored. For a
@@ -185,9 +190,9 @@ declares the datetime that expires the document.
 
 ## Embedded documents, lists and dicts
 
-A `bsonic.Document` class is stored as an embedded document. Documents nest to any depth, in
-lists and in dicts, and have the same fields, validation and methods as models, without a
-collection or an id.
+A `bsonic.Document` class is stored as an embedded document. Documents nest, in lists and in
+dicts, up to MongoDB's 100 levels (a deeper write raises `InvalidDocumentError`), and have the same
+fields, validation and methods as models, without a collection or an id.
 
 ### Unions
 
@@ -230,7 +235,9 @@ Stored documents outlive the code that wrote them. bsonic reads them as follows:
   reading a document with one raise `DocumentDecodeError` instead.
 * **Renamed fields** read their old keys with `read_names=`: a document without the field's
   key reads it from the first old one it has (`name: Attr[str] = field(stored_name="n",
-  read_names=("full_name",))`).
+  read_names=("full_name",))`), and `save()` moves it to the new key. Conditions, sorts and
+  indexes see only the new key, until each document is saved again: `find(User.name == "Ada")`
+  misses a document still stored under `full_name`, though a read decodes it.
 * **A field added later** reads as its default, and a required one makes the read fail.
 * **Anything else** goes through an upgrade, a classmethod marked `@bsonic.upgrade`. It runs only
   for documents that fail to read, gets the document as a `dict` and returns it fixed:
@@ -375,7 +382,9 @@ order = await client.model(Order).get(order_id, customer_id=customer_id)  # read
 - **MongoDB 7.0** needs the whole shard key for `findAndModify` on a sharded collection, where the
   id alone does not do: on servers before 7.1, `update()` (unless `returning=False`), `delete()`,
   `find_one_and_update()`, `find_one_and_delete()` and `get_or_create()` without it raise
-  `ValueError` before any request.
+  `ValueError` before any request. bsonic does not ask whether the collection is sharded, so these
+  calls raise it for every model that declares a shard key, on a standalone server or a replica
+  set of 7.0 too.
 - A unique index must start with the shard key's fields, or MongoDB could not enforce it across
   shards; the class is refused otherwise.
 - `ensure_indexes()` creates the index that supports the shard key, unless a declared index
@@ -415,7 +424,7 @@ that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).
 
 A model declared with `change_stream_images=True` (where its collection is declared) has its
 collection keep the documents before and after each change, which change streams read as
-`change.old` and `change.new`; `client.ensure_indexes()` turns that on. See
+`change.old` and `change.new`; `client.ensure_indexes(Order)` turns that on. See
 [Change streams](change-streams.md#models).
 
 ```python
@@ -430,9 +439,9 @@ class Order(bsonic.Model, collection="orders", change_stream_images=True):
 | `instance.to_document()` | The document as stored: stored names, the id first, enums as their values |
 | `Model.from_document(document)` | An instance of a stored document (of the class its entity names) |
 | `instance.to_dict()` | The values by Python name, embedded documents as dicts |
-| `instance.copy(**changes)` | A new instance with the same values and the same id; `copy(id=bsonic.ObjectId())` for a new document |
+| `instance.copy(**changes)` | A new, unsaved instance with the same values and the same id (the fields bsonic sets start empty, and undeclared keys stay behind); `copy(id=bsonic.ObjectId())` for a new document. It is not bound to a repository (its `save()` raises `RuntimeError`): write it with a repository's `create()` or `put()` |
 | `instance.validate()` | Every field and model validator again |
-| `copy.copy()`, `copy.deepcopy()`, `copy.replace()`, `pickle` | Exact duplicates (an unpickled one is not bound to a repository) |
+| `copy.copy()`, `copy.deepcopy()`, `copy.replace()` (Python 3.13+), `pickle` | Exact duplicates, bound to the instance's repository and its stored document (an unpickled one is not bound) |
 | `==` | The same class and the same values; instances are not hashable |
 
 Instances that bsonic reads are built without `__init__` and without validation: Rust checks

@@ -124,7 +124,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `date`, `timedelta` | UTC datetime at midnight, 64-bit integer of milliseconds |
 | `UUID`, `bsonic.ObjectId` | binary (subtype 4), ObjectId |
 | `Enum` of `str`/`int`/`bool` values, `Literal[...]` | the value |
-| `list[T]`, `tuple[T, ...]`, `set[T]`, `frozenset[T]` | array |
+| `list[T]`, `tuple[T, ...]`, `set[T]`, `frozenset[T]` | array (list and tuple fields take lists and tuples; set fields take any of the four) |
 | `dict[str, T]` | document (keys may not be empty, start with `$` or contain `.`) |
 | a `bsonic.Document` class, a pydantic `BaseModel` | embedded document |
 | `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need `discriminator=`) |
@@ -147,7 +147,8 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 - Every model has `id`, stored as `_id`: a new `ObjectId` by default. Redeclare it for another
   type: `id: Attr[str] = bsonic.id_field()` (required), or
   `id: Attr[UUID] = bsonic.id_field(default_factory=uuid4)`.
-- Automatic fields: `bsonic.created_at()`, `bsonic.updated_at()` (datetimes set on writes),
+- Automatic fields: `bsonic.created_at()` (set by `create()`; `put()` and `save()` keep what the
+  instance holds), `bsonic.updated_at()` (set on every write),
   `bsonic.version()` (`Attr[str]`, a token every write replaces: optimistic locking),
   `bsonic.ttl()` (the datetime that expires the document; `bsonic.ttl(default=None)` with
   `Attr[datetime | None]` for documents that may never expire). Reading one before the first
@@ -188,7 +189,9 @@ class Booking(bsonic.Model, collection="bookings"):
   read, for collections other programs write too.
 - `on_decode_error="skip"` (class keyword, or `query.on_decode_error(...)`) leaves out documents
   that do not fit, with a `document.skipped` event; `"raise"` (default) raises
-  `DocumentDecodeError`; a function returns a replacement or `None`.
+  `DocumentDecodeError`; a function returns a replacement or `None`. It applies to `all()`,
+  `one()`, iteration, `page()` and `batch_get()`; `get()`, `first()`, `refresh()` and writes that
+  return a document always raise (writes after they were applied).
 
 ### Polymorphic models
 
@@ -473,7 +476,7 @@ stream = client.model(Order).watch(resume_after=bsonic.ResumeToken.from_text(sav
 ```
 
 `change.new`/`change.old` (post- and pre-images need `change_stream_images=True` and
-`ensure_indexes()`), `change.id`, `change.update.get(path)`. Streams resume by themselves after
+`client.ensure_indexes(Order)`), `change.id`, `change.update.get(path)`. Streams resume by themselves after
 failovers (`change_stream.resumed`); a dropped collection raises `ChangeStreamInvalidatedError`
 (`.resume_token`), a change that does not decode `ChangeDecodeError` and the stream goes on.
 `client.watch(Order, Payment)` watches several models; `collection.watch()`, `database.watch()`
@@ -611,7 +614,9 @@ async def test_signup(client: bsonic.Client) -> None:
 
 - `testing.inject_fault(client, commands="insert", error="not_primary", times=2)`; also
   `close_connection=True`, `lose_response=True` (applied, answer lost), `write_concern_error=64`,
-  `latency=0.5`; `testing.clear_faults(client)`.
+  `latency=0.5`; `testing.clear_faults(client)`. Commands are MongoDB's: model updates and
+  increments that return the document send `findAndModify`, `count_documents()` an `aggregate`,
+  batches on 8.0 `bulkWrite`.
 - `testing.MemoryStore` shared between clients (`memory_client(store=store)`), `store.reset()`;
   `testing.purge_expired(client)` for TTL indexes; `testing.capture_events(client, "operation.*")`.
 - It refuses, with `UnsupportedFeatureError`: change streams, collations other than the simple
@@ -629,5 +634,8 @@ async def test_signup(client: bsonic.Client) -> None:
   password-protected client certificate keys and zstd compression: a connection string that asks
   for one fails at the first operation with `ConfigurationError`. TLS uses rustls, which does not
   take `tlsAllowInvalidHostnames` or `tlsDisableOCSPEndpointCheck`.
-- Batches report an unknown outcome and do not settle it (section 8).
+- Batches report an unknown outcome and do not settle it (section 8; issue #38).
+- A task cancelled just after its native call finished drops the call's outcome: the write may be
+  applied with no `operation.cancelled` event (issue #52): `refresh()` an instance whose write
+  was cancelled before writing it again.
 - No client-side field level encryption or queryable encryption, and no GridFS API.

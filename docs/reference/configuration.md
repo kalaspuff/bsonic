@@ -5,7 +5,10 @@ each parameter listed here exists in the code and that every parameter in the co
 Durations accept seconds (`float`) or `timedelta`; durations longer than about 31 years
 (1e9 seconds) mean no limit and are capped there. Counts are `int`s (not `float`s or `bool`s);
 other types raise `TypeError`, values out of range `ValueError`, and settings the core checks
-`ConfigurationError`, when the object is created.
+`ConfigurationError`, when the object is created. A `Client`'s connection string is the
+exception: only its scheme is checked then, and it is parsed at first use (`connect()` or the
+first operation), which raises `ConfigurationError` for a bad host or port, an unknown or invalid
+option, or credentials that do not hold together (`auth_source` without a username).
 
 ## `Client(...)`
 
@@ -19,7 +22,7 @@ defines; a keyword argument given overrides it, `None` keeps what it says (else 
 | `app_name` | `None` | The application name the server shows in its logs, `currentOp` and the profiler |
 | `username` | `None` | The user to authenticate as (instead of the connection string's) |
 | `password` | `None` | The user's password; needs `username`; never shown by `repr()` or in messages |
-| `auth_source` | `None` | The database that holds the user's credentials (default: the connection string's database, else `admin`); needs credentials |
+| `auth_source` | `None` | The database that holds the user's credentials (default: the connection string's database, else `admin`); needs a username, which is checked at first use |
 | `connect_timeout` | `None` (10 s) | Time limit to establish a connection |
 | `server_selection_timeout` | `None` (30 s) | How long an operation waits for a suitable server (a primary during a failover, say); then `ServerSelectionError` |
 | `timeout` | `None` (no limit) | Time limit of each operation, waiting for a server included (a change stream's read: beyond its `max_await_time`); then `OperationTimeoutError`, or `WriteOutcomeUnknownError` for a write that was sent |
@@ -62,7 +65,7 @@ A `Client` of an in-memory MongoDB.
 | `server_version` | `None` (`"8.0"`) | The release a new store follows (with `store`, refused: it is the store's) |
 | `topology` | `None` (`"replica_set"`) | The topology of a new store (with `store`, refused) |
 | `default_database` | `"test"` | The database of models whose class names none |
-| `options` | | Every other `Client` option (`app_name`, `timeout`, `retry_writes`, concerns, hooks, `telemetry`, ...); those of connections are not used |
+| `options` | | Every other `Client` option (`app_name`, `timeout`, `retry_writes`, concerns, `telemetry`, ...); those of connections are not used |
 
 ## `bsonic.testing.inject_fault(...)`
 
@@ -72,15 +75,15 @@ command: a read or a write the client retries meets the fault again while it has
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `target` | | A client of an in-memory MongoDB, or its `MemoryStore` (a fault applies to every client of the store) |
-| `commands` | `None` (every command) | The commands it applies to: `"insert"`, `"find"`, `"getMore"`, `"update"`, `"delete"`, `"findAndModify"`, `"aggregate"`, `"bulkWrite"` (a batch, as MongoDB 8.0), `"count"`, `"createIndexes"`, `"commitTransaction"`, ... |
+| `commands` | `None` (every command) | The commands it applies to, by the name of the command sent: `"insert"`, `"find"`, `"getMore"`, `"update"`, `"delete"`, `"findAndModify"`, `"aggregate"`, `"bulkWrite"` (a batch, as MongoDB 8.0; a batch of inserts alone sends `"insert"`), `"count"`, `"createIndexes"`, `"commitTransaction"`, ... `count_documents()` sends an `"aggregate"` (`"count"` matches only `database.command({"count": ...})`), and the writes of a model that return its document (`update()`, `increment()`, `delete()`, ...) a `"findAndModify"`, which `"update"` and `"delete"` miss |
 | `database` | `None` | Only commands on this database |
 | `collection` | `None` | Only commands on this collection |
 | `app_name` | `None` | Only commands of clients with this `app_name` |
 | `error` | `None` | Fail the command, without running it, with this code (`10107`), its name (`"NotWritablePrimary"`) or a short name (`"not_primary"`, `"primary_stepped_down"`, `"shutdown"`, `"interrupted"`, `"network_timeout"`, `"host_unreachable"`, `"exceeded_time_limit"`, `"max_time_expired"`, `"write_conflict"`, `"duplicate_key"`, `"unauthorized"`, `"internal"`) |
 | `message` | `None` (MongoDB's own) | The error's message |
 | `labels` | `None` (those MongoDB and the driver give it) | The error's labels |
-| `close_connection` | `False` | Close the connection before the command runs: a `NetworkError`, nothing applied |
-| `lose_response` | `False` | Run the command, then lose its answer: a `NetworkError`, the write applied (a retry is not applied twice) |
+| `close_connection` | `False` | Close the connection before the command runs: nothing is applied, and the client retries (with `times=1`, the retry succeeds). When the retry fails too, a read raises `NetworkError`, and a write `WriteOutcomeUnknownError` |
+| `lose_response` | `False` | Run the command, then lose its answer as a dropped connection does: a retry is answered with the write's outcome, and not applied twice. Without one (`retry_writes=False`, a standalone deployment) or when it fails too, the write raises `WriteOutcomeUnknownError` although it was applied |
 | `write_concern_error` | `None` | Run the write, then report this write concern error: a code, a name, or `{"code": ..., "codeName": ..., "errmsg": ...}` |
 | `latency` | `None` | Seconds (or a `timedelta`) to wait before the command runs |
 | `times` | `1` | How many matching commands it applies to; `None`: every one until `clear_faults()` |
@@ -142,7 +145,7 @@ OpenTelemetry settings of a client ([observability guide](../guides/observabilit
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `tracing` | `True` | A span per operation (`insert_one`, `find`, each `getMore`, ...) and per transaction |
-| `metrics` | `True` | The `db.client.operation.duration` histogram and the connection pool instruments |
+| `metrics` | `True` | The operations' instruments (`db.client.operation.duration`, `db.client.response.returned_rows`, `bsonic.client.operation.retries`, `bsonic.client.documents_written`, `bsonic.client.bytes`) and the connection pools' (`db.client.connection.*`); see [Metrics](../guides/observability.md#metrics) |
 | `tracer_provider` | `None` (the global one) | The tracer provider to create spans with |
 | `meter_provider` | `None` (the global one) | The meter provider to record metrics with |
 

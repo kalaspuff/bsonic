@@ -50,12 +50,13 @@ or wrote it (or `client.model()` of its class). Writes by id take the values of 
 shard key as keywords, as the repository's methods do.
 
 As the transaction commits, the `before_*` hooks and model validators of its writes run once, in
-the order the writes were registered. The writes go in as few requests as MongoDB allows: on
-MongoDB 8.0 and later, one `bulkWrite` command for the writes to each database; before 8.0, the
-inserts into each collection as one request and every other write as one of its own. Once the
-transaction committed, every instance it wrote is bound and holds what its write left it (an
-updated instance is read again in the transaction, after its writes: one read per collection),
-and its `after_*` hooks run.
+the order the writes were registered. The writes go in as few requests as MongoDB allows, in
+order. On MongoDB 8.0 and later, consecutive writes to one database go as one `bulkWrite` command,
+unless they are all inserts. Inserts alone (on every version), and every write before 8.0, go as
+commands of their kinds: consecutive inserts into one collection as one `insert` command, and every
+other write as a command of its own. Once the transaction committed, every instance it wrote is
+bound and holds what its write left it (an updated instance is read again in the transaction, after
+its writes: one read per collection), and its `after_*` hooks run.
 
 ### Checks
 
@@ -95,7 +96,7 @@ except bsonic.TransactionCanceledError as error:
 | --- | --- |
 | `"ConditionalCheckFailed"` | Matched nothing: its condition or version did not hold (`ConditionalCheckFailedError`, `VersionConflictError`), its document is gone (`DocumentNotFoundError`), or a guard of an update action refused it (`ValidationError`) |
 | `"DuplicateKey"` | A unique index refused it (`DocumentAlreadyExistsError`, `UniqueConstraintError`); the error keeps MongoDB's code, 11000 |
-| MongoDB's code name | MongoDB refused it otherwise (document validation, say) |
+| MongoDB's code name, or `"code N"` | MongoDB refused it otherwise (document validation, say); `"code N"` (`"code 121"`) when the error has no code name, as the error of each write of MongoDB 8.0's `bulkWrite` has none |
 | `"None"` | Did not fail; it was undone with the rest |
 | `"NotSent"` | Came after a write that MongoDB refused, which stopped the request |
 

@@ -41,6 +41,8 @@ recorded in [docs/adr](adr/README.md).
 │  errors.py     the exception tree (native classes, pickling)                 │
 │  types.py      Int64, Binary, Timestamp, Regex, Code, MinKey, MaxKey         │
 │  testing.py    memory_client(), inject_fault(), purge_expired(): for tests   │
+│  __main__.py   the `bsonic` command (`bsonic guide | version | events`)      │
+│  AGENT_GUIDE.md the usage guide that ships in the package (`bsonic guide`)   │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Binding  crates/bsonic-py → bsonic._core (built per CPython, 3.14t+ too)     │
 │  client.rs     CoreClient, CoreCursor, CoreSession, CoreChangeStream         │
@@ -59,9 +61,9 @@ recorded in [docs/adr](adr/README.md).
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Core  crates/bsonic-core (no Python)                                         │
 │  client.rs     Client, Session: validation, timeouts, metrics, slow ops      │
-│  backend/      the Backend port; driver/ implements it on the official driver│
-│                (bulk.rs: bulk writes before MongoDB 8.0, a request per write)│
-│                and memory/ in memory, on the query engine (for tests)        │
+│  backend/      the Backend port; bulk.rs its default bulk_write (inserts by  │
+│                collection, a request per other write); driver/ implements it │
+│                on the official driver, memory/ on the query engine (tests)   │
 │  mql/          the query engine: finds, updates, pipelines over BSON         │
 │  validate.rs   updates, pipelines and replacements checked before sending    │
 │  error.rs      Error, ErrorKind: a small typed set of failures               │
@@ -175,8 +177,8 @@ upserts (`update`), the sorts, skips and limits of finds (`find`, `order`), proj
   slot-based engine, whose answers differ from the classic engine's in arithmetic, errors and
   accumulators: the engine decides as 8.0 does which stages run there, and answers as that
   engine does (`expression::slots`, `Engine`).
-* Differential tests (`tests/mql_differential`) hold it to real 7.0 and 8.0 servers, and
-  [docs/parity](parity/README.md) records their answers.
+* Differential tests (`crates/bsonic-core/tests/mql_differential`) hold it to real 7.0 and 8.0
+  servers, and [docs/parity](parity/README.md) records their answers.
 
 ## Pipelines
 
@@ -452,7 +454,10 @@ These are relied upon across layers; tests cover each of them.
 * **Backends:** implement `bsonic_core::backend::Backend` (and `CursorPort` for cursors) and
   create a client with `Client::with_backend`, as the in-memory backend does.
 * **Events:** add a kind to `event_kinds!` in `crates/bsonic-core/src/events.rs` and to
-  `EventKind` in `python/bsonic/events.py`, then run `scripts/generate_reference.py`.
+  `EventKind` in `python/bsonic/events.py`, then run `scripts/generate_reference.py`. A kind that
+  only the Python layer emits goes after the Rust ones in `EventKind`, and in `PYTHON_EVENT_KINDS`
+  (`python/bsonic/events.py`) with its level and description; `scripts/check_consistency.py`
+  checks both.
 * **Field types:** a `Kind` in `crates/bsonic-py/src/plan.rs` (parsed from what `_schema.py`
   builds), its decoding and encoding, and its check and spec in `_schema.py` (AGENTS.md has the
   checklist). Types that need no Rust go through a codec (`bsonic.Codec`).
@@ -483,3 +488,4 @@ These are relied upon across layers; tests cover each of them.
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |
 | The in-memory MongoDB | `crates/bsonic-core/src/backend/memory/`, `crates/bsonic-py/src/memory.rs`, `python/bsonic/testing.py` |
+| The `bsonic` command and the usage guide in the package | `python/bsonic/__main__.py` (`[project.scripts]` in `pyproject.toml`), `python/bsonic/AGENT_GUIDE.md` |

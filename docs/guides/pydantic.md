@@ -65,14 +65,21 @@ field are markers in its `Annotated[...]`, which pydantic ignores:
 | `bsonic.Id()` | The id: the field `id`, stored as `_id`. |
 
 Pydantic's own options mean what they do for native fields: `default` and `default_factory`,
-`Field(frozen=True)` (the value cannot change once stored: `save()` refuses a change),
-`Field(discriminator=...)`, `description`, and `repr=False`. Bounds and lengths (`ge`, `gt`, `le`,
-`lt`, `min_length`, `max_length`, in `Field(...)` or `Annotated` constraints) are pydantic's to
-check, and bsonic's update actions keep them on the server too: `increment()` of a field with
-`le=10` refuses to go past 10 ([update actions](queries.md)).
+`Field(frozen=True)` (pydantic refuses to assign the field, stored or not, with a `ValidationError`
+of type `frozen_field`, and `save()` refuses with a `ValueError` a changed value that arrives
+otherwise, through `model_copy(update=...)` say), `Field(discriminator=...)`, `description`, and
+`repr=False`. Bounds and lengths (`ge`, `gt`, `le`, `lt`, `min_length`, `max_length`, in
+`Field(...)` or `Annotated` constraints) are pydantic's to check, and bsonic's update actions keep
+them on the server too: `increment()` of a field with `le=10` refuses to go past 10
+([update actions](queries.md)).
 
-Automatic fields default to `None`, and bsonic sets them on every write, whatever the instance
-holds: a request body cannot set `created_at` or `version`.
+Automatic fields default to `None`. Every write replaces `version` and `updated_at`, whatever the
+instance holds, but only `create()` (and `save()` of an instance not yet written) sets
+`created_at`: `put()` keeps the instance's value (it sets one only when the instance has none), and
+`save()` writes a changed one. A request body validated into the model can therefore set
+`created_at`: validate request bodies into a model of their own that has only the fields clients
+choose (`CustomerIn` in [the example](../../examples/pydantic_models.py)), and build or change the
+stored model from its values.
 
 Every model has the field `id`: a new `bsonic.ObjectId` for each instance. A model redeclares it
 for another type; pyright wants `= Field()` on a field without a default that overrides one with
