@@ -293,7 +293,10 @@ read that settled it (a cancelled write still on its way) makes the call's own w
 or meet its own id; the call then settles it again and goes on from there. A write of a batch whose
 outcome is unknown (in `BatchWriteError.failed`) is remembered in the same way. Batches send their
 writes without settling an instance's earlier one; one that succeeds forgets it when it created,
-replaced or deleted the document, or checked the version the instance was read with.
+replaced or deleted the document, or checked the version the instance was read with. A batch
+refuses to queue an `update()` of an instance whose earlier `update()` is unknown and checked no
+version (a model without one, or an instance that was not read): sent again, it could apply twice.
+`refresh()` the instance first.
 
 ```python
 try:
