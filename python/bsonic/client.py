@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import threading
+import time
 from typing import TYPE_CHECKING, Any, Literal, Self, overload, override
 from urllib.parse import unquote
 
@@ -30,22 +31,36 @@ from bsonic.concerns import (
 from bsonic.database import Database
 from bsonic.database import _check_name as _check_database_name
 from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
+from bsonic.middleware import Request, Response
 from bsonic.results import MetricsSnapshot, ServerVersion
 from bsonic.session import DEFAULT_TRANSACTION_TIMEOUT, Session, TransactionReadConcern
+from bsonic.telemetry import (
+    _COLLECTORS,
+    COMMANDS,
+    Collector,
+    Telemetry,
+    TelemetryRecorder,
+    collect,
+    error_description,
+    operation_record,
+    record_fields,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
     from datetime import timedelta
     from types import TracebackType
 
-    from bsonic._core import BsonicError, BulkWriteOutcome, BulkWriteSpec
+    from bsonic._core import BsonicError, BulkWriteOutcome, BulkWriteSpec, CallStats
     from bsonic.batch import BatchWriter
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
     from bsonic.collection import Collection
     from bsonic.concerns import Concerns
     from bsonic.indexes import IndexReport
+    from bsonic.middleware import Middleware
     from bsonic.models import Model
     from bsonic.repository import Repository
+    from bsonic.results import OperationRecord
     from bsonic.types import Timestamp
 
 __all__ = ["DEFAULT_URI", "Client", "Compressor"]
@@ -111,6 +126,9 @@ class Client:
         slow_operation_threshold: Operations slower than this emit ``operation.slow``
             (default: none do).
         logging: How events are logged (default: every event to ``bsonic.*`` loggers).
+        telemetry: OpenTelemetry settings (default: spans and metrics once the application
+            configures an OpenTelemetry SDK; ``None`` turns them off). See
+            :class:`~bsonic.Telemetry`.
         event_buffer: Core events buffered for hooks and logging before new ones are dropped.
         default_database: The database of models whose class names none, and of
             :meth:`collection` (default: the connection string's, ``mongodb://host/app``).
@@ -143,6 +161,7 @@ class Client:
         compressors: Sequence[Compressor] | None = None,
         slow_operation_threshold: float | timedelta | None = None,
         logging: LoggingConfig | None = None,
+        telemetry: Telemetry | None = Telemetry(),  # noqa: B008 - a frozen dataclass
         event_buffer: int = 10_000,
         default_database: str | None = None,
         collection_prefix: str = "",
@@ -202,8 +221,15 @@ class Client:
         _core.validate_config(self._config)
         self._read_preference = read_preference_argument(read_preference)
         self._read_concern = read_concern_argument(read_concern)
+        if telemetry is not None and not isinstance(telemetry, Telemetry):
+            raise TypeError(f"telemetry must be a bsonic.Telemetry or None, got {type(telemetry).__name__}")
         self.events = EventDispatcher(logging)
         self.events.on_change(self._update_event_filter)
+        self.telemetry = telemetry
+        self._recorder = TelemetryRecorder(telemetry, uri)
+        # The middleware as a tuple, replaced (never changed) when one is added or removed: a call
+        # runs the chain it started with.
+        self._middleware: tuple[Middleware, ...] = ()
         self._core_client: CoreClient | None = None
         self._connect_lock = LoopLocal(asyncio.Lock)
         # Event loops of several threads may use the client at once (on free-threaded Python, in
@@ -253,6 +279,7 @@ class Client:
                     await created.close()
                 else:
                     self._update_event_filter()
+                    self._recorder.watch_pools(self)
                     self.events.emit(
                         EventKind.CLIENT_CONNECTED,
                         "client created",
@@ -271,6 +298,174 @@ class Client:
             core = self._core_client
             if core is not None:
                 self._dispatch_buffered(core)
+
+    async def _call[T](
+        self,
+        operation: str,
+        target: Database | Collection | None,
+        perform: Callable[[CallStats | None], Awaitable[T]],
+        *,
+        command: str | None = None,
+        session: Session | None = None,
+    ) -> T:
+        """Runs one operation: ``perform(stats)`` makes the native call, through middleware and telemetry.
+
+        The layers above call the core through this (``_run`` is for calls that are no
+        operation). When nothing observes operations (no middleware, collector, OpenTelemetry SDK
+        or listener of ``operation.*``), it awaits the call and delivers its events, as ``_run``
+        does; otherwise it passes a ``CallStats`` to ``perform``, and records what the call did.
+
+        Args:
+            operation: bsonic's name of the operation (a key of ``telemetry.COMMANDS``).
+            target: The database or collection it acts on, if any.
+            perform: Makes the native call with ``stats=`` the argument (``None`` or a
+                ``CallStats``); middleware that runs it again calls it again.
+            command: The command's name, for ``command()`` (default: the operation's command).
+            session: The session it runs in, if any (its transaction's span is the span's parent).
+        """
+        recorder = self._recorder
+        if not (
+            self._middleware
+            or _COLLECTORS.get()
+            or (not recorder.off and recorder.active())
+            or self.events.wants_operations()
+        ):
+            try:
+                return await perform(None)
+            finally:
+                core = self._core_client
+                if core is not None:
+                    self._dispatch_buffered(core)
+        if target is None:
+            database, collection, model = None, None, None
+        elif isinstance(target, Database):
+            database, collection, model = target.name, None, None
+        else:
+            database, collection, model = target._database.name, target._name, target._model
+        request = Request(
+            operation=operation,
+            command=command or COMMANDS[operation],
+            database=database,
+            collection=collection,
+            model=model,
+            session=session,
+        )
+        chain = self._middleware
+        if not chain:
+            output, _ = await self._observe(request, perform)
+            return output
+        response = await self._chain(chain, 0, request, perform)
+        return response.output
+
+    async def _chain(
+        self,
+        chain: tuple[Middleware, ...],
+        index: int,
+        request: Request,
+        perform: Callable[[CallStats | None], Awaitable[Any]],
+    ) -> Response:
+        if index == len(chain):
+            output, record = await self._observe(request, perform)
+            return Response(output=output, record=record)
+
+        async def call_next(given: Request) -> Response:
+            if given is not request:
+                raise ValueError(
+                    "middleware must pass call_next() the request it was given: a request names what the "
+                    "operation sends, which middleware cannot change (put what middleware share in request.context)"
+                )
+            return await self._chain(chain, index + 1, request, perform)
+
+        middleware = chain[index]
+        response = await middleware(request, call_next)
+        if not isinstance(response, Response):
+            name = getattr(middleware, "__qualname__", None) or type(middleware).__qualname__
+            raise TypeError(
+                f"middleware {name} returned {type(response).__name__} for {request.operation}, not a Response: "
+                "return the Response that call_next(request) returned (the operation was sent if it called call_next)"
+            )
+        return response
+
+    async def _observe[T](
+        self, request: Request, perform: Callable[[CallStats | None], Awaitable[T]]
+    ) -> tuple[T, OperationRecord]:
+        """Runs the native call with statistics, in a span, and records it."""
+        stats = _core.CallStats()
+        recorder = self._recorder
+        tracer = recorder.recording_tracer()
+        span = None
+        model = request.model.__name__ if request.model is not None else None
+        if tracer is not None and (
+            # A change stream asks for changes every second or so: its batches are traced only
+            # within a trace the application started, not as a trace each.
+            request.operation != "watch_get_more" or recorder.current_span().get_span_context().is_valid
+        ):
+            span = recorder.start_span(
+                tracer,
+                request.operation,
+                request.command,
+                request.database,
+                request.collection,
+                model,
+                parent=_transaction_parent(recorder, request.session),
+            )
+        started = time.perf_counter()
+        try:
+            output = await perform(stats)
+        except BaseException as error:
+            record = operation_record(
+                request.operation,
+                request.command,
+                request.database,
+                request.collection,
+                model,
+                stats,
+                time.perf_counter() - started,
+                error,
+            )
+            if span is not None:
+                recorder.finish_span(span, record, error)
+            self._finished(record, error)
+            raise
+        record = operation_record(
+            request.operation,
+            request.command,
+            request.database,
+            request.collection,
+            model,
+            stats,
+            time.perf_counter() - started,
+            None,
+        )
+        if span is not None:
+            recorder.finish_span(span, record, None)
+        self._finished(record, None)
+        return output, record
+
+    def _finished(self, record: OperationRecord, error: BaseException | None) -> None:
+        """Records a finished operation: metrics, collectors, its events and ``operation.*``."""
+        recorder = self._recorder
+        if recorder.recording_metrics():
+            recorder.record_metrics(record)
+        for collector in _COLLECTORS.get():
+            collector.records.append(record)
+        core = self._core_client
+        if core is not None:
+            self._dispatch_buffered(core)
+        events = self.events
+        target = record.collection or record.database
+        what = f"{record.operation} {target}" if target else record.operation
+        if error is None:
+            if events.wants(EventKind.OPERATION_SUCCEEDED):
+                events.emit(
+                    EventKind.OPERATION_SUCCEEDED, f"{what} took {record.duration * 1000:.1f} ms", record_fields(record)
+                )
+        elif events.wants(EventKind.OPERATION_FAILED):
+            events.emit(
+                EventKind.OPERATION_FAILED,
+                error_description(what, error) + f" after {record.duration * 1000:.1f} ms",
+                record_fields(record, error),
+            )
 
     def _update_event_filter(self) -> None:
         # Under the lock: hooks subscribed from two threads at once must not leave the kinds of
@@ -404,6 +599,80 @@ class Client:
 
             return decorator
         return self.events.subscribe(pattern, hook)
+
+    def use(self, middleware: Middleware) -> Callable[[], None]:
+        """Adds middleware around every operation (the first added runs outermost).
+
+        Middleware receives the :class:`~bsonic.Request` and a ``call_next`` that runs the rest of
+        the chain and the operation, and returns the :class:`~bsonic.Response`::
+
+            async def timed(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
+                response = await call_next(request)
+                if response.record.duration > 0.1:
+                    audit.warning("slow %s on %s", request.operation, request.collection)
+                return response
+
+
+            client.use(timed)
+
+        An operation runs the middleware registered when it starts: adding or removing one (also
+        from inside a middleware, or from another task) applies to operations that start
+        afterwards. Middleware that calls ``call_next`` again sends the operation again (a
+        ``get_more`` fetches the next batch). Middleware that returns no ``Response`` makes the
+        operation raise ``TypeError``, after it was sent if the middleware called ``call_next``.
+
+        Returns:
+            A function that removes it.
+        """
+        if not callable(middleware):
+            raise TypeError(f"middleware must be an async function of (request, call_next), got {middleware!r}")
+        with self._lock:
+            self._middleware = (*self._middleware, middleware)
+
+        def remove() -> None:
+            with self._lock:
+                chain = list(self._middleware)
+                if middleware in chain:
+                    chain.remove(middleware)
+                    self._middleware = tuple(chain)
+
+        return remove
+
+    @contextlib.contextmanager
+    def _model_span(self, model: type, operation: str) -> Generator[None]:
+        """A span around a model-level operation, for the model layer: ``with client._model_span(User, "save"):``.
+
+        An ``INTERNAL`` span named ``User.save`` (attributes ``bsonic.model``,
+        ``bsonic.operation``), current in the block, so that the spans of the commands the block
+        sends are its children; it fails with the block's exception (its class, never its
+        message). Without tracing it costs one check. Commands of a repository's collection name
+        their model already (``Collection._model``), with or without this span.
+        """
+        recorder = self._recorder
+        span = (
+            None
+            if recorder.off
+            else recorder.start_internal(
+                f"{model.__name__}.{operation}", {"bsonic.model": model.__name__, "bsonic.operation": operation}
+            )
+        )
+        if span is None:
+            yield
+            return
+        try:
+            with recorder.use(span):
+                yield
+        except BaseException as error:
+            recorder.fail(span, operation, error)
+            raise
+        finally:
+            span.end()
+
+    @contextlib.contextmanager
+    def collect(self) -> Generator[Collector]:
+        """Collects every operation made in the block (see :func:`bsonic.collect`)."""
+        with collect() as collector:
+            yield collector
 
     def metrics(self) -> MetricsSnapshot:
         """Counters kept by the core since the client connected (or :meth:`reset_metrics`)."""
@@ -572,7 +841,7 @@ class Client:
     async def ping(self) -> None:
         """Checks that a server answers (waits up to ``server_selection_timeout`` for one)."""
         core = self._core_client or await self._core()
-        await self._run(core.ping())
+        await self._call("ping", None, lambda stats: core.ping(stats=stats))
 
     async def server_version(self) -> ServerVersion:
         """The version of the deployment's servers (bsonic supports MongoDB 7.0 and later).
@@ -589,7 +858,7 @@ class Client:
                 ...  # the bulkWrite command exists
         """
         core = self._core_client or await self._core()
-        major, minor, patch = await self._run(core.server_version())
+        major, minor, patch = await self._call("server_version", None, lambda stats: core.server_version(stats=stats))
         return ServerVersion(major, minor, patch)
 
     # ---- batches -------------------------------------------------------------------------
@@ -633,7 +902,12 @@ class Client:
 
         core = await scoped_core(self, concerns)
         native = await _native(self, session)
-        return await self._run(core.bulk_write(writes, ordered=ordered, session=native))
+        return await self._call(
+            "bulk_write",
+            None,
+            lambda stats: core.bulk_write(writes, ordered=ordered, session=native, stats=stats),
+            session=session,
+        )
 
     # ---- sessions and transactions -------------------------------------------------------
 
@@ -781,7 +1055,7 @@ class Client:
             collation=collation,
             comment=comment,
         )
-        return change_stream(self, None, None, stages, options)
+        return change_stream(self, None, stages, options)
 
     def watch_raw_batches(
         self,
@@ -819,16 +1093,34 @@ class Client:
             collation=collation,
             comment=comment,
         )
-        return raw_batch_change_stream(self, None, None, stages, options)
+        return raw_batch_change_stream(self, None, stages, options)
 
     async def list_database_names(self) -> list[str]:
         """The names of the deployment's databases."""
         core = self._core_client or await self._core()
-        return await self._run(core.list_database_names())
+        return await self._call("list_database_names", None, lambda stats: core.list_database_names(stats=stats))
 
     async def drop_database(self, name: str) -> None:
         """Deletes the database ``name`` and everything in it (nothing happens if it does not exist)."""
         await self.database(name).drop()
+
+
+def _transaction_parent(recorder: TelemetryRecorder, session: Session | None) -> Any:
+    """The span of the transaction an operation runs in, when the operation's span should be its child.
+
+    An operation of a transaction started with ``start_transaction()`` is a child of the
+    transaction's span while the application has not started a span of its own since (in
+    ``run_transaction()``, the transaction's span is the current one already).
+    """
+    if session is None:
+        return None
+    span = session._transaction_span
+    if span is None:
+        return None
+    current = recorder.current_span()
+    if current is session._transaction_outer or not current.get_span_context().is_valid:
+        return span
+    return None
 
 
 def _uri_database(uri: str) -> str | None:

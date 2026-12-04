@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
     from bsonic._core import CoreChangeStream
     from bsonic.client import Client
+    from bsonic.collection import Collection
+    from bsonic.database import Database
 
 __all__ = ["ChangeStream", "FullDocument", "FullDocumentBeforeChange", "RawBatchChangeStream", "ResumeToken"]
 
@@ -119,10 +121,12 @@ def watch_arguments(
 class _Stream[T]:
     """What both kinds of change streams share: opening, batches, the resume token, closing."""
 
-    __slots__ = ("_client", "_closed", "_core", "_lock", "_open", "_resume_token")
+    __slots__ = ("_client", "_closed", "_core", "_lock", "_open", "_resume_token", "_target")
 
-    def __init__(self, client: Client, open_stream: Open[T]) -> None:
+    def __init__(self, client: Client, open_stream: Open[T], target: Database | Collection | None = None) -> None:
         self._client = client
+        # What each batch (``watch_get_more``) is recorded against.
+        self._target = target
         self._open: Open[T] | None = open_stream
         self._core: CoreChangeStream[T] | None = None
         self._resume_token: ResumeToken | None = None
@@ -168,7 +172,9 @@ class _Stream[T]:
         if core is None or self._closed:
             return None
         try:
-            batch, token = await self._client._run(core.next_batch())
+            batch, token = await self._client._call(
+                "watch_get_more", self._target, lambda stats: core.next_batch(stats=stats)
+            )
         finally:
             if core.exhausted:  # ended: an invalidation, or an error it cannot go on after
                 self._core = None
@@ -234,8 +240,10 @@ class ChangeStream(_Stream[list[Document]]):
 
     __slots__ = ("_batch_token", "_buffer")
 
-    def __init__(self, client: Client, open_stream: Open[list[Document]]) -> None:
-        super().__init__(client, open_stream)
+    def __init__(
+        self, client: Client, open_stream: Open[list[Document]], target: Database | Collection | None = None
+    ) -> None:
+        super().__init__(client, open_stream, target)
         self._buffer: deque[Document] = deque()
         self._batch_token: ResumeToken | None = None
 
@@ -326,8 +334,10 @@ class RawBatchChangeStream(_Stream[RawBatch]):
 
     __slots__ = ("_pending",)
 
-    def __init__(self, client: Client, open_stream: Open[RawBatch]) -> None:
-        super().__init__(client, open_stream)
+    def __init__(
+        self, client: Client, open_stream: Open[RawBatch], target: Database | Collection | None = None
+    ) -> None:
+        super().__init__(client, open_stream, target)
         # The opening's batch, with its token, until the first read returns it.
         self._pending: tuple[RawBatch, ResumeToken | None] | None = None
 
@@ -397,38 +407,57 @@ class RawBatchChangeStream(_Stream[RawBatch]):
         return batch if batch is not None and len(batch) else None
 
 
+def _names(target: Database | Collection | None) -> tuple[str | None, str | None]:
+    """The database and the collection a change stream watches (``None``: all of them)."""
+    if target is None:
+        return None, None
+    from bsonic.database import Database
+
+    if isinstance(target, Database):
+        return target.name, None
+    return target._database.name, target._name
+
+
 def change_stream(
     client: Client,
-    database: str | None,
-    collection: str | None,
+    target: Database | Collection | None,
     pipeline: list[Mapping[str, Any]],
     options: dict[str, Any],
     concerns: Concerns = NONE,
 ) -> ChangeStream:
-    """A :class:`ChangeStream` of ``database.collection`` (the database's, or the deployment's, with ``None``).
+    """A :class:`ChangeStream` of a collection, a database or (``None``) the deployment.
 
     It reads with the read preference and read concern of ``concerns``, else the client's.
     """
+    database, collection = _names(target)
 
     async def open_stream() -> CoreChangeStream[list[Document]]:
         core = await scoped_core(client, concerns)
-        return await client._run(core.watch(database, collection, pipeline, raw=False, **options))
+        return await client._call(
+            "watch",
+            target,
+            lambda stats: core.watch(database, collection, pipeline, raw=False, stats=stats, **options),
+        )
 
-    return ChangeStream(client, open_stream)
+    return ChangeStream(client, open_stream, target)
 
 
 def raw_batch_change_stream(
     client: Client,
-    database: str | None,
-    collection: str | None,
+    target: Database | Collection | None,
     pipeline: list[Mapping[str, Any]],
     options: dict[str, Any],
     concerns: Concerns = NONE,
 ) -> RawBatchChangeStream:
-    """A :class:`RawBatchChangeStream` of ``database.collection`` (or the database's, or the deployment's)."""
+    """A :class:`RawBatchChangeStream` of a collection, a database or (``None``) the deployment."""
+    database, collection = _names(target)
 
     async def open_stream() -> CoreChangeStream[RawBatch]:
         core = await scoped_core(client, concerns)
-        return await client._run(core.watch(database, collection, pipeline, raw=True, **options))
+        return await client._call(
+            "watch",
+            target,
+            lambda stats: core.watch(database, collection, pipeline, raw=True, stats=stats, **options),
+        )
 
-    return RawBatchChangeStream(client, open_stream)
+    return RawBatchChangeStream(client, open_stream, target)

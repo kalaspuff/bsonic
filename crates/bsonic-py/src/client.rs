@@ -19,7 +19,7 @@ use bsonic_core::backend::{
 use bsonic_core::bson::{RawDocumentBuf, Timestamp};
 use bsonic_core::config::WriteConcernConfig;
 use bsonic_core::events::EventKind;
-use bsonic_core::metrics::LATENCY_BUCKETS_MS;
+use bsonic_core::metrics::{CallStats, LATENCY_BUCKETS_MS};
 use bsonic_core::{Client, ClientConfig, Concerns, Namespace, Session};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -93,6 +93,80 @@ fn documents(values: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<RawDocumentB
         encoded.push(encode(&value?, &format!("{what}[{position}]"), false)?);
     }
     Ok(encoded)
+}
+
+/// What one operation did, for the Python layer's operation records and spans: pass one as
+/// `stats=` to an operation (or to a cursor's `next_batch`), and read it once the awaitable has
+/// resolved. Operations without it record nothing extra.
+#[pyclass(name = "CallStats", module = "bsonic._core", frozen)]
+#[derive(Default)]
+pub struct PyCallStats {
+    inner: Arc<CallStats>,
+}
+
+#[pymethods]
+impl PyCallStats {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seconds the operation took in the core (the time `client.metrics()` records).
+    #[getter]
+    fn duration(&self) -> f64 {
+        self.inner.duration().as_secs_f64()
+    }
+
+    /// Commands sent: one (or one per batch of a large insert), and one for each retry of the
+    /// driver (zero when none was sent).
+    #[getter]
+    fn attempts(&self) -> u32 {
+        self.inner.attempts()
+    }
+
+    /// Commands the driver sent again after a retryable error.
+    #[getter]
+    fn retries(&self) -> u32 {
+        self.inner.retries()
+    }
+
+    /// Documents the server returned.
+    #[getter]
+    fn documents_read(&self) -> u64 {
+        self.inner.documents_read()
+    }
+
+    /// The BSON size of the documents the server returned.
+    #[getter]
+    fn bytes_read(&self) -> u64 {
+        self.inner.bytes_read()
+    }
+
+    /// Documents the server reported inserted, modified, replaced, upserted or deleted.
+    #[getter]
+    fn documents_written(&self) -> u64 {
+        self.inner.documents_written()
+    }
+
+    /// The BSON size of the documents, replacements and updates sent to be written.
+    #[getter]
+    fn bytes_written(&self) -> u64 {
+        self.inner.bytes_written()
+    }
+}
+
+/// `future`, recording its statistics in `stats` when there are some to record.
+fn observed<F: Future<Output = Deferred> + Send + 'static>(
+    stats: Option<PyRef<'_, PyCallStats>>,
+    future: F,
+) -> impl Future<Output = Deferred> + Send + 'static {
+    let stats = stats.map(|stats| Arc::clone(&stats.inner));
+    async move {
+        match stats {
+            Some(stats) => stats.observe(future).await,
+            None => future.await,
+        }
+    }
 }
 
 /// The outcome of a finished call, converted to Python on the event loop's thread.
@@ -466,6 +540,19 @@ impl PyCoreClient {
     {
         future_into_py_in(py, self.pid, fut)
     }
+
+    /// [`Self::run`] for an operation, whose statistics go to `stats` when the caller observes them.
+    fn observe<'py, F>(
+        &self,
+        py: Python<'py>,
+        stats: Option<PyRef<'py, PyCallStats>>,
+        fut: F,
+    ) -> PyResult<Bound<'py, PyAny>>
+    where
+        F: Future<Output = Deferred> + Send + 'static,
+    {
+        future_into_py_in(py, self.pid, observed(stats, fut))
+    }
 }
 
 #[pymethods]
@@ -527,58 +614,85 @@ impl PyCoreClient {
         })
     }
 
-    fn ping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, stats = None))]
+    fn ping<'py>(&self, py: Python<'py>, stats: Option<PyRef<'py, PyCallStats>>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
-        self.run(py, async move { finish(client.ping().await, |py, ()| Ok(py.None())) })
+        self.observe(py, stats, async move { finish(client.ping().await, |py, ()| Ok(py.None())) })
     }
 
     /// The deployment's version, `(major, minor, patch)` (awaitable; the core asks once per client).
-    fn server_version<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, stats = None))]
+    fn server_version<'py>(
+        &self,
+        py: Python<'py>,
+        stats: Option<PyRef<'py, PyCallStats>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             finish(client.server_version().await, |py, version| {
                 (version.major, version.minor, version.patch).into_py_any(py)
             })
         })
     }
 
-    #[pyo3(signature = (database, command, *, session = None))]
+    #[pyo3(signature = (database, command, *, session = None, stats = None))]
     fn command<'py>(
         &self,
         py: Python<'py>,
         database: String,
         command: &Bound<'py, PyAny>,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
         let command = encode(command, "command", false)?;
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             finish(client.command(&database, command, session.as_ref()).await, |py, reply| {
                 Ok(decode_document(py, &reply)?.into_any().unbind())
             })
         })
     }
 
-    fn list_database_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, stats = None))]
+    fn list_database_names<'py>(
+        &self,
+        py: Python<'py>,
+        stats: Option<PyRef<'py, PyCallStats>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
-        self.run(py, async move { finish(client.list_database_names().await, |py, names| names.into_py_any(py)) })
-    }
-
-    fn drop_database<'py>(&self, py: Python<'py>, database: String) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client()?;
-        self.run(py, async move { finish(client.drop_database(&database).await, |py, ()| Ok(py.None())) })
-    }
-
-    fn list_collection_names<'py>(&self, py: Python<'py>, database: String) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client()?;
-        self.run(
+        self.observe(
             py,
-            async move { finish(client.list_collection_names(&database).await, |py, names| names.into_py_any(py)) },
+            stats,
+            async move { finish(client.list_database_names().await, |py, names| names.into_py_any(py)) },
         )
     }
 
-    #[pyo3(signature = (database, collection, document, *, session = None))]
+    #[pyo3(signature = (database, *, stats = None))]
+    fn drop_database<'py>(
+        &self,
+        py: Python<'py>,
+        database: String,
+        stats: Option<PyRef<'py, PyCallStats>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client()?;
+        self.observe(py, stats, async move { finish(client.drop_database(&database).await, |py, ()| Ok(py.None())) })
+    }
+
+    #[pyo3(signature = (database, *, stats = None))]
+    fn list_collection_names<'py>(
+        &self,
+        py: Python<'py>,
+        database: String,
+        stats: Option<PyRef<'py, PyCallStats>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client()?;
+        self.observe(py, stats, async move {
+            finish(client.list_collection_names(&database).await, |py, names| names.into_py_any(py))
+        })
+    }
+
+    #[pyo3(signature = (database, collection, document, *, session = None, stats = None))]
     fn insert_one<'py>(
         &self,
         py: Python<'py>,
@@ -586,19 +700,21 @@ impl PyCoreClient {
         collection: String,
         document: &Bound<'py, PyAny>,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
         let document = encode(document, "document", true)?;
         let namespace = Namespace::new(database, collection);
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             finish(client.insert_one(&namespace, document, session.as_ref()).await, |py, id| {
                 Ok(decode_value(py, id.as_raw_bson_ref())?.unbind())
             })
         })
     }
 
-    #[pyo3(signature = (database, collection, documents, *, ordered = true, session = None))]
+    #[pyo3(signature = (database, collection, documents, *, ordered = true, session = None, stats = None))]
+    #[allow(clippy::too_many_arguments)]
     fn insert_many<'py>(
         &self,
         py: Python<'py>,
@@ -607,6 +723,7 @@ impl PyCoreClient {
         documents: &Bound<'py, PyAny>,
         ordered: bool,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
@@ -618,7 +735,7 @@ impl PyCoreClient {
             encoded.push(encode(&document?, &format!("documents[{position}]"), true)?);
         }
         let namespace = Namespace::new(database, collection);
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             finish(client.insert_many(&namespace, encoded, ordered, session.as_ref()).await, |py, ids| {
                 let list = PyList::empty(py);
                 for id in &ids {
@@ -631,13 +748,14 @@ impl PyCoreClient {
 
     /// Runs writes on any collections, each with an outcome of its own (awaitable): see
     /// `bulk_write_of` for the writes and `bulk_write_output` for what it returns.
-    #[pyo3(signature = (writes, *, ordered = false, session = None))]
+    #[pyo3(signature = (writes, *, ordered = false, session = None, stats = None))]
     fn bulk_write<'py>(
         &self,
         py: Python<'py>,
         writes: &Bound<'py, PyAny>,
         ordered: bool,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
@@ -645,13 +763,12 @@ impl PyCoreClient {
         for (position, write) in writes.try_iter()?.enumerate() {
             parsed.push(bulk_write_of(&write?, position)?);
         }
-        self.run(
-            py,
-            async move { finish(client.bulk_write(parsed, ordered, session.as_ref()).await, bulk_write_output) },
-        )
+        self.observe(py, stats, async move {
+            finish(client.bulk_write(parsed, ordered, session.as_ref()).await, bulk_write_output)
+        })
     }
 
-    #[pyo3(signature = (database, collection, filter, *, projection = None, sort = None, skip = None, limit = None, batch_size = None, hint = None, max_time = None, allow_disk_use = None, collation = None, comment = None, raw = false, session = None))]
+    #[pyo3(signature = (database, collection, filter, *, projection = None, sort = None, skip = None, limit = None, batch_size = None, hint = None, max_time = None, allow_disk_use = None, collation = None, comment = None, raw = false, session = None, stats = None))]
     #[allow(clippy::too_many_arguments)]
     fn find<'py>(
         &self,
@@ -671,6 +788,7 @@ impl PyCoreClient {
         comment: Option<String>,
         raw: bool,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
@@ -690,13 +808,13 @@ impl PyCoreClient {
         };
         let namespace = Namespace::new(database, collection);
         let pid = self.pid;
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             let page = client.find(&namespace, request, session.as_ref()).await;
             finish_page(client, pid, session, page, Output::of(raw))
         })
     }
 
-    #[pyo3(signature = (database, collection, filter, *, projection = None, sort = None, skip = None, hint = None, max_time = None, collation = None, comment = None, raw = false, session = None))]
+    #[pyo3(signature = (database, collection, filter, *, projection = None, sort = None, skip = None, hint = None, max_time = None, collation = None, comment = None, raw = false, session = None, stats = None))]
     #[allow(clippy::too_many_arguments)]
     fn find_one<'py>(
         &self,
@@ -713,6 +831,7 @@ impl PyCoreClient {
         comment: Option<String>,
         raw: bool,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
@@ -726,14 +845,14 @@ impl PyCoreClient {
             ..Default::default()
         };
         let namespace = Namespace::new(database, collection);
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             finish(client.find_one(&namespace, request, session.as_ref()).await, move |py, document| {
                 one_document(py, document, raw)
             })
         })
     }
 
-    #[pyo3(signature = (database, collection, filter, *, update = None, replacement = None, sort = None, projection = None, upsert = false, return_after = false, array_filters = None, max_time = None, hint = None, collation = None, comment = None, raw = false, session = None))]
+    #[pyo3(signature = (database, collection, filter, *, update = None, replacement = None, sort = None, projection = None, upsert = false, return_after = false, array_filters = None, max_time = None, hint = None, collation = None, comment = None, raw = false, session = None, stats = None))]
     #[allow(clippy::too_many_arguments)]
     fn find_and_modify<'py>(
         &self,
@@ -754,6 +873,7 @@ impl PyCoreClient {
         comment: Option<String>,
         raw: bool,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
@@ -787,14 +907,14 @@ impl PyCoreClient {
             options: query_options(hint, collation, comment)?,
         };
         let namespace = Namespace::new(database, collection);
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             finish(client.find_and_modify(&namespace, request, session.as_ref()).await, move |py, document| {
                 one_document(py, document, raw)
             })
         })
     }
 
-    #[pyo3(signature = (database, collection, filter, update, *, many = false, upsert = false, array_filters = None, hint = None, collation = None, comment = None, session = None))]
+    #[pyo3(signature = (database, collection, filter, update, *, many = false, upsert = false, array_filters = None, hint = None, collation = None, comment = None, session = None, stats = None))]
     #[allow(clippy::too_many_arguments)]
     fn update<'py>(
         &self,
@@ -810,6 +930,7 @@ impl PyCoreClient {
         collation: Option<&Bound<'py, PyAny>>,
         comment: Option<String>,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
@@ -830,10 +951,12 @@ impl PyCoreClient {
             options: query_options(hint, collation, comment)?,
         };
         let namespace = Namespace::new(database, collection);
-        self.run(py, async move { finish(client.update(&namespace, request, session.as_ref()).await, update_output) })
+        self.observe(py, stats, async move {
+            finish(client.update(&namespace, request, session.as_ref()).await, update_output)
+        })
     }
 
-    #[pyo3(signature = (database, collection, filter, replacement, *, upsert = false, hint = None, collation = None, comment = None, session = None))]
+    #[pyo3(signature = (database, collection, filter, replacement, *, upsert = false, hint = None, collation = None, comment = None, session = None, stats = None))]
     #[allow(clippy::too_many_arguments)]
     fn replace_one<'py>(
         &self,
@@ -847,6 +970,7 @@ impl PyCoreClient {
         collation: Option<&Bound<'py, PyAny>>,
         comment: Option<String>,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
@@ -857,13 +981,12 @@ impl PyCoreClient {
             options: query_options(hint, collation, comment)?,
         };
         let namespace = Namespace::new(database, collection);
-        self.run(
-            py,
-            async move { finish(client.replace_one(&namespace, request, session.as_ref()).await, update_output) },
-        )
+        self.observe(py, stats, async move {
+            finish(client.replace_one(&namespace, request, session.as_ref()).await, update_output)
+        })
     }
 
-    #[pyo3(signature = (database, collection, filter, *, many = false, hint = None, collation = None, comment = None, session = None))]
+    #[pyo3(signature = (database, collection, filter, *, many = false, hint = None, collation = None, comment = None, session = None, stats = None))]
     #[allow(clippy::too_many_arguments)]
     fn delete<'py>(
         &self,
@@ -876,6 +999,7 @@ impl PyCoreClient {
         collation: Option<&Bound<'py, PyAny>>,
         comment: Option<String>,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
@@ -885,12 +1009,12 @@ impl PyCoreClient {
             options: query_options(hint, collation, comment)?,
         };
         let namespace = Namespace::new(database, collection);
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             finish(client.delete(&namespace, request, session.as_ref()).await, |py, count| count.into_py_any(py))
         })
     }
 
-    #[pyo3(signature = (database, collection, filter, *, skip = None, limit = None, max_time = None, hint = None, collation = None, comment = None, session = None))]
+    #[pyo3(signature = (database, collection, filter, *, skip = None, limit = None, max_time = None, hint = None, collation = None, comment = None, session = None, stats = None))]
     #[allow(clippy::too_many_arguments)]
     fn count_documents<'py>(
         &self,
@@ -905,6 +1029,7 @@ impl PyCoreClient {
         collation: Option<&Bound<'py, PyAny>>,
         comment: Option<String>,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
@@ -916,14 +1041,14 @@ impl PyCoreClient {
             options: query_options(hint, collation, comment)?,
         };
         let namespace = Namespace::new(database, collection);
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             finish(client.count_documents(&namespace, request, session.as_ref()).await, |py, count| {
                 count.into_py_any(py)
             })
         })
     }
 
-    #[pyo3(signature = (database, collection, pipeline, *, batch_size = None, max_time = None, allow_disk_use = None, let_vars = None, hint = None, collation = None, comment = None, raw = false, session = None))]
+    #[pyo3(signature = (database, collection, pipeline, *, batch_size = None, max_time = None, allow_disk_use = None, let_vars = None, hint = None, collation = None, comment = None, raw = false, session = None, stats = None))]
     #[allow(clippy::too_many_arguments)]
     fn aggregate<'py>(
         &self,
@@ -940,6 +1065,7 @@ impl PyCoreClient {
         comment: Option<String>,
         raw: bool,
         session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let session = session_of(session)?;
@@ -953,7 +1079,7 @@ impl PyCoreClient {
         };
         let namespace = Namespace::new(database, collection);
         let pid = self.pid;
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             let page = client.aggregate(&namespace, request, session.as_ref()).await;
             finish_page(client, pid, session, page, Output::of(raw))
         })
@@ -967,6 +1093,7 @@ impl PyCoreClient {
         database, collection, pipeline, *, full_document = None, full_document_before_change = None,
         resume_after = None, start_after = None, start_at_operation_time = None, batch_size = None,
         max_await_time = None, show_expanded_events = None, collation = None, comment = None, raw = false,
+        stats = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn watch<'py>(
@@ -986,6 +1113,7 @@ impl PyCoreClient {
         collation: Option<&Bound<'py, PyAny>>,
         comment: Option<String>,
         raw: bool,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let target = match (database, collection) {
@@ -1021,7 +1149,7 @@ impl PyCoreClient {
         let pid = self.pid;
         let output = Output::of(raw);
         let max_await_time = request.max_await_time;
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             match client.watch(target, request).await {
                 Ok(port) => Deferred::new(move |py| {
                     Ok(Py::new(py, PyCoreChangeStream::new(client, pid, port, max_await_time, output))?.into_any())
@@ -1031,12 +1159,14 @@ impl PyCoreClient {
         })
     }
 
+    #[pyo3(signature = (database, collection, indexes, *, stats = None))]
     fn create_indexes<'py>(
         &self,
         py: Python<'py>,
         database: String,
         collection: String,
         indexes: Vec<IndexArg<'py>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let indexes = indexes
@@ -1045,42 +1175,57 @@ impl PyCoreClient {
             .map(|(position, index)| index.into_core(position))
             .collect::<PyResult<_>>()?;
         let namespace = Namespace::new(database, collection);
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             finish(client.create_indexes(&namespace, indexes).await, |py, names| names.into_py_any(py))
         })
     }
 
-    fn list_indexes<'py>(&self, py: Python<'py>, database: String, collection: String) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (database, collection, *, stats = None))]
+    fn list_indexes<'py>(
+        &self,
+        py: Python<'py>,
+        database: String,
+        collection: String,
+        stats: Option<PyRef<'py, PyCallStats>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let namespace = Namespace::new(database, collection);
         let pid = self.pid;
-        self.run(py, async move {
+        self.observe(py, stats, async move {
             let page = client.list_indexes(&namespace).await;
             finish_page(client, pid, None, page, Output::Documents)
         })
     }
 
+    #[pyo3(signature = (database, collection, name, *, stats = None))]
     fn drop_index<'py>(
         &self,
         py: Python<'py>,
         database: String,
         collection: String,
         name: String,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let namespace = Namespace::new(database, collection);
-        self.run(py, async move { finish(client.drop_index(&namespace, &name).await, |py, ()| Ok(py.None())) })
+        self.observe(
+            py,
+            stats,
+            async move { finish(client.drop_index(&namespace, &name).await, |py, ()| Ok(py.None())) },
+        )
     }
 
+    #[pyo3(signature = (database, collection, *, stats = None))]
     fn drop_collection<'py>(
         &self,
         py: Python<'py>,
         database: String,
         collection: String,
+        stats: Option<PyRef<'py, PyCallStats>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let namespace = Namespace::new(database, collection);
-        self.run(py, async move { finish(client.drop_collection(&namespace).await, |py, ()| Ok(py.None())) })
+        self.observe(py, stats, async move { finish(client.drop_collection(&namespace).await, |py, ()| Ok(py.None())) })
     }
 
     /// Starts a session (awaitable `CoreSession`).
@@ -1102,8 +1247,10 @@ impl PyCoreClient {
         })
     }
 
-    /// The metrics: `{"operations": {name: {calls, errors, duration, latency_buckets}},
-    /// "in_flight": n, "latency_buckets_ms": [...]}`.
+    /// The metrics: `{"operations": {name: {calls, errors, attempts, retries, duration,
+    /// latency_buckets}}, "in_flight": n, "latency_buckets_ms": [...], "pools": [{address,
+    /// max_size, connections, in_use, pending, checkouts, checkout_failures, timeouts, wait_time,
+    /// cleared}]}`.
     fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let snapshot = self.client.metrics().snapshot();
         let operations = PyDict::new(py);
@@ -1111,6 +1258,8 @@ impl PyCoreClient {
             let entry = PyDict::new(py);
             entry.set_item(intern!(py, "calls"), counters.calls)?;
             entry.set_item(intern!(py, "errors"), counters.errors)?;
+            entry.set_item(intern!(py, "attempts"), counters.attempts)?;
+            entry.set_item(intern!(py, "retries"), counters.retries)?;
             entry.set_item(intern!(py, "duration"), counters.duration)?;
             entry.set_item(intern!(py, "latency_buckets"), counters.latency_buckets)?;
             operations.set_item(name, entry)?;
@@ -1119,6 +1268,22 @@ impl PyCoreClient {
         metrics.set_item(intern!(py, "operations"), operations)?;
         metrics.set_item(intern!(py, "in_flight"), snapshot.in_flight)?;
         metrics.set_item(intern!(py, "latency_buckets_ms"), LATENCY_BUCKETS_MS.to_vec())?;
+        let pools = PyList::empty(py);
+        for pool in snapshot.pools {
+            let entry = PyDict::new(py);
+            entry.set_item(intern!(py, "address"), pool.address)?;
+            entry.set_item(intern!(py, "max_size"), pool.max_size)?;
+            entry.set_item(intern!(py, "connections"), pool.connections)?;
+            entry.set_item(intern!(py, "in_use"), pool.in_use)?;
+            entry.set_item(intern!(py, "pending"), pool.pending)?;
+            entry.set_item(intern!(py, "checkouts"), pool.checkouts)?;
+            entry.set_item(intern!(py, "checkout_failures"), pool.checkout_failures)?;
+            entry.set_item(intern!(py, "timeouts"), pool.timeouts)?;
+            entry.set_item(intern!(py, "wait_time"), pool.wait_time)?;
+            entry.set_item(intern!(py, "cleared"), pool.cleared)?;
+            pools.append(entry)?;
+        }
+        metrics.set_item(intern!(py, "pools"), pools)?;
         Ok(metrics)
     }
 
@@ -1202,7 +1367,8 @@ impl PyCoreCursor {
 
     /// The next batch (awaitable): a list of documents, or a `RawBatch` for a raw cursor; empty
     /// once the cursor is exhausted or closed.
-    fn next_batch<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, stats = None))]
+    fn next_batch<'py>(&self, py: Python<'py>, stats: Option<PyRef<'py, PyCallStats>>) -> PyResult<Bound<'py, PyAny>> {
         if std::process::id() != self.pid {
             return Err(ShutdownError::new_err(
                 "this cursor was created before fork(); run the query again in the child process",
@@ -1214,7 +1380,7 @@ impl PyCoreCursor {
         let exhausted = Arc::clone(&self.exhausted);
         let closed = Arc::clone(&self.closed);
         let output = self.output;
-        future_into_py_in(py, self.pid, async move {
+        let fetching = async move {
             let mut guard = port.lock().await;
             let Some(cursor) = guard.as_mut() else { return finish_batch(Ok(None), output) };
             let batch = client.get_more(cursor.as_mut(), session.as_ref()).await;
@@ -1224,7 +1390,8 @@ impl PyCoreCursor {
                 guard.take();
             }
             finish_batch(batch, output)
-        })
+        };
+        future_into_py_in(py, self.pid, observed(stats, fetching))
     }
 
     /// Closes the cursor: the server forgets it (in the background), and later batches are empty.
@@ -1283,7 +1450,8 @@ impl PyCoreChangeStream {
     /// The next batch (awaitable): `(events, resume token or None)`, the events a list of dicts or a
     /// `RawBatch`, possibly empty (nothing changed within the server's wait); `([], None)` once the
     /// stream has ended. The first batch is the opening's, without I/O.
-    fn next_batch<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, stats = None))]
+    fn next_batch<'py>(&self, py: Python<'py>, stats: Option<PyRef<'py, PyCallStats>>) -> PyResult<Bound<'py, PyAny>> {
         if std::process::id() != self.pid {
             return Err(ShutdownError::new_err(
                 "this change stream was opened before fork(); open it again in the child process",
@@ -1295,7 +1463,7 @@ impl PyCoreChangeStream {
         let closed = Arc::clone(&self.closed);
         let output = self.output;
         let max_await_time = self.max_await_time;
-        future_into_py_in(py, self.pid, async move {
+        let fetching = async move {
             let mut guard = port.lock().await;
             let Some(stream) = guard.as_mut() else { return finish_changes(Ok(None), output) };
             let batch = client.next_changes(stream.as_mut(), max_await_time).await;
@@ -1305,7 +1473,8 @@ impl PyCoreChangeStream {
                 guard.take();
             }
             finish_changes(batch, output)
-        })
+        };
+        future_into_py_in(py, self.pid, observed(stats, fetching))
     }
 
     /// Closes the stream: the server forgets it (in the background), and later batches are empty.
@@ -1376,24 +1545,32 @@ impl PyCoreSession {
 
     /// Commits the transaction (awaitable). The commit runs to its end even when the awaitable
     /// is cancelled.
-    fn commit_transaction<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, stats = None))]
+    fn commit_transaction<'py>(
+        &self,
+        py: Python<'py>,
+        stats: Option<PyRef<'py, PyCallStats>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         self.check_process()?;
         let client = self.client.clone();
         let session = self.session.clone();
-        future_into_py_in(py, self.pid, async move {
-            finish(client.commit_transaction(&session).await, |py, ()| Ok(py.None()))
-        })
+        let finishing = async move { finish(client.commit_transaction(&session).await, |py, ()| Ok(py.None())) };
+        future_into_py_in(py, self.pid, observed(stats, finishing))
     }
 
     /// Aborts the transaction (awaitable). The abort runs to its end even when the awaitable is
     /// cancelled.
-    fn abort_transaction<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, stats = None))]
+    fn abort_transaction<'py>(
+        &self,
+        py: Python<'py>,
+        stats: Option<PyRef<'py, PyCallStats>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         self.check_process()?;
         let client = self.client.clone();
         let session = self.session.clone();
-        future_into_py_in(py, self.pid, async move {
-            finish(client.abort_transaction(&session).await, |py, ()| Ok(py.None()))
-        })
+        let finishing = async move { finish(client.abort_transaction(&session).await, |py, ()| Ok(py.None())) };
+        future_into_py_in(py, self.pid, observed(stats, finishing))
     }
 
     /// Ends the session (awaitable): aborts its transaction, if one is in progress. In a child

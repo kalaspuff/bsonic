@@ -21,7 +21,8 @@ recorded in [docs/adr](adr/README.md).
 │  query.py      Query, QueryCursor, Page: typed finds, read-ahead, pages      │
 │  indexes.py    ShardKey, the indexes a model declares, ensure_indexes()      │
 │  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
-│  client.py     Client: settings, lazy connection, event pump, metrics        │
+│  client.py     Client: settings, lazy connection, event pump, metrics; the   │
+│                path of every operation (_call): middleware, spans, records   │
 │  database.py   Database: collections, commands                               │
 │  collection.py Collection: reads, writes, indexes; Index                     │
 │  cursor.py     Cursor, RawBatchCursor: batches read on demand                │
@@ -30,6 +31,8 @@ recorded in [docs/adr](adr/README.md).
 │  change_stream.py ChangeStream, RawBatchChangeStream: changes as they happen │
 │  results.py    InsertOneResult, UpdateResult, ..., MetricsSnapshot           │
 │  events.py     EventKind, Event, LoggingConfig, EventDispatcher              │
+│  telemetry.py  Telemetry, collect(): OpenTelemetry spans and metrics, usage  │
+│  middleware.py Request, Response: what middleware sees of an operation       │
 │  errors.py     the exception tree (native classes, pickling)                 │
 │  types.py      Int64, Binary, Timestamp, Regex, Code, MinKey, MaxKey         │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -55,7 +58,8 @@ recorded in [docs/adr](adr/README.md).
 │  error.rs      Error, ErrorKind: a small typed set of failures               │
 │  config.rs     ClientConfig (from Client's settings)                         │
 │  events.rs     EventKind, EventBus (bounded)                                 │
-│  metrics.rs    lock-free counters and latency histograms per operation       │
+│  metrics.rs    lock-free counters and latency histograms per operation and   │
+│                pool; attempts, documents and bytes of an observed call       │
 │  oid.rs        ObjectId generation (fork-safe)                               │
 │  datetime.rs   BSON datetimes as civil dates                                 │
 └──────────────────────────────────────────────────────────────────────────────┘
@@ -160,6 +164,14 @@ upserts (`update`), the sorts, skips and limits of finds (`find`, `order`), proj
    queued on the event loop's port; the loop's thread builds the `InsertOneResult`'s id, or
    the exception with its attributes (`.code`, `.index_name`, ...).
 6. Python delivers the events the call caused (`operation.slow`) before it returns.
+
+Every operation enters the core through `Client._call(operation, target, perform)`. When nothing
+observes operations (no middleware, collector, OpenTelemetry SDK or listener of `operation.*`), it
+is step 1's plain call. Otherwise it runs the middleware, starts a span, and passes the call a
+`CallStats` that the core fills in a task-local scope (attempts counted from the driver's
+connection checkouts, documents and bytes from what the call sent and read); the resulting
+`OperationRecord` goes to the span, the metrics, the active collectors and `operation.succeeded`
+or `operation.failed` ([ADR 0016](adr/0016-observability.md)).
 
 ### A query (`collection.find(filter, ...)`)
 
@@ -270,8 +282,11 @@ collections (concerns, events, metrics, and sessions later) applies to models to
 
 The core records events in a bounded buffer (`EventBus`), only of the kinds some hook or logger
 wants (one atomic load for the others). The driver's connection pool and server monitoring
-events become `pool.*` and `server.*` events; command monitoring is never enabled, since
-commands carry documents. Python drains the buffer after every call and, inside `async with`,
+events become `pool.*`, `server.*` and `topology.changed` events, and per-server pool counters;
+command monitoring is never enabled, since commands carry documents. A connection checkout starts
+each attempt of an operation, in its task: the core counts them, and reports the attempts beyond
+the commands an operation sends without a retry (one, or each batch the driver splits a large
+`insert_many` into) as `operation.retried`. Python drains the buffer after every call and, inside `async with`,
 from a task woken by `wait_events`. Rust threads never call into Python.
 
 ## Invariants
@@ -305,16 +320,21 @@ These are relied upon across layers; tests cover each of them.
    ([ADR 0005](adr/0005-bson-type-mapping.md)); key order is kept; datetimes are aware and in
    UTC. A model instance holds what its annotations declare: values are checked when they are
    assigned and when they are read, and keys no field declares are kept and written back.
-8. **Events are cheap when unused.** A disabled kind costs one atomic load in Rust; Python
-   builds an event only when logging or a hook wants it (`EventDispatcher.wants`).
+8. **Events and telemetry are cheap when unused.** A disabled kind costs one atomic load in
+   Rust; Python builds an event only when logging or a hook wants it (`EventDispatcher.wants`).
+   An operation nothing observes gathers no statistics and builds no record or span (`_call`),
+   and without an OpenTelemetry SDK bsonic builds nothing for it.
 9. **Fork safety.** One Tokio runtime per process; a forked child gets a fresh runtime and new
    ObjectId randomness, and clients and cursors created before the fork refuse to work in the
    child (closing them there closes nothing: the connections are the parent's).
 10. **Clean interpreter exit.** An `atexit` hook stops the runtime before finalization; later
     awaitables raise `ShutdownError` (`tests/integration/test_lifecycle.py`).
-11. **Secrets and payloads are never logged.** Events carry operation names, namespaces,
-    addresses, codes and durations; `repr(client)`, events and configuration errors hide
-    passwords and secret options of the connection string.
+11. **Secrets and payloads are never logged.** Events, spans, metrics, usage records and
+    middleware requests carry operation and command names, namespaces, addresses, codes, counts
+    and durations, never documents, filters, updates, pipelines or the server's error messages
+    (which quote values); `repr(client)`, events and configuration errors hide passwords and
+    secret options of the connection string (`tests/integration/test_telemetry.py` searches all
+    of them for a sentinel value).
 12. **One version.** The workspace version in `Cargo.toml` is the version of both crates and of
     the Python package (`scripts/check_consistency.py`).
 
@@ -345,9 +365,13 @@ These are relied upon across layers; tests cover each of them.
 * **Field types:** a `Kind` in `crates/bsonic-py/src/plan.rs` (parsed from what `_schema.py`
   builds), its decoding and encoding, and its check and spec in `_schema.py` (AGENTS.md has the
   checklist). Types that need no Rust go through a codec (`bsonic.Codec`).
-* **Operations:** add a `Backend` method, a `Client` method (with its `Operation` for metrics),
-  the binding method, the stub, the Python wrapper, tests and docs (AGENTS.md has the
-  checklist).
+* **Operations:** add a `Backend` method, a `Client` method (with its `Operation` for metrics,
+  and `metrics::read`, `sent` and `written` for what it moves), the binding method (with
+  `stats=None`), the stub, the Python wrapper (through `Client._call`, with its command in
+  `telemetry.COMMANDS`), tests and docs (AGENTS.md has the checklist).
+* **Model operations:** the model layer wraps an operation that sends several commands in
+  `client._model_span(Model, "save")`, the parent span of their commands; a repository's
+  collection names the model on every command (`Collection._model`).
 
 ## Where things live
 

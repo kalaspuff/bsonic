@@ -1,4 +1,4 @@
-# 0016: Batches give each write its own outcome, on every MongoDB version
+# 0017: Batches give each write its own outcome, on every MongoDB version
 
 Status: Accepted
 

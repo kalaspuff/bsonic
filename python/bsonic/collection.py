@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, override
 
@@ -337,7 +337,7 @@ class Collection:
     ``"snapshot"``.
     """
 
-    __slots__ = ("_client", "_concerns", "_core_view", "_database", "_name")
+    __slots__ = ("_client", "_concerns", "_core_view", "_database", "_model", "_name")
 
     def __init__(self, database: Database, name: str) -> None:
         self._database = database
@@ -345,6 +345,9 @@ class Collection:
         self._name = _check_name(name)
         self._concerns: Concerns = database._concerns
         self._core_view: CoreClient | None = None
+        # The model class whose documents the collection holds, when a repository uses it: its
+        # operations name it to middleware, spans (``bsonic.model``) and usage records.
+        self._model: type | None = None
 
     async def _core(self) -> CoreClient:
         """The core client of the collection's operations (with its settings)."""
@@ -391,6 +394,7 @@ class Collection:
         """
         collection = Collection(self._database, self._name)
         collection._concerns = self._concerns.replaced(read_preference, read_concern, write_concern)
+        collection._model = self._model
         return collection
 
     @property
@@ -470,7 +474,12 @@ class Collection:
         else:
             core = await self._call_core(session, "insert_one", write_concern=write_concern)
         native = await _native(client, session)
-        inserted_id = await client._run(core.insert_one(self._database.name, self._name, document, session=native))
+        inserted_id = await client._call(
+            "insert_one",
+            self,
+            lambda stats: core.insert_one(self._database.name, self._name, document, session=native, stats=stats),
+            session=session,
+        )
         return InsertOneResult(inserted_id)
 
     async def insert_many(
@@ -504,8 +513,15 @@ class Collection:
         else:
             core = await self._call_core(session, "insert_many", write_concern=write_concern)
         native = await _native(client, session)
-        ids = await client._run(
-            core.insert_many(self._database.name, self._name, documents, ordered=ordered, session=native)
+        if isinstance(documents, Iterator):  # read once: middleware may run the call again
+            documents = list(documents)
+        ids = await client._call(
+            "insert_many",
+            self,
+            lambda stats: core.insert_many(
+                self._database.name, self._name, documents, ordered=ordered, session=native, stats=stats
+            ),
+            session=session,
         )
         return InsertManyResult(tuple(ids))
 
@@ -583,8 +599,10 @@ class Collection:
         else:
             core = await self._call_core(session, "update_many" if many else "update_one", write_concern=write_concern)
         native = await _native(client, session)
-        matched, modified, upserted_id = await client._run(
-            core.update(
+        matched, modified, upserted_id = await client._call(
+            "update_many" if many else "update_one",
+            self,
+            lambda stats: core.update(
                 self._database.name,
                 self._name,
                 filter,
@@ -596,7 +614,9 @@ class Collection:
                 collation=collation,
                 comment=comment,
                 session=native,
-            )
+                stats=stats,
+            ),
+            session=session,
         )
         return UpdateResult(matched, modified, upserted_id)
 
@@ -634,8 +654,10 @@ class Collection:
         else:
             core = await self._call_core(session, "replace_one", write_concern=write_concern)
         native = await _native(client, session)
-        matched, modified, upserted_id = await client._run(
-            core.replace_one(
+        matched, modified, upserted_id = await client._call(
+            "replace_one",
+            self,
+            lambda stats: core.replace_one(
                 self._database.name,
                 self._name,
                 filter,
@@ -645,7 +667,9 @@ class Collection:
                 collation=collation,
                 comment=comment,
                 session=native,
-            )
+                stats=stats,
+            ),
+            session=session,
         )
         return UpdateResult(matched, modified, upserted_id)
 
@@ -697,8 +721,10 @@ class Collection:
         else:
             core = await self._call_core(session, "delete_many" if many else "delete_one", write_concern=write_concern)
         native = await _native(client, session)
-        deleted = await client._run(
-            core.delete(
+        deleted = await client._call(
+            "delete_many" if many else "delete_one",
+            self,
+            lambda stats: core.delete(
                 self._database.name,
                 self._name,
                 filter,
@@ -707,7 +733,9 @@ class Collection:
                 collation=collation,
                 comment=comment,
                 session=native,
-            )
+                stats=stats,
+            ),
+            session=session,
         )
         return DeleteResult(deleted)
 
@@ -738,8 +766,10 @@ class Collection:
         else:
             core = await self._call_core(session, "find_one", read_preference, read_concern)
         native = await _native(client, session)
-        return await client._run(
-            core.find_one(
+        return await client._call(
+            "find_one",
+            self,
+            lambda stats: core.find_one(
                 self._database.name,
                 self._name,
                 {} if filter is None else filter,
@@ -751,7 +781,9 @@ class Collection:
                 collation=collation,
                 comment=comment,
                 session=native,
-            )
+                stats=stats,
+            ),
+            session=session,
         )
 
     async def _find_one_raw(
@@ -774,8 +806,10 @@ class Collection:
         else:
             core = await self._call_core(session, "find_one", read_preference)
         native = await _native(client, session)
-        return await client._run(
-            core.find_one(
+        return await client._call(
+            "find_one",
+            self,
+            lambda stats: core.find_one(
                 self._database.name,
                 self._name,
                 filter,
@@ -787,7 +821,9 @@ class Collection:
                 comment=comment,
                 raw=True,
                 session=native,
-            )
+                stats=stats,
+            ),
+            session=session,
         )
 
     async def find_one_and_update(
@@ -961,8 +997,10 @@ class Collection:
         else:
             core = await self._call_core(session, operation, write_concern=write_concern)
         native = await _native(client, session)
-        return await client._run(
-            core.find_and_modify(
+        return await client._call(
+            operation,
+            self,
+            lambda stats: core.find_and_modify(
                 self._database.name,
                 self._name,
                 filter,
@@ -978,7 +1016,9 @@ class Collection:
                 collation=collation,
                 comment=comment,
                 session=native,
-            )
+                stats=stats,
+            ),
+            session=session,
         )
 
     async def _bulk_write(
@@ -991,7 +1031,12 @@ class Collection:
         client = self._client
         core = self._core_view or await self._core()
         native = await _native(client, session)
-        return await client._run(core.bulk_write(writes, ordered=ordered, session=native))
+        return await client._call(
+            "bulk_write",
+            self,
+            lambda stats: core.bulk_write(writes, ordered=ordered, session=native, stats=stats),
+            session=session,
+        )
 
     async def _find_and_modify_raw(
         self,
@@ -1009,8 +1054,14 @@ class Collection:
         client = self._client
         core = self._core_view or await self._core()
         native = await _native(client, session)
-        return await client._run(
-            core.find_and_modify(
+        return await client._call(
+            "find_one_and_delete"
+            if update is None and replacement is None
+            else "find_one_and_replace"
+            if update is None
+            else "find_one_and_update",
+            self,
+            lambda stats: core.find_and_modify(
                 self._database.name,
                 self._name,
                 filter,
@@ -1022,7 +1073,9 @@ class Collection:
                 array_filters=None if array_filters is None else list(array_filters),
                 raw=True,
                 session=native,
-            )
+                stats=stats,
+            ),
+            session=session,
         )
 
     def find(
@@ -1091,9 +1144,14 @@ class Collection:
         async def start() -> tuple[list[Document], CoreCursor[list[Document]] | None]:
             core = (self._core_view or await self._core()) if given is None else await scoped_core(client, given)
             native = await _native(client, checked)
-            return await client._run(core.find(database, name, query, session=native, **arguments))
+            return await client._call(
+                "find",
+                self,
+                lambda stats: core.find(database, name, query, session=native, stats=stats, **arguments),
+                session=checked,
+            )
 
-        return Cursor(client, start)
+        return Cursor(client, start, target=self, session=checked)
 
     def find_raw_batches(
         self,
@@ -1158,9 +1216,14 @@ class Collection:
         async def start() -> tuple[RawBatch, CoreCursor[RawBatch] | None]:
             core = (self._core_view or await self._core()) if given is None else await scoped_core(client, given)
             native = await _native(client, checked)
-            return await client._run(core.find(database, name, query, raw=True, session=native, **arguments))
+            return await client._call(
+                "find",
+                self,
+                lambda stats: core.find(database, name, query, raw=True, session=native, stats=stats, **arguments),
+                session=checked,
+            )
 
-        return RawBatchCursor(client, start)
+        return RawBatchCursor(client, start, target=self, session=checked)
 
     async def count_documents(
         self,
@@ -1199,8 +1262,10 @@ class Collection:
         else:
             core = await self._call_core(session, "count_documents", read_preference, read_concern)
         native = await _native(client, session)
-        return await client._run(
-            core.count_documents(
+        return await client._call(
+            "count_documents",
+            self,
+            lambda stats: core.count_documents(
                 self._database.name,
                 self._name,
                 {} if filter is None else filter,
@@ -1211,7 +1276,9 @@ class Collection:
                 collation=collation,
                 comment=comment,
                 session=native,
-            )
+                stats=stats,
+            ),
+            session=session,
         )
 
     def aggregate(
@@ -1272,9 +1339,14 @@ class Collection:
         async def start() -> tuple[list[Document], CoreCursor[list[Document]] | None]:
             core = (self._core_view or await self._core()) if given is None else await scoped_core(client, given)
             native = await _native(client, checked)
-            return await client._run(core.aggregate(database, name, stages, session=native, **arguments))
+            return await client._call(
+                "aggregate",
+                self,
+                lambda stats: core.aggregate(database, name, stages, session=native, stats=stats, **arguments),
+                session=checked,
+            )
 
-        return Cursor(client, start)
+        return Cursor(client, start, target=self, session=checked)
 
     def aggregate_raw_batches(
         self,
@@ -1331,9 +1403,16 @@ class Collection:
         async def start() -> tuple[RawBatch, CoreCursor[RawBatch] | None]:
             core = (self._core_view or await self._core()) if given is None else await scoped_core(client, given)
             native = await _native(client, checked)
-            return await client._run(core.aggregate(database, name, stages, raw=True, session=native, **arguments))
+            return await client._call(
+                "aggregate",
+                self,
+                lambda stats: core.aggregate(
+                    database, name, stages, raw=True, session=native, stats=stats, **arguments
+                ),
+                session=checked,
+            )
 
-        return RawBatchCursor(client, start)
+        return RawBatchCursor(client, start, target=self, session=checked)
 
     # ---- indexes and the collection itself -----------------------------------------------
 
@@ -1390,7 +1469,11 @@ class Collection:
                 raise TypeError(f"indexes[{position}] must be a bsonic.Index, got {type(index).__name__}")
             specs.append(index.to_core())
         core = self._core_view or await self._core()  # with the collection's write concern
-        return await self._client._run(core.create_indexes(self._database.name, self._name, specs))
+        return await self._client._call(
+            "create_indexes",
+            self,
+            lambda stats: core.create_indexes(self._database.name, self._name, specs, stats=stats),
+        )
 
     async def list_indexes(self) -> list[Document]:
         """The collection's indexes, as the server describes them (``[]`` if it does not exist)."""
@@ -1400,9 +1483,11 @@ class Collection:
 
         async def start() -> tuple[list[Document], CoreCursor[list[Document]] | None]:
             core = client._core_client or await client._core()
-            return await client._run(core.list_indexes(database, name))
+            return await client._call(
+                "list_indexes", self, lambda stats: core.list_indexes(database, name, stats=stats)
+            )
 
-        return await Cursor(client, start).to_list()
+        return await Cursor(client, start, target=self).to_list()
 
     def watch(
         self,
@@ -1472,7 +1557,7 @@ class Collection:
             collation=collation,
             comment=comment,
         )
-        return change_stream(self._client, self._database.name, self._name, stages, options, self._concerns)
+        return change_stream(self._client, self, stages, options, self._concerns)
 
     def watch_raw_batches(
         self,
@@ -1510,17 +1595,21 @@ class Collection:
             collation=collation,
             comment=comment,
         )
-        return raw_batch_change_stream(self._client, self._database.name, self._name, stages, options, self._concerns)
+        return raw_batch_change_stream(self._client, self, stages, options, self._concerns)
 
     async def drop_index(self, name: str) -> None:
         """Deletes the index ``name`` (``"_id_"``, the index of ``_id``, cannot be dropped)."""
         core = self._core_view or await self._core()  # with the collection's write concern
-        await self._client._run(core.drop_index(self._database.name, self._name, name))
+        await self._client._call(
+            "drop_index", self, lambda stats: core.drop_index(self._database.name, self._name, name, stats=stats)
+        )
 
     async def drop(self) -> None:
         """Deletes the collection, its documents and its indexes (nothing happens if it does not exist)."""
         core = self._core_view or await self._core()  # with the collection's write concern
-        await self._client._run(core.drop_collection(self._database.name, self._name))
+        await self._client._call(
+            "drop", self, lambda stats: core.drop_collection(self._database.name, self._name, stats=stats)
+        )
 
 
 def _return_after(return_document: str) -> bool:

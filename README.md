@@ -5,9 +5,9 @@
 (a Rust core, a thin PyO3 binding, a typed Python API), the same tooling and the same conventions.
 
 > Status: **pre-alpha**. What exists: an async client of databases, collections and cursors on
-> the official MongoDB Rust driver, BSON conversion in Rust, typed errors, events and metrics,
-> typed models with the indexes they declare, and repositories that read and write them, one
-> document or a batch at a time. Nothing is published to PyPI yet.
+> the official MongoDB Rust driver, BSON conversion in Rust, typed errors, events, metrics and
+> OpenTelemetry, typed models with the indexes they declare, and repositories that read and write
+> them, one document or a batch at a time. Nothing is published to PyPI yet.
 
 ```python
 import asyncio
@@ -59,8 +59,10 @@ asyncio.run(main())
   sets, integers over 64 bits), with messages that say what to change.
 - **Errors you can act on:** `DuplicateKeyError` names its index, every error keeps the
   server's code and says whether a retry may succeed; messages never quote document values.
-- **Observable:** events for slow operations, connection pools and server changes, logged to
-  `bsonic.*` loggers and delivered to hooks; metrics per operation.
+- **Observable:** OpenTelemetry spans and metrics in the database conventions (`bsonic[otel]`),
+  usage records per request (`bsonic.collect()`), middleware around every operation, and events
+  for retries, slow operations, connection pools and topology changes, logged to `bsonic.*`
+  loggers and delivered to hooks; never document contents.
 - **Typed models** ([modeling guide](docs/guides/modeling.md)): fields annotated `Attr[T]`,
   validated on construction and assignment, stored as their annotations say, embedded documents,
   unions, enums, polymorphic models and codecs; a Rust plan per class reads documents straight

@@ -116,7 +116,15 @@ class Session:
             await session.run_transaction(transfer)
     """
 
-    __slots__ = ("_causal_consistency", "_client", "_ended", "_native", "_snapshot")
+    __slots__ = (
+        "_causal_consistency",
+        "_client",
+        "_ended",
+        "_native",
+        "_snapshot",
+        "_transaction_outer",
+        "_transaction_span",
+    )
 
     def __init__(self, client: Client, *, causal_consistency: bool, snapshot: bool) -> None:
         self._client = client
@@ -124,6 +132,10 @@ class Session:
         self._snapshot = snapshot
         self._native: CoreSession | None = None
         self._ended = False
+        # The OpenTelemetry span of the current (or last) transaction, and the span that was
+        # current when it started (see `bsonic.client._transaction_parent`).
+        self._transaction_span: Any = None
+        self._transaction_outer: Any = None
 
     @override
     def __repr__(self) -> str:
@@ -241,6 +253,50 @@ class Session:
         options = self._transaction_options(read_concern, write_concern, max_commit_time)
         native = await self._core_session(self._client)
         await self._client._run(native.start_transaction(**options))
+        self._begin_span()
+
+    def _begin_span(self) -> Any:
+        """Starts the ``transaction`` span (when tracing) of the transaction that just started."""
+        recorder = self._client._recorder
+        self._end_span("replaced")
+        if recorder.recording_tracer() is None:
+            self._transaction_span = self._transaction_outer = None
+            return None
+        self._transaction_outer = recorder.current_span()
+        self._transaction_span = span = recorder.start_internal("transaction")
+        return span
+
+    def _end_span(self, outcome: str, error: BaseException | None = None) -> None:
+        """Ends the transaction's span with its outcome (``committed``, ``aborted``, ...)."""
+        span = self._transaction_span
+        # Operations after the transaction are not its children.
+        self._transaction_span = self._transaction_outer = None
+        if span is None or not span.is_recording():
+            return
+        span.set_attribute("bsonic.transaction.outcome", outcome)
+        if error is not None:
+            self._client._recorder.fail(span, "transaction", error)
+        span.end()
+
+    async def _commit_native(self, native: CoreSession) -> None:
+        """Sends the commit (an operation of its own), and ends the transaction's span."""
+        try:
+            await self._client._call(
+                "commit_transaction", None, lambda stats: native.commit_transaction(stats=stats), session=self
+            )
+        except BaseException as error:
+            self._end_span("failed", error)
+            raise
+        self._end_span("committed")
+
+    async def _abort_native(self, native: CoreSession) -> None:
+        """Sends the abort (an operation of its own), and ends the transaction's span."""
+        try:
+            await self._client._call(
+                "abort_transaction", None, lambda stats: native.abort_transaction(stats=stats), session=self
+            )
+        finally:
+            self._end_span("aborted")
 
     async def commit_transaction(self) -> None:
         """Commits the transaction: its writes are applied together.
@@ -254,7 +310,7 @@ class Session:
             ValidationError: No transaction was started, or it was aborted.
         """
         native = await self._core_session(self._client)
-        await self._client._run(native.commit_transaction())
+        await self._commit_native(native)
 
     async def abort_transaction(self) -> None:
         """Aborts the transaction: its writes are discarded.
@@ -266,13 +322,14 @@ class Session:
             ValidationError: No transaction was started, or its commit was sent.
         """
         native = await self._core_session(self._client)
-        await self._client._run(native.abort_transaction())
+        await self._abort_native(native)
 
     def _abort_in_background(self) -> None:
         """Starts aborting the transaction without waiting (a cancelled task must not wait)."""
         native = self._native
         if native is None or not native.in_transaction:
             return
+        self._end_span("aborted")
         future = asyncio.ensure_future(native.abort_transaction())
         future.add_done_callback(_consume)
 
@@ -346,30 +403,55 @@ class Session:
         options = self._transaction_options(read_concern, write_concern, max_commit_time)
         if not callable(function):
             raise TypeError(f"run_transaction() takes an async function of the session, got {type(function).__name__}")
+        recorder = self._client._recorder
+        outer = recorder.start_internal("run_transaction")
+        try:
+            with recorder.use(outer):
+                result, attempts = await self._run_attempts(function, options, limit)
+        except BaseException as error:
+            if outer is not None:
+                recorder.fail(outer, "run_transaction", error)
+                outer.end()
+            raise
+        if outer is not None:
+            outer.set_attribute("bsonic.transaction.attempts", attempts)
+            outer.end()
+        return result
+
+    async def _run_attempts[R](
+        self, function: Callable[[Session], Awaitable[R]], options: dict[str, Any], limit: float
+    ) -> tuple[R, int]:
+        """The attempts of :meth:`run_transaction`: the result, and how many transactions ran."""
         loop = asyncio.get_running_loop()
         started = loop.time()
         deadline = started + limit
         attempt = 0
+        recorder = self._client._recorder
         while True:
             attempt += 1
             native = await self._core_session(self._client)
             await self._client._run(native.start_transaction(**options))
-            try:
-                result = await function(self)
-            except BaseException as error:
-                if self.in_transaction:
-                    if isinstance(error, Exception):
-                        await self._abort_quietly(native)
-                    else:  # cancelled (or interrupted): abort without waiting
-                        self._abort_in_background()
-                if isinstance(error, BsonicError) and _TRANSIENT in error.labels:
-                    await self._before_retry(attempt, error, "transaction", started, deadline, limit)
-                    continue
-                raise
-            if not self.in_transaction:  # the function committed or aborted it
-                return result
-            if await self._commit(native, attempt, started, deadline, limit):
-                return result
+            span = self._begin_span()
+            if span is not None:
+                span.set_attribute("bsonic.transaction.attempt", attempt)
+            with recorder.use(span):
+                try:
+                    result = await function(self)
+                except BaseException as error:
+                    if self.in_transaction:
+                        if isinstance(error, Exception):
+                            await self._abort_quietly(native)
+                        else:  # cancelled (or interrupted): abort without waiting
+                            self._abort_in_background()
+                    self._end_span("aborted")
+                    if isinstance(error, BsonicError) and _TRANSIENT in error.labels:
+                        await self._before_retry(attempt, error, "transaction", started, deadline, limit)
+                        continue
+                    raise
+                if not self.in_transaction:  # the function committed or aborted it
+                    return result, attempt
+                if await self._commit(native, attempt, started, deadline, limit):
+                    return result, attempt
 
     async def _commit(self, native: CoreSession, attempt: int, started: float, deadline: float, limit: float) -> bool:
         """Commits, again while the outcome is unknown; ``False`` when the transaction is to run again."""
@@ -379,7 +461,9 @@ class Session:
         while True:
             commits += 1
             try:
-                await self._client._run(native.commit_transaction())
+                await self._client._call(
+                    "commit_transaction", None, lambda stats: native.commit_transaction(stats=stats), session=self
+                )
             except BsonicError as error:
                 labels = error.labels
                 if _UNKNOWN_COMMIT in labels and error.code != _MAX_TIME_EXPIRED:
@@ -389,7 +473,9 @@ class Session:
                         self._retry_event(attempt, error, "commit", started)
                         await asyncio.sleep(backoff)
                         continue
+                    self._end_span("failed", error)
                     raise _outcome_unknown(error, limit) from error
+                self._end_span("failed", error)
                 if unknown is None and _TRANSIENT in labels:
                     await self._before_retry(attempt, error, "transaction", started, deadline, limit)
                     return False
@@ -405,13 +491,14 @@ class Session:
                 if unknown is not None or _UNKNOWN_COMMIT in labels:
                     raise _outcome_unknown(error, limit) from error
                 raise
+            self._end_span("committed")
             return True
 
     async def _abort_quietly(self, native: CoreSession) -> None:
         # The function's error is what the caller needs to see; MongoDB aborts the transaction
         # by itself when the abort does not reach it.
         with contextlib.suppress(BsonicError):
-            await self._client._run(native.abort_transaction())
+            await self._abort_native(native)
 
     async def _before_retry(
         self, attempt: int, error: BsonicError, what: str, started: float, deadline: float, limit: float
@@ -464,6 +551,8 @@ class Session:
         self._ended = True
         native = self._native
         if native is not None:
+            if native.in_transaction:
+                self._end_span("aborted")
             await native.end()
 
     async def __aenter__(self) -> Self:
