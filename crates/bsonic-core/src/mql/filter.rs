@@ -27,6 +27,7 @@ const MAX_PATH_PARTS: usize = 180;
 pub struct Filter {
     root: Node,
     collator: Collator,
+    version: Version,
 }
 
 impl Filter {
@@ -38,7 +39,7 @@ impl Filter {
     /// Parses a filter.
     pub fn parse<'a>(filter: impl Into<Doc<'a>>, options: &Options) -> Result<Self> {
         let root = Parser { level: Level::Top, version: options.version }.document(filter.into())?;
-        Ok(Filter { root, collator: options.collator.clone() })
+        Ok(Filter { root, collator: options.collator.clone(), version: options.version })
     }
 
     /// Whether a document matches.
@@ -56,6 +57,111 @@ impl Filter {
     /// The collator.
     pub fn collator(&self) -> &Collator {
         &self.collator
+    }
+
+    /// The tree of conditions.
+    pub(crate) fn root(&self) -> &Node {
+        &self.root
+    }
+
+    /// The equality conditions that every matching document meets, as the server's query
+    /// optimizer leaves them for an upsert to copy: `{a: 1}`, `$eq`, `$in` of one value, the
+    /// values of `$all`, and an `$or` of equal values on one path, at the top level or under
+    /// `$and`. None when a condition can never match (`$alwaysFalse`, `$all: []`, and on 8.0
+    /// `$in: []`), as the optimizer then drops the whole `$and`.
+    pub(crate) fn equalities(&self) -> Vec<(&Path, &Bson)> {
+        match Shape::of(&self.root, &self.collator, self.version) {
+            Shape::Eq(path, value) => vec![(path, value)],
+            Shape::And(children) => children
+                .into_iter()
+                .filter_map(|child| match child {
+                    Shape::Eq(path, value) => Some((path, value)),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// A condition as the server's optimizer (`MatchExpression::optimize`) leaves it, as far as an
+/// upsert's equalities go.
+enum Shape<'a> {
+    True,
+    False,
+    Eq(&'a Path, &'a Bson),
+    And(Vec<Shape<'a>>),
+    Or(Vec<Shape<'a>>),
+    Other,
+}
+
+impl<'a> Shape<'a> {
+    fn of(node: &'a Node, collator: &Collator, version: Version) -> Shape<'a> {
+        match node {
+            Node::AlwaysTrue => Shape::True,
+            Node::AlwaysFalse => Shape::False,
+            Node::Leaf { path, test: Test::Compare(Op::Eq, value, _) } => Shape::Eq(path, value),
+            Node::Leaf { path, test: Test::In(set) } if set.regexes.is_empty() => match set.values.first() {
+                // `$in: []` is always false from 8.0 on.
+                None if version >= Version::V8_0 => Shape::False,
+                Some(first) if set.values.iter().all(|value| compare(value.into(), first.into(), collator).is_eq()) => {
+                    Shape::Eq(path, first)
+                }
+                _ => Shape::Other,
+            },
+            Node::And(children) => {
+                let mut list = Vec::new();
+                for child in children {
+                    match Shape::of(child, collator, version) {
+                        Shape::And(grandchildren) => list.extend(grandchildren),
+                        Shape::True => {}
+                        shape => list.push(shape),
+                    }
+                }
+                if list.iter().any(|shape| matches!(shape, Shape::False)) {
+                    return Shape::False;
+                }
+                match list.len() {
+                    0 => Shape::True,
+                    1 => list.pop().unwrap_or(Shape::True),
+                    _ => Shape::And(list),
+                }
+            }
+            Node::Or(children) => {
+                let mut list = Vec::new();
+                for child in children {
+                    match Shape::of(child, collator, version) {
+                        Shape::Or(grandchildren) => list.extend(grandchildren),
+                        Shape::False => {}
+                        shape => list.push(shape),
+                    }
+                }
+                if list.iter().any(|shape| matches!(shape, Shape::True)) {
+                    return Shape::True;
+                }
+                match list.len() {
+                    0 => Shape::False,
+                    1 => list.pop().unwrap_or(Shape::False),
+                    // Equalities on one path become `$in`, which 8.0 (not 7.0) optimizes again
+                    // into an equality when its values are all equal.
+                    _ => match list.first() {
+                        Some(Shape::Eq(path, first))
+                            if version >= Version::V8_0
+                                && list.iter().all(|shape| {
+                                    matches!(shape, Shape::Eq(other, value)
+                                    if other.dotted() == path.dotted()
+                                        && !matches!(value, Bson::RegularExpression(_))
+                                        && compare((*value).into(), (*first).into(), collator).is_eq())
+                                }) =>
+                        {
+                            Shape::Eq(path, first)
+                        }
+                        _ => Shape::Or(list),
+                    },
+                }
+            }
+            Node::Nor(_) | Node::Not(_) | Node::Leaf { .. } => Shape::Other,
+        }
     }
 }
 
@@ -722,7 +828,7 @@ fn is_internal_path_operator(name: &str) -> bool {
 }
 
 /// Whether a field name is an operator that takes a path (`parsePathAcceptingKeyword`).
-fn is_path_accepting_keyword(key: &str) -> bool {
+pub(crate) fn is_path_accepting_keyword(key: &str) -> bool {
     let Some(name) = key.strip_prefix('$') else { return false };
     matches!(
         name,

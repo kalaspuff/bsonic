@@ -1,0 +1,185 @@
+//! The checks MongoDB makes before it stores an updated document (`storage_validation`): no
+//! field at the top level (or anywhere in `_id`) may start with `$` unless it is part of a DBRef,
+//! `_id` may not be an array, a regex or undefined, and documents nest at most 180 levels deep.
+
+use bson::{Bson, Document};
+
+use crate::mql::display::{self, Length};
+use crate::mql::error::{Error, Result, codes};
+use crate::mql::value::{Value, type_name};
+
+/// How deep documents may nest (`BSONDepth::getMaxDepthForUserStorage`).
+pub(crate) const MAX_DEPTH: u32 = 180;
+/// The largest document a user may store (`BSONObjMaxUserSize`).
+pub(crate) const MAX_SIZE: usize = 16 * 1024 * 1024;
+
+/// `InvalidDBRef`.
+const INVALID_DBREF: i32 = 55;
+
+/// The name of a field or array element, linked to its parent's, so that the dotted path is
+/// only built for a message.
+#[derive(Clone, Copy)]
+pub(crate) struct Name<'a> {
+    key: Key<'a>,
+    parent: Option<&'a Name<'a>>,
+}
+
+#[derive(Clone, Copy)]
+enum Key<'a> {
+    Field(&'a str),
+    Index(usize),
+}
+
+impl<'a> Name<'a> {
+    /// A field of the document's root.
+    pub(crate) fn root(key: &'a str) -> Self {
+        Name { key: Key::Field(key), parent: None }
+    }
+
+    fn dotted(&self) -> String {
+        let mut parts = Vec::new();
+        let mut current = Some(self);
+        while let Some(name) = current {
+            parts.push(match name.key {
+                Key::Field(field) => field.to_owned(),
+                Key::Index(index) => index.to_string(),
+            });
+            current = name.parent;
+        }
+        parts.reverse();
+        parts.join(".")
+    }
+}
+
+/// Where a value sits, for the checks of its name.
+#[derive(Clone, Copy)]
+pub(crate) struct Place<'a> {
+    /// The document holding the field, to read its neighbours (DBRefs); `None` in arrays.
+    pub(crate) parent: Option<&'a Document>,
+    /// The depth: 1 for top-level fields.
+    pub(crate) level: u32,
+    /// Whether `$`-prefixed names are checked at all.
+    pub(crate) check_dollar: bool,
+    /// Whether the value is inside `_id`, where every level is checked as the top level.
+    pub(crate) in_id: bool,
+}
+
+/// `scanDocument` of one element and everything under it.
+pub(crate) fn scan(name: &Name<'_>, value: &Bson, place: Place<'_>) -> Result<()> {
+    if place.level > MAX_DEPTH {
+        return Err(Error::server(codes::OVERFLOW, format!("Document exceeds maximum nesting depth of {MAX_DEPTH}")));
+    }
+    if let (Key::Field(field), Some(parent)) = (name.key, place.parent)
+        && field.starts_with('$')
+        && place.check_dollar
+        && (place.level == 1 || place.in_id)
+    {
+        validate_dollar_prefixed(parent, field, name)?;
+    }
+    match value {
+        Bson::Document(document) => {
+            for (key, child) in document {
+                let child_name = Name { key: Key::Field(key), parent: Some(name) };
+                scan(&child_name, child, Place { parent: Some(document), level: place.level + 1, ..place })?;
+            }
+        }
+        Bson::Array(array) => {
+            for (index, child) in array.iter().enumerate() {
+                let child_name = Name { key: Key::Index(index), parent: Some(name) };
+                scan(&child_name, child, Place { parent: None, level: place.level + 1, ..place })?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `scanDocument` of a whole document: replacements, and the documents of upserts. Upserts may
+/// have `$`-prefixed top-level fields, as inserts may; replacements may not. `check_id_type`
+/// is false when the server would see no value to check (an `_id` array built element by
+/// element).
+pub(crate) fn scan_document(document: &Document, allow_top_level_dollar: bool, check_id_type: bool) -> Result<()> {
+    for (key, value) in document {
+        let name = Name::root(key);
+        if key == "_id" {
+            match value {
+                Bson::Document(_) => {
+                    scan(&name, value, Place { parent: Some(document), level: 0, check_dollar: true, in_id: true })?;
+                }
+                Bson::RegularExpression(_) | Bson::Array(_) | Bson::Undefined if check_id_type => {
+                    return Err(Error::server(
+                        codes::INVALID_ID_FIELD,
+                        format!("The '_id' value cannot be of type {}", type_name(Value::from(value).element_type())),
+                    ));
+                }
+                _ => {}
+            }
+        } else {
+            scan(
+                &name,
+                value,
+                Place { parent: Some(document), level: 1, check_dollar: !allow_top_level_dollar, in_id: false },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// `validateDollarPrefixElement`: a `$` field is allowed only as `$ref`, `$id` and `$db` of a
+/// DBRef, in that order.
+fn validate_dollar_prefixed(parent: &Document, field: &str, name: &Name<'_>) -> Result<()> {
+    let keys: Vec<&String> = parent.keys().collect();
+    let Some(mut position) = keys.iter().position(|key| *key == field) else { return Ok(()) };
+    let mut current = field;
+    let type_of = |key: &str| parent.get(key).map_or("missing", |value| type_name(Value::from(value).element_type()));
+    if current == "$db" {
+        if !matches!(parent.get(current), Some(Bson::String(_))) {
+            return Err(Error::server(
+                INVALID_DBREF,
+                format!("The DBRef $db field must be a String, not a {}", type_of(current)),
+            ));
+        }
+        if position == 0 || keys[position - 1] != "$id" {
+            return Err(Error::server(INVALID_DBREF, "Found $db field without a $id before it, which is invalid."));
+        }
+        position -= 1;
+        current = "$id";
+    }
+    if current == "$id" {
+        if position == 0 || keys[position - 1] != "$ref" {
+            return Err(Error::server(INVALID_DBREF, "Found $id field without a $ref before it, which is invalid."));
+        }
+        position -= 1;
+        current = "$ref";
+    }
+    if current == "$ref" {
+        if !matches!(parent.get(current), Some(Bson::String(_))) {
+            return Err(Error::server(
+                INVALID_DBREF,
+                format!("The DBRef $ref field must be a String, not a {}", type_of(current)),
+            ));
+        }
+        if keys.get(position + 1).is_none_or(|key| *key != "$id") {
+            return Err(Error::server(INVALID_DBREF, "The DBRef $ref field must be followed by a $id field"));
+        }
+        return Ok(());
+    }
+    Err(Error::server(
+        codes::DOLLAR_PREFIXED_FIELD_NAME,
+        format!(
+            "The dollar ($) prefixed field '{field}' in '{}' is not allowed in the context of an update's \
+             replacement document. Consider using an aggregation pipeline with $replaceWith.",
+            name.dotted()
+        ),
+    ))
+}
+
+/// `name: value`, as the server writes an element into messages.
+pub(crate) fn element_string(name: &str, value: &Bson) -> String {
+    display::element(name, Value::from(value), Length::Short)
+}
+
+/// The size of a document in BSON.
+pub(crate) fn size(document: &Document) -> usize {
+    document.to_vec().map_or(usize::MAX, |bytes| bytes.len())
+}

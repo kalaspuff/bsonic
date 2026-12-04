@@ -52,6 +52,9 @@ pub struct Case {
     pub request: Request,
     /// The engine refuses this on purpose (`NotImplemented`); the server's answer is recorded.
     pub refused: bool,
+    /// Fields are compared without their order: an upsert copies several fields from its
+    /// filter, which the server writes in the order of a hash table seeded at startup.
+    pub unordered: bool,
 }
 
 /// A `find` case.
@@ -62,6 +65,7 @@ pub fn find(name: impl Into<String>, documents: &[Document], filter: Document) -
         collections: Vec::new(),
         request: Request::Find(Find { filter, ..Find::default() }),
         refused: false,
+        unordered: false,
     }
 }
 
@@ -80,6 +84,7 @@ pub fn update(name: impl Into<String>, documents: &[Document], filter: Document,
             collation: None,
         }),
         refused: false,
+        unordered: false,
     }
 }
 
@@ -91,6 +96,7 @@ pub fn aggregate(name: impl Into<String>, documents: &[Document], pipeline: Vec<
         collections: Vec::new(),
         request: Request::Aggregate { pipeline, collation: None },
         refused: false,
+        unordered: false,
     }
 }
 
@@ -164,6 +170,12 @@ impl Case {
         self.refused = true;
         self
     }
+
+    /// Compares documents without the order of their fields.
+    pub fn unordered(mut self) -> Self {
+        self.unordered = true;
+        self
+    }
 }
 
 /// What the engine or the server answered.
@@ -179,6 +191,13 @@ pub enum Answer {
     Error {
         code: i32,
         message: String,
+    },
+    /// An update failed: the error, and the documents as it left them (a multi-update keeps
+    /// the documents it changed before the error).
+    WriteError {
+        code: i32,
+        message: String,
+        documents: Vec<Document>,
     },
     /// The engine does not implement what the case asks.
     NotImplemented(String),
@@ -202,7 +221,18 @@ fn same_documents(a: &[Document], b: &[Document]) -> bool {
 }
 
 /// Whether two answers are the same: documents byte for byte, errors by code and message.
-pub fn same(a: &Answer, b: &Answer) -> bool {
+/// Whether two answers are the same. Cases without field order compare messages by their
+/// characters too: a message may hold a document the server built in its hash order.
+pub fn same(a: &Answer, b: &Answer, unordered: bool) -> bool {
+    let same_message = |a: &str, b: &str| {
+        a == b
+            || (unordered && {
+                let (mut a, mut b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+                a.sort_unstable();
+                b.sort_unstable();
+                a == b
+            })
+    };
     match (a, b) {
         (Answer::Documents(a), Answer::Documents(b)) => same_documents(a, b),
         (
@@ -220,9 +250,93 @@ pub fn same(a: &Answer, b: &Answer) -> bool {
                 && same_documents(documents, others)
         }
         (Answer::Error { code, message }, Answer::Error { code: other_code, message: other_message }) => {
-            code == other_code && message == other_message
+            code == other_code && same_message(message, other_message)
         }
+        (
+            Answer::WriteError { code, message, documents },
+            Answer::WriteError { code: other_code, message: other_message, documents: others },
+        ) => code == other_code && same_message(message, other_message) && same_documents(documents, others),
         _ => false,
+    }
+}
+
+/// Values that the server makes up as it answers (`$currentDate`, the cluster time of empty
+/// timestamps, `_id`s of upserts) are replaced by placeholders on both sides; fields are sorted
+/// for cases that compare them without their order.
+pub fn normalize(answer: Answer, unordered: bool) -> Answer {
+    let documents = |documents: Vec<Document>| -> Vec<Document> {
+        documents.into_iter().map(|document| normalize_document(document, unordered)).collect()
+    };
+    match answer {
+        Answer::Documents(found) => Answer::Documents(documents(found)),
+        Answer::Updated { matched, modified, upserted, documents: found } => Answer::Updated {
+            matched,
+            modified,
+            upserted: upserted.map(|id| normalize_value(id, unordered)),
+            documents: documents(found),
+        },
+        Answer::WriteError { code, message, documents: found } => Answer::WriteError {
+            code,
+            message: normalize_message(&without_namespace(message)),
+            documents: documents(found),
+        },
+        Answer::Error { code, message } => Answer::Error { code, message: normalize_message(&message) },
+        other => other,
+    }
+}
+
+/// Dates and timestamps the server made, as messages write them (`new Date(1796348027479)`,
+/// `Timestamp(1796348027, 1)`), replaced like those in documents.
+fn normalize_message(message: &str) -> String {
+    let dates = fancy_regex::Regex::new(r"new Date\((\d+)\)").expect("a valid pattern");
+    let timestamps = fancy_regex::Regex::new(r"Timestamp\((\d+), (\d+)\)").expect("a valid pattern");
+    let message = dates.replace_all(message, |captures: &fancy_regex::Captures<'_>| match captures[1].parse::<i64>() {
+        Ok(millis) if millis >= RECENT_SECONDS * 1000 => "new Date(4102444800000)".to_owned(),
+        _ => captures[0].to_owned(),
+    });
+    timestamps
+        .replace_all(&message, |captures: &fancy_regex::Captures<'_>| match captures[1].parse::<i64>() {
+            Ok(seconds) if seconds >= RECENT_SECONDS => "Timestamp(4102444800, 0)".to_owned(),
+            _ => captures[0].to_owned(),
+        })
+        .into_owned()
+}
+
+/// The namespace in a duplicate key error, which the harness names per group.
+const NAMESPACE: &str = "<namespace>";
+
+fn without_namespace(message: String) -> String {
+    let Some(rest) = message.strip_prefix("E11000 duplicate key error collection: ") else { return message };
+    let Some(end) = rest.find(" index: ") else { return message };
+    format!("E11000 duplicate key error collection: {NAMESPACE}{}", &rest[end..])
+}
+
+/// 2020-01-01: dates, timestamps and ObjectIds from after it were made while the case ran.
+const RECENT_SECONDS: i64 = 1_577_836_800;
+
+fn normalize_document(document: Document, unordered: bool) -> Document {
+    let mut fields: Vec<(String, Bson)> =
+        document.into_iter().map(|(key, value)| (key, normalize_value(value, unordered))).collect();
+    if unordered {
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    fields.into_iter().collect()
+}
+
+fn normalize_value(value: Bson, unordered: bool) -> Bson {
+    match value {
+        Bson::Document(document) => Bson::Document(normalize_document(document, unordered)),
+        Bson::Array(array) => Bson::Array(array.into_iter().map(|value| normalize_value(value, unordered)).collect()),
+        Bson::DateTime(date) if date.timestamp_millis() >= RECENT_SECONDS * 1000 => {
+            Bson::DateTime(bson::DateTime::from_millis(4_102_444_800_000))
+        }
+        Bson::Timestamp(timestamp) if i64::from(timestamp.time) >= RECENT_SECONDS => {
+            Bson::Timestamp(bson::Timestamp { time: 4_102_444_800, increment: 0 })
+        }
+        Bson::ObjectId(id) if id.timestamp().timestamp_millis() / 1000 >= RECENT_SECONDS => {
+            Bson::ObjectId(bson::oid::ObjectId::from_bytes([0xee; 12]))
+        }
+        other => other,
     }
 }
 
@@ -239,6 +353,9 @@ pub fn describe(answer: &Answer) -> String {
             out
         }
         Answer::Error { code, message } => format!("error {code}: {message}"),
+        Answer::WriteError { code, message, documents } => {
+            format!("error {code}: {message}; documents: {}", shell_documents(documents))
+        }
         Answer::NotImplemented(feature) => format!("not implemented: {feature}"),
     }
 }
@@ -504,9 +621,10 @@ pub fn run_on_server(database: &Database, case: &Case) -> Answer {
             };
             if let Ok(errors) = reply.get_array("writeErrors") {
                 let error = errors[0].as_document().expect("a write error");
-                return Answer::Error {
+                return Answer::WriteError {
                     code: error.get_i32("code").expect("a code"),
                     message: error.get_str("errmsg").unwrap_or_default().to_owned(),
+                    documents: all_documents(database),
                 };
             }
             let upserted = reply
@@ -543,7 +661,7 @@ pub fn run_on_engine(case: &Case, version: mql::Version) -> Answer {
     let options = mql::Options::new(version);
     match &case.request {
         Request::Find(find) => engine_find(&case.documents, find, &options).unwrap_or_else(Answer::from),
-        Request::Update(_) => Answer::NotImplemented("updates".to_owned()),
+        Request::Update(update) => engine_update(&case.documents, update, &options),
         Request::Aggregate { .. } => Answer::NotImplemented("aggregation".to_owned()),
     }
 }
@@ -561,6 +679,74 @@ fn engine_find(documents: &[Document], find: &Find, options: &mql::Options) -> R
     let mut out: Vec<Document> = documents.iter().filter(|document| filter.matches(*document)).cloned().collect();
     out.sort_by(by_id);
     Ok(Answer::Documents(out))
+}
+
+fn engine_update(documents: &[Document], update: &Update, options: &mql::Options) -> Answer {
+    let failed = |error: mql::Error, mut documents: Vec<Document>| match error {
+        mql::Error::Server { code, message } => {
+            documents.sort_by(by_id);
+            Answer::WriteError { code, message, documents }
+        }
+        mql::Error::NotImplemented { feature } => Answer::NotImplemented(feature),
+    };
+    let array_filters: Vec<mql::value::Doc<'_>> =
+        update.array_filters.iter().flatten().map(mql::value::Doc::from).collect();
+    let parsed = match mql::update::Update::parse((&update.update).into(), &array_filters, update.multi, options) {
+        Ok(parsed) => parsed,
+        Err(error) => return failed(error, documents.to_vec()),
+    };
+    if update.collation.is_some() {
+        return Answer::NotImplemented("collations".to_owned());
+    }
+    let filter = match mql::filter::Filter::parse(&update.filter, options) {
+        Ok(filter) => filter,
+        Err(error) => return failed(error, documents.to_vec()),
+    };
+    let mut documents = documents.to_vec();
+    let mut clock = mql::update::SystemClock::default();
+    let (mut matched, mut modified) = (0, 0);
+    for index in 0..documents.len() {
+        if !filter.matches(&documents[index]) {
+            continue;
+        }
+        matched += 1;
+        match parsed.apply(&documents[index], &mut clock) {
+            Ok(Some(updated)) => {
+                documents[index] = updated;
+                modified += 1;
+            }
+            Ok(None) => {}
+            Err(error) => return failed(error, documents),
+        }
+        if !update.multi {
+            break;
+        }
+    }
+    let mut upserted = None;
+    if matched == 0 && update.upsert {
+        match parsed.upsert(&filter, &mut clock, || Bson::ObjectId(bson::oid::ObjectId::new())) {
+            Ok(document) => {
+                let id = document.get("_id").cloned().unwrap_or(Bson::Null);
+                // The unique index on `_id`, which the backend keeps.
+                let simple = mql::collation::Collator::simple();
+                if documents.iter().any(|existing| {
+                    existing
+                        .get("_id")
+                        .is_some_and(|other| mql::compare::compare(other.into(), (&id).into(), &simple).is_eq())
+                }) {
+                    let key = mql::display::document((&doc! {"_id": id}).into(), mql::display::Length::Short);
+                    let message =
+                        format!("E11000 duplicate key error collection: {NAMESPACE} index: _id_ dup key: {key}");
+                    return failed(mql::Error::Server { code: 11000, message }, documents);
+                }
+                upserted = Some(id);
+                documents.push(document);
+            }
+            Err(error) => return failed(error, documents),
+        }
+    }
+    documents.sort_by(by_id);
+    Answer::Updated { matched, modified, upserted, documents }
 }
 
 fn by_id(a: &Document, b: &Document) -> std::cmp::Ordering {
@@ -587,8 +773,8 @@ pub struct Target {
 /// Runs a case on both and compares.
 pub fn check(target: &Target, case: &Case, previous_documents: Option<&[Document]>) -> Outcome {
     let started = Instant::now();
-    let server = run_on_server(&target.database, case);
-    let engine = run_on_engine(case, target.version);
+    let server = normalize(run_on_server(&target.database, case), case.unordered);
+    let engine = normalize(run_on_engine(case, target.version), case.unordered);
     let elapsed = started.elapsed();
     let mut log = format!("### {}\n", case.name);
     if previous_documents.is_some_and(|previous| same_documents(previous, &case.documents)) {
@@ -606,7 +792,7 @@ pub fn check(target: &Target, case: &Case, previous_documents: Option<&[Document
             Answer::NotImplemented(_) => None,
             other => Some(format!("the engine was to refuse this, and answered {}", describe(&other))),
         }
-    } else if same(&engine, &server) {
+    } else if same(&engine, &server, case.unordered) {
         None
     } else {
         Some(format!(

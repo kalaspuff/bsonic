@@ -14,6 +14,8 @@ pub mod error;
 pub mod filter;
 pub mod path;
 pub mod regex;
+mod sort;
+pub mod update;
 pub mod value;
 
 pub use collation::Collator;
