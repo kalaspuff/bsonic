@@ -148,6 +148,69 @@ fn write_value(out: &mut String, value: Value<'_>, length: Length) {
     }
 }
 
+/// A value as the documents of a pipeline write it (`Value::toString`, `Document::toString`):
+/// `{a: 1, b: "x"}`, without the spaces of BSON's form, and `MISSING` for no value.
+pub fn pipeline_value(value: Option<Value<'_>>) -> String {
+    let mut out = String::new();
+    match value {
+        None => out.push_str("MISSING"),
+        Some(value) => write_pipeline_value(&mut out, value),
+    }
+    out
+}
+
+fn write_pipeline_value(out: &mut String, value: Value<'_>) {
+    match value {
+        Value::Document(document) => {
+            if document.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            let mut prefix = "{";
+            for (name, value) in document.iter() {
+                let _ = write!(out, "{prefix}{name}: ");
+                write_pipeline_value(out, value);
+                prefix = ", ";
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_pipeline_value(out, item);
+            }
+            out.push(']');
+        }
+        Value::String(text) => {
+            let _ = write!(out, "\"{text}\"");
+        }
+        Value::Symbol(text) => {
+            let _ = write!(out, "Symbol(\"{text}\")");
+        }
+        Value::JavaScriptCode(code) => {
+            let _ = write!(out, "Code(\"{code}\")");
+        }
+        Value::Double(number) => out.push_str(&printf_g(number, 6)),
+        Value::ObjectId(id) => out.push_str(&id.to_hex()),
+        Value::DateTime(millis) => {
+            let time = bson::DateTime::from_millis(millis);
+            match time.try_to_rfc3339_string() {
+                Ok(text) => out.push_str(text.get(..19).unwrap_or(&text)),
+                Err(_) => {
+                    let _ = write!(out, "{millis}");
+                }
+            }
+        }
+        Value::Binary(subtype, bytes) => {
+            let _ = write!(out, "BinData({subtype}, \"{}\")", hex_upper(bytes));
+        }
+        other => write_value(out, other, Length::Full),
+    }
+}
+
 /// The first bytes of a string, as many as `limit` allows (MongoDB cuts bytes; this cuts at a
 /// character boundary at or before the limit).
 fn truncate(text: &str, limit: usize) -> &str {

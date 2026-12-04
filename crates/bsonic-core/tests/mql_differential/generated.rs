@@ -31,7 +31,10 @@ fn run<T: std::fmt::Debug>(
         .run(&strategy, |input| {
             let case = case(input);
             let server = harness::normalize(harness::run_on_server(&target.database, &case), case.unordered);
-            let engine = harness::normalize(harness::run_on_engine(&case, target.version), case.unordered);
+            let engine = harness::normalize(
+                harness::run_on_engine(&case, target.version, target.database.name()),
+                case.unordered,
+            );
             let counter = match &server {
                 harness::Answer::Error { .. } | harness::Answer::WriteError { .. } => &errors,
                 harness::Answer::Updated { modified: 0, upserted: None, .. } => &unchanged,

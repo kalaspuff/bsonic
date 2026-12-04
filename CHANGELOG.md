@@ -166,10 +166,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `scripts/benchmark_telemetry.py`, [ADR 0016](docs/adr/0016-observability.md)).
 - An in-memory query engine in the Rust core (`bsonic_core::mql`), for the in-memory backend to
   come: filters, update operators, replacements and upserts, the sorts, skips and limits of
-  finds, and find projections with the aggregation expressions they compute, answering as
-  MongoDB 7.0 or 8.0 does (errors included) and refusing what it does not implement.
-  Differential tests hold it to real servers of both releases
-  ([docs/parity](docs/parity/README.md)).
+  finds, find projections with the aggregation expressions they compute, and aggregation
+  pipelines (`$match`, `$sort`, `$skip`, `$limit`, `$project`, `$unset`, `$set`/`$addFields`,
+  `$replaceRoot`/`$replaceWith`, `$unwind`, `$group`, `$count` and `$lookup`), answering as
+  MongoDB 7.0 or 8.0 does (errors included, and 8.0's slot-based engine where 8.0 uses it) and
+  refusing what it does not implement. Differential tests hold it to real servers of both
+  releases ([docs/parity](docs/parity/README.md)).
 
 ## [0.1.0] - Unreleased
 

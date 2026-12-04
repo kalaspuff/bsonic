@@ -51,7 +51,7 @@ recorded in [docs/adr](adr/README.md).
 │ Core  crates/bsonic-core (no Python)                                         │
 │  client.rs     Client, Session: validation, timeouts, metrics, slow ops      │
 │  backend/      the Backend port; driver/ implements it on the official driver│
-│  mql/          the query engine: filters, updates, sorts over BSON documents │
+│  mql/          the query engine: finds, updates, pipelines over BSON         │
 │  validate.rs   updates, pipelines and replacements checked before sending    │
 │  error.rs      Error, ErrorKind: a small typed set of failures               │
 │  config.rs     ClientConfig (from Client's settings)                         │
@@ -126,8 +126,8 @@ hands over one event at a time ([ADR 0011](adr/0011-change-streams.md)). An in-m
 `bsonic_core::mql` evaluates MongoDB's query language over BSON documents, owned (`Document`)
 or raw (`RawDocument`), without I/O: filters (`filter`), update operators, replacements and
 upserts (`update`), the sorts, skips and limits of finds (`find`, `order`), projections
-(`projection`), and aggregation expressions (`expression`) with their accumulators
-(`accumulator`). The in-memory backend is built on it
+(`projection`), aggregation expressions (`expression`) with their accumulators
+(`accumulator`), and aggregation pipelines (`pipeline`). The in-memory backend is built on it
 ([ADR 0008](adr/0008-query-engine-differential-tests.md)).
 
 * It answers as the MongoDB release it follows (`mql::Version`, 7.0 or 8.0), errors included:
@@ -141,6 +141,15 @@ upserts (`update`), the sorts, skips and limits of finds (`find`, `order`), proj
 * Documents a projection or a stage changed keep the places of the fields it removed
   (`document`), as the server's documents do until they are written out: a later stage that
   sets such a field puts it back in its place.
+* Pipelines run as the server runs them: parsed in its passes, optimized by its rules (a
+  `$match` moves ahead, a `$sort` takes in a `$limit`, ...), their first stages handed to the
+  query layer, and the documents pulled through the other stages one at a time, so that a
+  failing pipeline fails on the same document with the same error. Stored documents are read in
+  place until a stage changes them (`dependencies` works out which fields the stages read).
+* MongoDB 8.0 runs the `$group` and `$lookup` stages at the front of most pipelines in its
+  slot-based engine, whose answers differ from the classic engine's in arithmetic, errors and
+  accumulators: the engine decides as 8.0 does which stages run there, and answers as that
+  engine does (`expression::slots`, `Engine`).
 * Differential tests (`tests/mql_differential`) hold it to real 7.0 and 8.0 servers, and
   [docs/parity](parity/README.md) records their answers.
 

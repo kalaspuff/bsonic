@@ -3,8 +3,9 @@
 //! A document sorts by the first key an index over the sort fields would hold for it
 //! (`SortKeyGenerator`): `{a: 1}` reads `{a: [3, 1]}` as 1 and `{a: -1}` reads it as 3, a missing
 //! field reads as null and an empty array as `undefined`, which sorts before null. Two fields
-//! that both go through arrays cannot sort ("parallel arrays"). Documents with equal keys come
-//! out where the server's sorter leaves them (see [`sort`](super::sort)).
+//! that both go through arrays cannot sort ("parallel arrays"). A sort by `_id` alone reads the
+//! whole `_id`, as the index of `_id` does. Documents with equal keys come out where the
+//! server's sorter leaves them (see [`sort`](super::sort)).
 
 use std::cmp::Ordering;
 
@@ -89,6 +90,12 @@ impl SortSpec {
         self.parts.is_empty()
     }
 
+    /// The paths sorted by, with whether each is ascending (`SortPattern`): two sorts with the
+    /// same pattern sort alike.
+    pub fn pattern(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.parts.iter().map(|part| (part.path.as_str(), part.ascending))
+    }
+
     /// Sorts items in the order they arrive (the collection's order, or the previous stage's).
     /// `limit` is how many sorted items the caller keeps, counting those it skips: a limit
     /// changes which of the items with equal keys come first, as it does in the server. Returns
@@ -121,7 +128,15 @@ impl SortSpec {
     }
 
     /// The key a document sorts by: the first key an index over the sort fields holds for it.
+    /// A sort by `_id` alone takes the whole value, arrays too, as the server's index of `_id`
+    /// does (`BtreeKeyGenerator`, which reads `_id` alone without unwinding arrays: stored
+    /// documents never hold one there, but the documents of a pipeline may).
     pub fn key<'a>(&self, document: Doc<'a>) -> Result<Vec<Value<'a>>> {
+        if let [part] = self.parts.as_slice()
+            && part.path == "_id"
+        {
+            return Ok(vec![document.get("_id").unwrap_or(Value::Null)]);
+        }
         let names: Vec<&str> = self.parts.iter().map(|part| part.path.as_str()).collect();
         let fixed = vec![Value::Null; names.len()];
         let positional = vec![Positional::default(); names.len()];

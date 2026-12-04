@@ -14,12 +14,15 @@ use super::accumulator::{Accumulator, Kind};
 use super::collation::Collator;
 use super::compare::compare;
 use super::decimal::{Dec, Precision};
+use super::dependencies::Dependencies;
 use super::display::{self, Length, printf_g};
 use super::document::{Fields, Val};
 use super::error::{Error, Result, codes};
 use super::field_path;
 use super::value::{Doc, Value, type_name};
 use super::{Options, Version};
+
+mod slots;
 
 /// A parsed expression.
 #[derive(Clone, Debug)]
@@ -31,17 +34,44 @@ pub struct Expression {
     version: Version,
 }
 
-/// What an expression reads besides the document: the time `$$NOW` gives.
+/// What an expression reads besides the document: the time `$$NOW` gives, and which of the
+/// server's engines answers.
 #[derive(Clone, Copy, Debug)]
 pub struct Context {
     /// `$$NOW`.
     pub now: DateTime,
+    /// The engine whose answers to give, which a pipeline decides for each of its stages.
+    pub(crate) engine: Engine,
 }
 
 impl Default for Context {
     fn default() -> Self {
-        Context { now: DateTime::now() }
+        Context { now: DateTime::now(), engine: Engine::Classic }
     }
+}
+
+impl Context {
+    /// The same context, answering as `engine` does.
+    pub(crate) fn in_engine(self, engine: Engine) -> Context {
+        Context { engine, ..self }
+    }
+}
+
+/// The server's query engines, which answer some expressions differently.
+///
+/// MongoDB 8.0 runs the `$group` and `$lookup` stages at the front of a pipeline, and the query
+/// before them, in its slot-based engine when that engine compiles every expression the pipeline
+/// parsed up to them (see [`super::pipeline`]); everything else runs in the classic engine, the
+/// only one MongoDB 7.0 uses. The slot-based engine checks the arguments of `$add`, `$multiply`,
+/// `$concat` and `$concatArrays` for null before their types, adds and multiplies two at a time,
+/// and has error codes and messages of its own ([`slots`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Engine {
+    /// The classic engine.
+    #[default]
+    Classic,
+    /// MongoDB 8.0's slot-based engine (SBE).
+    Slots,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +106,25 @@ enum Comparison {
     Lt,
     Lte,
     Cmp,
+}
+
+impl Comparison {
+    /// The comparison's result for two values in `ordering`.
+    fn result(self, ordering: Ordering) -> Bson {
+        match self {
+            Comparison::Eq => Bson::Boolean(ordering == Ordering::Equal),
+            Comparison::Ne => Bson::Boolean(ordering != Ordering::Equal),
+            Comparison::Gt => Bson::Boolean(ordering == Ordering::Greater),
+            Comparison::Gte => Bson::Boolean(ordering != Ordering::Less),
+            Comparison::Lt => Bson::Boolean(ordering == Ordering::Less),
+            Comparison::Lte => Bson::Boolean(ordering != Ordering::Greater),
+            Comparison::Cmp => Bson::Int32(match ordering {
+                Ordering::Less => -1,
+                Ordering::Equal => 0,
+                Ordering::Greater => 1,
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +247,41 @@ impl Expression {
     /// Whether the expression is a constant, missing included.
     pub fn is_constant(&self) -> bool {
         is_constant(&self.node)
+    }
+
+    /// Records what the expression reads of the document (`Expression::addDependencies`):
+    /// `"$a.b"` reads `a.b`, `$$ROOT` and `$$CURRENT` the whole document.
+    pub fn add_dependencies(&self, dependencies: &mut Dependencies) {
+        self.node.walk(&mut |node| {
+            if let Node::Path(Variable::Root | Variable::Current, path) = node {
+                if path.is_empty() {
+                    dependencies.whole_document = true;
+                } else {
+                    dependencies.add(&path.join("."));
+                }
+            }
+        });
+    }
+
+    /// Whether MongoDB 8.0's slot-based engine compiles every operator of the expression
+    /// (`expressionCompatibleWithSbe`): when one is not, the query runs in the classic engine.
+    pub fn is_sbe_compatible(&self) -> bool {
+        let mut compatible = true;
+        self.node.walk(&mut |node| {
+            if let Node::Op(op) = node {
+                compatible &= op.is_sbe_compatible();
+            }
+        });
+        compatible
+    }
+
+    /// The path an expression reads when it is a field path of the document (`"$a.b"`), as a
+    /// projection renames a field: `$$CURRENT` and `$$ROOT` with a path.
+    pub fn as_renamed_path(&self) -> Option<String> {
+        match &self.node {
+            Node::Path(Variable::Root | Variable::Current, path) if !path.is_empty() => Some(path.join(".")),
+            _ => None,
+        }
     }
 
     /// Optimizes the expression as the server does before it runs (`Expression::optimize`): parts
@@ -1100,6 +1184,11 @@ impl<'a> Scope<'a, '_> {
     }
 
     fn op(&mut self, op: &Op) -> Result<Option<Bson>> {
+        if self.context.engine == Engine::Slots
+            && let Some(result) = self.slots_op(op)
+        {
+            return result;
+        }
         Ok(match op {
             Op::Add(arguments) => self.add(arguments)?,
             Op::Subtract(a, b) => {
@@ -1125,20 +1214,7 @@ impl<'a> Scope<'a, '_> {
             }
             Op::Compare(comparison, a, b) => {
                 let (a, b) = (self.eval(a)?, self.eval(b)?);
-                let ordering = compare_values(&a, &b, self.collator);
-                Some(match comparison {
-                    Comparison::Eq => Bson::Boolean(ordering == Ordering::Equal),
-                    Comparison::Ne => Bson::Boolean(ordering != Ordering::Equal),
-                    Comparison::Gt => Bson::Boolean(ordering == Ordering::Greater),
-                    Comparison::Gte => Bson::Boolean(ordering != Ordering::Less),
-                    Comparison::Lt => Bson::Boolean(ordering == Ordering::Less),
-                    Comparison::Lte => Bson::Boolean(ordering != Ordering::Greater),
-                    Comparison::Cmp => Bson::Int32(match ordering {
-                        Ordering::Less => -1,
-                        Ordering::Equal => 0,
-                        Ordering::Greater => 1,
-                    }),
-                })
+                Some(comparison.result(compare_values(&a, &b, self.collator)))
             }
             Op::And(arguments) => {
                 for argument in arguments {
@@ -1182,12 +1258,7 @@ impl<'a> Scope<'a, '_> {
                 }
                 match default {
                     Some(default) => self.eval(default)?,
-                    None => {
-                        return Err(Error::server(
-                            40066,
-                            "$switch could not find a matching branch for an input, and no default was specified.",
-                        ));
-                    }
+                    None => return Err(self.no_matching_branch()),
                 }
             }
             Op::Size(a) => match self.eval(a)? {
@@ -1313,6 +1384,12 @@ impl<'a> Scope<'a, '_> {
         })
     }
 
+    /// The error of a `$switch` whose cases are all false and that has no default.
+    fn no_matching_branch(&self) -> Error {
+        let code = if self.context.engine == Engine::Slots { 7158303 } else { 40066 };
+        Error::server(code, "$switch could not find a matching branch for an input, and no default was specified.")
+    }
+
     /// Evaluates a node keeping the removed fields of the documents it builds or reads.
     fn eval_val(&mut self, node: &Node) -> Result<Option<Val>> {
         Ok(match node {
@@ -1362,12 +1439,7 @@ impl<'a> Scope<'a, '_> {
                     }
                     match default {
                         Some(default) => self.eval_val(default)?,
-                        None => {
-                            return Err(Error::server(
-                                40066,
-                                "$switch could not find a matching branch for an input, and no default was specified.",
-                            ));
-                        }
+                        None => return Err(self.no_matching_branch()),
                     }
                 }
                 Op::Let { variables, body } => {
@@ -1854,20 +1926,13 @@ fn coerce_to_string(value: &Option<Bson>) -> Result<String> {
         Some(Bson::Int64(number)) => number.to_string(),
         Some(Bson::Double(number)) => printf_g(*number, 6),
         Some(Bson::Decimal128(number)) => number.to_string(),
-        Some(Bson::Timestamp(timestamp)) => format!("Timestamp({}, {})", timestamp.time, timestamp.increment),
-        Some(Bson::DateTime(date)) => {
-            let civil = crate::datetime::civil_from_millis(date.timestamp_millis());
-            format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-                civil.year,
-                civil.month,
-                civil.day,
-                civil.hour,
-                civil.minute,
-                civil.second,
-                civil.microsecond / 1000
+        Some(Bson::Timestamp(timestamp)) => timestamp_string(*timestamp),
+        Some(Bson::DateTime(date)) => date_string(date.timestamp_millis()).map_err(|year| {
+            Error::server(
+                18537,
+                format!("failed while coercing date to string :: caused by :: {}", unprintable_date(year)),
             )
-        }
+        })?,
         Some(other) => {
             return Err(Error::server(
                 16007,
@@ -1875,6 +1940,119 @@ fn coerce_to_string(value: &Option<Bson>) -> Result<String> {
             ));
         }
     })
+}
+
+/// A date as `$toUpper` and `$toLower` print it (`2024-05-01T12:00:00.000Z`), or the year when
+/// it is outside 0 to 9999, which the server does not print.
+fn date_string(millis: i64) -> std::result::Result<String, i64> {
+    let civil = crate::datetime::civil_from_millis(millis);
+    if !(0..=9999).contains(&civil.year) {
+        return Err(civil.year);
+    }
+    Ok(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        civil.year,
+        civil.month,
+        civil.day,
+        civil.hour,
+        civil.minute,
+        civil.second,
+        civil.microsecond / 1000
+    ))
+}
+
+/// The server's message for a date of a year it does not print.
+fn unprintable_date(year: i64) -> String {
+    format!("Could not convert date to string: date component was outside the supported range of 0-9999: {year}")
+}
+
+/// `Timestamp::toStringPretty`: the seconds as `ctime` prints them (the server's time zone is
+/// taken to be UTC) without the day of the week and the year, then the increment:
+/// `Jan  1 00:00:05:1`.
+fn timestamp_string(timestamp: bson::Timestamp) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let civil = crate::datetime::civil_from_millis(i64::from(timestamp.time) * 1000);
+    format!(
+        "{} {:>2} {:02}:{:02}:{:02}:{}",
+        MONTHS[civil.month as usize - 1],
+        civil.day,
+        civil.hour,
+        civil.minute,
+        civil.second,
+        timestamp.increment
+    )
+}
+
+impl Node {
+    /// Calls `visit` on the node and on every node under it, in order.
+    fn walk(&self, visit: &mut dyn FnMut(&Node)) {
+        visit(self);
+        match self {
+            Node::Object(fields) => fields.iter().for_each(|(_, child)| child.walk(visit)),
+            Node::Array(items) => items.iter().for_each(|item| item.walk(visit)),
+            Node::Op(op) => op.children().into_iter().for_each(|child| child.walk(visit)),
+            Node::Constant(_) | Node::Missing | Node::Folded(_) | Node::Path(..) => {}
+        }
+    }
+}
+
+impl Op {
+    /// The operands, in order.
+    fn children(&self) -> Vec<&Node> {
+        match self {
+            Op::Add(items)
+            | Op::Multiply(items)
+            | Op::And(items)
+            | Op::Or(items)
+            | Op::IfNull(items)
+            | Op::ConcatArrays(items)
+            | Op::Concat(items)
+            | Op::Slice(items)
+            | Op::Accumulate(_, items) => items.iter().collect(),
+            Op::Subtract(a, b)
+            | Op::Divide(a, b)
+            | Op::Mod(a, b)
+            | Op::Compare(_, a, b)
+            | Op::ArrayElemAt(_, a, b)
+            | Op::In(a, b) => vec![a, b],
+            Op::Abs(a)
+            | Op::Round(_, a)
+            | Op::Not(a)
+            | Op::Size(a)
+            | Op::IsArray(a)
+            | Op::ReverseArray(a)
+            | Op::Case(_, a)
+            | Op::StrLen(_, a)
+            | Op::Type(a)
+            | Op::CoerceToBool(a) => vec![a],
+            Op::Cond(a, b, c) => vec![a, b, c],
+            Op::Switch(branches, default) => {
+                branches.iter().flat_map(|(case, then)| [case, then]).chain(default.as_ref()).collect()
+            }
+            Op::Filter { input, cond, limit, .. } => [input, cond].into_iter().chain(limit.as_ref()).collect(),
+            Op::Map { input, body, .. } => vec![input, body],
+            Op::Let { variables, body } => variables.iter().map(|(_, value)| value).chain([body]).collect(),
+        }
+    }
+
+    /// Whether MongoDB 8.0's slot-based engine compiles the operator itself (in its default
+    /// `trySbeRestricted` mode). `$coerceToBool`, which the optimizer leaves of an `$and` or an
+    /// `$or` of a constant and one other argument, it does not.
+    fn is_sbe_compatible(&self) -> bool {
+        !matches!(
+            self,
+            Op::ArrayElemAt(..)
+                | Op::Accumulate(..)
+                | Op::Filter { .. }
+                | Op::In(..)
+                | Op::Map { .. }
+                | Op::Size(_)
+                | Op::Slice(_)
+                | Op::StrLen("$strLenCP", _)
+                | Op::Type(_)
+                | Op::CoerceToBool(_)
+        )
+    }
 }
 
 /// Whether a node is a constant (`ExpressionConstant`), missing included.

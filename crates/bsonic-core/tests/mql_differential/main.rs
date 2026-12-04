@@ -26,6 +26,7 @@ mod filters;
 mod finds;
 mod generated;
 mod harness;
+mod pipelines;
 mod projections;
 mod updates;
 
@@ -37,6 +38,11 @@ fn main() {
             ("projection", projections::cases),
             ("expression", expressions::cases),
             ("update", updates::cases),
+            ("pipeline", pipelines::cases),
+            ("stage", pipelines::stages),
+            ("group", pipelines::groups),
+            ("lookup", pipelines::lookups),
+            ("slots", pipelines::slots),
         ],
         &[("generated-filter", generated::filters), ("generated-update", generated::updates)],
     );

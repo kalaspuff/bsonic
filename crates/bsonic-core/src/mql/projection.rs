@@ -11,6 +11,7 @@ use std::cmp::Ordering;
 
 use bson::{Bson, Document};
 
+use super::dependencies::{Changes, Dependencies, Modified};
 use super::display::{self, Length};
 use super::document::{Fields, Val};
 use super::error::{Error, Result, code_name, codes};
@@ -279,6 +280,60 @@ impl Projection {
     /// Whether the projection computes nothing (only includes or excludes fields).
     pub fn is_plain(&self) -> bool {
         self.plain
+    }
+
+    /// Whether the projection includes fields (`{a: 1}`, computed fields too), rather than
+    /// excluding them or adding computed ones to the document.
+    pub fn is_inclusion(&self) -> bool {
+        self.kind == Kind::Inclusion
+    }
+
+    /// Whether the projection excludes fields (`{a: 0}`).
+    pub fn is_exclusion(&self) -> bool {
+        self.kind == Kind::Exclusion
+    }
+
+    /// The expressions of the computed fields, in order.
+    pub fn expressions(&self) -> Vec<&Expression> {
+        let mut out = Vec::new();
+        self.root.visit(&mut Vec::new(), &mut |_, leaf| {
+            if let Leaf::Computed(Computed::Expression(expression)) = leaf {
+                out.push(expression);
+            }
+        });
+        out
+    }
+
+    /// What the projection changes (`getModifiedPaths`): an inclusion every path but those it
+    /// includes, an exclusion the paths it excludes, `$set` the paths it computes. A computed
+    /// field that reads a top-level field (`{x: "$a"}`) renames it rather than computing it.
+    pub fn changes(&self) -> Changes {
+        let (mut projected, mut computed, mut renames) = (Vec::new(), Vec::new(), Vec::new());
+        self.root.visit(&mut Vec::new(), &mut |path, leaf| match leaf {
+            Leaf::Projected => projected.push(path.to_owned()),
+            Leaf::Computed(Computed::Expression(expression)) => match expression.as_renamed_path() {
+                Some(source) if !source.contains('.') => renames.push((path.to_owned(), source)),
+                _ => computed.push(path.to_owned()),
+            },
+            Leaf::Computed(Computed::ElemMatch(..)) => computed.push(path.to_owned()),
+        });
+        let modified = match self.kind {
+            Kind::Inclusion => Modified::AllExcept(projected),
+            Kind::Exclusion => Modified::Paths(projected),
+            Kind::Addition => Modified::Paths(computed),
+        };
+        Changes { modified, renames }
+    }
+
+    /// Records what the projection reads (`addDependencies`): the fields an inclusion includes,
+    /// what its expressions read, and the field that holds computed fields below the top level
+    /// (whether it is an array shapes them). Returns whether that is all a later stage can read:
+    /// an inclusion passes nothing else on.
+    pub fn add_dependencies(&self, dependencies: &mut Dependencies) -> bool {
+        if self.kind != Kind::Exclusion {
+            self.root.report_dependencies(&mut Vec::new(), dependencies);
+        }
+        self.kind == Kind::Inclusion
     }
 
     /// Projects a find's document.
@@ -828,7 +883,58 @@ fn add_fields_object(root: &mut Node, object: Doc<'_>, path: &[String], options:
     Ok(())
 }
 
+/// A field of a projection, as [`Node::visit`] reports it.
+enum Leaf<'a> {
+    Projected,
+    Computed(&'a Computed),
+}
+
 impl Node {
+    /// Calls `visit` with the path and the kind of each included or excluded field and each
+    /// computed field, included fields first at each level.
+    fn visit<'a>(&'a self, path: &mut Vec<&'a str>, visit: &mut dyn FnMut(&str, Leaf<'a>)) {
+        let full = |path: &[&str], name: &str| {
+            if path.is_empty() { name.to_owned() } else { format!("{}.{name}", path.join(".")) }
+        };
+        for name in &self.projected {
+            visit(&full(path, name), Leaf::Projected);
+        }
+        for entry in &self.order {
+            match entry {
+                Entry::Child(name, child) => {
+                    path.push(name);
+                    child.visit(path, visit);
+                    path.pop();
+                }
+                Entry::Computed(name, computed) => visit(&full(path, name), Leaf::Computed(computed)),
+            }
+        }
+    }
+
+    /// `InclusionNode::reportDependencies`.
+    fn report_dependencies<'a>(&'a self, path: &mut Vec<&'a str>, dependencies: &mut Dependencies) {
+        let prefix = path.join(".");
+        let full = |name: &str| if prefix.is_empty() { name.to_owned() } else { format!("{prefix}.{name}") };
+        for name in &self.projected {
+            dependencies.add(&full(name));
+        }
+        let computes_here = self.order.iter().any(|entry| matches!(entry, Entry::Computed(..)));
+        if !prefix.is_empty() && computes_here {
+            dependencies.add(&prefix);
+        }
+        for entry in &self.order {
+            match entry {
+                Entry::Computed(_, Computed::Expression(expression)) => expression.add_dependencies(dependencies),
+                Entry::Computed(_, Computed::ElemMatch(..)) => {}
+                Entry::Child(name, child) => {
+                    path.push(name);
+                    child.report_dependencies(path, dependencies);
+                    path.pop();
+                }
+            }
+        }
+    }
+
     fn child_mut(&mut self, name: &str) -> &mut Node {
         let index = match self.order.iter().position(|entry| matches!(entry, Entry::Child(child, _) if child == name)) {
             Some(index) => index,

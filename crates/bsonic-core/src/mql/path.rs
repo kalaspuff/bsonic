@@ -56,6 +56,12 @@ pub fn is_all_digits(part: &str) -> bool {
     part.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Whether a path part is a position in an array as the server's planners read one
+/// (`FieldRef::isNumericPathComponentStrict`): digits, without a leading zero but in `0`.
+pub fn is_strict_position(part: &str) -> bool {
+    !part.is_empty() && is_all_digits(part) && (part == "0" || !part.starts_with('0'))
+}
+
 /// Calls `visit` with each value MongoDB's matcher reads through `path` from `root` (a document,
 /// or an array element that `$elemMatch` reads as one), `None` standing for a missing value.
 /// Stops and returns `true` as soon as `visit` does.
