@@ -1630,7 +1630,9 @@ class Repository[M: Model]:
             prepared = await prepare(queued)
             collection = self.collection
             return await write_batch(
-                prepared, lambda part: collection._bulk_write(requests(part), ordered=ordered), ordered=ordered
+                prepared,
+                lambda part, answered: collection._bulk_write(requests(part), ordered=ordered, answered=answered),
+                ordered=ordered,
             )
 
     # ---- why a write was refused ------------------------------------------------------------------

@@ -220,13 +220,16 @@ command before it is sent, time it, note what it did (`response.record`), or cal
 again to send it again (a `get_more` then fetches the next batch). It cannot change what is
 sent: `call_next` takes the request it was given, else it raises `ValueError`. It returns a
 `Response`, usually the one `call_next` returned; anything else makes the operation raise
-`TypeError` that names the middleware (after the command was sent, if it called `call_next`).
+`TypeError` that names the middleware (after the command was sent, if it called `call_next`). An
+exception raised after `call_next` returned reaches the operation's caller once the command was
+applied.
 
 A [batch](repositories.md#batches) is a `bulk_write` operation for its writes to the collections of
 one database: `request.database` names the database, and `request.collection` and `request.model`
 the collection and the model when the writes are to one. A batch writer that writes to several
 databases makes an operation for each: the writes of one that middleware refuses are not sent
-(`BatchWriteError.unsent`), and the others are written.
+(`BatchWriteError.unsent`), and the others are written. Writes that the server answered are
+settled from its answer even when middleware raises afterwards, and are never sent again.
 
 ## Metrics snapshot
 

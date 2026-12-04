@@ -1294,7 +1294,9 @@ async with client.batch_writer() as batch:  # several kinds of write, several co
   return when every write succeeded). The writes that succeeded bind their instances and run
   their `after_*` hooks. This is dynamoxy's `UnprocessedItemsError`, renamed because MongoDB
   reports an error for each failed write rather than leaving items unprocessed. A write whose
-  request lost its answer fails with `WriteOutcomeUnknownError`, and is not sent again.
+  request lost its answer fails with `WriteOutcomeUnknownError`, and is not sent again. Writes
+  whose request was answered are settled from the answer, also when middleware raises after it,
+  and a batch writer never queues them again.
 - Updates in a batch send `updateOne`, as `update(returning=False)` does: the instance is left as
   it was. A batch writer uses the client's write concern, or its own
   (`client.batch_writer(write_concern=...)`), since its writes span collections; a repository's
