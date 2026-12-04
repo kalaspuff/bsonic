@@ -622,13 +622,18 @@ class Client:
         return BatchWriter(self, ordered=ordered, write_concern=write_concern)
 
     async def _bulk_write(
-        self, writes: Sequence[BulkWriteSpec], *, ordered: bool, concerns: Concerns
+        self, writes: Sequence[BulkWriteSpec], *, ordered: bool, concerns: Concerns, session: Session | None = None
     ) -> tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]:
-        """Writes on any collections, an outcome each (``CoreClient.bulk_write``; raises only when nothing was sent)."""
+        """Writes on any collections, an outcome each, in ``session`` (and its transaction) if given.
+
+        See ``CoreClient.bulk_write``: it raises only when nothing was sent.
+        """
+        from bsonic.collection import _native
         from bsonic.concerns import scoped_core
 
         core = await scoped_core(self, concerns)
-        return await self._run(core.bulk_write(writes, ordered=ordered))
+        native = await _native(self, session)
+        return await self._run(core.bulk_write(writes, ordered=ordered, session=native))
 
     # ---- sessions and transactions -------------------------------------------------------
 
