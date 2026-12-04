@@ -13,13 +13,18 @@ import difflib
 import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bsonic import _core
 from bsonic.collection import Index, _index_keys
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from bsonic._core import IndexDict
+    from bsonic.client import Client
+    from bsonic.collection import Collection
 
 __all__ = ["IndexEntry", "IndexReport", "ShardKey", "desc", "hashed"]
 
@@ -141,6 +146,19 @@ class DeclaredIndex:
     collation: Mapping[str, Any] | None = None
     hidden: bool = False
     declared_by: str = ""
+    source: Index | None = dc_field(default=None, compare=False, repr=False)
+
+    def to_index(self) -> Index:
+        """The :class:`~bsonic.Index` that creates it on the collection."""
+        return Index(
+            list(self.keys),
+            name=self.name,
+            unique=self.unique or None,
+            expire_after=self.expire_after,
+            partial_filter=self.partial_filter,
+            hidden=self.hidden or None,
+            collation=self.collation,
+        )
 
     def to_core(self) -> IndexDict:
         """The native index specification (``Collection.create_indexes``)."""
@@ -381,6 +399,7 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
         collation=collation,
         hidden=bool(index.hidden),
         declared_by=where,
+        source=index,
     )
 
 
@@ -468,3 +487,185 @@ def index_named(cls: type, name: str) -> DeclaredIndex | None:
     except TypeError:
         return None
     return next((index for index in indexes if index.name == name), None)
+
+
+# ---- comparing with the collections ---------------------------------------------------------
+
+#: The options MongoDB changes in place (``collMod``), which ``ensure_indexes(modify=True)`` applies.
+_MODIFIABLE: Final = frozenset({"expireAfterSeconds", "hidden"})
+
+
+def _same_keys(declared: Sequence[tuple[str, int | str]], existing: Mapping[str, Any]) -> bool:
+    items = list(existing.items())
+    if len(items) != len(declared):
+        return False
+    for (name, kind), (other, value) in zip(declared, items, strict=True):
+        if name != other:
+            return False
+        if isinstance(kind, str) or isinstance(value, (str, bool)):
+            if value != kind:
+                return False
+        elif float(value) != kind:
+            return False
+    return True
+
+
+def _same_document(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
+    if declared is None or existing is None:
+        return declared is None and existing is None
+    return bytes(_core.encode(declared)) == bytes(_core.encode(existing))
+
+
+def _same_collation(declared: Mapping[str, Any] | None, existing: Mapping[str, Any] | None) -> bool:
+    if declared is None or existing is None:
+        return declared is None and (existing is None or existing.get("locale") == "simple")
+    return all(existing.get(key) == value for key, value in declared.items())  # the server adds the defaults
+
+
+def differences(declared: DeclaredIndex, existing: Mapping[str, Any]) -> list[str]:
+    """What differs between a declared index and one that exists: ``"key"`` and option names."""
+    found: list[str] = []
+    if not _same_keys(declared.keys, existing.get("key") or {}):
+        found.append("key")
+    if declared.unique != bool(existing.get("unique", False)):
+        found.append("unique")
+    expire = existing.get("expireAfterSeconds")
+    if (declared.expire_after is None) != (expire is None) or (
+        expire is not None and float(expire) != float(declared.expire_after or 0)
+    ):
+        found.append("expireAfterSeconds")
+    if not _same_document(declared.partial_filter, existing.get("partialFilterExpression")):
+        found.append("partialFilterExpression")
+    if not _same_collation(declared.collation, existing.get("collation")):
+        found.append("collation")
+    if declared.hidden != bool(existing.get("hidden", False)):
+        found.append("hidden")
+    if existing.get("sparse"):
+        found.append("sparse")
+    return found
+
+
+@dataclass(slots=True)
+class _CollectionPlan:
+    collection: Collection
+    create: list[DeclaredIndex]
+    modify: list[tuple[DeclaredIndex, list[str]]]
+    adopted: list[IndexEntry]
+    unchanged: list[IndexEntry]
+    undeclared: list[IndexEntry]
+
+
+def _entry(collection: Collection, name: str, keys: Any) -> IndexEntry:
+    return IndexEntry(collection.full_name, name, dict(keys))
+
+
+async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> list[_CollectionPlan]:
+    """What ``ensure_indexes`` does for each collection of ``models``.
+
+    Raises:
+        IndexConflictError: An index exists with other keys or options than declared, before
+            anything is changed.
+    """
+    from bsonic.errors import IndexConflictError  # noqa: PLC0415 - a cycle with models
+
+    seen: set[str] = set()
+    plans: list[_CollectionPlan] = []
+    for model in models:
+        collection = client.model(model).collection
+        if collection.full_name in seen:
+            continue
+        seen.add(collection.full_name)
+        declared = model_indexes(model)
+        existing = {index["name"]: index for index in await collection.list_indexes()}
+        plan = _CollectionPlan(collection, [], [], [], [], [])
+        claimed: set[str] = {"_id_"}
+        for index in declared:
+            found = existing.get(index.name)
+            if found is not None:
+                claimed.add(index.name)
+                differ = differences(index, found)
+                if not differ:
+                    plan.unchanged.append(_entry(collection, index.name, index.keys))
+                    continue
+                fixed = [option for option in differ if option not in _MODIFIABLE]
+                if fixed or not modify:
+                    how = (
+                        "declare it under another name, build it, then drop the old one"
+                        if fixed
+                        else "ensure_indexes(modify=True) changes it in place"
+                    )
+                    raise IndexConflictError(
+                        f"{collection.full_name}: the index {index.name} ({index.declared_by}) exists with other "
+                        f"{', '.join(differ)}; {how}",
+                        collection=collection.full_name,
+                        index=index.name,
+                    )
+                plan.modify.append((index, differ))
+                continue
+            same = next(
+                (
+                    name
+                    for name, other in existing.items()
+                    if name not in claimed and name not in {item.name for item in declared} and not differences(index, other)
+                ),
+                None,
+            )
+            if same is not None:
+                claimed.add(same)
+                plan.adopted.append(_entry(collection, same, index.keys))
+            else:
+                plan.create.append(index)
+        for name, other in existing.items():
+            if name not in claimed:
+                plan.undeclared.append(_entry(collection, name, other.get("key") or {}))
+        plans.append(plan)
+    return plans
+
+
+def _report(plans: Sequence[_CollectionPlan]) -> IndexReport:
+    return IndexReport(
+        created=tuple(_entry(plan.collection, index.name, index.keys) for plan in plans for index in plan.create),
+        adopted=tuple(entry for plan in plans for entry in plan.adopted),
+        modified=tuple(_entry(plan.collection, index.name, index.keys) for plan in plans for index, _ in plan.modify),
+        unchanged=tuple(entry for plan in plans for entry in plan.unchanged),
+        undeclared=tuple(entry for plan in plans for entry in plan.undeclared),
+    )
+
+
+async def plan_indexes(client: Client, models: Sequence[type]) -> IndexReport:
+    """What :func:`ensure_indexes` would do, without changing anything."""
+    return _report(await _plans(client, models, modify=True))
+
+
+async def ensure_indexes(client: Client, models: Sequence[type], *, modify: bool = False) -> IndexReport:
+    """Creates the indexes that ``models`` declare and their collections lack (it drops nothing).
+
+    Raises:
+        IndexConflictError: An index exists with other keys or options than declared (before
+            anything is changed), or MongoDB refuses one beside an existing index.
+    """
+    from bsonic.errors import CommandError, IndexConflictError  # noqa: PLC0415 - a cycle with models
+
+    plans = await _plans(client, models, modify=modify)
+    for plan in plans:
+        collection = plan.collection
+        if plan.create:
+            try:
+                await collection.create_indexes([index.to_index() for index in plan.create])
+            except CommandError as error:
+                if error.code not in (85, 86):  # IndexOptionsConflict, IndexKeySpecsConflict
+                    raise
+                conflict = IndexConflictError(
+                    f"{collection.full_name}: MongoDB refused an index beside one that exists: {error.message}",
+                    collection=collection.full_name,
+                )
+                conflict.code, conflict.code_name, conflict.labels = error.code, error.code_name, error.labels
+                raise conflict from error
+        for index, differ in plan.modify:
+            change: dict[str, Any] = {"name": index.name}
+            if "expireAfterSeconds" in differ:
+                change["expireAfterSeconds"] = index.expire_after
+            if "hidden" in differ:
+                change["hidden"] = index.hidden
+            await collection.database.command({"collMod": collection.name, "index": change})
+    return _report(plans)

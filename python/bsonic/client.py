@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
     from bsonic.change_stream import FullDocument, FullDocumentBeforeChange
     from bsonic.collection import Collection
+    from bsonic.indexes import IndexReport
     from bsonic.models import Model
     from bsonic.repository import Repository
     from bsonic.types import Timestamp
@@ -489,6 +490,65 @@ class Client:
         built = Repository(self, model)
         with self._lock:
             return self._repositories.setdefault(model, built)
+
+    async def ensure_indexes(self, *models: type[Model], modify: bool = False) -> IndexReport:
+        """Creates the indexes that ``models`` declare and their collections lack; it drops nothing.
+
+        Run it as a deployment step rather than when an application starts: building an index
+        on a large collection takes time, and every instance of the application would wait.
+
+        Example::
+
+            report = await client.ensure_indexes(User, Order)
+            report.created  # the indexes it built
+
+        It compares indexes by name, keys and options. An index that exists with other keys or
+        options raises :class:`~bsonic.errors.IndexConflictError` before anything changes, except
+        a TTL and ``hidden``, which ``modify=True`` changes in place (``collMod``). An index with
+        the declared keys and options under another name is kept (``report.adopted``), and
+        indexes that no model declares are left alone (``report.undeclared``). The classes of a
+        polymorphic model share a collection: any of them stands for all.
+
+        Raises:
+            IndexConflictError: An index exists with other keys or options than declared.
+            TypeError: A model declares an index that MongoDB would refuse.
+        """
+        from bsonic.indexes import ensure_indexes  # noqa: PLC0415 - indexes imports the models
+
+        return await ensure_indexes(self, models, modify=modify)
+
+    async def plan_indexes(self, *models: type[Model]) -> IndexReport:
+        """What :meth:`ensure_indexes` would do, without changing anything.
+
+        Indexes whose TTL or ``hidden`` differ are listed in ``modified`` (``modify=True`` changes
+        them).
+
+        Raises:
+            IndexConflictError: An index exists with other keys or options than declared.
+        """
+        from bsonic.indexes import plan_indexes  # noqa: PLC0415 - indexes imports the models
+
+        return await plan_indexes(self, models)
+
+    async def shard_collection(self, model: type[Model]) -> None:
+        """Shards the collection of ``model`` on its :class:`~bsonic.ShardKey`, on a sharded cluster.
+
+        For development and test clusters: in production, sharding a collection is an operator's
+        step. An empty collection gets the index the shard key needs; otherwise run
+        :meth:`ensure_indexes` first.
+
+        Raises:
+            TypeError: The model declares no shard key.
+            CommandError: The deployment is not a sharded cluster, or refused the key.
+        """
+        from bsonic.indexes import shard_key_fields, shard_key_of  # noqa: PLC0415 - indexes imports the models
+
+        key = shard_key_of(model)
+        if key is None:
+            raise TypeError(f"{model.__name__} declares no shard key (shard_key = bsonic.ShardKey(...))")
+        stored = {path: kind for (_, path), (_, kind) in zip(shard_key_fields(model), key.keys, strict=True)}
+        collection = self.model(model).collection
+        await self.database("admin").command({"shardCollection": collection.full_name, "key": stored})
 
     def _physical_name(self, logical: str) -> str:
         """The collection name of a logical one (``collection_names``, else ``collection_prefix``)."""

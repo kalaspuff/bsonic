@@ -21,7 +21,9 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     ├── ServerError                 MongoDB refused the operation
     │   ├── ConditionalCheckFailedError a write of one document whose condition did not hold (.document)
     │   │   ├── DocumentAlreadyExistsError create() of an id that is taken
-    │   │   └── VersionConflictError another writer changed the document since it was read (.expected_version)
+    │   │   ├── VersionConflictError another writer changed the document since it was read (.expected_version)
+    │   │   └── UniqueConstraintError a unique index of the model refused the value (.field, .fields, .index, .value)
+    │   ├── IndexConflictError      an index exists with other keys or options than a model declares (.index)
     │   ├── CommandError            a command failed
     │   ├── WriteError              a write was refused (.index in an insert_many)
     │   │   ├── DuplicateKeyError   (.index_name, .key_pattern, .key_value)
@@ -90,6 +92,7 @@ __all__ = [
     "DuplicateKeyError",
     "FieldError",
     "FieldNotLoadedError",
+    "IndexConflictError",
     "InvalidDocumentError",
     "InvalidResponseError",
     "NetworkError",
@@ -98,6 +101,7 @@ __all__ = [
     "ServerSelectionError",
     "ShutdownError",
     "TransactionConflictError",
+    "UniqueConstraintError",
     "UnsupportedTopologyError",
     "ValidationError",
     "VersionConflictError",
@@ -261,3 +265,45 @@ class VersionConflictError(ConditionalCheckFailedError):
     def __init__(self, message: str, *, expected_version: str | None = None, document: Any = None) -> None:
         super().__init__(message, document=document)
         self.expected_version = expected_version
+
+
+class UniqueConstraintError(ConditionalCheckFailedError):
+    """A write that a unique index of the model refused: another document has the value.
+
+    The message names the model, the fields and the index, never the value, which is in
+    ``.value``. It keeps the server's error code (``11000``) and labels; ``.document`` is ``None``.
+
+    Attributes:
+        field: The field of a single-field index (``"email"``), else ``None``.
+        fields: The fields of the index, as the model names them, in order.
+        index: The index's name.
+        value: The duplicate key as the server reported it (``{"email": ...}``), ``None`` when it
+            did not (inserts).
+    """
+
+    def __init__(
+        self, message: str, *, fields: tuple[str, ...] = (), index: str | None = None, value: Any = None
+    ) -> None:
+        super().__init__(message)
+        self.fields = tuple(fields)
+        self.field = self.fields[0] if len(self.fields) == 1 else None
+        self.index = index
+        self.value = value
+
+
+class IndexConflictError(ServerError):
+    """An index of a model's collection exists with other keys or options than the model declares.
+
+    ``client.ensure_indexes()`` raises it before it changes anything, naming the index and what
+    differs; MongoDB raises it too when an index cannot be created beside one that exists.
+
+    Attributes:
+        collection: The collection's full name (``"app.users"``).
+        index: The index's name.
+    """
+
+    def __init__(self, message: str, *, collection: str | None = None, index: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.collection = collection
+        self.index = index
