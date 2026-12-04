@@ -257,6 +257,29 @@ def test_unions_read_by_the_stored_type() -> None:
         decode(Everything, {"either": 1.5})
 
 
+class Shade(enum.Enum):
+    LIGHT = "light"
+    DARK = "dark"
+
+
+def test_literals_of_enum_members_store_their_values() -> None:
+    class Swatch(bsonic.Document):
+        shade: Attr[Literal[Shade.DARK]] = field(default=Shade.DARK)
+        either: Attr[Literal[Shade.LIGHT, "auto"]] = field(default="auto")
+        maybe: Attr[Literal[Shade.DARK] | int] = field(default=0)
+
+    swatch = Swatch(either=Shade.LIGHT, maybe=Shade.DARK)
+    assert stored(swatch) == {"shade": "dark", "either": "light", "maybe": "dark"}
+    back = round_trip(swatch)
+    assert (back.shade, back.either, back.maybe) == (Shade.DARK, Shade.LIGHT, Shade.DARK)
+    # A member stands for its value, as the field's check takes it; another member is refused.
+    with pytest.raises(ValidationError, match="either: expected Literal"):
+        swatch.either = Shade.DARK  # type: ignore[assignment]
+    object.__setattr__(swatch, "either", Shade.DARK)
+    with pytest.raises(InvalidDocumentError, match=r"Swatch\.either: expected one of Literal"):
+        swatch.to_document()
+
+
 def test_encoding_refuses_operator_keys_inside_any_values() -> None:
     instance = Everything(anything={"ok": {"$where": "1"}})
     with pytest.raises(InvalidDocumentError, match=r"Everything\.anything\.ok: keys must not start with '\$'"):
