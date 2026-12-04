@@ -79,13 +79,13 @@ pub fn any_value<'a>(
 }
 
 #[derive(Clone, Copy)]
-enum Container<'a> {
+pub(crate) enum Container<'a> {
     Document(Doc<'a>),
     Array(Arr<'a>),
 }
 
 impl<'a> Container<'a> {
-    fn get(self, key: &str) -> Option<Value<'a>> {
+    pub(crate) fn get(self, key: &str) -> Option<Value<'a>> {
         match self {
             Container::Document(document) => document.get(key),
             Container::Array(array) => array_offset(key).and_then(|index| array.get(index)),
@@ -95,7 +95,7 @@ impl<'a> Container<'a> {
 
 /// The array position a field name stands for in an array read as a document: its canonical
 /// decimal form only ("1", not "01").
-fn array_offset(key: &str) -> Option<usize> {
+pub(crate) fn array_offset(key: &str) -> Option<usize> {
     if key.is_empty() || !is_all_digits(key) || (key.len() > 1 && key.starts_with('0')) {
         return None;
     }

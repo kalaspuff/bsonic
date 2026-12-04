@@ -280,7 +280,9 @@ pub fn normalize(answer: Answer, unordered: bool) -> Answer {
             message: normalize_message(&without_namespace(message)),
             documents: documents(found),
         },
-        Answer::Error { code, message } => Answer::Error { code, message: normalize_message(&message) },
+        Answer::Error { code, message } => {
+            Answer::Error { code, message: normalize_message(&without_namespace(message)) }
+        }
         other => other,
     }
 }
@@ -306,6 +308,12 @@ fn normalize_message(message: &str) -> String {
 const NAMESPACE: &str = "<namespace>";
 
 fn without_namespace(message: String) -> String {
+    const FIND: &str = "Executor error during find command: ";
+    if let Some(rest) = message.strip_prefix(FIND)
+        && let Some(end) = rest.find(" :: caused by :: ")
+    {
+        return format!("{FIND}{NAMESPACE}{}", &rest[end..]);
+    }
     let Some(rest) = message.strip_prefix("E11000 duplicate key error collection: ") else { return message };
     let Some(end) = rest.find(" index: ") else { return message };
     format!("E11000 duplicate key error collection: {NAMESPACE}{}", &rest[end..])
@@ -581,7 +589,9 @@ pub fn run_on_server(database: &Database, case: &Case) -> Answer {
     match &case.request {
         Request::Find(find) => {
             let mut request = doc! {"find": "c", "filter": find.filter.clone()};
-            request.insert("sort", find.sort.clone().unwrap_or_else(|| doc! {"_id": 1}));
+            if let Some(sort) = &find.sort {
+                request.insert("sort", sort.clone());
+            }
             if let Some(projection) = &find.projection {
                 request.insert("projection", projection.clone());
             }
@@ -667,18 +677,20 @@ pub fn run_on_engine(case: &Case, version: mql::Version) -> Answer {
 }
 
 fn engine_find(documents: &[Document], find: &Find, options: &mql::Options) -> Result<Answer, mql::Error> {
-    let filter = mql::filter::Filter::parse(&find.filter, options)?;
-    if find.sort.is_some()
-        || find.projection.is_some()
-        || find.skip.is_some()
-        || find.limit.is_some()
-        || find.collation.is_some()
-    {
-        return Ok(Answer::NotImplemented("find options".to_owned()));
+    if find.collation.is_some() {
+        return Ok(Answer::NotImplemented("collations".to_owned()));
     }
-    let mut out: Vec<Document> = documents.iter().filter(|document| filter.matches(*document)).cloned().collect();
-    out.sort_by(by_id);
-    Ok(Answer::Documents(out))
+    let spec = mql::find::FindSpec {
+        filter: Some((&find.filter).into()),
+        sort: find.sort.as_ref().map(Into::into),
+        projection: find.projection.as_ref().map(Into::into),
+        skip: find.skip.map(|skip| u64::try_from(skip).expect("a skip of at least 0")),
+        limit: find.limit.map(|limit| u64::try_from(limit).expect("a limit of at least 0")),
+    };
+    let parsed = mql::find::Find::parse(spec, options)?;
+    let docs: Vec<mql::value::Doc<'_>> = documents.iter().map(Into::into).collect();
+    let found = parsed.select(&docs, NAMESPACE)?;
+    Ok(Answer::Documents(found.into_iter().map(|index| documents[index].clone()).collect()))
 }
 
 fn engine_update(documents: &[Document], update: &Update, options: &mql::Options) -> Answer {

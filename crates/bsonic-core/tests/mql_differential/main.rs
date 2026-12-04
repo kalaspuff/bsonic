@@ -23,13 +23,14 @@
 #![allow(dead_code)]
 
 mod filters;
+mod finds;
 mod generated;
 mod harness;
 mod updates;
 
 fn main() {
     harness::main(
-        &[("filter", filters::cases), ("update", updates::cases)],
+        &[("filter", filters::cases), ("find", finds::cases), ("update", updates::cases)],
         &[("generated-filter", generated::filters), ("generated-update", generated::updates)],
     );
 }

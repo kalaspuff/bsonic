@@ -1,12 +1,13 @@
-//! The unstable sort of the server's C++ standard library, so that equal elements end up where
-//! the server puts them.
+//! The sorts of the server's C++ standard library, so that equal elements end up where the
+//! server puts them.
 //!
-//! The server sorts arrays (`$push` with `$sort`) with `std::sort`, an introsort: quicksort with
-//! a median-of-three pivot down to ranges of 16 elements, heapsort where the recursion gets too
-//! deep, and a final insertion sort (D. R. Musser, "Introspective Sorting and Selection
-//! Algorithms", 1997). It is not stable: arrays of more than 16 elements can reorder elements
-//! that compare equal. This is the same algorithm, step for step, so that it moves equal elements
-//! the same way.
+//! The server sorts arrays (`$push` with `$sort`) and query results without a limit with
+//! `std::sort`, an introsort: quicksort with a median-of-three pivot down to ranges of 16
+//! elements, heapsort where the recursion gets too deep, and a final insertion sort (D. R.
+//! Musser, "Introspective Sorting and Selection Algorithms", 1997). It is not stable: more than 16
+//! elements can reorder elements that compare equal. Results with a limit go through a heap of
+//! the best ones (`TopKSorter`), and a limit of one keeps the first best. These are the same
+//! algorithms, step for step, so that they move equal elements the same way.
 
 /// Ranges up to this length are left to the final insertion sort.
 const THRESHOLD: usize = 16;
@@ -26,6 +27,135 @@ pub fn sort_by<T>(items: &mut Vec<T>, mut less: impl FnMut(&T, &T) -> bool) {
     }
     let mut slots: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
     items.extend(order.into_iter().map(|index| slots[index].take().expect("a permutation visits each item once")));
+}
+
+/// The order in which the server's sorter returns `len` items, compared by `less` (a strict weak
+/// order) in the order they arrive: a full sort without a limit (`std::stable_sort` in 7.0 when
+/// `stable`, `std::sort` in 8.0), the first best item for a limit of one, and a heap of the best
+/// `limit` items otherwise. Returns the indexes of the items kept, in order.
+pub fn sorter_order(
+    len: usize,
+    limit: Option<usize>,
+    stable: bool,
+    mut less: impl FnMut(usize, usize) -> bool,
+) -> Vec<usize> {
+    let mut less_index = |a: &usize, b: &usize| less(*a, *b);
+    match limit {
+        None | Some(0) => {
+            let mut order: Vec<usize> = (0..len).collect();
+            full_sort(&mut order, stable, &mut less_index);
+            order
+        }
+        // `LimitOneSorter`: an item replaces the best one only if it is less.
+        Some(1) => {
+            let mut best: Option<usize> = None;
+            for index in 0..len {
+                if best.is_none_or(|best| less_index(&index, &best)) {
+                    best = Some(index);
+                }
+            }
+            best.into_iter().collect()
+        }
+        // `TopKSorter`: a max-heap of the best `limit` items, sorted at the end.
+        Some(limit) => {
+            let mut heap: Vec<usize> = Vec::with_capacity(limit.min(len));
+            for index in 0..len {
+                if heap.len() < limit {
+                    heap.push(index);
+                    if heap.len() == limit {
+                        make_heap(&mut heap, &mut less_index);
+                    }
+                    continue;
+                }
+                if !less_index(&index, &heap[0]) {
+                    continue;
+                }
+                pop_heap(&mut heap, &mut less_index);
+                let last = heap.len() - 1;
+                heap[last] = index;
+                push_heap(&mut heap, &mut less_index);
+            }
+            if heap.len() == limit {
+                sort_heap(&mut heap, &mut less_index);
+            } else {
+                full_sort(&mut heap, stable, &mut less_index);
+            }
+            heap
+        }
+    }
+}
+
+/// Sorts `order` completely: `std::stable_sort` when `stable`, `std::sort` otherwise.
+fn full_sort(order: &mut [usize], stable: bool, less: &mut impl FnMut(&usize, &usize) -> bool) {
+    let len = order.len();
+    if stable {
+        order.sort_by(|a, b| {
+            if less(a, b) {
+                std::cmp::Ordering::Less
+            } else if less(b, a) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+    } else if len >= 2 {
+        introsort(order, 0, len, 2 * floor_log2(len), less);
+        final_insertion_sort(order, 0, len, less);
+    }
+}
+
+/// `std::make_heap`.
+fn make_heap(v: &mut [usize], less: &mut impl FnMut(&usize, &usize) -> bool) {
+    let len = v.len();
+    if len < 2 {
+        return;
+    }
+    let mut parent = (len - 2) / 2;
+    loop {
+        let value = v[parent];
+        adjust_heap(v, 0, parent, len, value, less);
+        if parent == 0 {
+            return;
+        }
+        parent -= 1;
+    }
+}
+
+/// `std::push_heap`: the last element joins the heap before it.
+fn push_heap(v: &mut [usize], less: &mut impl FnMut(&usize, &usize) -> bool) {
+    let Some(&value) = v.last() else { return };
+    let mut hole = v.len() - 1;
+    while hole > 0 {
+        let parent = (hole - 1) / 2;
+        if !less(&v[parent], &value) {
+            break;
+        }
+        v[hole] = v[parent];
+        hole = parent;
+    }
+    v[hole] = value;
+}
+
+/// `std::pop_heap`: the greatest element moves to the end, and the rest stays a heap.
+fn pop_heap(v: &mut [usize], less: &mut impl FnMut(&usize, &usize) -> bool) {
+    let len = v.len();
+    if len > 1 {
+        let last = len - 1;
+        let value = v[last];
+        v[last] = v[0];
+        adjust_heap(v, 0, 0, last, value, less);
+    }
+}
+
+/// `std::sort_heap`.
+fn sort_heap(v: &mut [usize], less: &mut impl FnMut(&usize, &usize) -> bool) {
+    let mut end = v.len();
+    while end > 1 {
+        end -= 1;
+        let value = v[end];
+        v[end] = v[0];
+        adjust_heap(v, 0, 0, end, value, less);
+    }
 }
 
 fn floor_log2(n: usize) -> usize {
@@ -223,6 +353,24 @@ mod tests {
         let mut expected = items.clone();
         expected.sort_by_key(|item| item.0);
         assert_eq!(items, expected);
+    }
+
+    #[test]
+    fn a_limit_keeps_the_best_items_in_order() {
+        let keys: Vec<u32> = (0..50).map(|i| (i * 37 + 11) % 23).collect();
+        let mut expected: Vec<u32> = keys.clone();
+        expected.sort_unstable();
+        for limit in [1_usize, 2, 7, 50, 80] {
+            let order = sorter_order(keys.len(), Some(limit), false, |a, b| keys[a] < keys[b]);
+            let sorted: Vec<u32> = order.iter().map(|&index| keys[index]).collect();
+            assert_eq!(sorted, expected[..limit.min(keys.len())], "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn a_limit_of_one_keeps_the_first_best() {
+        let keys = [3, 1, 2, 1];
+        assert_eq!(sorter_order(keys.len(), Some(1), false, |a, b| keys[a] < keys[b]), vec![1]);
     }
 
     #[test]
