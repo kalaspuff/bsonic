@@ -26,7 +26,10 @@ pub mod validate;
 
 pub use bson;
 
-pub use crate::backend::{Batch, CursorPage, CursorPort, Namespace, ServerVersion, SessionOptions, TransactionOptions};
+pub use crate::backend::{
+    Batch, ChangeBatch, ChangeStreamPort, CursorPage, CursorPort, FullDocument, FullDocumentBeforeChange, Namespace,
+    ServerVersion, SessionOptions, StartPoint, TransactionOptions, WatchRequest, WatchTarget,
+};
 pub use crate::client::{Client, Session};
 pub use crate::config::ClientConfig;
 pub use crate::error::{Error, ErrorKind, Result};

@@ -12,7 +12,10 @@ use bsonic_core::backend::{CountRequest, FindRequest, IndexSpec, ReplaceRequest,
 use bsonic_core::bson::{RawBson, RawDocumentBuf, rawdoc};
 use bsonic_core::config::{Acknowledgment, WriteConcernConfig};
 use bsonic_core::events::EventKind;
-use bsonic_core::{Client, ClientConfig, ErrorKind, Namespace, ServerVersion, SessionOptions, TransactionOptions};
+use bsonic_core::{
+    ChangeStreamPort, Client, ClientConfig, ErrorKind, Namespace, ServerVersion, SessionOptions, StartPoint,
+    TransactionOptions, WatchRequest, WatchTarget,
+};
 
 fn uri() -> Option<String> {
     let uri = std::env::var("BSONIC_TEST_URI").ok().filter(|uri| !uri.is_empty());
@@ -487,5 +490,71 @@ async fn a_session_runs_one_operation_at_a_time_and_ends() {
         assert!(error.message.starts_with("a snapshot session only reads"), "{}", error.message);
         client.end_session(&snapshot).await.unwrap();
     }
+    client.drop_database(&namespace.database).await.unwrap();
+}
+
+/// The `(operationType, documentKey._id)` of the events of a change stream, read until `count`
+/// came (or the stream ended).
+async fn changes(client: &Client, stream: &mut dyn ChangeStreamPort, count: usize) -> Vec<(String, Option<i32>)> {
+    let mut seen = Vec::new();
+    for _ in 0..50 {
+        let Some(batch) = client.next_changes(stream, None).await.expect("next_changes") else { break };
+        for event in batch.batch.documents().unwrap() {
+            let event = event.unwrap().as_document().unwrap();
+            let kind = event.get_str("operationType").unwrap().to_owned();
+            let id = event.get_document("documentKey").ok().and_then(|key| key.get_i32("_id").ok());
+            seen.push((kind, id));
+        }
+        if seen.len() >= count {
+            break;
+        }
+    }
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_streams_report_changes_resume_and_end() {
+    let Some(uri) = uri() else { return };
+    let client = client(ClientConfig { uri, ..Default::default() }).await;
+    let namespace = namespace("change_streams");
+    client.insert_one(&namespace, rawdoc! { "_id": 0 }, None).await.unwrap();
+    let request = WatchRequest { max_await_time: Some(Duration::from_millis(100)), ..Default::default() };
+    let opened = client.watch(WatchTarget::Collection(namespace.clone()), request.clone()).await;
+    if topology().as_deref() == Some("standalone") {
+        let error = opened.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::UnsupportedTopology, "{error:?}");
+        assert_eq!(error.code, Some(40573));
+        assert!(error.message.starts_with("change streams need a replica set"), "{}", error.message);
+        client.drop_database(&namespace.database).await.unwrap();
+        return;
+    }
+    let mut stream = opened.unwrap();
+    // The first batch is the opening's: no events yet, and a token to resume from.
+    let first = client.next_changes(stream.as_mut(), None).await.unwrap().unwrap();
+    assert_eq!(first.batch.documents().unwrap().into_iter().count(), 0);
+    let start = first.resume_token.clone().expect("a resume token");
+    assert_eq!(stream.resume_token(), Some(start.clone()));
+
+    client.insert_one(&namespace, rawdoc! { "_id": 1 }, None).await.unwrap();
+    client.update(&namespace, set(rawdoc! { "_id": 1 }, rawdoc! { "x": 1 }), None).await.unwrap();
+    let seen = changes(&client, stream.as_mut(), 2).await;
+    assert_eq!(seen, [("insert".to_owned(), Some(1)), ("update".to_owned(), Some(1))]);
+    assert_ne!(stream.resume_token(), Some(start.clone()));
+
+    // From the token before them, another stream sees them again.
+    let again = WatchRequest { start: Some(StartPoint::ResumeAfter(start)), ..request.clone() };
+    let mut resumed = client.watch(WatchTarget::Collection(namespace.clone()), again).await.unwrap();
+    assert_eq!(changes(&client, resumed.as_mut(), 2).await, seen);
+
+    // A database's stream sees its collections; dropping the collection invalidates the
+    // collection's stream, which then ends.
+    let mut database = client.watch(WatchTarget::Database(namespace.database.clone()), request).await.unwrap();
+    client.drop_collection(&namespace).await.unwrap();
+    let ended = changes(&client, stream.as_mut(), 2).await;
+    assert_eq!(ended.iter().map(|(kind, _)| kind.as_str()).collect::<Vec<_>>(), ["drop", "invalidate"]);
+    assert!(stream.is_exhausted());
+    assert!(client.next_changes(stream.as_mut(), None).await.unwrap().is_none());
+    let dropped = changes(&client, database.as_mut(), 1).await;
+    assert_eq!(dropped.first().map(|(kind, _)| kind.as_str()), Some("drop"));
     client.drop_database(&namespace.database).await.unwrap();
 }

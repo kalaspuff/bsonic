@@ -21,13 +21,14 @@ recorded in [docs/adr](adr/README.md).
 │  collection.py Collection: reads, writes, indexes; Index                     │
 │  cursor.py     Cursor, RawBatchCursor: batches read on demand                │
 │  session.py    Session: transactions and their retries                       │
+│  change_stream.py ChangeStream, RawBatchChangeStream: changes as they happen │
 │  results.py    InsertOneResult, UpdateResult, ..., MetricsSnapshot           │
 │  events.py     EventKind, Event, LoggingConfig, EventDispatcher              │
 │  errors.py     the exception tree (native classes, pickling)                 │
 │  types.py      Int64, Binary, Timestamp, Regex, Code, MinKey, MaxKey         │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Binding  crates/bsonic-py → bsonic._core (built per CPython, 3.14t+ too)     │
-│  client.rs     CoreClient, CoreCursor, CoreSession: calls in, results out    │
+│  client.rs     CoreClient, CoreCursor, CoreSession, CoreChangeStream         │
 │  codec.rs      Python ⇄ BSON, straight from and into raw bytes               │
 │  raw.rs        RawBatch: a batch of a cursor as the server sent it           │
 │  plan.rs       DocumentPlan: how one model class is stored, field by field   │
@@ -76,6 +77,10 @@ are plain Rust types and raw BSON (`RawDocumentBuf`):
   `commit_transaction` runs on a task of its own, so that a commit once sent always finishes. It
   refuses a session of another client, and writes in a snapshot session
   ([ADR 0009](adr/0009-sessions-and-transactions.md)).
+* **Change streams** are `ChangeStreamPort`s (`Backend::watch`, which refuses by default, so
+  that a backend without them needs no code). They hand over whole batches with the token to
+  resume after each, and resume by themselves after resumable errors; the core counts each batch
+  as `watch_get_more` and emits `change_stream.resumed`.
 * **Errors** keep MongoDB's codes and labels. A backend builds them with `Error::server` (the
   kind follows the code) and `Error::duplicate_key`, so callers see the same errors from every
   backend.
@@ -92,7 +97,10 @@ leave that module. It follows the driver's server monitoring to know whether it 
 a standalone server, and refuses transactions and snapshot sessions there
 (`ErrorKind::UnsupportedTopology`, with MongoDB's code); before monitoring has said so, it
 classifies the server's refusal the same way. Transactions always read from the primary,
-whatever the client's read preference. An in-memory backend for tests implements the same port.
+whatever the client's read preference. Its change streams (`backend/driver/change_stream.rs`)
+are `aggregate`s with a `$changeStream` stage read through the driver's raw batch cursor, with
+the resume rules of MongoDB's drivers implemented there, since the driver's own change stream
+hands over one event at a time ([ADR 0011](adr/0011-change-streams.md)). An in-memory backend for tests implements the same port.
 
 ## Pipelines
 
@@ -140,6 +148,18 @@ whatever the client's read preference. An in-memory backend for tests implements
    commit again after `UnknownTransactionCommitResult`, until `timeout`; each retry emits
    `transaction.retry`. An exception, or cancellation, aborts the transaction.
 4. Leaving the session ends it in the core: the driver's server session goes back to its pool.
+
+### A change stream (`collection.watch()`)
+
+1. `watch()` checks its arguments and returns a `ChangeStream` at once. Entering it (or its first
+   read) runs `CoreClient.watch`: the driver backend sends an `aggregate` with a `$changeStream`
+   stage and keeps the first reply, which holds the token of the start.
+2. Each read takes a batch (`CoreChangeStream.next_batch`, a `getMore` that the server answers
+   when changes come or `max_await_time` ends), decoded in steps like a cursor's, with the
+   token after it. Python hands the changes out one at a time and moves `resume_token` past
+   each: the change's `_id`, then the batch's token once the batch is read.
+3. After a resumable error the backend sends the `aggregate` again from the last token, inside
+   the same read. An invalidation, or another error, ends the stream.
 
 ### Conversion
 

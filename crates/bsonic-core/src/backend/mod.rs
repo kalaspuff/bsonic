@@ -3,9 +3,10 @@
 //! [`driver::DriverBackend`] implements it on the official MongoDB driver. Requests and
 //! documents are raw BSON ([`RawDocumentBuf`]); the client has checked them already (operators,
 //! `_id`), so a backend only carries them out. Another backend (an in-memory one for tests) plugs
-//! in by implementing [`Backend`], [`CursorPort`] and [`SessionPort`]:
+//! in by implementing [`Backend`], [`CursorPort`] and [`SessionPort`] (and [`ChangeStreamPort`]
+//! for change streams, which [`Backend::watch`] refuses by default):
 //!
-//! * cursors hand over whole batches, as the server's replies do;
+//! * cursors and change streams hand over whole batches, as the server's replies do;
 //! * operations on documents, commands and the batches of their cursors run in a session when
 //!   they are given one, and a session may run a transaction;
 //! * failures are [`Error`](crate::Error)s with MongoDB's codes, labels and kinds
@@ -316,6 +317,136 @@ pub trait CursorPort: Send + fmt::Debug {
     fn is_exhausted(&self) -> bool;
 }
 
+/// What a change stream watches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchTarget {
+    /// One collection.
+    Collection(Namespace),
+    /// Every collection of a database.
+    Database(String),
+    /// Every database of the deployment (but `admin`, `local` and `config`).
+    Deployment,
+}
+
+/// What change events of updates carry as their `fullDocument`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FullDocument {
+    /// Nothing (inserts and replaces carry the document anyway).
+    #[default]
+    Default,
+    /// The current majority-committed version of the document, read when the event is sent.
+    UpdateLookup,
+    /// The post-image, when the collection keeps them; else nothing.
+    WhenAvailable,
+    /// The post-image: the stream fails when it is missing.
+    Required,
+}
+
+impl FullDocument {
+    /// MongoDB's name (`"updateLookup"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::UpdateLookup => "updateLookup",
+            Self::WhenAvailable => "whenAvailable",
+            Self::Required => "required",
+        }
+    }
+}
+
+/// What change events of updates, replaces and deletes carry as their
+/// `fullDocumentBeforeChange` (pre-images, which the collection must keep).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FullDocumentBeforeChange {
+    /// Nothing.
+    #[default]
+    Off,
+    /// The pre-image, when there is one.
+    WhenAvailable,
+    /// The pre-image: the stream fails when it is missing.
+    Required,
+}
+
+impl FullDocumentBeforeChange {
+    /// MongoDB's name (`"whenAvailable"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::WhenAvailable => "whenAvailable",
+            Self::Required => "required",
+        }
+    }
+}
+
+/// Where a change stream starts. Without one, it starts now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StartPoint {
+    /// After the event of a resume token (`resumeAfter`); not after an invalidation.
+    ResumeAfter(RawDocumentBuf),
+    /// After the event of a resume token, also after an invalidation (`startAfter`).
+    StartAfter(RawDocumentBuf),
+    /// At a cluster time (`startAtOperationTime`).
+    OperationTime(bson::Timestamp),
+}
+
+/// A change stream (`watch`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WatchRequest {
+    /// Stages after `$changeStream` (`$match`, `$project`, ...): they must keep each event's
+    /// `_id`, its resume token.
+    pub pipeline: Vec<RawDocumentBuf>,
+    /// What update events carry as their document.
+    pub full_document: FullDocument,
+    /// Whether events carry the document as it was before the change.
+    pub full_document_before_change: FullDocumentBeforeChange,
+    /// Where to start (default: now).
+    pub start: Option<StartPoint>,
+    /// Events per batch (the server's default when `None`).
+    pub batch_size: Option<u32>,
+    /// How long the server waits for new events before it answers a batch with none (the
+    /// server's default, 1 s, when `None`).
+    pub max_await_time: Option<Duration>,
+    /// Report DDL events too (`create`, `createIndexes`, ...) and their extra fields.
+    pub show_expanded_events: Option<bool>,
+    /// The collation, as MongoDB's collation document.
+    pub collation: Option<RawDocumentBuf>,
+    /// A comment that shows up in the server's logs and profiler.
+    pub comment: Option<String>,
+}
+
+/// A batch of change events.
+#[derive(Debug)]
+pub struct ChangeBatch {
+    /// The events, as the server sent them (possibly none: nothing changed within the server's
+    /// wait).
+    pub batch: Batch,
+    /// The token to resume after this batch: the server's `postBatchResumeToken`, else the
+    /// `_id` of the batch's last event (or, for a batch without either, the token before it).
+    pub resume_token: Option<RawDocumentBuf>,
+    /// The errors after which the stream was opened again since the previous batch (a
+    /// failover, a network error), as MongoDB's drivers resume change streams.
+    pub resumed_after: Vec<Error>,
+}
+
+/// An open change stream ([`Backend::watch`]).
+///
+/// Dropping it closes the stream on the server (in the background).
+#[async_trait]
+pub trait ChangeStreamPort: Send + fmt::Debug {
+    /// The next batch of events, which may be empty, or `None` once the stream has ended (an
+    /// invalidation: the collection or database was dropped or renamed). The first call returns
+    /// the events the opening returned, without I/O. Resumable errors (a failover, a network
+    /// error) open the stream again from the last resume token, as MongoDB's drivers do; a
+    /// cancelled call leaves the stream usable.
+    async fn next_batch(&mut self) -> Result<Option<ChangeBatch>>;
+
+    /// The token to resume after the batches returned so far, if there is one yet.
+    fn resume_token(&self) -> Option<RawDocumentBuf>;
+
+    /// Whether the stream has ended: [`Self::next_batch`] would return `None`.
+    fn is_exhausted(&self) -> bool;
+}
+
 /// Options of a session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionOptions {
@@ -492,6 +623,15 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
 
     /// Drops a collection with its indexes (no error when it does not exist).
     async fn drop_collection(&self, namespace: &Namespace) -> Result<()>;
+
+    /// Opens a change stream on a collection, a database or the deployment. Change streams need
+    /// a replica set or a sharded cluster: a backend that knows it talks to a standalone server
+    /// refuses with [`Error::standalone`]. The default refuses: the backend has no change
+    /// streams.
+    async fn watch(&self, target: WatchTarget, request: WatchRequest) -> Result<Box<dyn ChangeStreamPort>> {
+        let _ = (target, request);
+        Err(Error::unsupported_by_backend("change streams", self.name()))
+    }
 
     /// Closes the connections; calls in progress fail.
     async fn shutdown(&self);

@@ -19,3 +19,4 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0007](0007-mongodb-versions.md) | MongoDB 7.0 and later, tested on each supported series, and the version reported up | Accepted |
 | [0009](0009-sessions-and-transactions.md) | Sessions that run one operation at a time, and transactions retried as MongoDB's drivers do, never re-running after an unknown commit | Accepted |
 | [0010](0010-models-in-slots-built-by-rust-plans.md) | Model values in slots, read and written by a Rust plan per class | Accepted |
+| [0011](0011-change-streams.md) | Change streams read as raw batches, resumed by bsonic as MongoDB's drivers resume them | Accepted |

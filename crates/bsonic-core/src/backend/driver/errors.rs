@@ -9,7 +9,9 @@ use mongodb::error::{
     WriteFailure,
 };
 
-use crate::error::{DUPLICATE_KEY_CODES, Error, ErrorKind, ILLEGAL_OPERATION, NOT_A_REPLICA_SET};
+use crate::error::{
+    CHANGE_STREAMS_NEED_A_REPLICA_SET, DUPLICATE_KEY_CODES, Error, ErrorKind, ILLEGAL_OPERATION, NOT_A_REPLICA_SET,
+};
 
 /// Classifies a driver error.
 pub fn classify(error: DriverError) -> Error {
@@ -121,6 +123,9 @@ fn from_code(
     };
     if code == ILLEGAL_OPERATION && refuses_transaction_numbers(&message) {
         return Error::standalone("transactions");
+    }
+    if code == CHANGE_STREAMS_NEED_A_REPLICA_SET {
+        return Error::standalone_change_streams();
     }
     if code == NOT_A_REPLICA_SET && message.contains("readConcern: snapshot") {
         return Error::standalone_snapshot();
@@ -234,6 +239,11 @@ mod tests {
         assert_eq!(snapshot.kind, ErrorKind::UnsupportedTopology);
         assert_eq!((snapshot.code, snapshot.code_name.as_deref()), (Some(123), Some("NotAReplicaSet")));
         assert!(snapshot.message.starts_with("snapshot reads need a replica set"), "{}", snapshot.message);
+        let message = "The $changeStream stage is only supported on replica sets";
+        let streams = from_code(40573, Some("Location40573".into()), message.into(), None, None);
+        assert_eq!(streams.kind, ErrorKind::UnsupportedTopology);
+        assert_eq!(streams.code, Some(40573));
+        assert!(streams.message.starts_with("change streams need a replica set"), "{}", streams.message);
     }
 
     #[test]

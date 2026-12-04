@@ -15,4 +15,5 @@ The test suite runs each one against every topology (`tests/integration/test_exa
 | [quickstart.py](quickstart.py) | A unique index, inserts, queries with sort and projection, updates, duplicate keys, deletes |
 | [aggregation.py](aggregation.py) | Cursors read in batches, `to_list(length)`, an aggregation pipeline, `$literal` for untrusted values |
 | [observability.py](observability.py) | Event hooks, logging configuration, slow operations and metrics |
+| [change_streams.py](change_streams.py) | Changes as they happen with `watch()`, `update_lookup`, a resume token stored and resumed from |
 | [transactions.py](transactions.py) | A transfer in a transaction with `run_transaction`, an abort by exception, a causally consistent session |

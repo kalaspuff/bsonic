@@ -71,6 +71,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (MongoDB's code 20, or 123 for snapshot reads), which says to run a replica set; transactions
   read from the primary whatever the client's read preference
   ([ADR 0009](docs/adr/0009-sessions-and-transactions.md)).
+- Change streams: `collection.watch()`, `database.watch()` and `client.watch()` return a
+  `ChangeStream` of change events (`async for`, `try_next()`, `async with`), with a pipeline,
+  `full_document` (`"update_lookup"`, post-images), `full_document_before_change`
+  (pre-images), `resume_after`, `start_after`, `start_at_operation_time`, `batch_size`,
+  `max_await_time` and `show_expanded_events`. `stream.resume_token` moves past each change read
+  (and with the server's token while nothing changes). Streams resume by themselves after a
+  failover or a network error, as MongoDB's drivers do (`change_stream.resumed`), end with an
+  invalidation, and raise `UnsupportedTopologyError` (code 40573) on a standalone server.
+  `watch_raw_batches()` hands over the server's batches as `RawBatch`es
+  ([ADR 0011](docs/adr/0011-change-streams.md)).
 
 ## [0.1.0] - Unreleased
 

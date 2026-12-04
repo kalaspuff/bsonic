@@ -1,4 +1,5 @@
-//! `CoreClient` and `CoreCursor`: the native half of `bsonic.Client` and its cursors.
+//! `CoreClient`, `CoreCursor`, `CoreSession` and `CoreChangeStream`: the native half of
+//! `bsonic.Client`, its cursors, sessions and change streams.
 //!
 //! Arguments are encoded to BSON on the calling thread (they are Python objects); results are
 //! decoded on the event loop's thread when the call finishes, batches of documents in steps (see
@@ -10,10 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bsonic_core::backend::{
-    AggregateRequest, CountRequest, CursorPage, CursorPort, DeleteRequest, FindRequest, Hint, IndexSpec, QueryOptions,
-    ReplaceRequest, SessionOptions, TransactionOptions, Update, UpdateRequest,
+    AggregateRequest, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage, CursorPort, DeleteRequest, FindRequest,
+    FullDocument, FullDocumentBeforeChange, Hint, IndexSpec, QueryOptions, ReplaceRequest, SessionOptions, StartPoint,
+    TransactionOptions, Update, UpdateRequest, WatchRequest, WatchTarget,
 };
-use bsonic_core::bson::RawDocumentBuf;
+use bsonic_core::bson::{RawDocumentBuf, Timestamp};
 use bsonic_core::config::WriteConcernConfig;
 use bsonic_core::events::EventKind;
 use bsonic_core::metrics::LATENCY_BUCKETS_MS;
@@ -189,6 +191,81 @@ fn finish_batch(batch: bsonic_core::Result<Option<bsonic_core::Batch>>, output: 
             }
             Ok(None) => None,
             Err(error) => Some(Err(error)),
+        }
+    })
+}
+
+/// A batch of a change stream: `(events, resume token or None)`, the events decoded in steps (or a
+/// raw batch); `([], None)` (or an empty raw batch) once the stream has ended.
+fn finish_changes(batch: bsonic_core::Result<Option<ChangeBatch>>, output: Output) -> Deferred {
+    let (batch, token) = match batch {
+        Ok(Some(ChangeBatch { batch, resume_token, .. })) => (Some(batch), resume_token),
+        Ok(None) => (None, None),
+        Err(error) => return Deferred::new(move |py| Err(error_in(py, error))),
+    };
+    let token = move |py: Python<'_>| -> PyResult<Py<PyAny>> {
+        match &token {
+            Some(token) => Ok(decode_document(py, token)?.into_any().unbind()),
+            None => Ok(py.None()),
+        }
+    };
+    if output == Output::Raw {
+        let raw = match batch {
+            Some(batch) => PyRawBatch::new(batch),
+            None => Ok(PyRawBatch::empty()),
+        };
+        return match raw {
+            Ok(raw) => Deferred::new(move |py| (Py::new(py, raw)?, token(py)?).into_py_any(py)),
+            Err(error) => Deferred::new(move |py| Err(error_in(py, error))),
+        };
+    }
+    let Some(batch) = batch else {
+        return Deferred::new(move |py| (PyList::empty(py), token(py)?).into_py_any(py));
+    };
+    let mut decoder = match BatchDecoder::new(batch) {
+        Ok(decoder) => Some(decoder),
+        Err(error) => return Deferred::new(move |py| Err(error_in(py, error))),
+    };
+    Deferred::in_steps(move |py: Python<'_>, deadline: Instant| {
+        let step = decoder.as_mut()?.step(py, deadline);
+        match step {
+            Ok(Some(list)) => {
+                if let Some(done) = decoder.take()
+                    && done.len() > 100
+                {
+                    drop_elsewhere(done);
+                }
+                Some(token(py).and_then(|token| (list, token).into_py_any(py)))
+            }
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
+    })
+}
+
+fn parse_full_document(value: Option<&str>) -> PyResult<FullDocument> {
+    Ok(match value {
+        None | Some("default") => FullDocument::Default,
+        Some("update_lookup") => FullDocument::UpdateLookup,
+        Some("when_available") => FullDocument::WhenAvailable,
+        Some("required") => FullDocument::Required,
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "full_document must be \"default\", \"update_lookup\", \"when_available\" or \"required\", got {other:?}"
+            )));
+        }
+    })
+}
+
+fn parse_full_document_before_change(value: Option<&str>) -> PyResult<FullDocumentBeforeChange> {
+    Ok(match value {
+        None | Some("off") => FullDocumentBeforeChange::Off,
+        Some("when_available") => FullDocumentBeforeChange::WhenAvailable,
+        Some("required") => FullDocumentBeforeChange::Required,
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "full_document_before_change must be \"off\", \"when_available\" or \"required\", got {other:?}"
+            )));
         }
     })
 }
@@ -702,6 +779,78 @@ impl PyCoreClient {
         })
     }
 
+    /// Opens a change stream (awaitable `CoreChangeStream`): on a collection (`database` and
+    /// `collection`), a database (`collection` is `None`) or the deployment (both `None`). At
+    /// most one of `resume_after`, `start_after` and `start_at_operation_time` (a `(time,
+    /// increment)` pair).
+    #[pyo3(signature = (
+        database, collection, pipeline, *, full_document = None, full_document_before_change = None,
+        resume_after = None, start_after = None, start_at_operation_time = None, batch_size = None,
+        max_await_time = None, show_expanded_events = None, collation = None, comment = None, raw = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn watch<'py>(
+        &self,
+        py: Python<'py>,
+        database: Option<String>,
+        collection: Option<String>,
+        pipeline: &Bound<'py, PyAny>,
+        full_document: Option<&str>,
+        full_document_before_change: Option<&str>,
+        resume_after: Option<&Bound<'py, PyAny>>,
+        start_after: Option<&Bound<'py, PyAny>>,
+        start_at_operation_time: Option<(u32, u32)>,
+        batch_size: Option<u32>,
+        max_await_time: Option<f64>,
+        show_expanded_events: Option<bool>,
+        collation: Option<&Bound<'py, PyAny>>,
+        comment: Option<String>,
+        raw: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client()?;
+        let target = match (database, collection) {
+            (Some(database), Some(collection)) => WatchTarget::Collection(Namespace::new(database, collection)),
+            (Some(database), None) => WatchTarget::Database(database),
+            (None, None) => WatchTarget::Deployment,
+            (None, Some(_)) => return Err(PyValueError::new_err("a collection needs its database")),
+        };
+        let resume_after = optional(resume_after, "resume_after")?;
+        let start_after = optional(start_after, "start_after")?;
+        let start = match (resume_after, start_after, start_at_operation_time) {
+            (None, None, None) => None,
+            (Some(token), None, None) => Some(StartPoint::ResumeAfter(token)),
+            (None, Some(token), None) => Some(StartPoint::StartAfter(token)),
+            (None, None, Some((time, increment))) => Some(StartPoint::OperationTime(Timestamp { time, increment })),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "give at most one of resume_after, start_after and start_at_operation_time",
+                ));
+            }
+        };
+        let request = WatchRequest {
+            pipeline: documents(pipeline, "pipeline")?,
+            full_document: parse_full_document(full_document)?,
+            full_document_before_change: parse_full_document_before_change(full_document_before_change)?,
+            start,
+            batch_size,
+            max_await_time: seconds(max_await_time, "max_await_time")?,
+            show_expanded_events,
+            collation: optional(collation, "collation")?,
+            comment,
+        };
+        let pid = self.pid;
+        let output = Output::of(raw);
+        let max_await_time = request.max_await_time;
+        self.run(py, async move {
+            match client.watch(target, request).await {
+                Ok(port) => Deferred::new(move |py| {
+                    Ok(Py::new(py, PyCoreChangeStream::new(client, pid, port, max_await_time, output))?.into_any())
+                }),
+                Err(error) => Deferred::new(move |py| Err(error_in(py, error))),
+            }
+        })
+    }
+
     fn create_indexes<'py>(
         &self,
         py: Python<'py>,
@@ -899,6 +1048,87 @@ impl PyCoreCursor {
     }
 
     /// Closes the cursor: the server forgets it (in the background), and later batches are empty.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.exhausted.store(true, Ordering::Release);
+        // A batch in flight closes it when it arrives.
+        if let Ok(mut guard) = self.port.try_lock() {
+            guard.take();
+        }
+    }
+}
+
+/// An open change stream: the native half of `bsonic.ChangeStream`.
+#[pyclass(name = "CoreChangeStream", module = "bsonic._core", frozen)]
+pub struct PyCoreChangeStream {
+    client: Client,
+    pid: u32,
+    port: Arc<tokio::sync::Mutex<Option<Box<dyn ChangeStreamPort>>>>,
+    /// The server's wait for changes, which the client's timeout does not count.
+    max_await_time: Option<Duration>,
+    exhausted: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    output: Output,
+}
+
+impl PyCoreChangeStream {
+    fn new(
+        client: Client,
+        pid: u32,
+        port: Box<dyn ChangeStreamPort>,
+        max_await_time: Option<Duration>,
+        output: Output,
+    ) -> Self {
+        Self {
+            client,
+            pid,
+            port: Arc::new(tokio::sync::Mutex::new(Some(port))),
+            max_await_time,
+            exhausted: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
+            output,
+        }
+    }
+}
+
+#[pymethods]
+impl PyCoreChangeStream {
+    /// Whether the stream has ended (an invalidation, an error it cannot go on after, or
+    /// `close()`).
+    #[getter]
+    fn exhausted(&self) -> bool {
+        self.exhausted.load(Ordering::Acquire)
+    }
+
+    /// The next batch (awaitable): `(events, resume token or None)`, the events a list of dicts or a
+    /// `RawBatch`, possibly empty (nothing changed within the server's wait); `([], None)` once the
+    /// stream has ended. The first batch is the opening's, without I/O.
+    fn next_batch<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if std::process::id() != self.pid {
+            return Err(ShutdownError::new_err(
+                "this change stream was opened before fork(); open it again in the child process",
+            ));
+        }
+        let client = self.client.clone();
+        let port = Arc::clone(&self.port);
+        let exhausted = Arc::clone(&self.exhausted);
+        let closed = Arc::clone(&self.closed);
+        let output = self.output;
+        let max_await_time = self.max_await_time;
+        future_into_py_in(py, self.pid, async move {
+            let mut guard = port.lock().await;
+            let Some(stream) = guard.as_mut() else { return finish_changes(Ok(None), output) };
+            let batch = client.next_changes(stream.as_mut(), max_await_time).await;
+            if stream.is_exhausted() || closed.load(Ordering::Acquire) {
+                exhausted.store(true, Ordering::Release);
+                // Closes the stream on the server (in the background).
+                guard.take();
+            }
+            finish_changes(batch, output)
+        })
+    }
+
+    /// Closes the stream: the server forgets it (in the background), and later batches are empty.
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.exhausted.store(true, Ordering::Release);
