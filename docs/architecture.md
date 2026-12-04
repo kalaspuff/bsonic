@@ -445,7 +445,11 @@ These are relied upon across layers; tests cover each of them.
 * Cancelling an awaitable aborts its Tokio task, except a write that may have been sent: that one
   finishes on a task of its own, within the client's `timeout`, and reports its outcome as an
   `operation.cancelled` event ([ADR 0021](adr/0021-unknown-write-outcomes.md)). A cursor read by
-  several tasks fetches one batch at a time and hands each document to one task.
+  several tasks fetches one batch at a time and hands each document to one task. Cursors and
+  change streams fetch each batch in a task of their own, which a read awaits through
+  `asyncio.shield()`: a cancelled read leaves it to the next read (the server has moved past the
+  batch, which aborting it would lose), and the next operation in the cursor's session waits
+  for it.
 
 ## Extension points
 

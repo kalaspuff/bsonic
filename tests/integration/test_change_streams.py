@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 import bsonic
-from tests.integration.conftest import FailPoints
+from tests.integration.conftest import FailPoints, cancel_once_answered
 
 pytestmark = pytest.mark.server("change streams")
 
@@ -255,6 +255,24 @@ async def test_other_errors_end_the_stream(items: bsonic.Collection, fail_points
     await items.insert_one({"_id": 2})
     async with items.watch(resume_after=token, max_await_time=WAIT) as resumed:
         assert kinds(await changes(resumed, 1)) == [("insert", 2)]
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_a_read_cancelled_once_its_changes_came_loses_none(items: bsonic.Collection) -> None:
+    async with items.watch(max_await_time=WAIT) as stream:
+        token = stream.resume_token
+        await items.insert_many([{"_id": n} for n in range(1, 6)])
+        await cancel_once_answered(anext(stream))
+        assert stream.resume_token == token  # nothing was read yet
+        assert kinds(await changes(stream, 5)) == [("insert", n) for n in range(1, 6)]
+    async with items.watch_raw_batches(max_await_time=WAIT) as raw:
+        await items.insert_many([{"_id": n} for n in range(6, 9)])
+        await cancel_once_answered(anext(raw))
+        seen: list[Any] = []
+        async with asyncio.timeout(10):
+            while len(seen) < 3:
+                seen.extend(kinds((await anext(raw)).decode()))
+        assert seen == [("insert", n) for n in range(6, 9)]
 
 
 @pytest.mark.usefixtures("replicated")

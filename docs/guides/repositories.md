@@ -104,8 +104,9 @@ async with users.find(User.age >= 18).cursor() as cursor:
             break  # the server cursor is closed as the block ends
 ```
 
-A read that is cancelled (`task.cancel()`, `asyncio.timeout()`) closes its server cursor and
-drops the batch read ahead. `first()`, `one()`, `all()` and `page()` close theirs.
+A read that is cancelled (`task.cancel()`, `asyncio.timeout()`) loses nothing: the cursor stays
+open, the batch on its way goes to the next read, and the next operation in the query's session
+waits for it. `first()`, `one()`, `all()` and `page()` close their cursors.
 
 Groups, lookups and other pipelines are aggregations: `users.aggregate()`
 ([Aggregations of models](aggregation.md)).

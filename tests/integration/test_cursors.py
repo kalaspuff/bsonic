@@ -7,6 +7,7 @@ import asyncio
 import pytest
 
 import bsonic
+from tests.integration.conftest import cancel_once_answered
 
 
 @pytest.fixture
@@ -87,6 +88,27 @@ async def test_tasks_reading_one_cursor_get_each_document_once(hundred: bsonic.C
 
     parts = await asyncio.gather(*(drain() for _ in range(4)))
     assert sorted(n for part in parts for n in part) == list(range(100))
+
+
+async def test_a_read_cancelled_once_its_batch_came_loses_nothing(hundred: bsonic.Collection) -> None:
+    cursor = hundred.find({}, sort={"n": 1}, batch_size=10)
+    assert len(await cursor.to_list(10)) == 10  # the first batch: the next read fetches one
+    await cancel_once_answered(anext(cursor))
+    assert [document["n"] async for document in cursor] == list(range(10, 100))
+    raw = hundred.find_raw_batches({}, sort={"n": 1}, batch_size=10)
+    first = await anext(raw)
+    await cancel_once_answered(anext(raw))
+    rest = [document["n"] for batch in await raw.to_list() for document in batch.decode()]
+    assert [document["n"] for document in first.decode()] + rest == list(range(100))
+
+
+async def test_a_cancelled_read_leaves_its_batch_to_the_next_read(hundred: bsonic.Collection) -> None:
+    cursor = hundred.find({}, sort={"n": 1}, batch_size=10)
+    assert len(await cursor.to_list(10)) == 10
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0):
+            await anext(cursor)
+    assert [document["n"] async for document in cursor] == list(range(10, 100))
 
 
 @pytest.mark.server("$currentOp, which lists the open cursors")

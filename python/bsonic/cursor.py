@@ -11,7 +11,7 @@ from collections import deque
 from typing import TYPE_CHECKING, Any, Self, override
 
 from bsonic._core import RawBatch
-from bsonic._utils import count
+from bsonic._utils import FetchLostError, InFlight, count
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -27,6 +27,32 @@ __all__ = ["Cursor", "RawBatch", "RawBatchCursor"]
 type Document = dict[str, Any]
 type Start[T] = Callable[[], Awaitable[tuple[T, CoreCursor[T] | None]]]
 
+#: What a cursor says when a batch it fetched is lost.
+_LOST = (
+    "the cursor lost a batch: the fetch a cancelled read left for the next read was cancelled too (as its event "
+    "loop closed, say); run the query again"
+)
+
+
+async def _next_batch[T](
+    fetch: InFlight[T], client: Client, target: Collection | None, core: CoreCursor[T], session: Session | None
+) -> T:
+    """The cursor's next batch: the one a cancelled read left in flight, or one fetched now.
+
+    A read cancelled while its batch comes leaves the fetch running for the next read, and its
+    session (which runs one operation at a time) to wait for it.
+    """
+    if session is not None and session._left is not None and not fetch.pending:
+        await session._settle()  # another cursor's batch, left in flight, holds the session
+    try:
+        return await fetch.run(
+            lambda: client._call("get_more", target, lambda stats: core.next_batch(stats=stats), session=session)
+        )
+    except asyncio.CancelledError:
+        if session is not None:
+            session._leave(fetch.task)
+        raise
+
 
 class Cursor:
     """The documents a query finds, fetched from the server in batches as you read them.
@@ -36,8 +62,10 @@ class Cursor:
     query again for a new one.
 
     Each batch is decoded in Rust straight into Python objects, in steps that leave the event
-    loop free for other tasks. A cursor that is not read to its end is closed on the server when
-    it is garbage collected, or at once with :meth:`close` or ``async with``::
+    loop free for other tasks. A read that is cancelled (a timeout around it) loses nothing: the
+    batch on its way goes to the next read, and the next operation in the cursor's session waits
+    for it. A cursor that is not read to its end is closed on the server when it is garbage
+    collected, or at once with :meth:`close` or ``async with``::
 
         async with users.find({"active": True}, sort={"name": 1}) as cursor:
             async for user in cursor:
@@ -45,7 +73,7 @@ class Cursor:
                     break
     """
 
-    __slots__ = ("_buffer", "_client", "_closed", "_core", "_lock", "_session", "_start", "_target")
+    __slots__ = ("_buffer", "_client", "_closed", "_core", "_fetch", "_lock", "_session", "_start", "_target")
 
     def __init__(
         self,
@@ -66,6 +94,8 @@ class Cursor:
         # Fetches one batch at a time when several tasks read the cursor (each document is still
         # read once).
         self._lock = asyncio.Lock()
+        # The batch being fetched: a read cancelled while it comes leaves it to the next read.
+        self._fetch: InFlight[list[Document]] = InFlight()
 
     @override
     def __repr__(self) -> str:
@@ -103,9 +133,12 @@ class Cursor:
                         return False
                     self._core = first
                 elif (core := self._core) is not None:
-                    documents = await self._client._call(
-                        "get_more", self._target, lambda stats: core.next_batch(stats=stats), session=self._session
-                    )
+                    try:
+                        documents = await _next_batch(self._fetch, self._client, self._target, core, self._session)
+                    except FetchLostError:
+                        if self._closed:
+                            return False
+                        raise RuntimeError(_LOST) from None
                     if core.exhausted:
                         self._core = None
                 else:
@@ -163,6 +196,7 @@ class Cursor:
         self._closed = True
         self._start = None
         self._buffer.clear()
+        self._fetch.cancel()
         core, self._core = self._core, None
         if core is not None:
             core.close()
@@ -191,7 +225,7 @@ class RawBatchCursor:
     or at once with :meth:`close` or ``async with``.
     """
 
-    __slots__ = ("_client", "_closed", "_core", "_lock", "_session", "_start", "_target")
+    __slots__ = ("_client", "_closed", "_core", "_fetch", "_lock", "_session", "_start", "_target")
 
     def __init__(
         self,
@@ -208,6 +242,7 @@ class RawBatchCursor:
         self._core: CoreCursor[RawBatch] | None = None
         self._closed = False
         self._lock = asyncio.Lock()
+        self._fetch: InFlight[RawBatch] = InFlight()
 
     @override
     def __repr__(self) -> str:
@@ -244,9 +279,12 @@ class RawBatchCursor:
                         break
                     self._core = first
                 elif (core := self._core) is not None:
-                    batch = await self._client._call(
-                        "get_more", self._target, lambda stats: core.next_batch(stats=stats), session=self._session
-                    )
+                    try:
+                        batch = await _next_batch(self._fetch, self._client, self._target, core, self._session)
+                    except FetchLostError:
+                        if self._closed:
+                            break
+                        raise RuntimeError(_LOST) from None
                     if core.exhausted:
                         self._core = None
                 else:
@@ -269,6 +307,7 @@ class RawBatchCursor:
         """Closes the cursor: the server forgets it, and nothing more is read. Safe to repeat."""
         self._closed = True
         self._start = None
+        self._fetch.cancel()
         core, self._core = self._core, None
         if core is not None:
             core.close()
