@@ -4,6 +4,7 @@ A repository reads a model's documents into instances, finds them with typed que
 instances back. `client.model(User)` is the repository of `User` on that client; instances that a
 repository read or wrote remember it, so they write themselves.
 
+<!-- check -->
 ```python
 from datetime import datetime
 
@@ -196,11 +197,24 @@ of a changed one raise `ValueError`.
 
 ## Updates
 
+<!-- check-setup
+user = await User.create(client, email="grace@example.com", name="Grace")
+user_id = user.id
+-->
+<!-- check -->
 ```python
 await users.update(user, User.visits.increment(), User.tags.append(["vip"]))  # user is refreshed
 user = await users.update(user_id, User.name.set("Bob"))  # by id: the stored result
 await users.update(user, User.visits.increment(), condition=User.visits < 100)
 await users.update(user_id, User.visits.increment(), returning=False)  # updateOne: no document back
+await user.refresh()  # user still had the version before that update: refresh() it before writing it
+await users.update(user, User.visits.increment())
+```
+
+An update can also be a pipeline in MongoDB's own language (servers run it; the in-memory MongoDB
+refuses it):
+
+```python
 await users.update(user, bsonic.raw_pipeline([{"$set": {"name": {"$toUpper": "$name"}}}]))
 ```
 

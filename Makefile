@@ -69,8 +69,9 @@ test-versions:  ## Integration and Rust driver tests on a standalone server and 
 		done; \
 	done
 
-docs-check:  ## Code/docs consistency checks
+docs-check:  ## Code/docs consistency checks, and the code of the guides (run on the in-memory MongoDB; pyright, mypy)
 	uv run python scripts/check_consistency.py
+	uv run python scripts/check_guides.py
 
 WHEEL_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 # One wheel per interpreter (docs/adr/0006-version-specific-wheels.md): the list in ci.yml and release.yml.

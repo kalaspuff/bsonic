@@ -4,6 +4,13 @@ bsonic is a typed, async MongoDB ORM for Python with a Rust core. Start with
 [Getting started](guides/getting-started.md); the compact all-in-one reference is the
 [usage guide](../python/bsonic/AGENT_GUIDE.md) (also printed by `bsonic guide`).
 
+The guides' snippets show the body of an async function, with a `client` and the models of the
+page: `await` works there, not at the top of a script, where it is a `SyntaxError`. Run them in
+`async def main()` with `asyncio.run(main())`, as [Getting started](guides/getting-started.md#connect)
+does, or paste them into `python -m asyncio`, Python's REPL that takes `await` at its prompt.
+`bsonic.testing.memory_client()` gives a client without a server. The blocks marked for it in the
+source of each page are run and type-checked in CI (`scripts/check_guides.py`).
+
 ## Guides
 
 | Guide | Covers |
