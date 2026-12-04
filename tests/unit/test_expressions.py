@@ -1,0 +1,697 @@
+"""Typed paths: the filters, sorts and updates they compile to, and what they refuse (api.md 4 and 6.2)."""
+
+from __future__ import annotations
+
+import enum
+import re
+import uuid
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from typing import Any, Literal
+
+import pytest
+
+import bsonic
+from bsonic import Attr, F, InvalidDocumentError, ObjectId, ValidationError, field
+from bsonic.expressions import compile_filter, compile_sort, compile_update
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class Address(bsonic.Document):
+    street: Attr[str]
+    city: Attr[str] = field(default="Oslo")
+    size: Attr[int] = field(default=0)  # named like a method of paths
+
+
+class Line(bsonic.Document):
+    sku: Attr[str]
+    qty: Attr[int] = field(default=1, ge=0)
+    parts: Attr[list[int]] = field(default_factory=list)
+
+
+class Card(bsonic.Document):
+    kind: Attr[Literal["card"]] = field(default="card")
+    last4: Attr[str] = field(default="0000")
+
+
+class Invoice(bsonic.Document):
+    kind: Attr[Literal["invoice"]] = field(default="invoice")
+    number: Attr[int] = field(default=0)
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str] = field(unique=True)
+    name: Attr[str] = field(default="", stored_name="n")
+    age: Attr[int | None] = field(default=None, ge=0, le=150)
+    score: Attr[float] = field(default=0.0)
+    balance: Attr[Decimal] = field(default=Decimal(0), ge=0)
+    born: Attr[date | None] = field(default=None)
+    seen: Attr[datetime | None] = field(default=None)
+    session: Attr[timedelta] = field(default=timedelta(minutes=5), le=timedelta(hours=1))
+    key: Attr[uuid.UUID | None] = field(default=None)
+    color: Attr[Color] = field(default=Color.RED)
+    tags: Attr[list[str]] = field(default_factory=list, max_length=5)
+    roles: Attr[set[str]] = field(default_factory=set)
+    scores: Attr[list[int]] = field(default_factory=list, min_length=1)
+    address: Attr[Address | None] = field(default=None)
+    lines: Attr[list[Line]] = field(default_factory=list)
+    labels: Attr[dict[str, int]] = field(default_factory=dict)
+    payment: Attr[Card | Invoice | None] = field(default=None, discriminator="kind")
+    meta: Attr[Any] = field(default=None)
+    secret_hash: Attr[str] = field(default="", secret=True)
+    created: Attr[datetime | None] = bsonic.created_at()
+    updated: Attr[datetime | None] = bsonic.updated_at()
+    revision: Attr[str | None] = bsonic.version()
+
+
+class Post(bsonic.Model, collection="posts"):
+    title: Attr[str]
+
+
+class Basket(bsonic.Document):
+    lines: Attr[list[Line]] = field(default_factory=list, max_length=3, min_length=1)
+
+
+class Shop(bsonic.Model, collection="shops"):
+    basket: Attr[Basket | None] = field(default=None)
+    baskets: Attr[list[Basket]] = field(default_factory=list)
+
+
+class Grid(bsonic.Model, collection="grids"):
+    rows: Attr[list[list[int] | None]] = field(default_factory=list)
+
+
+def where(condition: bsonic.Condition) -> dict[str, Any]:
+    return condition.to_filter()
+
+
+def updated(*actions: bsonic.UpdateAction) -> dict[str, Any]:
+    compiled = compile_update(actions, User)
+    return {key: {path: plain(value) for path, value in fields.items()} for key, fields in compiled.update.items()}
+
+
+def plain(value: Any) -> Any:
+    from bsonic.expressions import _plain
+
+    return _plain(value)
+
+
+def guards(*actions: bsonic.UpdateAction) -> list[tuple[dict[str, Any], str, str]]:
+    return [(condition.to_filter(), error.path, error.message) for condition, error in compile_update(actions).guards]
+
+
+# ---- comparisons -----------------------------------------------------------------------------
+
+
+def test_comparisons_use_explicit_operators() -> None:
+    assert where(User.age == 3) == {"age": {"$eq": 3}}
+    assert where(User.age != 3) == {"age": {"$ne": 3}}
+    assert where(User.age > 3) == {"age": {"$gt": 3}}
+    assert where(User.age >= 3) == {"age": {"$gte": 3}}
+    assert where(User.age < 3) == {"age": {"$lt": 3}}
+    assert where(User.age <= 3) == {"age": {"$lte": 3}}
+    assert where(User.age.between(18, 65)) == {"age": {"$gte": 18, "$lte": 65}}
+    assert where(User.name == "Ada") == {"n": {"$eq": "Ada"}}  # the stored name
+    assert where(User.id == ObjectId("65f0a1b2c3d4e5f6a7b8c9d0")) == {
+        "_id": {"$eq": ObjectId("65f0a1b2c3d4e5f6a7b8c9d0")}
+    }
+
+
+def test_none_matches_null_and_missing() -> None:
+    assert where(User.age == None) == {"age": {"$eq": None}}  # noqa: E711 - the path builds a condition
+    assert where(User.age != None) == {"age": {"$ne": None}}  # noqa: E711
+    assert where(User.email == None) == {"email": {"$eq": None}}  # noqa: E711 - any field may be missing
+    with pytest.raises(TypeError, match="compare with None by == None"):
+        _ = User.age > None  # type: ignore[operator]
+
+
+def test_values_are_checked_by_the_field_and_never_become_operators() -> None:
+    with pytest.raises(ValidationError, match=r"^User\.email: expected str, got dict$") as caught:
+        _ = User.email == {"$ne": None}  # type: ignore[comparison-overlap]
+    assert [(error.path, error.message) for error in caught.value.errors] == [("email", "expected str, got dict")]
+    with pytest.raises(ValidationError, match="expected int"):
+        _ = User.age > "3"  # type: ignore[operator]
+    with pytest.raises(InvalidDocumentError, match="keys must not start with '\\$'"):
+        _ = User.meta == {"$gt": 1}
+    with pytest.raises(InvalidDocumentError, match="keys must not contain '\\.'"):
+        _ = User.meta == {"a": [{"b.c": 1}]}
+    assert where(User.meta == {"a": 1}) == {"meta": {"$eq": {"a": 1}}}
+
+
+def test_regular_expressions_are_not_values() -> None:
+    with pytest.raises(ValidationError, match="a regular expression is not a value"):
+        _ = User.meta == re.compile("^a")
+    with pytest.raises(ValidationError, match="a regular expression is not a value"):
+        _ = F("legacy") == bsonic.Regex("^a", "")
+    with pytest.raises(ValidationError, match="a regular expression is not a value"):
+        F("legacy").is_in([re.compile("x")])
+    with pytest.raises(ValidationError, match="expected str"):
+        _ = User.email == re.compile("^a")  # type: ignore[comparison-overlap]
+
+
+def test_values_are_stored_as_the_field_stores_them() -> None:
+    assert where(User.born == date(1990, 1, 2)) == {"born": {"$eq": datetime(1990, 1, 2, tzinfo=UTC)}}
+    assert where(User.session > timedelta(seconds=1.5)) == {"session": {"$gt": 1500}}
+    assert where(User.color == Color.BLUE) == {"color": {"$eq": "blue"}}
+    assert where(User.color == "blue") == {"color": {"$eq": "blue"}}  # type: ignore[comparison-overlap]
+    assert where(User.balance >= 10) == {"balance": {"$gte": Decimal(10)}}
+    assert where(User.score > 1) == {"score": {"$gt": 1.0}}
+    key = uuid.uuid4()
+    assert where(User.key == key) == {"key": {"$eq": key}}
+    text = "65f0a1b2c3d4e5f6a7b8c9d0"
+    assert where(User.id == text) == {"_id": {"$eq": ObjectId(text)}}
+    stamp = datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=UTC)
+    assert where(User.seen < stamp) == {"seen": {"$lt": datetime(2024, 5, 6, 7, 8, 9, 123000, tzinfo=UTC)}}
+
+
+def test_sets_compare_in_any_order() -> None:
+    assert where(User.roles == {"b", "a"}) in (
+        {"roles": {"$size": 2, "$all": ["a", "b"]}},
+        {"roles": {"$size": 2, "$all": ["b", "a"]}},
+    )
+    assert where(User.roles == set()) == {"roles": {"$size": 0}}
+    assert where(User.roles != {"a"}) == {"roles": {"$not": {"$size": 1, "$all": ["a"]}}}
+    with pytest.raises(TypeError, match="a set's stored order is not its own"):
+        User.roles.is_in([{"a"}])
+
+
+def test_membership() -> None:
+    assert where(User.age.is_in([1, 2, None])) == {"age": {"$in": [1, 2, None]}}
+    assert where(User.age.not_in([1])) == {"age": {"$nin": [1]}}
+    assert where(User.age.is_in([])) == {"age": {"$in": []}}
+    with pytest.raises(ValidationError, match=r"User\.age: expected int"):
+        User.age.is_in([1, "2"])  # type: ignore[list-item]
+    with pytest.raises(TypeError, match="takes an iterable of values, got str"):
+        User.email.is_in("abc")
+    assert where(User.age.exists()) == {"age": {"$exists": True}}
+    assert where(User.age.not_exists()) == {"age": {"$exists": False}}
+
+
+# ---- arrays ----------------------------------------------------------------------------------
+
+
+def test_array_conditions() -> None:
+    assert where(User.tags.contains("admin")) == {"tags": {"$eq": "admin"}}
+    assert where(User.tags.contains_all(["a", "b"])) == {"tags": {"$all": ["a", "b"]}}
+    assert where(User.tags.contains_any(["a", "b"])) == {"tags": {"$in": ["a", "b"]}}
+    assert where(User.roles.contains("x")) == {"roles": {"$eq": "x"}}
+    with pytest.raises(ValidationError, match=r"User\.tags\[\*\]: expected str, got int"):
+        User.tags.contains(1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="is for lists and sets"):
+        User.email.contains("a")  # type: ignore[misc]
+    with pytest.raises(ValueError, match="needs at least one value"):
+        User.tags.contains_all([])
+
+
+def test_sizes() -> None:
+    assert where(User.tags.size() == 2) == {"tags": {"$size": 2}}
+    assert where(User.tags.size() != 2) == {"tags": {"$not": {"$size": 2}}}
+    assert where(User.tags.size() > 2) == {"tags.2": {"$exists": True}}
+    assert where(User.tags.size() >= 2) == {"tags.1": {"$exists": True}}
+    assert where(User.tags.size() >= 0) == {"tags": {"$type": "array"}}
+    assert where(User.tags.size() < 2) == {"tags": {"$type": "array"}, "tags.1": {"$exists": False}}
+    assert where(User.tags.size() <= 2) == {"tags": {"$type": "array"}, "tags.2": {"$exists": False}}
+    assert where(User.tags.size().between(1, 3)) == {
+        "$and": [{"tags.0": {"$exists": True}}, {"tags": {"$type": "array"}, "tags.3": {"$exists": False}}]
+    }
+    assert where(~(User.tags.size() <= 2)) == {"$nor": [{"tags": {"$type": "array"}, "tags.2": {"$exists": False}}]}
+    assert where(User.tags.size() <= 0) == {"tags": {"$size": 0}}
+    assert where(User.tags.size() < 1) == {"tags": {"$size": 0}}
+    assert where(User.lines.parts.size() > 3) == {"lines.parts.3": {"$exists": True}}  # any line's parts
+
+
+def test_sizes_of_arrays_of_documents() -> None:
+    # MongoDB reads lines.2 as an index or as a key "2" of the elements: 0 and 1 have exact
+    # filters, other bounds count with $expr, which reads fields at the top of a filter only.
+    non_empty = {"$type": "array", "$not": {"$size": 0}}
+    assert where(User.lines.size() > 0) == {"lines": non_empty}
+    assert where(User.lines.size() >= 1) == {"lines": non_empty}
+    assert where(~(User.lines.size() > 0)) == {"lines": {"$not": non_empty}}
+    assert where(User.lines.size() < 1) == {"lines": {"$size": 0}}
+    assert where(User.lines.size() >= 0) == {"lines": {"$type": "array"}}
+    assert where(User.lines.size() == 3) == {"lines": {"$size": 3}}
+    assert where(User.meta.size() > 0) == {"meta": non_empty}
+    assert where(F("legacy").size() > 0) == {"legacy": non_empty}
+    assert where(User.lines.size() > 2) == {
+        "$expr": {"$and": [{"$isArray": "$lines"}, {"$gte": [{"$size": "$lines"}, {"$literal": 3}]}]}
+    }
+    assert where(~(User.lines.size() <= 2)) == {
+        "$nor": [{"$expr": {"$and": [{"$isArray": "$lines"}, {"$lte": [{"$size": "$lines"}, {"$literal": 2}]}]}}]
+    }
+    assert where(Shop.basket.lines.size() < 3) == {
+        "$expr": {"$and": [{"$isArray": "$basket.lines"}, {"$lte": [{"$size": "$basket.lines"}, {"$literal": 2}]}]}
+    }
+    assert where(Shop.baskets.elem_match(Basket.lines.size() > 0)) == {"baskets": {"$elemMatch": {"lines": non_empty}}}
+    with pytest.raises(TypeError, match=r"Basket\.lines\.size\(\) > 1: the elements of Basket\.lines may be documents"):
+        Shop.baskets.elem_match(Basket.lines.size() > 1)
+    with pytest.raises(TypeError, match="only a field at the top of a filter can be counted"):
+        _ = Shop.baskets[0].lines.size() > 1
+    with pytest.raises(TypeError, match=r"may go through an array.*compare in elem_match\(\) of the outer array"):
+        _ = Shop.baskets.lines.size() > 0
+    with pytest.raises(TypeError, match="may go through an array"):
+        _ = F("legacy.codes").size() > 0
+    with pytest.raises(TypeError, match="may go through an array"):
+        _ = User.meta["codes"].size() > 0
+    with pytest.raises(TypeError, match=r"\$expr counts the elements of a field at the top of a filter only"):
+        User.lines.elem_match(F("codes").size() > 2).to_filter()
+
+
+def test_sizes_of_nested_arrays() -> None:
+    # Inside elem_match(), the form of fields considers only the elements that are arrays or
+    # documents, so an upper bound needs no $type, which could not stand beside it.
+    assert where(Grid.rows.elem_match(lambda row: row.size() <= 1)) == {
+        "rows": {"$elemMatch": {"1": {"$exists": False}}}
+    }
+    assert where(Grid.rows.elem_match(lambda row: row.size() < 1)) == {"rows": {"$elemMatch": {"$size": 0}}}
+    assert where(Grid.rows.elem_match(lambda row: row.size().between(1, 2))) == {
+        "rows": {"$elemMatch": {"0": {"$exists": True}, "2": {"$exists": False}}}
+    }
+    assert where(Grid.rows.elem_match(lambda row: ~(row.size() <= 1))) == {
+        "rows": {"$elemMatch": {"1": {"$not": {"$exists": False}}}}
+    }
+    assert where(User.lines.elem_match(Line.parts.size() <= 1)) == {
+        "lines": {"$elemMatch": {"parts": {"$type": "array"}, "parts.1": {"$exists": False}}}
+    }
+    compiled = compile_update([Grid.rows.where(lambda row: row.size() < 2).set([])], Grid)
+    assert plain(compiled.array_filters) == [{"l0": {"$type": "array"}, "l0.1": {"$exists": False}}]
+
+
+def test_pull_of_arrays_compares_whole_elements() -> None:
+    def pulled(action: bsonic.UpdateAction) -> dict[str, Any]:
+        return plain(dict(compile_update([action], Grid).update))
+
+    assert pulled(Grid.rows.pull(lambda row: row.size() == 0)) == {"$pull": {"rows": {"$size": 0}}}
+    assert pulled(Grid.rows.pull(lambda row: row.contains(5))) == {"$pull": {"rows": {"$eq": 5}}}
+    assert pulled(Grid.rows.pull([5, 6])) == {"$pull": {"rows": {"$eq": [5, 6]}}}
+    # $pull tests fields and indexes of document elements only: these would never match.
+    message = r"Grid\.rows\.pull\(\): MongoDB tests indexes of elements that are documents only"
+    with pytest.raises(TypeError, match=message):
+        Grid.rows.pull(lambda row: row.size() > 1)
+    with pytest.raises(TypeError, match=message):
+        Grid.rows.pull(lambda row: row.size() <= 1)
+    with pytest.raises(TypeError, match=message):
+        Grid.rows.pull(lambda row: row[0] == 5)
+
+
+def test_guards_count_arrays_of_documents_with_expr() -> None:
+    assert guards(Shop.basket.lines.append([Line(sku="x")])) == [
+        (
+            {
+                "$and": [
+                    {"basket": {"$type": "object"}},
+                    {
+                        "$nor": [
+                            {
+                                "$expr": {
+                                    "$and": [
+                                        {"$isArray": "$basket.lines"},
+                                        {"$gte": [{"$size": "$basket.lines"}, {"$literal": 3}]},
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                ]
+            },
+            "basket.lines",
+            "would have more elements than max_length=3",
+        )
+    ]
+    assert guards(Shop.basket.lines.pop_last()) == [
+        (
+            {
+                "$and": [
+                    {"basket": {"$type": "object"}},
+                    {
+                        "$expr": {
+                            "$and": [
+                                {"$isArray": "$basket.lines"},
+                                {"$gte": [{"$size": "$basket.lines"}, {"$literal": 2}]},
+                            ]
+                        }
+                    },
+                ]
+            },
+            "basket.lines",
+            "would have fewer elements than min_length=1",
+        )
+    ]
+    with pytest.raises(
+        ValidationError, match=r"Shop\.baskets\[0\]\.lines: append\(\) cannot check max_length=3 of this"
+    ):
+        Shop.baskets[0].lines.append([Line(sku="x")])
+    with pytest.raises(ValidationError, match=r"pop_first\(\) cannot check min_length=1 of this array"):
+        Shop.baskets[0].lines.pop_first()
+
+
+def test_elem_match() -> None:
+    assert where(User.lines.elem_match(Line.sku == "x", Line.qty >= 2)) == {
+        "lines": {"$elemMatch": {"sku": {"$eq": "x"}, "qty": {"$gte": 2}}}
+    }
+    assert where(User.lines.elem_match((Line.qty >= 2) & (Line.qty < 5))) == {
+        "lines": {"$elemMatch": {"qty": {"$gte": 2, "$lt": 5}}}
+    }
+    assert where(User.lines.elem_match(lambda line: (line.sku == "x") | (line.qty == 0))) == {
+        "lines": {"$elemMatch": {"$or": [{"sku": {"$eq": "x"}}, {"qty": {"$eq": 0}}]}}
+    }
+    assert where(User.tags.elem_match(lambda tag: (tag >= "a") & (tag < "b"))) == {
+        "tags": {"$elemMatch": {"$gte": "a", "$lt": "b"}}
+    }
+    assert where(User.tags.elem_match(lambda tag: ~(tag == "a"))) == {"tags": {"$elemMatch": {"$not": {"$eq": "a"}}}}
+    assert where(User.lines.elem_match(Line.parts.elem_match(lambda part: part > 3))) == {
+        "lines": {"$elemMatch": {"parts": {"$elemMatch": {"$gt": 3}}}}
+    }
+    assert where(User.lines.elem_match(F("legacy") == 1)) == {"lines": {"$elemMatch": {"legacy": {"$eq": 1}}}}
+    with pytest.raises(TypeError, match="combine with & only"):
+        User.tags.elem_match(lambda tag: (tag == "a") | (tag == "b")).to_filter()
+    with pytest.raises(TypeError, match="is a path of User documents"):
+        User.lines.elem_match(User.email == "a").to_filter()
+    with pytest.raises(TypeError, match="is not a field of the array's elements"):
+        User.lines.elem_match(Address.city == "a").to_filter()
+    with pytest.raises(ValueError, match="needs at least one condition"):
+        User.lines.elem_match()
+    with pytest.raises(TypeError, match="takes conditions"):
+        User.lines.elem_match(lambda line: 3)  # type: ignore[arg-type,return-value]
+
+
+def test_paths_through_arrays_match_any_element() -> None:
+    assert where(User.lines.sku == "x") == {"lines.sku": {"$eq": "x"}}
+    assert where(User.lines[0].qty > 1) == {"lines.0.qty": {"$gt": 1}}
+    assert where(User.tags[2] == "c") == {"tags.2": {"$eq": "c"}}
+    with pytest.raises(ValidationError, match=r"User\.lines\.qty: expected int"):
+        _ = User.lines.qty == "x"
+
+
+# ---- text ------------------------------------------------------------------------------------
+
+
+def test_text_patterns_escape_their_text() -> None:
+    assert where(User.email.starts_with("a.b*")) == {"email": {"$regex": "^a\\.b\\*"}}
+    assert where(User.email.ends_with("(x)$")) == {"email": {"$regex": "\\(x\\)\\$\\z"}}
+    assert where(User.email.contains_text("[q]", ignore_case=True)) == {"email": {"$regex": "\\[q\\]", "$options": "i"}}
+    assert where(User.name.regex("^ad+a", ignore_case=True, multiline=True)) == {
+        "n": {"$regex": "^ad+a", "$options": "im"}
+    }
+    assert where(User.color.starts_with("r")) == {"color": {"$regex": "^r"}}
+    with pytest.raises(ValueError, match="NUL"):
+        User.email.starts_with("a\0")
+    with pytest.raises(TypeError, match="is for str fields"):
+        User.age.starts_with("1")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="takes a str"):
+        User.email.contains_text(3)  # type: ignore[arg-type]
+
+
+# ---- combining -------------------------------------------------------------------------------
+
+
+def test_conditions_combine() -> None:
+    a, b, c = User.age > 1, User.email == "x", User.name == "y"
+    assert where(a & b & c) == {"$and": [{"age": {"$gt": 1}}, {"email": {"$eq": "x"}}, {"n": {"$eq": "y"}}]}
+    assert where(a | b) == {"$or": [{"age": {"$gt": 1}}, {"email": {"$eq": "x"}}]}
+    assert where(~a) == {"age": {"$not": {"$gt": 1}}}
+    assert where(~(a | b)) == {"$nor": [{"age": {"$gt": 1}}, {"email": {"$eq": "x"}}]}
+    assert where(~(a & b)) == {"$nor": [{"$and": [{"age": {"$gt": 1}}, {"email": {"$eq": "x"}}]}]}
+    assert ~~a is a
+    assert where(bsonic.and_(a, b)) == where(a & b)
+    assert where(bsonic.or_(a)) == where(a)
+    assert where(bsonic.not_(a)) == where(~a)
+    assert where(a & bsonic.raw_filter({"x": {"$gt": 1}})) == {"$and": [{"age": {"$gt": 1}}, {"x": {"$gt": 1}}]}
+    assert where(~bsonic.raw_filter({"x": 1})) == {"$nor": [{"x": 1}]}
+    with pytest.raises(ValueError, match="at least one"):
+        bsonic.and_()
+    with pytest.raises(TypeError, match="not a boolean"):
+        bool(a)
+    with pytest.raises(TypeError, match="not a boolean"):
+        _ = a and b
+    with pytest.raises(TypeError, match="expected a bsonic condition, got bool"):
+        _ = a & True
+
+
+def test_repr_shows_the_filter() -> None:
+    assert repr(User.age > 3) == "Condition({'age': {'$gt': 3}})"
+    assert repr(Line.qty > 3) == "Condition({'qty': {'$gt': 3}})"  # relative paths too, in a repr
+    assert repr(User.age.set(3)) == "UpdateAction({'$set': {'age': 3}})"
+
+
+# ---- paths -----------------------------------------------------------------------------------
+
+
+def test_nested_paths() -> None:
+    assert where(User.address.city == "Oslo") == {"address.city": {"$eq": "Oslo"}}
+    assert str(User.address.city) == "address.city"
+    assert repr(User.address.city) == "User.address.city"
+    assert where(User.address["size"] == 3) == {"address.size": {"$eq": 3}}
+    assert callable(User.address.size)  # the method comes first
+    assert where(User.labels["de"] > 1) == {"labels.de": {"$gt": 1}}
+    assert where(User.payment.last4 == "1234") == {"payment.last4": {"$eq": "1234"}}
+    assert where(User.payment.number > 3) == {"payment.number": {"$gt": 3}}
+    assert where(User.meta.anything.deep == 1) == {"meta.anything.deep": {"$eq": 1}}
+    with pytest.raises(
+        AttributeError, match=r"Address has no field 'citty' \(User\.address\.citty\); did you mean 'city'"
+    ):
+        _ = User.address.citty
+    with pytest.raises(AttributeError, match="is int \\| None, which has no fields; did you mean exists\\(\\)"):
+        _ = User.age.exist
+    with pytest.raises(ValueError, match="keys must not start with"):
+        _ = User.labels["$where"]
+    with pytest.raises(ValueError, match="keys must not contain"):
+        _ = User.labels["a.b"]
+    with pytest.raises(ValueError, match="no negative indexes"):
+        _ = User.tags[-1]
+    with pytest.raises(TypeError, match="only lists and tuples have indexes"):
+        _ = User.roles[0]
+    with pytest.raises(TypeError, match="only dicts have keys"):
+        _ = User.tags["a"]  # type: ignore[call-overload]
+
+
+def test_paths_are_not_values() -> None:
+    with pytest.raises(TypeError, match="not iterable"):
+        list(User.tags)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="not a container"):
+        _ = "a" in User.tags  # type: ignore[operator]
+    assert {User.age: 1}[User.age] == 1  # hashed by identity
+
+
+def test_relative_paths_belong_inside_elem_match() -> None:
+    with pytest.raises(TypeError, match="relative to Line documents: use it inside elem_match"):
+        (Line.sku == "x").to_filter()
+    with pytest.raises(TypeError, match="is a path of Post, not of User"):
+        compile_filter(Post.title == "x", User)
+    assert plain(compile_filter(User.email == "x", User)) == {"email": {"$eq": "x"}}
+
+
+def test_free_paths() -> None:
+    assert where(F("legacy.code") == "x") == {"legacy.code": {"$eq": "x"}}
+    assert where(F("tags")[0] == 1) == {"tags.0": {"$eq": 1}}
+    assert repr(F("legacy.code")) == "F('legacy.code')"
+    for bad in ("", "a..b", "$where", "a.$b", "a\0"):
+        with pytest.raises(ValueError, match="each part of a path"):
+            F(bad)  # type: ignore[arg-type]
+
+
+def test_chosen_paths_go_through_an_allowlist() -> None:
+    allow = (User.name, User.age, User.address.city)
+    assert bsonic.path(User, "age", allow=allow) is User.age
+    assert str(bsonic.path(User, "address.city", allow=allow)) == "address.city"
+    with pytest.raises(
+        ValueError, match=r"'email' is not one of the allowed paths of User \(name, age, address\.city\)"
+    ):
+        bsonic.path(User, "email", allow=allow)
+    with pytest.raises(ValueError, match="…' is not one of"):
+        bsonic.path(User, "x" * 100, allow=allow)
+    with pytest.raises(ValueError, match="secret field"):
+        bsonic.path(User, "age", allow=(User.age, User.secret_hash))
+    with pytest.raises(TypeError, match="is not a path of User"):
+        bsonic.path(User, "title", allow=(Post.title,))
+
+
+# ---- sorting ---------------------------------------------------------------------------------
+
+
+def test_sort_keys() -> None:
+    assert compile_sort([User.age.desc(), User.name, User.address.city.asc()], User) == {
+        "age": -1,
+        "n": 1,
+        "address.city": 1,
+    }
+    assert repr(User.age.desc()) == "User.age.desc()"
+    with pytest.raises(ValueError, match="given twice"):
+        compile_sort([User.age, User.age.desc()])
+    with pytest.raises(TypeError, match="relative to Line"):
+        compile_sort([Line.qty])
+    with pytest.raises(TypeError, match="for updates"):
+        compile_sort([User.lines.each().qty])
+
+
+# ---- updates ---------------------------------------------------------------------------------
+
+
+def test_update_actions() -> None:
+    assert updated(User.name.set("Ada"), User.age.remove()) == {"$set": {"n": "Ada"}, "$unset": {"age": ""}}
+    assert updated(User.score.increment(0.5), User.age.decrement(2)) == {"$inc": {"score": 0.5, "age": -2}}
+    assert updated(User.score.add(2)) == {"$inc": {"score": 2.0}}
+    assert updated(User.score.mul(3)) == {"$mul": {"score": 3.0}}
+    assert updated(User.age.min(3), User.score.max(2.0)) == {"$min": {"age": 3}, "$max": {"score": 2.0}}
+    assert updated(User.tags.append(["a", "b"])) == {"$push": {"tags": {"$each": ["a", "b"]}}}
+    assert updated(User.tags.prepend(["a"])) == {"$push": {"tags": {"$each": ["a"], "$position": 0}}}
+    assert updated(User.lines.push(Line(sku="x"), sort=Line.qty.desc(), slice=-3)) == {
+        "$push": {"lines": {"$each": [{"sku": "x", "qty": 1, "parts": []}], "$sort": {"qty": -1}, "$slice": -3}}
+    }
+    assert updated(User.scores.push(1, 2, sort=-1)) == {"$push": {"scores": {"$each": [1, 2], "$sort": -1}}}
+    each = [{"sku": "x", "qty": 1, "parts": []}]
+    assert updated(User.lines.push(Line(sku="x"), sort=Line.sku)) == {
+        "$push": {"lines": {"$each": each, "$sort": {"sku": 1}}}
+    }
+    assert updated(User.lines.push(Line(sku="x"), sort=Line.qty)) == {
+        "$push": {"lines": {"$each": each, "$sort": {"qty": 1}}}
+    }
+    assert updated(User.lines.push(Line(sku="x"), sort=[Line.qty.desc(), Line.sku])) == {
+        "$push": {"lines": {"$each": each, "$sort": {"qty": -1, "sku": 1}}}
+    }
+    assert updated(User.roles.add({"a"})) == {"$addToSet": {"roles": {"$each": ["a"]}}}
+    assert updated(User.roles.discard({"a"})) == {"$pull": {"roles": {"$in": ["a"]}}}
+    assert updated(User.tags.pull("x")) == {"$pull": {"tags": {"$eq": "x"}}}
+    assert updated(User.lines.pull(Line.qty == 0)) == {"$pull": {"lines": {"qty": {"$eq": 0}}}}
+    assert updated(User.lines.pull(lambda line: (line.qty == 0) & (line.sku == "x"))) == {
+        "$pull": {"lines": {"qty": {"$eq": 0}, "sku": {"$eq": "x"}}}
+    }
+    assert updated(User.tags.pull(lambda tag: tag.starts_with("x"))) == {"$pull": {"tags": {"$regex": "^x"}}}
+    assert updated(User.tags.pop_first(), User.lines.pop_last()) == {"$pop": {"tags": -1, "lines": 1}}
+    assert updated(User.name.set_on_insert("Ada")) == {"$setOnInsert": {"n": "Ada"}}
+    assert updated(User.session.increment(timedelta(seconds=2))) == {"$inc": {"session": 2000}}
+    assert updated(User.balance.decrement(Decimal("1.5"))) == {"$inc": {"balance": Decimal("-1.5")}}
+    assert updated(User.address.set(Address(street="S"))) == {
+        "$set": {"address": {"street": "S", "city": "Oslo", "size": 0}}
+    }
+
+
+def test_set_validates_the_field() -> None:
+    with pytest.raises(ValidationError, match=r"^User\.age: must be >= 0$"):
+        User.age.set(-1)
+    with pytest.raises(ValidationError, match="must be >= 0"):
+        User.age.min(-1)
+    with pytest.raises(ValidationError, match="expected int, got float"):
+        User.age.increment(0.5)  # type: ignore[call-overload]
+    with pytest.raises(ValidationError, match="must have a length of at most 5"):
+        User.tags.set(["a"] * 6)
+    with pytest.raises(ValidationError, match=r"User\.lines\[0\]\.qty: must be >= 0"):
+        User.lines[0].qty.set(-1)
+
+
+def test_positional_updates() -> None:
+    compiled = compile_update([User.lines.where(Line.sku == "x").qty.set(0)])
+    assert plain(compiled.update) == {"$set": {"lines.$[l0].qty": 0}}
+    assert plain(compiled.array_filters) == [{"l0.sku": {"$eq": "x"}}]
+    compiled = compile_update(
+        [User.lines.where(lambda line: (line.qty > 1) & (line.qty < 9)).parts.where(lambda part: part >= 3).set(1)]
+    )
+    assert plain(compiled.update) == {"$set": {"lines.$[l0].parts.$[l1]": 1}}
+    assert plain(compiled.array_filters) == [{"l0.qty": {"$gt": 1, "$lt": 9}}, {"l1": {"$gte": 3}}]
+    assert compiled.guards == []
+    lines = User.lines.where(Line.sku == "x")
+    compiled = compile_update([lines.qty.set(0), lines.sku.set("y")])
+    assert plain(compiled.update) == {"$set": {"lines.$[l0].qty": 0, "lines.$[l0].sku": "y"}}
+    assert len(compiled.array_filters) == 1
+    assert updated(User.lines.each().qty.increment(2)) == {"$inc": {"lines.$[].qty": 2}}
+    with pytest.raises(TypeError, match="names elements for updates"):
+        (User.lines.each().qty == 1).to_filter()
+    with pytest.raises(TypeError, match="is a path of User documents"):
+        User.lines.where(User.email == "x")
+
+
+def test_guards_keep_bounds_that_depend_on_the_stored_value() -> None:
+    assert guards(User.age.decrement(5)) == [({"age": {"$gte": 5}}, "age", "would be below its bound ge=0")]
+    assert guards(User.age.increment(10)) == [({"age": {"$lte": 140}}, "age", "would be above its bound le=150")]
+    assert guards(User.age.increment(-1)) == [({"age": {"$gte": 1}}, "age", "would be below its bound ge=0")]
+    assert guards(User.session.increment(timedelta(minutes=1))) == [
+        ({"session": {"$lte": 3540000}}, "session", "would be above its bound le=datetime.timedelta(seconds=3600)")
+    ]
+    assert guards(User.balance.decrement(Decimal("2.5"))) == [
+        ({"balance": {"$gte": Decimal("2.5")}}, "balance", "would be below its bound ge=0")
+    ]
+    assert guards(User.score.increment(1)) == []
+    assert guards(User.tags.append(["a", "b"])) == [
+        ({"tags.3": {"$exists": False}}, "tags", "would have more elements than max_length=5")
+    ]
+    assert guards(User.tags.push("a", slice=-5)) == []
+    assert guards(User.scores.pop_first()) == [
+        ({"scores.1": {"$exists": True}}, "scores", "would have fewer elements than min_length=1")
+    ]
+
+
+def test_guards_keep_embedded_documents_whole() -> None:
+    assert guards(User.address.city.set("Bergen")) == [
+        ({"address": {"$type": "object"}}, "address.city", "the document that holds the field is missing or null")
+    ]
+    assert guards(User.tags[1].set("q")) == [
+        ({"tags.1": {"$exists": True}}, "tags[1]", "the array has no such element")
+    ]
+    assert guards(User.lines[0].qty.set(1)) == [
+        ({"lines.0": {"$type": "object"}}, "lines[0].qty", "the document that holds the field is missing or null")
+    ]
+    assert guards(User.lines.each().qty.set(1)) == []
+
+
+def test_updates_refused_before_any_request() -> None:
+    with pytest.raises(TypeError, match="the id cannot change once stored"):
+        User.id.set(ObjectId())
+    with pytest.raises(TypeError, match="bsonic sets version on every update"):
+        User.revision.set("x")
+    with pytest.raises(TypeError, match="bsonic sets updated_at on every update"):
+        User.updated.remove()
+    with pytest.raises(ValidationError, match="the field is required"):
+        User.email.remove()
+    with pytest.raises(ValidationError, match="leaves a null in the array; use pull"):
+        User.tags[0].remove()
+    with pytest.raises(ValidationError, match="pull\\(\\) cannot check min_length=1"):
+        User.scores.pull(1)
+    with pytest.raises(ValidationError, match="mul\\(\\) of a field with bounds"):
+        User.age.mul(2)
+    with pytest.raises(ValidationError, match="append\\(\\) of 6 elements exceeds max_length=5"):
+        User.tags.append(["a"] * 6)
+    with pytest.raises(ValidationError, match="keeps fewer elements than min_length=1"):
+        User.scores.push(1, slice=0)
+    with pytest.raises(TypeError, match=r"takes 1, -1, or paths of the elements, got 1\.0"):
+        User.tags.push("a", sort=1.0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="got True"):
+        User.tags.push("a", sort=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="goes through an array"):
+        User.lines.sku.set("x")
+    with pytest.raises(ValidationError, match="cannot be checked in several elements at once"):
+        User.lines.each().qty.decrement()
+    with pytest.raises(TypeError, match="use add\\(\\) and discard\\(\\) on sets"):
+        User.roles.append(["a"])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="is for numbers"):
+        User.email.increment()  # type: ignore[call-overload]
+
+
+def test_overlapping_actions_are_refused() -> None:
+    with pytest.raises(ValueError, match="change the same field"):
+        compile_update([User.address.set(None), User.address.city.set("x")])
+    with pytest.raises(ValueError, match="change the same field"):
+        compile_update([User.age.set(1), User.age.increment()])
+    with pytest.raises(ValueError, match="change the same field"):
+        compile_update([User.lines.each().qty.set(1), User.lines[0].qty.set(2)])
+    with pytest.raises(ValueError, match="change the same field"):
+        compile_update([User.age.set(1), bsonic.raw_update({"$inc": {"age": 1}})])
+    with pytest.raises(ValueError, match="at least one action"):
+        compile_update([])
+
+
+def test_raw_updates_and_pipelines() -> None:
+    assert updated(bsonic.raw_update({"$currentDate": {"seen": True}}), User.email.set("x")) == {
+        "$currentDate": {"seen": True},
+        "$set": {"email": "x"},
+    }
+    with pytest.raises(ValueError, match="is not an update operator"):
+        bsonic.raw_update({"seen": {"a": 1}})
+    pipeline = bsonic.raw_pipeline([{"$match": {"a": 1}}, {"$limit": 2}])
+    assert pipeline.stages == ({"$match": {"a": 1}}, {"$limit": 2})
+    with pytest.raises(ValueError, match="one key"):
+        bsonic.raw_pipeline([{"$match": {}, "$limit": 1}])
+    with pytest.raises(ValueError, match="is not a stage"):
+        bsonic.raw_pipeline([{"match": {}}])

@@ -105,8 +105,9 @@ await users.aggregate([{"$set": {"label": {"$literal": label}}}])  # safe in exp
 ```
 
 Better still, check that the value has the type you expect before it reaches a query. Keys of
-`$set` and of projections are field paths: never build them from user input either. bsonic's
-model layer will build filters and updates this way itself.
+`$set` and of projections are field paths: never build them from user input either. A model's
+typed paths build filters and updates this way themselves
+([Queries and updates](queries.md)).
 
 ## Indexes
 

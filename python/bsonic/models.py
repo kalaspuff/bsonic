@@ -433,7 +433,12 @@ class ModelMeta(type):
         for declared in own:
             declared.owner = cls
         paths_of_class = {
-            attr: Attr(cls, attr, "_id" if is_model and attr == "id" else (declared.info.stored_name or attr))
+            attr: Attr(
+                cls,
+                attr,
+                "_id" if is_model and attr == "id" else (declared.info.stored_name or attr),
+                relative=not is_model,
+            )
             for attr, declared in infos.items()
         }
         for attr, table in tables.items():

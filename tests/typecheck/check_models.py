@@ -115,9 +115,7 @@ def paths() -> None:
     assert_type(User.address, Attr[Address | None])
     assert_type(Card.last4, Attr[str])
     assert_type(Card.amount, Attr[Decimal])
-    assert_type(User.age.stored, str)
-    assert_type(User.age.name, str)
-    assert_type(User.age.model, type)
+    assert_type(User.address.city, Path[Any])
     path: Path[int | None] = User.age
     wrong: Attr[str] = User.age  # type: ignore[assignment]
     del path, wrong
