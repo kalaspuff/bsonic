@@ -40,12 +40,18 @@ they ask.
    does, and its summary lists the distributions and previews the release notes.
 2. **Prepare**: Actions → "Prepare release" → version, or
    `gh workflow run prepare-release.yml -f version=0.2.0` (or `patch`/`minor`/`major`; while 0.x,
-   `major` bumps the minor). **The first release is `-f version=0.1.0`**: the default, `minor`,
-   would make it 0.2.0. It runs `scripts/release.py` (bumps `[workspace.package].version` and the
-   `bsonic-core` dependency, `cargo update --workspace`, generates the CHANGELOG section with
-   git-cliff from the conventional commits since the last tag; a `## [X.Y.Z] - Unreleased`
+   `major` bumps the minor). A version of `Cargo.toml` that has no tag `vX.Y.Z` yet is released
+   as it is, whatever the bump: the first release is 0.1.0 with the default, `minor`, and a
+   version that has a tag already is refused. It runs `scripts/release.py` (bumps
+   `[workspace.package].version` and the `bsonic-core` dependency, `cargo update --workspace`,
+   generates the CHANGELOG section with git-cliff from the conventional commits since the last
+   tag; a `## [X.Y.Z] - Unreleased`
    section, such as 0.1.0's, is dated instead) and opens the PR `chore(release): vX.Y.Z` from
-   `release/vX.Y.Z`. Locally: `uv run --no-project scripts/release.py 0.2.0`.
+   `release/vX.Y.Z`. Locally: `uv run --no-project scripts/release.py 0.2.0`. Its first step
+   checks the `RELEASE_TOKEN` secret, if there is one, and fails when GitHub refuses it (expired,
+   revoked or saved wrong) or it cannot push to this repository: save a new token, or delete the
+   secret to use the workflow token. (Without that check, git fails the push with "could not read
+   Username for 'https://github.com'".)
 3. **Polish** the CHANGELOG section in the PR (it becomes the GitHub release notes through
    `scripts/release_notes.py`) with commits on its branch. Without `RELEASE_TOKEN`, close and
    reopen the PR to run CI. Squash-merge it keeping the title `chore(release): vX.Y.Z`: the tag
