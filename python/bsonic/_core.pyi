@@ -58,6 +58,29 @@ class ShutdownError(BsonicError): ...
 type Document = dict[str, Any]
 type RawEvent = tuple[str, str, dict[str, str]]
 type Hint = str | Mapping[str, Any]
+#: A write of ``CoreClient.bulk_write``: ``("insert", database, collection, document)``,
+#: ``("update", database, collection, filter, update, upsert, array_filters, many)``,
+#: ``("replace", database, collection, filter, replacement, upsert)`` or
+#: ``("delete", database, collection, filter, many)``.
+type BulkWriteSpec = (
+    tuple[Literal["insert"], str, str, Mapping[str, Any]]
+    | tuple[
+        Literal["update"],
+        str,
+        str,
+        Mapping[str, Any],
+        Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        bool,
+        Sequence[Mapping[str, Any]] | None,
+        bool,
+    ]
+    | tuple[Literal["replace"], str, str, Mapping[str, Any], Mapping[str, Any], bool]
+    | tuple[Literal["delete"], str, str, Mapping[str, Any], bool]
+)
+#: What one write of a bulk write did: ``(0, None)`` inserted, ``(1, (matched, modified,
+#: upserted id))`` updated or replaced, ``(2, count)`` deleted, ``(3, error)`` refused, ``(4, None)``
+#: not sent, ``(5, None)`` unknown (its request lost its answer).
+type BulkWriteOutcome = tuple[int, Any]
 
 @final
 class ObjectId:
@@ -147,6 +170,9 @@ class CoreClient:
         ordered: bool = True,
         session: CoreSession | None = None,
     ) -> Awaitable[list[Any]]: ...
+    def bulk_write(
+        self, writes: Iterable[BulkWriteSpec], *, ordered: bool = False, session: CoreSession | None = None
+    ) -> Awaitable[tuple[list[BulkWriteOutcome], BsonicError | None, BsonicError | None]]: ...
     @overload
     def find(
         self,
