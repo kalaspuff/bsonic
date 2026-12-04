@@ -231,7 +231,11 @@ class Query[M: Model]:
         if not isinstance(cursor, str):
             raise TypeError(f"after() takes the cursor of a page (a str), got {type(cursor).__name__}")
         keys = self._keyset()
-        return self._replace(_after=(_fingerprint(keys), _decode_cursor(cursor, _fingerprint(keys), len(keys))))
+        values = _decode_cursor(cursor, _fingerprint(keys), len(keys))
+        id_path = self._repository._id_path
+        for (_, _, path), value in zip(keys, values, strict=True):
+            _check_cursor_value(path if path is not None else id_path, value)
+        return self._replace(_after=(_fingerprint(keys), values))
 
     # ---- what is sent -------------------------------------------------------------------------
 
@@ -251,8 +255,8 @@ class Query[M: Model]:
             document = {"$and": parts}
         return self._repository._scoped(document)
 
-    def _sort_document(self) -> dict[str, int] | None:
-        if self._after is not None or self._page_size is not None:
+    def _sort_document(self, *, keyset: bool = False) -> dict[str, int] | None:
+        if keyset or self._after is not None:  # the order of pages, which after()'s filter follows
             return {name: direction for name, direction, _ in self._keyset()}
         if not self._sort:
             return None
@@ -280,10 +284,12 @@ class Query[M: Model]:
             return self._on_decode_error
         return self._repository._on_decode_error
 
-    def _raw_cursor(self, *, limit: int | None = None, batch_size: int | None = None) -> RawBatchCursor:
+    def _raw_cursor(
+        self, *, limit: int | None = None, batch_size: int | None = None, keyset: bool = False
+    ) -> RawBatchCursor:
         return self._repository.collection.find_raw_batches(
             self._filter(),
-            sort=self._sort_document(),
+            sort=self._sort_document(keyset=keyset),
             skip=self._skip,
             limit=limit if limit is not None else self._limit,
             batch_size=batch_size if batch_size is not None else self._batch_size,
@@ -367,11 +373,17 @@ class Query[M: Model]:
         Raises:
             TypeError: A sort field may hold values of several kinds (a union, ``Any``), arrays,
                 or is ``secret=True`` (the cursor would show its values), before any request.
+            ValueError: The query has a ``skip()`` or a ``limit()``, which would apply to every page.
         """
+        if self._skip is not None or self._limit is not None:
+            raise ValueError(
+                "page() reads page_size() documents after the cursor of the page before, so skip() and limit() "
+                "would apply to every page: remove them (page_size() sets how many documents a page has)"
+            )
         size = self._page_size or DEFAULT_PAGE_SIZE
         keys = self._keyset()
         documents: list[bytes] = []
-        async with self._replace(_page_size=size)._raw_cursor(limit=size + 1, batch_size=size + 1) as raw:
+        async with self._raw_cursor(limit=size + 1, batch_size=size + 1, keyset=True) as raw:
             async for batch in raw:
                 documents.extend(batch.documents())
         more = len(documents) > size
@@ -584,6 +596,37 @@ def _decode_cursor(cursor: str, fingerprint: str, size: int) -> list[Any]:
     if payload["f"] != fingerprint:
         raise ValueError("after(): the cursor is of a page in another order; sort the query as that page's was")
     return cast("list[Any]", values)
+
+
+#: The BSON types of values by their element type byte (``$type``'s names).
+_BSON_TYPES: Final = {
+    1: "double",
+    2: "string",
+    3: "object",
+    4: "array",
+    5: "binData",
+    7: "objectId",
+    8: "bool",
+    9: "date",
+    10: "null",
+    16: "int",
+    18: "long",
+    19: "decimal",
+}
+
+
+def _check_cursor_value(path: Path[Any], value: Any) -> None:
+    """Refuses a value of a cursor that its sort field cannot hold (a crafted cursor's regex, say)."""
+    if value is None:  # null and a missing key, which every field sorts as
+        return
+    spec = path._type()
+    element = bytes(_core.encode({"v": value}))[4]
+    kind = _BSON_TYPES.get(element)
+    if spec is None or kind is None:
+        raise ValueError("after(): this is not a page cursor bsonic wrote")
+    allowed = {_SORTS_AS.get(name, name) for name in spec.bson}
+    if _SORTS_AS.get(kind, kind) not in allowed:
+        raise ValueError("after(): this is not a page cursor bsonic wrote")
 
 
 def _after_filter(keys: Sequence[tuple[str, int, Path[Any] | None]], values: Sequence[Any]) -> dict[str, Any]:

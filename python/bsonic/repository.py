@@ -18,6 +18,7 @@ Subclass ``Repository[User]`` to keep the queries of an aggregate in one place::
 from __future__ import annotations
 
 import contextlib
+import copy as _copy
 import inspect
 import secrets
 import types
@@ -563,9 +564,8 @@ class Repository[M: Model]:
             _run_validators(instance, kind.schema)
         raw = _get(instance, "_bsonic_raw")
         if kind.immutable and raw is not MISSING and raw is not None:
-            _, baseline, _ = self._baseline(instance, kind, raw)
-            changes, removals = _core.diff_documents(_core.encode_model(kind.schema.plan, instance), baseline)
-            _refuse_immutable(cls, kind, changes, removals)
+            _, as_read, _, _ = self._baseline(instance, kind, raw)
+            _refuse_immutable(cls, kind, *_core.diff_documents(_core.encode_model(kind.schema.plan, instance), as_read))
         now = _now()
         created = MISSING
         if kind.created_at is not None:
@@ -609,12 +609,14 @@ class Repository[M: Model]:
         await _run_hooks(instance, schema, "before_save")
         if schema.validators:
             _run_validators(instance, schema)
-        loaded, baseline, old_keys = self._baseline(instance, kind, raw)
+        loaded, as_read, baseline, old_keys = self._baseline(instance, kind, raw)
         current = _core.encode_model(schema.plan, instance)
         changes, removals = _core.diff_documents(current, baseline)
         if changes is None and removals is None and not old_keys:
             return instance
-        _refuse_immutable(cls, kind, changes, removals)
+        if kind.immutable:
+            # Against the instance as read: a field moved from an old key, or upgraded, is no change.
+            _refuse_immutable(cls, kind, *_core.diff_documents(current, as_read))
         stamps = _stamps(kind, _now(), created=None)
         if stamps:
             current = _core.encode_model(schema.plan, instance, stamps)
@@ -637,30 +639,44 @@ class Repository[M: Model]:
         await _run_hooks(instance, schema, "after_save")
         return instance
 
-    def _baseline(self, instance: Any, kind: _Kind, raw: bytes) -> tuple[Any, bytes, list[str]]:
-        """The instance as read, its encoding, and the old keys of renamed fields that the document holds.
+    def _baseline(self, instance: Any, kind: _Kind, raw: bytes) -> tuple[Any, bytes, bytes, list[str]]:
+        """The instance as read, its encoding, the encoding that writes compare with, and old keys.
 
         The document is decoded again and encoded, so that what decoding normalizes (a default for
-        a missing key, an int64 that fits an int32) never looks like a change. A document that
-        needed an upgrade is compared with its stored bytes: saving it writes what the upgrade
-        changed.
+        a missing key, an int64 that fits an int32) never looks like a change: changes of the
+        instance are differences from that encoding. What a write sends differs from it where the
+        document is not stored as the model reads it. A field read under one of its ``read_names``
+        is missing from the encoding that writes compare with, so that it is written under its
+        stored name (the last item lists the old keys to remove). A document that needed an upgrade
+        is compared with its stored bytes, so that saving it writes what the upgrade changed.
         """
         plan = kind.schema.plan
         try:
             loaded = _core.decode_model(plan, raw, keep_raw=False)
-        except DocumentDecodeError:
-            return None, raw, []
+        except DocumentDecodeError as error:
+            try:
+                upgraded = self._upgraded(raw, error)
+            except DocumentDecodeError:
+                return None, raw, raw, []
+            return upgraded, bytes(_core.encode_model(plan, upgraded)), raw, []
+        as_read = bytes(_core.encode_model(plan, loaded))
+        if not kind.renamed:
+            return loaded, as_read, as_read, []
         old_keys: list[str] = []
-        if kind.renamed:
-            keys = _core.decode(raw).keys()
-            for name, stored, olds in kind.renamed:
-                present = [old for old in olds if old in keys]
-                if not present:
-                    continue
-                old_keys.extend(present)
-                if stored not in keys:  # read from an old key: written under the stored name
-                    object.__delattr__(loaded, name)
-        return loaded, bytes(_core.encode_model(plan, loaded)), old_keys
+        moved: Any = None
+        keys = _core.decode(raw).keys()
+        for name, stored, olds in kind.renamed:
+            present = [old for old in olds if old in keys]
+            if not present:
+                continue
+            old_keys.extend(present)
+            if stored not in keys:  # read from an old key: written under the stored name
+                if moved is None:
+                    moved = _copy.copy(loaded)
+                object.__delattr__(moved, name)
+        if moved is None:
+            return loaded, as_read, as_read, old_keys
+        return loaded, as_read, bytes(_core.encode_model(plan, moved)), old_keys
 
     def _write_filter(
         self, id_value: Any, kind: _Kind, expected: Any, conditions: list[dict[str, Any]]
@@ -765,8 +781,13 @@ class Repository[M: Model]:
         if instance is None:
             filter = self._scoped(filter)
         if upsert:
-            given = frozenset({"_id"}).union(*(_equalities(part) for part in conditions))
-            self._complete(update, cls, kind, instance, given)
+            given: set[str] = {"_id"}
+            partial: dict[str, str] = {}
+            for part in conditions:
+                whole, parts = _equalities(part, kind)
+                given |= whole
+                partial.update(parts)
+            self._complete(update, cls, kind, instance, frozenset(given), partial)
         try:
             if returning:
                 data = await self.collection._find_and_modify_raw(
@@ -786,7 +807,9 @@ class Repository[M: Model]:
             raise await self._refusal(cls, id_value, kind, expected, conditions, guards, "update") from error
         if not written:
             raise await self._refusal(cls, id_value, kind, expected, conditions, guards, "update")
-        if data is None:
+        if data is None:  # returning=False: the instance is left as it was
+            if instance is not None:
+                await _run_hooks(instance, kind.schema, "after_update")
             return None
         if instance is None:
             return self._load(data)
@@ -827,21 +850,36 @@ class Repository[M: Model]:
                 sets[key] = value
         return update, compiled.array_filters, compiled.guards
 
-    def _complete(self, update: Any, cls: type, kind: _Kind, instance: Any, given: frozenset[str]) -> None:
+    def _complete(
+        self,
+        update: Any,
+        cls: type,
+        kind: _Kind,
+        instance: Any,
+        given: frozenset[str],
+        partial: Mapping[str, str] | None = None,
+    ) -> None:
         """Completes an upsert's update: what an insert needs and the actions leave alone, by ``$setOnInsert``.
 
+        ``given`` are the fields that the insert takes whole from the filter's equalities, and
+        ``partial`` those it would make of part of them (``address.city``, or an element of an
+        array), by their stored paths: an action must set those whole.
+
         Raises:
-            ValueError: A required field without a default is left alone, or an action changes
-                part of a field that an insert would create with that part only.
+            ValueError: A required field without a default is left alone, or an action or the
+                filter changes part of a field that an insert would create with that part only.
         """
         if isinstance(update, list):
             raise TypeError("update(upsert=True) takes update actions, not a raw_pipeline()")
         touched: set[str] = set(given)
+        set_whole: set[str] = set()
         schema = kind.schema
         for operator, fields in update.items():
             for key in fields:
                 top, dot, rest = key.partition(".")
                 touched.add(top)
+                if not dot:
+                    set_whole.add(top)
                 if operator == "$setOnInsert" or not dot:
                     continue
                 spec = schema.by_stored.get(top)
@@ -852,6 +890,13 @@ class Repository[M: Model]:
                         f"update(upsert=True) of {cls.__name__}: {key} changes part of {top}, which an insert would "
                         f"create with that part only; set {top} whole, or create the document first"
                     )
+        for top, key in (partial or {}).items():
+            if top not in set_whole:
+                raise ValueError(
+                    f"upsert of {cls.__name__}: MongoDB makes the inserted document of the filter's equalities, and "
+                    f"the condition on {key} would create {top} as part of its value; set {top} whole with an "
+                    "action, put an equality on the whole field in the filter, or create the document first"
+                )
         inserts: dict[str, Any] = {}
         for spec in schema.fields.values():
             if spec.stored in touched or spec.role in ("updated_at", "version"):
@@ -975,7 +1020,8 @@ class Repository[M: Model]:
         guard_filters = [compile_filter(guard, model) for guard, _ in guards]
         query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
         if upsert:
-            self._complete(update, model, kind, None, _equalities(document))
+            given, partial = _equalities(document, kind)
+            self._complete(update, model, kind, None, given, partial)
         data = await self.collection._find_and_modify_raw(
             query,
             update=update,
@@ -1180,9 +1226,8 @@ def _refuse_immutable(cls: type, kind: _Kind, changes: RawDocument | None, remov
 
 def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:
     """Refuses an update of an instance whose fields changed since it was read: its refresh would lose them."""
-    _, baseline, old_keys = repository._baseline(instance, kind, raw)
-    del old_keys  # a key read under an old name is no change of the instance's
-    changes, removals = _core.diff_documents(_core.encode_model(kind.schema.plan, instance), baseline)
+    _, as_read, _, _ = repository._baseline(instance, kind, raw)  # a key read under an old name is no change
+    changes, removals = _core.diff_documents(_core.encode_model(kind.schema.plan, instance), as_read)
     if changes is None and removals is None:
         return
     by_stored = kind.schema.by_stored
@@ -1203,17 +1248,38 @@ def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Reposito
     )
 
 
-def _equalities(document: dict[str, Any]) -> frozenset[str]:
-    """The top-level fields an upsert's insert takes from a filter's equalities (``$eq``)."""
-    found: set[str] = set()
+def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], dict[str, str]]:
+    """What an upsert's insert takes from a filter's equalities (``$eq``), which MongoDB copies into it.
+
+    Returns:
+        The top-level fields it takes whole, and those it would make of part of their value,
+        with the key that would: a path into an embedded document (``address.city``), or one
+        element of an array field (``tags.contains("x")`` is ``{"tags": {"$eq": "x"}}``). A
+        key of a dict field makes a dict of one key, which is whole.
+    """
+    whole: set[str] = set()
+    partial: dict[str, str] = {}
     for key, value in document.items():
         if key == "$and" and isinstance(value, list):
             for part in value:
                 if isinstance(part, dict):
-                    found |= _equalities(part)
+                    found, parts = _equalities(part, kind)
+                    whole |= found
+                    partial.update(parts)
         elif not key.startswith("$") and isinstance(value, dict) and "$eq" in value:
-            found.add(key.partition(".")[0])
-    return frozenset(found)
+            top, dot, rest = key.partition(".")
+            spec = kind.schema.by_stored.get(top)
+            base = _unwrap(spec.type) if spec is not None else None
+            if dot:
+                if base is not None and base.form == "dict" and "." not in rest:
+                    whole.add(top)
+                else:
+                    partial.setdefault(top, key)
+            elif base is not None and "array" in base.bson and bytes(_core.encode({"v": value["$eq"]}))[4] != 4:
+                partial.setdefault(top, key)  # an element: MongoDB would store it as the whole array
+            else:
+                whole.add(top)
+    return frozenset(whole), partial
 
 
 def _sort(sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None, model: type) -> dict[str, int] | None:

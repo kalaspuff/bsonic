@@ -244,6 +244,9 @@ def test_cursors_continue_the_order_they_were_made_for(client: bsonic.Client) ->
         cursor({"f": fingerprint, "v": "30"}),
         cursor({"v": [30, ObjectId()]}),
         "A" * 70_000,
+        cursor({"f": fingerprint, "v": [bsonic.Regex("^3"), ObjectId()]}),  # a value no age can be
+        cursor({"f": fingerprint, "v": ["30", ObjectId()]}),
+        cursor({"f": fingerprint, "v": [30, "an id"]}),
     ]:
         with pytest.raises(ValueError, match="not a page cursor"):
             query.after(bad)
@@ -251,6 +254,25 @@ def test_cursors_continue_the_order_they_were_made_for(client: bsonic.Client) ->
         users.find().sort(User.name).after(good)
     with pytest.raises(TypeError, match="cursor of a page"):
         query.after(5)  # type: ignore[arg-type]
+    for values in ([None, ObjectId()], [30.5, ObjectId()], [bsonic.Int64(30), ObjectId()]):  # numbers sort as one
+        assert query.after(cursor({"f": fingerprint, "v": values}))._after is not None
+
+
+async def test_page_refuses_skip_and_limit_before_any_request(client: bsonic.Client) -> None:
+    users = client.model(User)
+    for query in (users.find().skip(10), users.find().limit(50), users.find().sort(User.age).skip(0).page_size(5)):
+        with pytest.raises(ValueError, match="skip\\(\\) and limit\\(\\)"):
+            await query.page()
+
+
+def test_only_after_and_page_sort_in_the_order_of_pages(client: bsonic.Client) -> None:
+    users = client.model(User)
+    query = users.find().sort(User.tags).page_size(20)  # pages cannot follow tags, but reads can sort on it
+    assert query._sort_document() == {"tags": 1}
+    assert users.find().page_size(20)._sort_document() is None
+    assert users.find().sort(User.age).page_size(20)._sort_document(keyset=True) == {"age": 1, "_id": 1}
+    with pytest.raises(TypeError, match="cannot sort"):
+        query._sort_document(keyset=True)
 
 
 def test_page_filters_follow_mongodbs_sort_order() -> None:
@@ -304,3 +326,14 @@ async def test_updates_refuse_what_they_cannot_send(client: bsonic.Client) -> No
         await users.find_one_and_update(User.age == 1, User.name.set("A"), return_document="new")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="of User got a Note"):
         await users.update(Note(title="t"), User.name.set("A"))
+
+
+async def test_upserts_refuse_filters_that_make_part_of_a_field(client: bsonic.Client) -> None:
+    users = client.model(User)
+    required = (User.email.set_on_insert("a@example.com"), User.name.set_on_insert("A"))
+    # MongoDB would insert {"address": {"city": "Oslo"}} and {"tags": "vip"}: documents that do not fit
+    for condition in (User.address.city == "Oslo", User.tags.contains("vip")):
+        with pytest.raises(ValueError, match="as part of its value"):
+            await users.find_one_and_update(condition, *required, upsert=True)
+        with pytest.raises(ValueError, match="as part of its value"):
+            await users.update(ObjectId(), *required, condition=condition, upsert=True)

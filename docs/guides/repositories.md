@@ -119,9 +119,11 @@ next_page = await recent.after(page.cursor).page()
 
 - bsonic adds `_id` to the sort, in the direction of the last key, so the order is total.
 - The cursor holds the sort values of the page's last document, as BSON, and a fingerprint of the
-  order. `after()` refuses a cursor of another order or one that bsonic did not write
-  (`ValueError`), and uses the values only as operands of `$gt`, `$lt` and `$eq`: a cursor from
-  an API client can move the page, never change the filter.
+  order. `after()` refuses a cursor of another order, one that bsonic did not write, or one whose
+  values the sort fields cannot hold (`ValueError`), and uses the values only as operands of
+  `$gt`, `$lt` and `$eq`: a cursor from an API client can move the page, never change the filter.
+- `page()` refuses `skip()` and `limit()` (`ValueError`), which would apply to every page;
+  `page_size()` sets how many documents a page has, and other reads of the query ignore it.
 - The range follows MongoDB's sort order, in which null and a missing key come before every
   other value: a descending page that ends on a value continues with the nulls after it.
 - Cursors are not signed, and show the sort values of the last document. `page()` refuses, with
@@ -197,14 +199,18 @@ await users.update(user, bsonic.raw_pipeline([{"$set": {"name": {"$toUpper": "$n
 - Every update sets `updated_at` and a new `version`; `update(user)` with no action does only that,
   which checks that the version is still the one read.
 - `returning=False` sends `updateOne`, which costs the server less than `findOneAndUpdate`, and
-  returns `None`; an instance is left as it was, so `refresh()` it before saving it again.
+  returns `None`; an instance is left as it was (its `after_update` hooks run), so `refresh()` it
+  before saving it again.
 
 **Upserts** (`upsert=True`) create the document when none has the id. It must be complete: fields
 that the actions leave alone get their defaults (or, for an instance, its values) through
 `$setOnInsert`, as do `created_at` and the type attribute of a polymorphic model. A required field
 without a default must be set by an action (`User.email.set_on_insert(email)`), and an action that
-changes part of a field (`address.city`, but not a key of a dict field) is refused, since an
-insert would create the field with that part only; both raise `ValueError` before any I/O.
+changes part of a field (`address.city`, but not a key of a dict field) is refused, since an insert
+would create the field with that part only; both raise `ValueError` before any I/O. MongoDB makes
+the inserted document of the filter's equalities, so an equality on part of a field
+(`User.address.city == ...`, or `User.tags.contains(...)`, which MongoDB would store as the whole
+array) is refused in the same way, unless an action sets the field whole.
 
 ## Writes by filter
 

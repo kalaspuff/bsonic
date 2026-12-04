@@ -954,6 +954,7 @@ next_page = await recent.after(page.cursor).page()
   {"$or": [{"age": {"$eq": None}, "_id": {"$gt": X}}, {"age": {"$ne": None}}]}
   ```
 
+- `page()` refuses `skip()` and `limit()`, which would apply to every page, with a `ValueError`.
 - `page()` and `after()` refuse, with a `TypeError` before any request, a sort on a field whose
   values may have more than one BSON type besides null (a union, `Any`) or may be arrays.
   MongoDB sorts an array by its smallest element ascending and its largest descending
@@ -1178,7 +1179,9 @@ user, created = await users.get_or_create(User.email == email, name="Ada")
   type attribute of a polymorphic model. A required field without a default must be set by an
   action, or bsonic raises `ValueError` before any I/O, as dynamoxy does. An action on part of a
   field (`User.address.city.set(...)`, except a key of a dict field) is refused too, since the
-  insert would create the field with that part only.
+  insert would create the field with that part only, and so is an equality of the filter on part
+  of a field (`User.address.city == ...`, or `User.tags.contains(...)`, which MongoDB would copy
+  into the insert as the whole array), unless an action sets the field whole.
 - MongoDB's `findOneAndUpdate` copies the document to a side collection on every replica set
   member so that it can be retried, and recommends `updateOne` where the result is not needed
   ([`findOneAndUpdate`][find-one-and-update]). `update(..., returning=False)` sends `updateOne`,
