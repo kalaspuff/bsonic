@@ -626,7 +626,7 @@ pub fn cases() -> Vec<Case> {
     );
     let regex_texts = [
         "a-b", "x.y@z", "-", ":", "5", "z", "ab", "a b", "[", "]", "89g", "A", "aa", "abb", "aba", "aa2", "\u{1}8",
-        "ab:]]", "AAA", "1-2", "a.b-c@d",
+        "ab:]]", "AAA", "1-2", "a.b-c@d", "@000",
     ];
     let regex_documents: Vec<Document> =
         regex_texts.iter().enumerate().map(|(index, text)| doc! {"_id": index as i32 + 1, "s": *text}).collect();
@@ -686,6 +686,10 @@ pub fn cases() -> Vec<Case> {
             ("named-code-point-without-digits-is-refused", doc! {"s": regex("\\N{U+}", "")}),
             ("octal-escape", doc! {"s": regex("^\\101+$", "")}),
             ("octal-escape-then-a-digit", doc! {"s": regex("^\\18$", "")}),
+            ("octal-escape-of-a-number-too-big-for-a-group", doc! {"s": regex("^\\100000$", "")}),
+            ("reference-starting-with-9-too-big-is-refused", doc! {"s": regex("\\99999", "")}),
+            ("reference-starting-with-8-too-big-is-refused", doc! {"s": regex("(a)\\800000", "")}),
+            ("reference-too-big-before-a-later-error", doc! {"s": regex("\\99999[", "")}),
         ],
     ));
     cases.extend(cases_on(

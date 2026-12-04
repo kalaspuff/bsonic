@@ -1889,7 +1889,7 @@ answer: [ { _id: 1, s: "a" } ]
 the engine refuses this on purpose
 
 ### filter/regex-classes/hyphen-after-a-class-escape-is-refused
-documents: [ { _id: 1, s: "a-b" }, { _id: 2, s: "x.y@z" }, { _id: 3, s: "-" }, { _id: 4, s: ":" }, { _id: 5, s: "5" }, { _id: 6, s: "z" }, { _id: 7, s: "ab" }, { _id: 8, s: "a b" }, { _id: 9, s: "[" }, { _id: 10, s: "]" }, { _id: 11, s: "89g" }, { _id: 12, s: "A" }, { _id: 13, s: "aa" }, { _id: 14, s: "abb" }, { _id: 15, s: "aba" }, { _id: 16, s: "aa2" }, { _id: 17, s: "\u00018" }, { _id: 18, s: "ab:]]" }, { _id: 19, s: "AAA" }, { _id: 20, s: "1-2" }, { _id: 21, s: "a.b-c@d" } ]
+documents: [ { _id: 1, s: "a-b" }, { _id: 2, s: "x.y@z" }, { _id: 3, s: "-" }, { _id: 4, s: ":" }, { _id: 5, s: "5" }, { _id: 6, s: "z" }, { _id: 7, s: "ab" }, { _id: 8, s: "a b" }, { _id: 9, s: "[" }, { _id: 10, s: "]" }, { _id: 11, s: "89g" }, { _id: 12, s: "A" }, { _id: 13, s: "aa" }, { _id: 14, s: "abb" }, { _id: 15, s: "aba" }, { _id: 16, s: "aa2" }, { _id: 17, s: "\u00018" }, { _id: 18, s: "ab:]]" }, { _id: 19, s: "AAA" }, { _id: 20, s: "1-2" }, { _id: 21, s: "a.b-c@d" }, { _id: 22, s: "@000" } ]
 find: { filter: { s: /[\w-.]+@/ } }
 answer: error 51091: Regular expression is invalid: invalid range in character class
 
@@ -2112,6 +2112,26 @@ answer: [ { _id: 12, s: "A" }, { _id: 19, s: "AAA" } ]
 documents: as above
 find: { filter: { s: /^\18$/ } }
 answer: [ { _id: 17, s: "\u00018" } ]
+
+### filter/regex-escapes/octal-escape-of-a-number-too-big-for-a-group
+documents: as above
+find: { filter: { s: /^\100000$/ } }
+answer: [ { _id: 22, s: "@000" } ]
+
+### filter/regex-escapes/reference-starting-with-9-too-big-is-refused
+documents: as above
+find: { filter: { s: /\99999/ } }
+answer: error 51091: Regular expression is invalid: subpattern number is too big
+
+### filter/regex-escapes/reference-starting-with-8-too-big-is-refused
+documents: as above
+find: { filter: { s: /(a)\800000/ } }
+answer: error 51091: Regular expression is invalid: subpattern number is too big
+
+### filter/regex-escapes/reference-too-big-before-a-later-error
+documents: as above
+find: { filter: { s: /\99999[/ } }
+answer: error 51091: Regular expression is invalid: subpattern number is too big
 
 ### filter/regex-groups/duplicate-names-are-refused
 documents: as above
@@ -2350,7 +2370,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 5, a: 2.5 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 16, a: MaxKey }, { _id: 18, a: Date(0) }, { _id: 19, a: Timestamp(1, 1) }, { _id: 21, a: /ab/i }, { _id: 25, a: Infinity }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 40, a: Long(-1) } ]
+answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 7, a: null }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 11, a: { b: 1 } }, { _id: 13, a: true }, { _id: 14, a: NaN }, { _id: 19, a: Timestamp(1, 1) }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 31, a: Long(9007199254740993) }, { _id: 33, a: Decimal128('0.1') }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
 the engine refuses this on purpose
 
 ## find
