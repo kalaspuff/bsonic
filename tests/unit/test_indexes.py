@@ -533,9 +533,9 @@ async def test_ensure_indexes_takes_every_declared_model_when_given_none() -> No
 
 def lint_of(model: type) -> dict[str, bsonic.IndexLint]:
     """The lint of a model's collection, by index name."""
-    from bsonic.indexes import lint_indexes
+    from bsonic.indexes import _shard_keys, lint_indexes
 
-    return {lint.index: lint for lint in lint_indexes("app.things", model_indexes(model))}
+    return {lint.index: lint for lint in lint_indexes("app.things", model_indexes(model), _shard_keys(model))}
 
 
 def test_an_index_that_starts_with_the_id_is_linted() -> None:
@@ -654,6 +654,22 @@ def test_the_index_of_a_shard_key_is_not_linted() -> None:
         shard_key = bsonic.ShardKey("id", "region")  # bsonic creates the index (_id, region)
 
     assert lint_of(Sharded) == {}
+
+
+def test_an_index_declared_for_the_shard_key_is_not_linted() -> None:
+    class Sharded(bsonic.Model, collection="lint_sharded_explicit"):
+        region: Attr[str]
+        shard_key = bsonic.ShardKey("id", "region")
+        supporting = bsonic.Index("id", "region")  # what bsonic would add: removing it changes nothing
+
+    assert lint_of(Sharded) == {}
+
+    class Other(bsonic.Model, collection="lint_sharded_other"):
+        region: Attr[str]
+        shard_key = bsonic.ShardKey("region")
+        by_id = bsonic.Index("id", "region")  # not the shard key's index
+
+    assert set(lint_of(Other)) == {"_id_1_region_1"}
 
 
 def test_the_indexes_of_fields_are_linted_too() -> None:

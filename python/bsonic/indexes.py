@@ -777,12 +777,15 @@ def _serves(longer: DeclaredIndex, shorter: DeclaredIndex) -> bool:
     return count == 1 and field == other and kind in (1, -1) and other_kind in (1, -1)
 
 
-def lint_indexes(collection: str, declared: Sequence[DeclaredIndex]) -> list[IndexLint]:
+def lint_indexes(
+    collection: str, declared: Sequence[DeclaredIndex], shard: tuple[tuple[str, int | str], ...] = ()
+) -> list[IndexLint]:
     """What is wrong with the indexes a collection's models declare, which are created all the same.
 
     * ``id_prefix``: an index that starts with the id. The id is unique and indexed already, so
       no query needs the index to find a document by it, and the index costs every write.
-      Hashed ids (shard keys) and the index that supports a shard key are left alone.
+      Hashed ids (shard keys) and the indexes that support the collection's shard key (``shard``,
+      its stored keys: those it starts with, declared or added by bsonic) are left alone.
     * ``redundant``: an index whose keys another index starts with, with the same partial filter
       and collation: the longer one serves every query the shorter one does. Unique indexes
       (which enforce something), TTL indexes and hidden ones (a hidden index is being tried out
@@ -793,7 +796,13 @@ def lint_indexes(collection: str, declared: Sequence[DeclaredIndex]) -> list[Ind
         if index.declared_by.endswith(".shard_key"):
             continue  # the index bsonic adds for a shard key
         id_field = index.fields[0] if index.keys[0][0] == "_id" else None
-        if id_field is not None and index.keys[0][1] != "hashed" and "id_prefix" not in _allowed(index):
+        supports_shard_key = bool(shard) and index.keys[: len(shard)] == shard
+        if (
+            id_field is not None
+            and index.keys[0][1] != "hashed"
+            and not supports_shard_key
+            and "id_prefix" not in _allowed(index)
+        ):
             what = (
                 "duplicates the index every collection has on the id"
                 if len(index.keys) == 1
@@ -823,6 +832,15 @@ def lint_indexes(collection: str, declared: Sequence[DeclaredIndex]) -> list[Ind
                 found.append(IndexLint(collection, index.name, "redundant", message, other.name))
                 break
     return found
+
+
+def _shard_keys(model: type) -> tuple[tuple[str, int | str], ...]:
+    """The stored keys of the shard key of a model's collection (empty when it has none)."""
+    key = shard_key_of(model)
+    if key is None:
+        return ()
+    root = collection_root(model)
+    return tuple((_stored(root, field, f"{root.__name__}.shard_key")[0], kind) for field, kind in key.keys)
 
 
 def _allowed(index: DeclaredIndex) -> tuple[str, ...]:
@@ -878,7 +896,9 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
         seen.add(collection.full_name)
         declared = model_indexes(model)
         existing = {index["name"]: index for index in await collection.list_indexes()}
-        plan = _CollectionPlan(collection, [], [], [], [], [], lint_indexes(collection.full_name, declared))
+        plan = _CollectionPlan(
+            collection, [], [], [], [], [], lint_indexes(collection.full_name, declared, _shard_keys(model))
+        )
         if type.__getattribute__(model, "__bsonic_options__").change_stream_images:
             info = await _collection_info(collection)
             plan.exists = info is not None
