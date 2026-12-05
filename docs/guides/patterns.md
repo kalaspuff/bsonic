@@ -1,0 +1,468 @@
+# Application patterns
+
+Patterns that real applications build on bsonic: migrations that run once, a job queue in a
+collection, soft deletes, filters of the caller and tenants, counters and read models, caches, and
+data that changes shape. Each one is a few lines of the operations in the other guides; the
+reasons are the point of this page: what makes the pattern safe when several processes run it at
+once.
+
+The page's snippets share one program: the models of each section are declared where they first
+appear.
+
+<!-- check -->
+```python
+from datetime import UTC, datetime, timedelta
+from typing import Any, ClassVar
+
+import bsonic
+from bsonic import Attr, field
+```
+
+## Migrations that run once
+
+Data migrations at startup (a backfill, a new field's default, an index you create yourself) run in
+every process that starts, and several start together: a deployment of ten workers starts ten
+copies. Record each migration in a collection under a **unique name**, and record it in the same
+**transaction** as the migration's writes: the process that records the name owns the migration,
+and every other one is refused by the unique index.
+
+<!-- check -->
+```python
+from collections.abc import Awaitable, Callable
+
+
+class Migration(bsonic.Model, collection="migrations"):
+    name: Attr[str] = field(unique=True)
+    applied_at: Attr[datetime] = bsonic.created_at()
+
+
+class Settings(bsonic.Model, collection="settings"):
+    key: Attr[str] = field(unique=True)
+    value: Attr[str]
+
+
+async def run_once(client: bsonic.Client, name: str, migration: Callable[[bsonic.Session], Awaitable[None]]) -> bool:
+    """Runs ``migration`` unless another process did or is doing it; True when this call ran it."""
+
+    async def apply(session: bsonic.Session) -> None:
+        await Migration.create(session, name=name)  # the unique name: one process gets past this
+        await migration(session)  # its writes commit with the record, or none does
+
+    try:
+        await client.run_transaction(apply)
+    except bsonic.UniqueConstraintError:
+        return False  # applied before, or by a process that committed first
+    return True
+
+
+async def backfill_settings(session: bsonic.Session) -> None:
+    await Settings.create(session, key="theme", value="light")
+
+
+await client.ensure_indexes(Migration, Settings)  # the unique index must exist before the first run
+assert await run_once(client, "2026-12-05-default-theme", backfill_settings)
+assert not await run_once(client, "2026-12-05-default-theme", backfill_settings)  # recorded: skipped
+```
+
+Why this is safe for concurrent starts:
+
+- Two processes that start the same migration at once conflict in the transaction: the one that
+  commits first wins, and the other either meets a write conflict, which `run_transaction()`
+  retries (and then finds the name taken), or the unique index refuses its record directly. Either
+  way it raises `UniqueConstraintError` and its writes are never committed.
+- A migration that fails (it raises) aborts the transaction: no record, so the next start runs it
+  again. `run_transaction()` also runs the function again after a transient transaction error:
+  the function may run more than once, so keep it to writes through the session, and do side
+  effects (calls to other systems, files) outside it.
+- Create the index with `ensure_indexes()` before the first run, as every unique field's index; a
+  collection with no unique index records the same name twice.
+- Name migrations for what they do and when (`"2026-12-05-default-theme"`), and never change one
+  that has run: write a new one.
+- Transactions need a replica set or a sharded cluster (a single-node replica set will do for
+  development), have a time limit (60 s by default on the server) and a size limit; a migration of
+  millions of documents does not fit. For one that does not, record the name first (`create()`, the
+  unique index again), write it so that running it twice is harmless (`update_many()` with a filter
+  that only matches what is left to do), and record its end in another field of the record:
+  a crashed run is resumed by the next start.
+
+## A job queue in MongoDB
+
+A collection can be a queue when the claim is one atomic write: `find_one_and_update()` finds the
+oldest job that is due, marks it as claimed and returns it, so two workers never get the same job.
+A claim carries a **lease**: the time until which the worker owns the job. A worker that crashes
+stops renewing its lease, and the job becomes due again.
+
+<!-- check -->
+```python
+class Job(bsonic.Model, collection="jobs"):
+    kind: Attr[str]
+    payload: Attr[dict[str, str]] = field(default_factory=dict)
+    status: Attr[str] = field(default="queued")  # queued, running, done, failed
+    run_at: Attr[datetime] = field(default_factory=lambda: datetime.now(UTC))
+    worker: Attr[str | None] = field(default=None)
+    lease_expires: Attr[datetime | None] = field(default=None)
+    attempts: Attr[int] = field(default=0)
+    version: Attr[str] = bsonic.version()
+
+    by_due = bsonic.Index("status", "run_at")  # what the claim reads
+
+
+async def claim(client: bsonic.Client, worker: str, lease: timedelta = timedelta(minutes=5)) -> Job | None:
+    now = datetime.now(UTC)
+    due = (Job.status == "queued") & (Job.run_at <= now)
+    abandoned = (Job.status == "running") & (Job.lease_expires <= now)  # its worker stopped renewing
+    return await client.model(Job).find_one_and_update(
+        due | abandoned,
+        Job.status.set("running"),
+        Job.worker.set(worker),
+        Job.lease_expires.set(now + lease),
+        Job.attempts.increment(),
+        sort=Job.run_at,  # the oldest first
+    )
+```
+
+The worker runs the job, and writes its outcome with a **compare-and-set**: `condition=` makes the
+write apply only while the job is still the worker's, so a worker whose lease ran out (and whose job
+another worker took) cannot overwrite the new owner's state. A write that does not meet its
+condition raises `ConditionalCheckFailedError` and changes nothing:
+
+<!-- check-setup
+await client.ensure_indexes(Job)
+await Job.create(client, kind="email", payload={"to": "ada@example.com"})
+await Job.create(client, kind="report", run_at=datetime.now(UTC) + timedelta(hours=1))
+-->
+<!-- check -->
+```python
+async def work(client: bsonic.Client, worker: str) -> bool:
+    job = await claim(client, worker)
+    if job is None:
+        return False  # nothing due: sleep, then ask again
+    try:
+        ...  # do the work: it may run twice (a lost lease), so make it idempotent
+    except Exception:
+        # back to the queue, a minute later, if it has attempts left
+        retry = Job.status.set("queued" if job.attempts < 5 else "failed")
+        await job.update(retry, Job.run_at.set(datetime.now(UTC) + timedelta(minutes=1)), condition=Job.worker == worker)
+        return True
+    try:
+        await job.update(Job.status.set("done"), condition=Job.worker == worker)  # still mine?
+    except bsonic.ConditionalCheckFailedError:
+        pass  # the lease ran out and another worker took the job: it is theirs now
+    return True
+
+
+assert await work(client, "worker-1")  # the email job
+assert not await work(client, "worker-2")  # the report is not due yet
+```
+
+Renew the lease of a long job with the same condition
+(`await job.update(Job.lease_expires.set(now + lease), condition=Job.worker == worker)`), well
+before it ends. Things to design for:
+
+- **At least once.** A worker may stop after the work and before it records it, so a job can run
+  twice: make jobs idempotent, or record their effect under a unique key (see
+  [Constraints and concurrency](constraints-and-concurrency.md#idempotency)).
+- **The clock is the worker's.** Leases compare `datetime.now()` of different machines; keep leases
+  far longer than the clocks' drift (minutes, not seconds).
+- **Finished jobs pile up.** Give them a TTL: `expires_at: Attr[datetime | None] =
+  bsonic.ttl(default=None)`, set when the job is done, and MongoDB removes them
+  ([Modeling](modeling.md#indexes)).
+- **Polling or push.** A worker with nothing due sleeps for a second or so; on a replica set, a
+  [change stream](change-streams.md) on inserts can wake it sooner. Do not tighten the poll to
+  milliseconds: each poll is a query.
+- **Use a real queue when you need one.** This is right for the thousands of jobs a day of an
+  application that has MongoDB already, not for a pipeline that moves millions a second.
+
+## Soft deletes
+
+A soft delete marks a document as deleted instead of removing it, so that it can come back or be
+audited. Declare the marker, put the filter that leaves out deleted documents in one place (a
+repository of your own), and make deleting a write of that marker:
+
+<!-- check -->
+```python
+class Account(bsonic.Model, collection="accounts"):
+    email: Attr[str]
+    deleted_at: Attr[datetime | None] = field(default=None)
+    deleted: Attr[bool] = field(default=False)  # the index below filters on it
+
+    # Unique among the accounts that are not deleted: a deleted account's email can be used again.
+    email_of_live = bsonic.Index("email", unique=True, partial_filter=bsonic.F("deleted") == False)  # noqa: E712
+
+
+class AccountRepository(bsonic.Repository[Account]):
+    def live(self, *conditions: bsonic.Condition) -> bsonic.Query[Account]:
+        return self.find(Account.deleted == False, *conditions)  # noqa: E712
+
+    async def get_live(self, account_id: bsonic.ObjectId) -> Account | None:
+        return await self.live(Account.id == account_id).first()
+
+    async def soft_delete(self, account: Account) -> Account:
+        return await self.update(account, Account.deleted.set(True), Account.deleted_at.set(datetime.now(UTC)))
+
+    async def restore(self, account: Account) -> Account:
+        return await self.update(account, Account.deleted.set(False), Account.deleted_at.set(None))
+
+
+await client.ensure_indexes(Account)
+accounts = AccountRepository(client)
+ada = await accounts.create(Account(email="ada@example.com"))
+await accounts.soft_delete(ada)
+assert await accounts.get_live(ada.id) is None
+again = await accounts.create(Account(email="ada@example.com"))  # the deleted one does not hold the email
+```
+
+- `get(id)` of the repository returns deleted documents too (it reads by id): the application's
+  reads go through `live()` and `get_live()`, which is why they are one place. A rule in code that
+  every query must remember is a rule that one query forgets; keep the soft-deleted model's reads
+  behind the repository, and review `find()` calls on it.
+- A unique index counts deleted documents, so a soft-deleted account's email stays taken. The
+  partial index above scopes uniqueness to the live ones (a partial filter takes equality on a
+  stored value, which is why `deleted` is a boolean next to `deleted_at`).
+- Aggregations, `update_many()` and `delete_many()` need the same filter; counts of "all accounts" must
+  say whether they include deleted ones.
+- Soft-deleted documents are personal data too: a retention job removes them for good
+  (`delete_many(Account.deleted_at < cutoff)`), or a TTL index on `deleted_at` does.
+
+## The caller's filter, and tenants
+
+Who may see a document is a filter, and the safe form of it is a condition that the code adds to
+every read and write on behalf of that caller, combined with the request's own filter (`find()` takes conditions as an AND, or `&` joins them).
+The request can only narrow what the caller sees.
+
+<!-- check -->
+```python
+class Note(bsonic.Model, collection="notes"):
+    tenant_id: Attr[bsonic.ObjectId] = field(immutable=True)  # never changes: no write moves a note
+    owner: Attr[str]
+    text: Attr[str]
+    shared: Attr[bool] = field(default=False)
+
+    by_tenant = bsonic.Index("tenant_id", "owner")
+
+
+class NoteRepository(bsonic.Repository[Note]):
+    """The notes of one tenant, as one caller sees them: every method adds the tenant's filter."""
+
+    def __init__(self, client: bsonic.Client, tenant_id: bsonic.ObjectId, user: str, admin: bool = False) -> None:
+        super().__init__(client)
+        self.tenant_id, self.user, self.admin = tenant_id, user, admin
+
+    def visible(self) -> bsonic.Condition:
+        """The notes of the tenant that this user may read."""
+        tenant = Note.tenant_id == self.tenant_id
+        return tenant if self.admin else tenant & ((Note.owner == self.user) | (Note.shared == True))  # noqa: E712
+
+    def mine(self, *conditions: bsonic.Condition) -> bsonic.Query[Note]:
+        return self.find(self.visible(), *conditions)
+
+    async def get_visible(self, note_id: bsonic.ObjectId) -> Note | None:
+        return await self.mine(Note.id == note_id).first()  # another tenant's id is "not found"
+
+    async def write(self, note: Note, *actions: bsonic.UpdateAction) -> Note:
+        # the condition makes the write fail, changing nothing, unless the note is the caller's
+        return await self.update(note, *actions, condition=Note.tenant_id == self.tenant_id)
+
+    async def add(self, text: str) -> Note:
+        return await self.create(Note(tenant_id=self.tenant_id, owner=self.user, text=text))  # never from a body
+
+
+acme, globex = bsonic.ObjectId(), bsonic.ObjectId()
+ada_notes = NoteRepository(client, acme, "ada")
+bo_notes = NoteRepository(client, acme, "bo")
+other = NoteRepository(client, globex, "ada")
+
+secret = await ada_notes.add("ada's note")
+assert await ada_notes.get_visible(secret.id) is not None
+assert await bo_notes.get_visible(secret.id) is None  # same tenant, not shared
+assert await other.get_visible(secret.id) is None  # another tenant
+assert await bo_notes.mine(Note.text.contains_text("note")).all() == []
+```
+
+- Build the repository per request, from the authenticated caller, never from the request's own
+  fields. The tenant id is set by `add()`, not read from a body.
+- **Reads by id are not filtered.** `get(id)` returns whatever has that id. For documents of a
+  tenant, read with `find(Note.id == id, ...)` with the caller's filter and `.first()`, as `get_visible()` does, and an id
+  of another tenant is simply not found (a 404, not a 403 that confirms it exists).
+- **Writes carry the filter as a condition**: `update(..., condition=...)` and
+  `delete(..., condition=...)` raise `ConditionalCheckFailedError` and change nothing for a document
+  that is not the caller's. `immutable=True` on the tenant field makes moving a document between
+  tenants an error, so a bug cannot do it.
+- **Indexes lead with the tenant** (`Index("tenant_id", ...)`), including the unique ones
+  (`Index("tenant_id", "number", unique=True)`): each tenant has its own numbers, and every query
+  the tenant makes uses the index. A sharded collection takes the tenant first in its
+  [shard key](modeling.md#shard-keys).
+- The same applies to **aggregations** (`.match(...)` with the caller's filter as their first stage), **change
+  streams** and exports.
+- When tenants must be strictly apart (regulation, noisy neighbours), give each its own database:
+  `Client(collection_prefix=...)`, or a model's `database=`, or one client per tenant for
+  separate deployments (`bsonic.use(client)` per request chooses it).
+
+## Read models and counters
+
+A counter is a document that many requests increment, which is what an atomic update is for: the
+increment is applied by the server to whatever the stored value is, so concurrent requests never
+lose one. `update()` with an id and `upsert=True` creates the counter at its first increment:
+
+<!-- check -->
+```python
+class Counter(bsonic.Model, collection="counters"):
+    id: Attr[str] = bsonic.id_field()  # "views:2026-12-05"
+    count: Attr[int] = field(default=0, ge=0)
+
+
+async def count_view(client: bsonic.Client, day: str) -> int:
+    counter = await client.model(Counter).update(f"views:{day}", Counter.count.increment(), upsert=True)
+    return counter.count
+
+
+assert await count_view(client, "2026-12-05") == 1
+assert await count_view(client, "2026-12-05") == 2
+```
+
+`instance.increment(Account.logins)` does the same for a document you hold (an atomic `$inc`
+that refreshes the instance), and is the right call for "likes", stock decrements with a bound
+(`field(ge=0)` makes `decrement()` refuse to go below zero, and the guard is checked on the
+server) and every other number two requests change: never read it, add one and `save()`.
+
+A **read model** is a document shaped for a screen (a daily summary, a feed, an author with a post
+count) that the application keeps next to the documents it is derived from. Three rules keep it
+trustworthy:
+
+- It is **derived**: nothing is stored in it that the source documents do not hold, so it can be
+  deleted and rebuilt (an [aggregation](aggregation.md) over the sources, or a loop that
+  recomputes each document).
+- It is **updated by atomic actions** where it counts (an `increment()` next to the write that
+  causes it), and **repaired** by a periodic recount where it must be exact: two writes that are
+  not in a transaction can fail apart, and a counter that drifts is better than a request that
+  fails.
+- Writes of source and read model that must agree go in a [transaction](transactions-and-sessions.md)
+  (`async with client.transaction() as tx:` with `tx.create(post)` and `tx.update(author_stats,
+  AuthorStats.posts.increment())`).
+
+A [change stream](change-streams.md) on the source collection keeps a read model current from
+outside the request, at least once, in the order of the writes.
+
+## Caching instances
+
+A cache of instances saves reads of documents that are read often and change rarely (settings,
+products, plans). bsonic's hooks tell the process when its own writes change a document:
+`after_save`, `after_update` and `after_delete` run after the write of an instance succeeded (one
+decorator per method: a method marked twice keeps only one mark).
+
+<!-- check -->
+```python
+class Plan(bsonic.Model, collection="plans"):
+    name: Attr[str]
+    price: Attr[int] = field(ge=0)
+
+    cache: ClassVar[dict[bsonic.ObjectId, "Plan"]] = {}  # not a field: ClassVar
+
+    @bsonic.after_save
+    def saved(self) -> None:
+        Plan.cache.pop(self.id, None)
+
+    @bsonic.after_update
+    def updated(self) -> None:
+        Plan.cache.pop(self.id, None)
+
+    @bsonic.after_delete
+    def deleted(self) -> None:
+        Plan.cache.pop(self.id, None)
+
+
+async def plan_by_id(client: bsonic.Client, plan_id: bsonic.ObjectId) -> Plan | None:
+    plan = Plan.cache.get(plan_id)
+    if plan is None:
+        plan = await Plan.get(client, plan_id)
+        if plan is not None:
+            Plan.cache[plan_id] = plan
+    return plan
+
+
+basic = await Plan.create(client, name="basic", price=10)
+assert await plan_by_id(client, basic.id) is await plan_by_id(client, basic.id)  # the second read: no query
+await basic.update(Plan.price.set(12))  # evicts it
+assert (await plan_by_id(client, basic.id)).price == 12  # type: ignore[union-attr]
+```
+
+What the hooks do **not** cover, and so what the design must:
+
+- Writes **by id or filter** (`update(plan_id, ...)`, `update_many()`, `find_one_and_update()`,
+  `delete_many()`) run no instance hooks: invalidate where you call them, or do not cache the
+  documents they change.
+- **Other processes** have caches of their own: a hook runs where the write ran. Give entries a
+  time to live (a few seconds to a minute: the longest a stale read is acceptable), or evict from a
+  [change stream](change-streams.md) of the collection, which every process can read.
+- A cached instance is **shared** by every request that reads it: treat it as read-only. To change
+  a plan, read it again (`get()`), change that instance and `save()` it: the hook evicts the
+  cached one.
+- Cache what you read by **id** (a dict lookup), and do not cache queries, whose answers change
+  with every write that you cannot see from a hook.
+- Measure it: a read by id of a small document takes about as long as a network round trip,
+  which is often shorter than what the cache's invalidation costs to get right.
+  [Performance](performance.md) has the client's own costs.
+
+## Evolving data
+
+Stored documents outlive the code that wrote them. The tools, from the lightest
+([Modeling](modeling.md#changing-shapes) has the rules):
+
+1. **A field added later** reads as its default; nothing to migrate until a query needs it.
+2. **A renamed field** reads its old key with `read_names=`: deploy the rename, and documents
+   move to the new key as they are saved.
+3. **Anything else** is fixed when a document is read, by a method marked `@bsonic.upgrade`, which
+   runs only for documents that fail to read.
+4. **A background rewrite** makes the stored documents the new shape, so that queries and indexes
+   see them: needed as soon as a query, a sort or an index must see the new key.
+
+<!-- check-setup
+await client.collection("people").insert_one({"full_name": "Ada", "age": "36"})
+await client.collection("people").insert_one({"n": "Bo", "age": 41})
+-->
+<!-- check -->
+```python
+class Person(bsonic.Model, collection="people"):
+    name: Attr[str] = field(stored_name="n", read_names=("full_name",))  # renamed from full_name
+    age: Attr[int]
+
+    @bsonic.upgrade
+    @classmethod
+    def ages_as_text(cls, document: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(document.get("age"), str):  # the first version stored ages as text
+            document["age"] = int(document["age"])
+        return document
+
+
+async def rewrite_people(client: bsonic.Client, batch: int = 100) -> int:
+    """Saves every person still stored in an old shape; True when none is left."""
+    rewritten = 0
+    people = client.model(Person)
+    while True:
+        # the filter finds the documents stored under the old key; saved ones leave it
+        old = await people.find(bsonic.F("full_name").exists()).limit(batch).all()
+        for person in old:
+            try:
+                await person.save()  # writes the document under the new key, with the upgrade's age
+            except bsonic.VersionConflictError:
+                continue  # someone wrote it meanwhile, which wrote the new shape
+            rewritten += 1
+        if len(old) < batch:
+            return rewritten
+
+
+assert await rewrite_people(client) == 1
+assert await client.collection("people").find_one({"full_name": {"$exists": True}}) is None
+```
+
+- Run a rewrite **after** the code that reads both shapes is deployed everywhere, in batches, and
+  make it safe to stop and run again (the filter finds only what is left). It competes with the
+  application for the database: add a pause between batches, and run it where reads are quiet.
+- A rewrite only writes documents that need it; ones that no longer match the filter are not read
+  again, so it ends. Put its filter and the check that nothing is left in the migration's record
+  ([above](#migrations-that-run-once)).
+- Remove `read_names=` and `@bsonic.upgrade` only when the rewrite is complete: a document that is
+  still in the old shape fails to read (`DocumentDecodeError`), or is skipped if the model says
+  `on_decode_error="skip"` (see [Reading and writing models](repositories.md#documents-that-do-not-fit)).
+- A new unique index on an existing collection fails if two documents already hold a value
+  (`IndexConflictError` or the server's error): find and fix them before `ensure_indexes()`.
