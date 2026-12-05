@@ -67,7 +67,11 @@ def bsonic_client_options():
 
 The client's default database is unique to the test (`bsonic_test_<test name>_<8 hex digits>`),
 which keeps tests apart whatever runs them. Models that name another database with `database=`
-are not isolated; leave it to the client.
+are not isolated; leave it to the client. So is a `default_database` that `bsonic_client_options`
+gives: every test uses that database as it is and the plugin never drops it, so tests that run
+against a server share (and leave behind) its data, and parallel ones meet each other's. Leave
+`default_database` out of the options, except for in-memory runs, where each test has a deployment
+of its own anyway.
 
 ### Indexes
 
