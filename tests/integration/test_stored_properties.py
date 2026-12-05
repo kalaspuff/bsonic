@@ -242,3 +242,22 @@ async def test_transactions_compute_the_values(models: bsonic.Client) -> None:
         tx.save(second)
         tx.update(first, Article.title.set("One Changed"))
     assert {a.slug for a in await articles.find().all()} == {"one-changed", "two-changed"}
+
+
+async def test_partial_instances_and_stored_properties_that_read_fields_they_lack(models: bsonic.Client) -> None:
+    articles = models.model(Article)
+    article = await articles.create(Article(title="Hello", tags=["a"]))
+    partial = await articles.find(Article.id == article.id).only(Article.views).one()
+    assert bsonic.changed(partial) == frozenset()  # slug and tag_count read fields it lacks: left out
+    partial.views = 5
+    assert bsonic.changed(partial) == {"views"}
+    with pytest.raises(bsonic.FieldNotLoadedError, match="slug is a stored property"):
+        await articles.save(partial)
+    with pytest.raises(bsonic.FieldNotLoadedError, match="slug is a stored property"):
+        await articles.update(
+            await articles.find(Article.id == article.id).only(Article.views).one(), Article.views.increment()
+        )
+    # With the fields they read, a partial instance saves and updates.
+    with_inputs = await articles.find(Article.id == article.id).only(Article.title, Article.tags).one()
+    await articles.update(with_inputs, Article.title.set("Partial"))
+    assert (await stored(articles, article.id) or {})["slug"] == "partial"

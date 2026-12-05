@@ -1465,12 +1465,18 @@ def _own_hints(cls: type, names: Iterable[str]) -> dict[str, Any]:
     return typing.get_type_hints(carrier, globalns=globalns, localns=localns, include_extras=True)
 
 
-def stored_values(schema: Schema, instance: Any, overrides: dict[str, Any] | None = None) -> dict[str, Any] | None:
+def stored_values(
+    schema: Schema, instance: Any, overrides: dict[str, Any] | None = None, *, lenient: bool = False
+) -> dict[str, Any] | None:
     """What an encoding of ``instance`` takes besides its slots: its stored properties' values, and ``overrides``.
 
     Each property computes its value now, which its field's check validates as it would a value
     assigned (``ValidationError`` when the property returns what its type refuses). The plan
     stores a stored property only from these: never from the instance.
+
+    ``lenient`` leaves out a stored property that reads a field a partial instance lacks, rather
+    than raise (comparisons of a partial instance with the document as read, which leaves it out
+    too).
 
     Raises:
         ValidationError: A stored property returned a value its type refuses.
@@ -1486,6 +1492,8 @@ def stored_values(schema: Schema, instance: Any, overrides: dict[str, Any] | Non
         try:
             value = getattr(instance, spec.name)
         except FieldNotLoadedError as error:
+            if lenient:
+                continue
             name = type(instance).__name__
             raise FieldNotLoadedError(
                 f"{name}.{spec.name} is a stored property, computed on every write, and it reads a field this instance "

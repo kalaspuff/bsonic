@@ -284,14 +284,16 @@ assert await Article.find(client, Article.slug == "typed-models").count() == 1
   fields it reads hold the instance's values (`ConditionalCheckFailedError` otherwise). bsonic
   tells which fields a property reads by running it on a stand-in of the instance that records
   them; a property that needs the instance itself counts as reading every field.
-- **Writes that do not hold the document are refused** for a model with stored properties:
+- **Writes that do not hold the document are refused** for a model with stored properties, or
+  whose subclasses (polymorphic models) have some:
   `update()` by id, `update_many()`, `find_one_and_update()` and `get_or_create()` raise
   `ValueError` before any request, since bsonic cannot compute the values. The collection's own
   methods write what they are given.
 - **Partial reads**: `only()` refuses a stored property (name the fields it reads), and an
   instance that `only()` or `exclude()` read computes it from the fields it holds;
-  `save()` of a partial instance raises `FieldNotLoadedError` when a stored property reads a
-  field it lacks. `project()` reads the stored value into a field of the smaller class.
+  `save()` and `update()` of a partial instance raise `FieldNotLoadedError` when a stored
+  property reads a field it lacks (bsonic cannot tell what else it reads), and `changed()`
+  leaves such a property out. `project()` reads the stored value into a field of the smaller class.
 - The constructor does not take a stored property, assigning it raises `AttributeError`, and
   `to_document()` and `to_dict()` include it. Models have stored properties, embedded documents
   none: a `bsonic.Document` (or a pydantic model a model embeds) that declares one raises

@@ -51,14 +51,21 @@ no public name.
 * **Only models have stored properties.** The encoder computes them for the document it writes,
   not for the documents embedded in it, so an embedded document class (native, or a pydantic
   model a model embeds) that declares one raises `TypeError` rather than never store it.
-* **Writes that do not hold the document are refused** for a model with stored properties:
+* **Writes that do not hold the document are refused** for a model with stored properties, or
+  one with a subclass that has some (they write that subclass's documents too):
   `update()` by id, `update_many()`, `find_one_and_update()` and `get_or_create()` raise
   `ValueError` before any request. A raw pipeline update of an instance raises `TypeError`.
 * **Partial and shaped reads.** `only()` refuses a stored property: a read does not assign it, so
   naming it reads nothing useful; the fields it reads are what to name. `exclude()` takes it (its
   stored value is never read anyway). A partial instance computes the property from the fields it
-  holds; `save()` of one raises `FieldNotLoadedError` naming the property when it reads a field the
-  read left out. `project()` into a smaller class reads the stored value as a field of that class.
+  holds; `save()` and `update()` of one raise `FieldNotLoadedError` naming the property when it
+  reads a field the read left out, since bsonic can tell neither its value nor the other fields it
+  reads. Comparisons with the document as read (`changed()`, the unsaved-changes check of
+  `update()`) leave such a property out on both sides. `project()` into a smaller class reads the
+  stored value as a field of that class.
+* **A field read under an old key** (`read_names`) is written under its stored name by the next
+  `save()`; the stored properties of the document as read are computed from the instance as read,
+  which holds it.
 * **`bsonic.changed(instance) -> frozenset[str]`** is the set of fields (attribute names) that
   `save()` would write now: the top-level fields of the diff it sends, stored properties included,
   and every field of a new instance, which `save()` creates. `created_at`, `updated_at` and

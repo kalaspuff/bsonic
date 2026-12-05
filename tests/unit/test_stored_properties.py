@@ -264,3 +264,42 @@ def test_embedded_documents_refuse_stored_properties() -> None:
 
         class Visit(bsonic.PydanticModel, collection="visits"):
             place: Place
+
+
+class Payment(bsonic.Model, collection="payments"):
+    amount: Attr[int]
+
+
+class CardPayment(Payment, entity="card"):
+    last4: Attr[str]
+
+    @bsonic.stored
+    def masked(self) -> str:
+        return f"**** {self.last4}"
+
+
+async def test_writes_of_a_base_refuse_the_stored_properties_of_its_subclasses() -> None:
+    payments = bsonic.Client(URI).model(Payment)
+    by_id = r"of Payment: the stored properties of CardPayment \(masked\) are computed from the document"
+    with pytest.raises(ValueError, match=rf"update\(\) by id {by_id}"):
+        await payments.update(bsonic.ObjectId(), Payment.amount.increment())
+    with pytest.raises(ValueError, match=rf"update_many\(\) {by_id}"):
+        await payments.update_many(Payment.amount > 1, Payment.amount.increment())
+    with pytest.raises(ValueError, match=rf"find_one_and_update\(\) {by_id}"):
+        await payments.find_one_and_update(Payment.amount > 1, Payment.amount.increment())
+    with pytest.raises(ValueError, match=rf"get_or_create\(\) {by_id}"):
+        await payments.get_or_create(Payment.id == bsonic.ObjectId(), amount=1)
+
+
+class Renamed(bsonic.Model, collection="renamed"):
+    headline: Attr[str] = field(read_names=("title",))
+
+    @bsonic.stored
+    def slug(self) -> str:
+        return slugify(self.headline)
+
+
+def test_a_stored_property_of_a_field_under_an_old_key_is_computed_from_the_document_as_read() -> None:
+    renamed = loaded(Renamed, {"_id": bsonic.ObjectId(), "title": "Old Key", "slug": "old-key"})
+    assert renamed.slug == "old-key"
+    assert bsonic.changed(renamed) == {"headline"}  # written under its stored name

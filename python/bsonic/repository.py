@@ -46,6 +46,7 @@ from bsonic.errors import (
     DocumentNotFoundError,
     DuplicateKeyError,
     FieldError,
+    FieldNotLoadedError,
     NetworkError,
     OperationTimeoutError,
     ShutdownError,
@@ -1311,8 +1312,10 @@ class Repository[M: _Persistence]:
         fields they lack stay out of both encodings, so that writes leave them alone.
         """
         plan = kind.schema.plan
+        # A partial instance leaves out the stored properties that read a field it lacks.
+        lenient = bool(_read_as(instance) & _PARTIAL)
         try:
-            if _read_as(instance) & _PARTIAL:
+            if lenient:
                 loaded = _core.decode_model(plan, raw, keep_raw=False, partial=True)
             else:
                 loaded = _core.decode_model(plan, raw, keep_raw=False)
@@ -1321,8 +1324,8 @@ class Repository[M: _Persistence]:
                 upgraded = self._upgraded(raw, error)
             except DocumentDecodeError:
                 return None, raw, raw, []
-            return upgraded, bytes(_encode(kind.schema, upgraded)), raw, []
-        as_read = bytes(_encode(kind.schema, loaded))
+            return upgraded, bytes(_encode(kind.schema, upgraded, lenient=lenient)), raw, []
+        as_read = bytes(_encode(kind.schema, loaded, lenient=lenient))
         if not kind.renamed:
             return loaded, as_read, as_read, []
         old_keys: list[str] = []
@@ -1339,7 +1342,9 @@ class Repository[M: _Persistence]:
                 object.__delattr__(moved, name)
         if moved is None:
             return loaded, as_read, as_read, old_keys
-        return loaded, as_read, bytes(_encode(kind.schema, moved)), old_keys
+        # The stored properties as read: the copy lacks the field read under an old key.
+        computed = stored_values(kind.schema, loaded, lenient=lenient)
+        return loaded, as_read, bytes(_core.encode_model(plan, moved, computed)), old_keys
 
     def _write_filter(
         self,
@@ -1490,7 +1495,8 @@ class Repository[M: _Persistence]:
         plan = info.schema.plan
         fields = info.schema.fields
         _, as_read, _, _ = self._baseline(instance, info, raw)
-        edited = [name for name in _changed_fields(_encode(info.schema, instance), as_read, info) if name in fields]
+        current = _encode(info.schema, instance, lenient=True)
+        edited = [name for name in _changed_fields(current, as_read, info) if name in fields]
         if not edited:
             return {}
         try:
@@ -2633,6 +2639,9 @@ def changed(instance: object, /) -> frozenset[str]:
             if "email" in bsonic.changed(self):
                 self.email_verified = False
 
+    A partial instance (``only()``, ``exclude()``) leaves out the stored properties that read a
+    field it lacks (``save()`` refuses to write it then).
+
     Raises:
         TypeError: ``instance`` is not an instance of a model.
         ValueError: The instance was read with ``read_only()``, which keeps no copy of the document
@@ -2654,7 +2663,7 @@ def changed(instance: object, /) -> frozenset[str]:
         raise ValueError(f"changed(): this {cls.__name__} holds a document but no repository; refresh() it")
     kind = repository._kind(cls)
     _, _, baseline, old_keys = repository._baseline(instance, kind, raw)
-    names = set(_changed_fields(_encode(schema, instance), baseline, kind))
+    names = set(_changed_fields(_encode(schema, instance, lenient=True), baseline, kind))
     for key in old_keys:  # read under an old name: written under its stored name
         spec = kind.schema.by_stored.get(key) or next(
             (spec for spec in kind.schema.fields.values() if key in spec.info.read_names), None
@@ -2770,12 +2779,20 @@ def _refuse_immutable(cls: type, kind: _Kind, changes: RawDocument | None, remov
 
 
 def _refuse_stored(kind: _Kind, cls: type, what: str) -> None:
-    """Refuses a write that cannot compute the model's stored properties: it does not hold the document."""
-    if kind.schema.computed:
+    """Refuses a write that cannot compute stored properties: it does not hold the document.
+
+    The documents it may change are those of ``cls`` and of its subclasses (a polymorphic model's
+    collection holds both), so theirs count too.
+    """
+    for klass in (cls, *subclasses(cls)):
+        schema = kind.schema if klass is cls else schema_of(klass)
+        if not schema.computed:
+            continue
+        whose = "its stored properties" if klass is cls else f"the stored properties of {klass.__name__}"
         raise ValueError(
-            f"{what} of {cls.__name__}: its stored properties ({_names(kind.schema.computed)}) are computed from the "
-            "document on every write, and this write does not hold it; update an instance (update(instance, ...)), "
-            "or change it and save() it"
+            f"{what} of {cls.__name__}: {whose} ({_names(schema.computed)}) are computed from the document on every "
+            "write, and this write does not hold it; update an instance (update(instance, ...)), or change it and "
+            "save() it"
         )
 
 
@@ -2843,15 +2860,22 @@ def _reads(instance: Any, schema: Schema) -> set[str] | None:
             return None
         try:
             method(reading)
+        except FieldNotLoadedError:
+            # A partial instance lacks a field it reads: its value, and what else it reads, are unknown.
+            stored_values(schema, instance)  # raises the error that names the property
+            return None
         except Exception:  # noqa: BLE001 - any failure of the stand-in: every field counts
             return None
     return reading._bsonic_read_names
 
 
-def _encode(schema: Schema, instance: Any) -> RawDocument:
-    """The instance's document as a write would store it, with its stored properties computed (no stamps)."""
+def _encode(schema: Schema, instance: Any, *, lenient: bool = False) -> RawDocument:
+    """The instance's document as a write would store it, with its stored properties computed (no stamps).
+
+    ``lenient``: a stored property that reads a field a partial instance lacks is left out.
+    """
     if schema.computed:
-        return _core.encode_model(schema.plan, instance, stored_values(schema, instance))
+        return _core.encode_model(schema.plan, instance, stored_values(schema, instance, lenient=lenient))
     return _core.encode_model(schema.plan, instance)
 
 
@@ -2902,7 +2926,7 @@ def _refuse_partial(instance: Any, method: str) -> None:
 def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:
     """Refuses an update of an instance whose fields changed since it was read: its refresh would lose them."""
     _, as_read, _, _ = repository._baseline(instance, kind, raw)  # a key read under an old name is no change
-    names = _changed_fields(_encode(kind.schema, instance), as_read, kind)
+    names = _changed_fields(_encode(kind.schema, instance, lenient=True), as_read, kind)
     if not names:
         return
     cls = type(instance)

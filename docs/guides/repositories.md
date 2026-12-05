@@ -656,7 +656,8 @@ assert bsonic.changed(member) == frozenset()
 ```
 
 An instance read with `read_only()` keeps nothing to compare with: `changed()` raises
-`ValueError`, as `save()` does.
+`ValueError`, as `save()` does. A partial instance (`only()`, `exclude()`) leaves out the stored
+properties that read a field it lacks, which `save()` refuses to write.
 
 `@bsonic.validator` and `@bsonic.upgrade` stack with no other decorator, and `@bsonic.after_load`
 marks only synchronous methods: a class that breaks either rule raises `TypeError` when it is
