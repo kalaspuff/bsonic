@@ -380,3 +380,12 @@ def test_async_work_runs_on_a_loop_of_its_own() -> None:
     assert _run(current).is_closed()
     with pytest.raises(RuntimeError):  # the loop it ran on is not left as the current one
         asyncio.get_running_loop()
+
+
+def test_the_help_names_the_options_that_exist(pytester: pytest.Pytester) -> None:
+    pytester.makeconftest(CONFTEST)
+    text = " ".join(pytester.runpytest("--help").stdout.str().split())  # the help wraps lines
+    assert "--bsonic-uri" in text
+    assert "(also the BSONIC_TEST_URI variable)" in text
+    assert "(also the bsonic_uri option)" not in text
+    assert "(also the bsonic_topology option)" in text

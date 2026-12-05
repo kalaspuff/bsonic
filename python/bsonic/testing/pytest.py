@@ -74,8 +74,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup("bsonic", "bsonic")
     for name, kind, help_text in _SETTINGS:
         flag = "--" + name.replace("_", "-")
-        group.addoption(flag, dest=name, default=None, help=f"{help_text} (also the {name} option)")
-        if name != "bsonic_uri":  # a connection string may hold credentials: not in a committed file
+        if name == "bsonic_uri":  # a connection string may hold credentials: not in a committed file
+            group.addoption(flag, dest=name, default=None, help=f"{help_text} (also the {URI_ENV} variable)")
+        else:
+            group.addoption(flag, dest=name, default=None, help=f"{help_text} (also the {name} option)")
             parser.addini(name, help_text, type=kind)
     group.addoption(
         "--bsonic-use",
@@ -192,12 +194,14 @@ def bsonic_client(request: pytest.FixtureRequest, bsonic_client_options: Mapping
 
     With a connection string (``--bsonic-uri`` or ``BSONIC_TEST_URI``) it is a client of that
     server whose default database is unique to the test and dropped after it (models that name
-    another database with ``database=`` are not isolated). Without, it is a
+    another database with ``database=`` are not isolated; a ``default_database`` that
+    ``bsonic_client_options`` gives is used and never dropped). Without, it is a
     :func:`~bsonic.testing.memory_client` of ``bsonic_store``. Either way it is closed after the
     test, and the indexes of the models of ``bsonic_index_modules`` are ensured first.
     """
     uri = _setting(request.config, "bsonic_uri")
-    options: dict[str, Any] = {"default_database": _database_name(request), **bsonic_client_options}
+    generated = _database_name(request)
+    options: dict[str, Any] = {"default_database": generated, **bsonic_client_options}
     if uri is None:
         store: MemoryStore = request.getfixturevalue("bsonic_store")
         client = memory_client(store=store, **options)
@@ -210,13 +214,14 @@ def bsonic_client(request: pytest.FixtureRequest, bsonic_client_options: Mapping
             _run(lambda: client.ensure_indexes(module=None if everything else modules))
         yield client
     finally:
-        _run(lambda: _close(client, drop=uri is not None))
+        _run(lambda: _close(client, drop=generated if uri is not None else None))
 
 
-async def _close(client: bsonic.Client, *, drop: bool) -> None:
+async def _close(client: bsonic.Client, *, drop: str | None) -> None:
+    """Closes the client, after dropping the database ``drop`` names (the one the plugin made up: never another)."""
     try:
-        if drop and client.default_database is not None:
-            await client.database(client.default_database).drop()
+        if drop is not None and client.default_database == drop:
+            await client.database(drop).drop()
     finally:
         await client.close()
 

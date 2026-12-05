@@ -94,7 +94,7 @@ def declared_models(
 
     Args:
         module: Only models defined in this module or its submodules (or in any of these, given
-            several).
+            several; none given, no models).
         local: Include models defined inside functions.
     """
     modules = (module,) if isinstance(module, str) else tuple(module or ())
@@ -103,7 +103,7 @@ def declared_models(
     for klass in _model_classes():
         if _abstract(klass) or (not local and "<locals>" in klass.__qualname__):
             continue
-        if modules and klass.__module__ not in modules and not klass.__module__.startswith(prefixes):
+        if module is not None and klass.__module__ not in modules and not klass.__module__.startswith(prefixes):
             continue
         found.append(klass)
     return tuple(found)  # type: ignore[arg-type]  # models, all of them

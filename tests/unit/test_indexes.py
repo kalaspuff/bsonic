@@ -489,6 +489,8 @@ def test_declared_models_filters_by_module_and_its_submodules() -> None:
     assert bsonic.declared_models(module=__name__.rsplit(".", 1)[0])  # the package: its submodules count
     assert bsonic.declared_models(module=__name__[:-2]) == ()  # a prefix of a name is not the module
     assert bsonic.declared_models(module="nothing.here") == ()
+    assert bsonic.declared_models(module=[]) == ()  # no module named: no models, not all of them
+    assert bsonic.declared_models(module=()) == ()
     assert set(bsonic.declared_models(module=__name__)) <= set(bsonic.declared_models())
 
 
