@@ -287,7 +287,7 @@ of unknown entities.
 ```python
 class Member(bsonic.Model, collection="members"):
     email: Attr[str] = field(unique=True)
-    org_id: Attr[bsonic.ObjectId] = field(index=True)
+    org_id: Attr[bsonic.ObjectId]  # number_per_org and newest_first start with it
     number: Attr[int]
     handle: Attr[str | None] = field(default=None, unique=True)  # unique among documents that have one
     expires_at: Attr[datetime | None] = bsonic.ttl(default=None)
