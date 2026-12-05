@@ -271,6 +271,8 @@ class _Unresolved:
     actions: Any
     #: Its filter checks a condition or a guard.
     conditional: bool
+    #: Its call was cancelled: the core may still be finishing it, and a read waits for it to end.
+    cancelled: bool = False
 
 
 @dataclass(slots=True)
@@ -302,8 +304,11 @@ def _actions(write: _Prepared) -> Any:
     return (trimmed, write.array_filters, write.conditions, write.upsert)
 
 
-def _remember(write: _Prepared) -> None:
-    """Keeps a write of an instance whose outcome is unknown on the instance, so that its next write settles it."""
+def _remember(write: _Prepared, *, cancelled: bool = False) -> None:
+    """Keeps a write of an instance whose outcome is unknown on the instance, so that its next write settles it.
+
+    ``cancelled``: its call was cancelled, and the core finishes on its own a write it had sent.
+    """
     instance = write.instance
     if instance is None:
         return
@@ -326,6 +331,7 @@ def _remember(write: _Prepared) -> None:
         dict(write.stamps),
         _actions(write) if write.kind == "update" else None,
         bool(write.conditions or write.guards),
+        cancelled,
     )
     object.__setattr__(instance, "_bsonic_unresolved", unresolved)
 
@@ -358,7 +364,7 @@ def _sending(write: _Prepared, method: str) -> Generator[None]:
         raise _unknown_outcome(write, method, error) from error
     except asyncio.CancelledError:
         if not write.repository._in_transaction():  # a transaction cancelled is aborted: nothing applied
-            _remember(write)
+            _remember(write, cancelled=True)
         raise
 
 
@@ -913,7 +919,9 @@ class Repository[M: _Persistence]:
     async def refresh(self, instance: M, /) -> M:
         """Reads the instance's document again, in place, from the primary (so it sees its own writes).
 
-        It binds the instance to this repository, and forgets a write of it whose outcome was unknown.
+        It binds the instance to this repository, and forgets a write of it whose outcome was unknown
+        (a write whose call was cancelled once it was sent is waited for first, so that the document
+        read shows what it did).
 
         Raises:
             DocumentNotFoundError: The document is gone.
@@ -923,6 +931,9 @@ class Repository[M: _Persistence]:
         filter = self._id_filter(id_value)
         if self._shard:
             filter.update(self._shard_of(instance))
+        unresolved = _get(instance, "_bsonic_unresolved")
+        if unresolved is not MISSING and unresolved is not None and unresolved.cancelled:
+            await _core.cancelled_writes_ended()
         data = await self.collection._find_one_raw(filter, read_preference=self._primary())
         if data is None:
             _forget(instance)  # gone: what a write of it whose outcome was unknown did no longer matters
@@ -1430,7 +1441,13 @@ class Repository[M: _Persistence]:
         return _Settling(unresolved, info, filter)
 
     async def _settling_read(self, settling: _Settling) -> bytes | None:
-        """The read that settles an unresolved write: its document as stored, from the primary."""
+        """The read that settles an unresolved write: its document as stored, from the primary.
+
+        A write whose call was cancelled once it was sent goes on until it ends: the read waits for
+        that first, or it could come before the write and find it not applied.
+        """
+        if settling.unresolved.cancelled:
+            await _core.cancelled_writes_ended()
         return await self.collection._find_one_raw(settling.filter, read_preference=self._primary())
 
     def _settled(

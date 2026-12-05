@@ -77,7 +77,8 @@ within the client's `timeout` (default `None`: no limit), rather than being cut 
 `operation.cancelled` event (a warning) reports what it did: `outcome` is `applied`, `refused`
 (with the `error` and its `code`) or `unknown`. A model instance keeps its state from before the
 call, its `after_*` hooks do not run, and it remembers the write as unresolved, as after
-`WriteOutcomeUnknownError`. A call of several commands (an `insert_many()` of over 100,000
+`WriteOutcomeUnknownError`; its next write (a batch's too) and `refresh()` wait for the write to
+finish before they read its document, so that the read shows what it did. A call of several commands (an `insert_many()` of over 100,000
 documents or about 48 MB, a batch) finishes the commands it sent and never sends the others, and
 its event counts what its writes did: `applied`, `refused`, `unknown` and `unsent` (not sent).
 

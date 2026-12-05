@@ -25,7 +25,9 @@ one found while settling.
   run one after another, as a batch's own do). Writes that need no read (`put()`, and `save()`
   without a condition, of a model without a version) are forgotten, as they are for a write of one
   document. The settling shares its code with the write of one document (`Repository._settling`,
-  `_settling_read`, `_settled`), so both decide alike.
+  `_settling_read`, `_settled`), so both decide alike: the read of a write whose call was cancelled
+  waits until the write, which the core finishes detached, has ended
+  ([ADR 0021](0021-unknown-write-outcomes.md); #101).
 * **What it finds has a place in the result.** A write found applied leaves the instance as it left
   the document. The batch's write of the same kind (`create()`, `delete()`, or `update()` with the
   same actions) is then done: it is not sent, it counts in `BatchWriteResult` by its kind (as a

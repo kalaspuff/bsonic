@@ -339,3 +339,46 @@ def test_loops_closing_while_other_threads_register(new_loop: Callable[[], async
     finally:
         sys.setswitchinterval(interval)
     assert errors == []
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_a_forked_child_never_waits_for_the_parents_cancelled_writes() -> None:
+    """A write the parent finishes detached at fork() never ends in the child: the child forgets it."""
+    import subprocess
+    import textwrap
+
+    source = """
+        import asyncio, os, warnings
+        from bsonic import _core
+        from bsonic.testing import MemoryStore, memory_client
+
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
+        store = MemoryStore()
+        store.inject_fault(commands=["insert"], latency=5.0)
+
+        async def cancel_a_held_insert():
+            client = memory_client(store=store)
+            task = asyncio.ensure_future(client["db"]["items"].insert_one({"_id": 1}))
+            while store.pending_faults:
+                await asyncio.sleep(0.005)
+            task.cancel()
+            await asyncio.wait((task,))
+
+        async def ended():
+            async with asyncio.timeout(2):
+                await _core.cancelled_writes_ended()
+            return "ended"
+
+        asyncio.run(cancel_a_held_insert())  # the insert goes on detached, for 5 s
+        pid = os.fork()
+        if pid == 0:
+            print("child", asyncio.run(ended()), flush=True)
+            os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        print("child exit", os.waitstatus_to_exitcode(status), flush=True)
+    """
+    completed = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(source)], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.split("\n")[:-1] == ["child ended", "child exit 0"], completed.stderr

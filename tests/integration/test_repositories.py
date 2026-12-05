@@ -11,7 +11,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, F, ObjectId, field
-from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over
+from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over, cancel_once_held
 
 
 class Address(bsonic.Document):
@@ -1251,6 +1251,30 @@ async def test_a_cancelled_create_that_was_applied_is_settled_by_creating_again(
     assert await users.find().count() == 1
     ada.name = "Ada Lovelace"
     await ada.save()
+
+
+async def test_a_cancelled_write_is_settled_and_refreshed_once_the_core_finished_it(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    # A write cancelled once it was sent goes on until the server answers: the next write of its
+    # instance, and refresh(), read only then, or they read before it was applied.
+    reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
+    models.on("operation.cancelled", reported.put_nowait)
+    notes = models.model(Note)
+    note = Note(title="draft")
+    async with fail_points.fail(["insert"], blockConnection=True, blockTimeMS=500):
+        await cancel_once_held(notes.create(note), fail_points)
+        async with asyncio.timeout(30):
+            assert await notes.create(note) is note  # found applied: not sent again
+    event = await asyncio.wait_for(reported.get(), 10)
+    assert event.fields["outcome"] == "applied", "the create was sent once, and applied"
+    assert note.is_loaded
+    async with fail_points.fail(["findAndModify"], blockConnection=True, blockTimeMS=500):
+        await cancel_once_held(notes.update(note, Note.stars.increment()), fail_points)
+        async with asyncio.timeout(30):
+            await notes.refresh(note)
+    assert note.stars == 1
+    assert (await asyncio.wait_for(reported.get(), 10)).fields["outcome"] == "applied"
 
 
 @pytest.mark.parametrize("cancel", [cancel_once_answered, cancel_once_handed_over])

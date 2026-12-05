@@ -479,9 +479,11 @@ reads the document and forgets the write (also when the document is gone):
 - an `update()` of an instance that was not read, whose version it did not check;
 - a `create()` whose id has another document (another writer's, or this one changed since).
 
-A write that must apply once needs a version (`bsonic.version()`). A request that arrives after the
-read that settled it (a cancelled write still on its way) makes the call's own write match nothing
-or meet its own id; the call then settles it again and goes on from there. The
+A write that must apply once needs a version (`bsonic.version()`). The read waits first for a
+cancelled write that bsonic is still finishing in the background (as `refresh()` does), so that it
+shows what that write did. A request whose answer was lost may still reach the server after the
+read: the call's own write then matches nothing or meets its own id, and the call settles it again
+and goes on from there. The
 `WriteOutcomeUnknownError` raised again carries the document as stored in `.document` (an instance
 of the model, not bound; `None` on the error of the write itself, which read nothing), to see
 whether the write shows.
