@@ -157,7 +157,7 @@ await User.create(client, email="cy@example.com", name="Cy", age=31, tags=["ops"
 names = await users.find(User.age >= 18).distinct(User.name)  # list[str]
 tags = await users.find().distinct(User.tags)  # a list[str] field gives its elements: list[str]
 ages = await users.find().distinct(User.age)  # list[int | None]: a stored null is a value
-ids = await users.find(User.age >= 18).sort(User.name).ids()  # the ids, typed as the model's id
+ids = await users.find(User.age >= 18).sort(User.name).ids(User.id)  # the ids, typed by the id's path
 none = await users.find(User.age >= 18).limit(0).all()  # []: nothing is sent
 ```
 
@@ -173,8 +173,9 @@ apply; the order does not matter to it. The reply is one document, so the values
 
 `ids()` reads the `_id` of each document the query finds, and nothing else, with its order, skip,
 limit and hint; the ids are decoded with the type of the model's id field, whatever its name. Type
-checkers type them by the field named `id`: on a model whose id is another field, use
-`distinct(Model.<id field>)` for a typed list, or annotate the result.
+checkers know the id only by the name `id`, which may be an ordinary field of a model whose id is
+another one, so `ids()` is a `list[Any]`; `ids(Model.<id field>)` (`bsonic.attr(...)` on a pydantic
+model) is typed by the id's field, and refuses a path that is not the id with `TypeError`.
 
 `limit(0)` is no documents, as the Python slice `[:0]` is: `all()`, `ids()` and `distinct()` return
 `[]`, `first()` returns `None`, `count()` returns 0, `exists()` returns `False`, `one()` raises

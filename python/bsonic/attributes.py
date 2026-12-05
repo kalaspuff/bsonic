@@ -230,7 +230,8 @@ def field(
             queries and change descriptions (``<secret>``). Page cursors and ``bsonic.path()``
             refuse the field, and embedded documents that hold it.
         discriminator: For a union of embedded documents: the field whose ``Literal`` value tells
-            which class a stored document is (``field(discriminator="kind")``).
+            which class a stored document is (``field(discriminator="kind")``). Without it, the
+            one field that every member declares as a ``Literal`` of a value of its own is.
         description: Documentation of the field.
         repr: Show the field in ``repr()``.
 

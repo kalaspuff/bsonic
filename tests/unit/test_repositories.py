@@ -337,6 +337,13 @@ def test_cursors_continue_the_order_they_were_made_for(client: bsonic.Client) ->
         assert query.after(cursor({"f": fingerprint, "v": values}))._after is not None
 
 
+async def test_ids_takes_only_the_path_of_the_id(client: bsonic.Client) -> None:
+    query = client.model(User).find().limit(0)
+    for wrong in (User.name, bsonic.F("_id"), "id", User.address.city):
+        with pytest.raises(TypeError, match=r"ids\(\) takes the path of the id of User \(User\.id\)"):
+            await query.ids(wrong)  # type: ignore[arg-type]
+
+
 async def test_a_limit_of_0_reads_nothing_and_sends_nothing(client: bsonic.Client) -> None:
     # Nothing listens at URI: a request would fail.
     query = client.model(User).find(User.age >= 18).sort(User.name).limit(0)
@@ -345,6 +352,7 @@ async def test_a_limit_of_0_reads_nothing_and_sends_nothing(client: bsonic.Clien
     assert await query.count() == 0
     assert await query.exists() is False
     assert await query.ids() == []
+    assert await query.ids(User.id) == []
     assert await query.distinct(User.name) == []
     assert [user async for user in query] == []
     async with query.cursor() as cursor:
