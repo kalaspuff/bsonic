@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import UTC, datetime
 from typing import Any
 
@@ -542,8 +543,9 @@ async def test_an_index_on_the_id_alone_is_warned_about_before_the_server_refuse
         a: Attr[int]
         by_id = bsonic.Index("id")
 
-    with pytest.warns(bsonic.IndexWarning, match="duplicates the index every collection has on the id"):
-        try:
-            await models.ensure_indexes(Widget)
-        except bsonic.IndexConflictError:
-            pass  # a server refuses a second index on the id (85); the in-memory MongoDB takes it
+    # A server refuses a second index on the id (85); the in-memory MongoDB takes it.
+    with (
+        pytest.warns(bsonic.IndexWarning, match="duplicates the index every collection has on the id"),
+        contextlib.suppress(bsonic.IndexConflictError),
+    ):
+        await models.ensure_indexes(Widget)
