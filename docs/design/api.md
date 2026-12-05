@@ -1313,8 +1313,9 @@ async with client.batch_writer() as batch:  # several kinds of write, several co
   error, a write that matched nothing too: MongoDB goes on after those, so each write that may
   match nothing ends a request of an ordered batch, and the next request goes only if it did not
   fail.
-- The driver splits a batch at MongoDB's limit of 100,000 writes per request ([limits][limits])
-  and at the message size.
+- A batch goes in a request for every 100,000 writes, MongoDB's limit ([limits][limits]), or
+  48 MB of them, the message size; bsonic splits it, so that a cancelled batch knows which
+  requests it sent.
 - On 8.0, a batch sends one `bulkWrite` command across the collections of a database, which
   reports the result of each write ([`bulkWrite` command][bulk-write-command]); a batch writer
   that writes to several databases sends an operation for each, so that middleware sees the
@@ -1351,9 +1352,10 @@ async with client.batch_writer() as batch:  # several kinds of write, several co
   the client's `timeout`. An `operation.cancelled` event reports its outcome (applied, refused or
   unknown), hooks after the write do not run, and the instance keeps its state from before the
   call, with the write remembered as unresolved (below). A write is sent once a connection was
-  checked out for it. An `insert_many()` that the driver splits into several commands, and a
-  batch, are dropped where they are instead, so that their commands not sent yet are never sent;
-  the instances of a cancelled batch do not remember its writes.
+  checked out for it. A write of several commands (an `insert_many()` over MongoDB's limits, a
+  batch) finishes the commands it sent and never sends the others; its event counts what its
+  writes did (applied, refused, unknown, not sent), and the instances of a batch remember the
+  writes that may have been sent.
 - An open transaction is aborted. A commit already sent finishes detached, like a write.
 - A cursor is killed, and its prefetched batch dropped ([section 5.4](#54-pages-batches-and-prefetching)).
 

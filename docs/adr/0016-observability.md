@@ -32,9 +32,9 @@ span, which bsonic pays per operation.
 * **Attempts from connection checkouts.** The driver checks out a connection for each attempt, in
   the operation's task: the core counts `ConnectionCheckoutStarted` events in a task-local counter.
   Command monitoring stays off. The attempts beyond the commands an operation sends without a
-  retry are retries: one command, except for an `insert_many` the driver splits into batches (at
-  most 100,000 documents or about 48 MB each), whose batches the core counts as the driver splits
-  them, erring towards more batches, so that a split is never a retry. Retries emit
+  retry are retries: one command, except for an `insert_many` or a bulk write that bsonic splits
+  into commands (at most 100,000 documents or about 48 MB each), at or under what the driver puts
+  in one, so that a split is never a retry. Retries emit
   `operation.retried` (info) with the outcome and the server's code, and count as `retries` in
   metrics and records.
 * **Spans follow the conventions, per command.** A `CLIENT` span for each command an operation

@@ -162,7 +162,7 @@ impl CallStats {
     }
 
     /// The commands the operation sent again after a retryable error: its attempts beyond those
-    /// it sends without a retry (one, or each batch the driver splits a large insert into).
+    /// it sends without a retry (one, or each command bsonic splits a large insert into).
     pub fn retries(&self) -> u32 {
         self.retries.load(Ordering::Relaxed)
     }

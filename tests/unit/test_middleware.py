@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 import bsonic
-from bsonic import _core
+from bsonic import _core, telemetry
 
 
 class Native:
@@ -266,14 +266,19 @@ async def test_cancelling_an_operation_records_it_as_cancelled(client: bsonic.Cl
 
 
 async def cancelled_once_handed_over(
-    client: bsonic.Client, operation: str, target: Any, outcome: Any = "an id", error: BaseException | None = None
+    client: bsonic.Client,
+    operation: str,
+    target: Any,
+    outcome: Any = "an id",
+    error: BaseException | None = None,
+    writes: int | None = None,
 ) -> asyncio.Future[Any]:
     """Runs an operation and cancels it once the event loop handed its native call's answer over, before it resumed.
 
     Returns the native call's future.
     """
     native: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-    task = asyncio.ensure_future(client._call(operation, target, lambda stats: native))
+    task = asyncio.ensure_future(client._call(operation, target, lambda stats: native, writes=writes))
     await asyncio.sleep(0)  # the task awaits its native call
     if error is None:  # the answer: the task's wake-up is scheduled
         native.set_result(outcome)
@@ -318,6 +323,98 @@ async def test_a_write_cancelled_once_its_answer_was_handed_over_reports_its_out
             assert event.message == (
                 f"insert_one was cancelled after it was sent, and finished on its own ({expected['outcome']})"
             )
+
+
+@pytest.mark.parametrize("observed", [False, True])
+async def test_an_insert_many_cancelled_once_its_answer_was_handed_over_counts_its_documents(
+    client: bsonic.Client, observed: bool
+) -> None:
+    events: list[bsonic.Event] = []
+    client.on("operation.cancelled", events.append)
+    users = client["app"]["users"]
+    refused = _core.BulkWriteError("insert_many: 1 document was refused")
+    refused.write_errors = (_core.DuplicateKeyError("E11000 duplicate key error"),)
+    refused.inserted = (0, 1)  # in order: the documents after the refused one were not sent
+    concern = _core.BulkWriteError("waiting for replication timed out")
+    concern.write_concern_error = _core.WriteConcernError("waiting for replication timed out")
+    concern.inserted = (0, 1, 2, 3, 4)
+    unknown = _core.WriteOutcomeUnknownError("insert_many: the write was sent and the connection failed")
+    unknown.__cause__ = _core.NetworkError("the connection broke")
+    cases: list[tuple[BaseException | None, dict[str, str]]] = [
+        (None, {"outcome": "applied", "applied": "5", "refused": "0", "unknown": "0", "unsent": "0"}),
+        (refused, {"outcome": "refused", "error": "bulk_write", "applied": "2", "refused": "1", "unsent": "2"}),
+        (concern, {"outcome": "applied", "error": "bulk_write", "applied": "5", "refused": "0", "unsent": "0"}),
+        (unknown, {"outcome": "unknown", "error": "network", "applied": "0", "unknown": "5", "unsent": "0"}),
+    ]
+    with bsonic.collect() if observed else contextlib.nullcontext():
+        for error, expected in cases:
+            await cancelled_once_handed_over(client, "insert_many", users, ["an id"] * 5, error, writes=5)
+            (event,) = events
+            events.clear()
+            assert event.fields == {
+                "operation": "insert_many",
+                "database": "app",
+                "collection": "users",
+                "applied": "0",
+                "refused": "0",
+                "unknown": "0",
+                "unsent": "0",
+                **expected,
+            }
+
+
+def test_a_bulk_write_answer_handed_over_to_a_cancelled_task_says_what_each_write_did() -> None:
+    def handed(answer: Any) -> dict[str, str] | None:
+        future: asyncio.Future[Any] = asyncio.Future(loop=asyncio.new_event_loop())
+        future.set_result(answer)
+        event = telemetry.handed_over("bulk_write", "app", None, future)
+        future.get_loop().close()
+        return None if event is None else event[1]
+
+    duplicate = _core.DuplicateKeyError("E11000 duplicate key error")
+    duplicate.code = 11000
+    concern = _core.WriteConcernError("waiting for replication timed out")
+    concern.code = 64
+    network = _core.NetworkError("the connection broke")
+    inserted, updated, deleted, failed, not_sent, unknown = range(6)
+    outcomes = [(inserted, None), (updated, (1, 1, None)), (deleted, 1)]
+    counts = {"applied": "3", "refused": "0", "unknown": "0", "unsent": "0"}
+    assert handed((outcomes, None, None)) == {
+        "operation": "bulk_write",
+        "outcome": "applied",
+        "database": "app",
+        **counts,
+    }
+    assert handed((outcomes, concern, None)) == {
+        "operation": "bulk_write",
+        "outcome": "applied",
+        "database": "app",
+        "error": "write_concern",
+        "code": "64",
+        **counts,
+    }
+    refused = [*outcomes, (failed, duplicate), (not_sent, None)]
+    assert handed((refused, None, None)) == {
+        "operation": "bulk_write",
+        "outcome": "refused",
+        "database": "app",
+        "error": "duplicate_key",
+        "code": "11000",
+        **counts,
+        "refused": "1",
+        "unsent": "1",
+    }
+    lost = [*refused, (unknown, None)]
+    assert handed((lost, None, network)) == {
+        "operation": "bulk_write",
+        "outcome": "unknown",
+        "database": "app",
+        "error": "network",
+        **counts,
+        "refused": "1",
+        "unknown": "1",
+        "unsent": "1",
+    }
 
 
 async def test_a_read_or_a_call_cancelled_before_its_answer_reports_nothing_of_its_own(client: bsonic.Client) -> None:

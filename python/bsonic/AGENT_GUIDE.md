@@ -444,11 +444,12 @@ collection and a request per other write. Each write behaves as the repository's
 same name. Unordered by default (`ordered=True` stops at the first failure). **Not atomic**:
 `BatchWriteError` has `.failed` (each with its own error), `.unsent` and `.result`. A write of a
 batch whose outcome is unknown fails with `WriteOutcomeUnknownError` in `.failed` and is not sent
-again. A batch cancelled while it is sent is dropped where it is, and its instances do not
-remember its writes; batches also do not settle an instance's earlier unknown write before
-sending a new one, and refuse to queue an `update()` after an unknown one that no version check
-guards (`WriteOutcomeUnknownError`): `refresh()` such instances first, and use versioned models
-or transactions for writes that must apply once.
+again. A batch cancelled while it is sent finishes the requests it sent (an `operation.cancelled`
+event counts what its writes did), never sends the others, and its instances remember the writes
+that may have been sent, as after a cancelled write of one document; batches do not settle an
+instance's earlier unknown write before sending a new one, and refuse to queue an `update()`
+after an unknown one that no version check guards (`WriteOutcomeUnknownError`): `refresh()` such
+instances first, and use versioned models or transactions for writes that must apply once.
 
 ## 9. Transactions and sessions
 
@@ -688,6 +689,5 @@ async def test_signup(client: bsonic.Client) -> None:
   `ConfigurationError`, which says what to use instead. TLS uses rustls, which does not
   take `tlsAllowInvalidHostnames` or `tlsDisableOCSPEndpointCheck`.
 - Batches report an unknown outcome and do not settle it, and refuse an `update()` that could
-  then apply twice; a cancelled batch, or a cancelled `insert_many()` the driver split into
-  several commands, is dropped where it is (section 8; issue #38).
+  then apply twice (section 8; issue #38).
 - No client-side field level encryption or queryable encryption, and no GridFS API.

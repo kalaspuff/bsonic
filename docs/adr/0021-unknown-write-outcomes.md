@@ -33,8 +33,13 @@ nobody learnt what it did. The design of the model layer ([api.md](../design/api
   hands its request to the runtime, where it finishes within the client's `timeout` and reports
   its outcome (applied, refused with its error and code, or unknown) as an `operation.cancelled`
   event. A write not sent yet is dropped and never sent. A write of several commands (an
-  `insert_many()` that the driver splits, a batch) is dropped where it is, since finishing it
-  would send commands that were not sent yet.
+  `insert_many()` over the server's limits, a batch) is split into its commands by bsonic, at or
+  under the limits the driver splits at (100,000 writes, 48 MB less the command's room), so that
+  the core knows which it sent: each command counts the connections it checks out
+  (`bulk::Commands`), and as the write is dropped, the commands that checked out none are dropped
+  and never sent, and those that did finish detached. Its event counts what its writes did
+  (`applied`, `refused`, `unknown`, `unsent`), and the instances of a cancelled batch remember the
+  writes of the requests it started, as a cancelled write of one document does.
 * A write that finished before its caller took the outcome reports it the same way: the
   cancellation came after the native call ended on the runtime, before its task resumed. The core
   leaves the outcome's report with the call (`bsonic_core::Undelivered`, from `delivering()`), and
@@ -67,6 +72,7 @@ nobody learnt what it did. The design of the model layer ([api.md](../design/api
 * The caller of a cancelled write does not wait for it; its session stays busy, and the client's
   `timeout` bounds it.
 * Settling costs one read, and only instances with an unresolved write pay it.
-* Left for later: batches are not finished after a cancellation, and do not settle an earlier
-  unresolved write of an instance before they send a new one; `WriteOutcomeUnknownError` has no
-  `.document`.
+* A cancelled batch costs a read for each instance whose request had started, as its next write
+  settles it, even when the request was never sent.
+* Left for later: batches do not settle an earlier unresolved write of an instance before they
+  send a new one; `WriteOutcomeUnknownError` has no `.document`.

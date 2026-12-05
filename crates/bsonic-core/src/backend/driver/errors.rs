@@ -274,13 +274,7 @@ fn indexed_write_error(write: IndexedWriteError) -> Error {
 fn insert_many(failure: InsertManyError) -> Error {
     let write_errors: Vec<Error> =
         failure.write_errors.unwrap_or_default().into_iter().map(indexed_write_error).collect();
-    let write_concern_error = failure.write_concern_error.map(|concern| Box::new(write_concern(concern)));
-    let message = match (write_errors.len(), &write_concern_error) {
-        (0, Some(concern)) => concern.message.clone(),
-        (1, _) => format!("1 document was refused: {}", write_errors[0].message),
-        (count, _) => format!("{count} documents were refused; the first: {}", write_errors[0].message),
-    };
-    Error::new(ErrorKind::BulkWrite { write_errors, write_concern_error, inserted: Vec::new() }, message)
+    Error::inserts_refused(write_errors, failure.write_concern_error.map(write_concern))
 }
 
 #[cfg(test)]

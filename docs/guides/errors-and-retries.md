@@ -71,9 +71,9 @@ within the client's `timeout` (default `None`: no limit), rather than being cut 
 `operation.cancelled` event (a warning) reports what it did: `outcome` is `applied`, `refused`
 (with the `error` and its `code`) or `unknown`. A model instance keeps its state from before the
 call, its `after_*` hooks do not run, and it remembers the write as unresolved, as after
-`WriteOutcomeUnknownError`. An `insert_many()` that the driver splits into several commands (over
-100,000 documents, or about 48 MB) and the writes of a batch are dropped where they are instead, so
-that the commands not sent yet are never sent.
+`WriteOutcomeUnknownError`. A call of several commands (an `insert_many()` of over 100,000
+documents or about 48 MB, a batch) finishes the commands it sent and never sends the others, and
+its event counts what its writes did: `applied`, `refused`, `unknown` and `unsent` (not sent).
 
 A cancellation can also arrive after the write finished, before its task resumed to take the
 outcome (a timeout that expires as the answer comes): the caller gets `CancelledError` all the
@@ -86,9 +86,11 @@ keeps the batch for its next read.)
 A batch ([repositories](repositories.md#batches)) whose request was sent and lost its answer raises
 `BatchWriteError`, which is not `.retryable`, with each write of that request in `.failed` as a
 `WriteOutcomeUnknownError`; its instance remembers it, and the instance's next write of its own
-settles it, as [above](#writes-whose-outcome-is-unknown). A batch that is cancelled is dropped where
-it is, a request it may already have sent included, without an `operation.cancelled` event, and its
-instances do not remember its writes. In 0.1.0, a batch sends its writes without settling an
+settles it, as [above](#writes-whose-outcome-is-unknown). A batch that is cancelled is a cancelled
+write ([above](#cancelled-writes)): the requests it sent finish in the background and an
+`operation.cancelled` event counts what its writes did, the requests not sent yet are never sent,
+and its instances remember the writes that may have been sent, as after a cancelled write of one
+document; a batch writer does not queue them again. In 0.1.0, a batch sends its writes without settling an
 instance's earlier write whose outcome is unknown
 ([issue #38](https://github.com/kalaspuff/bsonic/issues/38)): a versioned write fails with
 `VersionConflictError`, and a repeated `create()` with `DocumentAlreadyExistsError`, even when the
@@ -96,8 +98,8 @@ earlier write was the instance's own, and a batch refuses to queue an `update()`
 check guards (it could apply twice): `refresh()` the instance first.
 `WriteOutcomeUnknownError` has no `.document`: the id is the instance's, or the `target` of the
 batch's `FailedWrite`. Writes that must apply once need a version (`bsonic.version()`), and an
-instance whose write is unknown or was cancelled should be `refresh()`ed before a batch writes it
-again.
+instance whose write is unknown or was cancelled should be written once on its own (which settles
+it) or `refresh()`ed before a batch writes it again.
 
 ## Duplicate keys
 

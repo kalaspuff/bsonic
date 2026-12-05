@@ -88,7 +88,7 @@ event_kinds! {
     OperationRetried => ("operation.retried", Info, "The driver sent an operation again after a retryable error (a network error, a failover, a cleared pool): the event says how many commands it sent, how many of them again, and its outcome."),
     TopologyChanged => ("topology.changed", Info, "The deployment's topology changed its type (a replica set lost or found its primary, servers were discovered)."),
     ClientCloseTimedOut => ("client.close_timed_out", Warning, "close() waited 5 s for the MongoDB driver to stop and it had not (a race in the driver can deadlock its shutdown): the client is closed, and the driver's tasks are left behind with the connections they hold, until they stop or the process exits."),
-    OperationCancelled => ("operation.cancelled", Warning, "A write was cancelled (task.cancel(), asyncio.timeout()) after its request was sent: it finished on its own, within the client's timeout, and the event says its outcome: applied, refused (with the error and its code) or unknown."),
+    OperationCancelled => ("operation.cancelled", Warning, "A write was cancelled (task.cancel(), asyncio.timeout()) after its request was sent: it finished on its own, within the client's timeout, and the event says its outcome: applied, refused (with the error and its code) or unknown. A write of several (a batch, an insert_many) finished the commands it sent and sent no others: the event counts its writes applied, refused, unknown and unsent."),
 }
 
 /// One event. Fields carry addresses, names, codes and durations - never document contents (they may hold

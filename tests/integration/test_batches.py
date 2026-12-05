@@ -9,6 +9,7 @@ these tests check on every version and topology.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
@@ -17,7 +18,7 @@ import pytest
 import bsonic
 from bsonic import Attr, ObjectId, field
 from bsonic._core import encode
-from tests.integration.conftest import FailPoints
+from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over
 
 
 class Member(bsonic.Model, collection="members"):
@@ -489,6 +490,134 @@ async def test_writes_whose_answer_is_lost_have_unknown_outcomes(
             await asyncio.sleep(0.1)
         else:
             pytest.fail("the writes whose answer was lost were not applied")
+
+
+# ---- cancelled batches (design section 6.7) -------------------------------------------------------
+
+
+async def test_a_cancelled_batch_finishes_what_it_sent_and_its_instances_remember_it(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
+    models.on("operation.cancelled", reported.put_nowait)
+    accounts = models.model(Account)
+    paid = await accounts.create(Account(owner="ada", balance=1))
+    await models.server_version()  # known before the batch
+    new = [Account(owner="grace"), Account(owner="alan")]
+    # One bulkWrite command on MongoDB 8.0 and later; before, an insert and an update.
+    async with fail_points.fail(["bulkWrite", "insert", "update"], times=2, blockConnection=True, blockTimeMS=400):
+        batch = models.batch_writer()
+        for account in new:
+            batch.create(account)
+        batch.update(paid, Account.balance.increment(5))
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.1):
+                await batch.flush()
+        event = await asyncio.wait_for(reported.get(), 10)
+    assert (event.fields["operation"], event.fields["outcome"]) == ("bulk_write", "applied")
+    counts = {name: event.fields[name] for name in ("applied", "refused", "unknown", "unsent")}
+    assert counts == {"applied": "3", "refused": "0", "unknown": "0", "unsent": "0"}
+    assert event.fields["database"] == accounts.collection.database.name
+    assert await accounts.find().count() == 3
+    assert (await stored(models, Account, paid.id) or {})["balance"] == 6  # applied once
+    # As after a cancelled write of one document, the instances are as before, and remember the writes.
+    assert not new[0].is_loaded
+    assert await accounts.create(new[0]) is new[0]  # applied: settled, not sent again
+    assert new[0].is_loaded
+    with pytest.raises(bsonic.WriteOutcomeUnknownError, match=r"refresh\(\) the instance"):
+        await accounts.update(paid, Account.balance.increment(5))  # unversioned: it cannot tell
+    await accounts.refresh(paid)
+    assert paid.balance == 6
+    assert await accounts.find().count() == 3
+    assert reported.empty()
+
+
+@pytest.mark.server("needs a pool of one connection: the in-memory MongoDB has no connections")
+async def test_a_cancelled_batch_never_sends_the_commands_it_had_not_sent(
+    mongodb_uri: str, app_name: str, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    await database["accounts"].insert_one({"_id": 0, "owner": "first"})
+    async with bsonic.Client(mongodb_uri, app_name=app_name, default_database=database.name, max_pool_size=1) as client:
+        reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
+        client.on("operation.cancelled", reported.put_nowait)
+        assert await client.model(Account).collection.find_one({"_id": 0}) is not None  # the only connection
+        accounts = [Account(owner="grace"), Account(owner="alan")]
+        carts = [Cart(items=["book"])]
+        # Inserts into two collections: two insert commands on every version, sent concurrently; the first
+        # holds the pool's only connection, and the second waits for it.
+        async with fail_points.fail(["insert"], times=2, blockConnection=True, blockTimeMS=400):
+            batch = client.batch_writer()
+            for instance in [*accounts, *carts]:
+                batch.create(instance)
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.1):
+                    await batch.flush()
+            event = await asyncio.wait_for(reported.get(), 10)
+        stored_accounts = await client.model(Account).collection.count_documents({"_id": {"$ne": 0}})
+        stored_carts = await client.model(Cart).collection.count_documents({})
+        assert 0 in (stored_accounts, stored_carts), "the command that was not sent yet was never sent"
+        applied = stored_accounts + stored_carts
+        assert applied in (len(accounts), len(carts))
+        assert (event.fields["outcome"], event.fields["applied"], event.fields["unsent"]) == (
+            "applied",
+            str(applied),
+            str(len(accounts) + len(carts) - applied),
+        )
+        # Every instance remembers its write; one that was not sent is sent again by its next write.
+        for instance in [*accounts, *carts]:
+            assert await client.model(type(instance)).create(instance) is instance
+        assert await client.model(Account).collection.count_documents({}) == 3
+        assert await client.model(Cart).collection.count_documents({}) == 1
+
+
+async def test_a_cancelled_insert_many_of_several_commands_finishes_the_command_it_sent(
+    client: bsonic.Client, collection: bsonic.Collection, fail_points: FailPoints
+) -> None:
+    reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
+    client.on("operation.cancelled", reported.put_nowait)
+    await collection.insert_one({"_id": -1})
+    # More documents than an insert command takes (100,000): two commands.
+    documents = [{"_id": n} for n in range(100_001)]
+    async with fail_points.fail(["insert"], blockConnection=True, blockTimeMS=800):  # the first command
+        task = asyncio.ensure_future(collection.insert_many(documents))
+        await asyncio.sleep(0.3)  # the first command is sent, and held
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        event = await asyncio.wait_for(reported.get(), 20)
+    assert (event.fields["operation"], event.fields["outcome"]) == ("insert_many", "applied")
+    assert (event.fields["applied"], event.fields["unsent"]) == ("100000", "1")
+    assert await collection.count_documents({"_id": {"$gte": 0}}) == 100_000
+    assert await collection.find_one({"_id": 100_000}) is None  # its command was never sent
+
+
+@pytest.mark.parametrize("cancel", [cancel_once_answered, cancel_once_handed_over])
+async def test_a_batch_cancelled_once_it_finished_is_reported_and_remembered(
+    models: bsonic.Client, cancel: Callable[[Awaitable[object]], Awaitable[None]]
+) -> None:
+    reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
+    models.on("operation.cancelled", reported.put_nowait)
+    accounts = models.model(Account)
+    paid = await accounts.create(Account(owner="ada", balance=1))
+    await models.server_version()  # known before the batch: it sends its writes in its first step
+    new = Account(owner="grace")
+    batch = models.batch_writer()
+    batch.create(new)
+    batch.update(paid, Account.balance.increment(5))
+    await cancel(batch.flush())
+    event = await asyncio.wait_for(reported.get(), 10)
+    assert (event.fields["operation"], event.fields["outcome"]) == ("bulk_write", "applied")
+    assert event.fields["database"] == accounts.collection.database.name
+    counts = {name: event.fields[name] for name in ("applied", "refused", "unknown", "unsent")}
+    assert counts == {"applied": "2", "refused": "0", "unknown": "0", "unsent": "0"}
+    assert not new.is_loaded
+    assert await accounts.create(new) is new  # applied: settled, not sent again
+    with pytest.raises(bsonic.WriteOutcomeUnknownError, match=r"refresh\(\) the instance"):
+        await accounts.update(paid, Account.balance.increment(5))
+    await accounts.refresh(paid)
+    assert paid.balance == 6
+    assert await accounts.find().count() == 2
+    assert reported.empty()
 
 
 # ---- middleware and usage records ------------------------------------------------------------------
