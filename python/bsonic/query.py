@@ -107,7 +107,7 @@ class Query[M: _Persistence]:
         everyone = await adults.all()
         total = await users.find(User.age >= 18).count()
         cities = await users.find(User.active == True).distinct(User.city)  # list[str]
-        ids = await users.find(User.age >= 18).ids()  # the ids, as the model types them
+        ids = await users.find(User.age >= 18).ids(User.id)  # the ids, typed by the id's path (ids(): list[Any])
         cards = await users.find().only(User.name, User.email).all()  # partial instances
         summaries = await users.find().project(UserCard).all()  # list[UserCard]
         page = await users.find().sort(User.created_at.desc()).page_size(20).page()
