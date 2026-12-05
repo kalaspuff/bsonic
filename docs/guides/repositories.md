@@ -107,7 +107,7 @@ awaited. Queries are immutable, so they can be kept and extended; each builder r
 | --- | --- |
 | `filter(*conditions)` | More conditions, all of which must hold |
 | `sort(*keys)` | The order (`User.name`, `User.age.desc()`), replacing any before it |
-| `limit(n)`, `skip(n)` | At most `n` documents; skip the first `n` (the server walks them all: use pages) |
+| `limit(n)`, `skip(n)` | At most `n` documents; skip the first `n` (the server walks them all: use pages). `limit(0)` is no documents, as the slice `[:0]` is |
 | `batch_size(n)` | Documents per batch from the server |
 | `prefetch(n)` | Batches read ahead while iterating (default 1; `0` reads each when it is needed). A session's repository reads no batch ahead: a session runs one operation at a time |
 | `hint(index)`, `comment(text)`, `timeout(seconds)` | MongoDB's `hint` (an index declared on the model, `hint(User.by_email)`, its name or its keys), `comment` and `maxTimeMS` |
@@ -122,6 +122,8 @@ awaited. Queries are immutable, so they can be kept and extended; each builder r
 | `await query.all()` | A list of every instance |
 | `await query.count()` | How many documents match (`countDocuments`: exact; `skip` and `limit` apply) |
 | `await query.exists()` | Whether any document matches |
+| `await query.distinct(User.city)` | The distinct values of a field among the documents that match ([below](#distinct-values-and-ids)) |
+| `await query.ids()` | The ids of the documents the query finds, in its order ([below](#distinct-values-and-ids)) |
 | `await query.page()` | A `Page` ([below](#pages)) |
 | `await users.estimated_count()` | The collection's document count from its metadata: fast, not exact |
 
@@ -140,6 +142,38 @@ async with users.find(User.age >= 18).cursor() as cursor:
 A read that is cancelled (`task.cancel()`, `asyncio.timeout()`) loses nothing: the cursor stays
 open, the batch on its way goes to the next read, and the next operation in the query's session
 waits for it. `first()`, `one()`, `all()` and `page()` close their cursors.
+
+### Distinct values and ids
+
+<!-- check-setup
+await User.create(client, email="cy@example.com", name="Cy", age=31, tags=["ops", "vip"])
+-->
+<!-- check -->
+```python
+names = await users.find(User.age >= 18).distinct(User.name)  # list[str]
+tags = await users.find().distinct(User.tags)  # a list[str] field gives its elements: list[str]
+ages = await users.find().distinct(User.age)  # list[int | None]: a stored null is a value
+ids = await users.find(User.age >= 18).sort(User.name).ids()  # the ids, typed as the model's id
+none = await users.find(User.age >= 18).limit(0).all()  # []: nothing is sent
+```
+
+`distinct()` is MongoDB's `distinct`: an array gives its elements, a document without the field
+gives nothing, and values MongoDB compares as equal count once (`1` and `1.0`), in MongoDB's
+order of comparison. Each value is decoded with the field's type, as reads of instances decode
+it, and one that does not fit raises `DocumentDecodeError`; an `F()` path's values come as
+stored. It reads with the query's session, read preference, read concern, timeout and comment,
+and with its hint on MongoDB 7.1 and later (7.0's `distinct` takes none, so the read goes
+without). It refuses `skip()` and `limit()` (`ValueError`), which MongoDB's `distinct` cannot
+apply; the order does not matter to it. The reply is one document, so the values must fit in
+16 MiB: for more, group them in an [aggregation](aggregation.md).
+
+`ids()` reads the `_id` of each document the query finds, and nothing else, with its order, skip,
+limit and hint; the ids are decoded with the model's id type.
+
+`limit(0)` is no documents, as the Python slice `[:0]` is: `all()`, `ids()` and `distinct()` return
+`[]`, `first()` returns `None`, `count()` returns 0, `exists()` returns `False`, `one()` raises
+`DocumentNotFoundError`, and nothing is sent. MongoDB reads a limit of 0 as no limit, so bsonic
+never sends one.
 
 Groups, lookups and other pipelines are aggregations: `users.aggregate()`
 ([Aggregations of models](aggregation.md)).

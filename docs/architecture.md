@@ -65,7 +65,7 @@ recorded in [docs/adr](adr/README.md).
 │  backend/      the Backend port; bulk.rs its default bulk_write (inserts by  │
 │                collection, a request per other write); driver/ implements it │
 │                on the official driver, memory/ on the query engine (tests)   │
-│  mql/          the query engine: finds, updates, pipelines over BSON         │
+│  mql/          the query engine: finds, updates, pipelines, distinct         │
 │  validate.rs   updates, pipelines and replacements checked before sending    │
 │  error.rs      Error, ErrorKind: a small typed set of failures               │
 │  config.rs     ClientConfig (from Client's settings)                         │
@@ -155,7 +155,8 @@ it refuses with `ErrorKind::Unsupported`, naming it.
 or raw (`RawDocument`), without I/O: filters (`filter`), update operators, replacements and
 upserts (`update`), the sorts, skips and limits of finds (`find`, `order`), projections
 (`projection`), aggregation expressions (`expression`) with their accumulators
-(`accumulator`), and aggregation pipelines (`pipeline`). The in-memory backend is built on it
+(`accumulator`), aggregation pipelines (`pipeline`), and the values of `distinct`
+(`distinct`). The in-memory backend is built on it
 ([ADR 0008](adr/0008-query-engine-differential-tests.md)).
 
 * It answers as the MongoDB release it follows (`mql::Version`, 7.0 or 8.0), errors included:

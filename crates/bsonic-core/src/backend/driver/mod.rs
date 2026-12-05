@@ -23,8 +23,8 @@ use mongodb::options::ServerAddress;
 use mongodb::options::{
     Acknowledgment as DriverAcknowledgment, AggregateOptions, BulkWriteOptions, ClientOptions, Collation,
     CollectionOptions, Compressor, CountOptions, DatabaseOptions, DeleteManyModel, DeleteOneModel, DeleteOptions,
-    FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions, FindOneOptions, FindOptions,
-    Hint as DriverHint, IndexOptions, InsertOneModel, ReadConcern, ReadPreference, ReadPreferenceOptions,
+    DistinctOptions, FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions, FindOneOptions,
+    FindOptions, Hint as DriverHint, IndexOptions, InsertOneModel, ReadConcern, ReadPreference, ReadPreferenceOptions,
     ReplaceOneModel, ReplaceOptions, ReturnDocument, SelectionCriteria, SessionOptions as DriverSessionOptions,
     TransactionOptions as DriverTransactionOptions, UpdateManyModel, UpdateModifications, UpdateOneModel,
     UpdateOptions, WriteConcern, WriteModel as DriverWriteModel,
@@ -37,9 +37,9 @@ use parking_lot::{Mutex, RwLock};
 
 use super::{
     AggregateRequest, Backend, Batch, BatchSource, BulkWriteOutput, ChangeStreamPort, CountRequest, CursorPage,
-    CursorPort, DeleteRequest, FindAndModifyRequest, FindRequest, Hint, IndexSpec, Modification, Namespace,
-    QueryOptions, ReplaceRequest, ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput,
-    UpdateRequest, WatchRequest, WatchTarget, Write, WriteModel, WriteOutcome, bulk,
+    CursorPort, DeleteRequest, DistinctRequest, FindAndModifyRequest, FindRequest, Hint, IndexSpec, Modification,
+    Namespace, QueryOptions, ReplaceRequest, ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update,
+    UpdateOutput, UpdateRequest, WatchRequest, WatchTarget, Write, WriteModel, WriteOutcome, bulk,
 };
 use crate::config::{Acknowledgment, ClientConfig, Concerns, ReadPreferenceConfig, WriteConcernConfig, duration};
 use crate::error::{Error, ErrorKind, Result};
@@ -1270,6 +1270,31 @@ impl Backend for DriverBackend {
         let filter = document(&request.filter)?;
         let session = driver_session(session)?;
         run!(self.collection(namespace).count_documents(filter).with_options(options), session).map_err(classify)
+    }
+
+    async fn distinct(
+        &self,
+        namespace: &Namespace,
+        request: DistinctRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<RawArrayBuf> {
+        let mut options = DistinctOptions::default();
+        options.max_time = request.max_time;
+        options.hint = hint(request.options.hint.as_ref())?;
+        options.collation = collation(request.options.collation.as_ref())?;
+        options.comment = comment(&request.options);
+        let filter = document(&request.filter)?;
+        let session = driver_session(session)?;
+        let values = run!(self.collection(namespace).distinct(&request.key, filter).with_options(options), session)
+            .map_err(classify)?;
+        let mut array = RawArrayBuf::new();
+        for value in values {
+            let value = RawBson::try_from(value).map_err(|error| {
+                Error::new(ErrorKind::InvalidResponse, format!("a distinct value is not BSON: {error}"))
+            })?;
+            array.push(value);
+        }
+        Ok(array)
     }
 
     async fn aggregate(

@@ -949,6 +949,9 @@ everyone = await adults.all()  # list[User]
 total = await User.find(client, User.age >= 18).count()  # countDocuments: exact
 present = await adults.exists()
 cities = await User.find(client).distinct(User.address.city)  # list[str]
+tags = await User.find(client).distinct(User.tags)  # a list[str] field: its elements, list[str]
+ids = await adults.ids()  # the ids alone, typed as the model's id
+none = await adults.limit(0).all()  # []: limit(0) is no documents, and sends nothing
 plan = await adults.explain()  # the server's explain output, as a dict
 approximate = await users.estimated_count()  # from collection metadata
 ```
@@ -958,6 +961,15 @@ The builder methods are `filter()`, `sort()`, `limit()`, `skip()`, `batch_size()
 `prefetch()`, `page_size()`, `after()`, `hint()`, `collation()`, `timeout()`, `comment()`,
 `read_preference()`, `read_concern()`, `on_decode_error()`, `only()`, `exclude()`, `project()`,
 `read_only()` and `raw()`.
+
+`distinct()` is MongoDB's `distinct` ([ADR 0028](../adr/0028-distinct-values-ids-and-empty-queries.md)):
+an array gives its elements, a document without the field gives nothing, and null is a value; the
+values come in MongoDB's order of comparison, each decoded with the field's type. It reads with
+the query's session, settings, timeout and comment, and with its hint on MongoDB 7.1 and later
+(7.0's `distinct` takes none). It refuses `skip()` and `limit()`, which `distinct` cannot apply.
+`ids()` reads the `_id` of each document the query finds, in its order. `limit(0)` is no
+documents, as the slice `[:0]` is: reads return `[]`, `None`, 0 or `False` without a request, since
+MongoDB reads a limit of 0 as no limit.
 
 `find` replaces dynamoxy's `query` and `scan`. A DynamoDB query reads one partition and a scan
 reads everything, while a MongoDB `find` takes any filter and uses whatever index fits.

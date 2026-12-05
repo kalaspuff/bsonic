@@ -19,6 +19,9 @@ pub enum Request {
     /// An `aggregate` command (its stages are documents, but for cases of what else they may be),
     /// with its `let` variables.
     Aggregate { pipeline: Vec<Bson>, collation: Option<Document>, variables: Option<Document> },
+    /// A `distinct` command: the key (a string, but for cases of what else it may be) and the
+    /// query. Its values are compared as the one document `{values: [...]}`.
+    Distinct { key: Bson, query: Option<Bson> },
 }
 
 /// The options of a `find` command.
@@ -113,6 +116,19 @@ pub fn aggregate_values(name: impl Into<String>, documents: &[Document], pipelin
     }
 }
 
+/// A `distinct` case: the values of `key` among the documents `query` matches (none: every one).
+pub fn distinct(name: impl Into<String>, documents: &[Document], key: impl Into<Bson>, query: Option<Bson>) -> Case {
+    Case {
+        name: name.into(),
+        documents: documents.to_vec(),
+        collections: Vec::new(),
+        request: Request::Distinct { key: key.into(), query },
+        refused: false,
+        unordered: false,
+        any_order: false,
+    }
+}
+
 // Not every case uses every option.
 #[allow(dead_code)]
 impl Case {
@@ -155,6 +171,7 @@ impl Case {
             Request::Find(find) => find.collation = Some(collation),
             Request::Update(update) => update.collation = Some(collation),
             Request::Aggregate { collation: slot, .. } => *slot = Some(collation),
+            Request::Distinct { .. } => panic!("{} takes no collation", self.name),
         }
         self
     }
@@ -447,6 +464,14 @@ pub fn describe_request(request: &Request) -> String {
             }
             out
         }
+        Request::Distinct { key, query } => {
+            let mut out = format!("distinct: {{ key: {}", shell(key));
+            if let Some(query) = query {
+                let _ = write!(out, ", query: {}", shell(query));
+            }
+            out.push_str(" }");
+            out
+        }
     }
 }
 
@@ -698,6 +723,19 @@ pub fn run_on_server(database: &Database, case: &Case) -> Answer {
                 Err(error) => error,
             }
         }
+        Request::Distinct { key, query } => {
+            let mut request = doc! {"distinct": "c", "key": key.clone()};
+            if let Some(query) = query {
+                request.insert("query", query.clone());
+            }
+            match command(database, request) {
+                Ok(reply) => {
+                    let values = reply.get_array("values").expect("the values").clone();
+                    Answer::Documents(vec![doc! {"values": values}])
+                }
+                Err(error) => error,
+            }
+        }
     }
 }
 
@@ -713,7 +751,31 @@ pub fn run_on_engine(case: &Case, version: mql::Version, database: &str) -> Answ
             }
             engine_aggregate(case, pipeline, variables.as_ref(), &options, database).unwrap_or_else(Answer::from)
         }
+        Request::Distinct { key, query } => {
+            engine_distinct(&case.documents, key, query.as_ref(), &options).unwrap_or_else(Answer::from)
+        }
     }
+}
+
+fn engine_distinct(
+    documents: &[Document],
+    key: &Bson,
+    query: Option<&Bson>,
+    options: &mql::Options,
+) -> Result<Answer, mql::Error> {
+    let command = match query {
+        Some(query) => doc! {"distinct": "c", "key": key.clone(), "query": query.clone()},
+        None => doc! {"distinct": "c", "key": key.clone()},
+    };
+    let (key, filter) = mql::distinct::Distinct::arguments((&command).into(), options.version)?;
+    let parsed = mql::distinct::Distinct::parse(key, filter, options)?;
+    let mut docs: Vec<mql::value::Doc<'_>> = documents.iter().map(Into::into).collect();
+    if parsed.find().reads_id_index() {
+        in_id_order(&mut docs);
+    }
+    let values = parsed.values(&docs)?;
+    let values: Vec<Bson> = values.iter().map(mql::value::Value::to_bson).collect();
+    Ok(Answer::Documents(vec![doc! {"values": values}]))
 }
 
 fn engine_aggregate(

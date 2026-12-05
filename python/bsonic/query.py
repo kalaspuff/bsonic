@@ -14,14 +14,15 @@ import binascii
 import hashlib
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, override
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Self, cast, overload, override
 
 from bsonic import _core
 from bsonic._utils import count, seconds
-from bsonic.errors import BsonicError, DocumentDecodeError, DocumentNotFoundError
+from bsonic.errors import BsonicError, DocumentDecodeError, DocumentNotFoundError, FieldError
 from bsonic.expressions import (
     _ABSOLUTE,
     _ARRAYS,
+    Attr,
     Condition,
     Path,
     SortKey,
@@ -43,7 +44,8 @@ if TYPE_CHECKING:
     from datetime import timedelta
     from types import TracebackType
 
-    from bsonic._core import RawBatch
+    from bsonic._core import RawBatch, ValueKind
+    from bsonic._schema import TypeSpec
     from bsonic.cursor import RawBatchCursor
     from bsonic.models import _Persistence
     from bsonic.repository import Repository
@@ -87,6 +89,19 @@ class Page[M]:
         return len(self.items)
 
 
+class _Identified[I](Protocol):
+    """An instance whose id is ``I`` (for type checkers: ``ids()``)."""
+
+    @property
+    def id(self) -> I: ...
+
+
+class _Of[M](Protocol):
+    """A query of instances of ``M`` (for type checkers: ``ids()``)."""
+
+    def _bsonic_item_(self) -> M: ...
+
+
 class Query[M: _Persistence]:
     """The documents of a model that a filter finds, in an order; immutable, read on demand.
 
@@ -101,6 +116,8 @@ class Query[M: _Persistence]:
         first = await adults.first()
         everyone = await adults.all()
         total = await users.find(User.age >= 18).count()
+        cities = await users.find(User.active == True).distinct(User.city)  # list[str]
+        ids = await users.find(User.age >= 18).ids()  # the ids, as the model types them
         page = await users.find().sort(User.created_at.desc()).page_size(20).page()
         next_page = await users.find().sort(User.created_at.desc()).page_size(20).after(page.cursor).page()
     """
@@ -121,6 +138,12 @@ class Query[M: _Persistence]:
         "_skip",
         "_sort",
     )
+
+    if TYPE_CHECKING:
+
+        def _bsonic_item_(self) -> M:
+            """The type of the query's instances, for type checkers (see ``ids()``)."""
+            raise NotImplementedError
 
     def __init__(self, repository: Repository[M]) -> None:
         self._repository = repository
@@ -182,8 +205,13 @@ class Query[M: _Persistence]:
         return self._replace(_sort=normalized)
 
     def limit(self, limit: int | None) -> Self:
-        """At most ``limit`` documents (``None``: no limit)."""
-        return self._replace(_limit=None if limit is None else count(limit, "limit", minimum=1))
+        """At most ``limit`` documents (``None``: no limit).
+
+        ``limit(0)`` is no documents, as the slice ``[:0]`` is: :meth:`all` returns ``[]``,
+        :meth:`first` ``None`` and :meth:`count` 0, and nothing is sent (MongoDB reads a limit of
+        0 as no limit, so bsonic never sends one).
+        """
+        return self._replace(_limit=None if limit is None else count(limit, "limit", minimum=0))
 
     def skip(self, skip: int | None) -> Self:
         """Skips the first ``skip`` documents; the server walks them all, so keep it small (see :meth:`page`)."""
@@ -312,10 +340,16 @@ class Query[M: _Persistence]:
         return self._repository._on_decode_error
 
     def _raw_cursor(
-        self, *, limit: int | None = None, batch_size: int | None = None, keyset: bool = False
+        self,
+        *,
+        limit: int | None = None,
+        batch_size: int | None = None,
+        keyset: bool = False,
+        projection: dict[str, Any] | None = None,
     ) -> RawBatchCursor:
         return self._repository.collection.find_raw_batches(
             self._filter(),
+            projection=projection,
             sort=self._sort_document(keyset=keyset),
             skip=self._skip,
             limit=limit if limit is not None else self._limit,
@@ -342,6 +376,10 @@ class Query[M: _Persistence]:
     def __aiter__(self) -> QueryCursor[M]:
         return QueryCursor(self)
 
+    def _empty(self) -> bool:
+        """Whether the query reads no documents (``limit(0)``): its reads send nothing."""
+        return self._limit == 0
+
     async def first(self) -> M | None:
         """The first instance in the query's order, or ``None``: the first that :meth:`all` would return.
 
@@ -349,6 +387,8 @@ class Query[M: _Persistence]:
         :meth:`all` handles it: ``"skip"`` (or a function that returns ``None``) goes on to the
         next document.
         """
+        if self._empty():
+            return None
         repository = self._repository
         data = await repository.collection._find_one_raw(
             self._filter(),
@@ -380,6 +420,8 @@ class Query[M: _Persistence]:
         """
         repository = self._repository
         model = repository.model_class
+        if self._empty():
+            raise DocumentNotFoundError(f"no {model.__name__} matches the query: its limit is 0", model=model)
         with repository.client._model_span(model, "find"):
             documents: list[bytes] = []
             async with self._raw_cursor(limit=2, batch_size=2) as raw:
@@ -409,6 +451,8 @@ class Query[M: _Persistence]:
 
     async def all(self) -> list[M]:
         """Every instance the query finds, in its order."""
+        if self._empty():
+            return []
         repository = self._repository
         with repository.client._model_span(repository.model_class, "find"):
             async with self.cursor() as cursor:
@@ -416,13 +460,131 @@ class Query[M: _Persistence]:
 
     async def count(self) -> int:
         """How many documents match (``countDocuments``: exact; ``skip`` and ``limit`` apply)."""
+        if self._empty():
+            return 0
         repository = self._repository
         return await repository.collection.count_documents(
-            self._filter(), skip=self._skip, limit=self._limit, hint=self._hint, max_time=self._max_time
+            self._filter(),
+            skip=self._skip,
+            limit=self._limit,
+            hint=self._hint,
+            max_time=self._max_time,
+            comment=self._comment,
         )
 
+    # A field of an array (or set) gives its elements, and null when it is optional.
+    @overload
+    async def distinct[E](self, path: Path[list[E]], /) -> list[E]: ...
+    @overload
+    async def distinct[E](self, path: Path[list[E] | None], /) -> list[E | None]: ...
+    @overload
+    async def distinct[E](self, path: Path[tuple[E, ...]], /) -> list[E]: ...
+    @overload
+    async def distinct[E](self, path: Path[tuple[E, ...] | None], /) -> list[E | None]: ...
+    @overload
+    async def distinct[E](self, path: Path[set[E]], /) -> list[E]: ...
+    @overload
+    async def distinct[E](self, path: Path[set[E] | None], /) -> list[E | None]: ...
+    @overload
+    async def distinct[E](self, path: Path[frozenset[E]], /) -> list[E]: ...
+    @overload
+    async def distinct[E](self, path: Path[frozenset[E] | None], /) -> list[E | None]: ...
+    @overload
+    async def distinct[V](self, path: Path[V], /) -> list[V]: ...
+    async def distinct(self, path: Any, /) -> list[Any]:
+        """The distinct values of a field among the documents the query matches (MongoDB's ``distinct``).
+
+        Example::
+
+            cities = await User.find(client, User.active == True).distinct(User.address.city)  # list[str]
+            tags = await Post.find(client).distinct(Post.tags)  # a list[str] field: its elements
+
+        MongoDB's rules apply: a field that holds an array gives its elements (so the values of a
+        ``list[str]`` field are ``str``), a document without the field gives nothing, and a
+        stored null is ``None``. Values that MongoDB compares as equal count once, and they come
+        in MongoDB's order of comparison. Each value is decoded with the field's type, as reads
+        of instances decode it (an ``F()`` path's values as stored).
+
+        The read follows the query's session, read preference, read concern, timeout and comment,
+        and its hint on MongoDB 7.1 and later (7.0's ``distinct`` takes none, so it goes without).
+        The order of the query does not apply; ``limit(0)`` returns ``[]`` without a request.
+
+        Raises:
+            TypeError: The path is not one of the model's, or names elements (``each()``).
+            ValueError: The query has a ``skip()`` or a ``limit()`` other than 0: MongoDB's
+                ``distinct`` reads every document that matches.
+            DocumentDecodeError: A stored value does not fit the field's type.
+        """
+        repository = self._repository
+        model = repository.model_class
+        if not isinstance(path, Path):
+            raise TypeError(f"distinct() takes a path of {model.__name__} (User.city), got {type(path).__name__}")
+        typed = cast("Path[Any]", path)
+        if typed._positional():
+            raise TypeError(f"distinct() takes a path to a field, not {typed!r}, which names elements of an update")
+        key = _Context(model).key(typed)
+        if self._empty():
+            return []
+        if self._skip is not None or self._limit is not None:
+            raise ValueError(
+                "distinct() reads the values of every document the query matches, so skip() and limit() would not "
+                "apply: remove them"
+            )
+        hint = self._hint
+        if hint is not None and await repository.client.server_version() < (7, 1):
+            hint = None  # MongoDB 7.0's distinct takes no hint: the plan is the server's
+        data = await repository.collection._distinct_raw(
+            key, self._filter(), max_time=self._max_time, hint=hint, comment=self._comment
+        )
+        kind = _distinct_kind(typed._type())
+        errors: list[tuple[str, str]] = []
+        values = list(_core.decode_fields(data, lambda _: kind, errors).values())
+        if errors:
+            raise _not_fitting(
+                model, str(typed), f"a distinct value of {typed!r} in {model.__name__} documents", errors
+            )
+        return values
+
+    # Pyright reads a model's `id: Attr[T]` as the protocol's `Attr[T]`, mypy and pyrefly as `T`.
+    @overload
+    async def ids[I](self: _Of[_Identified[Attr[I]]]) -> list[I]: ...
+    @overload
+    async def ids[I](self: _Of[_Identified[I]]) -> list[I]: ...
+    async def ids(self) -> list[Any]:
+        """The ids of the documents the query finds, in its order (a read of ``_id`` alone).
+
+        Example::
+
+            stale = await Session.find(client, Session.expires_at < now).ids()
+
+        Sort, skip, limit, hint, timeout and comment apply, as to :meth:`all`; the ids are decoded
+        with the model's id type.
+
+        Raises:
+            DocumentDecodeError: A stored ``_id`` does not fit the model's id type.
+        """
+        query = self
+        if query._empty():
+            return []
+        repository = query._repository
+        model = repository.model_class
+        kind = _value_kind_of(repository._id_path._type())
+        ids: list[Any] = []
+        errors: list[tuple[str, str]] = []
+        with repository.client._model_span(model, "ids"):
+            async with query._raw_cursor(projection={"_id": 1}) as raw:
+                async for batch in raw:
+                    for data in batch.documents():
+                        found = _core.decode_fields(data, lambda _: kind, errors)
+                        if errors:
+                            raise _not_fitting(model, "id", f"the _id of a {model.__name__} document", errors)
+                        ids.append(found.get("_id"))
+        return ids
+
     async def exists(self) -> bool:
-        """Whether any document matches."""
+        """Whether any document matches (``False`` for ``limit(0)``, without a request)."""
+        if self._empty():
+            return False
         data = await self._repository.collection._find_one_raw(
             self._filter(), projection={"_id": 1}, hint=self._hint, max_time=self._max_time, comment=self._comment
         )
@@ -490,6 +652,9 @@ class QueryCursor[M: _Persistence]:
 
     async def _next_batch(self) -> RawBatch | None:
         if self._closed:
+            return None
+        if self._query._empty():  # limit(0): no documents, and nothing to send
+            self._closed = True
             return None
         raw = self._raw
         if raw is None:
@@ -589,6 +754,39 @@ class _ReadAhead:
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
+
+
+def _value_kind_of(spec: TypeSpec | None) -> ValueKind | None:
+    """The kind that decodes values of ``spec`` (``None``: any value, decoded as stored)."""
+    if spec is None or spec.form == "any":
+        return None
+    kind = spec.value_kind
+    if kind is None:
+        kind = spec.value_kind = _core.ValueKind(spec.kind)
+    return kind
+
+
+def _distinct_kind(spec: TypeSpec | None) -> ValueKind | None:
+    """The kind of the values ``distinct()`` returns for a field of type ``spec``.
+
+    An array gives its elements (or null, for an optional array stored as null).
+    """
+    base = _unwrap(spec)
+    if base is None or base.form not in _ARRAYS or base.element is None:
+        return _value_kind_of(spec)
+    element = base.element
+    assert spec is not None
+    if element.form == "any":
+        return None
+    if spec.nullable and not element.nullable:
+        return _core.ValueKind(("optional", element.kind))
+    return _value_kind_of(element)
+
+
+def _not_fitting(model: type, field: str, what: str, errors: list[tuple[str, str]]) -> DocumentDecodeError:
+    """The error of values that a read decoded with their field's type and that do not fit it."""
+    problems = [FieldError(field, message) for _, message in errors]
+    return DocumentDecodeError(f"{what} does not fit its type: {problems[0].message}", model=model, errors=problems)
 
 
 def _check_policy(policy: object) -> None:

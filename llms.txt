@@ -1,6 +1,6 @@
 # bsonic
 
-> A typed, async MongoDB ORM for Python (3.12+) with a Rust core on the official MongoDB driver: models with `Attr[T]` fields or pydantic, repositories, typed queries and update actions, keyset pages, saves with version checks, unique fields and indexes declared on models, batches, transactions, change streams, typed aggregations, OpenTelemetry, and an in-memory MongoDB for tests.
+> A typed, async MongoDB ORM for Python (3.12+) with a Rust core on the official MongoDB driver: models with `Attr[T]` fields or pydantic, repositories, typed queries (distinct values, ids) and update actions, keyset pages, saves with version checks, unique fields and indexes declared on models, batches, transactions, change streams, typed aggregations, OpenTelemetry, and an in-memory MongoDB for tests.
 
 Read the usage guide first; it ships with the package (`bsonic guide`) and always matches the installed version.
 

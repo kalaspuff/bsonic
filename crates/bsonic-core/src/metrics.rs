@@ -76,6 +76,7 @@ operations! {
     FindOneAndReplace => "find_one_and_replace",
     FindOneAndDelete => "find_one_and_delete",
     CountDocuments => "count_documents",
+    Distinct => "distinct",
     Aggregate => "aggregate",
     CreateIndexes => "create_indexes",
     ListIndexes => "list_indexes",

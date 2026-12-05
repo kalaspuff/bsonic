@@ -75,6 +75,7 @@ COMMANDS: Final[dict[str, str]] = {
     "find_one_and_replace": "findAndModify",
     "find_one_and_delete": "findAndModify",
     "count_documents": "aggregate",
+    "distinct": "distinct",
     "aggregate": "aggregate",
     "create_indexes": "createIndexes",
     "list_indexes": "listIndexes",
@@ -105,7 +106,7 @@ WRITES: Final = frozenset(
 
 #: Operations whose documents are rows returned (``db.client.response.returned_rows``).
 READS: Final = frozenset(
-    {"find", "find_one", "get_more", "aggregate", "list_indexes", "watch_get_more", "count_documents"}
+    {"find", "find_one", "get_more", "aggregate", "list_indexes", "watch_get_more", "count_documents", "distinct"}
 )
 
 #: The bucket boundaries OpenTelemetry's semantic conventions advise for operation durations.

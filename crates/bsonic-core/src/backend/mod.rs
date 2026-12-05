@@ -250,6 +250,19 @@ pub struct CountRequest {
     pub options: QueryOptions,
 }
 
+/// A `distinct`: the distinct values of a field among the matching documents.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DistinctRequest {
+    /// The dotted path of the field (its stored names).
+    pub key: String,
+    /// Which documents to read the field of.
+    pub filter: RawDocumentBuf,
+    /// Time limit on the server.
+    pub max_time: Option<Duration>,
+    /// Hint (MongoDB 7.1 and later), collation and comment.
+    pub options: QueryOptions,
+}
+
 /// An `aggregate` on a collection.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AggregateRequest {
@@ -784,6 +797,19 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
         request: CountRequest,
         session: Option<&mut dyn SessionPort>,
     ) -> Result<u64>;
+
+    /// The distinct values of a field among the matching documents, as the server returns them:
+    /// an array's elements count one by one, and a document without the field adds nothing. The
+    /// default refuses: the backend has no `distinct`.
+    async fn distinct(
+        &self,
+        namespace: &Namespace,
+        request: DistinctRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<RawArrayBuf> {
+        let _ = (namespace, request, session);
+        Err(Error::unsupported_by_backend("distinct reads", self.name()))
+    }
 
     /// Runs an aggregation pipeline on a collection. The cursor reads its batches in `session`,
     /// if one is given.
