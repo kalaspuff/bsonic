@@ -1,16 +1,18 @@
 """Cursors: the documents of a query, fetched in batches as they are read.
 
 :class:`Cursor` reads documents (dicts); :class:`RawBatchCursor` reads the server's batches as they
-came, not decoded (:class:`~bsonic.RawBatch`).
+came, not decoded (:class:`~bsonic.RawBatch`), whose documents are bytes or
+:class:`~bsonic.RawDocument` s (read-only mappings that decode a value as it is read).
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Self, override
 
-from bsonic._core import RawBatch
+from bsonic._core import RawBatch, RawDocument
 from bsonic._utils import FetchLostError, InFlight, count
 
 if TYPE_CHECKING:
@@ -22,7 +24,9 @@ if TYPE_CHECKING:
     from bsonic.collection import Collection
     from bsonic.session import Session
 
-__all__ = ["Cursor", "RawBatch", "RawBatchCursor"]
+__all__ = ["Cursor", "RawBatch", "RawBatchCursor", "RawDocument"]
+
+Mapping.register(RawDocument)  # a read-only mapping, built natively (isinstance(raw, Mapping))
 
 type Document = dict[str, Any]
 type Start[T] = Callable[[], Awaitable[tuple[T, CoreCursor[T] | None]]]

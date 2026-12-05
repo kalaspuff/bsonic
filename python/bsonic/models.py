@@ -82,7 +82,14 @@ __all__ = [
 #: The slots bsonic keeps on instances besides the fields: undeclared keys of a stored document
 #: (models and documents), and for models the document's bytes as read and the repository.
 _DOCUMENT_SLOTS: Final = ("_bsonic_extra",)
-_MODEL_SLOTS: Final = ("_bsonic_extra", "_bsonic_raw", "_bsonic_repo", "_bsonic_unresolved")
+_MODEL_SLOTS: Final = ("_bsonic_extra", "_bsonic_raw", "_bsonic_read", "_bsonic_repo", "_bsonic_unresolved")
+
+#: How a query read an instance, in its ``_bsonic_read`` slot: bits of these, or ``None`` for a
+#: whole document read for saving (and for instances not read). ``_PARTIAL``: ``only()`` or
+#: ``exclude()`` left fields out, whose slots are empty; ``_READ_ONLY``: ``read_only()`` kept no
+#: copy of the document's bytes.
+_PARTIAL: Final = 1
+_READ_ONLY: Final = 2
 _AUTOMATIC: Final = frozenset({"created_at", "updated_at", "version"})
 
 
@@ -709,12 +716,23 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _read_as(instance: object) -> int:
+    """How a query read the instance: bits of ``_PARTIAL`` and ``_READ_ONLY`` (0: whole, or not read)."""
+    value = _get(instance, "_bsonic_read")
+    return 0 if value is None or value is MISSING else value
+
+
 def _run_validators(instance: Any, schema: Schema) -> None:
     for check in schema.validators:
         try:
             check(instance)
         except ValueError as error:
             raise_invalid(type(instance), [FieldError("__model__", str(error))])
+        except FieldNotLoadedError:
+            # A validator of the whole instance that reads a field a partial read left out has
+            # nothing to judge: the stored value, which it would read, is not here to change.
+            if not _read_as(instance) & _PARTIAL:
+                raise
 
 
 #: A problem that validating a document read found: its path (field names, positions and
@@ -762,6 +780,9 @@ def _read_problems(instance: Any, prefix: tuple[str | int, ...], problems: list[
                 check(instance)
             except ValueError as error:
                 problems.append(((*prefix, "__model__"), str(error)))
+            except FieldNotLoadedError:
+                if not _read_as(instance) & _PARTIAL:  # (as in _run_validators)
+                    raise
 
 
 def _unexpected(cls: type, schema: Schema, values: Mapping[str, Any]) -> typing.NoReturn:
@@ -829,6 +850,7 @@ def _compile_init(cls: type, schema: Schema, generic: Callable[..., None]) -> Ca
     ]
     if type.__getattribute__(cls, "__bsonic_options__").is_model:
         lines.append("    _set(_self, '_bsonic_unresolved', None)")  # no write of it whose outcome is unknown
+        lines.append("    _set(_self, '_bsonic_read', None)")  # not read
     lines.append("    _errors = None")
     for name, check, how, payload in steps:
         spec = schema.fields[name]
@@ -961,6 +983,7 @@ class Document(metaclass=ModelMeta, abstract=True):
             set_slot(self, "_bsonic_extra", None)
             if type.__getattribute__(cls, "__bsonic_options__").is_model:
                 set_slot(self, "_bsonic_unresolved", None)  # no write of it whose outcome is unknown
+                set_slot(self, "_bsonic_read", None)  # not read
             for name, check, how, payload in schema.init_steps:
                 value = values.pop(name, MISSING)
                 if value is MISSING:

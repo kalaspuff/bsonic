@@ -11,6 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 
 use crate::codec::{Locations, decode_batch, locate};
+use crate::encoder::PyRawDocument;
 use crate::errors::InvalidResponseError;
 
 /// The documents of one batch of a cursor, as BSON: `len(batch)` documents, `bytes(batch)` the
@@ -88,6 +89,13 @@ impl PyRawBatch {
     fn documents<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let bytes = self.bytes()?;
         PyList::new(py, self.locations.iter().map(|&(start, end)| PyBytes::new(py, &bytes[start..end])))
+    }
+
+    /// Each document as a `RawDocument`: a read-only mapping that decodes a value as it is read.
+    fn raw_documents<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let bytes = self.bytes()?;
+        let documents = self.locations.iter().map(|&(start, end)| PyRawDocument::of(bytes[start..end].to_vec()));
+        PyList::new(py, documents.map(|document| Bound::new(py, document)).collect::<PyResult<Vec<_>>>()?)
     }
 
     /// The documents decoded into dicts, as a query returns them (at once: a cursor of dicts

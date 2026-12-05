@@ -9,13 +9,13 @@
 //! [`diff`] compares a document as encoded now with the document as it was read, and gives the
 //! `$set` and `$unset` that turn one into the other: only what changed is sent.
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet,
-    PyString, PyTuple,
+    PyBool, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDict, PyFloat, PyFrozenSet, PyInt, PyIterator, PyList,
+    PyModule, PySet, PyString, PyTuple,
 };
 
 use crate::codec::{At, Encoded, Encoder, MAX_DEPTH, Segment, millis_of, python, refuse, type_name};
@@ -552,8 +552,9 @@ fn write_index(buffer: &mut Vec<u8>, index: usize) {
 // ---- RawDocument ----------------------------------------------------------------------------
 
 /// One BSON document, as bytes: encoded once (by a model's plan), and written as it is wherever
-/// a document or a value goes (a filter, an update, an insert).
-#[pyclass(name = "RawDocument", module = "bsonic._core", frozen)]
+/// a document or a value goes (a filter, an update, an insert). It is a read-only mapping too,
+/// which decodes one value at a time as it is read (`Query.raw()` returns them).
+#[pyclass(name = "RawDocument", module = "bsonic", frozen)]
 pub struct PyRawDocument {
     bytes: Vec<u8>,
 }
@@ -567,6 +568,30 @@ impl PyRawDocument {
     /// The document's bytes.
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// The document, checked as it is read (a raw document of a read is not checked when built).
+    fn document(&self) -> PyResult<&bsonic_core::bson::RawDocument> {
+        bsonic_core::bson::RawDocument::from_bytes(&self.bytes).map_err(invalid_response)
+    }
+
+    /// The decoded value of `key`, or `None` when the document has no such key (or `key` is no str).
+    fn lookup<'py>(&self, py: Python<'py>, key: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let Ok(name) = key.cast::<PyString>() else { return Ok(None) };
+        match self.document()?.get(name.to_str()?).map_err(invalid_response)? {
+            Some(value) => crate::codec::decode_value(py, value).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The keys, in their stored order.
+    fn key_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for element in self.document()? {
+            let (key, _) = element.map_err(invalid_response)?;
+            list.append(key.as_str())?;
+        }
+        Ok(list)
     }
 
     /// The document's bytes, with a new ObjectId as `_id` first when `add_id` and it has none.
@@ -611,9 +636,64 @@ impl PyRawDocument {
 
     /// The document as a dict.
     fn decode<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let document = bsonic_core::bson::RawDocument::from_bytes(&self.bytes)
-            .map_err(|error| InvalidResponseError::new_err(format!("invalid BSON: {error}")))?;
-        crate::codec::decode_document(py, document)
+        crate::codec::decode_document(py, self.document()?)
+    }
+
+    /// The value of `key`, decoded (`KeyError` when the document has no such key).
+    fn __getitem__<'py>(&self, py: Python<'py>, key: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        match self.lookup(py, key)? {
+            Some(value) => Ok(value),
+            None => Err(PyKeyError::new_err(key.clone().unbind())),
+        }
+    }
+
+    /// The value of `key`, decoded, or `default`.
+    #[pyo3(signature = (key, default = None, /))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Ok(match self.lookup(py, key)? {
+            Some(value) => value,
+            None => default.unwrap_or_else(|| py.None().into_bound(py)),
+        })
+    }
+
+    fn __contains__(&self, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Ok(key) = key.cast::<PyString>() else { return Ok(false) };
+        Ok(self.document()?.get(key.to_str()?).map_err(invalid_response)?.is_some())
+    }
+
+    /// The number of keys.
+    fn __len__(&self) -> PyResult<usize> {
+        let mut count = 0;
+        for element in self.document()? {
+            element.map_err(invalid_response)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// The keys, in their stored order.
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        self.key_list(py)?.try_iter()
+    }
+
+    /// The keys, as a view of the mapping.
+    fn keys<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        view(slf, intern!(slf.py(), "KeysView"))
+    }
+
+    /// The decoded values, as a view of the mapping.
+    fn values<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        view(slf, intern!(slf.py(), "ValuesView"))
+    }
+
+    /// The keys and decoded values, as a view of the mapping.
+    fn items<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        view(slf, intern!(slf.py(), "ItemsView"))
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -630,6 +710,19 @@ impl PyRawDocument {
     fn __repr__(&self) -> String {
         format!("<bsonic.RawDocument of {} bytes>", self.bytes.len())
     }
+}
+
+/// The error of a raw document whose bytes are not valid BSON (one a server sent).
+fn invalid_response(error: bsonic_core::bson::error::Error) -> PyErr {
+    InvalidResponseError::new_err(format!("invalid BSON: {error}"))
+}
+
+/// A view of `collections.abc` (`KeysView`, ...) over a raw document.
+fn view<'py>(document: &Bound<'py, PyRawDocument>, name: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyAny>> {
+    static ABC: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+    let py = document.py();
+    let module = ABC.get_or_try_init(py, || py.import("collections.abc").map(Bound::unbind))?;
+    module.bind(py).getattr(name)?.call1((document,))
 }
 
 // ---- values of filters and updates ----------------------------------------------------------

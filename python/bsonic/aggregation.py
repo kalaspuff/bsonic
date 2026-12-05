@@ -1345,20 +1345,27 @@ def _entity_key(cls: type) -> str | None:
     return options.type_attribute or "_type"
 
 
-def _decode_batch(repository: Repository[Any], cls: type, batch: RawBatch, policy: DecodeErrorPolicy) -> list[Any]:
-    """The documents of a batch as unbound instances of ``cls``, those that do not fit handled by ``policy``."""
+def _decode_batch(
+    repository: Repository[Any], cls: type, batch: RawBatch, policy: DecodeErrorPolicy, *, result: bool = True
+) -> list[Any]:
+    """The documents of a batch as unbound instances of ``cls``, those that do not fit handled by ``policy``.
+
+    ``result``: the documents are results of an aggregation, which errors say (``False``: stored
+    documents, as ``Query.project()`` reads them).
+    """
     schema = schema_of(cls)
     plan = plan_of(cls)
+    words = _of_result if result else _as_is
     if policy == "raise" and not schema.upgrades:
         try:
             instances: list[Any] = _core.decode_models(plan, batch, keep_raw=False)
         except DocumentDecodeError as error:
-            raise _of_result(error) from None
+            raise words(error) from None
     else:
         failures: list[tuple[int, BaseException]] = []
         instances = _core.decode_models(plan, batch, keep_raw=False, errors=failures)
         if failures:
-            found = {position: _of_result(failure) for position, failure in failures}
+            found = {position: words(failure) for position, failure in failures}
             instances = _recover(repository, cls, schema, batch, instances, found, policy)
     hooks = schema.hooks.get("after_load")
     if hooks:
@@ -1367,6 +1374,10 @@ def _decode_batch(repository: Repository[Any], cls: type, batch: RawBatch, polic
         for instance in instances:
             _after_load(instance)
     return instances
+
+
+def _as_is(error: BaseException) -> BaseException:
+    return error
 
 
 def _of_result(error: BaseException) -> BaseException:
