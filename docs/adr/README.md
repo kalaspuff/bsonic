@@ -28,9 +28,10 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0016](0016-observability.md) | Every operation runs through one path that observes it only when something asks: spans per command in OpenTelemetry's conventions, three measurements, retries from connection checkouts, never values | Accepted |
 | [0017](0017-batch-writes.md) | Batches give each write its own outcome on every MongoDB version: one `bulkWrite` on 8.0, a request per conditional write before | Accepted |
 | [0018](0018-no-unsafe-code.md) | No `unsafe` code in either crate: instances are built with safe PyO3 calls, since a bug must raise rather than crash | Accepted |
-| [0019](0019-in-memory-mongodb.md) | An in-memory MongoDB behind the backend port, answering what bsonic sends and refusing the rest by name | Accepted |
+| [0019](0019-in-memory-mongodb.md) | An in-memory MongoDB behind the backend port, answering what bsonic sends and refusing the rest by name | Accepted, amended by 0025 |
 | [0020](0020-pydantic-models.md) | Pydantic models built in Rust as `model_construct()` builds them when that gives what validation would, and validated by pydantic per document otherwise | Accepted |
 | [0021](0021-unknown-write-outcomes.md) | A write sent without an answer is never sent again: it raises `WriteOutcomeUnknownError`, a cancelled one finishes detached, and a model instance settles it with a read | Accepted |
 | [0022](0022-model-change-streams.md) | Model change streams decode raw events by route and entity, join split events, and move their token only past whole changes | Accepted |
 | [0023](0023-model-transactions.md) | Model transactions send prepared writes again rather than run code again, checks write a version, and sessions go where clients go | Accepted |
-| [0024](0024-model-aggregations.md) | Model aggregations are immutable builders whose paths follow the documents of each stage, with results decoded by result models' plans | Accepted |
+| [0024](0024-model-aggregations.md) | Model aggregations are immutable builders whose paths follow the documents of each stage, with results decoded by result models' plans | Accepted, amended by 0025 |
+| [0025](0025-in-memory-collations.md) | The in-memory MongoDB keeps refusing collations other than the simple one, since a server's come from ICU 57.1 | Accepted |

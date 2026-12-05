@@ -405,9 +405,9 @@ batch whose outcome is unknown fails with `WriteOutcomeUnknownError` in `.failed
 again. A batch cancelled while it is sent finishes the requests it sent (an `operation.cancelled`
 event counts what its writes did), never sends the others, and its instances remember the writes
 that may have been sent, as after a cancelled write of one document; batches do not settle an
-instance's earlier unknown write before sending a new one, and refuse to queue an `update()` after an unknown one that no version check
-guards (`WriteOutcomeUnknownError`): `refresh()` such instances first, and use versioned models
-or transactions for writes that must apply once.
+instance's earlier unknown write before sending a new one, and refuse to queue an `update()`
+after an unknown one that no version check guards (`WriteOutcomeUnknownError`): `refresh()` such
+instances first, and use versioned models or transactions for writes that must apply once.
 
 ## 9. Transactions and sessions
 
@@ -625,7 +625,7 @@ async def test_signup(client: bsonic.Client) -> None:
 - `testing.MemoryStore` shared between clients (`memory_client(store=store)`), `store.reset()`;
   `testing.purge_expired(client)` for TTL indexes; `testing.capture_events(client, "operation.*")`.
 - It refuses, with `UnsupportedFeatureError`: change streams, collations other than the simple
-  one, pipeline-style updates, `let` variables, `$lookup` with a pipeline, `$where`, `$text`,
+  one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text`,
   geospatial and bitwise operators, text, geospatial and wildcard indexes, positional (`$`)
   updates and projections, and stages, accumulators and expression operators it does not
   implement yet. Time does not pass, and TTL deletes only at `purge_expired()`.
@@ -644,7 +644,4 @@ async def test_signup(client: bsonic.Client) -> None:
   take `tlsAllowInvalidHostnames` or `tlsDisableOCSPEndpointCheck`.
 - Batches report an unknown outcome and do not settle it, and refuse an `update()` that could
   then apply twice (section 8; issue #38).
-- The in-memory MongoDB accepts a few things a server refuses: `system.*` collection names and
-  names that start with `.`, the read concerns `linearizable` and `snapshot` on a standalone
-  topology, and results nested deeper than a server can return (issue #66).
 - No client-side field level encryption or queryable encryption, and no GridFS API.

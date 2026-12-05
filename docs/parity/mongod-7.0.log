@@ -2494,7 +2494,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 1, a: 1 }, { _id: 4, a: Decimal128('1.00') }, { _id: 5, a: 2.5 }, { _id: 6, a: "1" }, { _id: 7, a: null }, { _id: 13, a: true }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 19, a: Timestamp(1, 1) }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 24, a: -0.0 }, { _id: 25, a: Infinity }, { _id: 30, a: Code("x") }, { _id: 31, a: Long(9007199254740993) }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 5, a: 2.5 }, { _id: 7, a: null }, { _id: 8 }, { _id: 11, a: { b: 1 } }, { _id: 12, a: [] }, { _id: 13, a: true }, { _id: 19, a: Timestamp(1, 1) }, { _id: 20, a: ObjectId('000000000000000000000001') }, { _id: 22, a: BinData(0, '0102') }, { _id: 23, a: "abc" }, { _id: 25, a: Infinity }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 31, a: Long(9007199254740993) }, { _id: 37, a: BinData(4, '00000000000000000000000000000000') }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
 the engine refuses this on purpose
 
 ## find
@@ -7551,6 +7551,81 @@ documents: as above
 aggregate: [ { $match: { $expr: { $divide: [ 1, 0 ] } } }, { $nope: 1 } ]
 answer: error 40324: Unrecognized pipeline stage name: '$nope'
 
+### pipeline/results/nest-200-levels
+documents: [ { _id: 1 }, { _id: 2 } ]
+aggregate: [ { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROO ... (6978 characters in all)
+answer: [ { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { _id: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }, { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a:  ... (2820 characters in all)
+
+### pipeline/results/may-not-nest-201-levels
+documents: as above
+aggregate: [ { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROO ... (7013 characters in all)
+answer: error 15: PlanExecutor error during aggregation :: caused by :: cannot convert document to BSON because it exceeds the limit of 200 levels of nesting
+
+### pipeline/results/arrays-count-as-levels
+documents: as above
+aggregate: [ { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } } ... (3874 characters in all)
+answer: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { _id: 1 } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] }, { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { a: [ { _id: 2 } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] } ] ... (2212 characters in all)
+
+### pipeline/results/arrays-count-as-levels-past-200
+documents: as above
+aggregate: [ { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } }, { $replaceWith: { a: [ "$$ROOT" ] } } ... (3913 characters in all)
+answer: error 15: PlanExecutor error during aggregation :: caused by :: cannot convert document to BSON because it exceeds the limit of 200 levels of nesting
+
+### pipeline/results/stored-documents-count-in-what-stages-build
+documents: [ { _id: 1, a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { x: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }, { _id: 2 } ]
+aggregate: [ { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } } ]
+answer: [ { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { _id: 1, a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { x: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }, { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { _id: 2 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } ]
+
+### pipeline/results/stored-documents-count-in-what-stages-build-past-200
+documents: as above
+aggregate: [ { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } } ]
+answer: [ { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { _id: 1, a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { x: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }, { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { a: { _id: 2 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } ]
+
+### pipeline/results/a-stored-part-is-returned-as-it-is
+documents: as above
+aggregate: [ { $replaceWith: "$a" } ]
+answer: error 40228: PlanExecutor error during aggregation :: caused by :: 'replacement document'  must evaluate to an object, but resulting value was: MISSING. Type of resulting value: 'missing'. Input document: {}
+
+### pipeline/results/groups-are-checked-as-they-are-returned
+documents: [ { _id: 1 }, { _id: 2 } ]
+aggregate: [ { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROOT" } }, { $replaceWith: { a: "$$ROO ... (6996 characters in all)
+answer: error 15: PlanExecutor error during aggregation :: caused by :: cannot convert document to BSON because it exceeds the limit of 200 levels of nesting
+
+### pipeline/results/only-the-documents-too-deep-fail
+documents: [ { _id: 1 } ]
+aggregate: [ { $set: { deep: { $eq: [ "$_id", 2 ] } } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, ... (16257 characters in all)
+answer: [ { _id: 1, deep: false } ]
+
+### pipeline/results/the-first-document-too-deep-fails
+documents: [ { _id: 1 }, { _id: 2 } ]
+aggregate: [ { $set: { deep: { $eq: [ "$_id", 2 ] } } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, { $replaceWith: { $cond: [ "$deep", { deep: true, a: "$$ROOT" }, "$$ROOT" ] } }, ... (16257 characters in all)
+answer: error 15: PlanExecutor error during aggregation :: caused by :: cannot convert document to BSON because it exceeds the limit of 200 levels of nesting
+
+### pipeline/read-ahead/query-errors-come-before-later-stages-errors
+documents: [ { _id: 0, z: 1, w: 1 }, { _id: 1, z: 1, w: 1 }, { _id: 2, z: 1, w: "x" }, { _id: 3, z: 1, w: 1 }, { _id: 4, z: 1, w: 1 }, { _id: 5, z: 0, w: 1 }, { _id: 6, z: 1, w: 1 }, { _id: 7, z: 1, w: 1 }, { _id: 8, z: 1, w: 1 }, { _id: 9, z: 1, w: 1 } ]
+aggregate: [ { $match: { $expr: { $gt: [ { $divide: [ 1, "$z" ] }, 0 ] } } }, { $set: { v: { $add: [ 1, "$w" ] } } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### pipeline/read-ahead/later-stages-errors-of-documents-read-before
+documents: [ { _id: 0, z: 1, w: 1 }, { _id: 1, z: 1, w: 1 }, { _id: 2, z: 1, w: "x" }, { _id: 3, z: 1, w: 1 }, { _id: 4, z: 1, w: 1 }, { _id: 5, z: 1, w: 1 }, { _id: 6, z: 1, w: 1 }, { _id: 7, z: 1, w: 1 }, { _id: 8, z: 1, w: 1 }, { _id: 9, z: 1, w: 1 }, { _id: 10, z: 1, w: 1 }, { _id: 11, z: 1, w: 1 }, { _id: 12, z: 1, w: 1 }, { _id: 13, z: 1, w: 1 }, { _id: 14, z: 1, w: 1 }, { _id: 15, z: 1, w: 1 }, { _id: 16, z: 1, w: 1 }, { _id: 17, z: 1, w: 1 }, { _id: 18, z: 1, w: 1 }, { _id: 19, z: 1, w: 1 }, { _id: 20, z: 1, w: 1 }, { _id: 21, z: 1, w: 1 }, { _id: 22, z: 1, w: 1 }, { _id: 23, z: 1, w: 1 }, { _id: 24, z: 1, w: 1 }, { _id: 25, z: 1, w: 1 }, { _id: 26, z: 1, w: 1 }, { _id: 27, z: 1, w: 1 }, { _id: 28, z: 1, w: 1 }, { _id: 29, z: 1, w: 1 }, { _id: 30, z: 1, w: 1 }, { _id: 31, z: 1, w: 1 }, { _id: 32, z: 1, w: 1 }, { _id: 33, z: 1, w: 1 }, { _id: 34, z: 1, w: 1 }, { _id: 35, z: 0, w: 1 }, { _id: 36, z: 1, w: 1 }, { _id: 37, z: 1, w: 1 }, { _id: 38, z: 1, w: 1 }, { _id: 39, z: 1, w: 1 } ]
+aggregate: [ { $match: { $expr: { $gt: [ { $divide: [ 1, "$z" ] }, 0 ] } } }, { $set: { v: { $add: [ 1, "$w" ] } } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### pipeline/read-ahead/the-second-batch-is-read-after-the-first
+documents: [ { _id: 0, z: 1, w: 1 }, { _id: 1, z: 1, w: 1 }, { _id: 2, z: 1, w: 1 }, { _id: 3, z: 1, w: 1 }, { _id: 4, z: 1, w: 1 }, { _id: 5, z: 1, w: 1 }, { _id: 6, z: 1, w: 1 }, { _id: 7, z: 1, w: 1 }, { _id: 8, z: 1, w: 1 }, { _id: 9, z: 1, w: 1 }, { _id: 10, z: 1, w: 1 }, { _id: 11, z: 1, w: 1 }, { _id: 12, z: 1, w: 1 }, { _id: 13, z: 1, w: 1 }, { _id: 14, z: 1, w: 1 }, { _id: 15, z: 1, w: 1 }, { _id: 16, z: 1, w: 1 }, { _id: 17, z: 1, w: 1 }, { _id: 18, z: 1, w: 1 }, { _id: 19, z: 1, w: 1 }, { _id: 20, z: 1, w: 1 }, { _id: 21, z: 1, w: 1 }, { _id: 22, z: 1, w: 1 }, { _id: 23, z: 1, w: 1 }, { _id: 24, z: 1, w: 1 }, { _id: 25, z: 1, w: 1 }, { _id: 26, z: 1, w: 1 }, { _id: 27, z: 1, w: 1 }, { _id: 28, z: 1, w: 1 }, { _id: 29, z: 1, w: 1 }, { _id: 30, z: 1, w: 1 }, { _id: 31, z: 1, w: 1 }, { _id: 32, z: 1, w: 1 }, { _id: 33, z: 1, w: 1 }, { _id: 34, z: 1, w: 1 }, { _id: 35, z: 1, w: 1 }, { _id: 36, z: 1, w: 1 }, { _id: 37, z: 1, w: 1 }, { _id: 38, z: 1, w: 1 }, { _id: 39, z: 1, w: 1 }, { _id: 40, z: 1, w: "x" }, { _id: 41, z: 1, w: 1 }, { _id: 42, z: 1, w: 1 }, { _id: 43, z: 1, w: 1 }, { _id: 44, z: 1, w: 1 }, { _id: 45, z: 1, w: 1 }, { _id: 46, z: 1, w: 1 }, { _id: 47, z: 1, w: 1 }, { _id: 48, z: 1, w: 1 }, { _id: 49, z: 1, w: 1 }, { _id: 50, z: 1, w: 1 }, { _id: 51, z: 1, w: 1 }, { _id: 52, z: 1, w: 1 }, { _id: 53, z: 1, w: 1 }, { _id: 54, z: 1, w: 1 }, { _id: 55, z: 1, w: 1 }, { _id: 56, z: 1, w: 1 }, { _id: 57, z: 1, w: 1 }, { _id: 58, z: 1, w: 1 }, { _id: 59, z: 1, w: 1 }, { _id: 60, z: 1, w: 1 }, { _id: 61, z: 1, w: 1 }, { _id: 62, z: 1, w: 1 }, { _id: 63, z: 1, w: 1 }, { _id: 64, z: 1, w: 1 }, { _id: 65, z: 1, w: 1 }, { _id: 66, z: 1, w: 1 }, { _id: 67, z: 1, w: 1 }, { _id: 68, z: 1, w: 1 }, { _id: 69, z: 1, w: 1 }, { _id: 70, z: 1, w: 1 }, { _id: 71, z: 1, w: 1 }, { _id: 72, z: 1, w: 1 }, { _id: 73, z: 1, w: 1 }, { _id: 74, z: 1, w: 1 }, { _id: 75, z: 1, w: 1 }, { _id: 76, z: 1, w: 1 }, { _id: 77, z: 1, w: 1 }, { _id: 78, z: 1, w: 1 }, { _id: 79, z: 1, w:  ... (2505 characters in all)
+aggregate: [ { $match: { $expr: { $gt: [ { $divide: [ 1, "$z" ] }, 0 ] } } }, { $set: { v: { $add: [ 1, "$w" ] } } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### pipeline/read-ahead/the-third-batch-is-read-after-the-second
+documents: [ { _id: 0, z: 1, w: 1 }, { _id: 1, z: 1, w: 1 }, { _id: 2, z: 1, w: 1 }, { _id: 3, z: 1, w: 1 }, { _id: 4, z: 1, w: 1 }, { _id: 5, z: 1, w: 1 }, { _id: 6, z: 1, w: 1 }, { _id: 7, z: 1, w: 1 }, { _id: 8, z: 1, w: 1 }, { _id: 9, z: 1, w: 1 }, { _id: 10, z: 1, w: 1 }, { _id: 11, z: 1, w: 1 }, { _id: 12, z: 1, w: 1 }, { _id: 13, z: 1, w: 1 }, { _id: 14, z: 1, w: 1 }, { _id: 15, z: 1, w: 1 }, { _id: 16, z: 1, w: 1 }, { _id: 17, z: 1, w: 1 }, { _id: 18, z: 1, w: 1 }, { _id: 19, z: 1, w: 1 }, { _id: 20, z: 1, w: 1 }, { _id: 21, z: 1, w: 1 }, { _id: 22, z: 1, w: 1 }, { _id: 23, z: 1, w: 1 }, { _id: 24, z: 1, w: 1 }, { _id: 25, z: 1, w: 1 }, { _id: 26, z: 1, w: 1 }, { _id: 27, z: 1, w: 1 }, { _id: 28, z: 1, w: 1 }, { _id: 29, z: 1, w: 1 }, { _id: 30, z: 1, w: 1 }, { _id: 31, z: 1, w: 1 }, { _id: 32, z: 1, w: 1 }, { _id: 33, z: 1, w: 1 }, { _id: 34, z: 1, w: 1 }, { _id: 35, z: 1, w: 1 }, { _id: 36, z: 1, w: 1 }, { _id: 37, z: 1, w: 1 }, { _id: 38, z: 1, w: 1 }, { _id: 39, z: 1, w: 1 }, { _id: 40, z: 1, w: 1 }, { _id: 41, z: 1, w: 1 }, { _id: 42, z: 1, w: 1 }, { _id: 43, z: 1, w: 1 }, { _id: 44, z: 1, w: 1 }, { _id: 45, z: 1, w: 1 }, { _id: 46, z: 1, w: 1 }, { _id: 47, z: 1, w: 1 }, { _id: 48, z: 1, w: 1 }, { _id: 49, z: 1, w: 1 }, { _id: 50, z: 1, w: 1 }, { _id: 51, z: 1, w: 1 }, { _id: 52, z: 1, w: 1 }, { _id: 53, z: 1, w: 1 }, { _id: 54, z: 1, w: 1 }, { _id: 55, z: 1, w: 1 }, { _id: 56, z: 1, w: 1 }, { _id: 57, z: 1, w: 1 }, { _id: 58, z: 1, w: 1 }, { _id: 59, z: 1, w: 1 }, { _id: 60, z: 1, w: 1 }, { _id: 61, z: 1, w: 1 }, { _id: 62, z: 1, w: 1 }, { _id: 63, z: 1, w: 1 }, { _id: 64, z: 1, w: 1 }, { _id: 65, z: 1, w: 1 }, { _id: 66, z: 1, w: 1 }, { _id: 67, z: 1, w: 1 }, { _id: 68, z: 1, w: 1 }, { _id: 69, z: 1, w: 1 }, { _id: 70, z: 1, w: 1 }, { _id: 71, z: 1, w: 1 }, { _id: 72, z: 1, w: 1 }, { _id: 73, z: 1, w: 1 }, { _id: 74, z: 1, w: 1 }, { _id: 75, z: 1, w: 1 }, { _id: 76, z: 1, w: 1 }, { _id: 77, z: 1, w: 1 }, { _id: 78, z: 1, w: 1 }, { _id: 79, z: 1, w: 1  ... (3805 characters in all)
+aggregate: [ { $match: { $expr: { $gt: [ { $divide: [ 1, "$z" ] }, 0 ] } } }, { $set: { v: { $add: [ 1, "$w" ] } } } ]
+answer: error 2: PlanExecutor error during aggregation :: caused by :: can't $divide by zero
+
+### pipeline/read-ahead/not-without-later-stages
+documents: [ { _id: 0, z: 1, w: 1 }, { _id: 1, z: 1, w: 1 }, { _id: 2, z: 1, w: "x" }, { _id: 3, z: 1, w: 1 }, { _id: 4, z: 1, w: 1 }, { _id: 5, z: 0, w: 1 }, { _id: 6, z: 1, w: 1 }, { _id: 7, z: 1, w: 1 }, { _id: 8, z: 1, w: 1 }, { _id: 9, z: 1, w: 1 } ]
+aggregate: [ { $match: { $expr: { $gt: [ { $divide: [ 1, "$z" ] }, { $add: [ -1, "$w" ] } ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
 ## stage
 
 ### stage/project/not-an-object
@@ -8546,5 +8621,242 @@ answer: error 14: PlanExecutor error during aggregation :: caused by :: $add onl
 documents: as above
 collection items: [ { _id: 1, k: 1 } ]
 aggregate: [ { $lookup: { from: "items", localField: "a", foreignField: "k", as: "j" } }, { $unwind: "$j" }, { $group: { _id: { $add: [ "$s", "$n" ] } } } ]
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+## let
+
+### let/project-reads-a-variable
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, a: 1 }, { _id: 2, name: "bob", team: "y", score: 5, a: 0 }, { _id: 3, name: "cid", team: "x", score: 7, a: 2 } ]
+aggregate: [ { $project: { v: "$$x" } } ], let: { x: 5 }
+answer: [ { _id: 1, v: 5 }, { _id: 2, v: 5 }, { _id: 3, v: 5 } ]
+
+### let/match-expr-reads-a-variable
+documents: as above
+aggregate: [ { $match: { $expr: { $gte: [ "$score", "$$min" ] } } } ], let: { min: 7 }
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, a: 1 }, { _id: 3, name: "cid", team: "x", score: 7, a: 2 } ]
+
+### let/match-without-expr-takes-the-text
+documents: as above
+aggregate: [ { $match: { name: "$$x" } } ], let: { x: "ann" }
+answer: []
+
+### let/set-reads-a-variable
+documents: as above
+aggregate: [ { $set: { a: { $add: [ "$a", "$$step" ] } } } ], let: { step: 10 }
+answer: [ { _id: 1, name: "ann", team: "x", score: 10, a: 11 }, { _id: 2, name: "bob", team: "y", score: 5, a: 10 }, { _id: 3, name: "cid", team: "x", score: 7, a: 12 } ]
+
+### let/group-reads-variables
+documents: as above
+aggregate: [ { $group: { _id: "$$key", n: { $sum: "$$one" }, s: { $max: { $add: [ "$score", "$$one" ] } } } } ], let: { key: "all", one: 1 }
+answer: [ { _id: "all", n: 3, s: 11 } ]
+
+### let/replace-root-reads-a-variable
+documents: as above
+aggregate: [ { $replaceRoot: { newRoot: "$$doc" } } ], let: { doc: { a: 1, b: [ 1, 2 ] } }
+answer: [ { a: 1, b: [ 1, 2 ] }, { a: 1, b: [ 1, 2 ] }, { a: 1, b: [ 1, 2 ] } ]
+
+### let/paths-into-variables
+documents: as above
+aggregate: [ { $project: { v: { b: "$$x.a.b", c: "$$x.arr.c", none: "$$x.nope" } } } ], let: { x: { a: { b: 1 }, arr: [ { c: 1 }, { c: 2 }, { d: 3 } ] } }
+answer: [ { _id: 1, v: { b: 1, c: [ 1, 2 ] } }, { _id: 2, v: { b: 1, c: [ 1, 2 ] } }, { _id: 3, v: { b: 1, c: [ 1, 2 ] } } ]
+
+### let/a-literal-keeps-a-dollar-string
+documents: as above
+aggregate: [ { $project: { v: "$$label" } } ], let: { label: { $literal: "$name" } }
+answer: [ { _id: 1, v: "$name" }, { _id: 2, v: "$name" }, { _id: 3, v: "$name" } ]
+
+### let/remove-makes-a-missing-variable
+documents: as above
+aggregate: [ { $project: { v: "$$x" } } ], let: { x: "$$REMOVE" }
+answer: [ { _id: 1 }, { _id: 2 }, { _id: 3 } ]
+
+### let/an-empty-let
+documents: as above
+aggregate: [ { $project: { v: "$name" } } ], let: {}
+answer: [ { _id: 1, v: "ann" }, { _id: 2, v: "bob" }, { _id: 3, v: "cid" } ]
+
+### let/now-is-available
+documents: as above
+aggregate: [ { $project: { v: { same: { $eq: [ "$$t", "$$NOW" ] }, type: { $type: "$$t" } } } } ], let: { t: "$$NOW" }
+answer: [ { _id: 1, v: { same: true, type: "date" } }, { _id: 2, v: { same: true, type: "date" } }, { _id: 3, v: { same: true, type: "date" } } ]
+
+### let/now-folds-as-a-constant
+documents: as above
+aggregate: [ { $project: { v: { $add: [ "$$NOW", "x" ] } } } ]
+answer: error 14: Failed to optimize pipeline :: caused by :: $add only supports numeric or date types, not string
+
+### let/now-folds-where-documents-are-not-read
+documents: []
+aggregate: [ { $project: { v: { $add: [ "$$NOW", "x" ] } } } ]
+answer: error 14: Failed to optimize pipeline :: caused by :: $add only supports numeric or date types, not string
+
+### let/later-variables-read-earlier-ones
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, a: 1 }, { _id: 2, name: "bob", team: "y", score: 5, a: 0 }, { _id: 3, name: "cid", team: "x", score: 7, a: 2 } ]
+aggregate: [ { $project: { v: { a: "$$a", b: "$$b" } } } ], let: { a: 1, b: { $add: [ "$$a", 1 ] } }
+answer: [ { _id: 1, v: { a: 1, b: 2 } }, { _id: 2, v: { a: 1, b: 2 } }, { _id: 3, v: { a: 1, b: 2 } } ]
+
+### let/earlier-variables-cannot-read-later-ones
+documents: as above
+aggregate: [ { $project: { v: "$$b" } } ], let: { b: "$$a", a: 1 }
+answer: error 17276: Use of undefined variable: a
+
+### let/errors-of-variables-come-before-any-document
+documents: []
+aggregate: [], let: { x: { $divide: [ 1, 0 ] } }
+answer: error 2: can't $divide by zero
+
+### let/errors-of-variables-come-before-stages-are-parsed
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, a: 1 }, { _id: 2, name: "bob", team: "y", score: 5, a: 0 }, { _id: 3, name: "cid", team: "x", score: 7, a: 2 } ]
+aggregate: [ { $match: 1 } ], let: { x: { $divide: [ 1, 0 ] } }
+answer: error 2: can't $divide by zero
+
+### let/unknown-stages-come-before-variables
+documents: as above
+aggregate: [ { $nope: 1 } ], let: { x: { $divide: [ 1, 0 ] } }
+answer: error 40324: Unrecognized pipeline stage name: '$nope'
+
+### let/variables-fold-as-constants
+documents: as above
+aggregate: [ { $project: { v: { $divide: [ 1, "$$zero" ] } } } ], let: { zero: 0 }
+answer: error 2: Failed to optimize pipeline :: caused by :: can't $divide by zero
+
+### let/variables-fold-where-documents-are-not-read
+documents: []
+aggregate: [ { $project: { v: { $divide: [ 1, "$$zero" ] } } } ], let: { zero: 0 }
+answer: error 2: Failed to optimize pipeline :: caused by :: can't $divide by zero
+
+### let/folded-variables-decide-a-cond
+documents: [ { _id: 1, name: "ann", team: "x", score: 10, a: 1 }, { _id: 2, name: "bob", team: "y", score: 5, a: 0 }, { _id: 3, name: "cid", team: "x", score: 7, a: 2 } ]
+aggregate: [ { $project: { v: { $cond: [ "$$flag", "$name", { $divide: [ 1, 0 ] } ] } } } ], let: { flag: true }
+answer: error 2: Failed to optimize pipeline :: caused by :: can't $divide by zero
+
+### let/field-paths-are-refused
+documents: as above
+aggregate: [], let: { x: "$a" }
+answer: error 4890500: Command let Expression tried to access a field, but this is not allowed becauseCommand let Expressions run before the query examines any documents.
+
+### let/root-is-refused
+documents: as above
+aggregate: [], let: { x: "$$ROOT" }
+answer: error 4890500: Command let Expression tried to access a field, but this is not allowed becauseCommand let Expressions run before the query examines any documents.
+
+### let/current-is-refused
+documents: as above
+aggregate: [], let: { x: "$$CURRENT.a" }
+answer: error 4890500: Command let Expression tried to access a field, but this is not allowed becauseCommand let Expressions run before the query examines any documents.
+
+### let/a-field-path-deep-in-an-expression-is-refused
+documents: as above
+aggregate: [], let: { x: { $add: [ 1, "$a" ] } }
+answer: error 4890500: Command let Expression tried to access a field, but this is not allowed becauseCommand let Expressions run before the query examines any documents.
+
+### let/undefined-variables-of-stages
+documents: as above
+aggregate: [ { $project: { v: "$$nope" } } ], let: { x: 1 }
+answer: error 17276: Invalid $project :: caused by :: Use of undefined variable: nope
+
+### let/names-start-with-a-lowercase-letter
+documents: as above
+aggregate: [], let: { Upper: 1 }
+answer: error 9: Invalid 'let' parameter :: caused by :: 'Upper' starts with an invalid character for a user variable name
+
+### let/names-have-letters-digits-and-underscores
+documents: as above
+aggregate: [], let: { "a-b": 1 }
+answer: error 9: Invalid 'let' parameter :: caused by :: 'a-b' contains an invalid character for a variable name: '-'
+
+### let/names-are-not-empty
+documents: as above
+aggregate: [], let: { "": 1 }
+answer: error 9: Invalid 'let' parameter :: caused by :: empty variable names are not allowed
+
+### let/names-may-not-start-with-an-underscore
+documents: as above
+aggregate: [], let: { _a: 1 }
+answer: error 9: Invalid 'let' parameter :: caused by :: '_a' starts with an invalid character for a user variable name
+
+### let/names-may-have-non-ascii-letters
+documents: as above
+aggregate: [ { $project: { v: "$$é" } } ], let: { "é": 1 }
+answer: [ { _id: 1, v: 1 }, { _id: 2, v: 1 }, { _id: 3, v: 1 } ]
+
+### let/root-is-not-a-name-to-set
+documents: as above
+aggregate: [], let: { ROOT: 1 }
+answer: error 9: Invalid 'let' parameter :: caused by :: 'ROOT' starts with an invalid character for a user variable name
+
+### let/remove-is-not-a-name-to-set
+documents: as above
+aggregate: [], let: { REMOVE: 1 }
+answer: error 9: Invalid 'let' parameter :: caused by :: 'REMOVE' starts with an invalid character for a user variable name
+
+### let/now-is-not-a-name-to-set
+documents: as above
+aggregate: [], let: { NOW: 1 }
+answer: error 4738901: Attempt to set internal constant: NOW
+
+### let/cluster-time-is-not-a-name-to-set
+documents: as above
+aggregate: [], let: { CLUSTER_TIME: 1 }
+answer: error 4738901: Attempt to set internal constant: CLUSTER_TIME
+
+### let/user-roles-is-not-a-name-to-set
+documents: as above
+aggregate: [], let: { USER_ROLES: 1 }
+answer: error 4738901: Attempt to set internal constant: USER_ROLES
+
+### let/search-meta-is-not-a-name-to-set
+documents: as above
+aggregate: [], let: { SEARCH_META: 1 }
+answer: error 9: Invalid 'let' parameter :: caused by :: 'SEARCH_META' starts with an invalid character for a user variable name
+
+### let/names-are-checked-before-values
+documents: as above
+aggregate: [], let: { Upper: { $divide: [ 1, 0 ] } }
+answer: error 9: Invalid 'let' parameter :: caused by :: 'Upper' starts with an invalid character for a user variable name
+
+### let/variables-are-checked-in-order
+documents: as above
+aggregate: [], let: { a: { $divide: [ 1, 0 ] }, Upper: 1 }
+answer: error 2: can't $divide by zero
+
+### let/internal-constants-are-checked-in-order
+documents: as above
+aggregate: [], let: { a: "$b", NOW: 1 }
+answer: error 4890500: Command let Expression tried to access a field, but this is not allowed becauseCommand let Expressions run before the query examines any documents.
+
+### let/current-may-be-set-and-field-paths-read-it
+documents: as above
+aggregate: [ { $project: { v: { a: "$a", root: "$$ROOT.a" } } }, { $match: { _id: { $gt: 1 } } } ], let: { CURRENT: { a: 5 } }
+answer: [ { _id: 2, v: { a: 5, root: 0 } }, { _id: 3, v: { a: 5, root: 2 } } ]
+
+### let/let-hides-a-variable
+documents: as above
+aggregate: [ { $project: { v: { $let: { vars: { x: 2 }, in: "$$x" } } } } ], let: { x: 1 }
+answer: [ { _id: 1, v: 2 }, { _id: 2, v: 2 }, { _id: 3, v: 2 } ]
+
+### let/map-hides-a-variable
+documents: as above
+aggregate: [ { $project: { v: { $map: { input: [ 1, 2 ], as: "x", in: { $add: [ "$$x", "$$y" ] } } } } } ], let: { x: 9, y: 10 }
+answer: [ { _id: 1, v: [ 11, 12 ] }, { _id: 2, v: [ 11, 12 ] }, { _id: 3, v: [ 11, 12 ] } ]
+
+### let/an-array-variable
+documents: as above
+aggregate: [ { $project: { v: { size: { $size: "$$list" }, has: { $in: [ "$name", "$$list" ] } } } } ], let: { list: [ "ann", "cid" ] }
+answer: [ { _id: 1, v: { size: 2, has: true } }, { _id: 2, v: { size: 2, has: false } }, { _id: 3, v: { size: 2, has: true } } ]
+
+### let/errors-of-use-come-as-documents-are-read
+documents: as above
+aggregate: [ { $project: { v: { $add: [ "$score", "$$text" ] } } } ], let: { text: "x" }
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### let/group-errors-of-use
+documents: as above
+aggregate: [ { $group: { _id: null, s: { $sum: { $add: [ "$score", "$$text" ] } } } } ], let: { text: "x" }
+answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+### let/variables-the-slot-engine-cannot-compile-keep-a-group-classic
+documents: as above
+aggregate: [ { $group: { _id: null, s: { $sum: { $add: [ "$score", "$$text" ] } } } } ], let: { text: { $arrayElemAt: [ [ "x" ], 0 ] } }
 answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
 

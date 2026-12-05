@@ -321,8 +321,10 @@ the limit until the policy has kept enough.
 ## In tests
 
 The in-memory MongoDB ([Testing](testing.md)) runs every stage and accumulator the builder
-emits. It refuses by name (`UnsupportedFeatureError`) `let()` variables, collations other than the
-simple one, and the raw stages it does not implement, some that this page suggests among them:
+emits, and `let()` variables, which raw stages read as `$$name` as on a server. It refuses by name
+(`UnsupportedFeatureError`) collations other than the simple one ([ADR
+0025](../adr/0025-in-memory-collations.md) says why), and the raw stages it does not implement,
+some that this page suggests among them:
 `$facet`, `$bucket`, `$sortByCount`, `$sample`, `$geoNear`, `$unionWith`, `$graphLookup`,
 `$setWindowFields`, `$densify`, `$out`, `$merge`, and `$lookup` with a pipeline
 ([What it refuses](testing.md#what-it-refuses)). Tests of those run against a server.

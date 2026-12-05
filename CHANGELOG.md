@@ -23,6 +23,38 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - bsonic splits bulk writes and large `insert_many()` calls into commands itself, at or under the
   limits the driver splits at, so that it knows which commands were sent.
 
+### Features
+
+- **In-memory MongoDB**: the `let` variables of `aggregate()` (and of a model aggregation's
+  `let()`) run as on a server: each is evaluated once, in order, before any document is read, and
+  every stage reads it as `$$name`, with MongoDB's errors for undefined variables, invalid names
+  and variables that read a field ([#44](https://github.com/kalaspuff/bsonic/issues/44)).
+
+### Bug fixes
+
+- **In-memory MongoDB**: `$$NOW` is a constant of the command that the optimizer folds, as a
+  server's is: an expression of it that fails fails the command before any document is read.
+- **In-memory MongoDB**: it refuses what a server refuses
+  ([#66](https://github.com/kalaspuff/bsonic/issues/66)): collection names that start with `.`
+  (`InvalidNamespace`, 73); writes to `system.*` collections, to those a server keeps for itself
+  (`system.profile`, `system.views`, ...) to names with a `.system.` part and to namespaces (`database.collection`) longer than 255
+  bytes, and, from 8.0 on,
+  the creation of a `system.buckets.*` collection by a write; `system.profile`, `system.views`
+  and writes to `system.*` collections in a transaction (263, 50791; 7.0's codes for
+  `system.views`); and the read concerns `linearizable` and `snapshot` on a standalone topology
+  (`NotAReplicaSet`, 123), with the error classes a server's refusals have.
+- **In-memory MongoDB**: an aggregation whose results nest deeper than a server can return (200
+  levels, where stages build them) fails with code 15, and errors of running a pipeline come in
+  the batch a server reports them in: the `aggregate` command's, or the `getMore` that would read
+  past the documents before them. The stages after the query layer read its documents ahead as a
+  server does, so an error of the query layer comes where a server's comes.
+
+### Known limitations
+
+- The in-memory MongoDB keeps refusing collations other than the simple one: a server compares
+  strings with ICU 57.1, whose orderings it would have to reproduce for about 100 locales
+  ([ADR 0025](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0025-in-memory-collations.md)).
+
 ## [0.1.0] - 2026-12-04
 
 First release.

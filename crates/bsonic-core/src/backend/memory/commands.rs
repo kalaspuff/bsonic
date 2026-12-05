@@ -163,8 +163,14 @@ pub(super) async fn run(
             check_fields(command, &["create", IMAGES])?;
             let images = images_option(command)?;
             let write = Command::write(name, Some(namespace), Retry::Never);
+            let version = backend.engine().version;
             backend
                 .run(write, session, |state, _| {
+                    if state.collection(namespace).is_none()
+                        && let Err(error) = super::namespaces::creates_buckets(namespace, version)
+                    {
+                        return Step::Done(Err(error));
+                    }
                     let collection = state.collection_mut(namespace);
                     if let Some(images) = images {
                         collection.images = images;

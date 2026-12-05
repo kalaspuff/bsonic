@@ -466,7 +466,84 @@ pub fn cases() -> Vec<Case> {
     ];
     cases.extend(sorts_after_limits());
     cases.extend(expr_matches());
+    cases.extend(results_depth());
+    cases.extend(read_ahead());
     cases
+}
+
+/// A pipeline of `count` stages that each nest the document in `wrapper`.
+fn nested(count: usize, wrapper: &Document) -> Vec<Document> {
+    (0..count).map(|_| doc! {"$replaceWith": wrapper.clone()}).collect()
+}
+
+/// A document nested `levels` deep (the root included) in fields `a`.
+fn deep_document(id: i32, levels: usize) -> Document {
+    let mut inner = doc! {"x": 1};
+    for _ in 2..levels {
+        inner = doc! {"a": inner};
+    }
+    let mut document = doc! {"_id": id};
+    document.insert("a", inner);
+    document
+}
+
+/// The results a pipeline returns nest no deeper than the server converts to BSON: 200 levels,
+/// the root included. The documents stages build are checked as they are returned; stored ones,
+/// and parts of them, are returned as they are.
+fn results_depth() -> Vec<Case> {
+    let docs = vec![doc! {"_id": 1}, doc! {"_id": 2}];
+    let wrap = doc! {"a": "$$ROOT"};
+    let in_array = doc! {"a": ["$$ROOT"]};
+    let deep = vec![deep_document(1, 150), doc! {"_id": 2}];
+    let mut cases = vec![
+        pipeline("results/nest-200-levels", &docs, nested(199, &wrap)),
+        pipeline("results/may-not-nest-201-levels", &docs, nested(200, &wrap)),
+        pipeline("results/arrays-count-as-levels", &docs, nested(99, &in_array)),
+        pipeline("results/arrays-count-as-levels-past-200", &docs, nested(100, &in_array)),
+        pipeline("results/stored-documents-count-in-what-stages-build", &deep, nested(50, &wrap)),
+        pipeline("results/stored-documents-count-in-what-stages-build-past-200", &deep, nested(51, &wrap)),
+        pipeline("results/a-stored-part-is-returned-as-it-is", &deep, vec![doc! {"$replaceWith": "$a"}]),
+    ];
+    let mut grouped = nested(198, &wrap);
+    grouped.push(doc! {"$group": {"_id": null, "all": {"$push": "$$ROOT"}}});
+    cases.push(pipeline("results/groups-are-checked-as-they-are-returned", &docs, grouped));
+    let mut later = vec![doc! {"$set": {"deep": {"$eq": ["$_id", 2]}}}];
+    later.extend(nested(200, &doc! {"$cond": ["$deep", {"deep": true, "a": "$$ROOT"}, "$$ROOT"]}));
+    cases.push(pipeline("results/only-the-documents-too-deep-fail", &[doc! {"_id": 1}], later.clone()));
+    cases.push(pipeline("results/the-first-document-too-deep-fails", &docs, later));
+    cases
+}
+
+/// The stages the query layer does not run read its documents ahead, in batches: an error of the
+/// query layer comes before the errors later stages meet with the documents before it in its
+/// batch. MongoDB 7.0 reads 4 MiB at a time; 8.0 reads 32 documents, then 64, 128, ...
+fn read_ahead() -> Vec<Case> {
+    // A `$match` of the query layer fails on the document `query` (dividing by zero), a `$set`
+    // after it on `stage` (adding a string).
+    let failing = |count: i32, query: i32, stage: i32| -> Vec<Document> {
+        (0..count)
+            .map(|id| {
+                let w = if id == stage { Bson::from("x") } else { Bson::from(1) };
+                doc! {"_id": id, "z": i32::from(id != query), "w": w}
+            })
+            .collect()
+    };
+    let stages = vec![
+        doc! {"$match": {"$expr": {"$gt": [{"$divide": [1, "$z"]}, 0]}}},
+        doc! {"$set": {"v": {"$add": [1, "$w"]}}},
+    ];
+    vec![
+        pipeline("read-ahead/query-errors-come-before-later-stages-errors", &failing(10, 5, 2), stages.clone()),
+        pipeline("read-ahead/later-stages-errors-of-documents-read-before", &failing(40, 35, 2), stages.clone()),
+        pipeline("read-ahead/the-second-batch-is-read-after-the-first", &failing(100, 90, 40), stages.clone()),
+        pipeline("read-ahead/the-third-batch-is-read-after-the-second", &failing(150, 120, 95), stages),
+        // Without stages after it, the query layer's documents are returned as they are read.
+        pipeline(
+            "read-ahead/not-without-later-stages",
+            &failing(10, 5, 2),
+            vec![doc! {"$match": {"$expr": {"$gt": [{"$divide": [1, "$z"]}, {"$add": [-1, "$w"]}]}}}],
+        ),
+    ]
 }
 
 /// `$match` with `$expr`: where the optimizer moves it, its errors, and the engine that runs it.

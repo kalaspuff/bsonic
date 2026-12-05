@@ -27,11 +27,12 @@ each against each release.
 | `projection` | 138 | Inclusion and exclusion (and how they may mix), `_id`, dotted paths and paths through arrays, path collisions, how long paths may grow across sub-projections, `$slice` (both forms), `$elemMatch`, computed fields and the order they come in, and the order in which a find reports the errors of its filter, sort and projection |
 | `expression` | 235 | The aggregation expressions a projection computes: arithmetic (the widest type, overflow, dates and decimals), comparison, logic, strings (dates and timestamps as strings too), arrays, variables (`$$CURRENT` rebound too), accumulators, what the server folds before it runs, and the errors of each |
 | `update` | 383 | Every update operator (`$set`, `$unset`, `$inc`, `$mul`, `$min`, `$max`, `$rename`, `$currentDate`, `$setOnInsert`, `$push` with `$each`/`$slice`/`$sort`/`$position`, `$addToSet`, `$pull`, `$pullAll`, `$pop`), `$[]` and `$[<id>]` with array filters, replacements, upserts (the document built from the filter's equalities), `multi`, modified counts, `$expr` in the filter (not in an upsert's, array filters or `$pull`), how deep an update may nest and how long its paths may be, and the errors of each |
-| `pipeline` | 122 | How a pipeline is parsed (every stage an object of one known name, how deep it may nest, how many stages it may have), how the server optimizes it (a `$match` (with `$expr` too) that moves ahead of the stages whose changes it does not read, consecutive `$match` stages that join, a `$sort` that takes in the `$limit` after it, skips and limits that move ahead, sorts that merge), the query layer (the leading `$match`, `$sort`, `$skip` and `$limit`, which stop reading once they have their documents, the `_id` lookup that sorts nothing, the fields it fetches), and the order in which documents reach the stages and report their errors |
+| `pipeline` | 137 | How a pipeline is parsed (every stage an object of one known name, how deep it may nest, how many stages it may have), how the server optimizes it (a `$match` (with `$expr` too) that moves ahead of the stages whose changes it does not read, consecutive `$match` stages that join, a `$sort` that takes in the `$limit` after it, skips and limits that move ahead, sorts that merge), the query layer (the leading `$match`, `$sort`, `$skip` and `$limit`, which stop reading once they have their documents, the `_id` lookup that sorts nothing, the fields it fetches), the order in which documents reach the stages and report their errors (the stages after the query layer read its documents ahead, in batches: 4 MiB at a time on 7.0; 32 documents, then twice as many each time, on 8.0), and how deep the results may nest (200 levels, the root included, where stages build them; stored documents are returned as they are) |
 | `stage` | 68 | Each stage's specification and its errors, and what it does: `$match`, `$sort`, `$skip`, `$limit`, `$project`, `$unset`, `$set`/`$addFields`, `$replaceRoot`/`$replaceWith`, `$unwind` (`includeArrayIndex`, `preserveNullAndEmptyArrays`, nested paths) and `$count` |
 | `group` | 36 | `$group`: its specification and errors, single and compound `_id`s (missing values, numbers of every type as one key), and the accumulators `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$mergeObjects` with their types and errors |
 | `lookup` | 29 | `$lookup` by `localField` and `foreignField`: arrays, `null`, missing values and regular expressions on either side, paths through arrays and positions in them, `as` paths, the `$unwind` it takes in, and the errors of its specification |
 | `slots` | 61 | Where MongoDB 8.0 runs `$group` and `$lookup` in its slot-based engine and what that engine answers differently (below): arithmetic, errors of its own, accumulators, and what keeps a pipeline in the classic engine |
+| `let` | 47 | The `let` variables of `aggregate`: each evaluated once, in order, before any document is read (their errors come after the names of the stages and before the stages are parsed), the variables before it visible, field paths refused (`4890500`); stages read them, and paths into them, as constants the optimizer folds, and so is `$$NOW`; their names as `$let` takes them, the system variables they may not set (`4738901`), `CURRENT`, which they may; and the slot-based engine they leave a `$group` in |
 | `generated-filter` | 300 locally, 1,000 in CI | Random filters over random documents |
 | `generated-update` | 300 locally, 1,000 in CI | Random updates (a quarter of them upserts) over random documents |
 
@@ -57,7 +58,8 @@ the server does there is on record:
   error names the stage); `$lookup` with a `pipeline` (and `let`), without `from` or from another
   database; accumulators other than `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`,
   `$addToSet` and `$mergeObjects`; and `$group`'s `$doingMerge`.
-- Collations other than the simple one, in finds, updates and pipelines.
+- Collations other than the simple one, in finds, updates and pipelines: a server's come from
+  ICU 57.1 ([ADR 0025](../adr/0025-in-memory-collations.md)).
 
 ## Where the releases differ
 
@@ -74,6 +76,13 @@ The engine takes the release to follow (`mql::Version`) and gives that release's
 - **The length of a pipeline.** A pipeline has at most 1,000 stages. 8.0 counts the stages as
   given before it parses them (`7749501`) and again once parsed, when a `$count` has become two
   (`5054701`); 7.0 counts them once parsed, as a `FailedToParse` error.
+- **`$$NOW` in `let` variables.** 7.0 gives them the command's time, which the stages read too;
+  8.0 evaluates them before it sets the time and refuses `$$NOW` there (`51144`).
+- **Reading ahead.** The stages the query layer does not run read its documents in batches: 7.0
+  4 MiB at a time, 8.0 32 documents first and twice as many each time after (up to 4 MiB). An
+  error of the query layer fails the read of the batch that meets it, so it comes before the
+  errors later stages meet with the documents before it in that batch, and fails the cursor's
+  batch that would hold that batch's first document.
 - **`$sum` of a constant.** 8.0's classic engine adds a literal (`{$sum: 1}`) as plain integers
   that widen on overflow, not in the double-double arithmetic of other sums.
 - **The engine that runs a pipeline.** 7.0 runs every pipeline in its classic engine. 8.0 runs the
@@ -103,7 +112,8 @@ The engine takes the release to follow (`mql::Version`) and gives that release's
     position in an array (`a.0`), or the stages before a `$group` compute what the slot-based
     engine does not compile (`$arrayElemAt`, `$first` and `$last` of arrays, the accumulator
     expressions, `$filter`, `$in`, `$map`, `$size`, `$slice`, `$strLenCP`, `$type` and the
-    conversion to a boolean the optimizer makes of `$and` and `$or`). A `$lookup` stays there when
+    conversion to a boolean the optimizer makes of `$and` and `$or`), or so does a `let`
+    variable of the command (all its stages then stay classic). A `$lookup` stays there when
     it took in an `$unwind` or either of its fields has a position in an array.
 
 ## Known differences
@@ -129,6 +139,9 @@ What the engine does not reproduce, on purpose or not yet:
   of `$subtract` and `$divide` in the order the server's compiler chose (they are the arguments
   of one C++ call): x86-64 builds report the error of the second argument when both fail, arm64
   builds that of the first. The engine reports the first's.
+- **The bytes of a read ahead.** The server counts the 4 MiB of a batch it reads ahead in its own
+  representation of the documents; the engine counts the stored documents' BSON, about the same,
+  and does not count documents the query layer projected.
 - **Timestamps as strings.** The classic engine's `$toUpper` and `$toLower` print a timestamp as
   the date of its seconds in the server's time zone; the engine prints it in UTC, the time zone
   servers usually run in.

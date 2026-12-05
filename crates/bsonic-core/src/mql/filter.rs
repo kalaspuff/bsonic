@@ -101,9 +101,20 @@ impl Filter {
     }
 
     fn build(filter: Doc<'_>, options: &Options, in_match: bool, expr: Expr) -> Result<Self> {
+        // One time for every `$expr` of the filter, which their optimizer folds as `$$NOW`: the
+        // command's when the options have it.
+        let timed;
+        let (options, now) = match options.constants.now {
+            Some(now) => (options, now),
+            None => {
+                let now = bson::DateTime::now();
+                timed = options.at(now);
+                (&timed, now)
+            }
+        };
         let parser = Parser { level: Level::Top, version: options.version, in_match, expr, options };
         let root = parser.document(filter)?;
-        Ok(Filter { root, collator: options.collator.clone(), version: options.version, now: bson::DateTime::now() })
+        Ok(Filter { root, collator: options.collator.clone(), version: options.version, now })
     }
 
     fn optimized(mut self) -> Result<Self> {
@@ -1378,6 +1389,18 @@ mod tests {
         assert!(matches(doc! {"a": [3, 1]}, doc! {"a": [3, 1]}));
         assert!(matches(doc! {"a": {"$eq": 1.0}}, doc! {"a": 1_i64}));
         assert!(!matches(doc! {"a": 1}, doc! {"a": "1"}));
+    }
+
+    #[test]
+    fn every_expr_of_a_filter_reads_one_time() {
+        let now = doc! {"$expr": {"$eq": ["$$NOW", "$t"]}};
+        let filter = doc! {"$and": [now.clone(), {"$expr": {"$eq": [{"$add": ["$$NOW", 0]}, "$t"]}}]};
+        let parsed = Filter::parse(&filter, &Options::default()).unwrap();
+        assert!(parsed.matches(&doc! {"t": parsed.now}).unwrap());
+        // The command's time, when the options have one.
+        let then = bson::DateTime::from_millis(1_000);
+        let at = Filter::parse(&now, &Options::default().at(then)).unwrap();
+        assert!(at.matches(&doc! {"t": then}).unwrap());
     }
 
     #[test]

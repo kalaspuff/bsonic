@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -485,7 +486,6 @@ async def test_raw_stages_and_options_reach_the_server(models: bsonic.Client) ->
         await User.aggregate(models).hint("no_such_index").all()
 
 
-@pytest.mark.server("the in-memory MongoDB refuses aggregate's let variables")
 async def test_let_variables_pass_values_to_raw_stages(models: bsonic.Client) -> None:
     await people(models)
     minimum = 70
@@ -510,7 +510,7 @@ async def test_subclasses_keep_their_entities_after_stages_that_must_come_first(
     assert [place["name"] for place in await Place.aggregate(models, near).all()] == ["shop", "cafe", "far cafe"]
 
 
-@pytest.mark.server("the in-memory MongoDB compares strings by their bytes only (the simple collation)")
+@pytest.mark.server("the in-memory MongoDB refuses collations other than the simple one (ADR 0025)")
 async def test_collations_order_and_group_by_language(models: bsonic.Client) -> None:
     users = models.model(User)
     for name in ("b", "A", "a", "B"):
@@ -546,3 +546,46 @@ async def test_aggregations_are_spans_of_the_model(
     operations = {record.operation for record in usage.records}
     assert operations == {"aggregate", "get_more"}
     assert {record.model for record in usage.records} == {"User"}
+
+
+#: Stages that nest the document with `_id` 120 in 200 more documents, past the 200 levels of
+#: nesting a server's reply may have; the others pass as they are.
+TOO_DEEP: list[dict[str, Any]] = [
+    {"$set": {"deep": {"$eq": ["$_id", 120]}}},
+    *[{"$replaceWith": {"$cond": ["$deep", {"deep": True, "a": "$$ROOT"}, "$$ROOT"]}}] * 200,
+]
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "batches_read", "operation"),
+    [(None, 1, "get_more"), (1, 120, "get_more"), (120, 1, "get_more"), (121, 0, "aggregate")],
+)
+async def test_results_nested_too_deep_fail_the_batch_that_would_hold_them(
+    client: bsonic.Client,
+    collection: bsonic.Collection,
+    topology: str,
+    batch_size: int | None,
+    batches_read: int,
+    operation: str,
+) -> None:
+    if topology == "sharded":
+        pytest.skip("mongos refuses the batches it forwards with an error of its own")
+    await collection.insert_many([{"_id": n} for n in range(150)])
+    batches: list[object] = []
+
+    async def read() -> None:
+        async for batch in collection.aggregate_raw_batches(TOO_DEEP, batch_size=batch_size):
+            batches.append(batch)
+
+    with pytest.raises(bsonic.CommandError, match=r"exceeds the limit of 200 levels of nesting$") as caught:
+        await read()
+    assert caught.value.code == 15
+    assert caught.value.operation == operation
+    assert len(batches) == batches_read
+    if await client.server_version() < (9, 0):
+        context = (
+            "PlanExecutor error during aggregation" if operation == "aggregate" else "Executor error during getMore"
+        )
+        assert f"{context} :: caused by :: cannot convert document to BSON" in str(caught.value)
+    # 199 documents around it make 200 levels, the most a reply holds.
+    assert len(await collection.aggregate(TOO_DEEP[:200]).to_list()) == 150
