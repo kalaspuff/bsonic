@@ -49,10 +49,6 @@ bsonic is alpha: the API may change in 0.x minor versions, and the
   cancelled `insert_many()` that the driver split into several commands, is dropped where it is
   and leaves no trace on its instances ([issue #38](https://github.com/kalaspuff/bsonic/issues/38);
   [Batches](guides/repositories.md#batches)).
-- A write whose task is cancelled just after its native call finished reports no
-  `operation.cancelled` event
-  ([issue #52](https://github.com/kalaspuff/bsonic/issues/52);
-  [Errors and retries](guides/errors-and-retries.md)).
 - Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
   Kubernetes (`ENVIRONMENT:k8s`). The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and
   Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client keys and zstd

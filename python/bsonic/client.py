@@ -37,11 +37,13 @@ from bsonic.session import DEFAULT_TRANSACTION_TIMEOUT, Session, TransactionRead
 from bsonic.telemetry import (
     _COLLECTORS,
     COMMANDS,
+    WRITES,
     Collector,
     Telemetry,
     TelemetryRecorder,
     collect,
     error_description,
+    handed_over,
     operation_record,
     record_fields,
 )
@@ -365,18 +367,18 @@ class Client:
             or (not recorder.off and recorder.active())
             or self.events.wants_operations()
         ):
+            call = perform(None)
             try:
-                return await perform(None)
+                return await call
+            except asyncio.CancelledError:
+                if operation in WRITES:
+                    self._handed_over(operation, *_names(target)[:2], call)
+                raise
             finally:
                 core = self._core_client
                 if core is not None:
                     self._dispatch_buffered(core)
-        if target is None:
-            database, collection, model = None, None, None
-        elif isinstance(target, Database):
-            database, collection, model = target.name, None, None
-        else:
-            database, collection, model = target._database.name, target._name, target._model
+        database, collection, model = _names(target)
         request = Request(
             operation=operation,
             command=command or COMMANDS[operation],
@@ -445,9 +447,13 @@ class Client:
                 parent=_transaction_parent(recorder, request.session),
             )
         started = time.perf_counter()
+        call: Awaitable[T] | None = None
         try:
-            output = await perform(stats)
+            call = perform(stats)
+            output = await call
         except BaseException as error:
+            if isinstance(error, asyncio.CancelledError) and request.operation in WRITES:
+                self._handed_over(request.operation, request.database, request.collection, call)
             record = operation_record(
                 request.operation,
                 request.command,
@@ -476,6 +482,19 @@ class Client:
             recorder.finish_span(span, record, None)
         self._finished(record, None)
         return output, record
+
+    def _handed_over(self, operation: str, database: str | None, collection: str | None, call: object) -> None:
+        """Reports a write whose task was cancelled once the event loop handed its outcome over.
+
+        The core reports a write cancelled while it runs, and one whose outcome the event loop did not
+        hand over yet; it cannot tell of one that the event loop handed over to a task cancelled before it
+        resumed, which never takes it (see :func:`~bsonic.telemetry.handed_over`).
+        """
+        if not self.events.wants(EventKind.OPERATION_CANCELLED):
+            return
+        event = handed_over(operation, database, collection, call)
+        if event is not None:
+            self.events.emit(EventKind.OPERATION_CANCELLED, *event)
 
     def _finished(self, record: OperationRecord, error: BaseException | None) -> None:
         """Records a finished operation: metrics, collectors, its events and ``operation.*``."""
@@ -1312,6 +1331,15 @@ class Client:
     async def drop_database(self, name: str) -> None:
         """Deletes the database ``name`` and everything in it (nothing happens if it does not exist)."""
         await self.database(name).drop()
+
+
+def _names(target: Database | Collection | None) -> tuple[str | None, str | None, type | None]:
+    """The database, the collection and the model an operation on ``target`` acts on."""
+    if target is None:
+        return None, None, None
+    if isinstance(target, Database):
+        return target.name, None, None
+    return target._database.name, target._name, target._model
 
 
 def _transaction_parent(recorder: TelemetryRecorder, session: Session | None) -> Any:
