@@ -14,11 +14,12 @@
 //! sent and never sends the others.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use futures_util::StreamExt;
@@ -60,9 +61,13 @@ pub const MAX_BULK_BYTES: usize = 48_000_000 - 1_000 - 16_384;
 #[derive(Debug, Default)]
 pub struct Commands {
     stopped: AtomicBool,
-    /// The wakers of commands that wait without having sent anything: [`Commands::stop`] wakes them,
-    /// to be dropped at once rather than when the connection they wait for comes.
-    waiting: parking_lot::Mutex<Vec<Waker>>,
+    /// The number the next command is known by in `waiting`.
+    next: AtomicU64,
+    /// The waker of each command that waits without having sent anything, by its number: a command
+    /// keeps one entry while it waits and removes it as it sends, ends or is dropped, and
+    /// [`Commands::stop`] wakes them, to be dropped at once rather than when the connection they
+    /// wait for comes.
+    waiting: parking_lot::Mutex<HashMap<u64, Waker>>,
 }
 
 impl Commands {
@@ -70,7 +75,7 @@ impl Commands {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         let waiting = std::mem::take(&mut *self.waiting.lock());
-        for waker in waiting {
+        for waker in waiting.into_values() {
             waker.wake();
         }
     }
@@ -89,6 +94,8 @@ impl Commands {
             sends,
             counted: 0,
             commands: Arc::clone(self),
+            id: self.next.fetch_add(1, Ordering::Relaxed),
+            waiting: false,
         }
     }
 }
@@ -100,6 +107,41 @@ pub struct Command<F: Future> {
     sends: Arc<AtomicU32>,
     counted: u32,
     commands: Arc<Commands>,
+    /// Its number, and whether it has a waker in [`Commands`]' `waiting`.
+    id: u64,
+    waiting: bool,
+}
+
+impl<F: Future> Command<F> {
+    /// Leaves the commands that wait without having sent anything.
+    fn stop_waiting(&mut self) {
+        if self.waiting {
+            self.waiting = false;
+            self.commands.waiting.lock().remove(&self.id);
+        }
+    }
+
+    /// Waits with the commands that have sent nothing yet, to be woken by [`Commands::stop`].
+    fn wait(&mut self, waker: &Waker) {
+        let mut waiting = self.commands.waiting.lock();
+        match waiting.entry(self.id) {
+            Entry::Occupied(mut entry) => {
+                if !entry.get().will_wake(waker) {
+                    entry.insert(waker.clone());
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(waker.clone());
+            }
+        }
+        self.waiting = true;
+    }
+}
+
+impl<F: Future> Drop for Command<F> {
+    fn drop(&mut self) {
+        self.stop_waiting();
+    }
 }
 
 impl<F: Future> Future for Command<F> {
@@ -109,6 +151,7 @@ impl<F: Future> Future for Command<F> {
         let this = &mut *self;
         if this.commands.is_stopped() && this.sends.load(Ordering::Relaxed) == 0 {
             this.future = None; // nothing was sent: it never is
+            this.stop_waiting();
             return Poll::Ready(None);
         }
         let Some(future) = this.future.as_mut() else { return Poll::Ready(None) };
@@ -122,15 +165,18 @@ impl<F: Future> Future for Command<F> {
         match poll {
             Poll::Ready(output) => {
                 this.future = None;
+                this.stop_waiting();
                 Poll::Ready(Some(output))
             }
-            Poll::Pending => {
-                if sends == 0 {
-                    this.commands.waiting.lock().push(cx.waker().clone());
-                    if this.commands.is_stopped() {
-                        cx.waker().wake_by_ref(); // stopped as it was polled: it is dropped next time
-                    }
+            Poll::Pending if sends == 0 => {
+                this.wait(cx.waker());
+                if this.commands.is_stopped() {
+                    cx.waker().wake_by_ref(); // stopped as it was polled: it is dropped next time
                 }
+                Poll::Pending
+            }
+            Poll::Pending => {
+                this.stop_waiting(); // sent: it goes on to its answer, stopped or not
                 Poll::Pending
             }
         }
@@ -1040,6 +1086,56 @@ mod tests {
         let (output, sends) = stopped_after_a_second(&backend, writes, false, Some(vec![0..1, 1..2])).await;
         assert_eq!(kinds(&output), ["updated 1", "not sent"]);
         assert_eq!((backend.requests(), sends), (vec!["update a 602".to_owned()], 1));
+    }
+
+    #[test]
+    fn a_command_keeps_one_waker_while_it_waits_and_none_once_it_sent_ended_or_was_dropped() {
+        let commands = Arc::new(Commands::default());
+        let mut cx = Context::from_waker(Waker::noop());
+        // A command waits twice for a connection, checks one out, and is answered.
+        let mut polls = 0;
+        let mut command = std::pin::pin!(commands.command(std::future::poll_fn(move |_| {
+            polls += 1;
+            if polls == 3 {
+                metrics::sending();
+            }
+            if polls < 4 { Poll::Pending } else { Poll::Ready(polls) }
+        })));
+        for _ in 0..2 {
+            assert!(command.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(commands.waiting.lock().len(), 1);
+        }
+        assert!(command.as_mut().poll(&mut cx).is_pending());
+        assert!(commands.waiting.lock().is_empty());
+        assert_eq!(command.as_mut().poll(&mut cx), Poll::Ready(Some(4)));
+
+        // One that ends without sending anything (refused before it checked out a connection).
+        let mut polls = 0;
+        let mut command = std::pin::pin!(commands.command(std::future::poll_fn(move |_| {
+            polls += 1;
+            if polls < 3 { Poll::Pending } else { Poll::Ready(()) }
+        })));
+        while command.as_mut().poll(&mut cx).is_pending() {
+            assert_eq!(commands.waiting.lock().len(), 1);
+        }
+        assert!(commands.waiting.lock().is_empty());
+
+        // Those dropped while they wait, and those dropped once the commands are stopped.
+        let mut waiting: Vec<_> = (0..3).map(|_| Box::pin(commands.command(std::future::pending::<()>()))).collect();
+        for command in &mut waiting {
+            for _ in 0..5 {
+                assert!(command.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+        assert_eq!(commands.waiting.lock().len(), 3);
+        drop(waiting.pop());
+        assert_eq!(commands.waiting.lock().len(), 2);
+        commands.stop();
+        assert!(commands.waiting.lock().is_empty());
+        for command in &mut waiting {
+            assert_eq!(command.as_mut().poll(&mut cx), Poll::Ready(None));
+        }
+        assert!(commands.waiting.lock().is_empty());
     }
 
     #[tokio::test]
