@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from datetime import datetime
 
     from bsonic.codecs import Codec
 
@@ -309,7 +310,13 @@ def id_field(
     )
 
 
-def created_at(*, init: Literal[False] = False, stored_name: str | None = None, description: str | None = None) -> Any:
+def created_at(
+    *,
+    init: Literal[False] = False,
+    stored_name: str | None = None,
+    codec: Codec[datetime] | None = None,
+    description: str | None = None,
+) -> Any:
     """Declares a ``datetime`` that bsonic sets when the document is first written.
 
     It is not passed to the constructor, and reading it before the first write raises
@@ -319,23 +326,31 @@ def created_at(*, init: Literal[False] = False, stored_name: str | None = None, 
     Args:
         init: Ignored at runtime (type checkers read it).
         stored_name: The key the field is stored under.
+        codec: ``bsonic.EpochMillisCodec()`` stores it as epoch milliseconds (a 64-bit integer)
+            rather than a BSON date; it takes no other codec.
         description: Documentation of the field.
 
     Returns:
         The declaration (type checkers see the field's type).
     """
     del init
-    return FieldInfo(stored_name=stored_name, description=description, role="created_at", init=False)
+    return FieldInfo(stored_name=stored_name, codec=codec, description=description, role="created_at", init=False)
 
 
-def updated_at(*, init: Literal[False] = False, stored_name: str | None = None, description: str | None = None) -> Any:
+def updated_at(
+    *,
+    init: Literal[False] = False,
+    stored_name: str | None = None,
+    codec: Codec[datetime] | None = None,
+    description: str | None = None,
+) -> Any:
     """Declares a ``datetime`` that bsonic sets on every write; see :func:`created_at`.
 
     Returns:
         The declaration (type checkers see the field's type).
     """
     del init
-    return FieldInfo(stored_name=stored_name, description=description, role="updated_at", init=False)
+    return FieldInfo(stored_name=stored_name, codec=codec, description=description, role="updated_at", init=False)
 
 
 def version(*, init: Literal[False] = False, stored_name: str | None = None, description: str | None = None) -> Any:

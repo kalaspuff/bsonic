@@ -414,6 +414,89 @@ def test_uuid_codec_reads_both_representations() -> None:
         bsonic.UUIDCodec(legacy="ruby")  # type: ignore[arg-type]
 
 
+# ---- datetimes stored as epoch milliseconds ---------------------------------------------------
+
+
+MILLIS = bsonic.EpochMillisCodec()
+
+
+class Reading(bsonic.Model, collection="readings"):
+    at: Attr[datetime] = field(codec=MILLIS)
+    until: Attr[datetime | None] = field(default=None, codec=MILLIS, ge=datetime(2000, 1, 1, tzinfo=UTC))
+    created: Attr[datetime] = bsonic.created_at(codec=MILLIS)
+    updated: Attr[datetime] = bsonic.updated_at(codec=MILLIS)
+
+
+def test_epoch_millis_store_datetimes_as_64_bit_integers_of_milliseconds() -> None:
+    at = datetime(2024, 5, 1, 12, 30, 15, 123000, tzinfo=timezone(timedelta(hours=2)))
+    reading = Reading(at=at)
+    assert reading.at == at
+    assert reading.at.tzinfo is UTC  # held as a read returns it
+    document = reading.to_document()
+    assert document["at"] == 1714559415123
+    assert b"\x12at\x00" in bytes(_core.encode_model(Reading.__bsonic_plan__, reading))  # BSON int64
+    assert Reading.from_document(document) == reading
+    epoch = Reading(at=datetime(1970, 1, 1, tzinfo=UTC))
+    assert epoch.to_document()["at"] == 0
+    assert b"\x12at\x00" in bytes(_core.encode_model(Reading.__bsonic_plan__, epoch))  # 64 bits, whatever its size
+    before = Reading.from_document({**document, "at": -1}).at
+    assert before == datetime(1969, 12, 31, 23, 59, 59, 999000, tzinfo=UTC)
+
+
+def test_epoch_millis_refuse_what_they_cannot_hold_exactly() -> None:
+    reading = Reading(at=datetime(2024, 1, 1, tzinfo=UTC))
+    with pytest.raises(ValidationError, match="has microseconds that milliseconds cannot hold"):
+        reading.at = datetime(2024, 1, 1, 0, 0, 0, 1500, tzinfo=UTC)
+    with pytest.raises(ValidationError, match="datetimes must be aware"):
+        reading.at = datetime(2024, 1, 1)
+    with pytest.raises(ValidationError, match="at: expected datetime, got int"):
+        reading.at = 1714559415123  # type: ignore[assignment]
+    with pytest.raises(ValidationError, match="until: must be >= "):
+        reading.until = datetime(1999, 1, 1, tzinfo=UTC)
+    with pytest.raises(ValueError, match="has microseconds"):
+        MILLIS.encode(datetime(2024, 1, 1, 0, 0, 0, 1, tzinfo=UTC))
+    document = reading.to_document()
+    for stored, message in (
+        (1.5, "a double that is not a whole number of milliseconds"),
+        (2.0**60, "a double that is not a whole number of milliseconds"),
+        ("1714559415123", "expected an integer of milliseconds, got str"),
+        (True, "expected an integer of milliseconds, got bool"),
+        (2**62, "milliseconds outside the years 1 to 9999"),
+        (datetime(2024, 1, 1, tzinfo=UTC), "expected an integer of milliseconds, got datetime"),
+    ):
+        with pytest.raises(DocumentDecodeError, match=f"at: datetime \\(epoch milliseconds\\) cannot read .*{message}"):
+            Reading.from_document({**document, "at": stored})
+
+
+def test_epoch_millis_read_the_numbers_other_writers_store() -> None:
+    document = Reading(at=datetime(2024, 1, 1, tzinfo=UTC)).to_document()
+    expected = datetime(2024, 5, 1, 10, 30, 15, 123000, tzinfo=UTC)
+    for stored in (1714559415123, bsonic.Int64(1714559415123), 1714559415123.0):  # JavaScript stores a double
+        assert Reading.from_document({**document, "at": stored}).at == expected
+    assert Reading.from_document({**document, "at": 86_400_000}).at == datetime(1970, 1, 2, tzinfo=UTC)  # an int32
+    assert MILLIS.describe() == "datetime (epoch milliseconds)"
+    assert bsonic.EpochMillisCodec() == MILLIS
+    assert repr(MILLIS) == "EpochMillisCodec()"
+
+
+def test_conditions_and_sorts_on_epoch_millis_compare_milliseconds() -> None:
+    since = datetime(2024, 5, 1, 12, 30, 15, 123000, tzinfo=timezone(timedelta(hours=2)))
+    assert _core.decode(_core.encode(compile_filter(Reading.at >= since, Reading))) == {"at": {"$gte": 1714559415123}}
+    assert _core.decode(_core.encode(compile_filter(Reading.until == None, Reading))) == {"until": {"$eq": None}}  # noqa: E711
+    within = Reading.at.between(since, since + timedelta(seconds=1))
+    assert _core.decode(_core.encode(compile_filter(within, Reading))) == {
+        "at": {"$gte": 1714559415123, "$lte": 1714559416123}
+    }
+    assert _core.decode(_core.encode(compile_update([Reading.at.set(since)], Reading).update)) == {
+        "$set": {"at": 1714559415123}
+    }
+    with pytest.raises(ValidationError, match="has microseconds"):
+        _ = Reading.at > datetime(2024, 1, 1, 0, 0, 0, 1, tzinfo=UTC)
+    now = datetime.now(UTC)
+    _ = Reading.at > now.replace(microsecond=now.microsecond // 1000 * 1000)  # whole milliseconds, as documented
+    assert schema_of(Reading).fields["until"].type.bson == {"int", "long", "double", "null"}  # pages sort on it
+
+
 # ---- nested documents and discriminated unions -----------------------------------------------
 
 

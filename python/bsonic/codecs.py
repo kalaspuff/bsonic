@@ -31,12 +31,13 @@ assigned to the field and converts them to and from a value that bsonic stores w
 
 from __future__ import annotations
 
+import datetime as _dt
 import uuid
-from typing import Any, Literal
+from typing import Any, Final, Literal, override
 
-from bsonic.types import Binary
+from bsonic.types import Binary, Int64
 
-__all__ = ["Codec", "UUIDCodec"]
+__all__ = ["Codec", "EpochMillisCodec", "UUIDCodec"]
 
 
 class Codec[T]:
@@ -136,3 +137,91 @@ class UUIDCodec(Codec[uuid.UUID]):
 
     def __repr__(self) -> str:
         return f"UUIDCodec(legacy={self.legacy!r})"
+
+
+_EPOCH: Final = _dt.datetime(1970, 1, 1, tzinfo=_dt.UTC)
+_MILLISECOND: Final = _dt.timedelta(milliseconds=1)
+#: The epoch milliseconds of the years 1 to 9999 in UTC, which Python's datetime holds.
+_LEAST: Final = (_dt.datetime(1, 1, 1, tzinfo=_dt.UTC) - _EPOCH) // _MILLISECOND
+_MOST: Final = (_dt.datetime(9999, 12, 31, 23, 59, 59, 999000, tzinfo=_dt.UTC) - _EPOCH) // _MILLISECOND
+#: The largest integer a double holds exactly.
+_EXACT_DOUBLE: Final = 2**53
+
+
+class EpochMillisCodec(Codec[_dt.datetime]):
+    """Datetimes stored as 64-bit integers of milliseconds since 1970-01-01 in UTC, rather than as BSON dates.
+
+    For collections whose documents other programs wrote with timestamps as numbers
+    (``Date.now()`` in JavaScript, ``System.currentTimeMillis()`` in Java). The field holds
+    ``datetime`` values, aware and in UTC, as a ``datetime`` field does; conditions and sorts
+    compare the stored integers, so ``Event.at >= since`` sends ``{"at": {"$gte": <milliseconds>}}``.
+
+    The conversion is exact: a datetime with microseconds that are not whole milliseconds, or
+    without a time zone, is refused rather than rounded (where it is assigned, and in the values of
+    conditions and update actions, which the field checks the same way: truncate
+    ``datetime.now(UTC)`` first), and so is a stored number that is not a whole count of
+    milliseconds within the years 1 to 9999. A read takes 32- and 64-bit integers,
+    and doubles that hold a whole number exactly (as JavaScript's drivers store large numbers);
+    a write stores a 64-bit integer. ``bsonic.created_at()`` and ``bsonic.updated_at()`` take it
+    (``codec=``); a TTL index does not, since MongoDB expires documents only by BSON dates.
+
+    Example::
+
+        class Event(bsonic.Model, collection="events"):
+            at: Attr[datetime] = field(codec=bsonic.EpochMillisCodec())
+            updated: Attr[datetime] = bsonic.updated_at(codec=bsonic.EpochMillisCodec())
+    """
+
+    @override
+    def validate(self, value: Any) -> _dt.datetime:
+        """Takes an aware ``datetime`` of whole milliseconds, and returns it in UTC."""
+        if not isinstance(value, _dt.datetime):
+            raise ValueError(f"expected datetime, got {type(value).__name__}")  # noqa: TRY004 - codecs raise ValueError
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError(
+                "datetimes must be aware (have a time zone), such as datetime.now(UTC): epoch milliseconds count "
+                "from a time in UTC, and a naive datetime does not say which time it is"
+            )
+        if value.microsecond % 1000:
+            raise ValueError(
+                "has microseconds that milliseconds cannot hold: round it to the millisecond first "
+                "(value.replace(microsecond=value.microsecond // 1000 * 1000))"
+            )
+        if value.tzinfo is not _dt.UTC:
+            try:
+                value = value.astimezone(_dt.UTC)
+            except OverflowError:
+                raise ValueError("is outside the years 1 to 9999 in UTC, which Python's datetime holds") from None
+        return value
+
+    @override
+    def encode(self, value: _dt.datetime) -> Int64:
+        """The milliseconds since the epoch, as a 64-bit integer."""
+        return Int64((self.validate(value) - _EPOCH) // _MILLISECOND)
+
+    @override
+    def decode(self, value: Any) -> _dt.datetime:
+        """The datetime (in UTC) of a stored count of milliseconds."""
+        if type(value) is float:
+            if not value.is_integer() or abs(value) > _EXACT_DOUBLE:
+                raise ValueError("a double that is not a whole number of milliseconds")
+            value = int(value)
+        elif not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"expected an integer of milliseconds, got {type(value).__name__}")
+        if not _LEAST <= value <= _MOST:
+            raise ValueError("milliseconds outside the years 1 to 9999, which Python's datetime holds")
+        return _EPOCH + _dt.timedelta(milliseconds=value)
+
+    @override
+    def describe(self) -> str:
+        """``datetime (epoch milliseconds)``."""
+        return "datetime (epoch milliseconds)"
+
+    def __repr__(self) -> str:
+        return "EpochMillisCodec()"
+
+    def __eq__(self, other: object) -> bool:
+        return type(other) is type(self)
+
+    def __hash__(self) -> int:
+        return hash(type(self))

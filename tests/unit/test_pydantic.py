@@ -976,6 +976,60 @@ async def test_stacked_hook_decorators_run_one_method_for_each_event_of_a_pydant
     assert EVICTED == ["a", "b", "b"]
 
 
+# ---- datetimes stored as epoch milliseconds -------------------------------------------------------
+
+MILLIS = bsonic.UseCodec(bsonic.EpochMillisCodec())
+
+
+class Measurement(bsonic.PydanticModel, collection="measurements"):
+    at: Annotated[datetime, MILLIS]
+    created: Annotated[datetime | None, bsonic.CreatedAt(), MILLIS] = None
+    updated: Annotated[datetime | None, bsonic.UpdatedAt(), MILLIS] = None
+
+
+async def test_epoch_millis_store_a_pydantic_models_datetimes_as_milliseconds() -> None:
+    at = datetime(2024, 5, 1, 12, 30, 15, 123000, tzinfo=timezone(timedelta(hours=2)))
+    async with memory_client() as client:
+        made = await Measurement.create(client, at=at)
+        assert made.at == at
+        assert made.at.tzinfo is UTC  # as stored: a read returns it in UTC
+        stored = await client.model(Measurement).collection.find_one({"_id": made.id})
+        assert stored is not None
+        assert stored["at"] == 1714559415123
+        assert isinstance(stored["created"], int)
+        assert stored["created"] == stored["updated"]
+        assert made.created is not None
+        assert stored["created"] == int(made.created.timestamp() * 1000)
+        read = await Measurement.get(client, made.id)
+        assert read == made
+        found = await Measurement.find(client, bsonic.attr(Measurement.at) >= at).count()
+        assert found == 1
+        made.at = datetime(2024, 5, 1, 0, 0, 0, 1, tzinfo=UTC)  # pydantic takes it; the write refuses it
+        with pytest.raises(InvalidDocumentError, match="at: has microseconds that milliseconds cannot hold"):
+            await made.save()
+
+
+def test_markers_of_automatic_datetimes_take_epoch_millis_only() -> None:
+    with pytest.raises(TypeError, match=r"Bad\.stamp: bsonic\.UpdatedAt\(\) declares a datetime that bsonic sets"):
+
+        class Bad(bsonic.PydanticModel, collection="bad"):
+            stamp: Annotated[datetime | None, bsonic.UpdatedAt(), bsonic.UseCodec(bsonic.UUIDCodec(legacy="java"))] = (
+                None
+            )
+
+    with pytest.raises(TypeError, match=r"Bad2\.stamp: bsonic\.CreatedAt\(\) marks a field of datetime \| None"):
+
+        class Bad2(bsonic.PydanticModel, collection="bad"):
+            stamp: Annotated[datetime, bsonic.CreatedAt(), MILLIS]
+
+    with pytest.raises(
+        TypeError, match=r"Bad3\.expires: bsonic\.TTL\(\) declares a TTL index, and MongoDB expires documents only by"
+    ):
+
+        class Bad3(bsonic.PydanticModel, collection="bad"):
+            expires: Annotated[datetime, bsonic.TTL(), MILLIS]
+
+
 # ---- discriminators inferred from Literal tags ----------------------------------------------------
 
 

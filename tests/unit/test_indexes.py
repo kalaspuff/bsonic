@@ -133,6 +133,17 @@ def test_indexes_take_mongodb_names_and_stored_paths() -> None:
     assert len(indexes) == 11
 
 
+def test_a_unique_optional_epoch_millis_field_indexes_only_the_documents_that_have_one() -> None:
+    class Login(bsonic.Model, collection="logins"):
+        user: Attr[str]
+        last_seen: Attr[datetime | None] = field(default=None, unique=True, codec=bsonic.EpochMillisCodec())
+
+    index = declared(Login)["Login.last_seen"]
+    assert index.unique
+    # Stored as a number, so two documents without one (null) do not collide.
+    assert index.partial_filter == {"last_seen": {"$type": ["double", "int", "long"]}}
+
+
 def test_a_partial_filter_or_a_collation_adds_a_hash_to_the_name() -> None:
     indexes = declared(Place)
     handle = indexes["Place.handle"]
