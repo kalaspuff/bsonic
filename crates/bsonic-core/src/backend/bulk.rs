@@ -5,8 +5,10 @@
 //! Before 8.0, the `update` and `delete` commands report totals for all their statements, which
 //! cannot say which write matched nothing; a request per write gives each its own answer, and
 //! keeps it a retryable write. Unordered writes outside a session are sent concurrently, up to
-//! [`CONCURRENT_REQUESTS`] at a time; ordered ones, and those of a session (which runs one
-//! operation at a time), one after another, consecutive inserts into one collection together.
+//! [`CONCURRENT_REQUESTS`] at a time, but for the commands of the inserts into one collection,
+//! which go one after another as the driver sends those of one `insert_many`; ordered ones, and
+//! those of a session (which runs one operation at a time), one after another, consecutive inserts
+//! into one collection together.
 //!
 //! bsonic splits the writes into commands itself, at or under the limits the driver splits at
 //! ([`MAX_COMMAND_WRITES`], [`MAX_INSERT_BYTES`], [`MAX_BULK_BYTES`]), so that each request is one
@@ -399,15 +401,22 @@ pub async fn write_each<B: Backend + ?Sized>(
             }
         }
     } else {
-        let mut answers = stream::iter(requests(writes, false))
-            .map(|request| {
-                let positions = request.positions();
-                let command = commands.command(run(backend, request, false, None));
-                async move { (positions, command.await) }
+        let mut answers = stream::iter(lanes(requests(writes, false)))
+            .map(|lane| async move {
+                let mut answers = Vec::with_capacity(lane.len());
+                for request in lane {
+                    let positions = request.positions();
+                    // `None`: stopped before it was sent, and so is every request after it.
+                    let Some(answered) = commands.command(run(backend, request, false, None)).await else {
+                        break;
+                    };
+                    answers.push((positions, answered));
+                }
+                answers
             })
             .buffer_unordered(CONCURRENT_REQUESTS);
-        while let Some((positions, answered)) = answers.next().await {
-            if let Some(answered) = answered {
+        while let Some(answers) = answers.next().await {
+            for (positions, answered) in answers {
                 record(&mut output, &positions, answered, false);
             }
         }
@@ -487,6 +496,29 @@ fn requests(writes: Vec<Write>, in_order: bool) -> Vec<Request> {
             Request::Inserts { namespace, positions, documents }
         })
         .collect()
+}
+
+/// The requests of an unordered write in the lanes [`write_each`] sends concurrently: the inserts
+/// into each collection in one, one command after another (as the driver sends the commands of one
+/// `insert_many`, so that a large insert holds one connection and one message at a time), and
+/// every other request in a lane of its own.
+fn lanes(requests: Vec<Request>) -> Vec<Vec<Request>> {
+    let mut lanes: Vec<Vec<Request>> = Vec::new();
+    let mut inserts: HashMap<Namespace, usize> = HashMap::new();
+    for request in requests {
+        let lane = match &request {
+            Request::Inserts { namespace, .. } => *inserts.entry(namespace.clone()).or_insert_with(|| {
+                lanes.push(Vec::new());
+                lanes.len() - 1
+            }),
+            Request::One { .. } => {
+                lanes.push(Vec::new());
+                lanes.len() - 1
+            }
+        };
+        lanes[lane].push(request);
+    }
+    lanes
 }
 
 /// What a request's writes did, in its order: an outcome each, and the write concern error of
@@ -993,6 +1025,29 @@ mod tests {
         // Other writes and other collections in between, unordered.
         let writes = vec![insert("a", 1), update("a", 2), insert("a", 3), insert("b", 4), insert("a", 5)];
         assert_eq!(grouped_within(&writes, false, 2, usize::MAX), [vec![0, 2], vec![1], vec![3], vec![4]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_commands_of_the_inserts_into_one_collection_go_one_after_another() {
+        // Lanes: the inserts into each collection in one, every other request in its own.
+        let writes = vec![insert("a", 1), update("a", 2), insert("b", 3), insert("a", 4)];
+        let positions: Vec<Vec<Vec<usize>>> =
+            lanes(requests(writes, true)).iter().map(|lane| lane.iter().map(Request::positions).collect()).collect();
+        assert_eq!(positions, [vec![vec![0], vec![3]], vec![vec![1]], vec![vec![2]]]);
+
+        // An unordered insert of two commands, each answered 5 s after it is sent, with an update
+        // that takes as long beside them: the second command waits for the first.
+        let backend = Scripted::default();
+        let mut writes = vec![insert("a", 600)];
+        writes.extend((1..MAX_COMMAND_WRITES).map(|_| insert("a", 1)));
+        writes.extend([insert("a", 601), insert("a", 1), update("a", 602)]);
+        let started = tokio::time::Instant::now();
+        let output = write_each(&backend, writes, false, None, &Arc::default()).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        assert!(output.outcomes.iter().all(|outcome| *outcome != WriteOutcome::NotSent));
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1], "insert_many a [601, 1]");
     }
 
     #[test]

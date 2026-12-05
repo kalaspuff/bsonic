@@ -21,7 +21,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   writes that may have been sent, so that their next write settles them
   ([#38](https://github.com/kalaspuff/bsonic/issues/38)).
 - bsonic splits bulk writes and large `insert_many()` calls into commands itself, at or under the
-  limits the driver splits at, so that it knows which commands were sent.
+  limits the driver splits at, so that it knows which commands were sent. It sends them one after
+  another, as the driver did: the commands of an unordered `insert_many()` too.
 
 ### Features
 

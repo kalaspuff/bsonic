@@ -30,7 +30,9 @@ write's answer can also be lost after the server applied it.
 * **bsonic splits the commands.** The core splits a batch into the commands it sends, at or under
   the server's limits, where the driver would split them (100,000 writes; 48 MB, less room for the
   command): a `bulkWrite` command for each such part, one after another, and an `insert_many` for
-  each part of the inserts into a collection. So each request is one command, and a cancelled batch
+  each part of the inserts into a collection, one after another as the driver sends them (so that
+  a large insert holds one connection and one message at a time, beside the other requests of an
+  unordered batch). So each request is one command, and a cancelled batch
   finishes the commands it sent and never sends the others
   ([ADR 0021](0021-unknown-write-outcomes.md)).
 * **A write is the write of one document.** Each write of a batch is prepared by the repository's
