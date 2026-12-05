@@ -406,7 +406,8 @@ impl MemoryBackend {
         let in_transaction = session.is_some_and(MemorySession::in_transaction_now);
         let what = Use::of(command.name);
         let named = command.namespace.into_iter().chain(command.namespaces.iter().copied());
-        if let Some(refusal) = named.into_iter().find_map(|namespace| namespaces::check(namespace, what, in_transaction))
+        if let Some(refusal) =
+            named.into_iter().find_map(|namespace| namespaces::check(namespace, what, in_transaction))
         {
             return Some(refusal);
         }
@@ -414,11 +415,9 @@ impl MemoryBackend {
             return None;
         }
         let error = match command.read_concern? {
-            "linearizable" => Error::server(
-                123,
-                Some(code_name(123)),
-                "node needs to be a replica set member to use read concern",
-            ),
+            "linearizable" => {
+                Error::server(123, Some(code_name(123)), "node needs to be a replica set member to use read concern")
+            }
             "snapshot" => Error::standalone_snapshot(),
             _ => return None,
         };
@@ -1658,7 +1657,7 @@ impl Backend for MemoryBackend {
             }
             return Ok(CursorPage { batch: Batch::new(array), cursor: None });
         }
-        Ok(cursor::page(self, namespace, found, batch_size))
+        Ok(cursor::page(self, namespace, found, batch_size, None))
     }
 
     async fn find_one(
@@ -1855,7 +1854,8 @@ impl Backend for MemoryBackend {
                                 None,
                             ))
                         }
-                        (Ok(Planned::Insert(document)), _) => match insert(state, namespace, document, writer, version) {
+                        (Ok(Planned::Insert(document)), _) => match insert(state, namespace, document, writer, version)
+                        {
                             Ok(_) => Ok(WriteOutcome::Inserted),
                             Err(Failure::Refused(error)) if error.code != Some(251) => Err(as_write_error(error, None)),
                             Err(failure) => return refused(failure, Some(next)),
@@ -2181,13 +2181,29 @@ impl Backend for MemoryBackend {
                 };
                 let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
                 let catalog = StateCatalog { state, database: &namespace.database, reader };
-                let results = pipeline.run(&docs, &catalog, &context).map_err(engine_error);
-                Step::Done(results.and_then(|results| {
-                    results.iter().map(|document| raw(document).map(Arc::new)).collect::<Result<Vec<Stored>>>()
-                }))
+                // The server reports an error of running the pipeline in the batch that would
+                // hold the next document: this command's or a getMore's.
+                let (results, error) = pipeline.run_until_error(&docs, &catalog, &context);
+                let results =
+                    match results.iter().map(|document| raw(document).map(Arc::new)).collect::<Result<Vec<_>>>() {
+                        Ok(results) => results,
+                        Err(error) => return Step::Done(Err(error)),
+                    };
+                let error = match error {
+                    Some(error) if cursor::fails_first_batch(&results, request.batch_size) => {
+                        return Step::Done(Err(engine_error(mql::projection::context(
+                            error,
+                            "PlanExecutor error during aggregation",
+                        ))));
+                    }
+                    error => error
+                        .map(|error| engine_error(mql::projection::context(error, "Executor error during getMore"))),
+                };
+                Step::Done(Ok((results, error)))
             })
             .await?;
-        Ok(cursor::page(self, namespace, found, request.batch_size))
+        let (found, error) = found;
+        Ok(cursor::page(self, namespace, found, request.batch_size, error))
     }
 
     async fn create_indexes(&self, namespace: &Namespace, indexes: Vec<IndexSpec>) -> Result<Vec<String>> {
@@ -2220,7 +2236,7 @@ impl Backend for MemoryBackend {
                     .unwrap_or_default()))
             })
             .await?;
-        Ok(cursor::page(self, namespace, specs, None))
+        Ok(cursor::page(self, namespace, specs, None, None))
     }
 
     async fn drop_index(&self, namespace: &Namespace, name: &str) -> Result<()> {

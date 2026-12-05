@@ -67,14 +67,19 @@ pub(super) fn check(namespace: &Namespace, what: Use, in_transaction: bool) -> O
     }
     let unreadable = matches!(collection, "system.profile" | "system.views");
     if in_transaction && unreadable {
-        return refused(263, format!("Cannot run command against the '{}' collection in a transaction.", full()), false);
+        return refused(
+            263,
+            format!("Cannot run command against the '{}' collection in a transaction.", full()),
+            false,
+        );
     }
     if what == Use::Read || matches!(namespace.database.as_str(), "admin" | "config" | "local") {
         return None;
     }
     let length = namespace.database.len() + 1 + collection.len();
     if length > MAX_NAMESPACE_BYTES {
-        let message = format!("Fully qualified namespace is too long. Namespace: {} Max: {MAX_NAMESPACE_BYTES}", full());
+        let message =
+            format!("Fully qualified namespace is too long. Namespace: {} Max: {MAX_NAMESPACE_BYTES}", full());
         return refused(73, message, true);
     }
     if let Some(name) = collection.strip_prefix("system.") {
@@ -119,7 +124,7 @@ mod tests {
 
     fn refusal(collection: &str, what: Use, in_transaction: bool) -> Option<(i32, String, bool)> {
         check(&Namespace::new("db", collection), what, in_transaction)
-            .map(|refusal| (refusal.error.code.unwrap_or_default(), refusal.error.message, refusal.aborts))
+            .map(|refusal| (refusal.error.code.unwrap_or_default(), refusal.error.message.clone(), refusal.aborts))
     }
 
     #[test]
@@ -145,7 +150,10 @@ mod tests {
         assert_eq!(refusal(&long, Use::Write, false), None);
         let longer = format!("{long}x");
         let (code, message, _) = refusal(&longer, Use::Write, false).expect("refused");
-        assert_eq!((code, message), (73, format!("Fully qualified namespace is too long. Namespace: db.{longer} Max: 255")));
+        assert_eq!(
+            (code, message),
+            (73, format!("Fully qualified namespace is too long. Namespace: db.{longer} Max: 255"))
+        );
     }
 
     #[test]

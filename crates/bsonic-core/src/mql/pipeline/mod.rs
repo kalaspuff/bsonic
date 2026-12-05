@@ -33,7 +33,7 @@ use self::stage::Stage;
 use super::dependencies::{Dependencies, Modified, is_path_prefix_of};
 use super::depth;
 use super::document::{Fields, Val};
-use super::error::{Error, Result};
+use super::error::{Error, Result, codes};
 use super::expression::{Context, Engine, Expression, evaluate_variables};
 use super::field_path;
 use super::find::{is_simple_id_query, reads_id_index};
@@ -153,6 +153,8 @@ pub struct Pipeline {
     slots: usize,
     /// The query layer reads the documents through the index of `_id`.
     id_index: bool,
+    /// The release whose engine runs it.
+    version: Version,
 }
 
 /// What the query layer fetches of the documents (`buildProjectionForPushdown`): the fields the
@@ -232,7 +234,7 @@ impl Pipeline {
             if id_lookup || options.version < Version::V8_0 { 0 } else { slot_stages(&query, &stages, no_fields) };
         let id_index = options.collator.is_simple()
             && matches!(query.first(), Some(Stage::Match(stage)) if reads_id_index(Doc::Owned(&stage.spec)));
-        Ok(Pipeline { query, fetch, stages, slots, id_index })
+        Ok(Pipeline { query, fetch, stages, slots, id_index, version: options.version })
     }
 
     /// Whether the server's query layer reads the documents through the index of `_id` when it is
@@ -246,10 +248,31 @@ impl Pipeline {
     /// the collections `$lookup` names from `catalog`. Errors are the server's, which reports
     /// those of running the pipeline inside a "PlanExecutor error".
     pub fn run(&self, documents: &[Doc<'_>], catalog: &dyn Catalog, context: &Context) -> Result<Vec<Document>> {
-        self.stream(documents, catalog, context)
-            .map(|item| item.map(Item::into_document))
-            .collect::<Result<Vec<_>>>()
-            .map_err(|error| projection::context(error, "PlanExecutor error during aggregation"))
+        match self.run_until_error(documents, catalog, context) {
+            (results, None) => Ok(results),
+            (_, Some(error)) => Err(projection::context(error, "PlanExecutor error during aggregation")),
+        }
+    }
+
+    /// Runs the pipeline as [`Pipeline::run`] does, and returns the documents it returned before
+    /// it failed, with its failure: the server reports that failure in the batch that would
+    /// have held the next document (the first batch: "PlanExecutor error during aggregation";
+    /// a `getMore`: "Executor error during getMore"), and the error is returned without that
+    /// context.
+    pub fn run_until_error(
+        &self,
+        documents: &[Doc<'_>],
+        catalog: &dyn Catalog,
+        context: &Context,
+    ) -> (Vec<Document>, Option<Error>) {
+        let mut results = Vec::new();
+        for item in self.stream(documents, catalog, context) {
+            match item.and_then(into_result) {
+                Ok(document) => results.push(document),
+                Err(error) => return (results, Some(error)),
+            }
+        }
+        (results, None)
     }
 
     /// The documents the pipeline returns, pulled through its stages one at a time.
@@ -270,9 +293,122 @@ impl Pipeline {
             Fetch::Nothing => Box::new(stream.map(|item| item.map(|_| Item::Bson(Document::new())))),
         };
         for (index, stage) in self.stages.iter().enumerate() {
+            if index == self.slots {
+                // The stages the query layer does not run read its documents ahead.
+                stream = Box::new(ReadAhead::new(stream, self.version));
+            }
             stream = run_stage(stage, stream, catalog, if index < self.slots { slots } else { classic });
         }
         stream
+    }
+}
+
+/// The documents of the query layer as the stages after it read them (`DocumentSourceCursor`):
+/// in batches, so that an error of the query layer fails the read of the first document of the
+/// batch that meets it, and the documents of that batch before it are lost. MongoDB 7.0 reads 4
+/// MiB of documents at a time; 8.0 reads 32 documents first and twice as many each time after,
+/// up to 4 MiB (`internalDocumentSourceCursorInitialBatchSize`). The bytes are counted as the
+/// documents' BSON where the query layer returns stored documents, as a server counts its own
+/// representation of them: about the same.
+struct ReadAhead<'a> {
+    inner: Stream<'a>,
+    batch: std::vec::IntoIter<Item<'a>>,
+    next_size: Option<usize>,
+    done: bool,
+}
+
+/// The most bytes of documents a read ahead holds (`internalDocumentSourceCursorBatchSizeBytes`).
+const READ_AHEAD_BYTES: usize = 4 * 1024 * 1024;
+
+impl<'a> ReadAhead<'a> {
+    fn new(inner: Stream<'a>, version: Version) -> Self {
+        let next_size = match version {
+            Version::V7_0 => None,
+            Version::V8_0 => Some(32),
+        };
+        ReadAhead { inner, batch: Vec::new().into_iter(), next_size, done: false }
+    }
+}
+
+impl<'a> Iterator for ReadAhead<'a> {
+    type Item = Result<Item<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(item) = self.batch.next() {
+            return Some(Ok(item));
+        }
+        if self.done {
+            return None;
+        }
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        while self.next_size.is_none_or(|size| batch.len() < size) && bytes < READ_AHEAD_BYTES {
+            match self.inner.next() {
+                Some(Ok(item)) => {
+                    if let Item::Stored(Doc::Raw(document)) = &item {
+                        bytes += document.as_bytes().len();
+                    }
+                    batch.push(item);
+                }
+                Some(Err(error)) => {
+                    self.done = true;
+                    return Some(Err(error));
+                }
+                None => {
+                    self.done = true;
+                    break;
+                }
+            }
+        }
+        self.next_size = self.next_size.map(|size| size.saturating_mul(2));
+        self.batch = batch.into_iter();
+        self.batch.next().map(Ok)
+    }
+}
+
+/// The most levels a result may nest, the root included (`BSONDepth::getMaxAllowableDepth`).
+const MAX_RESULT_LEVELS: usize = 200;
+
+/// A document the pipeline returns, as the server converts it to BSON for its reply
+/// (`Document::toBson`): refused when a document or array it built stands more than
+/// [`MAX_RESULT_LEVELS`] levels deep, the root included. Stored documents, and the parts of them
+/// a stage put in a document it built, are appended as they are: each counts as one level where
+/// it stands, and what nests inside it is not counted.
+fn into_result(item: Item<'_>) -> Result<Document> {
+    if let Item::Fields(fields) = &item
+        && fields_too_deep(fields, 1)
+    {
+        return Err(Error::server(
+            codes::OVERFLOW,
+            format!(
+                "cannot convert document to BSON because it exceeds the limit of {MAX_RESULT_LEVELS} levels of nesting"
+            ),
+        ));
+    }
+    Ok(item.into_document())
+}
+
+/// Whether a document a stage built, at `level`, nests too deep. The recursion stops past
+/// [`MAX_RESULT_LEVELS`], however deep the value.
+fn fields_too_deep(fields: &Fields, level: usize) -> bool {
+    level > MAX_RESULT_LEVELS || fields.iter().any(|(_, value)| val_too_deep(value, level + 1))
+}
+
+fn val_too_deep(value: &Val, level: usize) -> bool {
+    match value {
+        Val::Doc(fields) => fields_too_deep(fields, level),
+        Val::Array(items) => level > MAX_RESULT_LEVELS || items.iter().any(|item| val_too_deep(item, level + 1)),
+        Val::Bson(value) => stored_too_deep(value, level),
+    }
+}
+
+/// Whether a value as stored, at `level` in a document a stage built, stands too deep: a
+/// document is appended as it is, an array element by element.
+fn stored_too_deep(value: &Bson, level: usize) -> bool {
+    match value {
+        Bson::Document(_) => level > MAX_RESULT_LEVELS,
+        Bson::Array(items) => level > MAX_RESULT_LEVELS || items.iter().any(|item| stored_too_deep(item, level + 1)),
+        _ => false,
     }
 }
 

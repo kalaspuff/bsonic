@@ -467,6 +467,7 @@ pub fn cases() -> Vec<Case> {
     cases.extend(sorts_after_limits());
     cases.extend(expr_matches());
     cases.extend(results_depth());
+    cases.extend(read_ahead());
     cases
 }
 
@@ -511,6 +512,38 @@ fn results_depth() -> Vec<Case> {
     cases.push(pipeline("results/only-the-documents-too-deep-fail", &[doc! {"_id": 1}], later.clone()));
     cases.push(pipeline("results/the-first-document-too-deep-fails", &docs, later));
     cases
+}
+
+/// The stages the query layer does not run read its documents ahead, in batches: an error of the
+/// query layer comes before the errors later stages meet with the documents before it in its
+/// batch. MongoDB 7.0 reads 4 MiB at a time; 8.0 reads 32 documents, then 64, 128, ...
+fn read_ahead() -> Vec<Case> {
+    // A `$match` of the query layer fails on the document `query` (dividing by zero), a `$set`
+    // after it on `stage` (adding a string).
+    let failing = |count: i32, query: i32, stage: i32| -> Vec<Document> {
+        (0..count)
+            .map(|id| {
+                let w = if id == stage { Bson::from("x") } else { Bson::from(1) };
+                doc! {"_id": id, "z": i32::from(id != query), "w": w}
+            })
+            .collect()
+    };
+    let stages = vec![
+        doc! {"$match": {"$expr": {"$gt": [{"$divide": [1, "$z"]}, 0]}}},
+        doc! {"$set": {"v": {"$add": [1, "$w"]}}},
+    ];
+    vec![
+        pipeline("read-ahead/query-errors-come-before-later-stages-errors", &failing(10, 5, 2), stages.clone()),
+        pipeline("read-ahead/later-stages-errors-of-documents-read-before", &failing(40, 35, 2), stages.clone()),
+        pipeline("read-ahead/the-second-batch-is-read-after-the-first", &failing(100, 90, 40), stages.clone()),
+        pipeline("read-ahead/the-third-batch-is-read-after-the-second", &failing(150, 120, 95), stages),
+        // Without stages after it, the query layer's documents are returned as they are read.
+        pipeline(
+            "read-ahead/not-without-later-stages",
+            &failing(10, 5, 2),
+            vec![doc! {"$match": {"$expr": {"$gt": [{"$divide": [1, "$z"]}, {"$add": [-1, "$w"]}]}}}],
+        ),
+    ]
 }
 
 /// `$match` with `$expr`: where the optimizer moves it, its errors, and the engine that runs it.
