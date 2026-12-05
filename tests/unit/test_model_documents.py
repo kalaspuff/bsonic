@@ -313,6 +313,23 @@ def test_raw_documents_are_written_as_they_are() -> None:
     assert _core.encode(wide) == bytes(wide)
 
 
+def test_strict_encoding_checks_the_keys_of_raw_documents() -> None:
+    # A RawDocument of untrusted bytes is a mapping too: strict encoding (from_document()) walks it.
+    hostile = _core.RawDocument(encode({"name": "x", "$where": "sleep(1000)"}))
+    nested = _core.RawDocument(encode({"a.b": 1}))
+    with pytest.raises(bsonic.InvalidDocumentError, match="must not start with '\\$'"):
+        _core.encode(hostile, strict=True)
+    with pytest.raises(bsonic.InvalidDocumentError, match="must not contain '\\.'"):
+        _core.encode({"inner": nested}, strict=True)
+    with pytest.raises(bsonic.InvalidDocumentError, match="must not start with '\\$'"):
+        Named.from_document(hostile)
+    assert _core.encode(_core.RawDocument(encode({"n": 1})), strict=True) == encode({"n": 1})
+
+
+class Named(bsonic.Document):
+    name: Attr[str]
+
+
 def diff(new: dict[str, Any], old: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     set_doc, unset_doc = _core.diff_documents(_core.RawDocument(encode(new)), encode(old))
     return (set_doc.decode() if set_doc else None, unset_doc.decode() if unset_doc else None)
