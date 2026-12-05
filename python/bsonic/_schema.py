@@ -705,6 +705,57 @@ def _tagged_spec(classes: list[type], discriminator: str, where: str) -> TypeSpe
     )
 
 
+def _inferred_discriminator(classes: list[type], where: str) -> str | None:
+    """The field that tells a union of documents apart without ``discriminator=``, or ``None``.
+
+    It is a field that every member declares as a ``Literal`` of one value, under the same stored
+    name, with a value of its own in each member (``kind: Literal["card"]``, ``kind:
+    Literal["transfer"]``): the discriminator that ``discriminator="kind"`` would name.
+
+    Raises:
+        TypeError: Several fields would do, so the union must name one.
+    """
+    tags = [_literal_tags(cls, where) for cls in classes]
+    found: list[str] = []
+    for name in tags[0]:  # in the first member's order
+        entries = [members.get(name) for members in tags]
+        if any(entry is None for entry in entries):
+            continue
+        keys = {entry[0] for entry in entries if entry is not None}
+        values = [entry[1] for entry in entries if entry is not None]
+        if len(keys) == 1 and len(set(values)) == len(values):  # (True and 1 are one value, as for the plans)
+            found.append(name)
+    if len(found) > 1:
+        names = " | ".join(cls.__name__ for cls in classes)
+        fields = " and ".join(repr(name) for name in found)
+        spelled = "Field(discriminator=...)" if any(is_pydantic(cls) for cls in classes) else "field(discriminator=...)"
+        raise TypeError(
+            f"{where}: {names}: the fields {fields} each tell the members apart (a Literal of one value in each); "
+            f"name the one that does with {spelled}"
+        )
+    return found[0] if found else None
+
+
+def _literal_tags(cls: type, where: str) -> dict[str, tuple[str, Any]]:
+    """The fields of ``cls`` declared as a ``Literal`` of one tag value: name → (stored name, value)."""
+    if is_pydantic(cls):
+        from bsonic._pydantic import _resolve_annotations
+
+        _resolve_annotations(cls)  # pyrefly: ignore[bad-argument-type]
+        names: Iterable[str] = list(cls.__pydantic_fields__)  # pyrefly: ignore[missing-attribute]
+    else:
+        names = list(type.__getattribute__(cls, "__bsonic_infos__"))
+    tags: dict[str, tuple[str, Any]] = {}
+    for name in names:
+        try:
+            found = _discriminator_of(cls, name, where)
+        except TypeError:  # a Literal of another type of value: no tag
+            continue
+        if found is not None:
+            tags[name] = found
+    return tags
+
+
 def _discriminator_of(cls: type, name: str, where: str) -> tuple[str, Any] | None:
     """The stored name and the ``Literal`` value of the field ``name`` of the document class ``cls``."""
     if is_pydantic(cls):
@@ -824,6 +875,12 @@ def resolve_type(
         elif discriminator is not None:
             classes = [_document_class(member, where) for member in members]
             inner = _tagged_spec(classes, discriminator, where)
+        elif (
+            len(members) > 1
+            and all(_is_document_class(member) for member in members)
+            and (inferred := _inferred_discriminator(members, where))
+        ):
+            inner = _tagged_spec(members, inferred, where)
         elif len(members) == 1:
             inner = resolve_type(members[0], where, discriminator=discriminator, fallback=fallback)
         else:

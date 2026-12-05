@@ -88,6 +88,12 @@ class Order(bsonic.PydanticModel, collection="orders"):
     payment: Card | Invoice = Field(discriminator="kind")
 
 
+class Checkout(bsonic.PydanticModel, collection="orders"):
+    """Order without discriminator=: the members' kind tells them apart (inferred)."""
+
+    payment: Card | Invoice
+
+
 async def stored(client: bsonic.Client, model: type[bsonic.PydanticModel], id: Any) -> dict[str, Any]:
     document = await client.model(model).collection.find_one({"_id": id})
     assert document is not None
@@ -264,6 +270,13 @@ async def test_polymorphic_models_read_as_their_classes(models: bsonic.Client) -
     assert (await stored(models, Order, order.id))["payment"] == {"kind": "card", "last4": "1"}
     assert await Order.find(models, bsonic.F("payment.kind") == "card").count() == 1
     assert (await Order.get(models, order.id)) == order
+    checkout = await Checkout.create(models, payment=Invoice(number=9))
+    assert (await stored(models, Checkout, checkout.id))["payment"] == {"kind": "invoice", "number": 9}
+    assert await Checkout.get(models, checkout.id) == checkout
+    found = await models.model(Checkout).get_or_raise(order.id)  # Order's document
+    assert isinstance(found.payment, Card)
+    assert await Checkout.find(models, bsonic.attr(Checkout.payment) == Invoice(number=9)).count() == 1
+    assert await Order.find(models, bsonic.attr(Order.payment) == Invoice(number=9)).count() == 1
 
 
 # ---- observability --------------------------------------------------------------------------------

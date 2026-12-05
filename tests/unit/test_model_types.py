@@ -535,11 +535,124 @@ def test_union_members_must_have_distinct_discriminators() -> None:
             item: Attr[Circle | Square] = field(discriminator="shape")
 
 
+class Point(bsonic.Document):
+    x: Attr[float]
+
+
+class Line(bsonic.Document):
+    length: Attr[float]
+
+
 def test_ambiguous_unions_of_documents_are_refused() -> None:
-    with pytest.raises(TypeError, match="Circle and Square are both stored as BSON object"):
+    with pytest.raises(
+        TypeError, match=r"Point and Line are both stored as BSON object.*field\(discriminator=\.\.\.\)"
+    ):
 
         class Bad(bsonic.Document):
-            item: Attr[Circle | Square]
+            item: Attr[Point | Line]
+
+    with pytest.raises(TypeError, match="Circle and Line are both stored as BSON object"):
+
+        class Bad2(bsonic.Document):
+            item: Attr[Circle | Line]  # Line has no kind
+
+
+# ---- discriminators inferred from Literal tags ------------------------------------------------
+
+
+class Sketch(bsonic.Model, collection="sketches"):
+    """``Drawing`` without ``discriminator=``: its documents' ``kind`` tells them apart all the same."""
+
+    shapes: Attr[list[Circle | Square]] = field(default_factory=list)
+    main: Attr[Circle | Square | None] = field(default=None)
+    labels: Attr[dict[str, Circle | Square]] = field(default_factory=dict)
+
+
+def test_a_union_of_documents_with_literal_tags_infers_its_discriminator() -> None:
+    explicit = schema_of(Drawing).fields
+    inferred = schema_of(Sketch).fields
+    for name in ("shapes", "main"):
+        assert inferred[name].type.name == explicit[name].type.name
+        assert inferred[name].type.bson == explicit[name].type.bson
+    assert inferred["main"].type.inner is not None
+    assert inferred["main"].type.inner.form == "tagged"
+    assert inferred["labels"].type.element is not None
+    assert inferred["labels"].type.element.form == "tagged"
+    sketch = Sketch(shapes=[Circle(radius=1), Square(side=2)], main=Square(side=3), labels={"a": Circle(radius=4)})
+    document = sketch.to_document()
+    assert document["shapes"] == [{"kind": "circle", "radius": 1.0}, {"kind": "square", "side": 2.0}]
+    back = Sketch.from_document(document)
+    assert back == sketch
+    assert isinstance(back.shapes[1], Square)
+    assert isinstance(back.labels["a"], Circle)
+
+
+def test_an_inferred_discriminator_reads_and_refuses_as_an_explicit_one() -> None:
+    document = {"_id": ObjectId(), "main": {"kind": "hexagon"}}
+    for model in (Drawing, Sketch):
+        with pytest.raises(DocumentDecodeError, match=r"a discriminator value that Circle \| Square does not declare"):
+            model.from_document(document)
+        with pytest.raises(DocumentDecodeError, match="without the discriminator"):
+            model.from_document({**document, "main": {"side": 1.0}})
+    with pytest.raises(bsonic.ValidationError, match=r"expected Circle \| Square"):
+        Sketch(main=Point(x=1))  # type: ignore[arg-type]
+
+
+def test_conditions_on_an_inferred_union_compile_as_on_an_explicit_one() -> None:
+    for explicit, inferred in (
+        (Drawing.main == Square(side=3), Sketch.main == Square(side=3)),
+        (Drawing.shapes.contains(Circle(radius=1)), Sketch.shapes.contains(Circle(radius=1))),
+        (Drawing.main.radius > 1, Sketch.main.radius > 1),
+    ):
+        assert compile_filter(explicit, Drawing) == compile_filter(inferred, Sketch)
+    explicit_update = compile_update([Drawing.shapes.append([Square(side=1)])], Drawing).update
+    assert compile_update([Sketch.shapes.append([Square(side=1)])], Sketch).update == explicit_update
+
+
+class Numbered(bsonic.Document):
+    version: Attr[Literal[1]] = field(default=1)
+    kind: Attr[Literal["numbered"]] = field(default="numbered")
+
+
+class Lettered(bsonic.Document):
+    version: Attr[Literal[1]] = field(default=1)  # the same value as Numbered's: it tells nothing apart
+    kind: Attr[Literal["lettered"]] = field(default="lettered")
+
+
+class Abbreviated(bsonic.Document):
+    version: Attr[Literal[1]] = field(default=1)
+    kind: Attr[Literal["abbreviated"]] = field(default="abbreviated", stored_name="k")
+
+
+class Bulleted(bsonic.Document):
+    version: Attr[Literal[2]] = field(default=2)
+    kind: Attr[Literal["bulleted"]] = field(default="bulleted")
+
+
+def test_only_a_field_with_a_value_of_its_own_in_each_member_is_inferred() -> None:
+    class Listing(bsonic.Document):
+        items: Attr[Numbered | Lettered | None] = field(default=None)  # kind, not version
+
+    assert Listing.from_document({"items": {"version": 1, "kind": "lettered"}}).items == Lettered()
+    with pytest.raises(TypeError, match=r"Numbered and Abbreviated are both stored as BSON object"):
+
+        class Bad(bsonic.Document):
+            items: Attr[Numbered | Abbreviated]  # kind is stored under another name in each
+
+
+def test_several_fields_that_tell_the_members_apart_are_refused() -> None:
+    with pytest.raises(
+        TypeError,
+        match=r"the fields 'version' and 'kind' each tell the members apart .* field\(discriminator=\.\.\.\)",
+    ):
+
+        class Listing(bsonic.Document):
+            items: Attr[Numbered | Bulleted]
+
+    class Named(bsonic.Document):
+        items: Attr[Numbered | Bulleted] = field(discriminator="kind")
+
+    assert Named(items=Bulleted()).to_document() == {"items": {"version": 2, "kind": "bulleted"}}
 
 
 def test_nested_problems_name_their_path() -> None:

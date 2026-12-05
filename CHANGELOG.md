@@ -39,6 +39,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **Discriminators inferred from `Literal` tags** ([ADR 0031](docs/adr/0031-inferred-discriminators-and-typed-ids.md)).
+  A union of embedded documents without `discriminator=` (`Attr[Card | Transfer]`, or a pydantic
+  `Card | Transfer`), which raised `TypeError` when the class was created, takes the field that each
+  member declares as a `Literal` of one value of its own, under the same name, as `discriminator=`
+  would name it: reads, writes and conditions are the same. A union whose members have several such
+  fields must name one; one whose members have none is refused as before.
+- **`Query.ids(path)`** takes the path of the model's id for its static type
+  (`ids(Account.internal_id)` is a `list[ObjectId]`), and refuses another path with `TypeError`.
+  `ids()` without one is typed `list[Any]`: it was typed by the field named `id`, which is an
+  ordinary field on a model whose id has another name (#90). Only the static type changes.
 - **Datetimes stored as epoch milliseconds** ([ADR 0032](docs/adr/0032-datetimes-as-epoch-milliseconds.md)).
   `bsonic.EpochMillisCodec()` stores a `datetime` field as a 64-bit integer of milliseconds since
   1970-01-01 in UTC, as other programs store `Date.now()`: `field(codec=bsonic.EpochMillisCodec())`,

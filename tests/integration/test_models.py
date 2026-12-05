@@ -8,6 +8,8 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
 
+import pytest
+
 import bsonic
 from bsonic import Attr, _core, field
 
@@ -44,6 +46,20 @@ class Account(bsonic.Model, collection="accounts"):
     shapes: Attr[list[Circle | Square]] = field(default_factory=list, discriminator="kind")
     labels: Attr[dict[str, int]] = field(default_factory=dict)
     tags: Attr[set[str]] = field(default_factory=set)
+
+
+class Sketch(bsonic.Model, collection="sketches"):
+    """Its unions have no discriminator=: the members' kind tells them apart (inferred)."""
+
+    main: Attr[Circle | Square | None] = field(default=None)
+    shapes: Attr[list[Circle | Square]] = field(default_factory=list)
+
+
+class Drawing(bsonic.Model, collection="sketches"):
+    """Sketch's documents, read with discriminator= named."""
+
+    main: Attr[Circle | Square | None] = field(default=None, discriminator="kind")
+    shapes: Attr[list[Circle | Square]] = field(default_factory=list, discriminator="kind")
 
 
 def account(number: int) -> Account:
@@ -91,3 +107,28 @@ async def test_documents_that_do_not_fit_are_reported_by_position(collection: bs
     error = errors[0][1]
     assert isinstance(error, bsonic.DocumentDecodeError)
     assert [problem.path for problem in error.errors] == ["email"]
+
+
+async def test_an_inferred_discriminator_reads_and_queries_as_a_named_one(models: bsonic.Client) -> None:
+    sketches, drawings = models.model(Sketch), models.model(Drawing)
+    made = await sketches.create(Sketch(main=Square(side=3), shapes=[Circle(radius=1), Square(side=2)]))
+    await sketches.create(Sketch(main=Circle(radius=5)))
+    stored = await sketches.collection.find_one({"_id": made.id})
+    assert stored is not None
+    assert stored["main"] == {"kind": "square", "side": 3.0}
+    assert stored["shapes"] == [{"kind": "circle", "radius": 1.0}, {"kind": "square", "side": 2.0}]
+    read = await sketches.get_or_raise(made.id)
+    assert read == made
+    assert [type(shape) for shape in read.shapes] == [Circle, Square]
+    for model, repository in ((Sketch, sketches), (Drawing, drawings)):
+        found = await repository.find(model.main == Square(side=3)).all()
+        assert [sketch.id for sketch in found] == [made.id]
+        assert await repository.find(model.shapes.contains(Circle(radius=1))).count() == 1
+        assert await repository.find(bsonic.F("main.kind") == "circle").count() == 1
+    read.shapes.append(Circle(radius=4))
+    await read.save()
+    assert [type(shape) for shape in (await drawings.get_or_raise(made.id)).shapes] == [Circle, Square, Circle]
+    await sketches.collection.update_one({"_id": made.id}, {"$set": {"main": {"kind": "hexagon"}}})
+    for repository in (sketches, drawings):
+        with pytest.raises(bsonic.DocumentDecodeError, match=r"a discriminator value that Circle \| Square does not"):
+            await repository.get(made.id)

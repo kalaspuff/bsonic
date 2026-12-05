@@ -14,7 +14,7 @@ import binascii
 import hashlib
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Self, cast, overload, override
+from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, overload, override
 
 from bsonic import _core
 from bsonic._schema import is_pydantic, schema_of, subclasses
@@ -23,7 +23,6 @@ from bsonic.errors import BsonicError, DocumentDecodeError, DocumentNotFoundErro
 from bsonic.expressions import (
     _ABSOLUTE,
     _ARRAYS,
-    Attr,
     Condition,
     Path,
     SortKey,
@@ -93,19 +92,6 @@ class Page[M]:
         return len(self.items)
 
 
-class _Identified[I](Protocol):
-    """An instance whose id is ``I`` (for type checkers: ``ids()``)."""
-
-    @property
-    def id(self) -> I: ...
-
-
-class _Of[M](Protocol):
-    """A query of instances of ``M`` (for type checkers: ``ids()``)."""
-
-    def _bsonic_item_(self) -> M: ...
-
-
 class Query[M: _Persistence]:
     """The documents of a model that a filter finds, in an order; immutable, read on demand.
 
@@ -121,7 +107,7 @@ class Query[M: _Persistence]:
         everyone = await adults.all()
         total = await users.find(User.age >= 18).count()
         cities = await users.find(User.active == True).distinct(User.city)  # list[str]
-        ids = await users.find(User.age >= 18).ids()  # the ids, as the model types them
+        ids = await users.find(User.age >= 18).ids(User.id)  # the ids, typed by the id's path (ids(): list[Any])
         cards = await users.find().only(User.name, User.email).all()  # partial instances
         summaries = await users.find().project(UserCard).all()  # list[UserCard]
         page = await users.find().sort(User.created_at.desc()).page_size(20).page()
@@ -147,12 +133,6 @@ class Query[M: _Persistence]:
         "_skip",
         "_sort",
     )
-
-    if TYPE_CHECKING:
-
-        def _bsonic_item_(self) -> M:
-            """The type of the query's instances, for type checkers (see ``ids()``)."""
-            raise NotImplementedError
 
     def __init__(self, repository: Repository[M]) -> None:
         self._repository = repository
@@ -754,29 +734,38 @@ class Query[M: _Persistence]:
             )
         return values
 
-    # Pyright reads a model's `id: Attr[T]` as the protocol's `Attr[T]`, mypy and pyrefly as `T`.
     @overload
-    async def ids[I](self: _Of[_Identified[Attr[I]]]) -> list[I]: ...
+    async def ids(self) -> list[Any]: ...
     @overload
-    async def ids[I](self: _Of[_Identified[I]]) -> list[I]: ...
-    async def ids(self) -> list[Any]:
+    async def ids[I](self, id: Path[I], /) -> list[I]: ...
+    async def ids(self, id: Path[Any] | None = None, /) -> list[Any]:
         """The ids of the documents the query finds, in its order (a read of ``_id`` alone).
 
         Example::
 
-            stale = await Session.find(client, Session.expires_at < now).ids()
+            stale = await Session.find(client, Session.expires_at < now).ids(Session.id)  # list[UUID]
+            products = await Product.find(client).ids()  # list[Any]: the same values
 
         Sort, skip, limit, hint, timeout and comment apply, as to :meth:`all`; the ids are decoded
-        with the model's id type.
+        with the model's id type. Type checkers know a model's id only by the name ``id``, which
+        may be an ordinary field of a model whose id is another one, so ``ids()`` is typed
+        ``list[Any]``; given the id's path (``ids(Account.internal_id)``, ``bsonic.attr(...)`` on
+        a pydantic model), it is typed by the id's field.
+
+        Args:
+            id: The path of the model's id, for the static type; it changes nothing at runtime.
 
         Raises:
+            TypeError: ``id`` is not the path of the model's id.
             DocumentDecodeError: A stored ``_id`` does not fit the model's id type.
         """
         query = self
-        if query._empty():
-            return []
         repository = query._repository
         model = repository.model_class
+        if id is not None:
+            _check_id_path(model, repository._id_name, id)
+        if query._empty():
+            return []
         kind = _value_kind_of(repository._id_path._type())
         ids: list[Any] = []
         errors: list[tuple[str, str]] = []
@@ -1169,6 +1158,17 @@ def _stored_value(document: dict[str, Any], name: str) -> Any:
             return None
         value = value.get(part)
     return value
+
+
+def _check_id_path(model: type, id_name: str, path: object) -> None:
+    """Refuses a path given to ``ids()`` that is not the model's id."""
+    if isinstance(path, Path):
+        typed = cast("Path[Any]", path)
+        owner = typed._model
+        if typed._stored == ("_id",) and owner is not None and (issubclass(model, owner) or issubclass(owner, model)):
+            return
+    shown = repr(path) if isinstance(path, Path) else type(path).__name__
+    raise TypeError(f"ids() takes the path of the id of {model.__name__} ({model.__name__}.{id_name}), got {shown}")
 
 
 def _encode_cursor(keys: Sequence[tuple[str, int, Path[Any] | None]], last: bytes) -> str:
