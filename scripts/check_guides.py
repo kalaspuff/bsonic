@@ -20,6 +20,9 @@ variables of the blocks before it:
 
 A marker takes options after a colon, separated by commas:
 
+* ``<!-- check-setup-file: PATH -->`` is a setup comment whose code is the file's, for a setup
+  long enough that the page's readers should not get it: ``bsonic guide`` prints the usage guide as
+  it is (``scripts/guide_setups/``);
 * ``script``: a complete program of its own, run as ``__main__`` (the setup comments right before
   it come first, and must import what it uses);
 * ``alone``: a module of its own with a client, for a block whose classes or variables would
@@ -68,12 +71,14 @@ PAGES = (
     ROOT / "docs" / "index.md",
     *sorted((ROOT / "docs" / "guides").glob("*.md")),
     ROOT / "python" / "bsonic" / "AGENT_GUIDE.md",
+    ROOT / "skills" / "bsonic" / "SKILL.md",
 )
 PYTHON_VERSION = "3.12"
 
 MARKER = re.compile(r"^<!-- check(?:: (?P<options>[\w ,]+))? -->\s*$")
 OPTION = re.compile(r"^(?:script|alone|server|types|raises [A-Z]\w+)$")
 SETUP = re.compile(r"^<!-- check-setup\s*$")
+SETUP_FILE = re.compile(r"^<!-- check-setup-file: (?P<path>\S+) -->\s*$")
 FENCE = re.compile(r"^```python\s*$")
 # What goes at the top of a module rather than into the body of the async function: classes must
 # be there for bsonic to resolve their annotations. Functions stay in the body, where they see the
@@ -195,6 +200,15 @@ def collect(page: Path) -> list[Program]:
                 module.parts.append(part)
             setups = []
             index = end + 1
+            continue
+        setup_file = SETUP_FILE.match(line)
+        if setup_file is not None:
+            path = ROOT / setup_file["path"]
+            if not path.is_file():
+                sys.exit(f"{page.relative_to(ROOT)}:{index + 1}: {setup_file['path']} does not exist")
+            setups.append(Part(path.read_text(encoding="utf-8"), index + 1))
+            module.parts.append(setups[-1])
+            index += 1
             continue
         if SETUP.match(line):
             end = next((at for at in range(index + 1, len(lines)) if lines[at].strip() == "-->"), None)
