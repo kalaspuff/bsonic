@@ -345,6 +345,7 @@ class Client:
         *,
         command: str | None = None,
         session: Session | None = None,
+        writes: int | None = None,
     ) -> T:
         """Runs one operation: ``perform(stats)`` makes the native call, through middleware and telemetry.
 
@@ -360,6 +361,8 @@ class Client:
                 ``CallStats``); middleware that runs it again calls it again.
             command: The command's name, for ``command()`` (default: the operation's command).
             session: The session it runs in, if any (its transaction's span is the span's parent).
+            writes: The documents of an ``insert_many``: the ``operation.cancelled`` event of a call
+                cancelled once its answer came counts what each did.
         """
         recorder = self._recorder
         if not (
@@ -373,7 +376,7 @@ class Client:
                 return await call
             except asyncio.CancelledError:
                 if operation in WRITES:
-                    self._handed_over(operation, *_names(target)[:2], call)
+                    self._handed_over(operation, *_names(target)[:2], call, writes)
                 raise
             finally:
                 core = self._core_client
@@ -390,9 +393,9 @@ class Client:
         )
         chain = self._middleware
         if not chain:
-            output, _ = await self._observe(request, perform)
+            output, _ = await self._observe(request, perform, writes)
             return output
-        response = await self._chain(chain, 0, request, perform)
+        response = await self._chain(chain, 0, request, perform, writes)
         return response.output
 
     async def _chain(
@@ -401,9 +404,10 @@ class Client:
         index: int,
         request: Request,
         perform: Callable[[CallStats | None], Awaitable[Any]],
+        writes: int | None,
     ) -> Response:
         if index == len(chain):
-            output, record = await self._observe(request, perform)
+            output, record = await self._observe(request, perform, writes)
             return Response(output=output, record=record)
 
         async def call_next(given: Request) -> Response:
@@ -412,7 +416,7 @@ class Client:
                     "middleware must pass call_next() the request it was given: a request names what the "
                     "operation sends, which middleware cannot change (put what middleware share in request.context)"
                 )
-            return await self._chain(chain, index + 1, request, perform)
+            return await self._chain(chain, index + 1, request, perform, writes)
 
         middleware = chain[index]
         response = await middleware(request, call_next)
@@ -425,7 +429,7 @@ class Client:
         return response
 
     async def _observe[T](
-        self, request: Request, perform: Callable[[CallStats | None], Awaitable[T]]
+        self, request: Request, perform: Callable[[CallStats | None], Awaitable[T]], writes: int | None = None
     ) -> tuple[T, OperationRecord]:
         """Runs the native call with statistics, in a span, and records it."""
         stats = _core.CallStats()
@@ -454,7 +458,7 @@ class Client:
             output = await call
         except BaseException as error:
             if isinstance(error, asyncio.CancelledError) and request.operation in WRITES:
-                self._handed_over(request.operation, request.database, request.collection, call)
+                self._handed_over(request.operation, request.database, request.collection, call, writes)
             record = operation_record(
                 request.operation,
                 request.command,
@@ -484,7 +488,9 @@ class Client:
         self._finished(record, None)
         return output, record
 
-    def _handed_over(self, operation: str, database: str | None, collection: str | None, call: object) -> None:
+    def _handed_over(
+        self, operation: str, database: str | None, collection: str | None, call: object, writes: int | None = None
+    ) -> None:
         """Reports a write whose task was cancelled once the event loop handed its outcome over.
 
         The core reports a write cancelled while it runs, and one whose outcome the event loop did not
@@ -493,7 +499,7 @@ class Client:
         """
         if not self.events.wants(EventKind.OPERATION_CANCELLED):
             return
-        event = handed_over(operation, database, collection, call)
+        event = handed_over(operation, database, collection, call, writes)
         if event is not None:
             self.events.emit(EventKind.OPERATION_CANCELLED, *event)
 
@@ -1010,7 +1016,12 @@ class Client:
         native = await _native(self, session)
 
         async def perform(stats: CallStats | None) -> BulkWriteAnswer:
-            answer = await core.bulk_write(writes, ordered=ordered, session=native, stats=stats)
+            call = core.bulk_write(writes, ordered=ordered, session=native, stats=stats)
+            try:
+                answer = await call
+            except asyncio.CancelledError:
+                self._handed_over("bulk_write", *_names(target)[:2], call)
+                raise
             if answered is not None:
                 answered(answer)
             return answer

@@ -11,8 +11,8 @@
 
 Each write is the write of one document that the repository's method of the same name makes,
 with the same hooks, checks, automatic fields and errors, and the writes go to MongoDB together:
-on MongoDB 8.0 and later as one ``bulkWrite`` command across collections (which the driver splits
-at the server's limits), before 8.0 the inserts into each collection as one ``insert_many``, and
+on MongoDB 8.0 and later as one ``bulkWrite`` command across collections (split at the server's
+limits), before 8.0 the inserts into each collection as one ``insert_many``, and
 every other write as a request of its own (each gets its own answer), sent concurrently. Inserts
 alone go as an ``insert_many`` per collection on every version. A batch that writes to several
 databases sends the writes of each database as an operation of its own, so that middleware sees
@@ -53,6 +53,7 @@ from bsonic.errors import (
 from bsonic.models import _get, _Persistence
 from bsonic.repository import _UNCHECKED, Repository, _compiled, _forget, _remember, _run_hooks
 from bsonic.results import BatchWriteResult
+from bsonic.telemetry import _DELETED, _FAILED, _INSERTED, _NOT_SENT, _UPDATED
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -79,8 +80,6 @@ _AFTER: dict[str, str] = {
     "delete": "after_delete",
 }
 
-#: Outcomes of ``CoreClient.bulk_write``.
-_INSERTED, _UPDATED, _DELETED, _FAILED, _NOT_SENT, _UNKNOWN = range(6)
 
 #: Writes of a batch that go in one request: all of them are to collections of one database.
 type Part = Sequence[tuple[Queued, _Prepared]]
@@ -198,7 +197,18 @@ async def write_batch(
     if not prepared:
         return BatchWriteResult()
     late: list[Exception] = []
-    outcomes, concern, error, explained = await _send(prepared, send, ordered, late)
+    begun: set[int] = set()  # the writes of the parts handed to ``send``
+    try:
+        outcomes, concern, error, explained = await _send(prepared, send, ordered, late, begun)
+    except asyncio.CancelledError:
+        # The core finishes what it sent (an ``operation.cancelled`` event says what), and never
+        # sends the rest: the instances remember the writes that may have been sent, as they do
+        # for a single write, so that their next write settles them.
+        for index in begun:
+            write = prepared[index][1]
+            if not write.repository._in_transaction():  # a transaction cancelled is aborted
+                _remember(write)
+        raise
     counts = {"created": 0, "replaced": 0, "updated": 0, "deleted": 0}
     done: list[_Prepared] = []
     failed: dict[int, BsonicError] = {}
@@ -349,13 +359,14 @@ async def _answer(send: Send, part: Part, late: list[Exception]) -> Answer:
 
 
 async def _send(
-    prepared: Part, send: Send, ordered: bool, late: list[Exception]
+    prepared: Part, send: Send, ordered: bool, late: list[Exception], begun: set[int]
 ) -> tuple[list[BulkWriteOutcome], Any, Any, dict[int, Explained]]:
     """Sends the batch: an outcome for each write, and what else the answers said.
 
     It returns the outcomes, the write concern error, the failure that left writes without an
     answer, and the errors of the writes that matched nothing that it read already. What
-    middleware raised after a part was answered goes in ``late`` (:func:`_answer`).
+    middleware raised after a part was answered goes in ``late`` (:func:`_answer`), and the
+    positions of the writes of each part as it is handed to ``send`` in ``begun``.
 
     The writes to each database go in parts of their own (an operation each, which middleware
     sees the database of). MongoDB stops an ordered bulk write only at a write it refuses: a write
@@ -368,7 +379,7 @@ async def _send(
         Exception: Nothing was sent: what the first part raised.
     """
     if not ordered:
-        return await _send_unordered(prepared, send, late)
+        return await _send_unordered(prepared, send, late, begun)
     outcomes: list[BulkWriteOutcome] = []
     concern: Any = None
     error: Any = None
@@ -376,6 +387,7 @@ async def _send(
     while len(outcomes) < len(prepared):
         start = len(outcomes)
         end = next((index + 1 for index in range(start, len(prepared)) if _ends_part(prepared, index)), len(prepared))
+        begun.update(range(start, end))
         try:
             answered, part_concern, part_error = await _answer(send, prepared[start:end], late)
         except Exception as problem:
@@ -400,17 +412,16 @@ async def _send(
 
 
 async def _send_unordered(
-    prepared: Part, send: Send, late: list[Exception]
+    prepared: Part, send: Send, late: list[Exception], begun: set[int]
 ) -> tuple[list[BulkWriteOutcome], Any, Any, dict[int, Explained]]:
     """Sends an unordered batch: in one part, or a part for each database it writes to (each goes on its own)."""
     repository = prepared[0][1].repository
-    if all(write.repository is repository for _, write in prepared):  # one collection
-        outcomes, concern, error = await _answer(send, prepared, late)
-        return outcomes, concern, error, {}
     parts: dict[str, list[int]] = {}
-    for index, (_, write) in enumerate(prepared):
-        parts.setdefault(_database(write), []).append(index)
-    if len(parts) == 1:
+    if not all(write.repository is repository for _, write in prepared):  # several collections
+        for index, (_, write) in enumerate(prepared):
+            parts.setdefault(_database(write), []).append(index)
+    if len(parts) <= 1:
+        begun.update(range(len(prepared)))
         outcomes, concern, error = await _answer(send, prepared, late)
         return outcomes, concern, error, {}
     outcomes = [(_NOT_SENT, None)] * len(prepared)
@@ -419,6 +430,7 @@ async def _send_unordered(
     refused: Exception | None = None  # why the first part that was not sent was not
     sent = False
     for positions in parts.values():
+        begun.update(positions)
         try:
             answered, part_concern, part_error = await _answer(send, [prepared[index] for index in positions], late)
         except Exception as problem:  # noqa: BLE001 - its writes were not sent; raised if no part was

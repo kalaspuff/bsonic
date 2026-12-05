@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+import asyncio
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Sized
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, override
 
@@ -536,6 +537,7 @@ class Collection:
                 self._database.name, self._name, documents, ordered=ordered, session=native, stats=stats
             ),
             session=session,
+            writes=len(documents) if isinstance(documents, Sized) else None,
         )
         return InsertManyResult(tuple(ids))
 
@@ -1067,7 +1069,12 @@ class Collection:
         native = await _native(client, session)
 
         async def perform(stats: CallStats | None) -> BulkWriteAnswer:
-            answer = await core.bulk_write(writes, ordered=ordered, session=native, stats=stats)
+            call = core.bulk_write(writes, ordered=ordered, session=native, stats=stats)
+            try:
+                answer = await call
+            except asyncio.CancelledError:
+                client._handed_over("bulk_write", self._database.name, self._name, call)
+                raise
             if answered is not None:
                 answered(answer)
             return answer

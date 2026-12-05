@@ -809,7 +809,7 @@ impl PyCoreClient {
             parsed.push(bulk_write_of(&write?, position)?);
         }
         self.observe(py, stats, async move {
-            finish(client.bulk_write(parsed, ordered, session.as_ref()).await, bulk_write_output)
+            finish_write(delivering(client.bulk_write(parsed, ordered, session.as_ref())).await, bulk_write_output)
         })
     }
 

@@ -14,6 +14,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   outcome, reports it as an `operation.cancelled` event (applied, refused or unknown), as a write
   cancelled while it runs does; its model instance remembers the write, as before
   ([#52](https://github.com/kalaspuff/bsonic/issues/52)).
+- A cancelled batch, or a cancelled `insert_many()` of more documents than one command takes
+  (100,000, or about 48 MB), finishes the commands it sent in the background and never sends the
+  others, rather than being dropped where it was. Its `operation.cancelled` event counts what its
+  writes did (`applied`, `refused`, `unknown`, `unsent`), and the instances of a batch remember the
+  writes that may have been sent, so that their next write settles them
+  ([#38](https://github.com/kalaspuff/bsonic/issues/38)).
+- bsonic splits bulk writes and large `insert_many()` calls into commands itself, at or under the
+  limits the driver splits at, so that it knows which commands were sent. It sends them one after
+  another, as the driver did: the commands of an unordered `insert_many()` too.
 
 ### Features
 
