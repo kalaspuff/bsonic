@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from typing import Any
 
@@ -262,3 +263,73 @@ async def test_cancelling_an_operation_records_it_as_cancelled(client: bsonic.Cl
             await task
     (record,) = usage.records
     assert record.error == "CancelledError"
+
+
+async def cancelled_once_handed_over(
+    client: bsonic.Client, operation: str, target: Any, outcome: Any = "an id", error: BaseException | None = None
+) -> asyncio.Future[Any]:
+    """Runs an operation and cancels it once the event loop handed its native call's answer over, before it resumed.
+
+    Returns the native call's future.
+    """
+    native: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    task = asyncio.ensure_future(client._call(operation, target, lambda stats: native))
+    await asyncio.sleep(0)  # the task awaits its native call
+    if error is None:  # the answer: the task's wake-up is scheduled
+        native.set_result(outcome)
+    else:
+        native.set_exception(error)
+    task.cancel()  # before the task resumes, as a timer that expires in the same iteration of the loop does
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    return native
+
+
+@pytest.mark.parametrize("observed", [False, True])
+async def test_a_write_cancelled_once_its_answer_was_handed_over_reports_its_outcome(
+    client: bsonic.Client, observed: bool
+) -> None:
+    events: list[bsonic.Event] = []
+    client.on("operation.cancelled", events.append)
+    users = client["app"]["users"]
+    refused = _core.DuplicateKeyError("insert_one: E11000 duplicate key error")
+    refused.code = 11000
+    unknown = _core.WriteOutcomeUnknownError("insert_one: the write was sent and the connection failed")
+    unknown.__cause__ = _core.NetworkError("the connection broke")
+    concern = _core.WriteConcernError("waiting for replication timed out")
+    concern.code = 64
+    cases: list[tuple[BaseException | None, dict[str, str] | None]] = [
+        (None, {"outcome": "applied"}),
+        (refused, {"outcome": "refused", "error": "duplicate_key", "code": "11000"}),
+        (unknown, {"outcome": "unknown", "error": "network"}),
+        (concern, {"outcome": "applied", "error": "write_concern", "code": "64"}),
+        (_core.ServerSelectionError("no primary"), None),  # not sent
+    ]
+    with bsonic.collect() if observed else contextlib.nullcontext():
+        for error, expected in cases:
+            await cancelled_once_handed_over(client, "insert_one", users, error=error)
+            if expected is None:
+                assert events == []
+                continue
+            (event,) = events
+            events.clear()
+            assert event.level == "warning"
+            assert event.fields == {"operation": "insert_one", "database": "app", "collection": "users", **expected}
+            assert event.message == (
+                f"insert_one was cancelled after it was sent, and finished on its own ({expected['outcome']})"
+            )
+
+
+async def test_a_read_or_a_call_cancelled_before_its_answer_reports_nothing_of_its_own(client: bsonic.Client) -> None:
+    events: list[bsonic.Event] = []
+    client.on("operation.cancelled", events.append)
+    users = client["app"]["users"]
+    await cancelled_once_handed_over(client, "find_one", users, {"_id": 1})
+    native: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    task = asyncio.ensure_future(client._call("insert_one", users, lambda stats: native))
+    await asyncio.sleep(0)
+    task.cancel()  # the native call's own future is cancelled: the core reports what it did
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert native.cancelled()
+    assert events == []

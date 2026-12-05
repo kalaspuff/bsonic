@@ -8,6 +8,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Writes whose outcome the caller never saw
+
+- A write whose task is cancelled just after the write finished, before the task took its
+  outcome, reports it as an `operation.cancelled` event (applied, refused or unknown), as a write
+  cancelled while it runs does; its model instance remembers the write, as before
+  ([#52](https://github.com/kalaspuff/bsonic/issues/52)).
+
 ### Features
 
 - **In-memory MongoDB**: the `let` variables of `aggregate()` (and of a model aggregation's

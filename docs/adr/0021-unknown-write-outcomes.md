@@ -35,6 +35,14 @@ nobody learnt what it did. The design of the model layer ([api.md](../design/api
   event. A write not sent yet is dropped and never sent. A write of several commands (an
   `insert_many()` that the driver splits, a batch) is dropped where it is, since finishing it
   would send commands that were not sent yet.
+* A write that finished before its caller took the outcome reports it the same way: the
+  cancellation came after the native call ended on the runtime, before its task resumed. The core
+  leaves the outcome's report with the call (`bsonic_core::Undelivered`, from `delivering()`), and
+  the binding keeps it with the outcome until the event loop hands the outcome over: a call whose
+  asyncio future was cancelled meanwhile drops it unbuilt, which emits the event. A future the
+  loop resolved before the task was cancelled (a timer that expires in the same iteration of the
+  loop) holds the outcome, which the core never learns was not taken: `Client._call` reports a
+  write that its cancelled task never took from it, with the same fields.
 * A model instance remembers a write of it whose outcome is unknown, or that was cancelled, and
   its next write first settles it with one read by id from the primary. A version token the
   write set, the document a create sent, or a document gone after a delete says that it was

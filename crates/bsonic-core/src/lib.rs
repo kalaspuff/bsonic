@@ -33,7 +33,7 @@ pub use crate::backend::{
     Batch, ChangeBatch, ChangeStreamPort, CursorPage, CursorPort, FullDocument, FullDocumentBeforeChange, Namespace,
     ServerVersion, SessionOptions, StartPoint, TransactionOptions, WatchRequest, WatchTarget,
 };
-pub use crate::client::{Client, Session};
+pub use crate::client::{Client, Session, Undelivered, delivering};
 pub use crate::config::{ClientConfig, Concerns, ReadPreferenceConfig};
 pub use crate::error::{Error, ErrorKind, Result};
 

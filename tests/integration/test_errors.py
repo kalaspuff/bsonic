@@ -12,7 +12,7 @@ import re
 import pytest
 
 import bsonic
-from tests.integration.conftest import FailPoints
+from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over
 
 
 async def test_command_errors_keep_the_servers_code(collection: bsonic.Collection, fail_points: FailPoints) -> None:
@@ -283,6 +283,33 @@ async def test_a_cancelled_write_that_was_sent_finishes_and_reports_its_outcome(
         assert (event.fields["operation"], event.fields["database"]) == ("insert_one", database.name)
         assert event.level == "warning"
         assert await collection.count_documents({"_id": 1}) == 1
+
+
+async def test_a_write_cancelled_once_it_finished_reports_its_outcome(
+    client: bsonic.Client, collection: bsonic.Collection
+) -> None:
+    reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
+    client.on("operation.cancelled", reported.put_nowait)
+    await collection.insert_one({"_id": 1})
+    for cancel in (cancel_once_answered, cancel_once_handed_over):
+        await cancel(collection.insert_one({"_id": cancel.__name__}))
+        applied = await asyncio.wait_for(reported.get(), 10)
+        assert (applied.fields["outcome"], applied.fields["operation"]) == ("applied", "insert_one"), cancel
+        assert (applied.fields["database"], applied.fields["collection"]) == (collection.database.name, "items")
+        assert applied.level == "warning"
+        await cancel(collection.insert_one({"_id": 1}))
+        refused = await asyncio.wait_for(reported.get(), 10)
+        assert (refused.fields["outcome"], refused.fields["error"], refused.fields["code"]) == (
+            "refused",
+            "duplicate_key",
+            "11000",
+        ), cancel
+        await cancel(collection.update_one({"_id": 1}, {"$inc": {"n": 1}}))
+        updated = await asyncio.wait_for(reported.get(), 10)
+        assert (updated.fields["outcome"], updated.fields["operation"]) == ("applied", "update_one"), cancel
+    assert await collection.count_documents() == 3
+    assert (await collection.find_one({"_id": 1}) or {}).get("n") == 2
+    assert reported.empty()
 
 
 async def test_a_cancelled_write_not_sent_yet_is_never_sent(

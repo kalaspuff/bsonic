@@ -647,8 +647,4 @@ async def test_signup(client: bsonic.Client) -> None:
 - The in-memory MongoDB accepts a few things a server refuses: `system.*` collection names and
   names that start with `.`, the read concerns `linearizable` and `snapshot` on a standalone
   topology, and results nested deeper than a server can return (issue #66).
-- A write whose task is cancelled just after its native call finished reports no
-  `operation.cancelled` event, although it may have been applied (issue #52); its instance
-  remembers it, as after any cancellation (section 7). Reads lose nothing this way: a cursor or a
-  change stream keeps the batch for its next read.
 - No client-side field level encryption or queryable encryption, and no GridFS API.
