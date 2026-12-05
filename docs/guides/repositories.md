@@ -43,6 +43,7 @@ adults = await users.find(User.age >= 18).sort(User.name).limit(50).all()
 | `client.model(User).with_options(read_preference=..., ...)` | The repository with other settings for its collection |
 | `class UserRepository(bsonic.Repository[User])` | A repository of your own, for the queries of an aggregate: `UserRepository(client)` |
 | `session.model(User)`, `User.get(session, id)` | The repository of `User` in a session, and in its transaction: a session goes wherever a client goes ([transactions of a function](transactions-and-sessions.md#transactions-of-a-function)) |
+| `User.get(id)`, `User.find(...)`, `User.aggregate()`, `User.create(**values)`, `instance.create()` | The same calls without the client: the current client, of the innermost `bsonic.use(client)` block, else `bsonic.set_default_client(client)` ([without passing the client](#without-passing-the-client)) |
 
 A model's collection is in the database its class names (`database="..."`), else in the client's
 default database: `Client(default_database="app")`, or the connection string's
@@ -50,6 +51,37 @@ default database: `Client(default_database="app")`, or the connection string's
 collection name, and `collection_names={"users": "users_v2"}` maps a name to another (which takes
 no prefix), to keep environments that share a deployment apart. `client.collection("audit")` is a
 collection of dicts under the same rules, for data without a model.
+
+### Without passing the client
+
+The client of `User.get`, `User.find`, `User.aggregate`, `User.create` and `instance.create` is
+optional. A call without one uses the innermost `bsonic.use(client)` block of the current
+context (a context variable: the block and the tasks created in it), else the process-wide
+`bsonic.set_default_client(client)`; with neither, it raises `TypeError` before any I/O. A
+client or a session passed explicitly always wins.
+
+<!-- check -->
+```python
+with bsonic.use(client):
+    bo = await User.create(email="bo@example.com", name="Bo")  # User, as User.create(client, ...)
+    again = await User.get(bo.id)  # User | None
+    named = await User.find(User.name == "Bo").all()  # list[User]
+    scoped = bsonic.current_client()  # the client of the block, for transactions and batches
+await bo.increment(User.visits)  # bound to the client that wrote it, outside the block too
+```
+
+- A first positional argument is the client when it is a `bsonic.Client` or a `bsonic.Session`:
+  an id, a condition or a raw pipeline never is one. `User.get(user_id)` reads the id, and of
+  two positional arguments the first is the client (`User.get(client, user_id)`).
+- `None` is never "no client": `User.find(None, ...)` and `instance.create(None)` raise
+  `TypeError`, and `bsonic.use(None)` is refused, so no block hides the process-wide default.
+  `bsonic.set_default_client(None)` clears the default.
+- `bsonic.use()` takes a client, not a session: pass the session to each call that runs in it.
+- Instances read or written through the current client are bound to it, like any other, and
+  instances that nothing read or wrote write through it ([instances write
+  themselves](#instances-write-themselves)).
+- Type checkers infer the same results in both forms, and check `User.create(**values)`'s
+  values like the constructor's.
 
 ## Reads by id
 
@@ -445,7 +477,11 @@ user.is_loaded  # whether a repository read or wrote it
 ```
 
 Instances that no repository read or wrote (new ones, `from_document()`, `copy()`, unpickled
-ones) are not bound: their methods raise `RuntimeError` before any I/O, naming the call to use.
+ones, the model results of an aggregation) are not bound: their methods go through
+`client.model(User)` of the current client (a `bsonic.use(client)` block, else
+`bsonic.set_default_client(client)`), exactly as `client.model(User).save(user)` and the others
+would, which binds them: `save()` creates, `delete()` deletes by id, `refresh()` reads by id.
+Without a current client they raise `RuntimeError` before any I/O, naming the call to use.
 An instance that a session's repository read or wrote writes itself in that session (and its
 transaction) until the session ends, and through the client's repository of its model afterwards.
 

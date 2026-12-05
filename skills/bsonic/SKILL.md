@@ -28,6 +28,11 @@ It is authoritative for the installed version; this skill only summarizes it.
    repository (`client.model(User)`) or a `bsonic.Repository[User]` subclass with domain methods.
    Instances a repository read or wrote write themselves: `await user.save()`,
    `await user.update(*actions)`, `await user.increment(User.visits)`, `await user.delete()`.
+   The client of model calls is optional: with one client per process,
+   `bsonic.set_default_client(client)` where it is created (a web framework's lifespan; clear it
+   with `None` before closing the client), and `with bsonic.use(client):` per test; then
+   `await User.get(user_id)`. A client passed explicitly always wins; code with several clients
+   passes them, and `run_transaction` functions pass their session.
 4. Pick the write that states the intent: `create` (new only), `save` (what changed, version
    checked), `update` with typed actions (`User.visits.increment()`), `put` (replace), `delete`;
    `get_or_create` for find-or-insert on a unique key. `condition=` for business rules.

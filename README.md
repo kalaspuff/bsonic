@@ -190,7 +190,8 @@ repositories, hooks and telemetry. A few choices worth knowing:
 - **No second validation.** Values are checked when they are set, so a read decodes exactly,
   refusing what does not fit the model, instead of validating again.
 - **Models hold no client**, so one model works with several deployments, sessions or test
-  stores.
+  stores; a [default client](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/getting-started.md#without-passing-the-client)
+  (`bsonic.use(client)`, `bsonic.set_default_client(client)`) fills in calls that pass none.
 - **Safe Rust only.** Both crates forbid `unsafe` code.
 
 The [architecture](https://github.com/kalaspuff/bsonic/blob/main/docs/architecture.md) and the

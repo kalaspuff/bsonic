@@ -25,6 +25,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **A default client for model calls** ([ADR 0026](docs/adr/0026-a-default-client-for-model-calls.md)).
+  `Model.create`, `Model.get`, `Model.find`, `Model.aggregate` and `instance.create()` take the
+  client (or a session) as an optional first argument: without one, they use the innermost
+  `with bsonic.use(client):` block of the current context, else the process-wide
+  `bsonic.set_default_client(client)` (`None` clears it), and raise `TypeError` before any I/O
+  when there is neither. A client passed explicitly always wins, and instances stay bound to the
+  client that read or wrote them. The methods of instances no repository read or wrote (`save()`,
+  `delete()`, `refresh()`, ...) use the current client too, where they raised `RuntimeError`.
+  `bsonic.current_client()` returns that client, for transactions, batch writers and the
+  collections of dicts. Type checkers infer the same results in both forms. dynamoxy has the same
+  API.
 - **In-memory MongoDB**: the `let` variables of `aggregate()` (and of a model aggregation's
   `let()`) run as on a server: each is evaluated once, in order, before any document is read, and
   every stage reads it as `$$name`, with MongoDB's errors for undefined variables, invalid names

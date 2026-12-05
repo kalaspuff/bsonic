@@ -26,7 +26,8 @@ write concern · 11 errors · 12 events and observability · 13 testing · 14 co
    `save()` writes your changes and checks the version, only `put()` replaces, and `update()` is
    atomic without a read.
 4. **Models hold no client.** One model works with several clusters, databases and test stores.
-   Instances remember the repository that read or wrote them.
+   Instances remember the repository that read or wrote them. A default client only fills in a
+   missing argument ([ADR 0026](../adr/0026-a-default-client-for-model-calls.md)).
 5. **Reads are fast.** Rust turns raw BSON batches into model instances. Each model plans its
    decoding once, so a document costs no per-field Python work ([section 15](#15-performance)).
 6. **Fail before I/O, and say what to change.** Validation, path resolution, index rules and
@@ -896,6 +897,8 @@ client = bsonic.Client(
 )
 users = client.model(User)  # Repository[User]: the same object on every call
 user = await User.get(client, user_id)  # calls users.get(user_id)
+with bsonic.use(client):  # or bsonic.set_default_client(client), process-wide
+    user = await User.get(user_id)  # the same call, with the current client
 
 
 class UserRepository(bsonic.Repository[User]):  # the queries of an aggregate, in one place
@@ -907,7 +910,12 @@ This is dynamoxy's shape ([dynamoxy ADR 0007][dynamoxy-adr-0007],
 [0011][dynamoxy-adr-0011], [0017][dynamoxy-adr-0017], [0018][dynamoxy-adr-0018]). Repositories
 do the work. `Model.create(client, ...)`, `Model.get(client, ...)` and `Model.find(client, ...)`
 call `client.model(Model)`, with the client first and positional-only, so a field can be named
-`client`. Instances that a repository read or wrote remember it and write themselves through it.
+`client`. The client is optional ([ADR 0026](../adr/0026-a-default-client-for-model-calls.md),
+which dynamoxy shares): a call without one uses the innermost `bsonic.use(client)` scope of the
+current context (a context variable), else the process-wide `bsonic.set_default_client(client)`,
+and raises `TypeError` before any I/O without either; a client passed explicitly always wins,
+and `bsonic.current_client()` returns the client a call without one would use. Instances that a
+repository read or wrote remember it and write themselves through it.
 A `bsonic.Session` or the session of a transaction is accepted wherever a client is
 ([section 7](#7-transactions-and-sessions)), so the same repository code runs inside and outside
 transactions.
@@ -1277,8 +1285,9 @@ await user.delete()
 ```
 
 Instances that no repository read or wrote (new ones, `from_document()`, `copy()`, unpickled
-ones) are unbound. Their methods raise `RuntimeError` before any I/O and name the call to use
-instead.
+ones) are unbound. Their methods go through `client.model(Model)` of the current client (of
+`bsonic.use()` or `bsonic.set_default_client()`), which binds them; without one they raise
+`RuntimeError` before any I/O and name the call to use instead.
 
 ### 6.6 Batches
 
@@ -1918,7 +1927,7 @@ Performance claims in docs and pull requests come from this benchmark, with how 
 | Left out | Why |
 | --- | --- |
 | A synchronous API | bsonic is async, like dynamoxy. Wrapping each call in an event loop would cost the speed that is the point. |
-| A client held by the model class, or taken from a context variable | Models hold no client ([dynamoxy ADR 0017][dynamoxy-adr-0017] keeps the door open for an explicit scope later). |
+| A client held by the model class | Models hold no client. A default client for calls that pass none, scoped (`bsonic.use(client)`, a context variable) or process-wide (`bsonic.set_default_client(client)`), came with [ADR 0026](../adr/0026-a-default-client-for-model-calls.md); a client passed explicitly always wins. |
 | References between documents that load themselves | Hidden queries, N+1 reads and unclear consistency. `Ref[...]` fields fetch when asked ([section 3.6](#36-embedded-documents)), and `lookup()` in aggregations says what it reads. |
 | Updates that read other fields (`User.last_seen.set(User.created_at)`), and `set_if_not_exists()` | They need pipeline updates, whose expressions need `$literal` everywhere ([section 4.2](#42-values-stay-values)). `raw_update([...])` covers them until a typed form is designed. |
 | Typed conditions on full documents in change streams | A `$match` on looked-up documents can lose its resume token while documents are deleted quickly ([change streams][change-streams]). Filter by operation type, or use `raw_pipeline`. |

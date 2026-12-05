@@ -102,7 +102,7 @@ from bsonic.change_stream import (
     ResumeToken,
 )
 from bsonic.changes import Change, ModelChangeStream, OperationType, UpdateDescription
-from bsonic.client import Client, Compressor
+from bsonic.client import Client, Compressor, current_client, set_default_client, use
 from bsonic.codecs import Codec, UUIDCodec
 from bsonic.collection import Collection, Filter, Index, IndexKeys, Projection, Sort
 from bsonic.collection import Document as DocumentDict
@@ -345,6 +345,7 @@ __all__ = [
     "collect",
     "count",
     "created_at",
+    "current_client",
     "desc",
     "field",
     "first",
@@ -358,10 +359,12 @@ __all__ = [
     "raw_filter",
     "raw_pipeline",
     "raw_update",
+    "set_default_client",
     "ttl",
     "undeclared",
     "updated_at",
     "upgrade",
+    "use",
     "validator",
     "version",
 ]
