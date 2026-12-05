@@ -165,6 +165,11 @@ Three things to decide for a response:
 - **Native models** (`bsonic.Model`) are not pydantic models: convert them in the handler to a
   response model, or to a dict, field by field. Applications that serialize models to JSON
   everywhere choose `PydanticModel` for it.
+- **Read only what the response shows.** `Post.find(...).project(PostOut).all()` reads only the
+  fields of a smaller pydantic `BaseModel` (or `bsonic.Document`) and returns its instances, so a
+  list endpoint neither reads nor decodes the rest; `distinct(Post.tags)` gives a filter's
+  choices without reading the documents
+  ([partial and shaped reads](repositories.md#partial-and-shaped-reads)).
 
 <!-- check -->
 ```python

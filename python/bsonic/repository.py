@@ -69,7 +69,7 @@ from bsonic.expressions import (
     raw_filter,
 )
 from bsonic.indexes import index_named, model_indexes, shard_key_fields
-from bsonic.models import _get, _Persistence, _run_validators, _schema
+from bsonic.models import _PARTIAL, _READ_ONLY, _get, _Persistence, _read_as, _run_validators, _schema
 from bsonic.query import DecodeErrorPolicy, Query
 from bsonic.session import Session
 
@@ -730,10 +730,11 @@ class Repository[M: _Persistence]:
             _after_load(instance)
         return instance
 
-    def _upgraded(self, data: bytes, error: DocumentDecodeError) -> Any:
+    def _upgraded(self, data: bytes, error: DocumentDecodeError, read: int = 0) -> Any:
         """The document upgraded by the ``@bsonic.upgrade`` methods of the class it was read as.
 
-        The instance keeps the stored bytes, so that ``save()`` writes what the upgrade changed.
+        The instance keeps the stored bytes, so that ``save()`` writes what the upgrade changed
+        (unless ``read`` says ``read_only()``, which keeps none; ``_PARTIAL``: a projection read it).
 
         Raises:
             DocumentDecodeError: ``error``, when there are no upgrades or they do not help.
@@ -750,28 +751,51 @@ class Repository[M: _Persistence]:
         except (ValueError, TypeError, KeyError) as problem:  # the upgrade cannot read the document either
             raise error from problem
         try:
-            instance = _core.decode_model(self._plan, upgraded, bind=self._binding)
+            if read:
+                instance = _core.decode_model(
+                    self._plan, upgraded, partial=bool(read & _PARTIAL), bind=(*self._binding, ("_bsonic_read", read))
+                )
+            else:
+                instance = _core.decode_model(self._plan, upgraded, bind=self._binding)
         except DocumentDecodeError:
             raise error from None
-        object.__setattr__(instance, "_bsonic_raw", data)
+        object.__setattr__(instance, "_bsonic_raw", None if read & _READ_ONLY else data)
         return instance
 
-    def _load_batch(self, batch: RawBatch, policy: DecodeErrorPolicy) -> list[M]:
-        """The documents of a batch as bound instances, those that do not fit handled by ``policy``."""
+    def _load_batch(self, batch: RawBatch, policy: DecodeErrorPolicy, read: int = 0) -> list[M]:
+        """The documents of a batch as bound instances, those that do not fit handled by ``policy``.
+
+        ``read``: how the query read them (``_PARTIAL``: a projection left fields out, which stay
+        empty; ``_READ_ONLY``: the instances keep no copy of their bytes), kept in their
+        ``_bsonic_read`` slot.
+        """
+        if read:
+            options: dict[str, Any] = {
+                "keep_raw": not read & _READ_ONLY,
+                "partial": bool(read & _PARTIAL),
+                "bind": (*self._binding, ("_bsonic_read", read)),
+            }
+        else:
+            options = {"bind": self._binding}
         if policy == "raise" and not self._upgrades:
-            instances: list[M] = _core.decode_models(self._plan, batch, bind=self._binding)
+            instances: list[M] = _core.decode_models(self._plan, batch, **options)
         else:
             failures: list[tuple[int, BaseException]] = []
-            instances = _core.decode_models(self._plan, batch, bind=self._binding, errors=failures)
+            instances = _core.decode_models(self._plan, batch, errors=failures, **options)
             if failures:
-                instances = self._recover(batch, instances, dict(failures), policy)
+                instances = self._recover(batch, instances, dict(failures), policy, read)
         if self._loads:
             for instance in instances:
                 _after_load(instance)
         return instances
 
     def _recover(
-        self, batch: RawBatch, decoded: list[M], failures: dict[int, BaseException], policy: DecodeErrorPolicy
+        self,
+        batch: RawBatch,
+        decoded: list[M],
+        failures: dict[int, BaseException],
+        policy: DecodeErrorPolicy,
+        read: int = 0,
     ) -> list[M]:
         documents = batch.documents()
         instances: list[M] = []
@@ -783,7 +807,7 @@ class Repository[M: _Persistence]:
                 continue
             assert isinstance(failure, DocumentDecodeError)
             try:
-                instances.append(self._upgraded(data, failure))
+                instances.append(self._upgraded(data, failure, read))
                 continue
             except DocumentDecodeError:
                 pass
@@ -822,6 +846,7 @@ class Repository[M: _Persistence]:
             except DocumentDecodeError as error:
                 upgraded = self._upgraded(data, error)
                 _copy_slots(upgraded, instance)
+            object.__setattr__(instance, "_bsonic_read", None)  # whole now, with its bytes
             return
         # A class with subclasses: the document may name another class, whose fields the
         # instance has no slots for, so it is decoded apart first.
@@ -1074,6 +1099,7 @@ class Repository[M: _Persistence]:
 
     async def _prepare_create(self, instance: Any, method: str) -> _Prepared:
         cls = self._own(instance, method)
+        _refuse_partial(instance, method)
         kind = self._kind(cls)
         schema = kind.schema
         if "before_save" in schema.hooks:
@@ -1131,12 +1157,20 @@ class Repository[M: _Persistence]:
 
     async def _prepare_put(self, instance: Any, method: str) -> _Prepared:
         cls = self._own(instance, method)
+        _refuse_partial(instance, method)
         kind = self._kind(cls)
         if "before_save" in kind.schema.hooks:
             await _run_hooks(instance, kind.schema, "before_save")
         if kind.schema.validators:
             _run_validators(instance, kind.schema)
         raw = _get(instance, "_bsonic_raw")
+        if kind.immutable and (raw is MISSING or raw is None) and _read_as(instance) & _READ_ONLY:
+            fields = ", ".join(f"{cls.__name__}.{name}" for name in kind.immutable.values())
+            raise ValueError(
+                f"{cls.__name__}.{method}(): this instance was read with read_only(), which keeps no copy of the "
+                f"document to check its immutable fields ({fields}) against: refresh() it first, or read it without "
+                "read_only()"
+            )
         if kind.immutable and raw is not MISSING and raw is not None:
             _, as_read, _, _ = self._baseline(instance, kind, raw)
             _refuse_immutable(cls, kind, *_core.diff_documents(_core.encode_model(kind.schema.plan, instance), as_read))
@@ -1209,6 +1243,7 @@ class Repository[M: _Persistence]:
         cls = self._own(instance, method)
         raw = _get(instance, "_bsonic_raw")
         if raw is MISSING or raw is None:
+            _refuse_read_only(instance, method)
             self._check_save(instance, condition, method)
             return await self._prepare_create(instance, method)
         kind = self._kind(cls)
@@ -1265,11 +1300,16 @@ class Repository[M: _Persistence]:
         document is not stored as the model reads it. A field read under one of its ``read_names``
         is missing from the encoding that writes compare with, so that it is written under its
         stored name (the last item lists the old keys to remove). A document that needed an upgrade
-        is compared with its stored bytes, so that saving it writes what the upgrade changed.
+        is compared with its stored bytes, so that saving it writes what the upgrade changed. The
+        bytes of a partial instance (``only()``, ``exclude()``) are decoded as partial too: the
+        fields they lack stay out of both encodings, so that writes leave them alone.
         """
         plan = kind.schema.plan
         try:
-            loaded = _core.decode_model(plan, raw, keep_raw=False)
+            if _read_as(instance) & _PARTIAL:
+                loaded = _core.decode_model(plan, raw, keep_raw=False, partial=True)
+            else:
+                loaded = _core.decode_model(plan, raw, keep_raw=False)
         except DocumentDecodeError as error:
             try:
                 upgraded = self._upgraded(raw, error)
@@ -1319,6 +1359,9 @@ class Repository[M: _Persistence]:
             set_slot(instance, name, value)
         set_slot(instance, "_bsonic_raw", bytes(document))
         set_slot(instance, "_bsonic_repo", self)
+        read = _read_as(instance)
+        if read & _READ_ONLY:  # it keeps the bytes it wrote now, as an instance read for saving does
+            set_slot(instance, "_bsonic_read", read & _PARTIAL or None)
         extra = _schema(instance).pydantic
         if extra is not None:
             # A pydantic model holds its datetimes as validated: now as stored, as a read returns them.
@@ -1655,6 +1698,7 @@ class Repository[M: _Persistence]:
         instance = write.instance
         kind = write.info
         if instance is not None:
+            _refuse_read_only(instance, "update")
             await _run_hooks(instance, kind.schema, "before_update")
             raw = _get(instance, "_bsonic_raw")
             loaded = raw is not MISSING and raw is not None
@@ -2015,9 +2059,8 @@ class Repository[M: _Persistence]:
             write.shard = self._shard_given(shard_key, method)
             write.filter = self._scoped(self._write_filter(target, kind, _UNCHECKED, conditions, write.shard))
             return write
-        raw = _get(instance, "_bsonic_raw")
         write.id_value = _get(instance, "id")
-        write.expected = _version_of(instance, kind) if raw is not MISSING and raw is not None else _UNCHECKED
+        write.expected = _version_of(instance, kind) if _was_read(instance) else _UNCHECKED
         write.shard = self._shard_of(instance)
         write.filter = self._write_filter(write.id_value, kind, write.expected, conditions, write.shard)
         return write
@@ -2030,6 +2073,8 @@ class Repository[M: _Persistence]:
             return
         raw = _get(instance, "_bsonic_raw")
         if raw is MISSING or raw is None:
+            if _read_as(instance) & _READ_ONLY:  # read without its bytes: only the version to give
+                object.__setattr__(instance, version.name, write.update["$set"][version.stored])
             return
         token = write.update["$set"][version.stored]
         document = _core.decode(raw)
@@ -2044,9 +2089,8 @@ class Repository[M: _Persistence]:
         if instance is not None:
             kind = write.info
             await _run_hooks(instance, kind.schema, "before_delete")
-            raw = _get(instance, "_bsonic_raw")
             write.id_value = _get(instance, "id")
-            write.expected = _version_of(instance, kind) if raw is not MISSING and raw is not None else _UNCHECKED
+            write.expected = _version_of(instance, kind) if _was_read(instance) else _UNCHECKED
             write.shard = self._shard_of(instance)
             write.filter = self._write_filter(write.id_value, kind, write.expected, write.conditions, write.shard)
         return write
@@ -2541,6 +2585,33 @@ def _changed_fields(document: RawDocument, as_read: bytes, kind: _Kind) -> list[
             if name not in names:
                 names.append(name)
     return names
+
+
+def _was_read(instance: Any) -> bool:
+    """Whether a repository read or wrote the instance (``read_only()`` ones too, which keep no bytes)."""
+    raw = _get(instance, "_bsonic_raw")
+    return (raw is not MISSING and raw is not None) or bool(_read_as(instance) & _READ_ONLY)
+
+
+def _refuse_read_only(instance: Any, method: str) -> None:
+    """Refuses ``save()`` and ``update()`` of an instance read with ``read_only()``: nothing to compare with."""
+    if _read_as(instance) & _READ_ONLY:
+        name = type(instance).__name__
+        raise ValueError(
+            f"{name}.{method}(): this instance was read with read_only(), which keeps no copy of the document to "
+            f"tell what changed: read it without read_only() to {method}() it, or write by id "
+            f"(client.model({name}).update(instance.id, ...))"
+        )
+
+
+def _refuse_partial(instance: Any, method: str) -> None:
+    """Refuses ``put()`` and ``create()`` of a partial instance, which would store it without the fields not read."""
+    if _read_as(instance) & _PARTIAL:
+        raise ValueError(
+            f"{type(instance).__name__}.{method}(): this instance holds only the fields only() or exclude() read, and "
+            f"{method}() writes the document whole, without the others: save() writes its changes, or refresh() it "
+            "first"
+        )
 
 
 def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:

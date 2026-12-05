@@ -195,7 +195,9 @@ members, reads come from the primary at read concern `local`. What to decide
   costs every write: declare what queries use ([Modeling](modeling.md#indexes)).
 - **Results are read in batches**: `all()` reads every document into memory, so use it for
   bounded results; page the rest ([Web applications](web-applications.md#paging)) or
-  stream with `async for`.
+  stream with `async for`. Reads that need a few fields read only those (`only()`, `project()`).
+- **A `distinct()` reply is one document**, so its values must fit in 16 MiB: group larger sets in
+  an aggregation.
 - **`skip()` is linear**: the server walks the skipped documents.
 - **A sort without an index** is done in the server's memory, which has a limit: declare an index
   for the sorts your queries use (`bsonic.Index(...)`).

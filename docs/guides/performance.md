@@ -95,6 +95,24 @@ When a read needs no model, a collection reads dicts (`client["app"]["users"].fi
 ([reading and writing documents](reading-and-writing.md)). A query's `batch_size()` sets how many
 documents each round trip brings.
 
+A query of a model reads less with `only()`, `exclude()`, `project()`, `read_only()` and `raw()`
+([partial and shaped reads](repositories.md#partial-and-shaped-reads)). Client CPU per `all()` of
+10,000 documents of the benchmark's model (ten fields, one an embedded document), against a local
+MongoDB 9.0 standalone, measured with the `--profile dist` wheel on Python 3.15 (aarch64, 4 CPUs):
+the median of 15 calls, over three runs:
+
+| Read | ms per call | Of a whole read |
+| --- | --- | --- |
+| whole instances | 16.6-17.1 | 1 |
+| `read_only()` | 15.9-16.2 | 0.96 |
+| `exclude(User.address, User.tags)` | 10.8-10.9 | 0.65 |
+| `only(User.name, User.email)` | 6.6 | 0.40 |
+| `project(Card)` (two fields) | 3.8 | 0.23 |
+| `raw()` (not decoded) | 3.0-3.1 | 0.18 |
+
+`read_only()` saves the copy of each document's bytes and little else; reading fewer fields
+saves decoding them, and the server sends less too.
+
 ## Measuring again
 
 `scripts/benchmark.py` measures all of the above. It needs a deployment (`scripts/mongodb.py`

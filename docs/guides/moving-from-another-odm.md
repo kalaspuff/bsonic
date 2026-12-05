@@ -218,7 +218,9 @@ application never reads) needs nothing: `id` is there anyway.
 `engine.find(Model, condition, ...)` calls pass the model and its conditions; bsonic's start from the
 model: `Model.find(client, condition, ...)` returns a `Query` that is built, refined (`sort()`,
 `limit()`, `skip()`, `page_size()`) and then read: `await query.all()`, `first()`, `one()`, `count()`,
-`exists()`, `async for`, `page()`. Nothing is sent until it is awaited:
+`exists()`, `async for`, `page()`. Projections are typed too: `only()` and `exclude()` read
+partial instances, `project(Class)` reads into a smaller class, and `distinct(path)` and `ids()`
+read values. Nothing is sent until it is awaited:
 
 <!-- check -->
 ```python

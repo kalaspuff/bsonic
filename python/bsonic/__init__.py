@@ -107,7 +107,7 @@ from bsonic.codecs import Codec, UUIDCodec
 from bsonic.collection import Collection, Filter, Index, IndexKeys, Projection, Sort
 from bsonic.collection import Document as DocumentDict
 from bsonic.concerns import ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
-from bsonic.cursor import Cursor, RawBatch, RawBatchCursor
+from bsonic.cursor import Cursor, RawBatch, RawBatchCursor, RawDocument
 from bsonic.database import Database
 from bsonic.errors import (
     AuthenticationError,
@@ -289,6 +289,7 @@ __all__ = [
     "RawBatch",
     "RawBatchChangeStream",
     "RawBatchCursor",
+    "RawDocument",
     "RawPipeline",
     "ReadConcern",
     "ReadPreference",

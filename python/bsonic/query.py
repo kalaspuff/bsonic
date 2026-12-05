@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Self, cast, overload, override
 
 from bsonic import _core
+from bsonic._schema import is_pydantic, schema_of
 from bsonic._utils import count, seconds
 from bsonic.errors import BsonicError, DocumentDecodeError, DocumentNotFoundError, FieldError
 from bsonic.expressions import (
@@ -38,19 +39,19 @@ from bsonic.expressions import (
     compile_sort,
 )
 from bsonic.indexes import Index, declared_index
+from bsonic.models import _PARTIAL, _READ_ONLY, Document, _Persistence
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from datetime import timedelta
     from types import TracebackType
 
-    from bsonic._core import RawBatch, ValueKind
+    from bsonic._core import RawBatch, RawDocument, ValueKind
     from bsonic._schema import TypeSpec
     from bsonic.cursor import RawBatchCursor
-    from bsonic.models import _Persistence
     from bsonic.repository import Repository
 
-__all__ = ["DecodeErrorPolicy", "Page", "Query", "QueryCursor"]
+__all__ = ["DecodeErrorPolicy", "Page", "ProjectedQuery", "Query", "QueryCursor"]
 
 #: What a read of several documents does with one that does not fit its model: ``"raise"``
 #: :class:`~bsonic.errors.DocumentDecodeError`, ``"skip"`` it (and emit ``document.skipped``), or
@@ -62,6 +63,9 @@ DEFAULT_PAGE_SIZE: Final = 100
 
 # A page cursor holds sort values; one longer than this is no cursor bsonic wrote for a sane page.
 _MAX_CURSOR: Final = 65_536
+
+# What raw() reads into: the documents as RawDocuments, not decoded.
+_RAW: Final[Any] = object()
 
 # BSON types that MongoDB sorts as one (numbers compare by value, whatever their type).
 _SORTS_AS: Final = {"int": "number", "long": "number", "double": "number", "decimal": "number"}
@@ -118,6 +122,8 @@ class Query[M: _Persistence]:
         total = await users.find(User.age >= 18).count()
         cities = await users.find(User.active == True).distinct(User.city)  # list[str]
         ids = await users.find(User.age >= 18).ids()  # the ids, as the model types them
+        cards = await users.find().only(User.name, User.email).all()  # partial instances
+        summaries = await users.find().project(UserCard).all()  # list[UserCard]
         page = await users.find().sort(User.created_at.desc()).page_size(20).page()
         next_page = await users.find().sort(User.created_at.desc()).page_size(20).after(page.cursor).page()
     """
@@ -127,13 +133,16 @@ class Query[M: _Persistence]:
         "_batch_size",
         "_comment",
         "_conditions",
+        "_fields",
         "_given",
         "_hint",
+        "_into",
         "_limit",
         "_max_time",
         "_on_decode_error",
         "_page_size",
         "_prefetch",
+        "_read_only",
         "_repository",
         "_skip",
         "_sort",
@@ -161,6 +170,11 @@ class Query[M: _Persistence]:
         self._on_decode_error: DecodeErrorPolicy | None = None
         self._page_size: int | None = None
         self._after: tuple[str, list[Any]] | None = None
+        #: only() (True) or exclude() (False), and the stored keys it names.
+        self._fields: tuple[bool, frozenset[str]] | None = None
+        self._read_only = False
+        #: What the documents are read as, when not the model: a class (project()) or _RAW (raw()).
+        self._into: Any = None
 
     def _replace(self, **changes: Any) -> Self:
         query = object.__new__(type(self))
@@ -292,7 +306,201 @@ class Query[M: _Persistence]:
             _check_cursor_value(path if path is not None else id_path, value)
         return self._replace(_after=(_fingerprint(keys), values))
 
+    def only(self, *paths: Path[Any]) -> Self:
+        """The query reading only these fields, as partial instances (replacing ``only()`` or ``exclude()``).
+
+        Example::
+
+            cards = await User.find(client).only(User.name, User.email).all()
+
+        The id, the version, the shard key and the type attribute are always read, so that
+        ``save()`` checks the version and targets one shard. A field that was not read raises
+        :class:`~bsonic.FieldNotLoadedError` (an ``AttributeError``) that names it; ``save()``
+        writes only the changes to the fields it read, and ``put()``, ``create()`` and ``copy()``
+        refuse a partial instance, which would store the document without the others.
+        ``refresh()`` reads it whole.
+
+        Raises:
+            TypeError: A path is not a top-level field of the model (``User.address.city``: read
+                ``User.address``, or read the fields into a smaller class with :meth:`project`),
+                or the model is a pydantic model, whose instances are whole.
+        """
+        return self._replace(_fields=(True, self._stored_keys(paths, "only")))
+
+    def exclude(self, *paths: Path[Any]) -> Self:
+        """The query reading every field but these, as partial instances (replacing ``only()`` or ``exclude()``).
+
+        Example::
+
+            places = await Place.find(client).exclude(Place.description, Place.reviews).all()
+
+        Partial instances behave as those of :meth:`only` do.
+
+        Raises:
+            TypeError: As :meth:`only`.
+            ValueError: A path is the id, the version, a field of the shard key or the type
+                attribute, which partial instances always read.
+        """
+        keys = self._stored_keys(paths, "exclude")
+        always = self._always_read()
+        kept = [path._python for path in paths if str(path) in always]
+        if kept:
+            model = self._repository.model_class.__name__
+            raise ValueError(
+                f"exclude() cannot leave out {', '.join(f'{model}.{name}' for name in kept)}: partial instances always "
+                "read the id, the "
+                "version, the shard key and the type attribute, so that save() checks the version and targets one "
+                "shard"
+            )
+        return self._replace(_fields=(False, keys))
+
+    def read_only(self) -> Self:
+        """The query reading instances that keep no copy of their document's bytes, for reads that never save.
+
+        Example::
+
+            async for order in Order.find(client, Order.month == month).read_only():
+                total += order.total
+
+        ``save()`` and ``update()`` refuse such an instance, since it keeps nothing to compare it
+        with; ``delete()``, ``refresh()`` and writes by id (``client.model(Order).update(order.id,
+        ...)``) work, and so does ``put()``, which writes it whole (but refuses it for a model with
+        ``immutable=True`` fields, which it checks against the bytes an instance read).
+        """
+        return self._replace(_read_only=True)
+
+    def project[R](self, cls: type[R], /) -> ProjectedQuery[R]:
+        """The query reading only the fields of a smaller class, as its instances (unbound).
+
+        Example::
+
+            class UserCard(bsonic.Document):  # or a pydantic BaseModel
+                name: Attr[str]
+                email: Attr[str]
+
+
+            cards = await User.find(client, User.active == True).project(UserCard).all()  # list[UserCard]
+
+        ``cls`` is a :class:`bsonic.Document` or a pydantic ``BaseModel`` whose fields have the
+        names the model stores (``field(stored_name="_id")`` for the id). Only those fields are read,
+        and each document is decoded into ``cls`` as :meth:`all` decodes into the model (with
+        :meth:`on_decode_error`). Call it last: the query it returns reads (``first()``,
+        ``one()``, ``all()``, ``page()``, iteration), and builds no further.
+
+        Raises:
+            TypeError: ``cls`` is not such a class (a model's instances are read with
+                :meth:`only`), or a required field of ``cls`` is not stored by the model.
+            ValueError: The query has an ``only()`` or an ``exclude()``: ``cls`` chooses the fields.
+        """
+        if self._fields is not None:
+            raise ValueError("project() reads the fields of its class: remove only() and exclude()")
+        return ProjectedQuery(self._replace(_into=_projected_class(cls, self._repository.model_class)))
+
+    def raw(self) -> ProjectedQuery[RawDocument]:
+        """The query reading :class:`~bsonic.RawDocument` s: read-only mappings of the BSON, decoded on access.
+
+        Example::
+
+            async for document in User.find(client).only(User.name).raw():
+                await export.write(bytes(document))
+
+        Nothing is decoded until a value is read (``document["name"]``), so it suits exports
+        and proxies that pass documents through. ``only()`` and ``exclude()`` apply; the documents
+        are as stored (stored names, undeclared keys), and :meth:`on_decode_error` does not apply.
+        """
+        return ProjectedQuery(self._replace(_into=_RAW))
+
+    def _stored_keys(self, paths: tuple[Path[Any], ...], method: str) -> frozenset[str]:
+        """The stored keys of top-level fields given to ``only()`` or ``exclude()``, checked."""
+        model = self._repository.model_class
+        name = model.__name__
+        if schema_of(model).pydantic is not None:
+            raise TypeError(
+                f"{method}() of {name}: a pydantic model's instances are whole (pydantic validates every field); read "
+                f"the fields into a smaller class with project()"
+            )
+        if not paths:
+            raise TypeError(f"{method}() takes the fields to read or leave out ({name}.field, ...)")
+        keys: set[str] = set()
+        context = _Context(model)
+        for path in paths:
+            if not isinstance(path, Path):
+                raise TypeError(f"{method}() takes fields of {name} ({name}.field), got {type(path).__name__}")
+            typed = path
+            if typed._root != _ABSOLUTE or typed._positional():
+                raise TypeError(f"{method}() takes fields of {name} ({name}.field), not {typed!r}")
+            context.key(typed)  # a path of this model (or of a class of its hierarchy)
+            field = typed._field_spec() if len(typed._stored) == 1 else None
+            if field is None:
+                raise TypeError(
+                    f"{method}() takes top-level fields of {name}, not {typed!r}: give the field that holds it, or "
+                    "read the fields into a smaller class with project()"
+                )
+            keys.add(field.stored)
+            keys.update(field.info.read_names)
+        return frozenset(keys)
+
+    def _always_read(self) -> frozenset[str]:
+        """The stored keys that partial instances always have: id, version, shard key and type attribute."""
+        repository = self._repository
+        model = repository.model_class
+        fields = schema_of(model).fields
+        specs = [fields["id"], *(fields[name.split(".", 1)[0]] for name, _, _ in repository._shard_key)]
+        version = schema_of(model).auto.get("version")
+        if version is not None:
+            specs.append(version)
+        keys = {key for spec in specs for key in (spec.stored, *spec.info.read_names)}
+        from bsonic.aggregation import _entity_key
+
+        entity = _entity_key(model)
+        if entity is not None:
+            keys.add(entity)
+        return frozenset(keys)
+
     # ---- what is sent -------------------------------------------------------------------------
+
+    def _projection(self, *, keyset: bool = False) -> dict[str, Any] | None:
+        """The projection of what the query reads (``None``: whole documents).
+
+        ``keyset``: a page's read, whose cursor takes the sort values from its last document, so
+        the sort fields are read too (whole, at the top level).
+        """
+        into = self._into
+        fields = self._fields
+        if fields is None and (into is None or into is _RAW):
+            return None
+        sort_keys = {name.split(".", 1)[0] for name, _, _ in self._keyset()} if keyset else set()
+        if fields is None:  # project(): the stored keys of the class
+            keys = _class_keys(into)
+            projection = dict.fromkeys(sorted(keys | sort_keys), 1)
+            if "_id" not in projection:
+                projection["_id"] = 0
+            return projection
+        include, keys = fields
+        if include:
+            return dict.fromkeys(sorted(keys | self._always_read() | sort_keys), 1)
+        return dict.fromkeys(sorted(keys - sort_keys), 0) or None
+
+    def _read(self) -> int:
+        """How the instances are read: ``_PARTIAL`` and ``_READ_ONLY`` bits (see ``Repository._load_batch``)."""
+        return (_PARTIAL if self._fields is not None else 0) | (_READ_ONLY if self._read_only else 0)
+
+    def _load_batch(self, batch: RawBatch, policy: DecodeErrorPolicy) -> list[Any]:
+        """The documents of a batch as what the query reads: instances of the model or of its class, or raw."""
+        into = self._into
+        if into is None:
+            return self._repository._load_batch(batch, policy, self._read())
+        if into is _RAW:
+            return batch.raw_documents()
+        from bsonic.aggregation import _decode_batch
+
+        return _decode_batch(self._repository, into, batch, policy, result=False)
+
+    def _load_one(self, data: bytes) -> Any:
+        """One document as what the query reads (``DocumentDecodeError`` when it does not fit)."""
+        if self._into is None and not self._read():
+            return self._repository._load(data)
+        return self._load_batch(_core.RawBatch.from_documents([data]), "raise")[0]
 
     def _filter(self, conditions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         parts = list(self._conditions) if conditions is None else conditions
@@ -349,7 +557,7 @@ class Query[M: _Persistence]:
     ) -> RawBatchCursor:
         return self._repository.collection.find_raw_batches(
             self._filter(),
-            projection=projection,
+            projection=projection if projection is not None else self._projection(keyset=keyset),
             sort=self._sort_document(keyset=keyset),
             skip=self._skip,
             limit=limit if limit is not None else self._limit,
@@ -392,6 +600,7 @@ class Query[M: _Persistence]:
         repository = self._repository
         data = await repository.collection._find_one_raw(
             self._filter(),
+            projection=self._projection(),
             sort=self._sort_document(),
             skip=self._skip,
             hint=self._hint,
@@ -401,7 +610,7 @@ class Query[M: _Persistence]:
         if data is None:
             return None
         try:
-            return repository._load(data)
+            return self._load_one(data)
         except DocumentDecodeError:
             if self._policy() == "raise":
                 raise
@@ -428,7 +637,7 @@ class Query[M: _Persistence]:
                 async for batch in raw:
                     documents.extend(batch.documents())
             try:
-                found = repository._load_batch(_core.RawBatch.from_documents(documents), "raise") if documents else []
+                found = self._load_batch(_core.RawBatch.from_documents(documents), "raise") if documents else []
             except DocumentDecodeError:
                 if self._policy() == "raise":
                     raise
@@ -598,7 +807,9 @@ class Query[M: _Persistence]:
 
         Raises:
             TypeError: A sort field may hold values of several kinds (a union, ``Any``), arrays,
-                or is ``secret=True`` (the cursor would show its values), before any request.
+                or is ``secret=True`` (the cursor would show its values), before any request; or
+                the class of :meth:`project` forbids undeclared keys and lacks the sort fields
+                (and ``_id``), which a page reads for its cursor.
             ValueError: The query has a ``skip()`` or a ``limit()``, which would apply to every page.
         """
         if self._skip is not None or self._limit is not None:
@@ -606,6 +817,8 @@ class Query[M: _Persistence]:
                 "page() reads page_size() documents after the cursor of the page before, so skip() and limit() "
                 "would apply to every page: remove them (page_size() sets how many documents a page has)"
             )
+        if self._into is not None and self._into is not _RAW:
+            _check_page_class(self._into, self._projection(keyset=True) or {})
         size = self._page_size or DEFAULT_PAGE_SIZE
         keys = self._keyset()
         documents: list[bytes] = []
@@ -614,13 +827,64 @@ class Query[M: _Persistence]:
                 documents.extend(batch.documents())
         more = len(documents) > size
         documents = documents[:size]
-        repository = self._repository
-        items = repository._load_batch(_core.RawBatch.from_documents(documents), self._policy()) if documents else []
+        items = self._load_batch(_core.RawBatch.from_documents(documents), self._policy()) if documents else []
         cursor = _encode_cursor(keys, documents[-1]) if more else None
         return Page(items, cursor)
 
 
-class QueryCursor[M: _Persistence]:
+class ProjectedQuery[R]:
+    """A query that reads its documents as ``R``: a smaller class (:meth:`Query.project`) or raw (:meth:`Query.raw`).
+
+    It reads as the query it came from does, with its filter, order, skip, limit, hint, timeout,
+    comment and decode policy; build the query first, since this one builds no further.
+    """
+
+    __slots__ = ("_query",)
+
+    def __init__(self, query: Query[Any]) -> None:
+        self._query = query
+
+    @override
+    def __repr__(self) -> str:
+        into = self._query._into
+        shown = "RawDocument" if into is _RAW else into.__name__
+        return f"<bsonic.ProjectedQuery {shown} of {self._query!r}>"
+
+    def cursor(self) -> QueryCursor[R]:
+        """A cursor over the documents, which closes the server cursor when its block ends."""
+        return QueryCursor(self._query)
+
+    def __aiter__(self) -> QueryCursor[R]:
+        return QueryCursor(self._query)
+
+    async def first(self) -> R | None:
+        """The first document in the query's order, or ``None`` (as :meth:`Query.first`)."""
+        return await self._query.first()
+
+    async def one(self) -> R:
+        """The only document the query finds (as :meth:`Query.one`).
+
+        Raises:
+            DocumentNotFoundError: None matches.
+            ValueError: Several match.
+        """
+        return await self._query.one()
+
+    async def all(self) -> list[R]:
+        """Every document the query finds, in its order."""
+        return await self._query.all()
+
+    async def page(self) -> Page[R]:
+        """One page of the query, and the cursor of the next (as :meth:`Query.page`).
+
+        Raises:
+            TypeError: As :meth:`Query.page`.
+            ValueError: As :meth:`Query.page`.
+        """
+        return await self._query.page()
+
+
+class QueryCursor[M]:
     """The instances of a query, read batch by batch with the next batch in flight.
 
     ``async for`` over a :class:`Query` uses one; ``async with query.cursor()`` closes its server
@@ -630,7 +894,7 @@ class QueryCursor[M: _Persistence]:
 
     __slots__ = ("_ahead", "_buffer", "_closed", "_query", "_raw")
 
-    def __init__(self, query: Query[M]) -> None:
+    def __init__(self, query: Query[Any]) -> None:
         self._query = query
         self._raw: RawBatchCursor | None = None
         self._ahead: _ReadAhead | None = None
@@ -647,7 +911,7 @@ class QueryCursor[M: _Persistence]:
             if batch is None:
                 raise StopAsyncIteration
             query = self._query
-            buffer.extend(query._repository._load_batch(batch, query._policy()))
+            buffer.extend(query._load_batch(batch, query._policy()))
         return buffer.popleft()
 
     async def _next_batch(self) -> RawBatch | None:
@@ -787,6 +1051,75 @@ def _not_fitting(model: type, field: str, what: str, errors: list[tuple[str, str
     """The error of values that a read decoded with their field's type and that do not fit it."""
     problems = [FieldError(field, message) for _, message in errors]
     return DocumentDecodeError(f"{what} does not fit its type: {problems[0].message}", model=model, errors=problems)
+
+
+def _projected_class(cls: object, model: type) -> type:
+    """The class ``project()`` reads into, checked against the model's stored fields.
+
+    Raises:
+        TypeError: Not a ``bsonic.Document`` or pydantic ``BaseModel`` class, a model, an abstract
+            class, or one with a required field that the model does not store.
+    """
+    if not isinstance(cls, type) or not (issubclass(cls, Document) or is_pydantic(cls)):
+        got = cls.__name__ if isinstance(cls, type) else type(cls).__name__
+        raise TypeError(f"project() takes a bsonic.Document or pydantic BaseModel class, got {got}")
+    if issubclass(cls, _Persistence):
+        raise TypeError(
+            f"project() takes a smaller bsonic.Document or pydantic BaseModel class, and {cls.__name__} is a model: "
+            "read partial instances of a model with only() or exclude()"
+        )
+    schema = schema_of(cls)
+    if schema.abstract:
+        raise TypeError(f"project(): {cls.__name__} is abstract; use a class with instances")
+    stored = _model_keys(model)
+    for spec in schema.fields.values():
+        if spec.missing != ("required",) or any(key in stored for key in (spec.stored, *spec.info.read_names)):
+            continue
+        raise TypeError(
+            f"project(): {cls.__name__}.{spec.name} is required, and {model.__name__} stores no {spec.stored!r} field: "
+            f'name it as {model.__name__} stores it (field(stored_name=...), "_id" for the id), or give it a default'
+        )
+    return cls
+
+
+def _check_page_class(cls: type, projection: Mapping[str, Any]) -> None:
+    """Refuses a page of ``project(cls)`` when ``cls`` forbids the sort keys a page reads besides its own.
+
+    Raises:
+        TypeError: ``cls`` is ``undeclared="forbid"`` and does not declare them.
+    """
+    if getattr(getattr(cls, "__bsonic_options__", None), "undeclared", None) != "forbid":
+        return
+    added = sorted(key for key, value in projection.items() if value and key not in _class_keys(cls))
+    if added:
+        raise TypeError(
+            f"page() of project({cls.__name__}): a page reads the sort fields and _id for its cursor "
+            f'({", ".join(added)}), and {cls.__name__} forbids keys it does not declare (undeclared="forbid"): '
+            f'declare them on {cls.__name__} (field(stored_name="_id") for the id), or read the page without '
+            "project()"
+        )
+
+
+def _model_keys(model: type) -> set[str]:
+    """The stored keys of the fields of a model and of its subclasses."""
+    keys: set[str] = set()
+    pending = [model]
+    while pending:
+        klass = pending.pop()
+        pending.extend(type.__subclasses__(klass))
+        for spec in schema_of(klass).fields.values():
+            keys.add(spec.stored)
+            keys.update(spec.info.read_names)
+    return keys
+
+
+def _class_keys(cls: type) -> set[str]:
+    """The stored keys that ``project()`` reads for ``cls``: its fields' names and ``read_names``."""
+    keys: set[str] = set()
+    for spec in schema_of(cls).fields.values():
+        keys.add(spec.stored)
+        keys.update(spec.info.read_names)
+    return keys
 
 
 def _check_policy(policy: object) -> None:

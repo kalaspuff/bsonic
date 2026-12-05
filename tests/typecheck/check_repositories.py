@@ -8,6 +8,7 @@ from typing import Any, assert_type
 
 import bsonic
 from bsonic import Attr, Page, Query, QueryCursor, Repository, UpdateResult, field
+from bsonic.query import ProjectedQuery
 
 
 class User(bsonic.Model, collection="users"):
@@ -38,6 +39,11 @@ class Ticket(bsonic.Model, collection="tickets"):
     sizes: Attr[tuple[int, ...]] = field(default=())
     address: Attr[Address | None] = field(default=None)
     addresses: Attr[list[Address]] = field(default_factory=list)
+
+
+class Card(bsonic.Document):
+    name: Attr[str]
+    age: Attr[int | None] = field(default=None)
 
 
 class UserRepository(Repository[User]):
@@ -110,6 +116,29 @@ async def queries(client: bsonic.Client) -> None:
     assert_type(await tickets.distinct(Ticket.sizes), list[int])
     assert_type(await tickets.distinct(Ticket.addresses), list[Address])
     assert_type(await tickets.ids(), list[str])
+    # Partial and shaped reads (docs/design/api.md 5.5).
+    assert_type(query.only(User.name, User.age), Query[User])
+    assert_type(query.exclude(User.tags).read_only(), Query[User])
+    projected = query.project(Card)
+    assert_type(projected, ProjectedQuery[Card])
+    assert_type(await projected.all(), list[Card])
+    assert_type(await projected.first(), Card | None)
+    assert_type(await projected.one(), Card)
+    assert_type(await projected.page(), Page[Card])
+    async for card in projected:
+        assert_type(card, Card)
+    async with projected.cursor() as cards:
+        assert_type(cards, QueryCursor[Card])
+    raw = query.only(User.name).raw()
+    assert_type(raw, ProjectedQuery[bsonic.RawDocument])
+    document = await raw.one()
+    assert_type(document["name"], Any)
+    assert_type(document.get("name"), Any | None)
+    assert_type(len(document), int)
+    assert_type(bytes(document), bytes)
+    query.only("name")  # type: ignore[arg-type]
+    query.exclude(User.name, 3)  # type: ignore[arg-type]
+    query.project(Card).sort(User.name)  # type: ignore[attr-defined]
     await query.distinct("name")  # type: ignore[call-overload]
     query.limit("5")  # type: ignore[arg-type]
     query.on_decode_error("ignore")  # type: ignore[arg-type]

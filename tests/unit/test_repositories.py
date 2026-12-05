@@ -386,6 +386,121 @@ def test_distinct_decodes_values_with_the_type_of_the_field() -> None:
     assert decode(F("free"), [1, {"a": 2}]) == [1, {"a": 2}]
 
 
+class Pet(bsonic.Model, collection="pets"):
+    name: Attr[str]
+    owner: Attr[str] = field(default="", read_names=("keeper",))
+    version: Attr[str] = bsonic.version()
+
+    shard_key = bsonic.ShardKey("owner", "id")
+
+
+class Dog(Pet, entity="dog"):
+    tricks: Attr[int] = field(default=0)
+
+
+class PetCard(bsonic.Document):
+    id: Attr[ObjectId] = field(stored_name="_id")
+    name: Attr[str]
+    nickname: Attr[str] = field(default="")
+
+
+def test_only_and_exclude_read_the_fields_partial_instances_need(client: bsonic.Client) -> None:
+    users, pets = client.model(User), client.model(Pet)
+    assert users.find()._projection() is None
+    assert users.find().only(User.name)._projection() == {"_id": 1, "name": 1, "version": 1}
+    # The id, version, shard key (a field's old names too) and type attribute are always read.
+    assert pets.find().only(Pet.name)._projection() == {
+        "_id": 1,
+        "_type": 1,
+        "keeper": 1,
+        "name": 1,
+        "owner": 1,
+        "version": 1,
+    }
+    assert pets.find().only(Dog.tricks)._projection() == {
+        "_id": 1,
+        "_type": 1,
+        "keeper": 1,
+        "owner": 1,
+        "tricks": 1,
+        "version": 1,
+    }
+    assert users.find().exclude(User.address, User.tags)._projection() == {"address": 0, "tags": 0}
+    # A later call replaces an earlier one; a page reads its sort fields, whole.
+    assert users.find().only(User.name).exclude(User.tags)._projection() == {"tags": 0}
+    keyset = users.find().only(User.name).sort(User.address.city)._projection(keyset=True)
+    assert keyset == {"_id": 1, "address": 1, "name": 1, "version": 1}
+    assert users.find().exclude(User.age).sort(User.age)._projection(keyset=True) is None
+    assert users.find().read_only()._projection() is None
+    assert users.find().only(User.name).raw()._query._projection() == {"_id": 1, "name": 1, "version": 1}
+    assert users.find().raw()._query._projection() is None
+
+
+def test_only_and_exclude_refuse_what_they_cannot_read(client: bsonic.Client) -> None:
+    users = client.model(User)
+    with pytest.raises(TypeError, match="takes the fields"):
+        users.find().only()
+    with pytest.raises(TypeError, match=r"top-level fields of User, not User\.address\.city"):
+        users.find().only(User.address.city)
+    with pytest.raises(TypeError, match="takes fields of User"):
+        users.find().exclude(F("name"))
+    with pytest.raises(TypeError, match="takes fields of User"):
+        users.find().only("name")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="Note"):
+        users.find().only(Note.title)
+    with pytest.raises(TypeError, match="takes fields of User"):
+        users.find().only(User.tags.each())
+    for always in (User.id, User.version):
+        with pytest.raises(ValueError, match="partial instances always read the id, the version"):
+            users.find().exclude(always)
+    with pytest.raises(ValueError, match=r"cannot leave out Pet\.owner, Pet\.id:"):
+        client.model(Pet).find().exclude(Pet.owner, Pet.name, Pet.id)
+
+
+def test_project_refuses_classes_it_cannot_read_into(client: bsonic.Client) -> None:
+    pets = client.model(Pet)
+    assert pets.find().project(PetCard)._query._projection() == {"_id": 1, "name": 1, "nickname": 1}
+
+    class Named(bsonic.Document):
+        name: Attr[str]
+
+    assert pets.find().project(Named)._query._projection() == {"_id": 0, "name": 1}
+    assert pets.find().project(Named)._query._projection(keyset=True) == {"_id": 1, "name": 1}
+    assert repr(pets.find().project(Named)).startswith("<bsonic.ProjectedQuery Named of <bsonic.Query Pet")
+
+    class Missing(bsonic.Document):
+        name: Attr[str]
+        colour: Attr[str]
+
+    with pytest.raises(TypeError, match=r"Missing\.colour is required, and Pet stores no 'colour' field"):
+        pets.find().project(Missing)
+    with pytest.raises(TypeError, match="Dog is a model: read partial instances of a model with only"):
+        pets.find().project(Dog)
+    with pytest.raises(TypeError, match=r"takes a bsonic\.Document or pydantic BaseModel class, got dict"):
+        pets.find().project(dict)
+    with pytest.raises(ValueError, match="remove only\\(\\) and exclude\\(\\)"):
+        pets.find().only(Pet.name).project(PetCard)
+
+
+async def test_page_refuses_a_projected_class_that_forbids_the_keys_a_page_reads(client: bsonic.Client) -> None:
+    class Strict(bsonic.Document, undeclared="forbid"):
+        name: Attr[str]
+
+    class Declares(bsonic.Document, undeclared="forbid"):
+        id: Attr[ObjectId] = field(stored_name="_id")
+        name: Attr[str]
+
+    pets = client.model(Pet)
+    # Nothing listens at URI: the refusal comes before any request.
+    with pytest.raises(TypeError, match=r"project\(Strict\): a page reads the sort fields and _id .*\(_id, owner\)"):
+        await pets.find().sort(Pet.owner).project(Strict).page()
+    with pytest.raises(TypeError, match=r"\(_id\)"):
+        await pets.find().project(Strict).page()
+    from bsonic.query import _check_page_class
+
+    _check_page_class(Declares, pets.find().sort(Pet.name).project(Declares)._query._projection(keyset=True) or {})
+
+
 async def test_page_refuses_skip_and_limit_before_any_request(client: bsonic.Client) -> None:
     users = client.model(User)
     for query in (users.find().skip(10), users.find().limit(50), users.find().sort(User.age).skip(0).page_size(5)):

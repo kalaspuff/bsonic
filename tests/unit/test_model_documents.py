@@ -305,6 +305,51 @@ def test_raw_documents_are_written_as_they_are() -> None:
     assert raw.decode() == {"$set": {"a": 1}}
     assert raw.nbytes == len(bytes(raw))
     assert _core.decode(_core.encode({"update": raw})) == {"update": {"$set": {"a": 1}}}
+    # A raw document is a mapping too, and still goes as its bytes, nested or whole: an int64 that
+    # fits in 32 bits stays an int64.
+    wide = _core.RawDocument(encode({"n": bsonic.Int64(5)}))
+    assert _core.encode({"$set": wide}) == encode({"$set": {"n": bsonic.Int64(5)}})
+    assert _core.encode({"$set": {"inner": wide}})[-len(bytes(wide)) - 2 : -2] == bytes(wide)
+    assert _core.encode(wide) == bytes(wide)
+
+
+def test_strict_encoding_checks_the_keys_of_raw_documents() -> None:
+    # A RawDocument of untrusted bytes is a mapping too: strict encoding (from_document()) walks it.
+    hostile = _core.RawDocument(encode({"name": "x", "$where": "sleep(1000)"}))
+    nested = _core.RawDocument(encode({"a.b": 1}))
+    with pytest.raises(bsonic.InvalidDocumentError, match="must not start with '\\$'"):
+        _core.encode(hostile, strict=True)
+    with pytest.raises(bsonic.InvalidDocumentError, match="must not contain '\\.'"):
+        _core.encode({"inner": nested}, strict=True)
+    with pytest.raises(bsonic.InvalidDocumentError, match="must not start with '\\$'"):
+        Named.from_document(hostile)
+    assert _core.encode(_core.RawDocument(encode({"n": 1})), strict=True) == encode({"n": 1})
+
+
+def test_raw_documents_are_read_only_mappings() -> None:
+    from collections.abc import ItemsView, KeysView, Mapping, ValuesView
+
+    raw = bsonic.RawDocument(encode({"a": 1, "b": {"c": [1, 2]}, "d": None}))
+    assert isinstance(raw, Mapping)
+    assert (raw["a"], raw["b"], raw.get("d", 5), raw.get("x"), raw.get("x", 5)) == (1, {"c": [1, 2]}, None, None, 5)
+    assert ("a" in raw, "x" in raw, 1 in raw, len(raw), list(raw)) == (True, False, False, 3, ["a", "b", "d"])
+    # items() and values() decode the document in one pass, not a lookup per key.
+    assert isinstance(raw.items(), ItemsView)
+    assert isinstance(raw.values(), ValuesView)
+    assert isinstance(raw.keys(), KeysView)
+    assert list(raw.items()) == [("a", 1), ("b", {"c": [1, 2]}), ("d", None)]
+    assert list(raw.values()) == [1, {"c": [1, 2]}, None]
+    with pytest.raises(KeyError):
+        raw["x"]
+    assert repr(raw) == f"<bsonic.RawDocument of {raw.nbytes} bytes>"  # never the values
+    # A key that repeats (MongoDB stores what it is sent) is one key of its first value, everywhere.
+    twice = bsonic.RawDocument(bytes.fromhex("1a00000010610001000000106200030000001061000200000000"))
+    assert (twice["a"], twice.get("a"), len(twice), list(twice)) == (1, 1, 2, ["a", "b"])
+    assert (dict(twice.items()), list(twice.values()), list(twice.keys())) == ({"a": 1, "b": 3}, [1, 3], ["a", "b"])
+
+
+class Named(bsonic.Document):
+    name: Attr[str]
 
 
 def diff(new: dict[str, Any], old: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:

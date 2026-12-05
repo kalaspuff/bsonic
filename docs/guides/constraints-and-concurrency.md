@@ -97,7 +97,8 @@ except bsonic.UniqueConstraintError as error:
 
 A model with `bsonic.version()` has a token that every write replaces. `save()`, `update()` and
 `delete()` of an instance send the version the instance was read with, so a write based on stale
-data is refused instead of overwriting a newer one:
+data is refused instead of overwriting a newer one. Partial instances (`only()`, `exclude()`)
+always read the version, so their `save()` is checked as well:
 
 <!-- check -->
 ```python

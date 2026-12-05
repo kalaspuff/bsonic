@@ -330,6 +330,11 @@ any_ = await query.exists()
 cities = await users.find(User.active == True).distinct(User.city)  # list[str]; a list field gives its elements
 ids = await query.ids()  # the ids alone, in the query's order, typed as the model's id
 await query.limit(0).all()  # []: limit(0) is no documents, and sends nothing
+cards = await query.only(User.name, User.email).all()  # partial instances (exclude() is the reverse)
+summaries = await query.project(UserCard).all()  # list[UserCard]: a smaller Document or BaseModel
+lean = await query.read_only().all()  # no copy of the bytes: save()/update() refuse them
+async for document in query.raw():  # bsonic.RawDocument: a read-only mapping, decoded on access
+    ...
 await users.estimated_count()  # from the collection's metadata
 
 async with users.find(User.age >= 18).cursor() as cursor:  # closes the server cursor at the end
@@ -349,6 +354,14 @@ next_page = await recent.after(page.cursor).page()  # keyset: nothing skipped or
 
 `distinct()` is MongoDB's (values in its order of comparison, a 16 MiB reply) and refuses
 `skip()`/`limit()`; its values are decoded with the field's type.
+
+Partial instances (`only()`, `exclude()`: top-level fields; pydantic models refuse both) always
+read the id, the version, the shard key and the type attribute. A field not read raises
+`FieldNotLoadedError` (an `AttributeError`); `save()` writes only the changes to fields read, and
+`put()`, `create()` and `copy()` refuse them (`refresh()` makes them whole). `project(Class)` reads
+the fields of a smaller class by their stored names (`field(stored_name="_id")` for the id) and
+returns unbound instances; it and `raw()` return a `ProjectedQuery` that only reads, so call
+them last. Use `read_only()`, `project()` or `raw()` for bulk reads that never save.
 
 Cursors are opaque text that cannot change the filter, but are not signed: never use them for
 authorization. `page()` refuses `skip()`/`limit()`, sorts on secret fields (or documents that

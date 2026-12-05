@@ -1097,6 +1097,14 @@ async for raw in User.find(client).raw():  # bsonic.RawDocument: bytes, decoded 
   and writes by id work.
 - `raw()` returns `bsonic.RawDocument` objects: read-only mappings over the BSON bytes, decoded
   one value at a time on access. It suits exports and proxies that pass documents through.
+- [ADR 0029](../adr/0029-partial-and-shaped-reads.md) settles the details. `only()` and
+  `exclude()` take top-level fields, a later call replacing an earlier one, and `exclude()` refuses
+  the fields always read. A model validator that reads a field not read does not judge a partial
+  instance. `refresh()` and `update()` make a partial instance whole. `read_only()` instances keep
+  the version for `delete()`, and `put()` writes them whole (unless the model has `immutable=True`
+  fields, which it cannot check without the bytes). `project()` reads a class's fields by
+  the names the model stores; `project()` and `raw()` return a `ProjectedQuery`, which reads and
+  builds no further. A page reads its sort fields with any projection.
 - `field(lazy=True)` (native models) keeps the field's raw BSON and decodes it on first access.
   It is meant for large, rarely read subdocuments, and is proposed rather than settled
   ([open question 10](#17-open-questions)).
