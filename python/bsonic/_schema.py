@@ -1008,6 +1008,23 @@ def resolve_id(
     return {name: item, **{attr: other for attr, other in infos.items() if attr != name}}
 
 
+def subclasses(cls: type) -> list[type]:
+    """The subclasses of a model, at every depth, that bsonic built.
+
+    A class whose creation raised after Python made it (a pydantic model that bsonic refused
+    once pydantic had built it) stays among its base's subclasses while something holds it, such
+    as the traceback of its error: it has no fields of bsonic's, and is left out.
+    """
+    found: list[type] = []
+    pending = list(type.__subclasses__(cls))
+    while pending:
+        klass = pending.pop()
+        if klass not in found and "__bsonic_infos__" in type.__getattribute__(klass, "__dict__"):
+            found.append(klass)
+            pending.extend(type.__subclasses__(klass))
+    return found
+
+
 def check_same_id(where: str, base: type, infos: Mapping[str, Declared]) -> None:
     """Refuses a subclass of a concrete model whose id is another field than its base's.
 

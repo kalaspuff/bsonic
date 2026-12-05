@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload, override
 
 from bsonic import _core
-from bsonic._schema import mask_keys, schema_of
+from bsonic._schema import mask_keys, schema_of, subclasses
 from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
@@ -121,14 +121,7 @@ def _model_of_class(cls: type) -> type | None:
 
 
 def _subclasses(cls: type) -> list[type]:
-    found: list[type] = []
-    pending = list(type.__subclasses__(cls))
-    while pending:
-        klass = pending.pop()
-        if klass not in found:
-            found.append(klass)
-            pending.extend(type.__subclasses__(klass))
-    return found
+    return subclasses(cls)
 
 
 def _options(cls: type) -> Any:

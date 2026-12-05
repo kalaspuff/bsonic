@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Self, cast, overload, override
 
 from bsonic import _core
-from bsonic._schema import is_pydantic, schema_of
+from bsonic._schema import is_pydantic, schema_of, subclasses
 from bsonic._utils import count, seconds
 from bsonic.errors import BsonicError, DocumentDecodeError, DocumentNotFoundError, FieldError
 from bsonic.expressions import (
@@ -1105,10 +1105,7 @@ def _check_page_class(cls: type, projection: Mapping[str, Any]) -> None:
 def _model_keys(model: type) -> set[str]:
     """The stored keys of the fields of a model and of its subclasses."""
     keys: set[str] = set()
-    pending = [model]
-    while pending:
-        klass = pending.pop()
-        pending.extend(type.__subclasses__(klass))
+    for klass in [model, *subclasses(model)]:
         for spec in schema_of(klass).fields.values():
             keys.add(spec.stored)
             keys.update(spec.info.read_names)

@@ -238,14 +238,9 @@ def _own(cls: type, kind: type) -> list[tuple[str, Any]]:
 
 
 def _subclasses(cls: type) -> list[type]:
-    found: list[type] = []
-    pending = list(type.__subclasses__(cls))
-    while pending:
-        klass = pending.pop()
-        if klass not in found:
-            found.append(klass)
-            pending.extend(type.__subclasses__(klass))
-    return found
+    from bsonic._schema import subclasses
+
+    return subclasses(cls)
 
 
 def collection_root(cls: type) -> type:
