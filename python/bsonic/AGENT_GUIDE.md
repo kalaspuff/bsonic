@@ -209,6 +209,31 @@ class Booking(bsonic.Model, collection="bookings"):
   `get()`, `refresh()` and writes that return a document always raise (writes after they were
   applied).
 
+### Stored properties and what changed
+
+```python
+class Article(bsonic.Model, collection="articles"):
+    title: Attr[str]
+
+    @bsonic.stored(unique=True)  # also index=True, stored_name="..."; pydantic: under @computed_field
+    def slug(self) -> str:  # the return annotation is its type
+        return self.title.lower().replace(" ", "-")
+
+
+await Article.find(client, Article.slug == "hello").one()  # Article.slug: Attr[str]
+bsonic.changed(article)  # frozenset of the fields save() would write ("title", "slug")
+```
+
+- Every write computes a stored property and stores it; reads never assign the stored value (the
+  property computes it again). `save()` writes it when its value changed; `put()` rewrites it.
+- `update()` of an instance computes it from the values its `set()`/`unset()` actions give the
+  fields it reads, in the same atomic write; other actions on those fields are refused. Writes
+  that do not hold the document (`update()` by id, `update_many()`, `find_one_and_update()`,
+  `get_or_create()`) are refused for such a model. `only()` refuses it; `project()` reads it.
+- `bsonic.changed(instance)`: the fields `save()` would send (all fields of a new instance; the
+  fields bsonic stamps left out). In `before_save` what will be written, in `after_save` what
+  was written, empty in update hooks.
+
 ### Polymorphic models
 
 ```python

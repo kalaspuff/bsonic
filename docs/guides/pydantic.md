@@ -196,7 +196,45 @@ or replace them, when `on_decode_error=` says so ([repositories](repositories.md
   `ValidationInfo`, which may read other fields). A wrong value raises `bsonic.ValidationError`
   when the action is built.
 - `save()` sends what changed since the document was read, and `put()` replaces it, keeping the
-  keys that the model does not declare.
+  keys that the model does not declare. `bsonic.changed(instance)` lists those fields, as on
+  native models ([what changed](repositories.md#what-changed)).
+
+## Stored computed fields
+
+A `@computed_field` marked `@bsonic.stored` is stored with the document: every write computes it
+and stores it under its name, so that conditions, sorts and indexes reach it, while pydantic
+keeps it in `model_dump()` and the JSON schema. Reads do not assign the stored value: the
+property computes it again. It takes the options of `bsonic.stored` (`unique=True`,
+`index=True`, `stored_name=...`), and its path is typed for checkers without `bsonic.attr()`:
+
+<!-- check-setup
+from pydantic import computed_field
+-->
+<!-- check -->
+```python
+class Listing(bsonic.PydanticModel, collection="listings"):
+    city: str
+    street: str
+
+    @computed_field
+    @bsonic.stored(index=True)
+    def address(self) -> str:
+        return f"{self.street}, {self.city}"
+
+
+listing = await Listing.create(client, city="Oslo", street="Storgata 1")
+assert listing.model_dump()["address"] == "Storgata 1, Oslo"
+found = await Listing.find(client, Listing.address == "Storgata 1, Oslo").one()  # Listing.address: Attr[str]
+found.street = "Storgata 2"
+assert bsonic.changed(found) == {"street", "address"}
+await found.save()  # writes street and address
+```
+
+Without `@computed_field` a `@bsonic.stored` method is stored too, and left out of `model_dump()`.
+Stored computed fields follow the rules of [stored properties](modeling.md#stored-properties):
+`save()` writes them when their value changed, `update()` of an instance computes them from the
+values its `set()` actions give, and writes that do not hold the document (`update()` by id,
+`update_many()`, `find_one_and_update()`, `get_or_create()`) are refused.
 
 ## Typed paths
 

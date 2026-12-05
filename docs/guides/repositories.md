@@ -613,6 +613,50 @@ await plan.update(Plan.price.set(12))  # and again
 await plan.delete()  # and again
 ```
 
+### What changed
+
+`bsonic.changed(instance)` is the set of fields (by attribute name) that `save()` would write
+now: for an instance read from MongoDB, those whose values differ from what it read, [stored
+properties](modeling.md#stored-properties) included when their value changed; for a new
+instance, which `save()` creates, every field it holds. The fields bsonic sets on every write
+(`created_at`, `updated_at`, `version`) are left out, so an empty set means that `save()` sends
+nothing. It is the diff `save()` sends, for native and pydantic models alike. What each hook sees:
+
+| Hook | `bsonic.changed(self)` |
+| --- | --- |
+| `before_save` | What the write will send, with the changes of the hooks that ran before |
+| `after_save` | What the write sent (every field it holds, after a `create()` or `put()`); outside the hooks, the instance matches its document, and the set is empty |
+| `before_update`, `after_update` | Empty: `update()` refuses an instance with unsaved changes, and fills it with the stored document |
+| `after_load` | Empty: the instance is as read |
+| `before_delete`, `after_delete` | The unsaved changes, which the delete drops |
+
+<!-- check -->
+```python
+class Member(bsonic.Model, collection="members"):
+    email: Attr[str]
+    verified: Attr[bool] = field(default=False)
+
+    @bsonic.before_save
+    def reverify(self) -> None:
+        if "email" in bsonic.changed(self) and self.is_loaded:
+            self.verified = False  # a new address is not verified yet
+
+    @bsonic.after_save
+    def report(self) -> None:
+        print(f"saved {sorted(bsonic.changed(self))}")
+
+
+member = await Member.create(client, email="ada@example.com", verified=True)  # saved ['email', 'id', 'verified']
+member.email = "ada@example.org"
+assert bsonic.changed(member) == {"email"}
+await member.save()  # saved ['email', 'verified']
+assert not member.verified
+assert bsonic.changed(member) == frozenset()
+```
+
+An instance read with `read_only()` keeps nothing to compare with: `changed()` raises
+`ValueError`, as `save()` does.
+
 `@bsonic.validator` and `@bsonic.upgrade` stack with no other decorator, and `@bsonic.after_load`
 marks only synchronous methods: a class that breaks either rule raises `TypeError` when it is
 created.

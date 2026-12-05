@@ -231,6 +231,70 @@ write replaces, for optimistic locking. The constructor does not take them, and 
 before the first write raises `FieldNotLoadedError` (an `AttributeError`). `bsonic.ttl()`
 declares the datetime that expires the document.
 
+## Stored properties
+
+A method marked `@bsonic.stored` is a property whose value is stored with the document: every
+write computes it and stores it under its name, so that conditions, sorts and indexes reach it.
+It takes the options of a field's index and name (`unique=True`, `index=True`,
+`stored_name="..."`):
+
+<!-- check-setup
+import re
+
+from bsonic import Attr, field
+-->
+<!-- check -->
+```python
+class Article(bsonic.Model, collection="articles"):
+    title: Attr[str]
+    tags: Attr[list[str]] = field(default_factory=list)
+
+    @bsonic.stored(unique=True)
+    def slug(self) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", self.title.lower()).strip("-")
+
+
+article = await Article.create(client, title="Typed models, fast reads")
+assert article.slug == "typed-models-fast-reads"  # computed by the property
+found = await Article.find(client, Article.slug == "typed-models-fast-reads").one()
+assert found.id == article.id
+article.title = "Typed models"
+await article.save()  # writes title and slug, since slug reads title
+assert await Article.find(client, Article.slug == "typed-models").count() == 1
+```
+
+- **The type** is the method's return annotation: the value is checked as a field of that type
+  is, and a write whose property returns what the type refuses raises `ValidationError`. Type
+  checkers see `Article.slug` as `Attr[str]` and `article.slug` as `str`.
+- **Reads do not assign the stored value**: the property computes it again from the fields, so
+  an instance never holds a value that disagrees with them. A stored value that the property
+  would now compute differently (the method changed, or the document was stored before it
+  existed) stays until a write stores it again: `put()` writes every field, `save()` only what
+  changed.
+- **`save()` writes it** whenever its value differs from what the property computes for the
+  document as read, which it does when a field it reads changed; `bsonic.changed()` lists it then.
+- **`update()` of an instance** computes it from the instance, with the values that the update's
+  `set()` and `unset()` actions give the fields it reads, and adds it to the same atomic update.
+  An action that changes a field it reads in a way bsonic cannot compute (an increment, an
+  element appended) is refused: set the whole field, or change it on the instance and `save()`
+  it. Without a version (`bsonic.version()`) to check, the update holds only while the other
+  fields it reads hold the instance's values (`ConditionalCheckFailedError` otherwise). bsonic
+  tells which fields a property reads by running it on a stand-in of the instance that records
+  them; a property that needs the instance itself counts as reading every field.
+- **Writes that do not hold the document are refused** for a model with stored properties:
+  `update()` by id, `update_many()`, `find_one_and_update()` and `get_or_create()` raise
+  `ValueError` before any request, since bsonic cannot compute the values. The collection's own
+  methods write what they are given.
+- **Partial reads**: `only()` refuses a stored property (name the fields it reads), and an
+  instance that `only()` or `exclude()` read computes it from the fields it holds;
+  `save()` of a partial instance raises `FieldNotLoadedError` when a stored property reads a
+  field it lacks. `project()` reads the stored value into a field of the smaller class.
+- The constructor does not take a stored property, assigning it raises `AttributeError`, and
+  `to_document()` and `to_dict()` include it.
+
+Pydantic models mark a `@computed_field` the same way ([pydantic models](pydantic.md)).
+[ADR 0033](../adr/0033-stored-properties-and-change-tracking.md) has the reasons.
+
 ## Embedded documents, lists and dicts
 
 A `bsonic.Document` class is stored as an embedded document. Documents nest, in lists and in
