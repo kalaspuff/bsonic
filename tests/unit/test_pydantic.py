@@ -918,3 +918,25 @@ async def test_pydantic_models_with_an_id_of_another_name_run_on_the_in_memory_m
         assert (await client.model(Member).get_or_raise(member.internal_id)).id == "m-2"
         await member.delete()
         assert await Member.get(client, member.internal_id) is None
+
+
+class Evicted(bsonic.PydanticModel, collection="evicted"):
+    name: str
+
+    @bsonic.after_save
+    @bsonic.after_update
+    @bsonic.after_delete
+    def evict(self) -> None:
+        EVICTED.append(self.name)
+
+
+EVICTED: list[str] = []
+
+
+async def test_stacked_hook_decorators_run_one_method_for_each_event_of_a_pydantic_model() -> None:
+    EVICTED.clear()
+    async with memory_client() as client:
+        plan = await Evicted.create(client, name="a")
+        await plan.update(bsonic.attr(Evicted.name).set("b"))
+        await plan.delete()
+    assert EVICTED == ["a", "b", "b"]

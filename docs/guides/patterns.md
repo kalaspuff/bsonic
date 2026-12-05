@@ -361,8 +361,8 @@ outside the request, at least once, in the order of the writes.
 
 A cache of instances saves reads of documents that are read often and change rarely (settings,
 products, plans). bsonic's hooks tell the process when its own writes change a document:
-`after_save`, `after_update` and `after_delete` run after the write of an instance succeeded (one
-decorator per method: a method marked twice keeps only one mark).
+`after_save`, `after_update` and `after_delete` run after the write of an instance succeeded, and
+one method stacked with the three runs after each:
 
 <!-- check -->
 ```python
@@ -373,15 +373,9 @@ class Plan(bsonic.Model, collection="plans"):
     cache: ClassVar[dict[bsonic.ObjectId, "Plan"]] = {}  # not a field: ClassVar
 
     @bsonic.after_save
-    def saved(self) -> None:
-        Plan.cache.pop(self.id, None)
-
     @bsonic.after_update
-    def updated(self) -> None:
-        Plan.cache.pop(self.id, None)
-
     @bsonic.after_delete
-    def deleted(self) -> None:
+    def evict(self) -> None:
         Plan.cache.pop(self.id, None)
 
 

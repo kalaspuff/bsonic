@@ -144,6 +144,11 @@ class Booking(bsonic.Model, collection="bookings"):
             raise ValueError("ends must be after starts")
 ```
 
+Methods that run around writes and after reads, rather than check rules, are hooks
+(`@bsonic.before_save`, `after_update`, `after_load`, ...; [Hooks](repositories.md#hooks)). A
+method may carry several hook decorators, and runs for each event they name; a validator is a
+validator only.
+
 Assigning checks the assigned field only; `validate()` checks every field again (a list appended
 to after validation, say) and the model validators. An assignment that breaks a rule across fields
 (`booking.ends = booking.starts`) is refused when the instance is next written.

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import functools
 import inspect
+import itertools
 import pickle
 import traceback
 from datetime import UTC, datetime, timedelta, timezone
@@ -892,10 +894,10 @@ def test_a_subclass_keeps_the_id_of_its_bases() -> None:
         class Variant(Product):
             code: Attr[str] = bsonic.id_field()
 
-    with pytest.raises(TypeError, match=r"Renamed: key and id are both declared the id"):
+    class Keyed(bsonic.Model, abstract=True):
+        key: Attr[str] = bsonic.id_field()
 
-        class Keyed(bsonic.Model, abstract=True):
-            key: Attr[str] = bsonic.id_field()
+    with pytest.raises(TypeError, match=r"Renamed: key and id are both declared the id"):
 
         class Renamed(Keyed, collection="renamed"):
             id: Attr[str] = bsonic.id_field()
@@ -904,3 +906,136 @@ def test_a_subclass_keeps_the_id_of_its_bases() -> None:
 
         class Embedded(bsonic.Document):
             code: Attr[str] = bsonic.id_field()
+
+
+# ---- stacked hook decorators ---------------------------------------------------------------------
+
+EVENTS = ("before_save", "after_save", "before_update", "after_update", "before_delete", "after_delete", "after_load")
+
+
+@pytest.mark.parametrize(("outer", "inner"), list(itertools.permutations(EVENTS, 2)))
+def test_stacked_hook_decorators_mark_one_method_for_each_event(outer: str, inner: str) -> None:
+    def evict(self: object) -> None: ...
+
+    class Plan(bsonic.Model, collection="plans"):
+        name: Attr[str]
+        hook = getattr(bsonic, outer)(getattr(bsonic, inner)(evict))
+
+    hooks = schema_of(Plan).hooks
+    assert sorted(hooks) == sorted((outer, inner))
+    assert hooks[outer] == hooks[inner] == [Plan.hook]
+
+
+def test_every_event_hook_decorator_stacks_on_one_method() -> None:
+    class Plan(bsonic.Model, collection="plans"):
+        name: Attr[str]
+
+        @bsonic.before_save
+        @bsonic.before_update
+        @bsonic.before_delete
+        @bsonic.after_save
+        @bsonic.after_update
+        @bsonic.after_delete
+        @bsonic.after_load
+        @bsonic.after_load  # twice: once
+        def touch(self) -> None: ...
+
+        @bsonic.after_save
+        def other(self) -> None: ...
+
+    hooks = schema_of(Plan).hooks
+    assert sorted(hooks) == sorted(EVENTS)
+    assert all(found == [Plan.touch] for event, found in hooks.items() if event != "after_save")
+    assert hooks["after_save"] == [Plan.touch, Plan.other]
+
+
+def test_a_subclass_overrides_the_events_of_a_stacked_hook() -> None:
+    class Plan(bsonic.Model, abstract=True):
+        @bsonic.after_save
+        @bsonic.after_update
+        def evict(self) -> None: ...
+
+    class Priced(Plan, collection="priced"):
+        @bsonic.after_delete
+        def evict(self) -> None: ...
+
+    class Free(Plan, collection="free"):
+        def evict(self) -> None: ...  # without a mark: no hook
+
+    assert schema_of(Priced).hooks == {"after_delete": [Priced.evict]}
+    assert schema_of(Free).hooks == {}
+
+
+def test_validators_and_upgrades_stack_with_no_other_mark() -> None:
+    with pytest.raises(TypeError, match=r"Plan\.check: @bsonic\.validator stacks with no other decorator"):
+
+        class Plan(bsonic.Model, collection="plans"):
+            @bsonic.before_save
+            @bsonic.validator
+            def check(self) -> None: ...
+
+    with pytest.raises(TypeError, match=r"Old\.fix: @bsonic\.upgrade stacks with no other decorator"):
+
+        class Old(bsonic.Model, collection="old"):
+            @bsonic.upgrade
+            @bsonic.after_load
+            @classmethod
+            def fix(cls, document: dict[str, Any]) -> dict[str, Any]:
+                return document
+
+
+def test_after_load_refuses_an_async_method_when_the_class_is_created() -> None:
+    with pytest.raises(TypeError, match=r"Plan\.loaded: @bsonic\.after_load marks a synchronous method"):
+
+        class Plan(bsonic.Model, collection="plans"):
+            @bsonic.after_load
+            @bsonic.after_save
+            async def loaded(self) -> None: ...
+
+
+def test_a_function_marked_in_two_classes_runs_for_the_events_of_each() -> None:
+    def touch(self: object) -> None: ...
+
+    class Saved(bsonic.Model, collection="saved"):
+        hook = bsonic.after_save(touch)
+
+    class Checked(bsonic.Model, collection="checked"):
+        hook = bsonic.before_save(touch)
+
+    assert schema_of(Saved).hooks == {"after_save": [Saved.hook]}
+    assert schema_of(Checked).hooks == {"before_save": [Checked.hook]}
+    assert not hasattr(touch, "__bsonic_marks__")  # the decorators marked copies
+    assert (Saved.hook.__name__, Saved.hook.__qualname__, Saved.hook.__code__) == (
+        touch.__name__,
+        touch.__qualname__,
+        touch.__code__,
+    )
+
+
+def test_stacked_decorators_mark_classmethods_and_keep_the_function_s_attributes() -> None:
+    def evict(self: object, *, now: bool = True) -> None:
+        """Evicts."""
+
+    evict.extra = 1  # type: ignore[attr-defined]
+    marked = bsonic.after_update(bsonic.after_save(evict))
+    assert marked.__bsonic_marks__ == ("after_save", "after_update")  # type: ignore[attr-defined]
+    assert (marked.__doc__, marked.__kwdefaults__, marked.extra) == ("Evicts.", {"now": True}, 1)  # type: ignore[attr-defined]
+    assert inspect.signature(marked) == inspect.signature(evict)
+    assert not hasattr(marked, "__wrapped__")
+
+    @functools.wraps(evict)
+    def logged(*args: Any, **kwargs: Any) -> None:
+        evict(*args, **kwargs)
+
+    marked = bsonic.after_save(logged)
+    assert marked.__wrapped__ is evict  # type: ignore[attr-defined]
+    assert str(inspect.signature(marked)) == "(self: 'object', *, now: 'bool' = True) -> 'None'"
+
+    class Old(bsonic.Model, collection="old"):
+        @bsonic.upgrade
+        @classmethod
+        def fix(cls, document: dict[str, Any]) -> dict[str, Any]:
+            return document
+
+    assert isinstance(vars(Old)["fix"], classmethod)
+    assert schema_of(Old).upgrades == (Old.fix,)
