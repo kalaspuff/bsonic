@@ -261,3 +261,25 @@ async def test_partial_instances_and_stored_properties_that_read_fields_they_lac
     with_inputs = await articles.find(Article.id == article.id).only(Article.title, Article.tags).one()
     await articles.update(with_inputs, Article.title.set("Partial"))
     assert (await stored(articles, article.id) or {})["slug"] == "partial"
+
+
+class Owned(bsonic.Model, collection="owned"):
+    title: Attr[str]
+    owner: Attr[str]  # required: a partial read of title alone lacks it
+
+    @bsonic.stored
+    def slug(self) -> str:
+        return slugify(self.title)
+
+
+async def test_a_partial_instance_with_the_fields_its_properties_read_updates(models: bsonic.Client) -> None:
+    owned = models.model(Owned)
+    doc = await owned.create(Owned(title="First", owner="ada"))
+    partial = await owned.find(Owned.id == doc.id).only(Owned.title).one()
+    await owned.update(partial, Owned.title.set("Second Title"))
+    assert await stored(owned, doc.id) == {
+        "_id": doc.id,
+        "title": "Second Title",
+        "owner": "ada",
+        "slug": "second-title",
+    }

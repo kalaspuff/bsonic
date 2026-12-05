@@ -1798,7 +1798,8 @@ class Repository[M: _Persistence]:
                             f"properties ({_names(schema.computed)}) read {key.partition('.')[0]}: set the whole "
                             "field, or change it on the instance and save() it"
                         )
-            result = _core.decode_model(schema.plan, _core.encode(document), keep_raw=False)
+            partial = bool(_read_as(instance) & _PARTIAL)  # the fields it lacks are not in the document
+            result = _core.decode_model(schema.plan, _core.encode(document), keep_raw=False, partial=partial)
             values = stored_values(schema, result)
             assert values is not None
             sets = update.setdefault("$set", {})
