@@ -25,7 +25,7 @@ use crate::config::{ClientConfig, Concerns};
 use crate::error::{Error, ErrorKind, Result, UNKNOWN_TRANSACTION_COMMIT_RESULT};
 use crate::events::{Event, EventBus, EventKind};
 use crate::metrics::{self, Metrics, Operation};
-use crate::{oid, validate};
+use crate::{oid, tracker, validate};
 
 /// How long the server waits for changes before it answers a change stream's `getMore` with an
 /// empty batch, when the stream sets no `max_await_time`.
@@ -339,7 +339,8 @@ fn outcome_unknown(error: &Error, sends: u32, commands: u32, in_transaction: boo
 /// cut off half way, and its outcome is reported as an [`EventKind::OperationCancelled`] event.
 /// One that was not sent yet is dropped, and never sent; so are the commands not sent yet of a
 /// write that sends several ([`bulk::Commands`]). Once it ends, it gives its report back for
-/// [`Undelivered`].
+/// [`Undelivered`]. While it finishes detached, it counts in [`tracker::detached_writes`], which
+/// a read that settles it waits for.
 struct Detachable<T: Send + 'static> {
     request: Option<BoxFuture<'static, Result<T>>>,
     sends: Arc<AtomicU32>,
@@ -558,8 +559,11 @@ impl<T: Send + 'static> Drop for Detachable<T> {
             return;
         };
         let (sends, outcome) = (Arc::clone(&self.sends), self.outcome);
+        // Until it ends, a read may not show what it does: settling waits for it (see `tracker`).
+        let ticket = tracker::detached_writes().begin();
         runtime.spawn(async move {
             let result = request.await;
+            drop(ticket);
             let outcome = outcome(&report, &result, sends.load(Ordering::Relaxed));
             report.emit(outcome);
         });
@@ -2435,6 +2439,23 @@ mod tests {
             assert_eq!(fields.get("code").map(String::as_str), (outcome == "refused").then_some("11000"));
             assert!(events[0].message.contains(&format!("({outcome})")), "{}", events[0].message);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_write_that_was_sent_is_tracked_until_it_ends() {
+        let backend = Scripted::with([Step { sends: 1, takes: Duration::from_secs(5), answer: Ok(()) }]);
+        let client = scripted(&backend, None);
+        let caller = client.clone();
+        let task = tokio::spawn(async move { insert(&caller).await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        // Other tests of this process may track writes too: wait only for those begun so far.
+        let mark = tracker::detached_writes().mark();
+        let started = tokio::time::Instant::now();
+        tracker::detached_writes().ended_before(mark).await;
+        assert_eq!(backend.ended(), 1, "a read after the wait sees what the write did");
+        assert!(started.elapsed() >= Duration::from_secs(3), "{:?}", started.elapsed());
     }
 
     #[tokio::test(start_paused = true)]

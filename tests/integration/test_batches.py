@@ -18,7 +18,7 @@ import pytest
 import bsonic
 from bsonic import Attr, ObjectId, field
 from bsonic._core import encode
-from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over
+from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over, cancel_once_held
 
 
 class Member(bsonic.Model, collection="members"):
@@ -818,6 +818,27 @@ async def test_batch_create_put_and_delete_settle_their_instances_earlier_writes
     assert await accounts.get(last.id) is None
 
 
+async def test_a_batch_settles_a_cancelled_write_once_the_core_finished_it(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    # A write cancelled once it was sent goes on until the server answers: settling it reads only
+    # then, or the read comes first, finds it not applied, and sends it again (#101).
+    accounts = models.model(Account)
+    new, gone = Account(owner="ada"), await accounts.create(Account(owner="grace"))
+    async with fail_points.fail(["insert"], blockConnection=True, blockTimeMS=500):
+        await cancel_once_held(accounts.create(new), fail_points)
+        batch = models.batch_writer()
+        batch.create(new)
+        async with asyncio.timeout(30):
+            assert await batch.flush() == bsonic.BatchWriteResult(created=1, found_applied=1)
+    assert new.is_loaded
+    async with fail_points.fail(["findAndModify"], blockConnection=True, blockTimeMS=500):  # what delete() sends
+        await cancel_once_held(accounts.delete(gone), fail_points)
+        async with asyncio.timeout(30):
+            assert await accounts.batch_delete([gone]) == bsonic.BatchWriteResult(deleted=1, found_applied=1)
+    assert [account.id for account in await accounts.find().all()] == [new.id]
+
+
 async def test_a_batch_that_raises_before_it_sends_names_the_writes_it_found_done(
     models: bsonic.Client, members: bsonic.Repository[Member]
 ) -> None:
@@ -858,10 +879,18 @@ async def test_a_batch_cancelled_while_it_settles_keeps_the_writes_it_found_done
 
     async def cancelled_in_the_hook(call: Awaitable[Any], entered: asyncio.Event) -> asyncio.CancelledError:
         task = asyncio.ensure_future(call)
-        await entered.wait()
+        waiting = asyncio.ensure_future(entered.wait())
+        await asyncio.wait((task, waiting), timeout=30, return_when=asyncio.FIRST_COMPLETED)
+        if not waiting.done():
+            waiting.cancel()
+            if not task.done():
+                task.cancel()
+                pytest.fail("the after_save hook did not start within 30 s")
+            pytest.fail(f"the call ended before its after_save hook started: {task.exception() or task.result()!r}")
         task.cancel()
-        with pytest.raises(asyncio.CancelledError) as caught:
-            await task
+        async with asyncio.timeout(30):
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await task
         return caught.value
 
     batch = models.batch_writer()

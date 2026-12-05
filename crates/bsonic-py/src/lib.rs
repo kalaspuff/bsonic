@@ -80,6 +80,14 @@ fn _reset_after_fork() {
     bsonic_core::oid::reset_after_fork();
 }
 
+/// Waits (awaitable) until the calls cancelled before it have stopped, and the writes among them
+/// that were sent, which finish on their own, have ended: a read made after it shows what those
+/// writes did (settling an instance's cancelled write reads only then).
+#[pyfunction]
+fn cancelled_writes_ended(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    runtime::writes_ended(py)
+}
+
 /// Stops the Tokio runtime before the interpreter finalizes (registered with `atexit`).
 ///
 /// Afterwards every awaitable raises `ShutdownError`. Only for interpreter exit: the runtime
@@ -109,6 +117,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<encoder::PyRawDocument>()?;
     m.add_class::<encoder::PyValueKind>()?;
     m.add_class::<encoder::PyEncodedValue>()?;
+    m.add_function(wrap_pyfunction!(cancelled_writes_ended, m)?)?;
     m.add_function(wrap_pyfunction!(decoder::decode_model, m)?)?;
     m.add_function(wrap_pyfunction!(decoder::decode_models, m)?)?;
     m.add_function(wrap_pyfunction!(decoder::decode_fields, m)?)?;

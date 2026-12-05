@@ -59,6 +59,17 @@ nobody learnt what it did. The design of the model layer ([api.md](../design/api
   version, an update of an instance that was not read, a create whose stored document is not the
   one it sent) raises `WriteOutcomeUnknownError` again until `refresh()`, or until the document
   is gone.
+* The read that settles a cancelled write, and `refresh()`, wait first for the write to end: a
+  write that was sent goes on detached until the server answers, and a read before that can find
+  it not applied, so that the call sends it again (#101). The core counts the writes it finishes
+  detached (`bsonic_core::tracker::detached_writes`), and the binding the Rust tasks of cancelled
+  calls that have not stopped yet (a task aborted on the event loop's thread stops at its next
+  await point, on a thread of the runtime, and a detached write begins there);
+  `_core.cancelled_writes_ended()` waits for those begun before it, and the instance's unresolved
+  write records whether its call was cancelled, so that only such a read waits. The wait ends
+  within the client's `timeout`, as the detached write does, and waits for every write the process
+  is finishing detached, not only the instance's: they are rare, and a read that waited for too few
+  would be wrong.
 
 ## Consequences
 

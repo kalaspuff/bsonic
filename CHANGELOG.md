@@ -36,6 +36,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - `WriteOutcomeUnknownError.document` is the document as stored when bsonic settled the write and a
   read could not tell whether it was applied (an instance of the model), and `None` when nothing was
   read.
+- The read that settles a cancelled write (an instance's next write, a batch's settling) and
+  `refresh()` wait until bsonic has finished that write in the background. Before, a read could
+  come before a write the server had not answered yet and find it not applied: a batch sent the
+  write again and failed with `DocumentAlreadyExistsError` or a version conflict, its `after_*`
+  hooks did not run, and `refresh()` forgot a write that was still to land
+  ([#101](https://github.com/kalaspuff/bsonic/issues/101)).
 
 ### Features
 

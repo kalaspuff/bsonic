@@ -354,7 +354,7 @@ async def write_batch(
         for index in begun:
             write = prepared[index][1]
             if not write.repository._in_transaction():  # a transaction cancelled is aborted
-                _remember(write)
+                _remember(write, cancelled=True)
         raise
     counts = {"created": 0, "replaced": 0, "updated": 0, "deleted": 0}
     if found is not None:

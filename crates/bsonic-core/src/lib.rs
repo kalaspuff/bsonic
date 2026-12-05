@@ -25,6 +25,7 @@ pub mod events;
 pub mod metrics;
 pub mod mql;
 pub mod oid;
+pub mod tracker;
 pub mod validate;
 
 pub use bson;
