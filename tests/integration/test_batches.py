@@ -611,7 +611,7 @@ async def test_a_cancelled_insert_many_of_several_commands_finishes_the_command_
     documents = [{"_id": n} for n in range(100_001)]
     async with fail_points.fail(["insert"], blockConnection=True, blockTimeMS=800):  # the first command
         task = asyncio.ensure_future(collection.insert_many(documents))
-        await asyncio.sleep(0.3)  # the first command is sent, and held
+        await fail_points.entered()  # the first command is sent, and held (encoding it may take a while)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
