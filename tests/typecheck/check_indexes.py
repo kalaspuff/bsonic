@@ -60,8 +60,13 @@ async def deployment(client: bsonic.Client) -> None:
     assert_type(await client.ensure_indexes(Member, modify=True), IndexReport)
     assert_type(await client.plan_indexes(Member), IndexReport)
     assert_type(await client.shard_collection(Order), None)
+    assert_type(await client.ensure_indexes(), IndexReport)  # every declared model
+    assert_type(await client.ensure_indexes(module="myapp.models"), IndexReport)
+    assert_type(await client.plan_indexes(module=["myapp.models", "myapp.billing"]), IndexReport)
+    await client.ensure_indexes(*bsonic.declared_models(module="myapp"), modify=True)
 
     await client.ensure_indexes(3)  # type: ignore[arg-type]
+    await client.ensure_indexes(module=3)  # type: ignore[arg-type]
     await client.ensure_indexes(Member, modify="yes")  # type: ignore[arg-type]
 
 

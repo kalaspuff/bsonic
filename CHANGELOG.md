@@ -39,6 +39,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **A pytest plugin** (`pytest_plugins = ["bsonic.testing.pytest"]`, opt-in: no entry point, and
+  pytest is no dependency of the package). `bsonic_client` is a new in-memory MongoDB client for
+  each test, closed after it; `bsonic_use` runs the test inside `bsonic.use(client)`
+  (`bsonic_use = true` does it for every test); `bsonic_store` and `bsonic_client_options` shape
+  it; `bsonic_index_modules` ensures the indexes of the models of some modules before each test;
+  `--bsonic-uri` or `BSONIC_TEST_URI` runs the same tests on a server, each in a database of its
+  own that is dropped after it, and `@pytest.mark.bsonic_server("reason")` skips what needs one
+  otherwise. It works with pytest-asyncio (auto and strict), anyio and pytest-xdist.
+- **A registry of declared models**: `bsonic.declared_models()` lists the concrete models defined
+  so far (`module=` limits it; models defined inside functions are left out), and
+  `client.ensure_indexes()` and `client.plan_indexes()` take them when given no models, or those
+  of `module=`. `bsonic.testing` is a package now (`bsonic.testing.memory_client` and the rest are
+  where they were).
 - **References between models** ([ADR 0034](docs/adr/0034-references-between-models.md)).
   `customer: Attr[bsonic.Ref[Customer]]` (`customer: bsonic.Ref[Customer]` in a `PydanticModel`)
   stores the id of a `Customer` document, in the exact type of its id, and holds a `bsonic.Ref`:

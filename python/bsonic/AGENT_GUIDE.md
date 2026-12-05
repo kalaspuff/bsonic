@@ -62,9 +62,13 @@ testing · limits of this release.
 9. **Never log document contents.** bsonic's events, spans, metrics and error messages carry no
    document values, filter values or server messages; errors hold values in attributes
    (`UniqueConstraintError.value`, `FieldError.value`) for code that needs them.
-10. **Test with `bsonic.testing.memory_client()`**, an in-memory MongoDB that answers as MongoDB
-    7.0 or 8.0 does (errors included), in the process, with faults to inject. What it does not
-    implement it refuses with `UnsupportedFeatureError`: run those tests against a server.
+10. **Test with the pytest plugin** (`pytest_plugins = ["bsonic.testing.pytest"]` in the root
+    `conftest.py`, `bsonic_use = true` and `bsonic_index_modules = ["myapp.models"]` in the pytest
+    configuration): every test gets a fresh in-memory MongoDB, answering as MongoDB 7.0 or 8.0 does
+    (errors included), with the models' indexes ensured and model calls needing no client. What it
+    does not implement it refuses with `UnsupportedFeatureError`: run those tests against a server
+    (`--bsonic-uri` or `BSONIC_TEST_URI`, a database of its own per test). Write no fixtures for
+    clients or databases, and call nothing "to make sure the collection exists".
 
 ## 2. A complete program
 
@@ -296,7 +300,8 @@ class Member(bsonic.Model, collection="members"):
 - `await client.ensure_indexes(Member, ...)` creates missing indexes, adopts equal ones under
   other names, never drops, and raises `IndexConflictError` before changing anything when an
   index of the same name differs (`modify=True` changes a TTL or `hidden` in place). Run it as a
-  deployment step. `client.plan_indexes(...)` reports what it would do.
+  deployment step. `client.plan_indexes(...)` reports what it would do. With no models both take
+  every model defined so far (`module="myapp.models"` limits it).
 - Index rules (64 per collection, one hashed key, TTL on one field, allowed partial filter
   operators) are checked when the class is created. Text, geospatial and wildcard indexes are
   created with `Collection.create_indexes()`.
@@ -725,6 +730,49 @@ lists every event kind with its default level.
 
 ## 17. Testing
 
+Use the plugin: it is opt-in (no entry point), works with pytest-asyncio (auto and strict mode),
+anyio and pytest-xdist, and replaces the fixtures every application writes.
+
+```toml
+# pyproject.toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"                    # pytest-asyncio
+bsonic_use = true                        # every test runs inside bsonic.use(its client)
+bsonic_index_modules = ["myapp.models"]  # ensure these models' indexes for each test ("*": all)
+# bsonic_server_version = "7.0" / bsonic_topology = "standalone" choose what memory answers as
+```
+
+```python
+# conftest.py (the root of the tests)
+pytest_plugins = ["bsonic.testing.pytest"]
+```
+
+```python
+# test_signup.py
+import pytest
+
+import bsonic
+
+
+async def test_signup_refuses_a_taken_email() -> None:
+    await User.create(email="ada@example.com", name="Ada")  # no client: bsonic.use() is active
+    with pytest.raises(bsonic.UniqueConstraintError):
+        await User.create(email="ada@example.com", name="Bob")
+    assert await User.find().count() == 1  # each test has a fresh in-memory MongoDB
+```
+
+- Fixtures: `bsonic_client` (a client of its own for each test, closed after it), `bsonic_use`
+  (that client inside `bsonic.use()`; every test when `bsonic_use = true`), `bsonic_store` (the
+  test's `testing.MemoryStore`, to share between clients) and `bsonic_client_options` (override it
+  to return `Client` keyword arguments). A test that needs the client takes `bsonic_client`.
+- Against a server: `--bsonic-uri mongodb://...` or `BSONIC_TEST_URI`; the same tests, each in a
+  database of its own that is dropped after it. `@pytest.mark.bsonic_server("reason")` skips a test
+  unless one is given (for what the in-memory MongoDB refuses).
+- `client.ensure_indexes()` with no models takes every model defined so far
+  (`bsonic.declared_models()`; `module="myapp"` limits it; models defined inside functions are
+  left out, so a test's own model is named: `ensure_indexes(Local)`).
+- Without the plugin, a fixture does the same by hand:
+
 ```python
 import pytest
 
@@ -738,19 +786,11 @@ async def client():
     # memory_client(topology="standalone") to test those.
     async with testing.memory_client() as client:
         await client.ensure_indexes(User)
-        yield client
-
-
-async def test_signup(client: bsonic.Client) -> None:
-    await User.create(client, email="ada@example.com", name="Ada")
-    with pytest.raises(bsonic.UniqueConstraintError):
-        await User.create(client, email="ada@example.com", name="Bob")
+        with bsonic.use(client):  # pytest-asyncio runs the test in the fixture's context
+            yield client
 ```
 
-- Code under test that calls models without a client: enter `with bsonic.use(client):` in the
-  fixture and yield inside it (pytest-asyncio runs the test in the fixture's context); tests stay
-  apart. Avoid
-  `set_default_client()` in tests: it is shared by the whole process.
+- Avoid `set_default_client()` in tests: it is shared by the whole process.
 - `testing.inject_fault(client, commands="insert", error="not_primary", times=2)`; also
   `close_connection=True`, `lose_response=True` (applied, answer lost), `write_concern_error=64`,
   `latency=0.5`; `testing.clear_faults(client)`. Commands are MongoDB's: model updates and

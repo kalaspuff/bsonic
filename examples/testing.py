@@ -1,7 +1,7 @@
 """Tests without a server: bsonic's in-memory MongoDB, faults the client retries, and expiry.
 
-Run it: uv run python examples/testing.py (it needs no server). In a test suite, a fixture makes
-the client: see docs/guides/testing.md.
+Run it: uv run python examples/testing.py (it needs no server). In a test suite, the pytest plugin
+(`bsonic.testing.pytest`) makes the client of each test: see docs/guides/testing.md.
 """
 
 from __future__ import annotations

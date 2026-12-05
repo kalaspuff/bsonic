@@ -16,7 +16,7 @@ It is authoritative for the installed version; this skill only summarizes it.
 ## Non-negotiables
 
 1. One `bsonic.Client` per process, created after `fork()`, shared, and closed at shutdown
-   (`async with client:`). Tests use `bsonic.testing.memory_client()`. Environments sharing a
+   (`async with client:`). Tests use the pytest plugin (`bsonic.testing.pytest`). Environments sharing a
    deployment use `Client(collection_prefix="dev_")` or their own database (in the connection
    string, or `default_database=`), not per-environment names in models.
 2. Models subclass `bsonic.Model` (or `bsonic.PydanticModel`) with `collection="..."`; fields are
@@ -91,25 +91,32 @@ async def main() -> None:
 
 ## Tests
 
+Enable the opt-in plugin and let it make the clients: no fixtures for clients, databases or
+indexes, and no calls "to make sure a collection exists".
+
 ```python
-import pytest
-
-import bsonic
-from bsonic import testing
-
-
-@pytest.fixture
-async def client():
-    async with testing.memory_client() as client:
-        await client.ensure_indexes(User)
-        yield client
-
-
-async def test_emails_are_unique(client: bsonic.Client) -> None:
-    await User.create(client, email="ada@example.com", name="Ada")
-    with pytest.raises(bsonic.UniqueConstraintError):
-        await User.create(client, email="ADA@example.com", name="Bob")
+# conftest.py (the root of the tests)
+pytest_plugins = ["bsonic.testing.pytest"]
 ```
+
+```toml
+# pyproject.toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+bsonic_use = true                        # every test runs inside bsonic.use(its client)
+bsonic_index_modules = ["myapp.models"]  # their indexes are ensured for each test
+```
+
+```python
+async def test_emails_are_unique() -> None:  # a fresh in-memory MongoDB for each test
+    await User.create(email="ada@example.com", name="Ada")
+    with pytest.raises(bsonic.UniqueConstraintError):
+        await User.create(email="ada@example.com", name="Bob")
+```
+
+`bsonic_client` and `bsonic_use` are the fixtures (a test that needs the client takes one);
+`--bsonic-uri` or `BSONIC_TEST_URI` runs the same tests on a server, each in its own database.
+`client.ensure_indexes()` with no models takes every model defined so far.
 
 The in-memory MongoDB refuses what it does not implement (change streams, collations,
 `$lookup` with a pipeline, text and geospatial queries, ...) with `UnsupportedFeatureError`:

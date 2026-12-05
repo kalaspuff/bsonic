@@ -464,3 +464,63 @@ def test_unique_constraint_error_keeps_its_fields() -> None:
     assert compound.field is None
     assert isinstance(compound, bsonic.ConditionalCheckFailedError)
     assert issubclass(bsonic.IndexConflictError, bsonic.ServerError)
+
+
+# ---- the registry of declared models ------------------------------------------------------------
+
+
+class Shelf(bsonic.Model, collection="shelves", abstract=True):
+    label: Attr[str]
+
+
+def test_declared_models_lists_the_concrete_models_in_definition_order() -> None:
+    found = bsonic.declared_models(module=__name__)
+    assert {Place, Payment, Card, Visa} <= set(found)
+    assert found.index(Payment) < found.index(Card) < found.index(Visa)
+    assert Shelf not in found  # abstract
+    assert Review not in found  # an embedded document, not a model
+    assert bsonic.Model not in found
+    assert all(model.__module__ == __name__ for model in found)
+
+
+def test_declared_models_filters_by_module_and_its_submodules() -> None:
+    assert bsonic.declared_models(module=__name__)
+    assert bsonic.declared_models(module=[__name__, "nothing.here"]) == bsonic.declared_models(module=__name__)
+    assert bsonic.declared_models(module=__name__.rsplit(".", 1)[0])  # the package: its submodules count
+    assert bsonic.declared_models(module=__name__[:-2]) == ()  # a prefix of a name is not the module
+    assert bsonic.declared_models(module="nothing.here") == ()
+    assert set(bsonic.declared_models(module=__name__)) <= set(bsonic.declared_models())
+
+
+def test_models_defined_in_functions_are_left_out_unless_asked_for() -> None:
+    def define() -> type:
+        class Scratch(bsonic.Model, collection="scratch_registry"):
+            note: Attr[str]
+
+        return Scratch
+
+    scratch = define()
+    assert scratch not in bsonic.declared_models()
+    assert scratch not in bsonic.declared_models(module=__name__)
+    assert scratch in bsonic.declared_models(local=True)
+    assert scratch in bsonic.declared_models(module=__name__, local=True)
+
+
+def test_pydantic_models_are_registered_too() -> None:
+    pytest.importorskip("pydantic")
+
+    class Pupil(bsonic.PydanticModel, collection="pupils_registry"):
+        name: str
+
+    assert Pupil in bsonic.declared_models(local=True)
+    assert Pupil not in bsonic.declared_models()  # defined in a function
+
+
+async def test_ensure_indexes_takes_every_declared_model_when_given_none() -> None:
+    client = bsonic.Client(URI)
+    with pytest.raises(TypeError, match="models or module="):
+        await client.ensure_indexes(Place, module=__name__)
+    with pytest.raises(TypeError, match="models or module="):
+        await client.plan_indexes(Place, module=__name__)
+    report = await bsonic.testing.memory_client().plan_indexes(module="no.such.module")  # nothing declared there
+    assert report.created == ()

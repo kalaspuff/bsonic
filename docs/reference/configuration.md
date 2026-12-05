@@ -191,7 +191,8 @@ The shard key of a model, a class attribute of the class that declares its colle
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `models` | required | Positional: model classes; the classes of one collection stand for each other |
+| `models` | every declared model | Positional: model classes; the classes of one collection stand for each other. Given none, it takes every concrete model defined so far (`bsonic.declared_models()`; not those defined inside functions) |
+| `module` | `None` | A module's name, or several: with no `models`, only the models these modules (and their submodules) define; refused together with `models` |
 | `modify` | `False` | Change a TTL and `hidden` of an existing index in place (`collMod`) rather than raise `IndexConflictError` |
 
 It returns an `IndexReport`: `created`, `adopted` (the declared keys and options under another
@@ -199,7 +200,19 @@ name), `modified`, `unchanged` and `undeclared` (left alone), each a tuple of `I
 (`.collection`, `.name`, `.keys`), and `change_stream_images`, the collections (full names) it
 made keep pre- and post-images for change streams, as models declared with
 `change_stream_images=True` ask (creating them first if they did not exist).
-`client.plan_indexes(*models)` returns the report of what it would do, and changes nothing.
+`client.plan_indexes(*models, module=None)` returns the report of what it would do, and changes
+nothing.
+
+## `bsonic.declared_models(...)`
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `module` | `None` | A module's name, or several: only the models these modules and their submodules define |
+| `local` | `False` | Include the models defined inside functions, which the list leaves out |
+
+It lists the concrete models, native and pydantic, defined so far in the order of their
+definition: what `ensure_indexes()` and `plan_indexes()` take when given no models. Abstract
+models and embedded documents are not in it.
 
 ## `Collection.find(...)`
 
