@@ -54,7 +54,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Typing suite and examples with pyright, mypy and pyrefly | `uv run python scripts/check_typing.py` |
 | Lint/format Rust | `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings` |
 | Docs drift checks | `uv run python scripts/check_consistency.py` |
-| The guides' code: run on the in-memory MongoDB, and type-checked with pyright and mypy | `uv run python scripts/check_guides.py` (`--keep DIR` keeps the programs it builds) |
+| The guides' code: run on the in-memory MongoDB, and type-checked with pyright and mypy | `uv run python scripts/check_guides.py` (pages as arguments check only them; `--keep DIR` keeps the programs it builds; `python scripts/mongodb.py run --topology replset -- uv run python scripts/check_guides.py --server` runs the blocks that need a server) |
 | Release wheels for all Linux targets | `make wheels` (`make sdist check-dist` adds the sdist and checks what they hold, as the release does) |
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
 | Dry run of the release workflow (every wheel and the sdist, nothing released) | `gh workflow run release.yml --ref <branch> -f dry_run=true` |
@@ -203,7 +203,14 @@ for structural changes, a new ADR for decisions, docstrings everywhere, and `CHA
 under `[Unreleased]` when the commit message is not enough. A guide's example that a reader may
 run gets a `<!-- check -->` line right before its block, and what it needs that the reader does
 not (data, variables) a `<!-- check-setup ... -->` comment: `scripts/check_guides.py` runs the
-marked blocks of each page, in order, on the in-memory MongoDB and type-checks them. The README stays short, honest about
+marked blocks of each page, in order, on the in-memory MongoDB and type-checks them. Options go
+after a colon: `<!-- check: alone -->` (a module of its own, where names would clash with the
+page's other blocks), `script` (a complete program), `raises TypeError` (the statement the
+`# TypeError: ...` comment names raises it; add `# type: ignore[code]` where type checkers refuse it
+too), `types` (type-checked, never run: a change stream loop) and `server` (needs what the in-memory
+MongoDB refuses: run by CI's replica set jobs with `check_guides.py --server`). Leave a block
+unmarked only when it needs what the checks cannot have (FastAPI, an OpenTelemetry exporter, the
+application's own modules), and say so in the pull request. The README stays short, honest about
 what exists, and links to the docs.
 
 ## Commits, PRs and releases

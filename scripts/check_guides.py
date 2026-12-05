@@ -18,6 +18,23 @@ variables of the blocks before it:
       user = await User.create(client, email="ada@example.com", name="Ada")
       -->
 
+A marker takes options after a colon, separated by commas:
+
+* ``script``: a complete program of its own, run as ``__main__`` (the setup comments right before
+  it come first, and must import what it uses);
+* ``alone``: a module of its own with a client, for a block whose classes or variables would
+  clash with the page's other blocks (the setup comments right before it come along);
+* ``raises TypeError``: a statement of the block raises this error (a ``bsonic`` error is found
+  by its name, ``ValidationError``): the one before the first comment that names the error
+  (``# TypeError: ...``), else the last. A line that type checkers refuse too gets
+  ``# type: ignore[code]``;
+* ``types``: only type-checked, never run: the block waits for events or loops without end (a
+  change stream);
+* ``server``: needs what the in-memory MongoDB refuses (change streams, pipeline updates, 2dsphere
+  indexes). It is left out of the run on the in-memory MongoDB, and runs with ``--server`` against
+  ``BSONIC_TEST_URI`` (a replica set for change streams), in a database named after its page,
+  which it drops.
+
 Connection strings name servers the check does not have: while a program runs, ``bsonic.Client``
 makes clients of the in-memory MongoDB instead (the database of the connection string is the
 client's default). Each program is then type-checked with pyright and mypy, as the typing suite
@@ -25,9 +42,9 @@ checks the examples (scripts/check_typing.py).
 
 Usage::
 
-    uv run python scripts/check_guides.py            # every page, or the pages named
-    python scripts/mongodb.py run -- uv run python scripts/check_guides.py --server  # the blocks that need a server
-    uv run python scripts/check_guides.py --keep DIR # and keep the programs in DIR
+    uv run python scripts/check_guides.py                   # every page, or the pages named
+    uv run python scripts/check_guides.py --keep DIR        # and keep the programs in DIR
+    python scripts/mongodb.py run --topology replset -- uv run python scripts/check_guides.py --server
 """
 
 from __future__ import annotations
