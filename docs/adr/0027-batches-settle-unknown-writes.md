@@ -59,7 +59,10 @@ one found while settling.
   instance.
 * A batch with unresolved instances costs a read for each of them, made together (about one round
   trip). A read that fails fails the batch before anything is sent (a batch writer keeps the writes queued),
-  and a `ValueError` or an `after_*` hook's exception from settling one write raises with its place in
-  the batch, as a write that cannot be prepared does. The writes found applied before such an
-  exception are done: a batch writer counts them in its result and drops them from its queue, and
-  `batch_create()`, `batch_put()` and `batch_delete()` name them in a note on the exception.
+  and what settling one write raises is raised with its place in the batch. A `ValueError` (an update
+  found applied changed fields the instance has unsaved changes of) leaves the instance unsettled,
+  and its write is dropped, as a write that cannot be prepared is; an `after_*` hook's exception, or
+  a cancellation while one runs, comes once the instance is settled, so its write is done or stays
+  queued to be sent. The writes found applied are done: a batch writer counts them in its result
+  and drops them from its queue, and `batch_create()`, `batch_put()` and `batch_delete()` name them
+  in a note on the exception.

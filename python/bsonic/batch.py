@@ -151,9 +151,9 @@ class Settled:
     found: dict[str, int] = field(default_factory=dict)
     #: The places of those writes in the batch: they are done, and never queued again.
     done: set[int] = field(default_factory=set)
-    #: The place of the write whose settling raised, and what it raised (a cancellation too, in an
-    #: ``after_*`` hook): nothing is sent.
-    raised: tuple[int, BaseException] | None = None
+    #: What settling a write raised (a cancellation too, in an ``after_*`` hook), with the place of the
+    #: write not to queue again (``None`` when it stays queued, or is done): nothing is sent.
+    raised: tuple[int | None, BaseException] | None = None
 
     def result(self) -> BatchWriteResult:
         """What the writes found applied count as."""
@@ -177,10 +177,11 @@ async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled | None:
     sent again. A write that a read cannot settle (an update of a model without a version, say) keeps
     the batch's write from being sent: it fails with ``WriteOutcomeUnknownError``, whose ``.document``
     is the document read, and an ordered batch sends nothing after it. What settling a write raised
-    (an ``after_*`` hook, a cancellation while one runs, or a ``ValueError``: an update that was
-    applied changed fields that the instance has unsaved changes of) is in ``.raised``, noted with
-    its place in the batch, and stops the settling there: its write is not sent, and the writes found
-    done before it stay done.
+    is in ``.raised``, noted with its place in the batch, and stops the settling there; the writes
+    found done before it stay done. A ``ValueError`` (an update that was applied changed fields that
+    the instance has unsaved changes of) leaves the instance unsettled, and its write is not queued
+    again. An ``after_*`` hook's exception, or a cancellation while one runs, comes once the instance
+    is settled: its write is done, or stays queued to be sent.
 
     Raises:
         Exception: A read failed: nothing is sent.
@@ -218,11 +219,11 @@ async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled | None:
     for (position, entry, needed), data in zip(settling, reads, strict=True):
         planned = entry.plan if entry.kind == "update" else None
         try:
-            outcome = await entry.repository._settled(entry.target, entry.kind, planned, needed, data)  # pyrefly: ignore[bad-argument-type]
+            outcome = entry.repository._settled(entry.target, entry.kind, planned, needed, data)  # pyrefly: ignore[bad-argument-type]
         except WriteOutcomeUnknownError as error:
             unknown[position] = error
             continue
-        except BaseException as error:  # noqa: BLE001 - the caller raises it, once it kept what was found
+        except Exception as error:  # noqa: BLE001 - a ValueError, the instance unsettled: the caller raises it
             note(error, position, entry)
             settled.raised = (position, error)
             return settled
@@ -230,6 +231,14 @@ async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled | None:
             settled.done.add(position)
             counted = _FOUND[entry.kind]
             settled.found[counted] = settled.found.get(counted, 0) + 1
+        if outcome is not None:
+            try:
+                await entry.repository._settled_hooks(entry.target, needed)
+            except BaseException as error:  # noqa: BLE001 - the caller raises it, once it kept what was found
+                # The instance is settled: its write is done, or still to send (it stays queued).
+                note(error, position, entry)
+                settled.raised = (None, error)
+                return settled
     stopped = False  # an ordered batch stops at a write that is still unknown
     for position, entry in enumerate(queued):
         if position in settled.done:
@@ -845,7 +854,7 @@ class BatchWriter:
             self._requeue(pending)
             raise
         if found is not None and found.raised is not None:
-            # Nothing was sent: the writes stay queued, but the one that raised and those done.
+            # Nothing was sent: the writes stay queued, but those done and one whose instance is unsettled.
             position, error = found.raised
             self._unsent(pending, found, but=position)
             raise error

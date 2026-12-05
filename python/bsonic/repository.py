@@ -1351,7 +1351,10 @@ class Repository[M: _Persistence]:
         settling = self._settling(instance, method)
         if settling is None:
             return None
-        return await self._settled(instance, method, planned, settling, await self._settling_read(settling))
+        outcome = self._settled(instance, method, planned, settling, await self._settling_read(settling))
+        if outcome is not None:
+            await self._settled_hooks(instance, settling)
+        return outcome
 
     def _settling(self, instance: Any, method: str) -> _Settling | None:
         """What settling the instance's unresolved write takes: ``None`` when it has none, or needs no read.
@@ -1376,10 +1379,14 @@ class Repository[M: _Persistence]:
         """The read that settles an unresolved write: its document as stored, from the primary."""
         return await self.collection._find_one_raw(settling.filter, read_preference=self._primary())
 
-    async def _settled(
+    def _settled(
         self, instance: Any, method: str, planned: _Prepared | None, settling: _Settling, data: bytes | None
     ) -> str | None:
-        """Settles the instance's unresolved write from ``data``, its document as stored (see :meth:`_settle`)."""
+        """Settles the instance's unresolved write from ``data``, its document as stored (see :meth:`_settle`).
+
+        The ``after_*`` hooks of a write found applied are left to :meth:`_settled_hooks`, so that
+        what the call is to do is known also when they raise.
+        """
         unresolved, info = settling.unresolved, settling.info
         kind = unresolved.kind
         if info.version is None and kind in ("put", "save", "update"):
@@ -1408,12 +1415,15 @@ class Repository[M: _Persistence]:
             _forget(instance)
             assert unresolved.document is not None
             self._written(instance, unresolved.document, unresolved.stamps)
-        await _run_hooks(instance, info.schema, _AFTER_HOOKS[kind])
         if kind != method:
             return "applied"
         if kind in ("create", "delete") or (planned is not None and unresolved.actions == _actions(planned)):
             return "done"
         return "applied"
+
+    async def _settled_hooks(self, instance: Any, settling: _Settling) -> None:
+        """Runs the ``after_*`` hooks of the instance's earlier write, which :meth:`_settled` found applied."""
+        await _run_hooks(instance, settling.info.schema, _AFTER_HOOKS[settling.unresolved.kind])
 
     def _edits_since(self, instance: Any, info: _Kind, data: bytes, method: str) -> dict[str, Any]:
         """The fields changed on a read instance since its update whose outcome was unknown, with their values.
