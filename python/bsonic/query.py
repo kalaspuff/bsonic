@@ -445,7 +445,7 @@ class Query[M: _Persistence]:
         repository = self._repository
         model = repository.model_class
         fields = schema_of(model).fields
-        specs = [fields["id"], *(fields[name.split(".", 1)[0]] for name, _, _ in repository._shard_key)]
+        specs = [fields[repository._id_name], *(fields[name.split(".", 1)[0]] for name, _, _ in repository._shard_key)]
         version = schema_of(model).auto.get("version")
         if version is not None:
             specs.append(version)
@@ -786,7 +786,9 @@ class Query[M: _Persistence]:
                     for data in batch.documents():
                         found = _core.decode_fields(data, lambda _: kind, errors)
                         if errors:
-                            raise _not_fitting(model, "id", f"the _id of a {model.__name__} document", errors)
+                            raise _not_fitting(
+                                model, repository._id_name, f"the _id of a {model.__name__} document", errors
+                            )
                         ids.append(found.get("_id"))
         return ids
 

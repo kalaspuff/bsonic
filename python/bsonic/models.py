@@ -37,6 +37,7 @@ from bsonic._schema import (
     field_errors,
     is_pydantic,
     raise_invalid,
+    resolve_id,
     schema_of,
 )
 from bsonic.attributes import MISSING, FieldInfo, created_at, field, id_field, ttl, updated_at, version
@@ -589,6 +590,8 @@ class ModelMeta(type):
             declared = Declared(info, None)
             infos[attr] = declared
             own.append(declared)
+        if is_model:
+            infos = resolve_id(where, infos, _DEFAULT_ID, unique="unique=True", index="index=True")
         if not is_model and not abstract:
             _refuse_indexes_of_embedded(where, infos)
         for attr, value in namespace.items():
@@ -639,7 +642,7 @@ class ModelMeta(type):
             attr: Attr(
                 cls,
                 attr,
-                "_id" if is_model and attr == "id" else (declared.info.stored_name or attr),
+                declared.info.stored_name or attr,
                 relative=not is_model,
             )
             for attr, declared in infos.items()
@@ -658,6 +661,8 @@ class ModelMeta(type):
             for attr, path in paths_of_class.items():
                 if attr not in slotted:
                     type.__setattr__(cls, attr, path)
+        if is_model and "id" not in infos and infos:
+            _hide_default_id(cls, next(iter(infos)))
         check_declarations(cls, namespace, is_model=is_model, declares_collection=collection is not None)
         for value in namespace.values():
             if isinstance(value, ShardKey):
@@ -681,6 +686,36 @@ class ModelMeta(type):
                 if is_model and not abstract:
                     model_indexes(cls)  # refuses indexes that MongoDB would, now rather than at ensure_indexes()
         return cls  # pyrefly: ignore[bad-return]
+
+
+#: The field ``id`` that ``bsonic.Model`` declares (an ``ObjectId``), set once it exists: a model
+#: that declares another field the id has no field ``id`` (``resolve_id``).
+_DEFAULT_ID: Declared | None = None
+
+
+class _NoField:
+    """The attribute ``id`` of a model whose id is another field: none, and a message that names the id."""
+
+    __slots__ = ("id_name",)
+
+    def __init__(self, id_name: str) -> None:
+        self.id_name = id_name
+
+    def __get__(self, instance: object, owner: type | None = None) -> Any:
+        cls = owner if owner is not None else type(instance)
+        raise AttributeError(
+            f"{cls.__name__} has no field id: its id is the field {self.id_name} ({cls.__name__}.{self.id_name})"
+        )
+
+
+def _hide_default_id(cls: type, id_name: str) -> None:
+    """Hides the path of ``bsonic.Model.id`` on a model whose id is ``id_name``, unless the class defines ``id``."""
+    for klass in cls.__mro__:
+        found = type.__getattribute__(klass, "__dict__").get("id")
+        if found is not None:
+            if isinstance(found, Path) and found._model is Model:
+                type.__setattr__(cls, "id", _NoField(id_name))
+            return
 
 
 def _text(annotation: object) -> str:
@@ -1042,6 +1077,8 @@ class Document(metaclass=ModelMeta, abstract=True):
             schema = type.__getattribute__(cls, "__dict__").get("__bsonic_schema__")
             spec = schema.fields.get(name) if schema is not None else None
             if spec is None:
+                if name == "id" and schema is not None and schema.id is not None:  # its id has another name
+                    _NoField(schema.id.name).__get__(self, cls)
                 raise AttributeError(f"{cls.__name__!r} object has no attribute {name!r}")
             if spec.role in _AUTOMATIC:
                 raise FieldNotLoadedError(
@@ -1786,3 +1823,6 @@ class Model(Document, _Persistence, abstract=True):
             change_stream_images: bool = ...,
         ) -> None:
             """The class keywords (see the class's documentation)."""
+
+
+_DEFAULT_ID = type.__getattribute__(Model, "__bsonic_infos__")["id"]

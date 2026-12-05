@@ -491,7 +491,11 @@ class Repository[M: _Persistence]:
         self._without_session: Repository[M] | None = None
         self._plan = schema.plan
         self._binding = (("_bsonic_repo", self),)
-        self._id_path: Path[Any] = type.__getattribute__(resolved, "__bsonic_paths__")["id"]
+        # The id, whatever its name (`id` unless the model declares another field the id).
+        id_spec = schema.id
+        assert id_spec is not None
+        self._id_name = id_spec.name
+        self._id_path: Path[Any] = type.__getattribute__(resolved, "__bsonic_paths__")[id_spec.name]
         self._kinds: dict[type, _Kind] = {}
         self._on_decode_error: DecodeErrorPolicy = options.on_decode_error or "raise"
         hierarchy = [resolved, *_subclasses(resolved)]
@@ -915,7 +919,7 @@ class Repository[M: _Persistence]:
             DocumentNotFoundError: The document is gone.
         """
         cls = self._own(instance, "refresh")
-        id_value = _get(instance, "id")
+        id_value = _get(instance, self._id_name)
         filter = self._id_filter(id_value)
         if self._shard:
             filter.update(self._shard_of(instance))
@@ -946,7 +950,7 @@ class Repository[M: _Persistence]:
                 chunk = unique[start : start + _BATCH_GET_CHUNK]
                 query = self.find().filter(raw_filter({"_id": {"$in": chunk}}))
                 async for instance in query:
-                    found[self._id_path._encode(_get(instance, "id"))] = instance
+                    found[self._id_path._encode(_get(instance, self._id_name))] = instance
             return [found[key] for key in keys if key in found]
 
     def find(self, *conditions: Condition | bool) -> Query[M]:
@@ -1109,7 +1113,9 @@ class Repository[M: _Persistence]:
         now = _now() if kind.timed else None
         stamps = _stamps(kind, now, created=now)
         document = _core.encode_model(kind.schema.plan, instance, stamps or None)
-        return _Prepared("create", self, cls, kind, instance, _get(instance, "id"), document=document, stamps=stamps)
+        return _Prepared(
+            "create", self, cls, kind, instance, _get(instance, self._id_name), document=document, stamps=stamps
+        )
 
     async def _create(self, write: _Prepared, method: str) -> Any:
         instance = write.instance
@@ -1180,7 +1186,7 @@ class Repository[M: _Persistence]:
             created = _get(instance, kind.created_at.name)
         stamps = _stamps(kind, now, created=now if created is MISSING or created is None else created)
         document = _core.encode_model(kind.schema.plan, instance, stamps or None)
-        id_value = _get(instance, "id")
+        id_value = _get(instance, self._id_name)
         filter = self._id_filter(id_value)
         if self._shard:
             filter.update(self._shard_of(instance))
@@ -1271,7 +1277,7 @@ class Repository[M: _Persistence]:
         elif removals is not None:
             update["$unset"] = removals
         source = loaded if loaded is not None else instance
-        id_value = _get(source, "id")
+        id_value = _get(source, self._id_name)
         expected = _version_of(source, kind)
         conditions = _compiled(condition, self.model_class)
         shard = self._shard_of(instance) if self._shard else None
@@ -1704,7 +1710,7 @@ class Repository[M: _Persistence]:
             loaded = raw is not MISSING and raw is not None
             if loaded:
                 _refuse_unsaved(instance, kind, raw, self)
-            write.id_value = _get(instance, "id")
+            write.id_value = _get(instance, self._id_name)
             write.expected = _version_of(instance, kind) if loaded else _UNCHECKED
             write.shard = self._shard_of(instance)
         model = self.model_class
@@ -1817,7 +1823,7 @@ class Repository[M: _Persistence]:
                 else:
                     raise ValueError(
                         f"update(upsert=True) of {cls.__name__} would create a document without an id, and the id "
-                        f"has no default: put {cls.__name__}.id == ... in the filter"
+                        f"has no default: put {cls.__name__}.{spec.name} == ... in the filter"
                     )
             if value is MISSING:
                 how, *payload = spec.missing
@@ -1960,7 +1966,7 @@ class Repository[M: _Persistence]:
             and (index.model is None or issubclass(model, index.model))
             and (index.source is None or index.source.partial_filter is None)
         ]
-        return "; ".join([*found, "id"])
+        return "; ".join([*found, self._id_name])
 
     # ---- deletes ---------------------------------------------------------------------------------
 
@@ -2059,7 +2065,7 @@ class Repository[M: _Persistence]:
             write.shard = self._shard_given(shard_key, method)
             write.filter = self._scoped(self._write_filter(target, kind, _UNCHECKED, conditions, write.shard))
             return write
-        write.id_value = _get(instance, "id")
+        write.id_value = _get(instance, self._id_name)
         write.expected = _version_of(instance, kind) if _was_read(instance) else _UNCHECKED
         write.shard = self._shard_of(instance)
         write.filter = self._write_filter(write.id_value, kind, write.expected, conditions, write.shard)
@@ -2089,7 +2095,7 @@ class Repository[M: _Persistence]:
         if instance is not None:
             kind = write.info
             await _run_hooks(instance, kind.schema, "before_delete")
-            write.id_value = _get(instance, "id")
+            write.id_value = _get(instance, self._id_name)
             write.expected = _version_of(instance, kind) if _was_read(instance) else _UNCHECKED
             write.shard = self._shard_of(instance)
             write.filter = self._write_filter(write.id_value, kind, write.expected, write.conditions, write.shard)
@@ -2600,7 +2606,7 @@ def _refuse_read_only(instance: Any, method: str) -> None:
         raise ValueError(
             f"{name}.{method}(): this instance was read with read_only(), which keeps no copy of the document to "
             f"tell what changed: read it without read_only() to {method}() it, or write by id "
-            f"(client.model({name}).update(instance.id, ...))"
+            f"(client.model({name}).update(instance.{_schema(instance).id.name}, ...))"  # pyrefly: ignore[missing-attribute]
         )
 
 

@@ -91,6 +91,7 @@ from bsonic._schema import (
     finish,
     raise_invalid,
     render,
+    resolve_id,
     resolve_type,
     schema_of,
 )
@@ -117,6 +118,7 @@ from bsonic.models import (
     ModelOptions,
     _decode,
     _get,
+    _NoField,
     _Persistence,
     check_concrete_bases,
     collect_methods,
@@ -208,6 +210,24 @@ class _ModelMetaclass(ModelMetaclass):
             return super().__new__(mcs, name, bases, namespace, **kwargs)
         finally:
             _BUILDING.reset(token)
+
+
+    def __getattr__(cls, name: str) -> Any:
+        # Called only for names the class does not have: `Model.id` of a model whose id has
+        # another name says which.
+        if name == "id":
+            _hidden_id(cls)
+        return super().__getattr__(name)  # pyrefly: ignore[missing-attribute]
+
+
+def _hidden_id(cls: type) -> None:
+    """Raises the ``AttributeError`` that names the id of a model whose id is not ``id``, if it is one."""
+    for klass in cls.__mro__:
+        found = type.__getattribute__(klass, "__dict__").get("id")
+        if found is not None:
+            if isinstance(found, _NoField):
+                found.__get__(None, cls)
+            return
 
 
 def _annotated_names(namespace: Mapping[str, Any]) -> list[str]:
@@ -302,7 +322,7 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
     """The bsonic options of a pydantic field: its markers, default, bounds and discriminator.
 
     Raises:
-        TypeError: Markers that contradict each other, or ``bsonic.Id()`` on a field not named ``id``.
+        TypeError: Markers that contradict each other.
     """
     where = f"{model.__name__}.{name}"
     role: Role | None = None
@@ -322,10 +342,6 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
             if role is not None and role != marked:
                 raise TypeError(f"{where}: a field takes one of bsonic.Id, CreatedAt, UpdatedAt, Version and TTL")
             role = marked
-    if role == "id" and name != "id":
-        raise TypeError(f"{where}: bsonic.Id() marks the field id; name it id")
-    if is_model and name == "id":
-        role = "id"
     discriminator: Any = field.discriminator
     if isinstance(discriminator, Discriminator):
         discriminator = discriminator.discriminator
@@ -373,17 +389,50 @@ def _bounds(metadata: list[Any]) -> dict[str, Any]:
 
 
 def _infos(cls: type, *, is_model: bool) -> dict[str, Declared]:
-    """The fields of a pydantic model as bsonic declares them (a model's id first)."""
+    """The fields of a pydantic model as bsonic declares them (a model's id first, see ``resolve_id``)."""
     fields = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
-    names = list(fields)
-    if is_model and "id" in fields:
-        names.remove("id")
-        names.insert(0, "id")
     owned = is_model and issubclass(cls, PydanticModel)
-    return {
-        name: Declared(_field_info(cls, name, fields[name], is_model=is_model), _owner(cls, name) if owned else cls)
-        for name in names
+    infos = {
+        name: Declared(_field_info(cls, name, field, is_model=is_model), _owner(cls, name) if owned else cls)
+        for name, field in fields.items()
     }
+    if not is_model:
+        return infos
+    default = infos.get("id") if _default_id(cls) else None
+    return resolve_id(cls.__name__, infos, default, unique="bsonic.Unique()", index="bsonic.Indexed()")
+
+
+def _default_id(cls: type) -> bool:
+    """Whether the field ``id`` of a model is ``PydanticModel``'s: no other class of it annotates ``id``."""
+    for klass in cls.__mro__:
+        if klass is PydanticModel:
+            return True
+        if "id" in _annotated_names(type.__getattribute__(klass, "__dict__")):
+            return False
+    return False
+
+
+def _declares_id(field: PydanticFieldInfo) -> bool:
+    """Whether a pydantic field is marked the id: ``bsonic.Id()``, or the stored name ``_id``."""
+    return any(
+        isinstance(marker, Id) or (isinstance(marker, StoredName) and marker.name == "_id") for marker in field.metadata
+    )
+
+
+def _drop_default_id(cls: type[BaseModel]) -> None:
+    """Takes ``PydanticModel``'s field ``id`` out of a model that marks another field the id.
+
+    Pydantic collects the fields of every base, so a subclass has the default ``id`` until it
+    is taken out of its fields and the model rebuilt (its validator, serializer, signature and
+    JSON schema): then ``id`` is no field of it, as for a ``bsonic.Model``.
+    """
+    fields = cls.__pydantic_fields__
+    if "id" not in fields or not any(_declares_id(field) for name, field in fields.items() if name != "id"):
+        return
+    if not _default_id(cls):
+        return  # a field id of the class's own: resolve_id refuses two ids, or keeps it as a field
+    type.__setattr__(cls, "__pydantic_fields__", {name: field for name, field in fields.items() if name != "id"})
+    cls.model_rebuild(force=True, raise_errors=False, _parent_namespace_depth=0)
 
 
 def _install(cls: type[PydanticModel]) -> None:
@@ -394,10 +443,11 @@ def _install(cls: type[PydanticModel]) -> None:
     infos = _infos(cls, is_model=True)
     paths: dict[str, Attr[Any]] = {}
     for field_name, declared in infos.items():
-        stored = "_id" if field_name == "id" else (declared.info.stored_name or field_name)
-        path = _FieldPath(cls, field_name, stored)
+        path = _FieldPath(cls, field_name, declared.info.stored_name or field_name)
         paths[field_name] = path
         type.__setattr__(cls, field_name, path)
+    if "id" not in infos and infos:
+        type.__setattr__(cls, "id", _NoField(next(iter(infos))))  # its id has another name
     type.__setattr__(cls, "__bsonic_infos__", infos)
     type.__setattr__(cls, "__bsonic_paths__", paths)
     type.__setattr__(cls, "__bsonic_schema__", None)
@@ -971,6 +1021,9 @@ def build_schema(cls: type) -> Schema:
     _resolve_annotations(cls)  # pyrefly: ignore[bad-argument-type]
     options: ModelOptions = type.__getattribute__(cls, "__bsonic_options__")
     is_model = options.is_model
+    if is_model and "id" in cls.__pydantic_fields__:  # pyrefly: ignore[missing-attribute]
+        # The markers of an annotation that did not resolve when the class was created.
+        _drop_default_id(cls)  # pyrefly: ignore[bad-argument-type]
     name = cls.__name__
     fields: dict[str, PydanticFieldInfo] = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
     infos = _infos(cls, is_model=is_model)
@@ -985,7 +1038,7 @@ def build_schema(cls: type) -> Schema:
         for attr, declared in infos.items():
             # The markers of an annotation that did not resolve when the class was created.
             path = paths.get(attr)
-            stored = "_id" if attr == "id" else (declared.info.stored_name or attr)
+            stored = declared.info.stored_name or attr
             if path is not None and path._stored != (stored,):
                 path._stored = (stored,)
     type.__setattr__(cls, "__bsonic_infos__", infos)
@@ -1220,6 +1273,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         # of subclasses.
         _BUILDING.set(False)
         super().__pydantic_init_subclass__(**kwargs)
+        _drop_default_id(cls)
         _install(cls)
 
     def to_document(self) -> dict[str, Any]:
@@ -1242,6 +1296,14 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
                 methods get a chance to upgrade it first).
         """
         return _decode(cls, schema_of(cls), _core.encode(document, strict=True))
+
+    if not TYPE_CHECKING:
+
+        def __getattr__(self, name: str) -> Any:
+            # Called only for names the instance does not have (pydantic's private attributes).
+            if name == "id":
+                _hidden_id(type(self))
+            return super().__getattr__(name)
 
     @override
     def __copy__(self) -> Self:

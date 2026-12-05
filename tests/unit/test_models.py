@@ -15,7 +15,7 @@ import pytest
 import bsonic
 from bsonic import Attr, FieldNotLoadedError, ObjectId, ValidationError, field
 from bsonic._schema import exact_test, schema_of
-from bsonic.expressions import Path
+from bsonic.expressions import Path, compile_sort
 
 
 class Address(bsonic.Document):
@@ -636,7 +636,6 @@ def test_a_base_field_is_redeclared_with_its_annotation() -> None:
         ("field(stored_name='$name')", "keys must not start with '\\$'"),
         ("field(stored_name='a.b')", "keys must not contain '.'"),
         ("field(stored_name='')", "stored_name must be a non-empty str"),
-        ("field(stored_name='_id')", "only the id is stored as _id"),
         ("field(stored_name='email')", "'email' is also the stored name of email"),
         ("field(read_names=('email',))", "'email' is also the stored name of email"),
     ],
@@ -764,3 +763,144 @@ def test_validate_reads_checks_documents_as_constructing_them_would() -> None:
     assert caught.value.errors[0].path == "slot.__model__"
     # Without it, reads check types only: constraints hold for what the application sets.
     assert User.from_document({"_id": ObjectId(), "email": "A", "name": "", "age": -1}).age == -1
+
+
+# ---- the id under another name -------------------------------------------------------------------
+
+
+class Product(bsonic.Model, collection="products"):
+    name: Attr[str]
+    sku: Attr[str] = bsonic.id_field(min_length=3)
+
+
+class Account(bsonic.Model, collection="accounts"):
+    internal_id: Attr[ObjectId] = field(stored_name="_id", default_factory=ObjectId)
+    id: Attr[str] = field(unique=True)  # the application's id: an ordinary field
+    name: Attr[str] = field(default="")
+
+
+def test_any_field_may_be_the_id() -> None:
+    schema = schema_of(Product)
+    assert list(schema.fields) == ["sku", "name"]  # the id first, stored first
+    assert schema.id is schema.fields["sku"]
+    assert (schema.id.stored, schema.id.role, schema.id.info.immutable) == ("_id", "id", True)
+    product = Product(sku="abc", name="Lamp")
+    assert product.sku == "abc"
+    assert product.to_document() == {"_id": "abc", "name": "Lamp"}
+    assert Product.from_document({"_id": "xyz", "name": "Desk"}) == Product(sku="xyz", name="Desk")
+    assert repr(product) == "Product(sku='abc', name='Lamp')"
+    assert product.copy(name="Desk").sku == "abc"
+    assert product.to_dict() == {"sku": "abc", "name": "Lamp"}
+    assert (Product.sku == "abc").to_filter() == {"_id": {"$eq": "abc"}}
+    assert compile_sort([Product.sku.desc()]) == {"_id": -1}
+    with pytest.raises(ValidationError, match="sku: must have a length of at least 3"):
+        Product(sku="a", name="Lamp")
+    with pytest.raises(ValidationError, match="sku: is required"):
+        Product(name="Lamp")  # type: ignore[call-arg]  # a natural key
+
+
+def test_a_model_whose_id_has_another_name_has_no_field_id() -> None:
+    product = Product(sku="abc", name="Lamp")
+    message = r"Product has no field id: its id is the field sku \(Product\.sku\)"
+    with pytest.raises(AttributeError, match=message):
+        _ = Product.id
+    with pytest.raises(AttributeError, match=message):
+        _ = product.id
+    with pytest.raises(TypeError, match="unexpected keyword argument 'id'"):
+        Product(sku="abc", name="Lamp", id="abc")  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="unexpected field"):
+        product.copy(id="other")
+
+
+def test_the_field_named_id_is_ordinary_next_to_an_id_of_another_name() -> None:
+    schema = schema_of(Account)
+    assert list(schema.fields) == ["internal_id", "id", "name"]
+    assert schema.id is schema.fields["internal_id"]
+    assert (schema.fields["id"].stored, schema.fields["id"].role) == ("id", None)
+    account = Account(id="acc-1")
+    assert isinstance(account.internal_id, ObjectId)
+    assert account.to_document() == {"_id": account.internal_id, "id": "acc-1", "name": ""}
+    assert (Account.id == "acc-1").to_filter() == {"id": {"$eq": "acc-1"}}
+    assert (Account.internal_id == account.internal_id).to_filter() == {"_id": {"$eq": account.internal_id}}
+    account.id = "acc-2"
+    assert account.to_document()["id"] == "acc-2"
+
+
+def test_the_id_is_declared_three_ways_and_inherited() -> None:
+    class Keyed(bsonic.Model, abstract=True):
+        key: Attr[str] = bsonic.id_field()
+
+    class Shelf(Keyed, collection="shelves"):
+        size: Attr[int] = field(default=0)
+
+    class Wide(Shelf):
+        id: Attr[str] = field(default="")  # an ordinary field of a subclass
+
+    class Plain(bsonic.Model, collection="plain"):
+        id: Attr[str]  # the field named id is the id when no other field is
+
+    class Stored(bsonic.Model, collection="stored"):
+        code: Attr[int] = field(stored_name="_id")
+
+    assert schema_of(Shelf).id is schema_of(Shelf).fields["key"]
+    assert list(schema_of(Wide).fields) == ["key", "size", "id"]
+    assert schema_of(Wide).fields["id"].stored == "id"
+    assert schema_of(Plain).id is schema_of(Plain).fields["id"]
+    assert schema_of(Stored).id is schema_of(Stored).fields["code"]
+    assert schema_of(Stored).fields["code"].info.immutable
+    assert Stored(code=1).to_document() == {"_id": 1}
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            "slug: Attr[str] = bsonic.id_field()\n    code: Attr[str] = field(stored_name='_id')",
+            r"Bad: slug and code are both declared the id; a model has one id",
+        ),
+        (
+            "id: Attr[str] = bsonic.id_field()\n    slug: Attr[str] = bsonic.id_field()",
+            r"Bad: id and slug are both declared the id; a model has one id",
+        ),
+        (
+            "slug: Attr[str] = field(stored_name='_id', unique=True)",
+            r"Bad\.slug: the id is unique and indexed already \(MongoDB's _id index\): leave out unique=True",
+        ),
+        (
+            "slug: Attr[str] = field(stored_name='_id', index=True)",
+            r"Bad\.slug: the id is unique and indexed already \(MongoDB's _id index\): leave out index=True",
+        ),
+        (
+            "id: Attr[str] = field(unique=True)",
+            r"Bad\.id: the id is unique and indexed already \(MongoDB's _id index\): leave out unique=True",
+        ),
+        (
+            "slug: Attr[str | None] = bsonic.id_field()",
+            "the id cannot be None, Any or an array",
+        ),
+    ],
+)
+def test_one_id_is_declared_and_it_takes_no_index(body: str, message: str) -> None:
+    source = f"class Bad(bsonic.Model, collection='bad'):\n    {body}\n"
+    with pytest.raises(TypeError, match=message):
+        exec(source, {"bsonic": bsonic, "Attr": Attr, "field": field})
+
+
+def test_a_subclass_keeps_the_id_of_its_bases() -> None:
+    with pytest.raises(TypeError, match=r"Variant: sku and code are both declared the id; a model has one id"):
+
+        class Variant(Product):
+            code: Attr[str] = bsonic.id_field()
+
+    with pytest.raises(TypeError, match=r"Renamed: key and id are both declared the id"):
+
+        class Keyed(bsonic.Model, abstract=True):
+            key: Attr[str] = bsonic.id_field()
+
+        class Renamed(Keyed, collection="renamed"):
+            id: Attr[str] = bsonic.id_field()
+
+    with pytest.raises(TypeError, match=r"Embedded\.code: an embedded document has no id"):
+
+        class Embedded(bsonic.Document):
+            code: Attr[str] = bsonic.id_field()
