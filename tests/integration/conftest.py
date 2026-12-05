@@ -197,10 +197,14 @@ class FailPoints:
     it to their client's ``appName``. The in-memory MongoDB of a test is its own: no lock.
     """
 
-    def __init__(self, admin: bsonic.Client, app_name: str, lock_path: Path | None) -> None:
+    def __init__(
+        self, admin: bsonic.Client, app_name: str, lock_path: Path | None, store: MemoryStore | None = None
+    ) -> None:
         self._admin = admin
         self._app_name = app_name
         self._lock_path = lock_path
+        self._store = store
+        self._entered = 0  # how often the server had entered the fail point when it was set
 
     @contextlib.asynccontextmanager
     async def fail(self, commands: Sequence[str], *, times: int = 1, **data: Any) -> AsyncGenerator[None]:
@@ -211,12 +215,34 @@ class FailPoints:
         """
         async with self._locked():
             try:
-                await self._configure(
+                reply = await self._configure(
                     {"times": times}, {"failCommands": list(commands), "appName": self._app_name, **data}
                 )
+                self._entered = int(reply.get("count", 0))
                 yield
             finally:
                 await self._configure("off", {})
+
+    async def entered(self, timeout: float = 30) -> None:
+        """Waits until a command has run into the fail point (a ``blockConnection`` one holds it now).
+
+        A test that cancels a write while the server holds it needs the write to have been sent:
+        how long that takes (encoding documents, a connection checked out) depends on the machine,
+        which a sleep cannot know.
+        """
+        if self._store is not None:
+            # The fault is spent as its first command starts, and the command waits after that.
+            async with asyncio.timeout(timeout):
+                while self._store.pending_faults:  # noqa: ASYNC110 - the store has nothing to wait on
+                    await asyncio.sleep(0.005)
+            return
+        await self._admin["admin"].command(
+            {
+                "waitForFailPoint": "failCommand",
+                "timesEntered": self._entered + 1,
+                "maxTimeMS": int(timeout * 1000),
+            }
+        )
 
     @contextlib.asynccontextmanager
     async def _locked(self) -> AsyncGenerator[None]:
@@ -232,16 +258,17 @@ class FailPoints:
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
-    async def _configure(self, mode: str | Mapping[str, Any], data: Mapping[str, Any]) -> None:
-        await self._admin["admin"].command({"configureFailPoint": "failCommand", "mode": mode, "data": data})
+    async def _configure(self, mode: str | Mapping[str, Any], data: Mapping[str, Any]) -> Mapping[str, Any]:
+        return await self._admin["admin"].command({"configureFailPoint": "failCommand", "mode": mode, "data": data})
 
 
 @pytest.fixture
 async def fail_points(connect: Connect, app_name: str, request: pytest.FixtureRequest) -> AsyncIterator[FailPoints]:
     """Fail points for the ``client`` fixture's commands (see :class:`FailPoints`)."""
     if BACKEND == "memory":
+        store: MemoryStore = request.getfixturevalue("memory_store")
         async with connect(app_name="bsonic-tests-admin") as admin:
-            yield FailPoints(admin, app_name, None)
+            yield FailPoints(admin, app_name, None, store)
         return
     if sys.platform == "win32":
         pytest.skip("the fail point lock needs fcntl")

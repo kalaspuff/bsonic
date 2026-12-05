@@ -290,15 +290,15 @@ async def test_aggregate_let_errors_are_the_servers(collection: bsonic.Collectio
         await collection.database["empty"].aggregate([], let={"v": {"$divide": [1, 0]}}).to_list()
 
 
-async def test_aggregate_let_reads_now(collection: bsonic.Collection) -> None:
+async def test_aggregate_let_reads_now(collection: bsonic.Collection, topology: str) -> None:
     await collection.insert_one({"n": 1})
     version = await collection.database.client.server_version()
     pipeline = [{"$project": {"_id": 0, "same": {"$eq": ["$$started", "$$NOW"]}}}]
-    if version.major == 7:
+    if version.major == 7 and topology != "sharded":
         # The command's time, the one its stages read.
         assert await collection.aggregate(pipeline, let={"started": "$$NOW"}).to_list() == [{"same": True}]
     else:
-        # MongoDB 8.0 evaluates the variables before it sets the time.
+        # MongoDB 8.0 evaluates the variables before it sets the time, and so does a 7.0 mongos.
         with pytest.raises(bsonic.ServerError, match=r"Builtin variable '\$\$NOW' is not available"):
             await collection.aggregate(pipeline, let={"started": "$$NOW"}).to_list()
 
