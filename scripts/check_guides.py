@@ -26,6 +26,7 @@ checks the examples (scripts/check_typing.py).
 Usage::
 
     uv run python scripts/check_guides.py            # every page
+    python scripts/mongodb.py run -- uv run python scripts/check_guides.py --server  # the blocks that need a server
     uv run python scripts/check_guides.py --keep DIR # and keep the programs in DIR
 """
 
@@ -33,7 +34,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 import json
+import os
 import re
 import subprocess
 import sys
@@ -50,7 +53,8 @@ PAGES = (
 )
 PYTHON_VERSION = "3.12"
 
-MARKER = re.compile(r"^<!-- check(?:: (?P<kind>script))? -->\s*$")
+MARKER = re.compile(r"^<!-- check(?:: (?P<options>[\w ,]+))? -->\s*$")
+OPTION = re.compile(r"^(?:script|server|raises [A-Z]\w+)$")
 SETUP = re.compile(r"^<!-- check-setup\s*$")
 FENCE = re.compile(r"^```python\s*$")
 # What goes at the top of a module rather than into the body of the async function: classes must
@@ -79,6 +83,28 @@ bsonic.Client = memory_client  # type: ignore[misc, assignment]
 runpy.run_path(sys.argv[1], run_name="__main__")
 '''
 
+SERVER_RUNNER = '''\
+"""Runs a program of scripts/check_guides.py against the server of BSONIC_TEST_URI."""
+
+import os
+import runpy
+import sys
+
+import bsonic
+
+_client = bsonic.Client
+
+
+def server_client(uri: str | None = None, /, **options: object) -> bsonic.Client:
+    """A client of the server in place of one of the connection string's servers."""
+    options.pop("default_database", None)
+    return _client(os.environ["BSONIC_TEST_URI"], default_database=os.environ["BSONIC_GUIDE_DATABASE"], **options)
+
+
+bsonic.Client = server_client  # type: ignore[misc, assignment]
+runpy.run_path(sys.argv[1], run_name="__main__")
+'''
+
 
 @dataclass
 class Part:
@@ -86,6 +112,8 @@ class Part:
 
     code: str
     line: int
+    server: bool = False  # needs a MongoDB server: left out of the run on the in-memory MongoDB
+    raises: str | None = None  # the exception the block's last statement raises
 
 
 @dataclass
@@ -95,12 +123,14 @@ class Program:
     page: Path
     parts: list[Part] = field(default_factory=list)
     script: bool = False
+    server: bool = False  # the variant that holds the blocks that need a server
 
     @property
     def name(self) -> str:
         relative = self.page.relative_to(ROOT).with_suffix("")
         name = re.sub(r"\W", "_", str(relative)).strip("_").lower()
-        return f"{name}_line_{self.parts[0].line}" if self.script else name
+        name = f"{name}_line_{self.parts[0].line}" if self.script else name
+        return f"{name}_server" if self.server else name
 
 
 def collect(page: Path) -> list[Program]:
@@ -125,8 +155,13 @@ def collect(page: Path) -> list[Program]:
             end = next((at for at in range(start + 1, len(lines)) if lines[at].startswith("```")), None)
             if end is None:
                 sys.exit(f"{page.relative_to(ROOT)}:{start + 1}: the block is not closed")
-            part = Part("\n".join(lines[start + 1 : end]), start + 2)
-            if marker["kind"] == "script":
+            options = [option.strip() for option in (marker["options"] or "").split(",")]
+            for option in options:
+                if option and not OPTION.match(option):
+                    sys.exit(f"{page.relative_to(ROOT)}:{index + 1}: unknown check option {option!r}")
+            raises = next((option.split()[1] for option in options if option.startswith("raises ")), None)
+            part = Part("\n".join(lines[start + 1 : end]), start + 2, "server" in options, raises)
+            if "script" in options:
                 scripts.append(Program(page, [part], script=True))
             else:
                 module.parts.append(part)
@@ -140,7 +175,11 @@ def collect(page: Path) -> list[Program]:
             index = end + 1
             continue
         index += 1
-    return ([module] if module.parts else []) + scripts
+    programs = ([module] if module.parts else []) + scripts
+    if any(part.server for part in module.parts):
+        # The page's program again with its blocks that need a server: it runs only against one.
+        programs.append(Program(page, module.parts, server=True))
+    return programs
 
 
 def source(program: Program) -> str:
@@ -153,6 +192,8 @@ def source(program: Program) -> str:
     top: list[str] = []
     body: list[str] = []
     for part in program.parts:
+        if part.server and not program.server:
+            continue
         try:
             tree = compile(
                 part.code, f"{where}:{part.line}", "exec", ast.PyCF_ONLY_AST | ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
@@ -161,7 +202,7 @@ def source(program: Program) -> str:
             sys.exit(f"{where}:{part.line + (error.lineno or 1) - 1}: {error.msg}")
         assert isinstance(tree, ast.Module)
         lines = part.code.splitlines()
-        for node in tree.body:
+        for position, node in enumerate(tree.body):
             # From the decorators on, to the end of the statement's last line (and its comment).
             first = min([node.lineno, *(decorator.lineno for decorator in getattr(node, "decorator_list", []))])
             assert node.end_lineno is not None
@@ -169,13 +210,21 @@ def source(program: Program) -> str:
             origin = f"# {where}:{part.line + first - 1}"
             if isinstance(node, TOP_LEVEL):
                 top.extend(["", origin, text])
+            elif part.raises and position == len(tree.body) - 1:
+                expected = part.raises if hasattr(builtins, part.raises) else f"bsonic.{part.raises}"
+                body.extend([origin, "try:", *(f"    {line}" if line else "" for line in text.splitlines())])
+                body.extend(
+                    [f"except {expected}:", "    pass", "else:", f'    raise AssertionError("expected {part.raises}")']
+                )
             else:
                 body.extend([origin, *text.splitlines()])
     indented = [f"    {line}" if line else "" for line in body] or ["    pass"]
     return "\n".join(
         [
             *header,
+            *([f'DATABASE = "{program.name[:40]}"'] if program.server else []),
             "import asyncio",
+            *(["import os"] if program.server else []),
             "",
             "import bsonic",
             "import bsonic.testing",
@@ -187,8 +236,20 @@ def source(program: Program) -> str:
             "",
             "",
             "async def _main() -> None:",
-            "    async with bsonic.testing.memory_client() as client:",
-            "        await _guide(client)",
+            *(
+                [
+                    '    async with bsonic.Client(os.environ["BSONIC_TEST_URI"], default_database=DATABASE) as client:',
+                    "        try:",
+                    "            await _guide(client)",
+                    "        finally:",
+                    "            await client.drop_database(DATABASE)",
+                ]
+                if program.server
+                else [
+                    "    async with bsonic.testing.memory_client() as client:",
+                    "        await _guide(client)",
+                ]
+            ),
             "",
             "",
             'if __name__ == "__main__":',
@@ -198,16 +259,27 @@ def source(program: Program) -> str:
     )
 
 
-def run(command: list[str], what: str) -> tuple[bool, str]:
-    done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
+def run(command: list[str], what: str, environment: dict[str, str] | None = None) -> tuple[bool, str]:
+    done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False, env=environment)
     return done.returncode == 0, f"==> {what}\n{done.stdout}{done.stderr}"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--server",
+        action="store_true",
+        help="run only the programs that need a server, against BSONIC_TEST_URI (no type checks)",
+    )
     parser.add_argument("--keep", type=Path, help="write the programs to this directory and keep them")
     arguments = parser.parse_args()
+    if arguments.server and not os.environ.get("BSONIC_TEST_URI"):
+        sys.exit(
+            "--server needs a server: python scripts/mongodb.py run -- uv run python scripts/check_guides.py --server"
+        )
     programs = [program for page in PAGES for program in collect(page)]
+    if arguments.server:
+        programs = [program for program in programs if program.server]
     with tempfile.TemporaryDirectory(prefix="bsonic-guides-") as temporary:
         directory = arguments.keep.resolve() if arguments.keep else Path(temporary)
         directory.mkdir(parents=True, exist_ok=True)
@@ -219,7 +291,20 @@ def main() -> int:
         runner = directory / "_run_on_memory.py"
         runner.write_text(RUNNER, encoding="utf-8")
         (directory / "pyrightconfig.json").write_text(json.dumps({"pythonVersion": PYTHON_VERSION}), encoding="utf-8")
-        results = [run([sys.executable, str(runner), str(path)], f"run {path.name}") for path in files]
+        server_runner = directory / "_run_on_server.py"
+        server_runner.write_text(SERVER_RUNNER, encoding="utf-8")
+        results = []
+        for program, path in zip(programs, files, strict=True):
+            if program.server:
+                if arguments.server:
+                    environment = {**os.environ, "BSONIC_GUIDE_DATABASE": program.name[:40]}
+                    results.append(
+                        run([sys.executable, str(server_runner), str(path)], f"run {path.name}", environment)
+                    )
+            elif not arguments.server:
+                results.append(run([sys.executable, str(runner), str(path)], f"run {path.name}"))
+        if arguments.server:
+            return report(results, programs, "runs against the server")
         names = [str(path) for path in files]
         results.append(
             run(
@@ -244,15 +329,20 @@ def main() -> int:
                 "mypy",
             )
         )
-        failed = [output for ok, output in results if not ok]
-        for output in failed:
-            print(output, file=sys.stderr)
-        pages = len({program.page for program in programs})
-        if failed:
-            print(f"✗ the code of the guides: {len(failed)} check(s) failed", file=sys.stderr)
-            return 1
-        print(f"✓ the code of {pages} page(s) runs on the in-memory MongoDB and passes pyright and mypy")
-        return 0
+        return report(results, programs, "runs on the in-memory MongoDB and passes pyright and mypy")
+
+
+def report(results: list[tuple[bool, str]], programs: list[Program], what: str) -> int:
+    """Print the output of the failed checks, and say how the code of the guides did."""
+    failed = [output for ok, output in results if not ok]
+    for output in failed:
+        print(output, file=sys.stderr)
+    pages = len({program.page for program in programs})
+    if failed:
+        print(f"✗ the code of the guides: {len(failed)} check(s) failed", file=sys.stderr)
+        return 1
+    print(f"✓ the code of {pages} page(s) {what}")
+    return 0
 
 
 if __name__ == "__main__":
