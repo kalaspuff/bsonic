@@ -326,6 +326,24 @@ def test_strict_encoding_checks_the_keys_of_raw_documents() -> None:
     assert _core.encode(_core.RawDocument(encode({"n": 1})), strict=True) == encode({"n": 1})
 
 
+def test_raw_documents_are_read_only_mappings() -> None:
+    from collections.abc import ItemsView, KeysView, Mapping, ValuesView
+
+    raw = bsonic.RawDocument(encode({"a": 1, "b": {"c": [1, 2]}, "d": None}))
+    assert isinstance(raw, Mapping)
+    assert (raw["a"], raw["b"], raw.get("d", 5), raw.get("x"), raw.get("x", 5)) == (1, {"c": [1, 2]}, None, None, 5)
+    assert ("a" in raw, "x" in raw, 1 in raw, len(raw), list(raw)) == (True, False, False, 3, ["a", "b", "d"])
+    # items() and values() decode the document in one pass, not a lookup per key.
+    assert isinstance(raw.items(), ItemsView)
+    assert isinstance(raw.values(), ValuesView)
+    assert isinstance(raw.keys(), KeysView)
+    assert list(raw.items()) == [("a", 1), ("b", {"c": [1, 2]}), ("d", None)]
+    assert list(raw.values()) == [1, {"c": [1, 2]}, None]
+    with pytest.raises(KeyError):
+        raw["x"]
+    assert repr(raw) == f"<bsonic.RawDocument of {raw.nbytes} bytes>"  # never the values
+
+
 class Named(bsonic.Document):
     name: Attr[str]
 

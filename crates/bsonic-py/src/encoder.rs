@@ -686,14 +686,15 @@ impl PyRawDocument {
         view(slf, intern!(slf.py(), "KeysView"))
     }
 
-    /// The decoded values, as a view of the mapping.
-    fn values<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        view(slf, intern!(slf.py(), "ValuesView"))
+    /// The decoded values, in one pass over the document (a view of the dict of `decode()`).
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.decode(py)?.call_method0(intern!(py, "values"))
     }
 
-    /// The keys and decoded values, as a view of the mapping.
-    fn items<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        view(slf, intern!(slf.py(), "ItemsView"))
+    /// The keys and decoded values, in one pass over the document (a view of the dict of
+    /// `decode()`): a view of the mapping would look each key up from the document's start.
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.decode(py)?.call_method0(intern!(py, "items"))
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {

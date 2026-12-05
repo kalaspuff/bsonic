@@ -225,8 +225,9 @@ async for document in users.find().only(User.email).raw():  # bsonic.RawDocument
   `ProjectedQuery` with `first()`, `one()`, `all()`, `page()` and iteration, so build the
   query first.
 - **`raw()`** returns `bsonic.RawDocument`s: read-only mappings over the BSON bytes, decoded one
-  value at a time on access, as stored (stored names, undeclared keys). `bytes(document)` is
-  the BSON, ready to pass on. `only()` and `exclude()` apply; `on_decode_error()` does not.
+  value at a time on access, as stored (stored names, undeclared keys). `document.decode()` is a
+  dict, and `bytes(document)` the BSON, ready to pass on. `only()` and `exclude()` apply;
+  `on_decode_error()` does not.
 - A page reads the fields of its sort too, whole, since its cursor takes their values from the
   last document. A class given to `project()` that is `undeclared="forbid"` must declare them,
   and `_id`, for `page()`.
