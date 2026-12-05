@@ -474,4 +474,4 @@ assert await client.collection("people").find_one({"full_name": {"$exists": True
   still in the old shape fails to read (`DocumentDecodeError`), or is skipped if the model says
   `on_decode_error="skip"` (see [Reading and writing models](repositories.md#documents-that-do-not-fit)).
 - A new unique index on an existing collection fails if two documents already hold a value
-  (`IndexConflictError` or the server's error): find and fix them before `ensure_indexes()`.
+  (it fails with `bsonic.DuplicateKeyError`): find and fix them before `ensure_indexes()`.
