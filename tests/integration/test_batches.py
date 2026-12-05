@@ -67,6 +67,17 @@ class Account(bsonic.Model, collection="accounts"):
     balance: Attr[int] = field(default=0, ge=0)
 
 
+class Ticket(bsonic.Model, collection="tickets"):
+    """A model whose ``before_save`` hook refuses a title."""
+
+    title: Attr[str]
+
+    @bsonic.before_save
+    def check(self) -> None:
+        if self.title == "refused":
+            raise ValueError("a refused title")
+
+
 class Cart(bsonic.Model, collection="carts"):
     items: Attr[list[str]] = field(default_factory=list)
 
@@ -755,6 +766,68 @@ async def test_a_batch_whose_settling_fails_sends_nothing(
     assert await batch.flush() == bsonic.BatchWriteResult(created=1)
     assert other.is_loaded
     assert (await stored(models, Member, member.id) or {})["name"] == ""  # never sent
+
+
+async def test_batch_create_put_and_delete_settle_their_instances_earlier_writes(models: bsonic.Client) -> None:
+    accounts = models.model(Account)
+    new, gone = Account(owner="grace"), await accounts.create(Account(owner="old"))
+    await cancel_once_answered(accounts.create(new))  # applied, and remembered
+    await cancel_once_answered(accounts.delete(gone))
+    # Found applied: done, not sent again, and counted.
+    created = Account(owner="alan")
+    assert await accounts.batch_create([new, created]) == bsonic.BatchWriteResult(created=2, found_applied=1)
+    assert new.is_loaded
+    assert created.is_loaded
+    assert await accounts.batch_delete([gone]) == bsonic.BatchWriteResult(deleted=1, found_applied=1)
+    assert await accounts.find().count() == 2
+    # An update of a model without a version, still unknown: an ordered batch stops at it.
+    paid = await accounts.create(Account(owner="ada", balance=1))
+    await cancel_once_answered(accounts.update(paid, Account.balance.increment(5)))
+    paid.balance = 2
+    last = Account(owner="hedy")
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await accounts.batch_put([paid, last], ordered=True)
+    (failure,) = caught.value.failed
+    assert (failure.kind, failure.target) == ("put", paid)
+    assert isinstance(failure.error, bsonic.WriteOutcomeUnknownError)
+    assert isinstance(failure.error.document, Account)
+    assert failure.error.document.balance == 6
+    assert [write.target for write in caught.value.unsent] == [last]
+    assert caught.value.result == bsonic.BatchWriteResult()
+    assert (await stored(models, Account, paid.id) or {})["balance"] == 6  # the put was not sent
+    assert await accounts.get(last.id) is None
+
+
+async def test_a_batch_that_raises_before_it_sends_names_the_writes_it_found_done(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    created = Member(email="ada@example.com")
+    await cancel_once_answered(members.create(created))  # applied
+    member = await members.create(Member(email="grace@example.com"))
+    await cancel_once_answered(members.update(member, Member.visits.increment()))  # applied
+    member.visits = 7  # unsaved, of the field the update changed
+    with pytest.raises(ValueError, match="changed visits") as caught:
+        await members.batch_create([created, member])
+    assert caught.value.__notes__ == [
+        "(write 1 of the batch: create() of a Member)",
+        "(an earlier attempt had applied write 0 (create() of a Member) of the batch, as settling found: done, "
+        "and not to be sent again)",
+    ]
+    assert created.is_loaded  # settled: created
+    assert await members.find().count() == 2
+    # A write that cannot be prepared (a hook raises) after those found done names them too.
+    tickets = models.model(Ticket)
+    first, second = Ticket(title="first"), Ticket(title="second")
+    await cancel_once_answered(tickets.create(first))
+    await cancel_once_answered(tickets.create(second))
+    with pytest.raises(ValueError, match="a refused title") as refusal:
+        await tickets.batch_create([first, Ticket(title="refused"), second])
+    assert refusal.value.__notes__ == [
+        "(write 1 of the batch: create() of a Ticket)",
+        "(an earlier attempt had applied writes 0 (create() of a Ticket) and 2 (create() of a Ticket) of the batch, "
+        "as settling found: done, and not to be sent again)",
+    ]
+    assert await tickets.find().count() == 2
 
 
 # ---- middleware and usage records ------------------------------------------------------------------

@@ -440,7 +440,10 @@ refused document too, for a quarter of the client's CPU.
   applied is not sent again when the batch's write is the same (`create()`, `delete()`, `update()`
   with the same actions), and counts by its kind and in `BatchWriteResult.found_applied`; a write
   whose earlier one a read cannot tell (an `update()` of a model without a version) is not sent,
-  and fails with `WriteOutcomeUnknownError` (an ordered batch stops there).
+  and fails with `WriteOutcomeUnknownError` (an ordered batch stops there). When a later write
+  cannot be prepared, nothing is sent, but the writes found applied are done: a batch writer
+  counts them in its result, and the exception of `batch_create()`, `batch_put()` or
+  `batch_delete()` names them in a note.
 - **Answered is settled.** [Middleware](observability.md#middleware) that raises after the server
   answered does not make the writes look unsent: they are settled from the answer (bound, hooks
   run, counted in the result), a batch writer does not queue them again, and the exception is raised

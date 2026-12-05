@@ -2234,7 +2234,7 @@ class Repository[M: _Persistence]:
         self, kind: Literal["create", "put", "delete"], targets: Iterable[Any], ordered: bool, method: str
     ) -> BatchWriteResult:
         with self.client._model_span(self.model_class, method):
-            from bsonic.batch import Queued, prepare, requests, settle, write_batch
+            from bsonic.batch import Queued, note_done, prepare, requests, settle, write_batch
 
             if self._in_transaction():
                 raise ValueError(
@@ -2266,10 +2266,18 @@ class Repository[M: _Persistence]:
             found = await settle(queued, ordered=ordered)
             if found is None:
                 prepared = await prepare(queued)
-            elif found.raised is not None:
-                raise found.raised[1]
+            elif found.raised is not None:  # nothing was sent, but the writes found done are
+                error = found.raised[1]
+                note_done(error, queued, found)
+                raise error
             else:
-                prepared = await prepare([entry for _, entry in found.sending], [place for place, _ in found.sending])
+                try:
+                    prepared = await prepare(
+                        [entry for _, entry in found.sending], [place for place, _ in found.sending]
+                    )
+                except Exception as error:
+                    note_done(error, queued, found)
+                    raise
             collection = self.collection
             return await write_batch(
                 prepared,

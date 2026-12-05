@@ -268,6 +268,25 @@ def note(error: BaseException, position: int, entry: Queued) -> None:
     error.add_note(f"(write {position} of the batch: {entry.kind}() of a {entry.model.__name__})")
 
 
+def note_done(error: BaseException, queued: Sequence[Queued], found: Settled) -> None:
+    """Notes on ``error``, raised before the batch sent anything, the writes that settling found done.
+
+    An earlier attempt had applied them: their instances say so (bound, hooks run), and sent again
+    they would fail (a ``create()`` as a duplicate). A batch writer drops them from its queue and
+    counts them in its result instead.
+    """
+    if not found.done:
+        return
+    writes = [
+        f"{position} ({queued[position].kind}() of a {queued[position].model.__name__})"
+        for position in sorted(found.done)
+    ]
+    which = f"write {writes[0]}" if len(writes) == 1 else f"writes {', '.join(writes[:-1])} and {writes[-1]}"
+    error.add_note(
+        f"(an earlier attempt had applied {which} of the batch, as settling found: done, and not to be sent again)"
+    )
+
+
 def requests(part: Part) -> list[BulkWriteSpec]:
     """The writes of ``part`` as ``CoreClient.bulk_write`` takes them."""
     specs: list[BulkWriteSpec] = []
