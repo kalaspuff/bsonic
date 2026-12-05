@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload, override
 
 from bsonic import _core
-from bsonic._schema import mask_keys, schema_of, subclasses
+from bsonic._schema import epoch_millis, mask_keys, schema_of, subclasses
 from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
@@ -98,6 +98,11 @@ def _now() -> datetime:
     """The client's time, truncated to the millisecond (what BSON stores, so reads return it)."""
     now = datetime.now(UTC)
     return now.replace(microsecond=now.microsecond - now.microsecond % 1000)
+
+
+def _stamp(spec: FieldSpec, now: datetime) -> Any:
+    """``now`` as the automatic field ``spec`` stores it in an update: a date, or epoch milliseconds."""
+    return spec.type.encode(now, spec.name) if epoch_millis(spec.type) else now
 
 
 def _token() -> str:
@@ -1728,7 +1733,7 @@ class Repository[M: _Persistence]:
         stamps: dict[str, Any] = {}
         now = _now()
         if kind.updated_at is not None:
-            stamps[kind.updated_at.stored] = now
+            stamps[kind.updated_at.stored] = _stamp(kind.updated_at, now)
         if kind.version is not None:
             stamps[kind.version.stored] = _token()
         if len(actions) == 1 and isinstance(actions[0], RawPipeline):
@@ -1804,7 +1809,7 @@ class Repository[M: _Persistence]:
             if spec.stored in touched or spec.role in ("updated_at", "version"):
                 continue
             if spec.role == "created_at":
-                inserts[spec.stored] = _now()
+                inserts[spec.stored] = _stamp(spec, _now())
                 continue
             value = _get(instance, spec.name) if instance is not None else MISSING
             if value is MISSING and spec.role == "id":  # an upsert by filter: a new id, as the constructor makes
@@ -1903,7 +1908,7 @@ class Repository[M: _Persistence]:
             now = _now()
             for spec, value in ((kind.created_at, now), (kind.updated_at, now), (kind.version, None)):
                 if spec is not None:
-                    inserts[spec.stored] = _token() if value is None else value
+                    inserts[spec.stored] = _token() if value is None else _stamp(spec, value)
             given, partial = _equalities(document, kind)
             self._complete(update, model, kind, None, given, partial)
             query = self._scoped(document)

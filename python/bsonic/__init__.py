@@ -103,7 +103,7 @@ from bsonic.change_stream import (
 )
 from bsonic.changes import Change, ModelChangeStream, OperationType, UpdateDescription
 from bsonic.client import Client, Compressor, current_client, set_default_client, use
-from bsonic.codecs import Codec, UUIDCodec
+from bsonic.codecs import Codec, EpochMillisCodec, UUIDCodec
 from bsonic.collection import Collection, Filter, Index, IndexKeys, Projection, Sort
 from bsonic.collection import Document as DocumentDict
 from bsonic.concerns import ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
@@ -244,6 +244,7 @@ __all__ = [
     "DocumentDict",
     "DocumentNotFoundError",
     "DuplicateKeyError",
+    "EpochMillisCodec",
     "Event",
     "EventHook",
     "EventKind",

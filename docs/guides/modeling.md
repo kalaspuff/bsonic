@@ -226,7 +226,8 @@ They know the id only by the name `id`: on a model whose id has another name the
 ## Fields that bsonic sets
 
 `bsonic.created_at()` and `bsonic.updated_at()` declare datetimes set when the document is first
-written and on every write; `bsonic.version()` declares a random token (`Attr[str]`) that every
+written and on every write (stored as BSON dates, or as epoch milliseconds with
+`codec=bsonic.EpochMillisCodec()`, [below](#datetimes-as-epoch-milliseconds)); `bsonic.version()` declares a random token (`Attr[str]`) that every
 write replaces, for optimistic locking. The constructor does not take them, and reading one
 before the first write raises `FieldNotLoadedError` (an `AttributeError`). `bsonic.ttl()`
 declares the datetime that expires the document.
@@ -465,6 +466,70 @@ class Invoice(bsonic.Model, collection="invoices"):
 
 `bsonic.UUIDCodec(legacy="java")` reads and writes UUIDs as binary subtype 3, in the byte order
 that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).
+
+### Datetimes as epoch milliseconds
+
+Collections that other programs write often hold timestamps as numbers of milliseconds since
+1970-01-01 (`Date.now()` in JavaScript) rather than as BSON dates. `bsonic.EpochMillisCodec()` keeps
+that form: the field holds aware `datetime` values in UTC, as a `datetime` field does, and stores each
+as a 64-bit integer of milliseconds. `bsonic.created_at()` and `bsonic.updated_at()` take it too:
+
+<!-- check-setup
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from bsonic import Attr, field
+-->
+<!-- check -->
+```python
+class Event(bsonic.Model, collection="events"):
+    name: Attr[str]
+    at: Attr[datetime] = field(codec=bsonic.EpochMillisCodec())
+    created: Attr[datetime] = bsonic.created_at(codec=bsonic.EpochMillisCodec())
+    updated: Attr[datetime] = bsonic.updated_at(codec=bsonic.EpochMillisCodec())
+
+
+launch = datetime(2024, 5, 1, 12, 30, 15, 123000, tzinfo=UTC)
+event = await Event.create(client, name="launch", at=launch)  # stored as {"at": 1714566615123, ...}
+since = await Event.find(client, Event.at >= launch - timedelta(days=1)).all()  # {"at": {"$gte": 1714480215123}}
+assert since == [event]
+```
+
+The conversion is exact, as bsonic's others are: a datetime without a time zone, or with microseconds
+that are not whole milliseconds, is refused (`ValidationError` when it is assigned), rather than
+rounded; and a stored value that is not a whole number of milliseconds in the years 1 to 9999 fails
+to read with `DocumentDecodeError`. Reads take 32- and 64-bit integers, and doubles of whole numbers
+(JavaScript's drivers store large numbers as doubles); writes store 64-bit integers. Conditions and
+sorts on the field compare the stored milliseconds, so a condition reaches the documents of other
+writers too. A TTL index needs BSON dates, since MongoDB expires a document only by a date: a TTL
+index on such a field (`bsonic.TTL()`, `Index(..., expire_after=...)`) is refused when the class is
+created.
+
+To move such a field to BSON dates instead, drop the codec and convert the documents that still hold
+numbers in an upgrade, which runs for the documents that fail to read; `save()` and `put()` write
+what it changed. Until every document is written again (a [migration that runs
+once](patterns.md#migrations-that-run-once) reads and saves them), conditions on the field miss the
+documents still stored as numbers:
+
+<!-- check -->
+```python
+class Signup(bsonic.Model, collection="signups"):
+    at: Attr[datetime]  # a BSON date
+
+    @bsonic.upgrade
+    @classmethod
+    def at_from_milliseconds(cls, document: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(document.get("at"), int | float):  # stored as epoch milliseconds before
+            document["at"] = bsonic.EpochMillisCodec().decode(document["at"])
+        return document
+
+
+await client.collection("signups").insert_one({"at": 1714566615123})  # as the old code stored it
+old = await Signup.find(client).one()
+assert old.at == launch
+await old.save()  # writes what the upgrade changed: a BSON date now
+assert await Signup.find(client, Signup.at == launch).count() == 1
+```
 
 ## Change streams
 

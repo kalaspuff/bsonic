@@ -63,7 +63,7 @@ field are markers in its `Annotated[...]`, which pydantic ignores:
 | `bsonic.Unique()` | A unique index on the field (`unique=True`, see [indexes](modeling.md#indexes)). |
 | `bsonic.Indexed()` | An index on the field (`index=True`). |
 | `bsonic.StoredName("n", read_names=("old",))` | The key the field is stored under, and keys it was stored under before a rename (`stored_name=`, `read_names=`). |
-| `bsonic.CreatedAt()`, `bsonic.UpdatedAt()` | A `datetime \| None = None` that bsonic sets on the first write, and on every write. |
+| `bsonic.CreatedAt()`, `bsonic.UpdatedAt()` | A `datetime \| None = None` that bsonic sets on the first write, and on every write (with `bsonic.UseCodec(bsonic.EpochMillisCodec())`, stored as epoch milliseconds). |
 | `bsonic.Version()` | A `str \| None = None` that every write replaces, for optimistic locking (`version()`). |
 | `bsonic.TTL()` | The `datetime` (or `datetime \| None`) that expires the document (`ttl()`). |
 | `bsonic.UseCodec(codec)` | How a type is stored, with a [codec](modeling.md#codecs) (`codec=`). |
@@ -138,6 +138,10 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
 - **Datetimes:** `AwareDatetime`, `PastDatetime` and `FutureDatetime` are stored as dates, and
   `PastDate` and `FutureDate` as dates without a time. `NaiveDatetime` is refused, since a date
   read back is aware. After a write, the instance holds its datetimes as they were stored.
+  `Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())]` stores one as epoch
+  milliseconds, a 64-bit integer, as other programs often do ([Datetimes as epoch
+  milliseconds](modeling.md#datetimes-as-epoch-milliseconds)); a value pydantic takes with
+  microseconds that are not whole milliseconds is refused when written (`InvalidDocumentError`).
 - **Secrets:** `SecretStr` and `SecretBytes` are stored as their values (their JSON form masks
   them), and a field of them is secret as `field(secret=True)` makes a native one: pages refuse
   to sort by it (or by a document that holds it), since their cursors would show its values, and

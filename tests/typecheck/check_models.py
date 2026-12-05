@@ -208,3 +208,26 @@ async def ids_of_other_names(client: bsonic.Client, product: Product, account: A
     Product(name="Lamp")  # type: ignore[call-arg]
     Product(sku=1, name="Lamp")  # type: ignore[arg-type]
     account.id = 1  # type: ignore[assignment]
+
+
+# ---- datetimes stored as epoch milliseconds ------------------------------------------------------
+
+
+class Reading(bsonic.Model, collection="readings"):
+    at: Attr[datetime] = field(codec=bsonic.EpochMillisCodec())
+    until: Attr[datetime | None] = field(default=None, codec=bsonic.EpochMillisCodec())
+    created: Attr[datetime] = bsonic.created_at(codec=bsonic.EpochMillisCodec())
+    updated: Attr[datetime] = bsonic.updated_at(codec=bsonic.EpochMillisCodec())
+
+
+async def epoch_millis(client: bsonic.Client, reading: Reading, since: datetime) -> None:
+    assert_type(Reading(at=since), Reading)
+    assert_type(reading.at, datetime)
+    assert_type(reading.created, datetime)
+    assert_type(bsonic.EpochMillisCodec().encode(since), bsonic.Int64)
+    assert_type(bsonic.EpochMillisCodec().decode(1714559415123), datetime)
+    assert_type(await Reading.find(client, Reading.at >= since).sort(Reading.created).all(), list[Reading])
+    assert_type(await Reading.find(client, Reading.until == None).count(), int)  # noqa: E711
+    _ = Reading.at >= 1714559415123  # type: ignore[operator]
+    Reading(at=1714559415123)  # type: ignore[arg-type]
+    bsonic.created_at(codec=bsonic.UUIDCodec(legacy="java"))  # type: ignore[arg-type]

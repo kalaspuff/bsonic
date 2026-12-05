@@ -397,6 +397,18 @@ def _types_when_absent(cls: type, dotted: str) -> list[str] | None:
     return kinds if kinds and "*" not in kinds else None
 
 
+def _stored_as_millis(cls: type, dotted: str) -> bool:
+    """Whether the field at ``dotted`` stores its datetimes as epoch milliseconds (:class:`bsonic.EpochMillisCodec`)."""
+    from bsonic._schema import epoch_millis
+
+    names = dotted.split(".")
+    path: Any = type.__getattribute__(cls, "__bsonic_paths__")[names[0]]
+    for name in names[1:]:
+        path = getattr(path, name)
+    spec = path._type()
+    return spec is not None and epoch_millis(spec)
+
+
 def _base(spec: Any) -> Any:
     """The type of the values of ``X | None`` other than ``None``, or ``spec``."""
     while spec.form == "optional" and spec.inner is not None:
@@ -423,6 +435,12 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
             types[stored] = partial[stored]["$type"]
     if index.expire_after is not None and keys[0][0] == "_id":  # the id, whatever its field's name
         raise TypeError(f"{where}: a TTL index cannot be on the id")
+    if index.expire_after is not None and _stored_as_millis(cls, fields[0]):
+        raise TypeError(
+            f"{where}: a TTL index (expire_after=) expires documents by a BSON date, and {fields[0]} is stored as "
+            "epoch milliseconds (bsonic.EpochMillisCodec()), which MongoDB never expires a document by: index a "
+            "datetime field stored without the codec"
+        )
     given = index.partial_filter
     if isinstance(given, Condition):
         given = _core.decode(_core.encode(compile_filter(given, cls)))  # plain values, as listIndexes returns them

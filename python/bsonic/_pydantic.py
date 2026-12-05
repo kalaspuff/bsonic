@@ -89,6 +89,8 @@ from bsonic._schema import (
     _is_immutable,
     check_key,
     check_same_id,
+    check_time_codec,
+    epoch_millis,
     finish,
     raise_invalid,
     render,
@@ -110,6 +112,7 @@ from bsonic.attributes import (
     UseCodec,
     Version,
 )
+from bsonic.codecs import EpochMillisCodec
 from bsonic.collection import Index
 from bsonic.errors import FieldError
 from bsonic.expressions import Attr
@@ -1005,7 +1008,9 @@ def _holds_times(kind: Any, seen: set[type]) -> bool:
         return _document_holds_times(kind[1].cls, seen)
     if form == "tagged":
         return any(_document_holds_times(plan.cls, seen) for plan in kind[3].values())
-    return False  # enums, literals and codecs (which store their own form)
+    if form == "codec":
+        return isinstance(kind[3], EpochMillisCodec)  # datetimes, read back in UTC
+    return False  # enums, literals and other codecs (which store their own form)
 
 
 def _document_holds_times(cls: type, seen: set[type]) -> bool:
@@ -1149,13 +1154,23 @@ def _check_role(where: str, role: Role | None, spec: TypeSpec, info: FieldInfo, 
             raise TypeError(f"{where}: the id cannot have read_names")
     elif role in ("created_at", "updated_at", "version"):
         expected = "str | None" if role == "version" else "datetime | None"
-        if spec.name != expected or field.default is not None:
+        if role != "version":
+            marked = "bsonic.CreatedAt()" if role == "created_at" else "bsonic.UpdatedAt()"
+            check_time_codec(where, marked, info, "bsonic.UseCodec(bsonic.EpochMillisCodec())")
+        fits = spec.name == expected or (role != "version" and spec.nullable and epoch_millis(spec))
+        if not fits or field.default is not None:
             marker = {"created_at": "CreatedAt", "updated_at": "UpdatedAt", "version": "Version"}[role]
             raise TypeError(
                 f"{where}: bsonic.{marker}() marks a field of {expected} with the default None, which bsonic sets "
                 f"when it writes the document ({where.rsplit('.', 1)[1]}: Annotated[{expected}, "
                 f"bsonic.{marker}()] = None)"
             )
+    elif role == "ttl" and epoch_millis(spec):
+        raise TypeError(
+            f"{where}: bsonic.TTL() declares a TTL index, and MongoDB expires documents only by BSON dates, so a field "
+            "stored as epoch milliseconds (bsonic.EpochMillisCodec()) never expires one: store the date as a datetime "
+            "without the codec"
+        )
     elif role == "ttl" and spec.name not in ("datetime", "datetime | None"):
         raise TypeError(f"{where}: bsonic.TTL() marks a datetime field (or datetime | None)")
 
