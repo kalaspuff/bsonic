@@ -336,7 +336,7 @@ def _error_kind(error: BaseException) -> str:
 
 
 def handed_over(
-    operation: str, database: str | None, collection: str | None, call: object
+    operation: str, database: str | None, collection: str | None, call: object, writes: int | None = None
 ) -> tuple[str, dict[str, str]] | None:
     """The ``operation.cancelled`` event of a write whose answer came, but whose caller was cancelled before it took it.
 
@@ -344,13 +344,20 @@ def handed_over(
     and the task was cancelled before it resumed, the outcome is in the future, and the core, which
     reports a write cancelled while it runs, or before the event loop hands its outcome over, never
     learns of it. The event says what the core's would: the outcome (``applied``, ``refused`` or
-    ``unknown``), the error's kind and its code. Returns the event's message and fields, or ``None``
-    when ``call`` is no future that holds an outcome, or its error says that nothing was sent.
+    ``unknown``), the error's kind and its code, and for a call of several writes (a bulk write, an
+    ``insert_many`` of ``writes`` documents), how many were applied, refused, left unknown and not
+    sent. Returns the event's message and fields, or ``None`` when ``call`` is no future that holds an
+    outcome, or its error says that nothing was sent.
     """
     if not asyncio.isfuture(call) or not call.done() or call.cancelled():
         return None
     error = call.exception()
-    if error is None:
+    counts: dict[str, int] | None = None
+    if operation == "bulk_write":
+        if error is not None:
+            return None  # a bulk write raises only when nothing was sent
+        outcome, cause, counts = _bulk_outcome(call.result())
+    elif error is None:
         outcome, cause = "applied", None
     elif isinstance(error, _core.WriteConcernError):
         outcome, cause = "applied", error
@@ -362,6 +369,20 @@ def handed_over(
         outcome, cause = "refused", error
     else:
         return None  # refused before it was sent, or not sent: a failure after a send is an unknown outcome
+    if counts is None and writes is not None:
+        counts = {"applied": 0, "refused": 0, "unknown": 0, "unsent": 0}
+        if outcome == "unknown":
+            counts["unknown"] = writes
+        elif isinstance(error, _core.BulkWriteError):  # documents of an insert_many refused
+            counts["applied"] = len(error.inserted)
+            counts["refused"] = len(error.write_errors)
+            counts["unsent"] = max(writes - counts["applied"] - counts["refused"], 0)
+            if not error.write_errors:
+                outcome = "applied"  # only a write concern error
+        elif outcome == "applied":
+            counts["applied"] = writes
+        else:
+            counts["refused"] = writes
     fields = {"operation": operation, "outcome": outcome}
     if database is not None:
         fields["database"] = database
@@ -372,7 +393,37 @@ def handed_over(
         code = getattr(cause, "code", None)
         if isinstance(code, int):
             fields["code"] = str(code)
+    if counts is not None:
+        fields.update((name, str(count)) for name, count in counts.items())
     return f"{operation} was cancelled after it was sent, and finished on its own ({outcome})", fields
+
+
+# The outcomes of a bulk write's writes, as the core answers them (``bsonic.batch`` reads them too).
+_INSERTED, _UPDATED, _DELETED, _FAILED, _NOT_SENT, _UNKNOWN = range(6)
+
+
+def _bulk_outcome(answer: Any) -> tuple[str, BaseException | None, dict[str, int]]:
+    """What a bulk write did, from the core's answer: its outcome, the error that says it, and what each write did."""
+    outcomes, concern, error = answer
+    counts = {"applied": 0, "refused": 0, "unknown": 0, "unsent": 0}
+    refusal = None
+    for code, payload in outcomes:
+        if code in (_INSERTED, _UPDATED, _DELETED) or (
+            code == _FAILED and isinstance(payload, _core.WriteConcernError)
+        ):
+            counts["applied"] += 1
+        elif code == _FAILED:
+            counts["refused"] += 1
+            refusal = payload if refusal is None else refusal
+        elif code == _UNKNOWN:
+            counts["unknown"] += 1
+        else:
+            counts["unsent"] += 1
+    if counts["unknown"]:
+        return "unknown", error, counts
+    if refusal is not None:
+        return "refused", refusal, counts
+    return "applied", concern, counts
 
 
 class _PoolInstruments:

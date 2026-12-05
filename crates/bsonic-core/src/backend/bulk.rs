@@ -1,23 +1,291 @@
-//! Bulk writes without MongoDB 8.0's `bulkWrite` command: the inserts into each collection as one
-//! `insert_many`, and every other write as a request of its own.
+//! Bulk writes, in commands that bsonic tracks: without MongoDB 8.0's `bulkWrite` command, the
+//! inserts into each collection as `insert_many`s and every other write as a request of its own
+//! ([`write_each`]); with it, `bulkWrite` commands ([`write_native`]).
 //!
 //! Before 8.0, the `update` and `delete` commands report totals for all their statements, which
 //! cannot say which write matched nothing; a request per write gives each its own answer, and
 //! keeps it a retryable write. Unordered writes outside a session are sent concurrently, up to
 //! [`CONCURRENT_REQUESTS`] at a time; ordered ones, and those of a session (which runs one
 //! operation at a time), one after another, consecutive inserts into one collection together.
+//!
+//! bsonic splits the writes into commands itself, at or under the limits the driver splits at
+//! ([`MAX_COMMAND_WRITES`], [`MAX_INSERT_BYTES`], [`MAX_BULK_BYTES`]), so that each request is one
+//! command, which [`Commands`] tracks: a write whose caller stops waiting finishes the commands it
+//! sent and never sends the others.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::ops::Range;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use futures_util::StreamExt;
 use futures_util::stream;
 
-use super::{Backend, BulkWriteOutput, Namespace, SessionPort, Write, WriteModel, WriteOutcome};
+use super::{Backend, BulkWriteOutput, Hint, Namespace, SessionPort, Update, Write, WriteModel, WriteOutcome};
 use crate::error::{Error, ErrorInfo, ErrorKind, Result};
+use crate::metrics;
 
 /// The requests of an unordered bulk write in flight at once: enough to hide round trips,
 /// few enough to leave connections of the pool to other operations.
 pub const CONCURRENT_REQUESTS: usize = 16;
+
+/// The most writes the driver sends in one `insert` or `bulkWrite` command: the servers'
+/// `maxWriteBatchSize` (100,000 on every supported version).
+pub const MAX_COMMAND_WRITES: usize = 100_000;
+
+/// The most bytes of documents bsonic sends in one `insert` command: the servers'
+/// `maxMessageSizeBytes` (48,000,000), less the driver's allowance for the message (1,000) and
+/// more than the command's own fields take (the collection's name, `ordered`, a write concern).
+pub const MAX_INSERT_BYTES: usize = 48_000_000 - 1_000 - 2_048;
+
+/// The most bytes of operations bsonic sends in one `bulkWrite` command, as [`operation_size`]
+/// counts them: the servers' `maxMessageSizeBytes`, less the driver's allowance for the message
+/// and room for the command's own fields (its options, a write concern, a comment, `let`).
+pub const MAX_BULK_BYTES: usize = 48_000_000 - 1_000 - 16_384;
+
+// ---- the commands of a call -------------------------------------------------------------------
+
+/// The commands of a write that sends several (a bulk write, an `insert_many` of more documents
+/// than a command takes), and whether its caller stopped waiting for it.
+///
+/// [`Commands::command`] runs each command and watches the connections it checks out
+/// ([`metrics::sending`], which it reports to the write's own [`metrics::watching_sends`] too).
+/// Once [`Commands::stop`] is called, a command that has checked out none is dropped (never sent)
+/// at its next poll, and so is every command that starts later; one that has goes on to its
+/// answer. The write's caller stops it as it stops waiting, and leaves what it sent to finish on a
+/// task of its own.
+#[derive(Debug, Default)]
+pub struct Commands {
+    stopped: AtomicBool,
+    /// The wakers of commands that wait without having sent anything: [`Commands::stop`] wakes them,
+    /// to be dropped at once rather than when the connection they wait for comes.
+    waiting: parking_lot::Mutex<Vec<Waker>>,
+}
+
+impl Commands {
+    /// Sends no more commands: those not sent yet are dropped.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let waiting = std::mem::take(&mut *self.waiting.lock());
+        for waker in waiting {
+            waker.wake();
+        }
+    }
+
+    /// Whether [`Commands::stop`] was called.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Runs `future`, one command: its output, or `None` when it was dropped before it was sent,
+    /// once the commands were stopped.
+    pub fn command<F: Future>(self: &Arc<Self>, future: F) -> Command<impl Future<Output = F::Output>> {
+        let sends = Arc::new(AtomicU32::new(0));
+        Command {
+            future: Some(Box::pin(metrics::watching_sends(Arc::clone(&sends), future))),
+            sends,
+            counted: 0,
+            commands: Arc::clone(self),
+        }
+    }
+}
+
+/// A command of [`Commands`] ([`Commands::command`]).
+pub struct Command<F: Future> {
+    future: Option<Pin<Box<F>>>,
+    /// The connections it checked out, and those of them reported to the write.
+    sends: Arc<AtomicU32>,
+    counted: u32,
+    commands: Arc<Commands>,
+}
+
+impl<F: Future> Future for Command<F> {
+    type Output = Option<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        if this.commands.is_stopped() && this.sends.load(Ordering::Relaxed) == 0 {
+            this.future = None; // nothing was sent: it never is
+            return Poll::Ready(None);
+        }
+        let Some(future) = this.future.as_mut() else { return Poll::Ready(None) };
+        let poll = future.as_mut().poll(cx);
+        // Reported to the write's count, outside the command's own.
+        let sends = this.sends.load(Ordering::Relaxed);
+        for _ in this.counted..sends {
+            metrics::sending();
+        }
+        this.counted = sends;
+        match poll {
+            Poll::Ready(output) => {
+                this.future = None;
+                Poll::Ready(Some(output))
+            }
+            Poll::Pending => {
+                if sends == 0 {
+                    this.commands.waiting.lock().push(cx.waker().clone());
+                    if this.commands.is_stopped() {
+                        cx.waker().wake_by_ref(); // stopped as it was polled: it is dropped next time
+                    }
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// An upper bound of the bytes a write adds to a `bulkWrite` command: its documents, and the
+/// operation document the driver wraps them in (with its fields and options).
+pub fn operation_size(write: &Write) -> usize {
+    /// The operation document's own fields: its kind and namespace index, `multi`, `upsert`, the
+    /// names of its documents, and their framing.
+    const WRAPPING: usize = 256;
+    let documents = match &write.model {
+        WriteModel::Insert(document) => document.as_bytes().len(),
+        WriteModel::Update(request) => {
+            let update = match &request.update {
+                Update::Document(update) => update.as_bytes().len(),
+                Update::Pipeline(stages) => stages.iter().map(|stage| stage.as_bytes().len() + 16).sum(),
+            };
+            let filters =
+                request.array_filters.iter().flatten().map(|filter| filter.as_bytes().len() + 16).sum::<usize>();
+            request.filter.as_bytes().len() + update + filters + options_size(&request.options)
+        }
+        WriteModel::Replace(request) => {
+            request.filter.as_bytes().len() + request.replacement.as_bytes().len() + options_size(&request.options)
+        }
+        WriteModel::Delete(request) => request.filter.as_bytes().len() + options_size(&request.options),
+    };
+    documents + WRAPPING
+}
+
+fn options_size(options: &super::QueryOptions) -> usize {
+    let hint = match &options.hint {
+        Some(Hint::Name(name)) => name.len(),
+        Some(Hint::Keys(keys)) => keys.as_bytes().len(),
+        None => 0,
+    };
+    hint + options.collation.as_ref().map_or(0, |collation| collation.as_bytes().len())
+}
+
+/// An upper bound of the bytes a namespace adds to a `bulkWrite` command (its `nsInfo` entry).
+fn namespace_size(namespace: &Namespace) -> usize {
+    namespace.database.len() + namespace.collection.len() + 32
+}
+
+/// The writes of each `bulkWrite` command bsonic sends `writes` in, in order: at most
+/// [`MAX_COMMAND_WRITES`] each, and at most [`MAX_BULK_BYTES`] of operations and namespaces as
+/// [`operation_size`] counts them, which is at or under what the driver puts in a command, so that
+/// each is one command. A write larger than the limit goes alone (the server refuses it).
+pub fn native_chunks(writes: &[Write]) -> Vec<Range<usize>> {
+    chunks(writes, MAX_COMMAND_WRITES, MAX_BULK_BYTES)
+}
+
+fn chunks(writes: &[Write], max_writes: usize, max_bytes: usize) -> Vec<Range<usize>> {
+    let mut chunks = Vec::new();
+    let (mut start, mut bytes) = (0, 0_usize);
+    let mut namespaces: Vec<&Namespace> = Vec::new();
+    for (position, write) in writes.iter().enumerate() {
+        let operation = operation_size(write);
+        let mut new_namespace = !namespaces.contains(&&write.namespace);
+        let size = operation + if new_namespace { namespace_size(&write.namespace) } else { 0 };
+        if position > start && (position - start == max_writes || bytes.saturating_add(size) > max_bytes) {
+            chunks.push(start..position);
+            (start, bytes, new_namespace) = (position, 0, true);
+            namespaces.clear();
+        }
+        if new_namespace {
+            namespaces.push(&write.namespace);
+            bytes = bytes.saturating_add(namespace_size(&write.namespace));
+        }
+        bytes = bytes.saturating_add(operation);
+    }
+    if start < writes.len() {
+        chunks.push(start..writes.len());
+    }
+    chunks
+}
+
+/// Runs a bulk write as `bulkWrite` commands ([`Backend::bulk_write`] of each of the
+/// [`native_chunks`]), one after another: an ordered one stops after a command with a refused
+/// write, and both stop at a command that failed.
+///
+/// # Errors
+///
+/// The failure of the first command, when it left every write unsent; otherwise the failure is
+/// [`BulkWriteOutput::error`].
+pub async fn write_native<B: Backend + ?Sized>(
+    backend: &B,
+    writes: Vec<Write>,
+    ordered: bool,
+    session: Option<&mut dyn SessionPort>,
+    commands: &Arc<Commands>,
+) -> Result<BulkWriteOutput> {
+    let chunks = native_chunks(&writes);
+    write_chunks(backend, writes, chunks, ordered, session, commands).await
+}
+
+/// [`write_native`] in `chunks`, the positions of the writes of each command.
+async fn write_chunks<B: Backend + ?Sized>(
+    backend: &B,
+    writes: Vec<Write>,
+    chunks: Vec<Range<usize>>,
+    ordered: bool,
+    mut session: Option<&mut dyn SessionPort>,
+    commands: &Arc<Commands>,
+) -> Result<BulkWriteOutput> {
+    let count = writes.len();
+    let not_sent =
+        || BulkWriteOutput { outcomes: vec![WriteOutcome::NotSent; count], write_concern_error: None, error: None };
+    if chunks.len() <= 1 {
+        let command = commands.command(backend.bulk_write(writes, ordered, session));
+        return command.await.unwrap_or_else(|| Ok(not_sent()));
+    }
+    let mut output = not_sent();
+    let mut writes = writes.into_iter();
+    for (number, range) in chunks.into_iter().enumerate() {
+        let chunk: Vec<Write> = writes.by_ref().take(range.len()).collect();
+        let Some(answered) = commands.command(backend.bulk_write(chunk, ordered, session.as_deref_mut())).await else {
+            break; // stopped: it was not sent, and neither is any after it
+        };
+        let part = match answered {
+            Ok(part) => part,
+            Err(error) if number == 0 => return Err(error),
+            Err(error) => {
+                let outcome = unanswered(&error);
+                for position in range {
+                    output.outcomes[position] = outcome.clone();
+                }
+                output.error.get_or_insert(error);
+                break;
+            }
+        };
+        let mut refused = false;
+        for (position, mut outcome) in range.zip(part.outcomes) {
+            if let WriteOutcome::Failed(error) = &mut outcome {
+                refused = true;
+                if let ErrorKind::Write { index } | ErrorKind::DuplicateKey { index, .. } = &mut error.kind {
+                    *index = Some(position); // the position in the bulk write, not in its command
+                }
+            }
+            output.outcomes[position] = outcome;
+        }
+        if output.write_concern_error.is_none() {
+            output.write_concern_error = part.write_concern_error;
+        }
+        let failed = part.error.is_some();
+        if output.error.is_none() {
+            output.error = part.error;
+        }
+        if failed || (ordered && refused) {
+            break;
+        }
+    }
+    Ok(output)
+}
 
 /// What one request carries: inserts into one collection, or one other write.
 enum Request {
@@ -67,6 +335,7 @@ pub async fn write_each<B: Backend + ?Sized>(
     writes: Vec<Write>,
     ordered: bool,
     mut session: Option<&mut dyn SessionPort>,
+    commands: &Arc<Commands>,
 ) -> Result<BulkWriteOutput> {
     let count = writes.len();
     let mut output =
@@ -74,7 +343,10 @@ pub async fn write_each<B: Backend + ?Sized>(
     if ordered || session.is_some() {
         for request in requests(writes, ordered) {
             let positions = request.positions();
-            let answered = run(backend, request, ordered, session.as_deref_mut()).await;
+            // `None`: stopped before it was sent, and so is every request after it.
+            let Some(answered) = commands.command(run(backend, request, ordered, session.as_deref_mut())).await else {
+                break;
+            };
             let stop = record(&mut output, &positions, answered, ordered);
             if stop {
                 break;
@@ -84,11 +356,14 @@ pub async fn write_each<B: Backend + ?Sized>(
         let mut answers = stream::iter(requests(writes, false))
             .map(|request| {
                 let positions = request.positions();
-                async move { (positions, run(backend, request, false, None).await) }
+                let command = commands.command(run(backend, request, false, None));
+                async move { (positions, command.await) }
             })
             .buffer_unordered(CONCURRENT_REQUESTS);
         while let Some((positions, answered)) = answers.next().await {
-            record(&mut output, &positions, answered, false);
+            if let Some(answered) = answered {
+                record(&mut output, &positions, answered, false);
+            }
         }
     }
     match output.error.take() {
@@ -107,25 +382,36 @@ pub async fn write_each<B: Backend + ?Sized>(
 /// The positions of the writes of each request that [`write_each`] sends, in order: with
 /// `in_order`, consecutive inserts into one collection go together, otherwise all the inserts
 /// into each collection (in the request of the first); every other write is a request of its own.
+/// Inserts go in requests of at most [`MAX_COMMAND_WRITES`] documents and [`MAX_INSERT_BYTES`],
+/// at or under what the driver puts in an `insert` command, so that each request is one command.
 pub fn grouped(writes: &[Write], in_order: bool) -> Vec<Vec<usize>> {
+    grouped_within(writes, in_order, MAX_COMMAND_WRITES, MAX_INSERT_BYTES)
+}
+
+fn grouped_within(writes: &[Write], in_order: bool, max_documents: usize, max_bytes: usize) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    // The group of the inserts into each collection (unordered), or of the last ones (in order).
-    let mut inserts: HashMap<&Namespace, usize> = HashMap::new();
+    // The group of the inserts into each collection (unordered), or of the last ones (in order),
+    // and the bytes of its documents.
+    let mut inserts: HashMap<&Namespace, (usize, usize)> = HashMap::new();
     for (position, write) in writes.iter().enumerate() {
-        if !matches!(write.model, WriteModel::Insert(_)) {
+        let WriteModel::Insert(document) = &write.model else {
             if in_order {
                 inserts.clear();
             }
             groups.push(vec![position]);
             continue;
-        }
+        };
         if in_order && inserts.keys().any(|namespace| **namespace != write.namespace) {
             inserts.clear();
         }
-        match inserts.get(&write.namespace) {
-            Some(&group) => groups[group].push(position),
-            None => {
-                inserts.insert(&write.namespace, groups.len());
+        let size = document.as_bytes().len();
+        match inserts.get_mut(&write.namespace) {
+            Some((group, bytes)) if groups[*group].len() < max_documents && bytes.saturating_add(size) <= max_bytes => {
+                groups[*group].push(position);
+                *bytes = bytes.saturating_add(size);
+            }
+            _ => {
+                inserts.insert(&write.namespace, (groups.len(), size));
                 groups.push(vec![position]);
             }
         }
@@ -283,6 +569,7 @@ fn record(output: &mut BulkWriteOutput, positions: &[usize], answered: Answered,
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use bson::{RawBsonRef, RawDocumentBuf, rawdoc};
@@ -321,6 +608,19 @@ mod tests {
     impl Scripted {
         fn record(&self, request: String) {
             self.requests.lock().unwrap().push(request);
+        }
+
+        /// Sends the request of the write with `id`, which then records it: ids from 500 wait
+        /// 5 s for a connection, and from 600 take the server 5 s to answer.
+        async fn send(&self, id: i32, request: String) {
+            if (500..600).contains(&id) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            metrics::sending();
+            self.record(request);
+            if (600..700).contains(&id) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
         }
 
         fn requests(&self) -> Vec<String> {
@@ -372,7 +672,7 @@ mod tests {
             _: Option<&mut dyn SessionPort>,
         ) -> Result<()> {
             let ids: Vec<i32> = documents.iter().map(id_of).collect();
-            self.record(format!("insert_many {} {ids:?}", namespace.collection));
+            self.send(ids[0], format!("insert_many {} {ids:?}", namespace.collection)).await;
             let mut write_errors = Vec::new();
             let mut write_concern_error = None;
             for (position, id) in ids.into_iter().enumerate() {
@@ -415,7 +715,7 @@ mod tests {
             _: Option<&mut dyn SessionPort>,
         ) -> Result<UpdateOutput> {
             let id = id_of(&request.filter);
-            self.record(format!("update {} {id}", namespace.collection));
+            self.send(id, format!("update {} {id}", namespace.collection)).await;
             answer(id)?;
             Ok(UpdateOutput {
                 matched_count: u64::from(id % 2 == 0),
@@ -431,7 +731,7 @@ mod tests {
             _: Option<&mut dyn SessionPort>,
         ) -> Result<UpdateOutput> {
             let id = id_of(&request.filter);
-            self.record(format!("replace {} {id}", namespace.collection));
+            self.send(id, format!("replace {} {id}", namespace.collection)).await;
             answer(id)?;
             Ok(UpdateOutput { matched_count: 1, modified_count: 1, upserted_id: None })
         }
@@ -443,7 +743,7 @@ mod tests {
             _: Option<&mut dyn SessionPort>,
         ) -> Result<u64> {
             let id = id_of(&request.filter);
-            self.record(format!("delete {} {id}", namespace.collection));
+            self.send(id, format!("delete {} {id}", namespace.collection)).await;
             answer(id)?;
             Ok(1)
         }
@@ -582,7 +882,7 @@ mod tests {
             update("a", 3),
             replace("b", 6),
         ];
-        let output = write_each(&backend, writes, false, None).await.unwrap();
+        let output = write_each(&backend, writes, false, None, &Arc::default()).await.unwrap();
         assert_eq!(
             kinds(&output),
             ["inserted", "updated 1", "inserted", "failed at 3", "deleted 1", "inserted", "updated 0", "updated 1"]
@@ -599,7 +899,7 @@ mod tests {
         let backend = Scripted::default();
         let writes =
             vec![insert("a", 1), insert("a", 2), update("a", 2), insert("a", 102), insert("a", 3), delete("a", 1)];
-        let output = write_each(&backend, writes, true, None).await.unwrap();
+        let output = write_each(&backend, writes, true, None, &Arc::default()).await.unwrap();
         assert_eq!(kinds(&output), ["inserted", "inserted", "updated 1", "failed at 3", "not sent", "not sent"]);
         // Consecutive inserts into one collection go together, in order.
         assert_eq!(backend.requests(), ["insert_many a [1, 2]", "insert_many a [102, 3]", "update a 2"]);
@@ -609,26 +909,137 @@ mod tests {
     async fn a_lost_answer_leaves_its_writes_unknown_and_the_others_go_on() {
         let backend = Scripted::default();
         let writes = vec![update("a", 2), update("a", 202), insert("b", 7), delete("a", 8)];
-        let output = write_each(&backend, writes, false, None).await.unwrap();
+        let output = write_each(&backend, writes, false, None, &Arc::default()).await.unwrap();
         assert_eq!(kinds(&output), ["updated 1", "unknown", "inserted", "deleted 1"]);
         assert_eq!(output.error.as_ref().map(|error| &error.kind), Some(&ErrorKind::Network));
 
         // In order, the writes after it are not sent.
         let writes = vec![update("a", 2), update("a", 202), delete("a", 8)];
-        let output = write_each(&backend, writes, true, None).await.unwrap();
+        let output = write_each(&backend, writes, true, None, &Arc::default()).await.unwrap();
         assert_eq!(kinds(&output), ["updated 1", "unknown", "not sent"]);
     }
 
     #[tokio::test]
     async fn writes_that_were_never_sent_fail_the_bulk_write() {
         let backend = Scripted::default();
-        let error = write_each(&backend, vec![update("a", 302), delete("a", 304)], false, None).await.unwrap_err();
+        let error = write_each(&backend, vec![update("a", 302), delete("a", 304)], false, None, &Arc::default())
+            .await
+            .unwrap_err();
         assert_eq!(error.kind, ErrorKind::ServerSelection);
 
         // Once a write has an answer, the others' failure is the output's.
-        let output = write_each(&backend, vec![update("a", 2), delete("a", 304)], false, None).await.unwrap();
+        let output =
+            write_each(&backend, vec![update("a", 2), delete("a", 304)], false, None, &Arc::default()).await.unwrap();
         assert_eq!(kinds(&output), ["updated 1", "not sent"]);
         assert_eq!(output.error.as_ref().map(|error| &error.kind), Some(&ErrorKind::ServerSelection));
+    }
+
+    #[test]
+    fn inserts_go_in_requests_the_driver_sends_as_one_command() {
+        let writes: Vec<Write> = (0..7).map(|id| insert("a", id)).collect();
+        let size = rawdoc! { "_id": 1 }.as_bytes().len();
+        // At most 3 documents a request.
+        assert_eq!(grouped_within(&writes, false, 3, usize::MAX), [vec![0, 1, 2], vec![3, 4, 5], vec![6]]);
+        // At most 2 documents' bytes, filled in order.
+        assert_eq!(grouped_within(&writes[..3], true, 10, 2 * size + 1), [vec![0, 1], vec![2]]);
+        // A document larger than the limit goes alone (the server refuses it).
+        assert_eq!(grouped_within(&writes[..2], false, 10, size - 1), [vec![0], vec![1]]);
+        // Other writes and other collections in between, unordered.
+        let writes = vec![insert("a", 1), update("a", 2), insert("a", 3), insert("b", 4), insert("a", 5)];
+        assert_eq!(grouped_within(&writes, false, 2, usize::MAX), [vec![0, 2], vec![1], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn native_writes_go_in_commands_within_the_limits_of_one() {
+        let writes = vec![insert("a", 1), update("a", 2), delete("b", 3), insert("a", 4), replace("a", 5)];
+        assert_eq!(chunks(&writes, 2, usize::MAX), [0..2, 2..4, 4..5]);
+        assert_eq!(chunks(&writes, 10, usize::MAX), vec![0..writes.len()]);
+        assert_eq!(native_chunks(&writes), vec![0..writes.len()]);
+        // A command takes the operations and the namespaces they name, each once.
+        let first = namespace_size(&ns("a")) + operation_size(&writes[0]) + operation_size(&writes[1]);
+        assert_eq!(chunks(&writes, 10, first), [0..2, 2..3, 3..5]);
+        assert_eq!(chunks(&writes, 10, first - 1), [0..1, 1..2, 2..3, 3..5]);
+        // Bounds of what the driver puts in a command for each write.
+        assert!(
+            operation_size(&writes[1])
+                > rawdoc! { "_id": 2 }.as_bytes().len() + rawdoc! { "$set": { "x": 1 } }.as_bytes().len()
+        );
+        assert!(chunks(&[], 10, 10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_commands_answer_their_writes_in_the_bulk_write() {
+        let backend = Scripted::default();
+        let writes = vec![update("a", 2), insert("a", 1), insert("a", 101), update("a", 4)];
+        let output = write_chunks(&backend, writes, vec![0..2, 2..4], false, None, &Arc::default()).await.unwrap();
+        // The position of a refused write is the bulk write's, not its command's.
+        assert_eq!(kinds(&output), ["updated 1", "inserted", "failed at 2", "updated 1"]);
+
+        // In order, the commands stop after one with a refused write.
+        let writes = vec![insert("a", 101), update("a", 2), update("a", 4)];
+        let output = write_chunks(&backend, writes, vec![0..2, 2..3], true, None, &Arc::default()).await.unwrap();
+        assert_eq!(kinds(&output), ["failed at 0", "not sent", "not sent"]);
+
+        // A failure after a command was answered is the output's; one before is the bulk write's.
+        let writes = vec![update("a", 2), update("a", 202), update("a", 4)];
+        let output =
+            write_chunks(&backend, writes, vec![0..1, 1..2, 2..3], false, None, &Arc::default()).await.unwrap();
+        assert_eq!(kinds(&output), ["updated 1", "unknown", "not sent"]);
+        assert_eq!(output.error.as_ref().map(|error| &error.kind), Some(&ErrorKind::Network));
+        let writes = vec![update("a", 302), update("a", 2)];
+        let error = write_chunks(&backend, writes, vec![0..1, 1..2], false, None, &Arc::default()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ServerSelection);
+    }
+
+    /// Runs `writes` on a task of its own, stops its commands after a second, and returns its
+    /// output with the connections it checked out.
+    async fn stopped_after_a_second(
+        backend: &Arc<Scripted>,
+        writes: Vec<Write>,
+        ordered: bool,
+        native: Option<Vec<Range<usize>>>,
+    ) -> (BulkWriteOutput, u32) {
+        let (backend, commands, sends) = (Arc::clone(backend), Arc::new(Commands::default()), Arc::default());
+        let task = tokio::spawn(metrics::watching_sends(Arc::clone(&sends), {
+            let commands = Arc::clone(&commands);
+            async move {
+                match native {
+                    Some(chunks) => write_chunks(&*backend, writes, chunks, ordered, None, &commands).await,
+                    None => write_each(&*backend, writes, ordered, None, &commands).await,
+                }
+            }
+        }));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        commands.stop();
+        let output = task.await.unwrap().unwrap();
+        (output, sends.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_commands_finish_what_they_sent_and_never_send_the_others() {
+        let backend = Arc::new(Scripted::default());
+        // Unordered: the update the server takes its time for is answered; the one still waiting
+        // for a connection, and the requests not started yet, are never sent.
+        let mut writes = vec![update("a", 602), update("a", 504)];
+        writes.extend((0..20).map(|id| update("a", 500 + 2 * id)));
+        let (output, sends) = stopped_after_a_second(&backend, writes, false, None).await;
+        assert_eq!(kinds(&output)[..3], ["updated 1", "not sent", "not sent"]);
+        assert!(kinds(&output)[1..].iter().all(|kind| kind == "not sent"));
+        assert_eq!((backend.requests(), sends), (vec!["update a 602".to_owned()], 1));
+
+        // In order, as a session's are: the request after the one in flight never starts.
+        let backend = Arc::new(Scripted::default());
+        let writes = vec![insert("a", 600), insert("a", 601), update("a", 2), insert("a", 3)];
+        let (output, sends) = stopped_after_a_second(&backend, writes, true, None).await;
+        assert_eq!(kinds(&output), ["inserted", "inserted", "not sent", "not sent"]);
+        assert_eq!((backend.requests(), sends), (vec!["insert_many a [600, 601]".to_owned()], 1));
+
+        // The commands of a native bulk write too.
+        let backend = Arc::new(Scripted::default());
+        let writes = vec![update("a", 602), update("a", 2)];
+        let (output, sends) = stopped_after_a_second(&backend, writes, false, Some(vec![0..1, 1..2])).await;
+        assert_eq!(kinds(&output), ["updated 1", "not sent"]);
+        assert_eq!((backend.requests(), sends), (vec!["update a 602".to_owned()], 1));
     }
 
     #[tokio::test]
@@ -636,7 +1047,7 @@ mod tests {
         let backend = Scripted::default();
         // Inserted documents were applied: they stay inserted, and the error is the output's.
         let writes = vec![insert("a", 1), insert("a", 401), update("a", 2)];
-        let output = write_each(&backend, writes, true, None).await.unwrap();
+        let output = write_each(&backend, writes, true, None, &Arc::default()).await.unwrap();
         assert_eq!(kinds(&output), ["inserted", "inserted", "updated 1"]);
         let concern = output.write_concern_error.as_ref().map(|error| &error.kind);
         assert_eq!(concern, Some(&ErrorKind::WriteConcern));
@@ -644,7 +1055,7 @@ mod tests {
         // The driver does not report what an update with a write concern error did: it fails with
         // the error, and an ordered bulk write goes on, as MongoDB does.
         let writes = vec![update("a", 402), delete("a", 1)];
-        let output = write_each(&backend, writes, true, None).await.unwrap();
+        let output = write_each(&backend, writes, true, None, &Arc::default()).await.unwrap();
         assert_eq!(kinds(&output), ["failed write_concern", "deleted 1"]);
         let concern = output.write_concern_error.as_ref().map(|error| &error.kind);
         assert_eq!(concern, Some(&ErrorKind::WriteConcern));

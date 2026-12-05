@@ -19,14 +19,20 @@ write's answer can also be lost after the server applied it.
 
 * **One outcome per write, on every version.** The core's `bulk_write` returns an outcome for
   each write: applied (with its counts), refused (with its error), not sent, or unknown. On 8.0 and
-  later it is one `bulkWrite` command with verbose results, which the driver splits at the
-  server's limits. Before 8.0, the inserts into each collection go as one `insert_many` (which
-  reports each refused document), and every other write as a request of its own, sent concurrently
+  later it is a `bulkWrite` command with verbose results. Before 8.0, the inserts into each
+  collection go as an `insert_many` (which reports each refused document), and every other write
+  as a request of its own, sent concurrently
   (16 at a time; one after another in order or in a session). That costs a round trip per update
   or delete, until 7.0 is dropped. Inserts alone go as one `insert_many` per collection on every
   version: on 9.0, the driver spent 5.3 ms of the client's CPU on a `bulkWrite` command of 1,000
   inserts and its verbose results, and 1.1 ms on an `insert_many` of them, which answers each
   document too.
+* **bsonic splits the commands.** The core splits a batch into the commands it sends, at or under
+  the server's limits, where the driver would split them (100,000 writes; 48 MB, less room for the
+  command): a `bulkWrite` command for each such part, one after another, and an `insert_many` for
+  each part of the inserts into a collection. So each request is one command, and a cancelled batch
+  finishes the commands it sent and never sends the others
+  ([ADR 0021](0021-unknown-write-outcomes.md)).
 * **A write is the write of one document.** Each write of a batch is prepared by the repository's
   method of the same name (hooks before the write, model validators, automatic fields, the filter
   with the id, the shard key, the version read, conditions and guards), and its outcome is

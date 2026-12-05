@@ -749,7 +749,7 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
     /// (stopping at the first that fails). Only failures that leave writes without an answer
     /// (the connection, a time limit) are an `Err`, and only when no write has an outcome yet;
     /// later ones are [`BulkWriteOutput::error`]. The default sends the inserts into each
-    /// collection as one `insert_many` and every other write as a request of its own
+    /// collection as `insert_many`s and every other write as a request of its own
     /// ([`bulk::write_each`]), as for servers before MongoDB 8.0, which have no `bulkWrite`
     /// command.
     async fn bulk_write(
@@ -758,7 +758,7 @@ pub trait Backend: Send + Sync + fmt::Debug + 'static {
         ordered: bool,
         session: Option<&mut dyn SessionPort>,
     ) -> Result<BulkWriteOutput> {
-        bulk::write_each(self, writes, ordered, session).await
+        bulk::write_each(self, writes, ordered, session, &Arc::default()).await
     }
 
     /// Changes one document atomically and returns it (before or after the change, as the

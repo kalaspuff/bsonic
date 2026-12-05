@@ -244,6 +244,16 @@ struct Expected {
     timed_inside: bool,
 }
 
+/// A write as [`Client::write`] runs it.
+struct Writing<T> {
+    /// What its events name, the commands it sends without a retry, and the writes it counts.
+    report: Cancelled,
+    /// The commands of a write that sends several ([`bulk::Commands`]).
+    commands: Option<Arc<bulk::Commands>>,
+    /// What it did, once it ended.
+    outcome: OutcomeOf<T>,
+}
+
 impl Default for Expected {
     fn default() -> Self {
         Self { wait: Duration::ZERO, commands: 1, timed_inside: false }
@@ -327,12 +337,55 @@ fn outcome_unknown(error: &Error, sends: u32, commands: u32, in_transaction: boo
 /// The request of a write that finishes on a task of its own when its caller stops waiting for
 /// it (the call is cancelled) after it may have been sent ([`metrics::sending`]): a write is not
 /// cut off half way, and its outcome is reported as an [`EventKind::OperationCancelled`] event.
-/// One that was not sent yet is dropped, and never sent. Once it ends, it gives its report back
-/// for [`Undelivered`].
+/// One that was not sent yet is dropped, and never sent; so are the commands not sent yet of a
+/// write that sends several ([`bulk::Commands`]). Once it ends, it gives its report back for
+/// [`Undelivered`].
 struct Detachable<T: Send + 'static> {
     request: Option<BoxFuture<'static, Result<T>>>,
     sends: Arc<AtomicU32>,
+    /// The commands of a write that sends several: stopped as the write is dropped.
+    commands: Option<Arc<bulk::Commands>>,
     report: Option<Cancelled>,
+    /// What the write did, once it ended.
+    outcome: OutcomeOf<T>,
+}
+
+/// What a write did ([`Outcome`]), which ended with a result (the backend's, before the error of
+/// an unknown outcome is made) after checking out connections.
+type OutcomeOf<T> = fn(&Cancelled, &Result<T>, u32) -> Outcome;
+
+/// What a write acts on, as its events name it.
+#[derive(Clone, Debug)]
+enum Target {
+    /// One collection.
+    Collection(Namespace),
+    /// Collections of one database.
+    Database(String),
+    /// Collections of several databases.
+    Deployment,
+}
+
+impl Target {
+    /// What `writes` act on: their collection, the database of their collections, or neither.
+    fn of(writes: &[Write]) -> Self {
+        let Some(first) = writes.first().map(|write| &write.namespace) else { return Self::Deployment };
+        if writes.iter().all(|write| write.namespace == *first) {
+            Self::Collection(first.clone())
+        } else if writes.iter().all(|write| write.namespace.database == first.database) {
+            Self::Database(first.database.clone())
+        } else {
+            Self::Deployment
+        }
+    }
+
+    /// `event` with the database and the collection of the target, where it has them.
+    fn named(&self, event: Event) -> Event {
+        match self {
+            Self::Collection(namespace) => with_namespace(event, Some(namespace)),
+            Self::Database(database) => event.field("database", database),
+            Self::Deployment => event,
+        }
+    }
 }
 
 /// What the [`EventKind::OperationCancelled`] event of a detached write names.
@@ -340,17 +393,32 @@ struct Cancelled {
     events: Arc<EventBus>,
     backend: Arc<dyn Backend>,
     operation: Operation,
-    namespace: Namespace,
+    target: Target,
     /// The commands the write sends without a retry.
     commands: u32,
+    /// The writes of the call (the documents of an `insert_many`, the writes of a bulk write), and
+    /// whether they go in order: the event counts their outcomes.
+    writes: usize,
+    ordered: bool,
 }
 
 /// What a write that ended did, as an [`EventKind::OperationCancelled`] event says it: applied,
-/// refused or unknown, and the error that ended it (its kind's name, and its code).
+/// refused or unknown, the error that ended it (its kind's name, and its code), and for a call of
+/// several writes, what each did.
 #[derive(Clone, Copy, Debug)]
 struct Outcome {
     outcome: &'static str,
     error: Option<(&'static str, Option<i32>)>,
+    counts: Option<Counts>,
+}
+
+/// How many writes of a call were applied, refused, left without an answer and not sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Counts {
+    applied: usize,
+    refused: usize,
+    unknown: usize,
+    unsent: usize,
 }
 
 impl Cancelled {
@@ -367,18 +435,73 @@ impl Cancelled {
             }
             Err(error) => ("refused", Some(error)),
         };
-        Outcome { outcome, error: error.map(|error| (error.kind.name(), error.code)) }
+        Outcome { outcome, error: error.map(|error| (error.kind.name(), error.code)), counts: None }
     }
 
-    /// Reports the outcome of the detached write, which ended with `result` after checking out
-    /// `sends` connections.
-    fn report<T>(self, result: &Result<T>, sends: u32) {
-        let outcome = self.outcome(result, sends);
-        self.emit(outcome);
+    /// What an `insert_many` of one command did, with what each document did: an
+    /// [`ErrorKind::BulkWrite`] names the refused ones, and the others were inserted (or, in
+    /// order, not sent after the first refused one).
+    fn inserted(&self, result: &Result<()>, sends: u32) -> Outcome {
+        let mut outcome = self.outcome(result, sends);
+        let count = self.writes;
+        let mut counts = Counts::default();
+        match result.as_ref().map_err(|error| &error.kind) {
+            _ if outcome.outcome == "unknown" => counts.unknown = count,
+            Err(ErrorKind::BulkWrite { write_errors, .. }) => {
+                counts.applied = inserted_positions(count, self.ordered, write_errors).len();
+                counts.refused = write_errors.len().min(count - counts.applied);
+                counts.unsent = count - counts.applied - counts.refused;
+                if write_errors.is_empty() {
+                    outcome.outcome = "applied"; // only a write concern error
+                }
+            }
+            Ok(()) | Err(ErrorKind::WriteConcern) => counts.applied = count,
+            Err(_) => counts.refused = count,
+        }
+        outcome.counts = Some(counts);
+        outcome
+    }
+
+    /// What a bulk write (or an `insert_many` of several commands) did, with what each write did:
+    /// unknown when a failure left writes without an answer, refused when the server refused
+    /// some, and applied otherwise.
+    fn bulk(&self, result: &Result<BulkWriteOutput>, sends: u32) -> Outcome {
+        let output = match result {
+            Ok(output) => output,
+            Err(_) => {
+                let mut outcome = self.outcome(result, sends);
+                let mut counts = Counts::default();
+                *(if outcome.outcome == "unknown" { &mut counts.unknown } else { &mut counts.refused }) = self.writes;
+                outcome.counts = Some(counts);
+                return outcome;
+            }
+        };
+        let mut counts = Counts::default();
+        let mut refusal = None;
+        for outcome in &output.outcomes {
+            match outcome {
+                WriteOutcome::Inserted | WriteOutcome::Updated(_) | WriteOutcome::Deleted(_) => counts.applied += 1,
+                WriteOutcome::Failed(error) if error.kind == ErrorKind::WriteConcern => counts.applied += 1,
+                WriteOutcome::Failed(error) => {
+                    counts.refused += 1;
+                    refusal.get_or_insert(error);
+                }
+                WriteOutcome::Unknown => counts.unknown += 1,
+                WriteOutcome::NotSent => counts.unsent += 1,
+            }
+        }
+        let (outcome, error) = if counts.unknown > 0 {
+            ("unknown", output.error.as_ref())
+        } else if let Some(refusal) = refusal {
+            ("refused", Some(refusal))
+        } else {
+            ("applied", output.write_concern_error.as_ref())
+        };
+        Outcome { outcome, error: error.map(|error| (error.kind.name(), error.code)), counts: Some(counts) }
     }
 
     /// Emits the event of a write that its caller stopped waiting for, which did `outcome`.
-    fn emit(self, Outcome { outcome, error }: Outcome) {
+    fn emit(self, Outcome { outcome, error, counts }: Outcome) {
         let operation = self.operation.as_str();
         self.events.emit(EventKind::OperationCancelled, || {
             let event = Event::new(
@@ -387,12 +510,19 @@ impl Cancelled {
             )
             .field("operation", operation)
             .field("outcome", outcome);
-            let mut event = with_namespace(event, Some(&self.namespace));
+            let mut event = self.target.named(event);
             if let Some((name, code)) = error {
                 event = event.field("error", name);
                 if let Some(code) = code {
                     event = event.field("code", code);
                 }
+            }
+            if let Some(Counts { applied, refused, unknown, unsent }) = counts {
+                event = event
+                    .field("applied", applied)
+                    .field("refused", refused)
+                    .field("unknown", unknown)
+                    .field("unsent", unsent);
             }
             event
         });
@@ -416,6 +546,10 @@ impl<T: Send + 'static> Future for Detachable<T> {
 impl<T: Send + 'static> Drop for Detachable<T> {
     fn drop(&mut self) {
         let Some(request) = self.request.take() else { return };
+        // Before the count is read: a command that has not checked out a connection yet never does.
+        if let Some(commands) = &self.commands {
+            commands.stop();
+        }
         // Counted in the polls of `request`, which happen before this drop.
         if self.sends.load(Ordering::Relaxed) == 0 {
             return;
@@ -423,10 +557,11 @@ impl<T: Send + 'static> Drop for Detachable<T> {
         let (Some(report), Ok(runtime)) = (self.report.take(), tokio::runtime::Handle::try_current()) else {
             return;
         };
-        let sends = Arc::clone(&self.sends);
+        let (sends, outcome) = (Arc::clone(&self.sends), self.outcome);
         runtime.spawn(async move {
             let result = request.await;
-            report.report(&result, sends.load(Ordering::Relaxed));
+            let outcome = outcome(&report, &result, sends.load(Ordering::Relaxed));
+            report.emit(outcome);
         });
     }
 }
@@ -482,32 +617,24 @@ pub async fn delivering<F: Future>(future: F) -> (F::Output, Option<Undelivered>
 
 /// Leaves the [`Undelivered`] outcome of a write that ended with `result` after checking out
 /// `sends` connections for [`delivering`], when it may have been sent and an event would say so.
-fn undelivered<T>(report: Cancelled, result: &Result<T>, sends: u32) {
+fn undelivered<T>(report: Cancelled, outcome: OutcomeOf<T>, result: &Result<T>, sends: u32) {
     if sends == 0 || !report.events.is_enabled(EventKind::OperationCancelled) {
         return;
     }
-    let outcome = report.outcome(result, sends);
+    let outcome = outcome(&report, result, sends);
     let _ = UNDELIVERED.try_with(|slot| slot.set(Some(Undelivered(Some((report, outcome))))));
 }
 
-/// The most documents the driver sends in one `insert` command: the servers'
-/// `maxWriteBatchSize` (100,000 on every supported version).
-const MAX_INSERT_DOCUMENTS: usize = 100_000;
-
-/// The most bytes of documents the driver sends in one `insert` command, or fewer: the servers'
-/// `maxMessageSizeBytes` (48,000,000), less the driver's allowance for the message (1,000) and
-/// more than the command's own fields take (the collection's name, `ordered`, a write concern).
-const MAX_INSERT_BYTES: usize = 48_000_000 - 1_000 - 2_048;
-
-/// The `insert` commands the driver splits an insert of documents of these sizes into, or more
-/// (never fewer): it fills each command in order up to [`MAX_INSERT_DOCUMENTS`] and its size
-/// limit, and each command is an operation of its own that checks out a connection, as a retry
-/// does. The byte limit errs low, so a retry of an insert at the edge of a split may go uncounted,
-/// but a split is never counted as a retry.
+/// The `insert` commands an insert of documents of these sizes goes in: bsonic fills each in
+/// order up to [`bulk::MAX_COMMAND_WRITES`] documents and [`bulk::MAX_INSERT_BYTES`], at or under
+/// what the driver puts in one, and each command is an operation of its own that checks out a
+/// connection, as a retry does. The byte limit errs low, so a split is never counted as a retry.
 fn insert_commands(sizes: impl IntoIterator<Item = usize>) -> u32 {
     let (mut commands, mut documents, mut bytes) = (1_u32, 0_usize, 0_usize);
     for size in sizes {
-        if documents == MAX_INSERT_DOCUMENTS || (documents > 0 && bytes.saturating_add(size) > MAX_INSERT_BYTES) {
+        if documents == bulk::MAX_COMMAND_WRITES
+            || (documents > 0 && bytes.saturating_add(size) > bulk::MAX_INSERT_BYTES)
+        {
             commands = commands.saturating_add(1);
             (documents, bytes) = (0, 0);
         }
@@ -883,20 +1010,17 @@ impl Client {
     ///   the connection failed, the client's timeout expired, or a retry failed after the attempt
     ///   before it was sent. In a transaction, which applies its writes with its commit, the
     ///   failure is left as it is.
-    /// - A `detachable` write (one command) whose caller stops waiting for it after it may have
-    ///   been sent finishes on a task of its own, within the client's timeout, and reports its
-    ///   outcome ([`Detachable`]); one not sent yet is never sent. A write that sends several
-    ///   commands is dropped where it is.
+    /// - A write whose caller stops waiting for it after it may have been sent finishes on a task
+    ///   of its own, within the client's timeout, and reports its outcome ([`Detachable`]); one
+    ///   not sent yet is never sent.
     /// - A write that ended after it may have been sent leaves its outcome for [`delivering`]
     ///   ([`Undelivered`]): a caller that stops waiting once it ended, before it took the outcome,
     ///   reports it as a cancelled write does.
     async fn write<T, W>(
         &self,
-        operation: Operation,
+        writing: Writing<T>,
         namespace: &Namespace,
         session: Option<&Session>,
-        expected: Expected,
-        detachable: bool,
         request: W,
     ) -> Result<T>
     where
@@ -904,6 +1028,47 @@ impl Client {
         W: for<'p> FnOnce(Option<&'p mut dyn SessionPort>) -> BoxFuture<'p, Result<T>> + Send + 'static,
     {
         let in_transaction = session.is_some_and(Session::in_transaction);
+        let commands = writing.report.commands;
+        let (result, sends) = self.run_write(writing, Some(namespace), session, request).await;
+        result.map_err(|error| {
+            if outcome_unknown(&error, sends, commands, in_transaction) { Error::outcome_unknown(error) } else { error }
+        })
+    }
+
+    /// What [`Client::write`] needs to know of a write of one document to `namespace`.
+    fn single<T>(&self, operation: Operation, namespace: &Namespace) -> Writing<T> {
+        let report = self.report(operation, Target::Collection(namespace.clone()), 1, 1, true);
+        Writing { report, commands: None, outcome: Cancelled::outcome::<T> }
+    }
+
+    /// The report of a write's [`EventKind::OperationCancelled`] event ([`Cancelled`]).
+    fn report(&self, operation: Operation, target: Target, commands: u32, writes: usize, ordered: bool) -> Cancelled {
+        Cancelled {
+            events: Arc::clone(&self.inner.events),
+            backend: Arc::clone(&self.inner.backend),
+            operation,
+            target,
+            commands,
+            writes,
+            ordered,
+        }
+    }
+
+    /// Runs the write `request` ([`Client::write`]) and returns its result, before the error of an
+    /// unknown outcome is made, with the connections it checked out ([`attempts`]).
+    async fn run_write<T, W>(
+        &self,
+        writing: Writing<T>,
+        namespace: Option<&Namespace>,
+        session: Option<&Session>,
+        request: W,
+    ) -> (Result<T>, u32)
+    where
+        T: Send + 'static,
+        W: for<'p> FnOnce(Option<&'p mut dyn SessionPort>) -> BoxFuture<'p, Result<T>> + Send + 'static,
+    {
+        let Writing { report, commands, outcome } = writing;
+        let (operation, expected) = (report.operation, Expected { commands: report.commands, ..Expected::default() });
         let sends = Arc::new(AtomicU32::new(0));
         let deadline: Deadline = self.inner.timeout.map(|limit| (tokio::time::Instant::now() + limit, limit));
         let writing = async {
@@ -920,35 +1085,24 @@ impl Client {
                     port.as_mut().and_then(|port| port.as_mut()).map(|port| port.as_mut() as &mut dyn SessionPort);
                 request(session).await
             });
-            let report = Cancelled {
-                events: Arc::clone(&self.inner.events),
-                backend: Arc::clone(&self.inner.backend),
-                operation,
-                namespace: namespace.clone(),
-                commands: expected.commands,
+            let request: BoxFuture<'static, Result<T>> = Box::pin(within(deadline, sending));
+            let detachable = Detachable {
+                request: Some(request),
+                sends: Arc::clone(&sends),
+                commands,
+                report: Some(report),
+                outcome,
             };
-            let (result, report) = if detachable {
-                let request: BoxFuture<'static, Result<T>> = Box::pin(within(deadline, sending));
-                Detachable { request: Some(request), sends: Arc::clone(&sends), report: Some(report) }.await
-            } else {
-                (within(deadline, sending).await, Some(report))
-            };
+            let (result, report) = detachable.await;
             drop(busy);
             // Nothing awaits after this: a caller that stops waiting now finds the write finished.
             if let Some(report) = report {
-                undelivered(report, &result, sends.load(Ordering::Relaxed));
+                undelivered(report, outcome, &result, sends.load(Ordering::Relaxed));
             }
             result
         };
-        let expected = Expected { timed_inside: true, ..expected };
-        self.call_as(operation, Some(namespace), expected, writing).await.map_err(|error| {
-            let sends = attempts(&*self.inner.backend, sends.load(Ordering::Relaxed), expected.commands);
-            if outcome_unknown(&error, sends, expected.commands, in_transaction) {
-                Error::outcome_unknown(error)
-            } else {
-                error
-            }
-        })
+        let result = self.call_as(operation, namespace, Expected { timed_inside: true, ..expected }, writing).await;
+        (result, attempts(&*self.inner.backend, sends.load(Ordering::Relaxed), expected.commands))
     }
 
     /// Checks that the server answers (`{"ping": 1}` on `admin`).
@@ -1019,7 +1173,7 @@ impl Client {
         let (document, id) = with_id(document).map_err(|error| error.with_operation("insert_one"))?;
         metrics::sent(document.as_bytes().len());
         let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
-        self.write(Operation::InsertOne, namespace, session, Expected::default(), true, move |session| {
+        self.write(self.single(Operation::InsertOne, namespace), namespace, session, move |session| {
             Box::pin(async move { backend.insert_one(&target, document, session).await })
         })
         .await?;
@@ -1050,16 +1204,23 @@ impl Client {
             .into_iter()
             .unzip();
         metrics::sent(documents.iter().map(|document| document.as_bytes().len()).sum());
-        // The driver sends large inserts in several commands: they are not retries. Those are
-        // not finished detached, which would send the commands that were not sent yet.
+        // Large inserts go in several commands ([`bulk::grouped`]), which are not retries: bsonic
+        // sends them itself, so that a caller that stops waiting stops those not sent yet.
         let commands = insert_commands(documents.iter().map(|document| document.as_bytes().len()));
-        let expected = Expected { commands, ..Expected::default() };
-        let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
-        let inserting =
-            self.write(Operation::InsertMany, namespace, session, expected, commands == 1, move |session| {
+        let report =
+            self.report(Operation::InsertMany, Target::Collection(namespace.clone()), commands, count, ordered);
+        let backend = Arc::clone(&self.backend);
+        let inserting = if commands == 1 {
+            let writing = Writing { report, commands: None, outcome: Cancelled::inserted };
+            let target = namespace.clone();
+            self.write(writing, namespace, session, move |session| {
                 Box::pin(async move { backend.insert_many(&target, documents, ordered, session).await })
-            });
-        match inserting.await {
+            })
+            .await
+        } else {
+            self.insert_in_commands(report, namespace, documents, session).await
+        };
+        match inserting {
             Ok(()) => {
                 metrics::written(count as u64);
                 Ok(ids)
@@ -1072,6 +1233,50 @@ impl Client {
                 Err(error)
             }
         }
+    }
+
+    /// [`Client::insert_many`] of documents that go in several commands, sent as the requests
+    /// of a bulk write ([`bulk::write_each`]) whose commands bsonic tracks: the outcome of one
+    /// `insert_many` command, with the refused documents of every command.
+    async fn insert_in_commands(
+        &self,
+        report: Cancelled,
+        namespace: &Namespace,
+        documents: Vec<RawDocumentBuf>,
+        session: Option<&Session>,
+    ) -> Result<()> {
+        let in_transaction = session.is_some_and(Session::in_transaction);
+        let (expected, ordered) = (report.commands, report.ordered);
+        let commands = Arc::new(bulk::Commands::default());
+        let writing = Writing { report, commands: Some(Arc::clone(&commands)), outcome: Cancelled::bulk };
+        let writes: Vec<Write> =
+            documents.into_iter().map(|document| Write::new(namespace.clone(), WriteModel::Insert(document))).collect();
+        let backend = Arc::clone(&self.backend);
+        let (result, sends) = self
+            .run_write(writing, Some(namespace), session, move |session| {
+                Box::pin(async move { bulk::write_each(&*backend, writes, ordered, session, &commands).await })
+            })
+            .await;
+        let unknown = |error: Error| {
+            if outcome_unknown(&error, sends, expected, in_transaction) { Error::outcome_unknown(error) } else { error }
+        };
+        let output = result.map_err(unknown)?;
+        if let Some(error) = output.error {
+            // A command without an answer: whether its documents were inserted is unknown.
+            return Err(unknown(error));
+        }
+        let mut write_errors = Vec::new();
+        for outcome in output.outcomes {
+            if let WriteOutcome::Failed(error) = outcome
+                && error.kind != ErrorKind::WriteConcern
+            {
+                write_errors.push(error);
+            }
+        }
+        if write_errors.is_empty() && output.write_concern_error.is_none() {
+            return Ok(());
+        }
+        Err(Error::inserts_refused(write_errors, output.write_concern_error))
     }
 
     /// Runs writes on any collections, each with an outcome of its own, in order when `ordered`
@@ -1128,22 +1333,32 @@ impl Client {
         let only_inserts = writes.iter().all(|write| matches!(write.model, WriteModel::Insert(_)));
         let native = !only_inserts && self.server_version().await? >= ServerVersion::new(8, 0, 0);
         metrics::sent(writes.iter().map(|write| write_size(&write.model)).sum());
-        let expected = Expected { commands: bulk_commands(&writes, native, ordered), ..Expected::default() };
-        let answered = self
-            .call_as(Operation::BulkWrite, None, expected, async {
-                let mut turn = self.lock_for_write(session).await?;
-                if native {
-                    self.backend.bulk_write(writes, ordered, port(&mut turn)).await
-                } else {
-                    bulk::write_each(&*self.backend, writes, ordered, port(&mut turn)).await
-                }
+        let report = self.report(
+            Operation::BulkWrite,
+            Target::of(&writes),
+            bulk_commands(&writes, native, ordered),
+            count,
+            ordered,
+        );
+        let commands = Arc::new(bulk::Commands::default());
+        let writing = Writing { report, commands: Some(Arc::clone(&commands)), outcome: Cancelled::bulk };
+        let backend = Arc::clone(&self.backend);
+        let (answered, sends) = self
+            .run_write(writing, None, session, move |session| {
+                Box::pin(async move {
+                    if native {
+                        bulk::write_native(&*backend, writes, ordered, session, &commands).await
+                    } else {
+                        bulk::write_each(&*backend, writes, ordered, session, &commands).await
+                    }
+                })
             })
             .await;
         // The backends fail only when no write was sent. The client's timeout may cut the call
         // short after its requests were sent: whether those writes were applied is unknown.
         let mut output = match answered {
             Ok(output) => output,
-            Err(error) if error.kind == ErrorKind::Timeout => BulkWriteOutput {
+            Err(error) if error.kind == ErrorKind::Timeout && sends > 0 => BulkWriteOutput {
                 outcomes: vec![WriteOutcome::Unknown; count],
                 write_concern_error: None,
                 error: Some(error),
@@ -1228,7 +1443,7 @@ impl Client {
         .map_err(|error| error.with_operation(operation.as_str()))?;
         metrics::sent(update_size(&request.update));
         let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
-        self.write(operation, namespace, session, Expected::default(), true, move |session| {
+        self.write(self.single(operation, namespace), namespace, session, move |session| {
             Box::pin(async move { backend.update(&target, request, session).await })
         })
         .await
@@ -1245,7 +1460,7 @@ impl Client {
         validate::replacement(&request.replacement).map_err(|error| error.with_operation("replace_one"))?;
         metrics::sent(request.replacement.as_bytes().len());
         let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
-        self.write(Operation::ReplaceOne, namespace, session, Expected::default(), true, move |session| {
+        self.write(self.single(Operation::ReplaceOne, namespace), namespace, session, move |session| {
             Box::pin(async move { backend.replace_one(&target, request, session).await })
         })
         .await
@@ -1280,7 +1495,7 @@ impl Client {
             Modification::Delete => 0,
         });
         let (backend, target) = (Arc::clone(&self.inner.backend), namespace.clone());
-        self.write(operation, namespace, session, Expected::default(), true, move |session| {
+        self.write(self.single(operation, namespace), namespace, session, move |session| {
             Box::pin(async move { backend.find_and_modify(&target, request, session).await })
         })
         .await
@@ -1304,7 +1519,7 @@ impl Client {
     ) -> Result<u64> {
         let operation = if request.many { Operation::DeleteMany } else { Operation::DeleteOne };
         let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
-        self.write(operation, namespace, session, Expected::default(), true, move |session| {
+        self.write(self.single(operation, namespace), namespace, session, move |session| {
             Box::pin(async move { backend.delete(&target, request, session).await })
         })
         .await
@@ -1479,23 +1694,14 @@ fn write_size(model: &WriteModel) -> usize {
     }
 }
 
-/// The commands a bulk write sends without a retry: the `bulkWrite` commands the driver splits
-/// it into (`native`), or the requests of [`bulk::write_each`] ([`bulk::grouped`]): the
-/// `insert` commands of each `insert_many`, split as the driver splits it, and a command for
-/// each other write. An ordered bulk write that stops early sends fewer.
+/// The commands a bulk write sends without a retry: the `bulkWrite` commands bsonic splits it
+/// into (`native`, [`bulk::native_chunks`]), or the requests of [`bulk::write_each`]
+/// ([`bulk::grouped`]): an `insert` command for the inserts into each collection, as many as their
+/// number and size take, and a command for each other write. An ordered bulk write that stops
+/// early sends fewer.
 fn bulk_commands(writes: &[Write], native: bool, ordered: bool) -> u32 {
-    if native {
-        return insert_commands(writes.iter().map(|write| write_size(&write.model)));
-    }
-    bulk::grouped(writes, ordered).into_iter().fold(0_u32, |commands, positions| {
-        let request = match &writes[positions[0]].model {
-            WriteModel::Insert(_) => {
-                insert_commands(positions.iter().map(|&position| write_size(&writes[position].model)))
-            }
-            _ => 1,
-        };
-        commands.saturating_add(request)
-    })
+    let commands = if native { bulk::native_chunks(writes).len() } else { bulk::grouped(writes, ordered).len() };
+    u32::try_from(commands).unwrap_or(u32::MAX)
 }
 
 /// The size of an update (a document of operators, or a pipeline), for an observed call.
@@ -1584,17 +1790,17 @@ mod tests {
         assert_eq!(insert_commands([]), 1);
         assert_eq!(insert_commands([40; 3]), 1);
         // At most 100,000 documents a command.
-        assert_eq!(insert_commands(std::iter::repeat_n(40, MAX_INSERT_DOCUMENTS)), 1);
-        assert_eq!(insert_commands(std::iter::repeat_n(40, MAX_INSERT_DOCUMENTS + 1)), 2);
-        assert_eq!(insert_commands(std::iter::repeat_n(40, 2 * MAX_INSERT_DOCUMENTS + 1)), 3);
+        assert_eq!(insert_commands(std::iter::repeat_n(40, bulk::MAX_COMMAND_WRITES)), 1);
+        assert_eq!(insert_commands(std::iter::repeat_n(40, bulk::MAX_COMMAND_WRITES + 1)), 2);
+        assert_eq!(insert_commands(std::iter::repeat_n(40, 2 * bulk::MAX_COMMAND_WRITES + 1)), 3);
         // At most about 48 MB of documents a command, filled in order.
         let large = 16 * 1024 * 1024 - 100;
         assert_eq!(insert_commands([large; 2]), 1);
         assert_eq!(insert_commands([large; 3]), 2);
         assert_eq!(insert_commands([large, large, 40, large]), 2);
         assert_eq!(insert_commands([large, large, large, 40, large]), 2);
-        assert_eq!(insert_commands([MAX_INSERT_BYTES, 1, MAX_INSERT_BYTES - 1]), 2);
-        assert_eq!(insert_commands([MAX_INSERT_BYTES, 1, MAX_INSERT_BYTES]), 3);
+        assert_eq!(insert_commands([bulk::MAX_INSERT_BYTES, 1, bulk::MAX_INSERT_BYTES - 1]), 2);
+        assert_eq!(insert_commands([bulk::MAX_INSERT_BYTES, 1, bulk::MAX_INSERT_BYTES]), 3);
     }
 
     #[test]
@@ -1615,7 +1821,7 @@ mod tests {
         assert_eq!(bulk_commands(&writes, false, true), 5);
 
         // Commands are split as the driver splits them.
-        let mut many = vec![insert("a"); MAX_INSERT_DOCUMENTS + 1];
+        let mut many = vec![insert("a"); bulk::MAX_COMMAND_WRITES + 1];
         assert_eq!(bulk_commands(&many, true, false), 2);
         assert_eq!(bulk_commands(&many, false, true), 2);
         many.push(delete("a"));
@@ -1726,6 +1932,7 @@ mod tests {
             _: UpdateRequest,
             _: Option<&mut dyn SessionPort>,
         ) -> Result<UpdateOutput> {
+            metrics::sending();
             std::future::pending().await
         }
 
@@ -1962,12 +2169,13 @@ mod tests {
 
         async fn insert_many(
             &self,
-            _: &Namespace,
-            _: Vec<RawDocumentBuf>,
+            namespace: &Namespace,
+            documents: Vec<RawDocumentBuf>,
             _: bool,
-            _: Option<&mut dyn SessionPort>,
+            session: Option<&mut dyn SessionPort>,
         ) -> Result<()> {
-            unreachable!()
+            // Each command as an insert of its first document.
+            self.insert_one(namespace, documents.into_iter().next().unwrap(), session).await
         }
 
         async fn find(&self, _: &Namespace, _: FindRequest, _: Option<&mut dyn SessionPort>) -> Result<CursorPage> {
@@ -2250,6 +2458,72 @@ mod tests {
             assert_eq!(fields.get("code").map(String::as_str), (outcome == "refused").then_some("11000"));
             assert_eq!((fields["operation"].as_str(), fields["collection"].as_str()), ("insert_one", "items"));
         }
+    }
+
+    fn fields(event: &Event) -> std::collections::HashMap<&'static str, String> {
+        event.fields.iter().cloned().collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_insert_many_of_several_commands_finishes_the_one_it_sent() {
+        let takes = Duration::from_secs(5);
+        // The first command is sent; the second still waits for a connection when the caller
+        // stops waiting.
+        let backend =
+            Scripted::with([Step { sends: 1, takes, answer: Ok(()) }, Step { sends: 0, takes, answer: Ok(()) }]);
+        let client = scripted(&backend, None);
+        let documents: Vec<RawDocumentBuf> =
+            (0..=bulk::MAX_COMMAND_WRITES).map(|id| rawdoc! { "_id": id as i64 }).collect();
+        let caller = client.clone();
+        let task =
+            tokio::spawn(
+                async move { caller.insert_many(&Namespace::new("db", "items"), documents, false, None).await },
+            );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(backend.ended(), 1, "the command not sent yet is never sent");
+        let events = cancelled(&client);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let fields = fields(&events[0]);
+        assert_eq!((fields["operation"].as_str(), fields["outcome"].as_str()), ("insert_many", "applied"));
+        assert_eq!((fields["database"].as_str(), fields["collection"].as_str()), ("db", "items"));
+        let counts = ["applied", "refused", "unknown", "unsent"].map(|name| fields[name].clone());
+        assert_eq!(counts, ["100000", "0", "0", "1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bulk_write_whose_outcome_is_not_taken_reports_what_each_write_did() {
+        let takes = Duration::from_millis(10);
+        let backend = Scripted::with([
+            Step { sends: 1, takes, answer: Ok(()) },
+            Step { sends: 1, takes, answer: Err(network()) },
+        ]);
+        let client = scripted(&backend, None);
+        let insert =
+            |collection| Write::new(Namespace::new("db", collection), WriteModel::Insert(rawdoc! { "_id": 1 }));
+        // In order: the inserts into each collection one after another.
+        let (result, undelivered) = delivering(client.bulk_write(vec![insert("a"), insert("b")], true, None)).await;
+        assert_eq!(result.unwrap().outcomes, [WriteOutcome::Inserted, WriteOutcome::Unknown]);
+        drop(undelivered.expect("the writes were sent"));
+        let events = cancelled(&client);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let fields = fields(&events[0]);
+        assert_eq!((fields["operation"].as_str(), fields["outcome"].as_str()), ("bulk_write", "unknown"));
+        assert_eq!((fields["database"].as_str(), fields.get("collection")), ("db", None));
+        assert_eq!(fields["error"], "network");
+        let counts = ["applied", "refused", "unknown", "unsent"].map(|name| fields[name].clone());
+        assert_eq!(counts, ["1", "0", "1", "0"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bulk_write_cut_short_before_it_sent_anything_fails() {
+        let backend = Scripted::with([Step { sends: 0, takes: Duration::from_secs(10), answer: Ok(()) }]);
+        let client = scripted(&backend, Some(1.0));
+        let insert = Write::new(Namespace::new("db", "a"), WriteModel::Insert(rawdoc! { "_id": 1 }));
+        let error = client.bulk_write(vec![insert], false, None).await.unwrap_err();
+        assert_eq!((&error.kind, error.operation), (&ErrorKind::Timeout, Some("bulk_write")));
     }
 
     #[tokio::test(start_paused = true)]

@@ -315,6 +315,20 @@ impl Error {
             .with_code(DUPLICATE_KEY_CODES[0], Some("DuplicateKey".to_owned()))
     }
 
+    /// The error of an `insert_many` whose documents were refused (`write_errors`, each with its
+    /// position), or whose inserted documents were not acknowledged as its write concern asks
+    /// ([`ErrorKind::BulkWrite`]).
+    pub fn inserts_refused(write_errors: Vec<Error>, write_concern_error: Option<Error>) -> Self {
+        let message = match (write_errors.len(), &write_concern_error) {
+            (0, Some(concern)) => concern.message.clone(),
+            (0, None) => "no document was refused".to_owned(),
+            (1, _) => format!("1 document was refused: {}", write_errors[0].message),
+            (count, _) => format!("{count} documents were refused; the first: {}", write_errors[0].message),
+        };
+        let write_concern_error = write_concern_error.map(Box::new);
+        Self::new(ErrorKind::BulkWrite { write_errors, write_concern_error, inserted: Vec::new() }, message)
+    }
+
     /// A write that failed with `cause` after its request was sent, without an answer that says
     /// what happened to it ([`ErrorKind::OutcomeUnknown`]): it keeps the operation and the
     /// server's code of `cause`, and is not retryable, since sending the write again might apply

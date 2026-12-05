@@ -374,8 +374,8 @@ wants (one atomic load for the others). The driver's connection pool and server 
 events become `pool.*`, `server.*` and `topology.changed` events, and per-server pool counters;
 command monitoring is never enabled, since commands carry documents. A connection checkout starts
 each attempt of an operation, in its task: the core counts them, and reports the attempts beyond
-the commands an operation sends without a retry (one, or each batch the driver splits a large
-`insert_many` into) as `operation.retried`. Python drains the buffer after every call and, inside `async with`,
+the commands an operation sends without a retry (one, or each command bsonic splits a large
+`insert_many` or bulk write into) as `operation.retried`. Python drains the buffer after every call and, inside `async with`,
 from a task woken by `wait_events`. Rust threads never call into Python.
 
 ## Invariants
@@ -448,7 +448,9 @@ These are relied upon across layers; tests cover each of them.
   2.3 times as long and decoding batches a quarter longer.
 * Cancelling an awaitable aborts its Tokio task, except a write that may have been sent: that one
   finishes on a task of its own, within the client's `timeout`, and reports its outcome as an
-  `operation.cancelled` event ([ADR 0021](adr/0021-unknown-write-outcomes.md)). A write that
+  `operation.cancelled` event ([ADR 0021](adr/0021-unknown-write-outcomes.md)); a write of several
+  commands (a bulk write, a large `insert_many`) finishes those it sent and drops the others
+  (`bulk::Commands`). A write that
   finished before its caller took the outcome reports it too: the core keeps its report with the
   outcome (`Undelivered`) until the event loop hands it over, and `Client._call` reports one that
   the loop handed over to a task cancelled before it resumed. A cursor read by

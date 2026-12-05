@@ -319,8 +319,8 @@ version (a model without one, or an instance that was not read): sent again, it 
 
 In 0.1.0 that has consequences ([issue #38](https://github.com/kalaspuff/bsonic/issues/38)). In a
 batch, a versioned write fails with `VersionConflictError`, and a repeated `create()` with
-`DocumentAlreadyExistsError`, even when the earlier write was the instance's own. A batch that is
-cancelled leaves no trace on its instances. So after `WriteOutcomeUnknownError` or a cancellation, `refresh()` the instance, or write it once
+`DocumentAlreadyExistsError`, even when the earlier write was the instance's own. So after
+`WriteOutcomeUnknownError` or a cancellation, `refresh()` the instance, or write it once
 on its own (which settles it, or raises `WriteOutcomeUnknownError` again until `refresh()`), before
 queueing it in a batch. `WriteOutcomeUnknownError` carries no `.document`: the id is the
 instance's, or the `target` of the batch's `FailedWrite`.
@@ -373,8 +373,8 @@ version read, `condition=`, the guards of the actions) and errors, and each inst
 bound. The batch goes to MongoDB in one call (a batch writer that writes to several databases
 makes one for each, so that [middleware](observability.md#middleware) sees the database of every
 write). On MongoDB 8.0 and later that is one `bulkWrite` command across collections, which reports
-each write's outcome, and which the driver splits at the server's limits (100,000 writes, 48 MB). Before 8.0, the inserts into each collection go as one
-`insert_many`, and every other write as a request of its own, up to 16 at a time: the `update` and
+each write's outcome, in a command for every 100,000 writes or 48 MB (the server's limits). Before 8.0, the inserts into each collection go as
+`insert_many` commands, and every other write as a request of its own, up to 16 at a time: the `update` and
 `delete` commands report totals for all their writes, which cannot say which conditional write
 matched nothing ([ADR 0017](../adr/0017-batch-writes.md)). A batch of inserts alone
 (`batch_create()`) goes as one `insert_many` per collection on every version, which reports each
@@ -402,10 +402,12 @@ refused document too, for a quarter of the client's CPU.
   after the driver's retry, or the client's `timeout`) fails with `WriteOutcomeUnknownError`: it
   may have been applied, and bsonic does not send it again. Its instance remembers it, and the
   instance's next write of its own settles it ([above](#unknown-outcomes-and-cancelled-writes)). A
-  batch that is cancelled while it is sent is dropped where it is: the requests not sent yet are
-  never sent, a batch writer does not queue its writes again, and their instances do not remember
-  them (read the documents to know what was written). A batch does not settle an instance's
-  earlier unknown write either: `refresh()` such an instance before queueing it
+  batch that is cancelled while it is sent finishes the requests it sent in the background, and
+  an `operation.cancelled` event counts what its writes did (`applied`, `refused`, `unknown`,
+  `unsent`); the requests not sent yet are never sent, a batch writer does not queue its writes
+  again, and their instances remember the writes that may have been sent, as after a cancelled
+  write of one document. A batch does not settle an instance's earlier unknown write: write such
+  an instance once on its own, or `refresh()` it, before queueing it
   ([above](#unknown-outcomes-and-cancelled-writes), issue #38).
 - **Answered is settled.** [Middleware](observability.md#middleware) that raises after the server
   answered does not make the writes look unsent: they are settled from the answer (bound, hooks
