@@ -10,6 +10,12 @@ bsonic guide            # or: python -m bsonic guide
 
 The full guides are in the repository's [docs](https://github.com/kalaspuff/bsonic/blob/main/docs/index.md).
 
+For real applications, read the [web applications](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md),
+[patterns](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/patterns.md),
+[constraints and concurrency](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/constraints-and-concurrency.md),
+[deployment](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/deployment.md) and
+[moving from another ODM](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/moving-from-another-odm.md) guides.
+
 Contents: rules of thumb · a complete program · modeling · queries and paths · reading · writing ·
 unique values and versions · batches · transactions and sessions · aggregations · change streams ·
 collections of dicts · read preference and concerns · configuration · errors · observability ·
