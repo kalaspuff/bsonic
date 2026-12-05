@@ -1,6 +1,7 @@
 # 0014: Repositories read and write models, with conditional writes of one document
 
-Status: Accepted
+Status: Accepted, amended by [0026](0026-a-default-client-for-model-calls.md) (the client of model
+calls is optional, and unbound instances use the current client)
 
 ## Context
 

@@ -115,3 +115,31 @@ async def models(client: bsonic.Client, user_id: Any) -> None:
     await user.increment(User.name)  # type: ignore[arg-type]
     await user.add(User.tags, 3)  # type: ignore[arg-type]
     await user.add(User.roles, 3)  # type: ignore[misc]
+
+
+async def models_without_client(client: bsonic.Client, session: bsonic.Session, user_id: Any) -> None:
+    # The client is optional (bsonic.use(), bsonic.set_default_client()): the same calls without
+    # it, with the same result types and refusals; a session still goes first where one is passed.
+    assert_type(await User.get(user_id), User | None)
+    assert_type(await User.get(session, user_id), User | None)
+    assert_type(User.find(), Query[User])
+    assert_type(User.find(User.age >= 18), Query[User])
+    assert_type(User.find(User.age >= 18, User.visits > 3), Query[User])
+    assert_type(User.find(session, User.age >= 18), Query[User])
+    assert_type(await User.find(User.age >= 18).sort(User.name).first(), User | None)
+    assert_type(await User.create(email="a@example.com", age=3), User)
+    assert_type(await User.create(session, email="a@example.com"), User)
+    assert_type(await User(email="a@example.com").create(), User)
+    assert_type(await User(email="a@example.com").create(session), User)
+    await User.create(email=3)  # type: ignore[call-overload]
+    await User.create(unknown=1)  # type: ignore[call-overload]
+    await User.create("a@example.com")  # type: ignore[call-overload]
+    await User.create(None, email="a@example.com")  # type: ignore[call-overload]
+    await User(email="a@example.com").create(None)  # type: ignore[call-overload]
+    await User(email="a@example.com").create("client")  # type: ignore[call-overload]
+    await User.get()  # type: ignore[call-overload]
+    await User.get("client", user_id)  # type: ignore[call-overload]
+    await User.get(client, user_id, user_id)  # type: ignore[call-overload]
+    User.find(None)  # type: ignore[call-overload]
+    User.find("age > 3")  # type: ignore[call-overload]
+    User.find(client, client)  # type: ignore[call-overload]

@@ -26,7 +26,8 @@ recorded in [docs/adr](adr/README.md).
 │  indexes.py    ShardKey, the indexes a model declares, ensure_indexes()      │
 │  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
 │  client.py     Client: settings, lazy connection, event pump, metrics; the   │
-│                path of every operation (_call): middleware, spans, records   │
+│                path of every operation (_call): middleware, spans, records;  │
+│                use(), set_default_client(): the default client of models     │
 │  database.py   Database: collections, commands                               │
 │  collection.py Collection: reads, writes, indexes; Index                     │
 │  cursor.py     Cursor, RawBatchCursor: batches read on demand                │
@@ -343,6 +344,15 @@ collection that runs every operation in the session, and binds what it reads and
 itself until the session ends; instances bound to it then write through its clone without the
 session (`_outside()`).
 
+`User.get(client, ...)`, `User.find(client, ...)`, `User.aggregate(client)` and
+`User.create(client, ...)` call `client.model(User)`. Called without a client, they take the
+innermost `bsonic.use(client)` scope (a `ContextVar` in `client.py`), else the process-wide
+`bsonic.set_default_client(client)` (one module-level reference, the only global mutable state
+bsonic keeps on purpose), and raise `TypeError` before any I/O without either
+([ADR 0026](adr/0026-a-default-client-for-model-calls.md)). The methods of unbound instances go
+through `client.model()` of that client, which binds them; a default never replaces the
+repository an instance is bound to.
+
 * **Reads** fetch raw BSON (`find_raw_batches()`, `find_one` of raw bytes) and decode it with the
   class's plan, which binds each instance to the repository and keeps the document's bytes in
   slots. A query (`query.py`) compiles its conditions into one filter when it is read; its cursor
@@ -440,7 +450,9 @@ These are relied upon across layers; tests cover each of them.
   ([ADR 0004](adr/0004-asyncio-bridge.md)), for about 5 ms at a time.
 * A client is used from any number of tasks and event loops (one per thread, say): asyncio
   primitives of the Python layer are per loop (`LoopLocal`), and what threads change together
-  (the native client, the event filter and routes) changes under a `threading.Lock`.
+  (the native client, the event filter and routes) changes under a `threading.Lock`. The
+  process-wide default client is one reference that an assignment replaces; `bsonic.use()`
+  scopes are per context, which threads see only when they start in a copy of it.
 * Free-threaded Python (3.14t, 3.15t) runs bsonic without the GIL
   ([ADR 0006](adr/0006-version-specific-wheels.md)): the binding's classes are frozen and what
   threads share is behind locks and atomics, so loops on several threads run in parallel. The
