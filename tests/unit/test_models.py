@@ -856,6 +856,28 @@ def test_the_id_is_declared_three_ways_and_inherited() -> None:
     assert Stored(code=1).to_document() == {"_id": 1}
 
 
+def test_a_model_whose_id_has_another_name_hides_the_id_of_an_abstract_base() -> None:
+    class Named(bsonic.Model, abstract=True):
+        name: Attr[str]
+
+    class Item(Named, collection="items"):
+        sku: Attr[str] = bsonic.id_field()
+
+    class Labelled(bsonic.Model, collection="labelled"):
+        key: Attr[str] = bsonic.id_field()
+
+        @property
+        def id(self) -> str:  # pyrefly: ignore[bad-override]  # the application's own attribute stays
+            return f"label:{self.key}"
+
+    assert isinstance(Named.id, Path)  # the abstract base keeps its default id
+    with pytest.raises(AttributeError, match=r"Item has no field id: its id is the field sku"):
+        _ = Item.id
+    with pytest.raises(AttributeError, match=r"Item has no field id: its id is the field sku"):
+        _ = Item(sku="a", name="b").id
+    assert Labelled(key="a").id == "label:a"
+
+
 @pytest.mark.parametrize(
     ("body", "message"),
     [
@@ -883,12 +905,23 @@ def test_the_id_is_declared_three_ways_and_inherited() -> None:
             "slug: Attr[str | None] = bsonic.id_field()",
             "the id cannot be None, Any or an array",
         ),
+        *(
+            (
+                f"stamp: Attr[{kind}] = bsonic.{role}(stored_name='_id')",
+                rf"Bad\.stamp: the stored name _id is the id's, and bsonic sets {role} itself",
+            )
+            for role, kind in (("created_at", "datetime"), ("updated_at", "datetime"), ("version", "str"))
+        ),
+        (
+            "stamp: Attr[datetime] = bsonic.ttl(stored_name='_id')",
+            r"Bad\.stamp: the stored name _id is the id's, and bsonic sets ttl itself",
+        ),
     ],
 )
 def test_one_id_is_declared_and_it_takes_no_index(body: str, message: str) -> None:
     source = f"class Bad(bsonic.Model, collection='bad'):\n    {body}\n"
     with pytest.raises(TypeError, match=message):
-        exec(source, {"bsonic": bsonic, "Attr": Attr, "field": field})
+        exec(source, {"bsonic": bsonic, "Attr": Attr, "field": field, "datetime": datetime})
 
 
 def test_a_subclass_keeps_the_id_of_its_bases() -> None:

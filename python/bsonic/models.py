@@ -765,13 +765,21 @@ class _NoField:
 
 
 def _hide_default_id(cls: type, id_name: str) -> None:
-    """Hides the path of ``bsonic.Model.id`` on a model whose id is ``id_name``, unless the class defines ``id``."""
+    """Hides a base's path ``id`` (``bsonic.Model``'s, or an abstract base's) on a model whose id is ``id_name``.
+
+    An attribute ``id`` of the application's own (a property, a method) stays.
+    """
+    if hides_id(cls):
+        type.__setattr__(cls, "id", _NoField(id_name))
+
+
+def hides_id(cls: type) -> bool:
+    """Whether the attribute ``id`` that ``cls`` inherits is the path of a field it does not have."""
     for klass in cls.__mro__:
         found = type.__getattribute__(klass, "__dict__").get("id")
         if found is not None:
-            if isinstance(found, Path) and found._model is Model:
-                type.__setattr__(cls, "id", _NoField(id_name))
-            return
+            return isinstance(found, (Path, _NoField))
+    return False
 
 
 def _text(annotation: object) -> str:

@@ -900,6 +900,24 @@ def test_a_pydantic_model_s_id_takes_no_index_of_its_own() -> None:
             id: Annotated[str, bsonic.Indexed()]
 
 
+def test_a_pydantic_model_whose_id_has_another_name_hides_the_id_of_an_abstract_base() -> None:
+    class Named(bsonic.PydanticModel, abstract=True):
+        name: str
+
+    class Part(Named, collection="parts"):
+        sku: Annotated[str, bsonic.Id()]
+
+    assert list(Part.model_fields) == ["name", "sku"]
+    with pytest.raises(AttributeError, match=r"Part has no field id: its id is the field sku"):
+        _ = Part.id
+    with pytest.raises(AttributeError, match=r"Part has no field id: its id is the field sku"):
+        _ = Part(name="Bolt", sku="b-1").id
+    with pytest.raises(TypeError, match=r"Bad\.made: the stored name _id is the id's, and bsonic sets created_at"):
+
+        class Bad(bsonic.PydanticModel, collection="bad"):
+            made: Annotated[datetime | None, bsonic.CreatedAt(), bsonic.StoredName("_id")] = None
+
+
 def test_a_subclass_of_a_pydantic_model_keeps_its_id() -> None:
     with pytest.raises(TypeError, match=r"Moved: code and id are both declared the id; .*keeps the id of Customer"):
 

@@ -976,6 +976,13 @@ def resolve_id(
         for attr, item in infos.items()
         if item is not default and (item.info.role == "id" or item.info.stored_name == "_id")
     ]
+    for attr in declared:
+        role = infos[attr].info.role
+        if role not in (None, "id"):
+            raise TypeError(
+                f"{where}.{attr}: the stored name _id is the id's, and bsonic sets {role} itself: give the field "
+                "another stored name"
+            )
     if len(declared) > 1:
         raise TypeError(
             f"{where}: {' and '.join(declared)} are both declared the id; a model has one id: declare the "
