@@ -49,10 +49,6 @@ source of each page are run and type-checked in CI (`scripts/check_guides.py`).
 bsonic is alpha: the API may change in 0.x minor versions, and the
 [changelog](../CHANGELOG.md) says what changed. Known limits of this release:
 
-- Batches don't settle an instance's earlier write whose outcome was unknown (they refuse an
-  `update()` that could then apply twice, until `refresh()`)
-  ([issue #38](https://github.com/kalaspuff/bsonic/issues/38);
-  [Batches](guides/repositories.md#batches)).
 - Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
   Kubernetes (`ENVIRONMENT:k8s`). The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and
   Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client keys and zstd

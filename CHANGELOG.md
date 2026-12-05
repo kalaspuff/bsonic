@@ -23,6 +23,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - bsonic splits bulk writes and large `insert_many()` calls into commands itself, at or under the
   limits the driver splits at, so that it knows which commands were sent. It sends them one after
   another, as the driver did: the commands of an unordered `insert_many()` too.
+- Batches settle an instance's earlier write whose outcome is unknown before they send its new one,
+  as the instance's next write of its own does: one read of each such instance, made together. The
+  batch's write that an earlier attempt applied is not sent again, and counts in the result by its
+  kind and in the new `BatchWriteResult.found_applied`; a write whose earlier one a read cannot tell
+  (an `update()` of a model without a version) is not sent, and fails in `BatchWriteError.failed`
+  with `WriteOutcomeUnknownError`, so that it cannot apply twice
+  ([#38](https://github.com/kalaspuff/bsonic/issues/38); [ADR 0027](docs/adr/0027-batches-settle-unknown-writes.md)).
+- `BatchWriter.update()` no longer raises `WriteOutcomeUnknownError` as it queues an update of an
+  instance whose earlier update is unknown: the batch settles it as it is sent, and reports what it
+  cannot tell in `BatchWriteError.failed`.
+- `WriteOutcomeUnknownError.document` is the document as stored when bsonic settled the write and a
+  read could not tell whether it was applied (an instance of the model), and `None` when nothing was
+  read.
 
 ### Features
 

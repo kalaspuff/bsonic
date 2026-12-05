@@ -91,9 +91,8 @@ def test_a_batch_writer_refuses_what_it_cannot_write(client: bsonic.Client) -> N
         client.batch_writer(write_concern="majority")  # type: ignore[arg-type]
 
 
-def test_a_batch_update_is_refused_while_an_unguarded_earlier_update_is_unknown(client: bsonic.Client) -> None:
-    # A write of its own reads the document to settle the earlier update; a batch does not, and
-    # without a version check the same update sent again could apply twice.
+def test_a_batch_queues_the_update_of_an_instance_whose_earlier_update_is_unknown(client: bsonic.Client) -> None:
+    # The batch settles the earlier update as it is sent (a read), as a write of its own does.
     def unresolved(instance: Any, *, kind: str = "update", checked: bool = False) -> Any:
         object.__setattr__(
             instance,
@@ -102,17 +101,12 @@ def test_a_batch_update_is_refused_while_an_unguarded_earlier_update_is_unknown(
         )
         return instance
 
-    note = unresolved(client.model(Note)._load(encode({"_id": bsonic.ObjectId(), "title": "a"})))
-    with pytest.raises(bsonic.WriteOutcomeUnknownError, match=r"batch\.update\(\) of a Note: .* refresh\(\)"):
-        client.batch_writer().update(note, Note.title.set("b"))
-    unread = unresolved(Member(email="ada@example.com"))  # a version it did not check: never read
-    with pytest.raises(bsonic.WriteOutcomeUnknownError, match="could apply twice"):
-        client.batch_writer().update(unread, Member.loud.set(True))
-    # A version checked, or another kind of write, is safe to send.
     batch = client.batch_writer()
+    batch.update(
+        unresolved(client.model(Note)._load(encode({"_id": bsonic.ObjectId(), "title": "a"}))), Note.title.set("b")
+    )
+    batch.update(unresolved(Member(email="ada@example.com")), Member.loud.set(True))  # never read
     batch.update(unresolved(loaded(client, email="a@example.com"), checked=True), Member.loud.set(True))
-    batch.update(unresolved(loaded(client, email="b@example.com"), kind="put"), Member.loud.set(True))
-    batch.save(unresolved(client.model(Note)._load(encode({"_id": bsonic.ObjectId(), "title": "a"}))))
     assert len(batch) == 3
 
 
@@ -587,9 +581,11 @@ async def test_middleware_sees_what_each_request_of_a_batch_writer_writes_to(
 
 
 def test_batch_results_add_up() -> None:
-    total = bsonic.BatchWriteResult(created=1, deleted=2) + bsonic.BatchWriteResult(created=1, replaced=1, updated=3)
-    assert total == bsonic.BatchWriteResult(created=2, replaced=1, updated=3, deleted=2)
-    assert total.written == 8
+    total = bsonic.BatchWriteResult(created=1, deleted=2) + bsonic.BatchWriteResult(
+        created=1, replaced=1, updated=3, found_applied=2
+    )
+    assert total == bsonic.BatchWriteResult(created=2, replaced=1, updated=3, deleted=2, found_applied=2)
+    assert total.written == 8  # the writes found applied are counted by their kind
     assert bsonic.BatchWriteResult().written == 0
 
 

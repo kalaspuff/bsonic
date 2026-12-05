@@ -60,7 +60,8 @@ A model instance remembers such a write of it, and its next write reads the docu
 settle it when it can: it does not send again a write that was applied, and sends again one that
 was not. When the read cannot tell, as for an `update()` (an increment, say) of a model without a
 version while its document exists, the next write raises `WriteOutcomeUnknownError` again, asking
-for `refresh()`, which reads the document and forgets the write
+for `refresh()`, which reads the document and forgets the write; its `.document` is the document as
+stored, as the model decodes it (`None` on the error of the write itself, which read nothing)
 ([what each write does](repositories.md#unknown-outcomes-and-cancelled-writes)).
 
 ## Cancelled writes
@@ -90,16 +91,17 @@ settles it, as [above](#writes-whose-outcome-is-unknown). A batch that is cancel
 write ([above](#cancelled-writes)): the requests it sent finish in the background and an
 `operation.cancelled` event counts what its writes did, the requests not sent yet are never sent,
 and its instances remember the writes that may have been sent, as after a cancelled write of one
-document; a batch writer does not queue them again. In 0.1.0, a batch sends its writes without settling an
-instance's earlier write whose outcome is unknown
-([issue #38](https://github.com/kalaspuff/bsonic/issues/38)): a versioned write fails with
-`VersionConflictError`, and a repeated `create()` with `DocumentAlreadyExistsError`, even when the
-earlier write was the instance's own, and a batch refuses to queue an `update()` that no version
-check guards (it could apply twice): `refresh()` the instance first.
-`WriteOutcomeUnknownError` has no `.document`: the id is the instance's, or the `target` of the
-batch's `FailedWrite`. Writes that must apply once need a version (`bsonic.version()`), and an
-instance whose write is unknown or was cancelled should be written once on its own (which settles
-it) or `refresh()`ed before a batch writes it again.
+document; a batch writer does not queue them again.
+
+A batch settles an instance's earlier write whose outcome is unknown before it sends its own, as
+the instance's next write of its own would: one read of each such instance's document, made
+together. A write that was applied leaves the instance as it left the document; the batch's write of
+the same kind (`create()`, `delete()`, `update()` with the same actions) is then not sent again, and
+counts in the result by its kind and in `BatchWriteResult.found_applied`. When the read cannot tell
+(an `update()` of a model without a version), the batch does not send the instance's write: it fails
+in `BatchWriteError.failed` with `WriteOutcomeUnknownError`, whose `.document` is the document as
+stored, and an ordered batch stops there. `refresh()` that instance, see what it holds, and write
+again. Writes that must apply once need a version (`bsonic.version()`).
 
 ## Duplicate keys
 

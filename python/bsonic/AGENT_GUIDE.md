@@ -458,10 +458,12 @@ same name. Unordered by default (`ordered=True` stops at the first failure). **N
 batch whose outcome is unknown fails with `WriteOutcomeUnknownError` in `.failed` and is not sent
 again. A batch cancelled while it is sent finishes the requests it sent (an `operation.cancelled`
 event counts what its writes did), never sends the others, and its instances remember the writes
-that may have been sent, as after a cancelled write of one document; batches do not settle an
-instance's earlier unknown write before sending a new one, and refuse to queue an `update()`
-after an unknown one that no version check guards (`WriteOutcomeUnknownError`): `refresh()` such
-instances first, and use versioned models or transactions for writes that must apply once.
+that may have been sent, as after a cancelled write of one document. A batch settles an
+instance's earlier unknown write before it sends a new one (a read of each such instance, made
+together): a write found applied is not sent again (`BatchWriteResult.found_applied` counts it),
+and one a read cannot tell (an `update()` of a model without a version) is not sent and fails with
+`WriteOutcomeUnknownError` (`.document` is the document as stored). Use versioned models or
+transactions for writes that must apply once.
 
 ## 9. Transactions and sessions
 
@@ -700,6 +702,4 @@ async def test_signup(client: bsonic.Client) -> None:
   and zstd compression: a connection string that asks for one fails at the first operation with
   `ConfigurationError`, which says what to use instead. TLS uses rustls, which does not
   take `tlsAllowInvalidHostnames` or `tlsDisableOCSPEndpointCheck`.
-- Batches report an unknown outcome and do not settle it, and refuse an `update()` that could
-  then apply twice (section 8; issue #38).
 - No client-side field level encryption or queryable encryption, and no GridFS API.
