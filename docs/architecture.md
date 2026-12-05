@@ -473,7 +473,10 @@ These are relied upon across layers; tests cover each of them.
   (`bulk::Commands`). A write that
   finished before its caller took the outcome reports it too: the core keeps its report with the
   outcome (`Undelivered`) until the event loop hands it over, and `Client._call` reports one that
-  the loop handed over to a task cancelled before it resumed. A cursor read by
+  the loop handed over to a task cancelled before it resumed. Until a cancelled call's task has
+  stopped and its detached write has ended, both are tracked (`tracker::detached_writes` in the core,
+  the cancelled calls in the binding): the read that settles an instance's cancelled write waits
+  for them (`_core.cancelled_writes_ended()`), so that it sees what the write did. A cursor read by
   several tasks fetches one batch at a time and hands each document to one task. Cursors and
   change streams fetch each batch in a task of their own, which a read waits for with
   `asyncio.wait()`: a cancelled read leaves it to the next read (the server has moved past the

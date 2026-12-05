@@ -50,8 +50,11 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyWeakrefReference};
 use pyo3::{IntoPyObjectExt, intern};
+use std::sync::LazyLock;
 use tokio::runtime::{Builder, Handle, Runtime};
-use tokio::task::AbortHandle;
+
+use bsonic_core::tracker::{self, Tracker};
+use tokio::task::JoinHandle;
 
 use crate::errors::{BsonicError, ShutdownError};
 
@@ -456,19 +459,37 @@ fn write_wakeup(writer: &mut impl Write) -> bool {
     }
 }
 
+/// Rust tasks of cancelled calls that have not stopped yet: an aborted task stops at its next
+/// await point, on a thread of the runtime, and a write that was sent goes on detached from there
+/// ([`tracker::detached_writes`]). [`writes_ended`] waits for both.
+static ABORTED: LazyLock<Arc<Tracker>> = LazyLock::new(Arc::default);
+
 /// Done callback of a call's future: aborts the Rust task when the future is cancelled.
 #[pyclass(frozen, module = "bsonic._core")]
 pub struct Canceller {
     id: u64,
-    task: AbortHandle,
+    /// Taken when the call is cancelled.
+    task: Mutex<Option<JoinHandle<()>>>,
     calls: Weak<Calls>,
+    pid: u32,
 }
 
 #[pymethods]
 impl Canceller {
     fn __call__(&self, future: &Bound<'_, PyAny>) -> PyResult<()> {
         if future.call_method0(intern!(future.py(), "cancelled"))?.is_truthy()? {
-            self.task.abort();
+            let task = self.task.lock().take();
+            if let Some(task) = task {
+                task.abort();
+                // Tracked until it stopped (a forked child never sees its parent's tasks stop).
+                if !task.is_finished() && self.pid == std::process::id() && !is_shut_down() {
+                    let ticket = ABORTED.begin();
+                    handle_for(self.pid).spawn(async move {
+                        let _ = task.await;
+                        drop(ticket);
+                    });
+                }
+            }
             if let Some(calls) = self.calls.upgrade() {
                 let entry = calls.futures.lock().remove(&self.id);
                 drop(entry);
@@ -630,21 +651,38 @@ where
         let finished = CatchUnwind(fut).await;
         shared.finish(id, finished);
     });
-    let registered = Py::new(py, Canceller { id, task: task.abort_handle(), calls: Arc::downgrade(&state.calls) })
-        .and_then(|canceller| {
-            future.call_method1(intern!(py, "add_done_callback"), (canceller.clone_ref(py),))?;
-            Ok(canceller)
-        });
+    let abort = task.abort_handle();
+    let canceller = Canceller { id, task: Mutex::new(Some(task)), calls: Arc::downgrade(&state.calls), pid: state.pid };
+    let registered = Py::new(py, canceller).and_then(|canceller| {
+        future.call_method1(intern!(py, "add_done_callback"), (canceller.clone_ref(py),))?;
+        Ok(canceller)
+    });
     match registered {
         Ok(canceller) => {
             state.calls.futures.lock().insert(id, (future.clone().unbind(), canceller));
             Ok(future)
         }
         Err(error) => {
-            task.abort();
+            abort.abort();
             Err(error)
         }
     }
+}
+
+/// Waits until the calls cancelled before it have stopped on the runtime, and the writes among
+/// them that were sent have ended ([`tracker::detached_writes`]): a read made after it shows what
+/// those writes did. Returns an asyncio future of the running event loop.
+pub fn writes_ended(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    // Marked now: a call cancelled before this ran its canceller first (asyncio runs a future's
+    // callbacks in order, and the canceller is its first), so it is begun by now.
+    let aborted = ABORTED.mark();
+    future_into_py(py, async move {
+        ABORTED.ended_before(aborted).await;
+        // Marked once those stopped: a write that was sent began to finish detached as it stopped.
+        let detached = tracker::detached_writes();
+        detached.ended_before(detached.mark()).await;
+        Deferred::value(())
+    })
 }
 
 /// Converts a Rust future into an asyncio awaitable bound to the running event loop. The

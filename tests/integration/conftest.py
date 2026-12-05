@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 
 import bsonic
+from bsonic import _core
 from bsonic.testing import MemoryStore
 
 #: ``mongodb`` (a server) or ``memory`` (bsonic's in-memory MongoDB), from ``BSONIC_TEST_BACKEND``.
@@ -163,14 +164,14 @@ async def cancel_once_answered(read: Awaitable[Any]) -> None:
     """Cancels ``read`` after its answer came, before the event loop handed it over.
 
     The loop is blocked while the server answers, so the cancellation, not the answer, reaches the
-    read first: what a timeout around a read does when the answer is on its way.
+    read first: what a timeout around a read does when the answer is on its way. A write the server
+    has not answered by then (a loaded machine) finishes on its own, and is waited for.
     """
     task = asyncio.ensure_future(read)
     await asyncio.sleep(0)  # the read sends its request
     time.sleep(0.3)  # noqa: ASYNC251 - blocks the loop on purpose while the answer comes
     task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
+    await _cancelled(task)
 
 
 async def cancel_once_handed_over(call: Awaitable[Any]) -> None:
@@ -185,8 +186,32 @@ async def cancel_once_handed_over(call: Awaitable[Any]) -> None:
     await asyncio.sleep(0)  # the call sends its request
     time.sleep(0.3)  # noqa: ASYNC251 - blocks the loop on purpose while the answer comes
     asyncio.get_running_loop().call_later(0, task.cancel)
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
+    await _cancelled(task)
+
+
+async def cancel_once_held(call: Awaitable[Any], fail_points: FailPoints) -> None:
+    """Cancels ``call`` while the server holds its command (a ``blockConnection`` fail point it ran into).
+
+    The write was sent: the core finishes it on its own, after the call raised ``CancelledError``.
+    """
+    task = asyncio.ensure_future(call)
+    await fail_points.entered()
+    task.cancel()
+    async with asyncio.timeout(30):
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+async def _cancelled(task: asyncio.Future[Any]) -> None:
+    """Waits for a cancelled call, and for a write it had sent to end.
+
+    On a loaded machine the server may not have answered within the sleep: the core then finishes the
+    write on its own, and a test that reads next must not read before it ended.
+    """
+    async with asyncio.timeout(30):
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await _core.cancelled_writes_ended()
 
 
 class FailPoints:
