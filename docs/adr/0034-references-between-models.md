@@ -61,8 +61,10 @@ target, conditions take a customer or an id, and the customers of many orders co
   `LookupError`, not an `AttributeError`, so that `getattr()` and `__getattr__` do not read it as a
   missing attribute), and `ref.fetched` tells which. A reference built from an instance holds that
   instance. Nothing invalidates the value: `fetch()` always reads again (it is not a cache that skips
-  reads), and a reference read again with its document, assigned, unpickled or deep-copied starts
-  without one; a shallow copy shares it. References compare equal by model and id, and hash by id.
+  reads), and a reference read again with its document, built from an id, unpickled or deep-copied
+  starts without one; a shallow copy keeps it. A field assigned a reference stores a reference of
+  its own with the same id, source and value, never the object given, so that a later fetch through
+  one instance does not change another's. References compare equal by model and id, and hash by id.
 * **Many at once: `bsonic.fetch_refs()`.** `await bsonic.fetch_refs(orders, Order.customer)` takes
   instances and a field of references (one, optional, or lists, tuples and sets of them), or
   references themselves (`fetch_refs([o.customer for o in orders])`), and reads the references of

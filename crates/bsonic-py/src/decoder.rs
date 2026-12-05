@@ -1001,16 +1001,22 @@ pub fn decode_instance<'py>(
 /// Slots set on every instance a call decodes: `(slot name, value)` pairs.
 type Bind<'py> = Option<Vec<(Bound<'py, PyString>, Bound<'py, PyAny>)>>;
 
+/// The repository that `bind` binds the instances to (`_bsonic_repo`): the references they hold
+/// fetch through it.
+fn repository<'py>(bind: &[(Bound<'py, PyString>, Bound<'py, PyAny>)]) -> Option<Bound<'py, PyAny>> {
+    bind.iter().find(|(name, _)| name.to_str().is_ok_and(|name| name == "_bsonic_repo")).map(|(_, value)| value.clone())
+}
+
 /// Decodes the BSON document `data` as an instance of `plan`'s class (or of the class its entity
 /// names), without running `__init__` or validation.
 ///
 /// `keep_raw` keeps `data` in the plan's raw slot (for `save()`'s diff); `partial` leaves the
 /// fields that `data` lacks empty, rather than defaulted (a projection read them); `bind` sets
-/// slots of the instance; `target` fills that instance rather than a new one; `source` is the
-/// repository reading it, which the references it holds fetch through. Raises
+/// slots of the instance (the repository in `_bsonic_repo` is also what the references it holds
+/// fetch through); `target` fills that instance rather than a new one. Raises
 /// `DocumentDecodeError` when the document does not fit.
 #[pyfunction]
-#[pyo3(signature = (plan, data, *, keep_raw = true, partial = false, bind = None, target = None, source = None))]
+#[pyo3(signature = (plan, data, *, keep_raw = true, partial = false, bind = None, target = None))]
 pub fn decode_model<'py>(
     plan: &Bound<'py, DocumentPlan>,
     data: &[u8],
@@ -1018,13 +1024,12 @@ pub fn decode_model<'py>(
     partial: bool,
     bind: Bind<'py>,
     target: Option<Bound<'py, PyAny>>,
-    source: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = plan.py();
     let bind = bind.unwrap_or_default();
     let top = Top { keep_raw, partial, bind: &bind, target: target.as_ref() };
     let mut decoder = Decoder::new(py)?;
-    decoder.source = source;
+    decoder.source = repository(&bind);
     decode_instance(&mut decoder, plan, data, &top)
 }
 
@@ -1033,8 +1038,7 @@ pub fn decode_model<'py>(
 /// With `errors` (a list), a document that does not fit is left out, and `(position,
 /// DocumentDecodeError)` is appended to it; without, the first such document raises.
 #[pyfunction]
-#[pyo3(signature = (plan, batch, *, keep_raw = true, partial = false, bind = None, errors = None, source = None))]
-#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (plan, batch, *, keep_raw = true, partial = false, bind = None, errors = None))]
 pub fn decode_models<'py>(
     plan: &Bound<'py, DocumentPlan>,
     batch: &crate::raw::PyRawBatch,
@@ -1042,13 +1046,12 @@ pub fn decode_models<'py>(
     partial: bool,
     bind: Bind<'py>,
     errors: Option<Bound<'py, PyList>>,
-    source: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyList>> {
     let py = plan.py();
     let bind = bind.unwrap_or_default();
     let top = Top { keep_raw, partial, bind: &bind, target: None };
     let mut decoder = Decoder::new(py)?;
-    decoder.source = source;
+    decoder.source = repository(&bind);
     let list = PyList::empty(py);
     for (position, doc) in batch.each()?.enumerate() {
         match decode_instance(&mut decoder, plan, doc, &top) {
