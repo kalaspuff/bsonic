@@ -1101,7 +1101,8 @@ async for raw in User.find(client).raw():  # bsonic.RawDocument: bytes, decoded 
   `exclude()` take top-level fields, a later call replacing an earlier one, and `exclude()` refuses
   the fields always read. A model validator that reads a field not read does not judge a partial
   instance. `refresh()` and `update()` make a partial instance whole. `read_only()` instances keep
-  the version for `delete()`, and `put()` writes them whole. `project()` reads a class's fields by
+  the version for `delete()`, and `put()` writes them whole (unless the model has `immutable=True`
+  fields, which it cannot check without the bytes). `project()` reads a class's fields by
   the names the model stores; `project()` and `raw()` return a `ProjectedQuery`, which reads and
   builds no further. A page reads its sort fields with any projection.
 - `field(lazy=True)` (native models) keeps the field's raw BSON and decodes it on first access.

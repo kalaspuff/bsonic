@@ -482,6 +482,25 @@ def test_project_refuses_classes_it_cannot_read_into(client: bsonic.Client) -> N
         pets.find().only(Pet.name).project(PetCard)
 
 
+async def test_page_refuses_a_projected_class_that_forbids_the_keys_a_page_reads(client: bsonic.Client) -> None:
+    class Strict(bsonic.Document, undeclared="forbid"):
+        name: Attr[str]
+
+    class Declares(bsonic.Document, undeclared="forbid"):
+        id: Attr[ObjectId] = field(stored_name="_id")
+        name: Attr[str]
+
+    pets = client.model(Pet)
+    # Nothing listens at URI: the refusal comes before any request.
+    with pytest.raises(TypeError, match=r"project\(Strict\): a page reads the sort fields and _id .*\(_id, owner\)"):
+        await pets.find().sort(Pet.owner).project(Strict).page()
+    with pytest.raises(TypeError, match=r"\(_id\)"):
+        await pets.find().project(Strict).page()
+    from bsonic.query import _check_page_class
+
+    _check_page_class(Declares, pets.find().sort(Pet.name).project(Declares)._query._projection(keyset=True) or {})
+
+
 async def test_page_refuses_skip_and_limit_before_any_request(client: bsonic.Client) -> None:
     users = client.model(User)
     for query in (users.find().skip(10), users.find().limit(50), users.find().sort(User.age).skip(0).page_size(5)):

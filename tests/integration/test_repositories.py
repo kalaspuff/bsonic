@@ -1052,13 +1052,21 @@ async def test_read_only_instances_keep_no_bytes_and_write_by_id(models: bsonic.
     with pytest.raises(bsonic.VersionConflictError):
         await first.delete()
     assert await second.delete() is not None
-    # put() writes it whole, and binds it as a write does.
+    # put() cannot check the immutable fields (User.country) of an instance without its bytes.
     again = await users.find().read_only().one()
-    again.name = "Put"
-    await users.put(again)
-    again.name = "Saved"
-    await again.save()
-    assert (await users.get_or_raise(again.id)).name == "Saved"
+    again.country = "NO"
+    with pytest.raises(ValueError, match=r"immutable fields \(User\.country\) against: refresh\(\) it first"):
+        await users.put(again)
+    # Of a model without them, put() writes it whole, and binds it as a write does.
+    await make_places(models)
+    places = models.model(Place)
+    place = await places.find(Place.id == "p1").read_only().one()
+    place.kind = "bar"
+    await places.put(place)
+    place.rating = 1.0
+    await place.save()
+    assert (await places.get_or_raise("p1")).kind == "bar"
+    assert (await places.get_or_raise("p1")).rating == 1.0
     partial = await users.find().only(User.name).read_only().one()
     with pytest.raises(ValueError, match="read_only"):
         await partial.save()

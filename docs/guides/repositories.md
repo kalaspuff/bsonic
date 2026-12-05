@@ -214,8 +214,9 @@ async for document in users.find().only(User.email).raw():  # bsonic.RawDocument
 - **`read_only()`** instances keep no copy of their document's bytes, which `save()` compares
   with, so reads of many documents allocate less. `save()` and `update()` (`increment()` and the
   other instance updates too) refuse them with `ValueError`; `delete()` (checking the version
-  read), `put()`, `refresh()` and writes by id (`users.update(user.id, ...)`) work. It goes with
-  `only()` and `exclude()`.
+  read), `refresh()` and writes by id (`users.update(user.id, ...)`) work, and so does `put()`,
+  except for a model with `immutable=True` fields, which `put()` cannot check without the bytes.
+  It goes with `only()` and `exclude()`.
 - **`project(Class)`** reads only the fields of a smaller `bsonic.Document` or pydantic
   `BaseModel` and returns its instances, unbound: the typed way to shape API responses. Its
   fields take the names the model stores (`field(stored_name="_id")` for the id, or
@@ -227,7 +228,8 @@ async for document in users.find().only(User.email).raw():  # bsonic.RawDocument
   value at a time on access, as stored (stored names, undeclared keys). `bytes(document)` is
   the BSON, ready to pass on. `only()` and `exclude()` apply; `on_decode_error()` does not.
 - A page reads the fields of its sort too, whole, since its cursor takes their values from the
-  last document.
+  last document. A class given to `project()` that is `undeclared="forbid"` must declare them,
+  and `_id`, for `page()`.
 
 Groups, lookups and other pipelines are aggregations: `users.aggregate()`
 ([Aggregations of models](aggregation.md)).

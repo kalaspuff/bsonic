@@ -1155,6 +1155,13 @@ class Repository[M: _Persistence]:
         if kind.schema.validators:
             _run_validators(instance, kind.schema)
         raw = _get(instance, "_bsonic_raw")
+        if kind.immutable and (raw is MISSING or raw is None) and _read_as(instance) & _READ_ONLY:
+            fields = ", ".join(f"{cls.__name__}.{name}" for name in kind.immutable.values())
+            raise ValueError(
+                f"{cls.__name__}.{method}(): this instance was read with read_only(), which keeps no copy of the "
+                f"document to check its immutable fields ({fields}) against: refresh() it first, or read it without "
+                "read_only()"
+            )
         if kind.immutable and raw is not MISSING and raw is not None:
             _, as_read, _, _ = self._baseline(instance, kind, raw)
             _refuse_immutable(cls, kind, *_core.diff_documents(_core.encode_model(kind.schema.plan, instance), as_read))

@@ -227,6 +227,12 @@ impl<'py> Encoder<'py> {
         if depth > MAX_DEPTH {
             return Err(refuse(format!("documents and arrays nest more than {MAX_DEPTH} levels deep")));
         }
+        // A raw document is written as its bytes, never walked as the mapping it also is: its
+        // values would be decoded and encoded again (an int64 that fits would become an int32).
+        if let Ok(raw) = value.cast::<PyRawDocument>() {
+            self.buffer.extend_from_slice(&raw.get().with_id(add_id));
+            return Ok(());
+        }
         let start = self.buffer.len();
         self.buffer.extend_from_slice(&[0; 4]);
         if let Ok(dict) = value.cast::<PyDict>() {
@@ -607,12 +613,13 @@ impl<'py> Encoder<'py> {
         if is(&types.max_key)? {
             return Ok(0x7F);
         }
-        if is(&types.mapping)? {
-            self.document(value, depth + 1, false)?;
-            return Ok(0x03);
-        }
+        // Before the mapping test: a raw document is a mapping too, and goes as its bytes.
         if let Ok(raw) = value.cast::<PyRawDocument>() {
             self.buffer.extend_from_slice(raw.get().as_bytes());
+            return Ok(0x03);
+        }
+        if is(&types.mapping)? {
+            self.document(value, depth + 1, false)?;
             return Ok(0x03);
         }
         if let Ok(encoded) = value.cast::<PyEncodedValue>() {

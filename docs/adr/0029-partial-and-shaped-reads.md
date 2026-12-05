@@ -43,9 +43,11 @@ class's fields to stored keys, how pages work with a projection, or what `raw()`
 * **`read_only()` reads with `keep_raw=False`.** `save()` and `update()` (with `increment()` and
   the other instance updates) refuse such an instance with `ValueError`, since there are no bytes
   to compare it with and no way to tell unsaved changes from stored values. `delete()` and checks
-  in transactions use the version it read, as for any instance read. `put()` writes it whole and
-  `refresh()` reads it again; both leave it an ordinary instance. `read_only()` goes with `only()`
-  and `exclude()`.
+  in transactions use the version it read, as for any instance read. `put()` writes it whole,
+  unless its model declares `immutable=True` fields: `put()` checks those against the bytes an
+  instance read, so it refuses a `read_only()` instance of such a model (`ValueError`) rather
+  than let a changed value through. `refresh()` reads it again. Both leave it an ordinary
+  instance. `read_only()` goes with `only()` and `exclude()`.
 * **`project(cls)` reads the stored keys of `cls`'s fields** (their stored names and `read_names`,
   `_id` only when a field is stored as it), and decodes them with `cls`'s plan, as aggregations
   decode their results, with the query's `on_decode_error()`. `cls` is a `bsonic.Document` or a
@@ -65,7 +67,9 @@ class's fields to stored keys, how pages work with a projection, or what `raw()`
   are read, and invalid bytes raise `InvalidResponseError`). `only()` and `exclude()` apply;
   `on_decode_error()` does not. Its repr shows the size, never values.
 * **A page reads the fields of its sort, whole**, with any projection, since its cursor takes the
-  sort values from the page's last document.
+  sort values from the page's last document. `page()` of `project(cls)` refuses, before any
+  request, a class declared `undeclared="forbid"` that lacks those keys (and `_id`), which its
+  decoding would refuse.
 
 ## Consequences
 

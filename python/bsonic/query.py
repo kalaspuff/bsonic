@@ -42,7 +42,7 @@ from bsonic.indexes import Index, declared_index
 from bsonic.models import _PARTIAL, _READ_ONLY, Document, _Persistence
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from datetime import timedelta
     from types import TracebackType
 
@@ -364,7 +364,8 @@ class Query[M: _Persistence]:
 
         ``save()`` and ``update()`` refuse such an instance, since it keeps nothing to compare it
         with; ``delete()``, ``refresh()`` and writes by id (``client.model(Order).update(order.id,
-        ...)``) work, and so does ``put()``, which writes it whole.
+        ...)``) work, and so does ``put()``, which writes it whole (but refuses it for a model with
+        ``immutable=True`` fields, which it checks against the bytes an instance read).
         """
         return self._replace(_read_only=True)
 
@@ -806,7 +807,9 @@ class Query[M: _Persistence]:
 
         Raises:
             TypeError: A sort field may hold values of several kinds (a union, ``Any``), arrays,
-                or is ``secret=True`` (the cursor would show its values), before any request.
+                or is ``secret=True`` (the cursor would show its values), before any request; or
+                the class of :meth:`project` forbids undeclared keys and lacks the sort fields
+                (and ``_id``), which a page reads for its cursor.
             ValueError: The query has a ``skip()`` or a ``limit()``, which would apply to every page.
         """
         if self._skip is not None or self._limit is not None:
@@ -814,6 +817,8 @@ class Query[M: _Persistence]:
                 "page() reads page_size() documents after the cursor of the page before, so skip() and limit() "
                 "would apply to every page: remove them (page_size() sets how many documents a page has)"
             )
+        if self._into is not None and self._into is not _RAW:
+            _check_page_class(self._into, self._projection(keyset=True) or {})
         size = self._page_size or DEFAULT_PAGE_SIZE
         keys = self._keyset()
         documents: list[bytes] = []
@@ -1075,6 +1080,24 @@ def _projected_class(cls: object, model: type) -> type:
             f'name it as {model.__name__} stores it (field(stored_name=...), "_id" for the id), or give it a default'
         )
     return cls
+
+
+def _check_page_class(cls: type, projection: Mapping[str, Any]) -> None:
+    """Refuses a page of ``project(cls)`` when ``cls`` forbids the sort keys a page reads besides its own.
+
+    Raises:
+        TypeError: ``cls`` is ``undeclared="forbid"`` and does not declare them.
+    """
+    if getattr(getattr(cls, "__bsonic_options__", None), "undeclared", None) != "forbid":
+        return
+    added = sorted(key for key, value in projection.items() if value and key not in _class_keys(cls))
+    if added:
+        raise TypeError(
+            f"page() of project({cls.__name__}): a page reads the sort fields and _id for its cursor "
+            f'({", ".join(added)}), and {cls.__name__} forbids keys it does not declare (undeclared="forbid"): '
+            f'declare them on {cls.__name__} (field(stored_name="_id") for the id), or read the page without '
+            "project()"
+        )
 
 
 def _model_keys(model: type) -> set[str]:

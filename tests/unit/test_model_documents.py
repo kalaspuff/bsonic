@@ -305,6 +305,12 @@ def test_raw_documents_are_written_as_they_are() -> None:
     assert raw.decode() == {"$set": {"a": 1}}
     assert raw.nbytes == len(bytes(raw))
     assert _core.decode(_core.encode({"update": raw})) == {"update": {"$set": {"a": 1}}}
+    # A raw document is a mapping too, and still goes as its bytes, nested or whole: an int64 that
+    # fits in 32 bits stays an int64.
+    wide = _core.RawDocument(encode({"n": bsonic.Int64(5)}))
+    assert _core.encode({"$set": wide}) == encode({"$set": {"n": bsonic.Int64(5)}})
+    assert _core.encode({"$set": {"inner": wide}})[-len(bytes(wide)) - 2 : -2] == bytes(wide)
+    assert _core.encode(wide) == bytes(wide)
 
 
 def diff(new: dict[str, Any], old: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
