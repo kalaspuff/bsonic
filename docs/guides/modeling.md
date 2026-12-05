@@ -644,6 +644,51 @@ Ensure a model defined in a function by naming it: `client.ensure_indexes(Local)
 plugin](testing.md#the-pytest-plugin) ensures the indexes of the models it is configured for before
 each test.
 
+### The index lint
+
+`plan_indexes()` and `ensure_indexes()` look at the indexes a collection's models declare, and
+warn (`bsonic.IndexWarning`, and `report.warnings`, a tuple of `IndexLint`) about two things that
+only cost writes. The indexes are created all the same: they are warnings, not refusals.
+
+| Code | What it finds |
+| --- | --- |
+| `id_prefix` | An index that starts with the id (the field that is the id, [ADR 0030](../adr/0030-the-id-under-any-name.md)): the id is unique and indexed already, so no query needs the index to find a document by it. Hashed ids, and the indexes that start with the shard key (bsonic adds one, or you declare it), are left alone |
+| `redundant` | An index that another index of the collection starts with, with the same partial filter and collation (`Index("a")` beside `Index("a", "b")`): the longer one serves every query the shorter one does. Unique indexes (they enforce something), TTL and hidden ones (a hidden index is being tried out for removal) are never redundant, and neither is an index beside a hidden one. One key is read in either direction; a compound index must match its directions |
+
+Remove the index, or silence the warning for one index with `allow=`: `bsonic.Index("a",
+allow="redundant")` (or `"id_prefix"`, or both in a list). `warnings.filterwarnings("ignore",
+category=bsonic.IndexWarning)` silences all of them, and `warnings.filterwarnings("error",
+category=bsonic.IndexWarning)` makes them fail a test run or a deployment step; the report lists
+the warnings whatever the filter says (the ones `allow=` silenced are not listed). The indexes
+that `field(index=True)`, `unique=True` and `bsonic.ttl()` declare are linted too, and are
+silenced by the filter or by declaring the index with `bsonic.Index(...)` instead.
+
+<!-- check-setup
+import warnings
+import bsonic
+from bsonic import Attr
+-->
+<!-- check -->
+```python
+class Sensor(bsonic.Model, collection="sensors"):
+    site: Attr[str]
+    kind: Attr[str]
+
+    by_site = bsonic.Index("site")  # redundant: by_site_kind starts with it
+    by_site_kind = bsonic.Index("site", "kind")
+    by_id = bsonic.Index("id", "kind", allow="id_prefix")  # kept on purpose, so not reported
+
+
+async def lint(client: bsonic.Client) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        report = await client.plan_indexes(Sensor)
+    assert [(lint.index, lint.code, lint.other) for lint in report.warnings] == [
+        ("site_1", "redundant", "site_1_kind_1")
+    ]
+    assert [warning.category for warning in caught] == [bsonic.IndexWarning]
+```
+
 A write that a unique index refuses raises `UniqueConstraintError`, which names the fields
 ([Reading and writing models](repositories.md#unique-fields)).
 

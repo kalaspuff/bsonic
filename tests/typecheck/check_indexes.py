@@ -60,11 +60,21 @@ async def deployment(client: bsonic.Client) -> None:
     assert_type(await client.ensure_indexes(Member, modify=True), IndexReport)
     assert_type(await client.plan_indexes(Member), IndexReport)
     assert_type(await client.shard_collection(Order), None)
+    lint = report.warnings[0]
+    assert_type(report.warnings, tuple[bsonic.IndexLint, ...])
+    assert_type(lint.code, Literal["id_prefix", "redundant"])
+    assert_type(lint.message, str)
+    assert_type(lint.other, str | None)
+    assert_type(lint.index, str)
+    assert_type(bsonic.Index("a", allow="redundant").allow, tuple[Literal["id_prefix", "redundant"], ...])
+    bsonic.Index("a", allow=["id_prefix", "redundant"])
+    assert issubclass(bsonic.IndexWarning, UserWarning)
     assert_type(await client.ensure_indexes(), IndexReport)  # every declared model
     assert_type(await client.ensure_indexes(module="myapp.models"), IndexReport)
     assert_type(await client.plan_indexes(module=["myapp.models", "myapp.billing"]), IndexReport)
     await client.ensure_indexes(*bsonic.declared_models(module="myapp"), modify=True)
 
+    bsonic.Index("a", allow="duplicate")  # type: ignore[arg-type]
     await client.ensure_indexes(3)  # type: ignore[arg-type]
     await client.ensure_indexes(module=3)  # type: ignore[arg-type]
     await client.ensure_indexes(Member, modify="yes")  # type: ignore[arg-type]

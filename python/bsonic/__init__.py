@@ -169,7 +169,7 @@ from bsonic.expressions import (
     raw_pipeline,
     raw_update,
 )
-from bsonic.indexes import IndexEntry, IndexReport, ShardKey, declared_models, desc, hashed
+from bsonic.indexes import IndexEntry, IndexLint, IndexReport, IndexWarning, ShardKey, declared_models, desc, hashed
 from bsonic.middleware import CallNext, Middleware, Request, Response
 from bsonic.models import (
     Document,
@@ -265,7 +265,9 @@ __all__ = [
     "IndexConflictError",
     "IndexEntry",
     "IndexKeys",
+    "IndexLint",
     "IndexReport",
+    "IndexWarning",
     "Indexed",
     "InsertManyResult",
     "InsertOneResult",
