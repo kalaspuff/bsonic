@@ -72,6 +72,7 @@ CityStats>`.
 | `project(Model, **fields)` | `$project` | `Model` |
 | `unwind(User.tags, preserve_empty=False, include_index=None)` | `$unwind` | dicts |
 | `lookup(Order, local=User.id, foreign=Order.customer_id, into="orders")` | `$lookup` (equality) | dicts |
+| `lookup(Book.author, into="author")` | `$lookup` of the documents references point to | dicts |
 | `stage(bsonic.raw_pipeline([...]))` | the stages as given | dicts |
 | `into(Model)` | none: declares the documents | `Model` |
 
@@ -245,6 +246,45 @@ Each document gets the list of the other model's documents whose `foreign` path 
 `local` one, empty when none does. The other model's collection must be in the same database. A
 subclass of a polymorphic model finds its own entities only. Lookups with pipelines of their own
 go through raw stages.
+
+### References
+
+A field of references ([References between models](modeling.md#references-between-models))
+names what to join by itself: `lookup(Book.author, into="author")` adds the documents its
+references point to, as `lookup(Author, local=Book.author, foreign=Author.id, into="author")`
+would, without naming a collection.
+
+<!-- check-setup
+le_guin = await Author.create(client, name="Ursula K. Le Guin")
+await Book.create(client, title="The Dispossessed", author=bsonic.Ref(le_guin))
+await Book.create(client, title="The Lathe of Heaven", author=bsonic.Ref(le_guin))
+await Book.create(client, title="Lost", author=bsonic.Ref(Author, bsonic.ObjectId()))
+-->
+<!-- check -->
+```python
+class Author(bsonic.Model, collection="authors"):
+    name: Attr[str]
+
+
+class Book(bsonic.Model, collection="books"):
+    title: Attr[str]
+    author: Attr[bsonic.Ref[Author]]
+
+
+per_author = await (
+    Book.aggregate(client)
+    .lookup(Book.author, into="author")    # a list: the author, or none when the reference dangles
+    .unwind(bsonic.F("author"))            # one document per book with its author
+    .group(Author.name, books=bsonic.count())
+    .all()
+)  # [{"_id": "Ursula K. Le Guin", "books": 2}]
+```
+
+The path may be an optional reference, or a list of them (`lookup(Book.tags, into="tags")` adds
+each tag that exists, once). A reference to a subclass of a polymorphic model finds that
+subclass's entities only, and a target in another database is refused, as `$lookup` reads the
+collections of one database. To read the targets of a page of results, `bsonic.fetch_refs()` is
+often simpler: one query for each model, and typed instances in place of dicts.
 
 ## Raw stages and variables
 

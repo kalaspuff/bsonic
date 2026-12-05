@@ -319,6 +319,60 @@ authors = await client.model(Author).batch_get([author.id, bsonic.ObjectId(), au
 assert [a.id for a in authors] == [author.id, author.id]  # the unknown id is left out
 ```
 
+### With references
+
+A field of references ([References between models](modeling.md#references-between-models)) does
+the matching itself: `bsonic.fetch_refs()` reads what the references of a page point to, with one
+query for each model, keeps each document on its reference (`ref.value`, `None` when it is gone)
+and returns a dict from reference to document. Reading ahead in the parent resolver is one call:
+
+<!-- check-setup
+writer = await Author.create(client, name="Writer of comments")
+for text in ("First", "Second", "Third"):
+    await Comment.create(client, text=text, author=bsonic.Ref(writer))
+-->
+<!-- check -->
+```python
+class Comment(bsonic.PydanticModel, collection="comments"):
+    text: str
+    author: bsonic.Ref[Author]   # stored as the author's id
+
+
+comments = await Comment.find(client).limit(20).all()
+await bsonic.fetch_refs(comments, bsonic.attr(Comment.author))  # one query for the page's authors
+names = [c.author.value.name if c.author.value else "(deleted)" for c in comments]  # no more reads
+```
+
+As a DataLoader's load function, `fetch_refs()` takes the references the resolvers asked for, and
+the dict it returns answers each of them (references are hashable, by model and id, so they are the
+loader's keys):
+
+```python
+from strawberry.dataloader import DataLoader
+
+
+def authors_by_ref(client: bsonic.Client) -> DataLoader[bsonic.Ref[Author], AuthorType | None]:
+    async def load(refs: list[bsonic.Ref[Author]]) -> list[AuthorType | None]:
+        found = await bsonic.fetch_refs(refs, client=client)  # one query for every distinct id
+        return [AuthorType.from_pydantic(found[ref]) if ref in found else None for ref in refs]
+
+    return DataLoader(load_fn=load)
+
+
+@strawberry.experimental.pydantic.type(model=Comment)
+class CommentType:
+    id: strawberry.ID
+    text: strawberry.auto
+    author_ref: strawberry.Private[bsonic.Ref[Author]]
+
+    @strawberry.field
+    async def author(self, info: strawberry.Info) -> AuthorType | None:
+        return await info.context["authors"].load(self.author_ref)
+```
+
+`CommentType.from_pydantic(comment, extra={"author_ref": comment.author})` builds one: the
+reference is kept for the resolver and left out of the schema.
+
 ## A list endpoint with a filter grammar
 
 Clients of a list endpoint filter with query parameters: `age_gte=18`, `name_contains=ada`,
@@ -505,5 +559,5 @@ updates](queries.md#values-from-user-input) for why values never become operator
 - Names the client chooses (`filter`, `sort`) go through `bsonic.path(..., allow=...)`, values through
   typed conditions, text search through `contains_text()`.
 - Lists have a cap (`limit(...)`, `page_size(...)`) and no unbounded `skip()`.
-- Resolvers read in batches (`batch_get()`, a DataLoader per request), not one document per row.
+- Resolvers read in batches (`batch_get()`, `bsonic.fetch_refs()`, a DataLoader per request), not one document per row.
 - Errors map to responses in one place; messages carry no values.

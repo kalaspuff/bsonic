@@ -1653,7 +1653,8 @@ nearest = await (
 ```
 
 - The builder's first version has `match`, `sort`, `skip`, `limit`, `project(Model, **fields)`,
-  `unwind(path)`, `group(by, **accumulators)` and `lookup(Model, local=..., foreign=..., into=...)`,
+  `unwind(path)`, `group(by, **accumulators)` and `lookup(Model, local=..., foreign=..., into=...)`
+  (or `lookup(Order.customer, into=...)` on a path of references),
   with the accumulators `count`, `sum`, `avg`, `min`, `max`, `first`, `last`, `push` and
   `add_to_set`. `.stage(bsonic.raw_pipeline([...]))` appends raw stages to a builder.
 - Paths name the fields of the documents at each stage: the model's, a looked-up model's

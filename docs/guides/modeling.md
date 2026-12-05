@@ -459,7 +459,7 @@ reference never loads itself, and reads and writes never follow references:
 
 * *Implicit loading* (an order read with its customer): read the order, then `fetch()` its
   reference, or `fetch_refs()` the references of many orders, or join them in an aggregation with
-  `lookup()` ([Aggregation](aggregation.md)).
+  `lookup(Purchase.customer, into="customer")` ([Aggregation](aggregation.md#references)).
 * *Cascading saves* (saving an order saves its customer): save each instance you changed,
   `await customer.save()`, or both in one transaction ([Transactions](transactions-and-sessions.md)).
 * *Cascading deletes* (deleting a customer deletes their orders): delete what refers to it by a

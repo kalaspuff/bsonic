@@ -254,7 +254,8 @@ orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)
 ```
 
 - Nothing loads, saves or deletes through a reference: `fetch()` one, `fetch_refs()` many (list
-  endpoints, GraphQL DataLoaders: never `fetch()` in a loop), save each instance, and delete what
+  endpoints, GraphQL DataLoaders: never `fetch()` in a loop), `lookup(Order.customer, into=...)` in
+  aggregations, save each instance, and delete what
   refers to a document with `delete_many(Order.customer == ada)`.
 - `fetch()` reads through the client passed, else what read the holder, else the default client;
   a dangling reference fetches `None`. `ref.value` without a fetch raises `RefNotFetchedError`.
@@ -581,6 +582,7 @@ top = await (
 
 Stages: `match()`, `sort()`, `skip()`, `limit()`, `group(by, **accumulators)`,
 `project(Model, **fields)`, `unwind(path)`, `lookup(Other, local=..., foreign=..., into=...)`,
+`lookup(Order.customer, into=...)` (a path of references: joins their target by id),
 `stage(bsonic.raw_pipeline([...]))`, `into(Model)`. Accumulators: `bsonic.count()`, `sum()`,
 `avg()`, `min()`, `max()`, `first()`, `last()`, `push()`, `add_to_set()` (`bsonic.sum`, `min`
 and `max` are not in `from bsonic import *`). Paths are checked at each stage, and `into()` checks
