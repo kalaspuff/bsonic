@@ -342,10 +342,13 @@ class Query[M: _Persistence]:
                 attribute, which partial instances always read.
         """
         keys = self._stored_keys(paths, "exclude")
-        kept = keys & self._always_read()
+        always = self._always_read()
+        kept = [path._python for path in paths if str(path) in always]
         if kept:
+            model = self._repository.model_class.__name__
             raise ValueError(
-                f"exclude() cannot leave out {', '.join(sorted(kept))}: partial instances always read the id, the "
+                f"exclude() cannot leave out {', '.join(f'{model}.{name}' for name in kept)}: partial instances always "
+                "read the id, the "
                 "version, the shard key and the type attribute, so that save() checks the version and targets one "
                 "shard"
             )
@@ -422,7 +425,7 @@ class Query[M: _Persistence]:
         for path in paths:
             if not isinstance(path, Path):
                 raise TypeError(f"{method}() takes fields of {name} ({name}.field), got {type(path).__name__}")
-            typed = cast("Path[Any]", path)
+            typed = path
             if typed._root != _ABSOLUTE or typed._positional():
                 raise TypeError(f"{method}() takes fields of {name} ({name}.field), not {typed!r}")
             context.key(typed)  # a path of this model (or of a class of its hierarchy)
@@ -440,11 +443,12 @@ class Query[M: _Persistence]:
         """The stored keys that partial instances always have: id, version, shard key and type attribute."""
         repository = self._repository
         model = repository.model_class
-        keys = {"_id"}
+        fields = schema_of(model).fields
+        specs = [fields["id"], *(fields[name.split(".", 1)[0]] for name, _, _ in repository._shard_key)]
         version = schema_of(model).auto.get("version")
         if version is not None:
-            keys.add(version.stored)
-        keys.update(stored.split(".", 1)[0] for _, stored, _ in repository._shard_key)
+            specs.append(version)
+        keys = {key for spec in specs for key in (spec.stored, *spec.info.read_names)}
         from bsonic.aggregation import _entity_key
 
         entity = _entity_key(model)
@@ -496,7 +500,6 @@ class Query[M: _Persistence]:
         if self._into is None and not self._read():
             return self._repository._load(data)
         return self._load_batch(_core.RawBatch.from_documents([data]), "raise")[0]
-
 
     def _filter(self, conditions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         parts = list(self._conditions) if conditions is None else conditions

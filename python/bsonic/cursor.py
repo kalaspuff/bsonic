@@ -26,7 +26,8 @@ if TYPE_CHECKING:
 
 __all__ = ["Cursor", "RawBatch", "RawBatchCursor", "RawDocument"]
 
-Mapping.register(RawDocument)  # a read-only mapping, built natively (isinstance(raw, Mapping))
+# A read-only mapping, built natively: isinstance(document, Mapping) holds.
+Mapping.register(RawDocument)  # pyrefly: ignore[missing-attribute]
 
 type Document = dict[str, Any]
 type Start[T] = Callable[[], Awaitable[tuple[T, CoreCursor[T] | None]]]

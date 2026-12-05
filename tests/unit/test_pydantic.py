@@ -817,3 +817,20 @@ def test_without_pydantic_the_extra_is_named() -> None:
         )
         == "bsonic.PydanticModel needs pydantic: uv add 'bsonic[pydantic]'"
     )
+
+
+def test_pydantic_models_refuse_partial_reads_and_project_into_pydantic_classes() -> None:
+    customers = bsonic.Client("mongodb://127.0.0.1:1/app").model(Customer)
+    for method in (customers.find().only, customers.find().exclude):
+        with pytest.raises(TypeError, match=r"a pydantic model's instances are whole .* with project\(\)"):
+            method(Customer.name)  # type: ignore[arg-type]
+
+    class Card(BaseModel):
+        name: str
+        nickname: str | None = None
+
+    projected = customers.find().project(Card)
+    assert projected._query._projection() == {"_id": 0, "name": 1, "nickname": 1}
+    assert customers.find().read_only()._read() == 2  # read_only() reads pydantic models too
+    with pytest.raises(TypeError, match="Customer is a model"):
+        customers.find().project(Customer)

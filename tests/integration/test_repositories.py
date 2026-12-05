@@ -902,6 +902,214 @@ async def test_repositories_of_subclasses_see_their_documents_only(models: bsoni
     del pip
 
 
+# ---- partial and shaped reads --------------------------------------------------------------------
+
+
+class Booking(bsonic.Model, collection="bookings"):
+    starts: Attr[int]
+    ends: Attr[int]
+    room: Attr[str] = field(default="")
+    owner: Attr[ObjectId]
+    version: Attr[str] = bsonic.version()
+
+    shard_key = bsonic.ShardKey("owner", "id")
+
+    @bsonic.validator
+    def ends_after_start(self) -> None:
+        if self.ends <= self.starts:
+            raise ValueError("ends must be after starts")
+
+
+class Card(bsonic.Document):
+    id: Attr[ObjectId] = field(stored_name="_id")
+    name: Attr[str]
+    age: Attr[int | None] = field(default=None)
+
+
+async def test_only_reads_partial_instances_that_save_the_fields_they_read(models: bsonic.Client) -> None:
+    made = await make_users(models, 3)
+    users = models.model(User)
+    made[0].tags = ["a"]
+    made[0].address = Address(street="s", city="c")
+    await made[0].save()
+    query = users.find().sort(User.email)
+    with bsonic.collect() as usage:
+        cards = await query.only(User.name, User.age).all()
+    assert usage.records[0].command == "find"
+    assert [card.name for card in cards] == [user.name for user in made]
+    card = cards[0]
+    assert (card.id, card.version) == (made[0].id, made[0].version)  # always read
+    with pytest.raises(bsonic.FieldNotLoadedError, match=r"User\.email was not read: a projection left it out"):
+        card.email  # noqa: B018
+    with pytest.raises(AttributeError):
+        card.tags  # noqa: B018
+    assert "email" not in repr(card)
+    # save() writes the changes to the fields it read, checks the version, and leaves the others.
+    card.name = "Renamed"
+    card.age = 4
+    await card.save()
+    whole = await users.get_or_raise(card.id)
+    assert (whole.name, whole.age, whole.email, whole.tags, whole.address) == (
+        "Renamed",
+        4,
+        made[0].email,
+        ["a"],
+        Address(street="s", city="c"),
+    )
+    assert card.version == whole.version != made[0].version
+    with pytest.raises(bsonic.FieldNotLoadedError):
+        card.email  # noqa: B018
+    stale = await query.only(User.name).first()
+    assert stale is not None
+    await users.update(whole, User.visits.increment())
+    stale.name = "Late"
+    with pytest.raises(bsonic.VersionConflictError):
+        await stale.save()
+    # Writes of the whole document refuse it; refresh() reads it whole.
+    with pytest.raises(
+        ValueError, match=r"User\.put\(\): this instance holds only the fields only\(\) or exclude\(\) read"
+    ):
+        await users.put(card)
+    with pytest.raises(ValueError, match=r"create\(\) writes the document whole"):
+        await users.create(card)
+    with pytest.raises(ValueError, match="holds only the fields a projection read"):
+        card.copy()
+    await card.refresh()
+    assert card.email == made[0].email
+    card.email = "new@example.com"
+    await users.put(card)
+    # update() of a partial instance refills it with the whole document it returns.
+    other = await users.find(User.id == card.id).only(User.name).one()
+    await other.update(User.visits.increment())
+    assert (other.visits, other.email) == (2, "new@example.com")
+
+
+async def test_exclude_reads_every_other_field(models: bsonic.Client) -> None:
+    await make_places(models)
+    places = models.model(Place)
+    slim = await places.find().sort(Place.id).exclude(Place.tags, Place.address).all()
+    assert [(place.id, place.kind) for place in slim] == [("p1", "cafe"), ("p2", "bar"), ("p3", "cafe"), ("p4", "park")]
+    with pytest.raises(bsonic.FieldNotLoadedError, match=r"Place\.tags"):
+        slim[0].tags  # noqa: B018
+    slim[0].rating = 5.0
+    await slim[0].save()
+    whole = await places.get_or_raise("p1")
+    assert (whole.rating, whole.tags, whole.address) == (5.0, ["wifi", "quiet"], Address(street="a", city="Oslo"))
+    # A page reads its sort fields, which its cursor takes from the last document.
+    page = await places.find().sort(Place.address.city).exclude(Place.address, Place.tags).page_size(2).page()
+    assert [place.id for place in page] == ["p3", "p2"]
+    assert page.items[1].address == Address(street="b", city="Lund")
+    rest = await places.find().sort(Place.address.city).exclude(Place.address).page_size(2).after(page.cursor).page()
+    assert [place.id for place in rest] == ["p1", "p4"]
+
+
+async def test_partial_instances_keep_the_shard_key_and_the_type_attribute(
+    models: bsonic.Client, topology: str
+) -> None:
+    if topology == "sharded":
+        await models.shard_collection(Booking)
+    bookings = models.model(Booking)
+    owner = ObjectId()
+    booking = await bookings.create(Booking(starts=1, ends=2, room="a", owner=owner))
+    partial = await bookings.find().only(Booking.room).one()
+    assert (partial.owner, partial.version) == (owner, booking.version)
+    partial.room = "b"
+    await partial.save()  # targets its shard; the validator reads fields not read, so it does not judge
+    assert (await stored(models, Booking, booking.id))["room"] == "b"
+    times = await bookings.find().only(Booking.starts, Booking.ends).one()
+    times.ends = 0
+    with pytest.raises(bsonic.ValidationError, match="ends must be after starts"):
+        await times.save()
+    # A partial read of a polymorphic model reads the type attribute: documents keep their class.
+    await models.model(Dog).create(Dog(name="Rex", tricks=3))
+    await models.model(Cat).create(Cat(name="Tom"))
+    animals = await models.model(Animal).find().sort(Animal.name).only(Animal.name).all()
+    assert [(type(animal).__name__, animal.name) for animal in animals] == [("Dog", "Rex"), ("Cat", "Tom")]
+    with pytest.raises(bsonic.FieldNotLoadedError, match=r"Dog\.tricks"):
+        animals[0].tricks  # noqa: B018  # type: ignore[attr-defined]
+    dogs = await models.model(Animal).find().only(Dog.tricks).all()
+    assert sorted(getattr(animal, "tricks", None) or 0 for animal in dogs if isinstance(animal, Dog)) == [3]
+
+
+async def test_read_only_instances_keep_no_bytes_and_write_by_id(models: bsonic.Client) -> None:
+    made = await make_users(models, 2)
+    users = models.model(User)
+    first, second = await users.find().sort(User.email).read_only().all()
+    assert (first.email, first.is_loaded) == (made[0].email, False)
+    first.name = "Changed"
+    with pytest.raises(ValueError, match=r"User\.save\(\): this instance was read with read_only\(\)"):
+        await first.save()
+    with pytest.raises(ValueError, match=r"User\.update\(\): this instance was read with read_only\(\)"):
+        await first.update(User.visits.increment())
+    with pytest.raises(ValueError, match="read with read_only"):
+        await first.increment(User.visits)
+    await users.update(first.id, User.visits.increment())
+    # delete() checks the version read: the update by id changed it.
+    with pytest.raises(bsonic.VersionConflictError):
+        await first.delete()
+    assert await second.delete() is not None
+    # put() writes it whole, and binds it as a write does.
+    again = await users.find().read_only().one()
+    again.name = "Put"
+    await users.put(again)
+    again.name = "Saved"
+    await again.save()
+    assert (await users.get_or_raise(again.id)).name == "Saved"
+    partial = await users.find().only(User.name).read_only().one()
+    with pytest.raises(ValueError, match="read_only"):
+        await partial.save()
+    await partial.refresh()
+    partial.name = "Whole"
+    await partial.save()
+    assert (await users.get_or_raise(partial.id)).name == "Whole"
+
+
+async def test_project_reads_the_fields_of_a_smaller_class(models: bsonic.Client) -> None:
+    made = await make_users(models, 4)
+    users = models.model(User)
+    query = users.find().sort(User.email)
+    cards = await query.project(Card).all()
+    assert cards == [Card(id=user.id, name=user.name, age=user.age) for user in made]
+    assert await users.find(User.email == made[0].email).project(Card).one() == cards[0]
+    assert await users.find(User.email == "nobody").project(Card).first() is None
+    assert [card.id async for card in query.skip(2).project(Card)] == [made[2].id, made[3].id]
+    async with query.project(Card).cursor() as cursor:
+        assert [card.id async for card in cursor] == [user.id for user in made]
+    page = await query.page_size(3).project(Card).page()
+    assert page.items == cards[:3]
+    assert await query.page_size(3).after(page.cursor).project(Card).all() == cards[3:]
+
+    class Named(bsonic.Document):
+        name: Attr[str]
+
+    assert await query.limit(2).project(Named).all() == [Named(name=user.name) for user in made[:2]]
+    # A document that does not fit is decoded with on_decode_error, as reads of instances are.
+    await users.collection.insert_one({"email": "zzz", "name": 5})
+    with pytest.raises(bsonic.DocumentDecodeError, match="name"):
+        await query.project(Named).all()
+    assert len(await query.on_decode_error("skip").project(Named).all()) == 4
+
+
+async def test_raw_reads_raw_documents(models: bsonic.Client) -> None:
+    made = await make_users(models, 2)
+    users = models.model(User)
+    documents = await users.find().sort(User.email).only(User.email).raw().all()
+    first = documents[0]
+    assert isinstance(first, bsonic.RawDocument)
+    assert dict(first) == {"_id": made[0].id, "email": made[0].email, "version": made[0].version}
+    assert (first["email"], first.get("name"), "email" in first, len(first)) == (made[0].email, None, True, 3)
+    assert list(first.keys()) == ["_id", "email", "version"]
+    with pytest.raises(KeyError):
+        first["name"]
+    assert "example.com" not in repr(first)
+    whole = await users.find(User.email == made[1].email).raw().first()
+    assert whole is not None
+    assert whole.decode() == await stored(models, User, made[1].id)
+    assert bytes(whole) == bytes(bsonic.RawDocument(bytes(whole)))
+    await users.collection.insert_one({"email": 5})  # raw documents are not decoded into the model
+    assert len([document async for document in users.find().raw()]) == 3
+
+
 # ---- the rest ------------------------------------------------------------------------------------
 
 
