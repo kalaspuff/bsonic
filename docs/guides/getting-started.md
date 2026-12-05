@@ -109,6 +109,86 @@ A model's collection is in the database of the connection string (`/app`) or of
 `Client(default_database="app")`, unless its class names one (`database="app"`). Its fields are checked when they are set, and documents that do
 not fit are refused when they are read.
 
+## Without passing the client
+
+Every model call above takes the client first. It is optional: a call without one uses the
+client of the innermost `bsonic.use(client)` block of the current context, else the
+process-wide default that `bsonic.set_default_client(client)` sets:
+
+<!-- check-setup
+from datetime import datetime
+
+from bsonic import Attr, field
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str]
+    name: Attr[str] = field(min_length=1)
+    created_at: Attr[datetime] = bsonic.created_at()
+-->
+<!-- check -->
+```python
+with bsonic.use(client):  # this block, and the tasks created in it
+    ada = await User.create(email="ada@example.com", name="Ada")
+    same = await User.get(ada.id)  # User | None, as User.get(client, ada.id)
+    found = await User.find(User.name == "Ada").first()
+    await User(email="bo@example.com", name="Bo").create()
+
+bsonic.set_default_client(client)  # everywhere else in the process
+bsonic.set_default_client(None)  # clears it
+```
+
+* A client (or a session) passed explicitly always wins over a `use()` block, and a block over
+  the process-wide default. Without any of them, the call raises `TypeError` before any I/O.
+* Blocks nest (the innermost wins), and concurrent tasks do not see each other's. A thread sees
+  a block only when it runs in a copy of the context: `asyncio.to_thread` copies it, and so does
+  `threading.Thread` on free-threaded Python 3.14+ (`sys.flags.thread_inherit_context`).
+* Instances read or written without a client are bound to the client that did it, like any
+  other: their `save()`, `update()` and `delete()` go there, also after the block. A new
+  instance that nothing read or wrote writes through the current client
+  (`await User(...).save()`).
+* `bsonic.current_client()` returns the client a call without one would use, for what is not a
+  model call: `async with bsonic.current_client().transaction() as tx: ...`.
+* `use()` takes a client, not a session: in a transaction's function, pass the session to each
+  call (`await User.get(session, user_id)`); a call without one is not in the transaction.
+* Applications with several clients keep passing them, and so do repository subclasses
+  (`UserRepository(client)`).
+
+### Web applications
+
+A `bsonic.use(client)` block in a web framework's lifespan does not reach request handlers: ASGI
+servers such as Uvicorn run the lifespan in a task of its own, and requests in other tasks, which
+never see the lifespan's context. Set the process-wide default there instead, and clear it before
+the client closes:
+
+```python
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async with bsonic.Client(settings.mongodb_uri) as client:
+        bsonic.set_default_client(client)
+        try:
+            yield
+        finally:
+            bsonic.set_default_client(None)
+```
+
+Or wrap each request in `use()` with a middleware, for example to pick a client per request:
+
+```python
+class DefaultClient:
+    def __init__(self, app: ASGIApp, client: bsonic.Client) -> None:
+        self.app, self.client = app, client
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        with bsonic.use(self.client):
+            await self.app(scope, receive, send)
+```
+
+Set the default in each worker process, after any `fork()`, as the client itself is created
+there. In tests, wrap each test in `with bsonic.use(memory_client):` (a fixture that yields inside
+the block): tests stay apart, also when they run concurrently in one event loop, while the
+process-wide default would be shared by every test of the process.
+
 ## Next
 
 * [Modeling](modeling.md): fields and their types, validation, embedded documents, polymorphic

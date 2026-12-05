@@ -442,7 +442,7 @@ class Order(bsonic.Model, collection="orders", change_stream_images=True):
 | `instance.to_document()` | The document as stored: stored names, the id first, enums as their values |
 | `Model.from_document(document)` | An instance of a stored document (of the class its entity names) |
 | `instance.to_dict()` | The values by Python name, embedded documents as dicts |
-| `instance.copy(**changes)` | A new, unsaved instance with the same values and the same id (the fields bsonic sets start empty, and undeclared keys stay behind); `copy(id=bsonic.ObjectId())` for a new document. It is not bound to a repository (its `save()` raises `RuntimeError`): write it with a repository's `create()` or `put()` |
+| `instance.copy(**changes)` | A new, unsaved instance with the same values and the same id (the fields bsonic sets start empty, and undeclared keys stay behind); `copy(id=bsonic.ObjectId())` for a new document. It is not bound to a repository: write it with a repository's `create()` or `put()`, or its own `create(client)`; without a client, its methods use the [current client](repositories.md#without-passing-the-client), and raise `RuntimeError` when there is none |
 | `instance.validate()` | Every field and model validator again |
 | `copy.copy()`, `copy.deepcopy()`, `copy.replace()` (Python 3.13+), `pickle` | Exact duplicates, bound to the instance's repository and its stored document (an unpickled one is not bound) |
 | `==` | The same class and the same values; instances are not hashable |
