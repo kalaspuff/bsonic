@@ -835,12 +835,16 @@ def lint_indexes(
 
 
 def _shard_keys(model: type) -> tuple[tuple[str, int | str], ...]:
-    """The stored keys of the shard key of a model's collection (empty when it has none)."""
+    """The stored keys of the shard key of a model's collection that an index of its own supports.
+
+    Empty when it has none, and for the id alone (ascending), which the ``_id_`` index supports.
+    """
     key = shard_key_of(model)
     if key is None:
         return ()
     root = collection_root(model)
-    return tuple((_stored(root, field, f"{root.__name__}.shard_key")[0], kind) for field, kind in key.keys)
+    stored = tuple((_stored(root, field, f"{root.__name__}.shard_key")[0], kind) for field, kind in key.keys)
+    return () if stored == (("_id", 1),) else stored  # the _id_ index supports that: no other index does
 
 
 def _allowed(index: DeclaredIndex) -> tuple[str, ...]:

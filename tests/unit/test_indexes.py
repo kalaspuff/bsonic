@@ -672,6 +672,16 @@ def test_an_index_declared_for_the_shard_key_is_not_linted() -> None:
     assert set(lint_of(Other)) == {"_id_1_region_1"}
 
 
+def test_a_shard_key_on_the_id_alone_exempts_no_index() -> None:
+    class ById(bsonic.Model, collection="lint_sharded_by_id"):
+        region: Attr[str]
+        shard_key = bsonic.ShardKey("id")  # the _id_ index supports it
+        alone = bsonic.Index("id", name="alone")
+        with_region = bsonic.Index("id", "region")
+
+    assert set(lint_of(ById)) == {"alone", "_id_1_region_1"}
+
+
 def test_the_indexes_of_fields_are_linted_too() -> None:
     class Thing(bsonic.Model, collection="lint_fields"):
         a: Attr[int] = field(index=True)
