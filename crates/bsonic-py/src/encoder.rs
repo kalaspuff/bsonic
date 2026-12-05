@@ -14,8 +14,8 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDict, PyFloat, PyFrozenSet, PyInt, PyIterator, PyList,
-    PyModule, PySet, PyString, PyTuple,
+    PyBool, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDict, PyFloat, PyFrozenSet, PyInt, PyIterator,
+    PyList, PyModule, PySet, PyString, PyTuple,
 };
 
 use crate::codec::{At, Encoded, Encoder, MAX_DEPTH, Segment, millis_of, python, refuse, type_name};
