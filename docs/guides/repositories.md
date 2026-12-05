@@ -113,6 +113,9 @@ awaited. Queries are immutable, so they can be kept and extended; each builder r
 | `hint(index)`, `comment(text)`, `timeout(seconds)` | MongoDB's `hint` (an index declared on the model, `hint(User.by_email)`, its name or its keys), `comment` and `maxTimeMS` |
 | `on_decode_error(policy)` | What to do with a document that does not fit the model ([below](#documents-that-do-not-fit)) |
 | `page_size(n)`, `after(cursor)` | [Pages](#pages) |
+| `only(*fields)`, `exclude(*fields)` | Partial instances: only these fields, or all but these ([below](#partial-and-shaped-reads)) |
+| `read_only()` | Instances that keep no copy of their document, for reads that never save ([below](#partial-and-shaped-reads)) |
+| `project(Class)`, `raw()` | The documents as instances of a smaller class, or as `bsonic.RawDocument`s: call them last ([below](#partial-and-shaped-reads)) |
 
 | Read | Returns |
 | --- | --- |
@@ -174,6 +177,57 @@ limit and hint; the ids are decoded with the model's id type.
 `[]`, `first()` returns `None`, `count()` returns 0, `exists()` returns `False`, `one()` raises
 `DocumentNotFoundError`, and nothing is sent. MongoDB reads a limit of 0 as no limit, so bsonic
 never sends one.
+
+### Partial and shaped reads
+
+A read that needs a few fields of large documents reads only those, and decodes only those.
+
+<!-- check -->
+```python
+class UserCard(bsonic.Document):  # or a pydantic BaseModel
+    name: Attr[str]
+    email: Attr[str]
+
+
+cards = await users.find(User.age >= 18).only(User.name, User.email).all()  # partial User instances
+lean = await users.find().exclude(User.tags).all()  # every field but tags
+summaries = await users.find(User.age >= 18).project(UserCard).all()  # list[UserCard]
+async for user in users.find().read_only():  # instances that keep no copy of their document
+    print(user.name)
+async for document in users.find().only(User.email).raw():  # bsonic.RawDocument
+    print(document["email"])
+```
+
+- **`only()` and `exclude()`** read partial instances of the model. They always read the id, the
+  version, the shard key and the type attribute of a polymorphic model, so `save()` still checks
+  the version and targets one shard, and documents keep their class; `exclude()` refuses those
+  (`ValueError`). They take top-level fields: for part of an embedded document, read the field
+  that holds it, or project into a smaller class. A later call replaces an earlier one.
+- A field that was not read raises `bsonic.FieldNotLoadedError`, an `AttributeError` that names
+  it. `save()` writes only the changes to the fields it read (and to fields you assign); the
+  others stay as stored. `put()`, `create()` and `copy()` refuse a partial instance, in batches
+  and transactions too, since they would store the document without the fields not read;
+  `refresh()` and `update()` make it whole. Model validators that read a field not read do not
+  judge it, and `after_load` hooks run as for any read, so a hook that reads a field not read
+  raises. Pydantic models refuse `only()` and `exclude()`, since pydantic validates whole
+  instances: project into a smaller class instead.
+- **`read_only()`** instances keep no copy of their document's bytes, which `save()` compares
+  with, so reads of many documents allocate less. `save()` and `update()` (`increment()` and the
+  other instance updates too) refuse them with `ValueError`; `delete()` (checking the version
+  read), `put()`, `refresh()` and writes by id (`users.update(user.id, ...)`) work. It goes with
+  `only()` and `exclude()`.
+- **`project(Class)`** reads only the fields of a smaller `bsonic.Document` or pydantic
+  `BaseModel` and returns its instances, unbound: the typed way to shape API responses. Its
+  fields take the names the model stores (`field(stored_name="_id")` for the id, or
+  `bsonic.StoredName("_id")` on a pydantic field), and a required field the model does not store is refused with `TypeError`.
+  Documents decode as instances of the model do, with `on_decode_error()`. It returns a
+  `ProjectedQuery` with `first()`, `one()`, `all()`, `page()` and iteration, so build the
+  query first.
+- **`raw()`** returns `bsonic.RawDocument`s: read-only mappings over the BSON bytes, decoded one
+  value at a time on access, as stored (stored names, undeclared keys). `bytes(document)` is
+  the BSON, ready to pass on. `only()` and `exclude()` apply; `on_decode_error()` does not.
+- A page reads the fields of its sort too, whole, since its cursor takes their values from the
+  last document.
 
 Groups, lookups and other pipelines are aggregations: `users.aggregate()`
 ([Aggregations of models](aggregation.md)).

@@ -974,6 +974,10 @@ async def test_only_reads_partial_instances_that_save_the_fields_they_read(model
         await users.create(card)
     with pytest.raises(ValueError, match="holds only the fields a projection read"):
         card.copy()
+    batch = models.batch_writer()
+    batch.put(card)  # batches and transactions prepare their writes as the repository does
+    with pytest.raises(ValueError, match=r"put\(\) writes the document whole"):
+        await batch.flush()
     await card.refresh()
     assert card.email == made[0].email
     card.email = "new@example.com"

@@ -26,6 +26,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **Partial and shaped reads** ([ADR 0029](docs/adr/0029-partial-and-shaped-reads.md)).
+  `Query.only(*fields)` and `Query.exclude(*fields)` read partial instances, which always read the
+  id, the version, the shard key and the type attribute: a field not read raises
+  `FieldNotLoadedError`, `save()` writes only the changes to the fields read, and `put()`,
+  `create()` and `copy()` refuse them. `Query.read_only()` reads instances that keep no copy of
+  their bytes, which `save()` and `update()` refuse. `Query.project(Class)` reads only the fields of
+  a smaller `bsonic.Document` or pydantic `BaseModel` into its instances, and `Query.raw()` reads
+  `bsonic.RawDocument`s, now read-only mappings decoded on access (`RawBatch.raw_documents()`
+  builds them). Reading 10,000 documents takes 0.18-0.65 of the client CPU of a whole read
+  ([performance](docs/guides/performance.md#reading-less)).
 - **Distinct values, ids and empty queries** ([ADR 0028](docs/adr/0028-distinct-values-ids-and-empty-queries.md)).
   `Query.distinct(path)` reads the distinct values of a field among the documents a query matches
   (MongoDB's `distinct`), typed by the path and decoded with the field's type: a `list[str]` field

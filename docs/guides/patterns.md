@@ -309,6 +309,11 @@ assert await bo_notes.mine(Note.text.contains_text("note")).all() == []
 
 ## Read models and counters
 
+A read model that is a few fields of a larger document need not be a collection of its own:
+`project(Summary)` reads just those fields into a smaller class, and `distinct()` and `ids()`
+read the values of one field or the ids alone
+([partial and shaped reads](repositories.md#partial-and-shaped-reads)).
+
 A counter is a document that many requests increment, which is what an atomic update is for: the
 increment is applied by the server to whatever the stored value is, so concurrent requests never
 lose one. `update()` with an id and `upsert=True` creates the counter at its first increment:

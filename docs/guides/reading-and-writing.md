@@ -56,7 +56,12 @@ async for batch in events.find_raw_batches({"day": {"$eq": day}}, batch_size=10_
     print(len(batch), batch.nbytes)   # how many documents, how many bytes
     rows = batch.decode()             # dicts, as find() returns them
     first = batch.documents()[0]      # one document's BSON bytes
+    raw = batch.raw_documents()[0]    # a bsonic.RawDocument: raw["day"] decodes one value
 ```
+
+A `bsonic.RawDocument` is a read-only mapping over one document's BSON: indexing, `get()`, `in`,
+`len()`, iteration and `items()` decode a value as it is read, and `bytes(raw)` is the BSON.
+Queries of models read them with `raw()` ([partial and shaped reads](repositories.md#partial-and-shaped-reads)).
 
 `sort` takes a mapping (`{"age": -1, "name": 1}`) or `(field, direction)` pairs, in order of
 priority; `projection` a mapping (`{"_id": 0, "name": 1}`) or the names of the fields to include

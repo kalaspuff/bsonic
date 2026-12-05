@@ -357,7 +357,12 @@ repository an instance is bound to.
 * **Reads** fetch raw BSON (`find_raw_batches()`, `find_one` of raw bytes) and decode it with the
   class's plan, which binds each instance to the repository and keeps the document's bytes in
   slots. A query (`query.py`) compiles its conditions into one filter when it is read; its cursor
-  keeps the next batch in flight in a task of its own (`_ReadAhead`).
+  keeps the next batch in flight in a task of its own (`_ReadAhead`). `only()` and `exclude()`
+  send a projection and decode partially (fields not read stay empty), `read_only()` decodes
+  without keeping the bytes, and each instance records how it was read in its `_bsonic_read`
+  slot, which `save()`, `put()`, `create()` and `update()` consult; `project()` and `raw()` read
+  into a smaller class's plan or into `RawDocument`s (`ProjectedQuery`;
+  [ADR 0029](adr/0029-partial-and-shaped-reads.md)).
 * **Writes of one document** run the hooks and validators, set the automatic fields, encode the
   instance in Rust and send one command, whose filter holds the id, the version read, the
   condition and the guards. `save()` sends the difference that `diff_documents()` (`encoder.rs`)
