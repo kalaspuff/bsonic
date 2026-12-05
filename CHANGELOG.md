@@ -39,6 +39,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **The id under any name** ([ADR 0030](docs/adr/0030-the-id-under-any-name.md),
+  [#84](https://github.com/kalaspuff/bsonic/issues/84)). Any one field of a model may be its id,
+  stored as `_id`: `slug: Attr[str] = bsonic.id_field()`, `field(stored_name="_id")`, or
+  `Annotated[..., bsonic.Id()]` and `bsonic.StoredName("_id")` on a pydantic model, where they
+  raised `TypeError` ("name it id"). Everything that knows the id follows the field: `get()`,
+  `batch_get()`, `ids()`, conditions and sorts on its path (sent as `_id`), the writes of
+  instances, batches, transactions, partial reads, page cursors, shard keys and change events. Such
+  a model has no field `id` (`Model.id` raises `AttributeError` naming the id; there is no alias),
+  and a field named `id` that it declares is an ordinary one, stored as `id`, with indexes of its
+  own: an `ObjectId` `internal_id` as `_id` next to an application id `id` with a unique index. The
+  field named `id` stays the id when no other field is declared one. Two ids, and an id with
+  `unique=True`/`index=True` (`Unique()`, `Indexed()`), raise `TypeError` when the class is
+  created; an embedded document's `id_field()` too.
 - **Partial and shaped reads** ([ADR 0029](docs/adr/0029-partial-and-shaped-reads.md)).
   `Query.only(*fields)` and `Query.exclude(*fields)` read partial instances, which always read the
   id, the version, the shard key and the type attribute: a field not read raises

@@ -169,8 +169,8 @@ class Signup(bsonic.Model, collection="signups", validate_reads=True):
 
 ## The id
 
-Every model has the field `id`, stored as `_id`: a new `ObjectId` for each new instance. A model
-redeclares it for another type:
+Every model has an id, stored as `_id`. By default it is the field `id`: a new `ObjectId` for each
+new instance. A model redeclares it for another type:
 
 ```python
 class Country(bsonic.Model, collection="countries"):
@@ -181,9 +181,47 @@ class Device(bsonic.Model, collection="devices"):
     id: Attr[UUID] = bsonic.id_field(default_factory=uuid4)
 ```
 
-An id cannot be `None`, `Any` or an array, and cannot change once stored. Type checkers see the
-inherited id as `Any`, so that models can redeclare it; a model that wants its ObjectId typed
-redeclares it too: `id: Attr[bsonic.ObjectId] = bsonic.id_field(default_factory=bsonic.ObjectId)`.
+Any one field can be the id instead, by name: `bsonic.id_field()` on it, or `field(stored_name="_id")`
+(`Annotated[..., bsonic.Id()]` or `bsonic.StoredName("_id")` on a pydantic model). The model then
+has no field `id`, and a field named `id` that it declares is an ordinary one, stored as `id`:
+
+<!-- check-setup
+from bsonic import Attr, field
+-->
+<!-- check -->
+```python
+class Product(bsonic.Model, collection="products"):
+    sku: Attr[str] = bsonic.id_field(min_length=3)  # stored as _id
+    name: Attr[str]
+
+
+class Account(bsonic.Model, collection="accounts"):
+    internal_id: Attr[bsonic.ObjectId] = field(stored_name="_id", default_factory=bsonic.ObjectId)
+    id: Attr[str] = field(unique=True)  # the application's id: a field with a unique index
+
+
+lamp = await Product.create(client, sku="lamp", name="Lamp")
+assert await Product.get(client, "lamp") == lamp  # get() takes the id, whatever its name
+lamps = await Product.find(client, Product.sku >= "l").sort(Product.sku).all()  # {"_id": {"$gte": "l"}}
+account = await Account.create(client, id="acc-1")
+assert await Account.find(client, Account.id == "acc-1").one() == account  # the field id, by its index
+```
+
+Everything that knows the id follows the field: `get()`, `batch_get()`, `ids()`, the filters of
+writes, batches and transactions, partial reads (which always read it), page cursors, shard keys,
+change events and the in-memory MongoDB. On such a model `Product.id` and `lamp.id` raise
+`AttributeError` that names the id: there is no alias, so `id` means one field on every model.
+
+An id cannot be `None`, `Any` or an array, cannot change once stored, and takes no `unique=True` or
+`index=True` (MongoDB's `_id` index is both). A model has one id: two fields declared the id, or a
+subclass that declares another, raise `TypeError` when the class is created.
+
+Type checkers see the inherited id as `Any`, so that models can redeclare it; a model that wants its
+ObjectId typed redeclares it too: `id: Attr[bsonic.ObjectId] = bsonic.id_field(default_factory=bsonic.ObjectId)`.
+They know the id only by the name `id`: on a model whose id has another name they still accept
+`Product.id` and `Product(id=...)`, which fail when they run, and type `ids()` by the field `id`
+(`list[Any]` without one; `find().distinct(Account.internal_id)` is typed by the id's field).
+[ADR 0030](../adr/0030-the-id-under-any-name.md) has the reasons.
 
 ## Fields that bsonic sets
 

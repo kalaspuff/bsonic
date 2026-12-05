@@ -955,6 +955,102 @@ class Declared:
         self.owner = owner
 
 
+def resolve_id(
+    where: str, infos: dict[str, Declared], default: Declared | None, *, unique: str, index: str
+) -> dict[str, Declared]:
+    """The fields of a model with its id first: the field declared the id, else the field ``id``.
+
+    A field is declared the id by ``id_field()`` (``bsonic.Id()``) or by the stored name ``_id``.
+    Once one is, the default ``id`` (``default``, the ``ObjectId`` of ``bsonic.Model``) is no
+    field of the class, and a field named ``id`` that the class declares is an ordinary one. The
+    id's options become those of an id: stored as ``_id``, immutable.
+
+    ``unique`` and ``index`` are how the class declares those options, for messages
+    (``unique=True``, ``bsonic.Unique()``).
+
+    Raises:
+        TypeError: Two fields are declared the id, or the id declares an index of its own.
+    """
+    declared = [
+        attr
+        for attr, item in infos.items()
+        if item is not default and (item.info.role == "id" or item.info.stored_name == "_id")
+    ]
+    for attr in declared:
+        role = infos[attr].info.role
+        if role not in (None, "id"):
+            raise TypeError(
+                f"{where}.{attr}: the stored name _id is the id's, and bsonic sets {role} itself: give the field "
+                "another stored name"
+            )
+    if len(declared) > 1:
+        raise TypeError(
+            f"{where}: {' and '.join(declared)} are both declared the id; a model has one id: declare the "
+            "others with a stored name of their own"
+        )
+    if declared:
+        name = declared[0]
+        if name != "id" and default is not None and infos.get("id") is default:
+            del infos["id"]  # bsonic's default id: the model declares its own
+    elif "id" in infos:
+        name = "id"
+    else:
+        return infos
+    item = infos[name]
+    info = item.info
+    for option, text in (("unique", unique), ("index", index)):
+        if getattr(info, option):
+            raise TypeError(
+                f"{where}.{name}: the id is unique and indexed already (MongoDB's _id index): leave out {text}"
+            )
+    if info.role != "id" or info.stored_name != "_id" or not info.immutable:
+        info = copy.copy(info)
+        info.role = "id"
+        info.stored_name = "_id"
+        info.immutable = True
+        if item.owner is None:  # the class's own declaration: its owner is set once the class exists
+            item.info = info
+        else:
+            item = Declared(info, item.owner)
+    return {name: item, **{attr: other for attr, other in infos.items() if attr != name}}
+
+
+def subclasses(cls: type) -> list[type]:
+    """The subclasses of a model, at every depth, that bsonic built.
+
+    A class whose creation raised after Python made it (a pydantic model that bsonic refused
+    once pydantic had built it) stays among its base's subclasses while something holds it, such
+    as the traceback of its error: it has no fields of bsonic's, and is left out.
+    """
+    found: list[type] = []
+    pending = list(type.__subclasses__(cls))
+    while pending:
+        klass = pending.pop()
+        if klass not in found and "__bsonic_infos__" in type.__getattribute__(klass, "__dict__"):
+            found.append(klass)
+            pending.extend(type.__subclasses__(klass))
+    return found
+
+
+def check_same_id(where: str, base: type, infos: Mapping[str, Declared]) -> None:
+    """Refuses a subclass of a concrete model whose id is another field than its base's.
+
+    The documents of a polymorphic model share one collection, and its repositories one id.
+
+    Raises:
+        TypeError: The subclass declares another field the id.
+    """
+    options = type.__getattribute__(base, "__dict__").get("__bsonic_options__")
+    if options is None or options.abstract or not options.is_model:
+        return
+    ids = list(type.__getattribute__(base, "__bsonic_infos__"))[:1]
+    if ids and infos and next(iter(infos)) != ids[0]:
+        raise TypeError(
+            f"{where}: {next(iter(infos))} and {ids[0]} are both declared the id; a model has one id, and a subclass "
+            f"keeps the id of {base.__name__}"
+        )
+
+
 _IMMUTABLE_DEFAULTS: Final = (
     type(None),
     str,
@@ -1181,6 +1277,7 @@ class Schema:
         "cls",
         "fields",
         "hooks",
+        "id",
         "init_fields",
         "init_steps",
         "plan",
@@ -1205,6 +1302,8 @@ class Schema:
         self.init_steps = tuple(spec.step for spec in self.init_fields)
         self.abstract: bool = type.__getattribute__(cls, "__bsonic_options__").abstract
         self.auto = {spec.role: spec for spec in fields if spec.role in ("created_at", "updated_at", "version")}
+        #: The id of a model, whatever its name (``None`` for an embedded document).
+        self.id: FieldSpec | None = fields[0] if fields and fields[0].role == "id" else None
         self.plan = plan
         self.validators = tuple(validators)
         self.upgrades = tuple(upgrades)
@@ -1317,10 +1416,11 @@ def _build_fields(cls: type, models: Any) -> Schema:
         info = declared.info
         where = f"{name}.{attr}"
         role = info.role
-        if is_model and attr == "id":
-            role = "id"
-        elif role == "id":
-            raise TypeError(f"{where}: id_field() declares the field id; name it id")
+        if role == "id" and not is_model:
+            raise TypeError(
+                f'{where}: an embedded document has no id: declare the field with field() (field(stored_name="_id") '
+                "reads the _id of an aggregation's results)"
+            )
         annotation = _unwrap_attr(hints[attr])
         spec = resolve_type(annotation, where, info)
         stored = "_id" if role == "id" else (info.stored_name or attr)

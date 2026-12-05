@@ -153,9 +153,14 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 
 - Defaults go in `field(default=...)` (type checkers refuse a bare `= 0`). A field without a
   default is required; `X | None` makes `None` a value, not a default.
-- Every model has `id`, stored as `_id`: a new `ObjectId` by default. Redeclare it for another
-  type: `id: Attr[str] = bsonic.id_field()` (required), or
-  `id: Attr[UUID] = bsonic.id_field(default_factory=uuid4)`.
+- Every model has an id, stored as `_id`: the field `id`, a new `ObjectId` by default. Redeclare it
+  for another type: `id: Attr[str] = bsonic.id_field()` (required), or
+  `id: Attr[UUID] = bsonic.id_field(default_factory=uuid4)`. Or make another field the id:
+  `sku: Attr[str] = bsonic.id_field()` or `field(stored_name="_id")` (`Annotated[..., bsonic.Id()]`
+  on pydantic models); `get()`, conditions (`Product.sku == x` sends `_id`) and writes follow it, the
+  model has no `id` (`AttributeError`), and a field named `id` is an ordinary one
+  (`id: Attr[str] = field(unique=True)` next to `internal_id: Attr[ObjectId] = field(stored_name="_id",
+  default_factory=ObjectId)`). One id per model; it takes no `unique=`/`index=`.
 - Automatic fields: `bsonic.created_at()` (set by `create()`; `put()` and `save()` keep what the
   instance holds), `bsonic.updated_at()` (set on every write),
   `bsonic.version()` (`Attr[str]`, a token every write replaces: optimistic locking),

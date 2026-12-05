@@ -227,7 +227,7 @@ def _check_index(index: Index, where: str) -> None:
     if index.expire_after is not None:
         if len(keys) != 1:
             raise TypeError(f"{where}: a TTL index (expire_after=) has one key")
-        if keys[0][0] in ("id", "_id"):
+        if keys[0][0] == "_id":
             raise TypeError(f"{where}: a TTL index cannot be on the id")
         if index.expire_after > MAX_EXPIRE_AFTER:
             raise TypeError(f"{where}: expire_after is at most {MAX_EXPIRE_AFTER} seconds, got {index.expire_after:g}")
@@ -238,14 +238,9 @@ def _own(cls: type, kind: type) -> list[tuple[str, Any]]:
 
 
 def _subclasses(cls: type) -> list[type]:
-    found: list[type] = []
-    pending = list(type.__subclasses__(cls))
-    while pending:
-        klass = pending.pop()
-        if klass not in found:
-            found.append(klass)
-            pending.extend(type.__subclasses__(klass))
-    return found
+    from bsonic._schema import subclasses
+
+    return subclasses(cls)
 
 
 def collection_root(cls: type) -> type:
@@ -426,6 +421,8 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
             # A unique index takes a document without a value for null, once: index those with one.
             partial[stored] = {"$type": kinds[0] if len(kinds) == 1 else kinds}
             types[stored] = partial[stored]["$type"]
+    if index.expire_after is not None and keys[0][0] == "_id":  # the id, whatever its field's name
+        raise TypeError(f"{where}: a TTL index cannot be on the id")
     given = index.partial_filter
     if isinstance(given, Condition):
         given = _core.decode(_core.encode(compile_filter(given, cls)))  # plain values, as listIndexes returns them

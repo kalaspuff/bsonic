@@ -93,8 +93,9 @@ await users.refresh(user)  # reads it again, in place, from the primary
 many = await users.batch_get([id1, id2, id3])  # in the order given; missing ones left out
 ```
 
-An id is checked by the id field's type, and sent as `{"_id": {"$eq": id}}`. `batch_get()` sends
-`$in` for every thousand ids. A sharded model takes the values of its shard key as keywords, so
+An id is checked by the id field's type, and sent as `{"_id": {"$eq": id}}`, whatever the field's
+name (`sku: Attr[str] = bsonic.id_field()` makes `users.get("lamp")` read the document whose
+`_id` is `"lamp"`; [The id](modeling.md#the-id)). `batch_get()` sends `$in` for every thousand ids. A sharded model takes the values of its shard key as keywords, so
 that the read goes to one shard: `orders.get(order_id, customer_id=customer_id)`
 ([Shard keys](modeling.md#shard-keys)).
 
@@ -171,7 +172,9 @@ apply; the order does not matter to it. The reply is one document, so the values
 16 MiB: for more, group them in an [aggregation](aggregation.md).
 
 `ids()` reads the `_id` of each document the query finds, and nothing else, with its order, skip,
-limit and hint; the ids are decoded with the model's id type.
+limit and hint; the ids are decoded with the type of the model's id field, whatever its name. Type
+checkers type them by the field named `id`: on a model whose id is another field, use
+`distinct(Model.<id field>)` for a typed list, or annotate the result.
 
 `limit(0)` is no documents, as the Python slice `[:0]` is: `all()`, `ids()` and `distinct()` return
 `[]`, `first()` returns `None`, `count()` returns 0, `exists()` returns `False`, `one()` raises

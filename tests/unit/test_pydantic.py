@@ -175,10 +175,11 @@ def test_the_model_api_and_misplaced_markers_are_refused() -> None:
         class Bad(bsonic.PydanticModel, collection="bad"):
             save: int = 0  # pyrefly: ignore[bad-override]  # type: ignore[assignment]
 
-    with pytest.raises(TypeError, match=r"Bad2\.key: bsonic\.Id\(\) marks the field id; name it id"):
+    with pytest.raises(TypeError, match=r"Bad2: key and code are both declared the id; a model has one id"):
 
         class Bad2(bsonic.PydanticModel, collection="bad"):
             key: Annotated[str, bsonic.Id()]
+            code: Annotated[str, bsonic.StoredName("_id")]
 
     with pytest.raises(TypeError, match=r"bsonic\.CreatedAt\(\) marks a field of datetime \| None with the default"):
 
@@ -834,6 +835,119 @@ def test_pydantic_models_refuse_partial_reads_and_project_into_pydantic_classes(
     assert customers.find().read_only()._read() == 2  # read_only() reads pydantic models too
     with pytest.raises(TypeError, match="Customer is a model"):
         customers.find().project(Customer)
+
+
+# ---- the id under another name -------------------------------------------------------------------
+
+
+class Item(bsonic.PydanticModel, collection="items"):
+    name: str
+    sku: Annotated[str, bsonic.Id()]
+
+
+class SpecialItem(Item):
+    note: str = ""
+
+
+class Member(bsonic.PydanticModel, collection="members"):
+    internal_id: Annotated[ObjectId, bsonic.StoredName("_id")] = Field(default_factory=ObjectId)
+    id: Annotated[str, bsonic.Unique()]  # the application's id: an ordinary field
+
+
+def test_any_field_of_a_pydantic_model_may_be_the_id() -> None:
+    assert list(Item.model_fields) == ["name", "sku"]  # pydantic's: no field id
+    assert list(SpecialItem.model_fields) == ["name", "sku", "note"]
+    assert "id" not in Item.model_json_schema()["properties"]
+    assert list(schema_of(Item).fields) == ["sku", "name"]
+    assert schema_of(SpecialItem).id is schema_of(SpecialItem).fields["sku"]
+    item = Item(name="Lamp", sku="abc")
+    assert item.to_document() == {"_id": "abc", "name": "Lamp"}
+    assert item.model_dump() == {"name": "Lamp", "sku": "abc"}
+    assert Item.from_document({"_id": "xyz", "name": "Desk"}) == Item(name="Desk", sku="xyz")
+    assert (bsonic.attr(Item.sku) == "abc").to_filter() == {"_id": {"$eq": "abc"}}
+    with pytest.raises(AttributeError, match=r"Item has no field id: its id is the field sku \(Item\.sku\)"):
+        _ = Item.id
+    with pytest.raises(AttributeError, match=r"Item has no field id: its id is the field sku"):
+        _ = item.id
+    with pytest.raises(pydantic.ValidationError, match="sku"):
+        Item(name="Lamp")  # type: ignore[call-arg]
+
+
+def test_the_field_id_of_a_pydantic_model_is_ordinary_next_to_an_id_of_another_name() -> None:
+    assert list(schema_of(Member).fields) == ["internal_id", "id"]
+    assert schema_of(Member).id is schema_of(Member).fields["internal_id"]
+    assert schema_of(Member).fields["id"].stored == "id"
+    member = Member(id="m-1")
+    assert member.to_document() == {"_id": member.internal_id, "id": "m-1"}
+    assert member.model_dump() == {"internal_id": member.internal_id, "id": "m-1"}
+    assert (bsonic.attr(Member.id) == "m-1").to_filter() == {"id": {"$eq": "m-1"}}
+    assert [(index.name, index.keys, index.unique) for index in model_indexes(Member)] == [("id_1", (("id", 1),), True)]
+
+
+def test_a_pydantic_model_s_id_takes_no_index_of_its_own() -> None:
+    with pytest.raises(
+        TypeError, match=r"Bad\.sku: the id is unique and indexed already .*leave out bsonic\.Unique\(\)"
+    ):
+
+        class Bad(bsonic.PydanticModel, collection="bad"):
+            sku: Annotated[str, bsonic.Id(), bsonic.Unique()]
+
+    with pytest.raises(
+        TypeError, match=r"Bad2\.id: the id is unique and indexed already .*leave out bsonic\.Indexed\(\)"
+    ):
+
+        class Bad2(bsonic.PydanticModel, collection="bad"):
+            id: Annotated[str, bsonic.Indexed()]
+
+
+def test_a_pydantic_model_whose_id_has_another_name_hides_the_id_of_an_abstract_base() -> None:
+    class Named(bsonic.PydanticModel, abstract=True):
+        name: str
+
+    class Part(Named, collection="parts"):
+        sku: Annotated[str, bsonic.Id()]
+
+    assert list(Part.model_fields) == ["name", "sku"]
+    with pytest.raises(AttributeError, match=r"Part has no field id: its id is the field sku"):
+        _ = Part.id
+    with pytest.raises(AttributeError, match=r"Part has no field id: its id is the field sku"):
+        _ = Part(name="Bolt", sku="b-1").id
+    with pytest.raises(TypeError, match=r"Bad\.made: the stored name _id is the id's, and bsonic sets created_at"):
+
+        class Bad(bsonic.PydanticModel, collection="bad"):
+            made: Annotated[datetime | None, bsonic.CreatedAt(), bsonic.StoredName("_id")] = None
+
+
+def test_a_subclass_of_a_pydantic_model_keeps_its_id() -> None:
+    with pytest.raises(TypeError, match=r"Moved: code and id are both declared the id; .*keeps the id of Customer"):
+
+        class Moved(Customer):
+            code: Annotated[str, bsonic.Id()]
+
+    with pytest.raises(TypeError, match=r"Coded: sku and code are both declared the id"):
+
+        class Coded(Item):
+            code: Annotated[str, bsonic.StoredName("_id")]
+
+
+async def test_pydantic_models_with_an_id_of_another_name_run_on_the_in_memory_mongodb() -> None:
+    async with memory_client() as client:
+        await client.ensure_indexes(Member)
+        lamp = await Item.create(client, name="Lamp", sku="lamp")
+        assert await Item.get(client, "lamp") == lamp
+        await lamp.update(bsonic.attr(Item.name).set("Desk lamp"))
+        assert (await client.model(Item).get_or_raise("lamp")).name == "Desk lamp"
+        assert await Item.find(client).ids() == ["lamp"]
+        member = await Member.create(client, id="m-1")
+        with pytest.raises(bsonic.UniqueConstraintError, match=r"Member\.id is taken"):
+            await Member.create(client, id="m-1")
+        found = await Member.find(client, bsonic.attr(Member.id) == "m-1").one()
+        assert found.internal_id == member.internal_id
+        member.id = "m-2"
+        await member.save()
+        assert (await client.model(Member).get_or_raise(member.internal_id)).id == "m-2"
+        await member.delete()
+        assert await Member.get(client, member.internal_id) is None
 
 
 class Evicted(bsonic.PydanticModel, collection="evicted"):

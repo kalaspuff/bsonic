@@ -101,3 +101,25 @@ async def persistence(client: bsonic.Client, customer: Customer, customer_id: bs
     await Customer.create(email="a@example.com", name=3)  # type: ignore[call-overload]
     await customer.increment(bsonic.attr(Customer.name))  # type: ignore[arg-type]
     client.model(Address)  # type: ignore[type-var]
+
+
+class Item(bsonic.PydanticModel, collection="items"):
+    sku: Annotated[str, bsonic.Id()]
+    name: str
+
+
+class Member(bsonic.PydanticModel, collection="members"):
+    internal_id: Annotated[bsonic.ObjectId, bsonic.StoredName("_id")] = Field(default_factory=bsonic.ObjectId)
+    id: Annotated[str, bsonic.Unique()] = Field()  # an ordinary field: the id is internal_id
+
+
+async def ids_of_other_names(client: bsonic.Client, item: Item, member: Member) -> None:
+    assert_type(Item(sku="lamp", name="Lamp"), Item)
+    assert_type(item.sku, str)
+    assert_type(member.internal_id, bsonic.ObjectId)
+    assert_type(member.id, str)
+    assert_type(bsonic.attr(Item.sku), Attr[str])
+    assert_type(bsonic.attr(Member.id) == "m-1", Condition)
+    assert_type(await Item.get(client, "lamp"), Item | None)
+    assert_type(await Member.get(client, member.internal_id), Member | None)
+    Item(sku=1, name="Lamp")  # type: ignore[arg-type]
