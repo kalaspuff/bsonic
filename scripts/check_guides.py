@@ -164,7 +164,10 @@ def collect(page: Path) -> list[Program]:
             raises = next((option.split()[1] for option in options if option.startswith("raises ")), None)
             part = Part("\n".join(lines[start + 1 : end]), start + 2, "server" in options, raises)
             if "script" in options:
-                scripts.append(Program(page, [part], script=True))
+                # A complete program: the setup comments right before it come first.
+                code = "\n".join([*(kept.code for kept in setups), part.code])
+                module.parts = [kept for kept in module.parts if kept not in setups]
+                scripts.append(Program(page, [Part(code, part.line, raises=part.raises)], script=True))
             elif "alone" in options:
                 # Its own module: the setup comments right before it come along, and stay out of the page's.
                 module.parts = [kept for kept in module.parts if kept not in setups]
