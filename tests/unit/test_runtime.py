@@ -217,3 +217,125 @@ def test_closed_loops_that_stay_alive_keep_no_sockets(new_loop: Callable[[], asy
 def test_uvloop() -> None:
     uvloop = pytest.importorskip("uvloop")
     assert uvloop.run(scenario()) == EXPECTED
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the proactor loop is woken threadsafe, without sockets")
+def test_a_loop_closing_on_its_thread_keeps_its_socket_while_another_thread_registers() -> None:
+    """A loop says it is closed as its close() starts (uvloop, before it stops polling): another
+    thread that registers a loop then must not close the socket the closing loop still watches (#65)."""
+    closing = threading.Event()
+    registered = threading.Event()
+
+    class SlowClose(asyncio.SelectorEventLoop):
+        """Says it is closed, then waits for another thread to register a loop, before it closes."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.closing = False
+            self.watched: list[tuple[int, int, int]] = []  # (fd, device, inode) of its readers
+
+        def is_closed(self) -> bool:
+            return self.closing or super().is_closed()
+
+        def close(self) -> None:
+            selector = self._selector  # type: ignore[attr-defined]
+            fds = [key.fd for key in selector.get_map().values() if key.fd != self._ssock.fileno()]  # type: ignore[attr-defined]
+            self.watched = [(fd, os.fstat(fd).st_dev, os.fstat(fd).st_ino) for fd in fds]
+            self.closing = True
+            closing.set()
+            assert registered.wait(30)
+            for fd, device, inode in self.watched:  # still the sockets it watches
+                stat = os.fstat(fd)
+                assert (stat.st_dev, stat.st_ino) == (device, inode), "another thread closed a watched socket"
+            self.closing = False  # else close() returns at once
+            super().close()
+
+    errors: list[BaseException] = []
+
+    def closing_thread() -> None:
+        loop = SlowClose()
+        try:
+            loop.run_until_complete(scenario())
+            loop.close()
+        except BaseException as error:
+            errors.append(error)
+            closing.set()
+
+    thread = threading.Thread(target=closing_thread)
+    thread.start()
+    assert closing.wait(30)
+    try:
+        assert asyncio.run(scenario()) == EXPECTED  # registers this thread's loop meanwhile
+    finally:
+        registered.set()
+        thread.join(timeout=60)
+    assert errors == []
+
+
+def test_another_threads_closed_loop_is_released_once_that_thread_exited(
+    new_loop: Callable[[], asyncio.AbstractEventLoop],
+) -> None:
+    """The pending calls of a closed loop are released by the thread that ran it, or after it exited:
+    freeing them may run its tasks' coroutines, which may call the loop while its thread closes it."""
+
+    async def start() -> asyncio.Task[Any]:
+        core = await core_client(server_selection_timeout=60.0)
+        task = asyncio.get_running_loop().create_task(ping(core))
+        await wait_until(lambda: core.metrics()["in_flight"] == 1)
+        return task
+
+    closed: list[weakref.ref[asyncio.AbstractEventLoop]] = []
+    leave = threading.Event()
+
+    def run() -> None:
+        loop = new_loop()
+        loop.set_exception_handler(lambda _loop, _context: None)  # "Task was destroyed but it is pending!"
+        task = loop.run_until_complete(start())
+        loop.close()  # the call is still pending: nobody cancelled its task
+        closed.append(weakref.ref(loop))
+        del loop, task
+        leave.wait(30)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+
+        async def registered() -> bool:
+            await asyncio.wait_for(wait_until(lambda: bool(closed)), 30)
+            return True
+
+        assert asyncio.run(registered(), loop_factory=new_loop)
+        assert asyncio.run(scenario(), loop_factory=new_loop) == EXPECTED
+        gc.collect()
+        assert closed[0]() is not None, "its thread runs: another thread does not release it"
+    finally:
+        leave.set()
+        thread.join(timeout=60)
+    assert asyncio.run(scenario(), loop_factory=new_loop) == EXPECTED  # released now
+    gc.collect()
+    assert closed[0]() is None
+
+
+def test_loops_closing_while_other_threads_register(new_loop: Callable[[], asyncio.AbstractEventLoop]) -> None:
+    """Threads that each run and close loop after loop, while the others register theirs (#65: a
+    crash of uvloop's close() on free-threaded Python)."""
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        for _ in range(20):
+            try:
+                assert asyncio.run(scenario(), loop_factory=new_loop) == EXPECTED
+            except BaseException as error:
+                errors.append(error)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        threads = [threading.Thread(target=run) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+    finally:
+        sys.setswitchinterval(interval)
+    assert errors == []
