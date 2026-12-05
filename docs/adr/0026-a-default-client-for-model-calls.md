@@ -120,11 +120,12 @@ libraries keep one model API. This ADR follows it, and says where bsonic differs
   transaction: pass the session.
 * An explicit-client call costs one `isinstance` check, as before (the classmethods checked the
   client's type already, and now import the classes once rather than on each call). Measured on
-  the in-memory MongoDB with a release build, interleaved with `main`: `User.find(client, ...)`
-  builds in 2.73-2.77 µs (2.93-3.00 µs before), and `User.get(client, id)` takes 63-68 µs on both
-  (its round trip to the in-memory MongoDB varies more than the call). Without a client, through a
-  scope or the process-wide default, the same calls cost about 0.1 µs more (a context variable
-  lookup).
+  the in-memory MongoDB with a `maturin develop --release` build, three runs alternating with
+  `main`, the median of 7 rounds of 20,000 calls each: building `User.find(client, cond)` takes
+  2.65-2.86 µs (2.84-3.01 µs on `main`), and `User.get(client, id)` 69.1-69.3 µs (69.7-70.0 µs),
+  most of it the in-memory round trip. Without a client the same calls take 2.72-2.86 µs and
+  69.7-73.1 µs, through a scope or the process-wide default: a context variable lookup, under
+  0.1 µs.
 * A default client closed by the application makes calls without a client raise
   `ShutdownError`; clear the default where the client is closed. After `fork()`, a default set
   before it is a client created before the fork, which the child must not use: set it in each
