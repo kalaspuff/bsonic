@@ -51,6 +51,7 @@ from bsonic import indexes as indexes
 from bsonic import middleware as middleware
 from bsonic import models as models
 from bsonic import query as query
+from bsonic import refs as refs
 from bsonic import repository as repository
 from bsonic import results as results
 from bsonic import session as session
@@ -135,6 +136,7 @@ from bsonic.errors import (
     InvalidResponseError,
     NetworkError,
     OperationTimeoutError,
+    RefNotFetchedError,
     ServerError,
     ServerSelectionError,
     ShutdownError,
@@ -184,6 +186,7 @@ from bsonic.models import (
     validator,
 )
 from bsonic.query import DecodeErrorPolicy, Page, Query, QueryCursor
+from bsonic.refs import Ref, fetch_refs
 from bsonic.repository import Repository, changed
 from bsonic.results import (
     BatchWriteResult,
@@ -297,6 +300,8 @@ __all__ = [
     "ReadConcern",
     "ReadPreference",
     "ReadPreferenceMode",
+    "Ref",
+    "RefNotFetchedError",
     "Regex",
     "Repository",
     "Request",
@@ -353,6 +358,7 @@ __all__ = [
     "created_at",
     "current_client",
     "desc",
+    "fetch_refs",
     "field",
     "first",
     "hashed",

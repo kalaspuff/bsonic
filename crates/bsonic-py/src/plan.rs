@@ -143,6 +143,16 @@ pub struct Codec {
     pub name: String,
 }
 
+/// A reference to a document of another model (`bsonic.Ref[Customer]`), stored as its id.
+pub struct Reference {
+    /// How the target's id is read and written.
+    pub inner: Kind,
+    /// The target model.
+    pub model: Py<PyType>,
+    /// How messages name the type (`Ref[Customer]`).
+    pub name: String,
+}
+
 /// What a field accepts, and what Python value it becomes.
 pub enum Kind {
     /// Any BSON value, decoded as bsonic decodes documents (dicts, lists, ...).
@@ -193,6 +203,8 @@ pub enum Kind {
     Tagged(Box<Tagged>),
     /// A Python codec.
     Codec(Box<Codec>),
+    /// A reference to a document of another model, stored as its id.
+    Ref(Box<Reference>),
 }
 
 impl Kind {
@@ -285,6 +297,12 @@ impl Kind {
                 let name: String = item(1)?.extract()?;
                 Self::Codec(Box::new(Codec { inner: Kind::parse(&item(2)?)?, codec: item(3)?.unbind(), name }))
             }
+            "ref" => {
+                let name: String = item(1)?.extract()?;
+                let inner = Kind::parse(&item(2)?)?;
+                let model = item(3)?.cast_into::<PyType>()?.unbind();
+                Self::Ref(Box::new(Reference { inner, model, name }))
+            }
             other => return Err(PyValueError::new_err(format!("unknown kind {other:?}"))),
         })
     }
@@ -318,6 +336,7 @@ impl Kind {
             }
             Self::Union(union) => union.members.iter().flat_map(Kind::bson_types).collect(),
             Self::Codec(codec) => codec.inner.bson_types(),
+            Self::Ref(reference) => reference.inner.bson_types(),
         }
     }
 
@@ -347,6 +366,7 @@ impl Kind {
             Self::Union(union) => union.name.clone(),
             Self::Tagged(tagged) => tagged.name.clone(),
             Self::Codec(codec) => codec.name.clone(),
+            Self::Ref(reference) => reference.name.clone(),
         }
     }
 }

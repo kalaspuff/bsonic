@@ -494,6 +494,10 @@ impl<'py> Encoder<'py> {
         let py = self.py;
         let types = self.types;
         let is = |class: &Py<PyType>| value.is_instance(class.bind(py)).map_err(python);
+        if let Ok(reference) = value.cast::<crate::reference::PyReference>() {
+            // A reference is stored as its id (a filter or a document of the dict-level API).
+            return self.value(&reference.get().id.object(py).map_err(python)?, depth);
+        }
         if is(&types.int64)? {
             let number =
                 value.extract::<i64>().map_err(|_| refuse("Int64 values must fit in 64 bits (-2**63 to 2**63 - 1)"))?;

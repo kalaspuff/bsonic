@@ -473,6 +473,21 @@ impl<'py> Encoder<'py> {
                 let stored = codec.codec.bind(py).call_method1(intern!(py, "encode"), (value,)).map_err(python)?;
                 self.typed(&codec.inner, &stored, depth)
             }
+            Kind::Ref(reference) => match value.cast::<crate::reference::PyReference>() {
+                Ok(found) if refers_to(found.get(), reference, py).map_err(python)? => match &found.get().id {
+                    crate::reference::Id::ObjectId(bytes) if matches!(reference.inner, Kind::ObjectId) => {
+                        self.buffer.extend_from_slice(bytes);
+                        Ok(reader::OBJECT_ID)
+                    }
+                    id => self.typed(&reference.inner, &id.object(py).map_err(python)?, depth),
+                },
+                Ok(found) => {
+                    let model =
+                        found.get().model.bind(py).name().map_or_else(|_| "?".to_owned(), |name| name.to_string());
+                    Err(refuse(format!("expected {}, got Ref[{model}]", kind.describe())))
+                }
+                Err(_) => Err(expected(kind, value)),
+            },
             _ => Err(expected(kind, value)),
         }
     }
@@ -532,7 +547,22 @@ fn accepts(py: Python<'_>, kind: &Kind, value: &Bound<'_, PyAny>, strict: bool) 
             any
         }
         Kind::Codec(_) => false,
+        Kind::Ref(reference) => match value.cast::<crate::reference::PyReference>() {
+            Ok(found) => refers_to(found.get(), reference, py)?,
+            Err(_) => false,
+        },
     })
+}
+
+/// Whether `found` refers to a document of the model `reference` declares (or of a subclass of it).
+fn refers_to(
+    found: &crate::reference::PyReference,
+    reference: &crate::plan::Reference,
+    py: Python<'_>,
+) -> PyResult<bool> {
+    let model = found.model.bind(py);
+    let target = reference.model.bind(py);
+    Ok(model.is(target) || model.is_subclass(target)?)
 }
 
 /// Writes the decimal digits of an array index (the keys of BSON arrays).

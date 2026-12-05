@@ -1,0 +1,319 @@
+"""References between models: :class:`bsonic.Ref` fields, and fetching the references of many instances at once.
+
+A field annotated ``Attr[bsonic.Ref[Customer]]`` stores the id of a ``Customer`` document, in the
+exact type of ``Customer``'s id, and holds a :class:`~bsonic.Ref`: ``order.customer.id`` is the
+id, and ``await order.customer.fetch()`` reads the customer. Nothing is fetched implicitly:
+:func:`fetch_refs` resolves the references of many instances with one read per model.
+
+Example::
+
+    class Customer(bsonic.Model, collection="customers"):
+        name: Attr[str]
+
+
+    class Order(bsonic.Model, collection="orders"):
+        customer: Attr[bsonic.Ref[Customer]]
+
+
+    order = await Order.create(client, customer=ada)  # an instance, or its id
+    customer = await order.customer.fetch()  # Customer | None
+
+    orders = await Order.find(client).all()
+    customers = await bsonic.fetch_refs(orders, Order.customer)  # one read
+    orders[0].customer.value  # what the fetch found, without I/O
+"""
+
+from __future__ import annotations
+
+import typing
+from typing import TYPE_CHECKING, Any, overload
+
+from bsonic._core import Ref
+from bsonic.errors import RefNotFetchedError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from bsonic.client import Client
+    from bsonic.expressions import Path
+    from bsonic.models import _Persistence
+    from bsonic.repository import Repository
+    from bsonic.session import Session
+
+__all__ = ["Ref", "fetch_refs"]
+
+
+# ---- what the native Ref calls --------------------------------------------------------------
+
+
+def _parts(target: Any, id: Any) -> tuple[type, Any, Any, tuple[Any] | None]:
+    """What ``Ref(target)`` or ``Ref(model, id)`` holds: ``(model, id, source, (value,) or None)``.
+
+    Raises:
+        TypeError: ``target`` is not a model instance, or ``model`` not a model class with a collection.
+        ValueError: The id is not of the type of the model's id.
+    """
+    from bsonic._schema import Invalid, target_id
+    from bsonic.attributes import MISSING
+    from bsonic.models import _get, _Persistence
+
+    if id is None:
+        if isinstance(target, type):
+            raise TypeError(f"Ref({target.__name__}, id) takes the id of the document it refers to")
+        if not isinstance(target, _Persistence):
+            raise TypeError(
+                f"Ref() takes a model instance (Ref(ada)), or a model and an id (Ref(Customer, id)), got "
+                f"{type(target).__name__}"
+            )
+        model = type(target)
+        _check_target(model)
+        name, _ = target_id(model)
+        repository = _get(target, "_bsonic_repo")
+        source = None if repository is MISSING else repository
+        return model, getattr(target, name), source, (target,)
+    if not isinstance(target, type) or not issubclass(target, _Persistence):
+        raise TypeError(
+            f"Ref(model, id) takes a model class first (Ref(Customer, id)), got {type(target).__name__}; a model "
+            "instance alone is Ref(ada)"
+        )
+    _check_target(target)
+    spec = target_id(target)[1]
+    try:
+        checked = spec.check(id)
+    except (ValueError, Invalid):
+        raise ValueError(
+            f"Ref({target.__name__}, id): the id of {target.__name__} is {spec.name}, got {type(id).__name__}"
+        ) from None
+    return target, checked, None, None
+
+
+def _check_target(model: type) -> None:
+    options = type.__getattribute__(model, "__bsonic_options__")
+    if options.collection is None:
+        raise TypeError(f"{model.__name__} has no collection, so a reference cannot point to its documents")
+
+
+def _not_fetched(model: type) -> RefNotFetchedError:
+    return RefNotFetchedError(
+        f"this reference to {model.__name__} was not fetched, and reading its value never reads the database: "
+        "`await ref.fetch()` first, or `await bsonic.fetch_refs(instances, Model.field)` for many"
+    )
+
+
+def _repository[M: _Persistence](
+    model: type[M], client: Client | Session | None, source: Any, call: str
+) -> Repository[M]:
+    """Where a fetch of ``model`` reads: the client passed, else what ``source`` read through, else the current client.
+
+    Raises:
+        TypeError: ``client`` is not a client or a session, or there is none to use.
+    """
+    from bsonic.client import Client
+    from bsonic.client import _current as _current_client
+    from bsonic.models import _SET_CLIENT
+    from bsonic.session import Session
+
+    if client is not None:
+        if not isinstance(client, (Client, Session)):
+            raise TypeError(f"{call} takes a bsonic.Client (or a bsonic.Session), got {type(client).__name__}")
+        return client.model(model)
+    if source is not None:
+        session = source.session
+        if session is not None and not session.ended:
+            return session.model(model)
+        return source.client.model(model)
+    current = _current_client()
+    if current is None:
+        raise TypeError(
+            f"{call} needs a client: pass one, or read the instances that hold the references through one (their "
+            f"references fetch through it), or {_SET_CLIENT}"
+        )
+    return current.model(model)
+
+
+async def _fetch(ref: Ref[Any], client: Client | Session | None) -> Any:
+    """``ref.fetch(client)``: reads the referenced document, and keeps it as the reference's value."""
+    repository = _repository(ref.model, client, ref._source, "Ref.fetch()")
+    found = await repository.get(ref.id)
+    ref._set_value(found)
+    return found
+
+
+def _pydantic_schema(source: Any, handler: Any) -> Any:
+    """The pydantic core schema of ``Ref[Model]`` (its ``__get_pydantic_core_schema__``).
+
+    Values are references, instances of the model or its ids, which bsonic checks as it checks a
+    native model's field. JSON (``model_dump(mode="json")``, FastAPI's bodies and responses) and
+    JSON schemas have the id as the model's id has it: an ``ObjectId``'s 24 hexadecimal digits, a
+    ``str``, an ``int``.
+    """
+    from pydantic_core import core_schema
+
+    arguments = typing.get_args(source)
+    if len(arguments) != 1:
+        raise TypeError("Ref takes the model it refers to: Ref[Customer]")
+    (target,) = arguments
+    spec: list[Any] = []
+
+    def check(value: Any) -> Any:
+        if not spec:  # resolved on first use: the model may not be complete when pydantic builds the schema
+            from bsonic._schema import resolve_type
+
+            spec.append(resolve_type(source, f"Ref[{target.__name__}]"))
+        return spec[0].check(value)
+
+    try:
+        id_schema = handler.generate_schema(_id_annotation(target))
+    except Exception:  # noqa: BLE001 - an id pydantic has no schema of (an embedded bsonic.Document): any value
+        id_schema = core_schema.any_schema()
+    validator = core_schema.no_info_plain_validator_function(check)
+    return core_schema.json_or_python_schema(
+        json_schema=core_schema.chain_schema([id_schema, validator]),
+        python_schema=validator,
+        serialization=core_schema.plain_serializer_function_ser_schema(_id_of, return_schema=id_schema),
+    )
+
+
+def _id_of(ref: Any) -> Any:
+    return ref.id if isinstance(ref, Ref) else ref
+
+
+def _id_annotation(target: Any) -> Any:
+    """The annotation of the id of the model ``target`` (``ObjectId`` for bsonic's default)."""
+    from bsonic._schema import _own_hints, _unwrap_attr, is_pydantic
+
+    if not isinstance(target, type):
+        raise TypeError(f"Ref[{target!r}]: a reference points to a model")
+    if is_pydantic(target):
+        from bsonic._pydantic import id_annotation
+
+        return id_annotation(target)
+    infos = type.__getattribute__(target, "__bsonic_infos__")
+    name, declared = next(iter(infos.items()))
+    return _unwrap_attr(_own_hints(declared.owner, (name,))[name])
+
+
+# ---- fetching many ----------------------------------------------------------------------------
+
+
+@overload
+async def fetch_refs[M](
+    refs: Iterable[Ref[M] | None], /, *, client: Client | Session | None = None
+) -> dict[Ref[M], M]: ...
+@overload
+async def fetch_refs(
+    refs: Iterable[Ref[Any] | None], /, *, client: Client | Session | None = None
+) -> dict[Ref[Any], Any]: ...
+@overload
+async def fetch_refs[M](
+    instances: Iterable[object], path: Path[Ref[M]], /, *, client: Client | Session | None = None
+) -> dict[Ref[M], M]: ...
+@overload
+async def fetch_refs[M](
+    instances: Iterable[object], path: Path[Ref[M] | None], /, *, client: Client | Session | None = None
+) -> dict[Ref[M], M]: ...
+@overload
+async def fetch_refs[M](
+    instances: Iterable[object], path: Path[list[Ref[M]]], /, *, client: Client | Session | None = None
+) -> dict[Ref[M], M]: ...
+@overload
+async def fetch_refs[M](
+    instances: Iterable[object], path: Path[list[Ref[M]] | None], /, *, client: Client | Session | None = None
+) -> dict[Ref[M], M]: ...
+@overload
+async def fetch_refs[M](
+    instances: Iterable[object], path: Path[set[Ref[M]]], /, *, client: Client | Session | None = None
+) -> dict[Ref[M], M]: ...
+@overload
+async def fetch_refs[M](
+    instances: Iterable[object], path: Path[tuple[Ref[M], ...]], /, *, client: Client | Session | None = None
+) -> dict[Ref[M], M]: ...
+async def fetch_refs(
+    items: Iterable[Any], path: Path[Any] | None = None, /, *, client: Client | Session | None = None
+) -> dict[Ref[Any], Any]:
+    """Fetches many references at once: one read for each model they point to, never one per reference.
+
+    Pass the references (``fetch_refs([order.customer for order in orders])``), or instances and
+    the field that holds them (``fetch_refs(orders, Order.customer)``; a field of references,
+    optional ones, or lists, tuples and sets of them, ``fetch_refs(posts, Post.tags)``). Each
+    reference keeps what was found as its ``value`` (``None`` when its document does not exist),
+    so that ``order.customer.value`` reads no more, and the result maps each reference whose
+    document exists to it (``found.get(order.customer)``). The references of one model are read
+    with one ``batch_get()`` of their ids (a ``$in`` for every thousand), through ``client``, else
+    the client or session that read the first reference, else the current client.
+
+    Example::
+
+        orders = await Order.find(client, Order.status == "open").all()
+        await bsonic.fetch_refs(orders, Order.customer)
+        names = [order.customer.value.name for order in orders if order.customer.value]
+
+    Raises:
+        TypeError: ``path`` is not a field of references of the instances' model, an instance is of
+            another model, or there is no client to read with; before any I/O.
+    """
+    if path is None:
+        refs = [item for item in items if item is not None]
+        for ref in refs:
+            if type(ref) is not Ref:
+                raise TypeError(
+                    f"fetch_refs() takes references (or instances and a field of references: fetch_refs(orders, "
+                    f"Order.customer)), got {type(ref).__name__}"
+                )
+    else:
+        refs = _refs_at(items, path)
+    by_model: dict[type, list[Ref[Any]]] = {}
+    for ref in refs:
+        by_model.setdefault(ref.model, []).append(ref)
+    source = next((ref._source for ref in refs if ref._source is not None), None)
+    repositories = {model: _repository(model, client, source, "fetch_refs()") for model in by_model}
+    found: dict[Ref[Any], Any] = {}
+    for model, group in by_model.items():
+        repository = repositories[model]
+        encode = repository._id_path._encode
+        keys = [encode(ref.id) for ref in group]
+        read = await repository.batch_get(dict.fromkeys(ref.id for ref in group))
+        by_key = {encode(getattr(instance, repository._id_name)): instance for instance in read}
+        for ref, key in zip(group, keys, strict=True):
+            instance = by_key.get(key)
+            ref._set_value(instance)
+            if instance is not None:
+                found[ref] = instance
+    return found
+
+
+def _refs_at(instances: Iterable[Any], path: Path[Any]) -> list[Ref[Any]]:
+    """The references that the field ``path`` of each instance holds.
+
+    Raises:
+        TypeError: ``path`` is not a field of references of a model, or an instance is not of its model.
+    """
+    from bsonic.expressions import Path, _unwrap
+
+    if not isinstance(path, Path) or path._model is None or len(path._stored) != 1 or path._root != 0:
+        raise TypeError(
+            "fetch_refs() takes the field of the model that holds the references (fetch_refs(orders, Order.customer)), "
+            f"got {path!r}"
+        )
+    spec = _unwrap(path._type())
+    if spec is not None and spec.form in ("list", "tuple", "set", "frozenset"):
+        spec = _unwrap(spec.element)
+    if spec is None or spec.form != "ref":
+        shown = "an untyped value" if spec is None else spec.name
+        raise TypeError(f"fetch_refs(): {path!r} holds {shown}, not references (Attr[bsonic.Ref[Model]])")
+    model = path._model
+    name = path._python
+    refs: list[Ref[Any]] = []
+    for instance in instances:
+        if not isinstance(instance, model):
+            raise TypeError(
+                f"fetch_refs(..., {path!r}) takes instances of {model.__name__}, got {type(instance).__name__}"
+            )
+        value = getattr(instance, name)
+        if value is None:
+            continue
+        if type(value) is Ref:
+            refs.append(value)
+        else:
+            refs.extend(item for item in value if item is not None)
+    return refs

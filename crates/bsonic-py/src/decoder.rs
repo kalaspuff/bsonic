@@ -28,6 +28,7 @@ use crate::errors::InvalidResponseError;
 use crate::instance::Builder;
 use crate::plan::{Body, DocumentPlan, Kind, Missing, Pydantic, Tag, Undeclared};
 use crate::reader::{self, Element, Elements, Invalid};
+use crate::reference::{Id, PyReference};
 use crate::types::PyObjectId;
 
 /// How deep documents and arrays may nest (MongoDB's own limit is 100 levels).
@@ -229,6 +230,8 @@ pub struct Decoder<'py> {
     /// Whether the document being read validates what it builds (its model's
     /// `validate_reads=True`): pydantic validates the exact pydantic models it embeds too.
     validating: bool,
+    /// The repository reading the documents: the references they hold fetch through it.
+    pub source: Option<Bound<'py, PyAny>>,
 }
 
 impl<'py> Decoder<'py> {
@@ -242,6 +245,7 @@ impl<'py> Decoder<'py> {
             keys: crate::plan::FxMap::default(),
             values: Vec::with_capacity(64),
             validating: false,
+            source: None,
         })
     }
 
@@ -611,6 +615,19 @@ impl<'py> Decoder<'py> {
                     }
                     None => problem(format!("a discriminator value that {} does not declare", tagged.name)),
                 }
+            }
+            Kind::Ref(reference) => {
+                let id = match (&reference.inner, tag) {
+                    // The bytes, without an ObjectId object (built when `ref.id` is read).
+                    (Kind::ObjectId, reader::OBJECT_ID) => {
+                        let mut bytes = [0u8; 12];
+                        bytes.copy_from_slice(&value[..12]);
+                        Id::ObjectId(bytes)
+                    }
+                    (inner, _) => Id::of(self.value(inner, tag, value, depth)?),
+                };
+                let source = self.source.as_ref().map(|source| source.clone().unbind());
+                Ok(Bound::new(py, PyReference::read(reference.model.clone_ref(py), id, source))?.into_any())
             }
             Kind::Codec(codec) => {
                 let stored = self.value(&codec.inner, tag, value, depth)?;
@@ -984,12 +1001,19 @@ pub fn decode_instance<'py>(
 /// Slots set on every instance a call decodes: `(slot name, value)` pairs.
 type Bind<'py> = Option<Vec<(Bound<'py, PyString>, Bound<'py, PyAny>)>>;
 
+/// The repository that `bind` binds the instances to (`_bsonic_repo`): the references they hold
+/// fetch through it.
+fn repository<'py>(bind: &[(Bound<'py, PyString>, Bound<'py, PyAny>)]) -> Option<Bound<'py, PyAny>> {
+    bind.iter().find(|(name, _)| name.to_str().is_ok_and(|name| name == "_bsonic_repo")).map(|(_, value)| value.clone())
+}
+
 /// Decodes the BSON document `data` as an instance of `plan`'s class (or of the class its entity
 /// names), without running `__init__` or validation.
 ///
 /// `keep_raw` keeps `data` in the plan's raw slot (for `save()`'s diff); `partial` leaves the
 /// fields that `data` lacks empty, rather than defaulted (a projection read them); `bind` sets
-/// slots of the instance; `target` fills that instance rather than a new one. Raises
+/// slots of the instance (the repository in `_bsonic_repo` is also what the references it holds
+/// fetch through); `target` fills that instance rather than a new one. Raises
 /// `DocumentDecodeError` when the document does not fit.
 #[pyfunction]
 #[pyo3(signature = (plan, data, *, keep_raw = true, partial = false, bind = None, target = None))]
@@ -1004,7 +1028,9 @@ pub fn decode_model<'py>(
     let py = plan.py();
     let bind = bind.unwrap_or_default();
     let top = Top { keep_raw, partial, bind: &bind, target: target.as_ref() };
-    decode_instance(&mut Decoder::new(py)?, plan, data, &top)
+    let mut decoder = Decoder::new(py)?;
+    decoder.source = repository(&bind);
+    decode_instance(&mut decoder, plan, data, &top)
 }
 
 /// Decodes the documents of a raw batch as instances of `plan`'s class (see [`decode_model`]).
@@ -1025,6 +1051,7 @@ pub fn decode_models<'py>(
     let bind = bind.unwrap_or_default();
     let top = Top { keep_raw, partial, bind: &bind, target: None };
     let mut decoder = Decoder::new(py)?;
+    decoder.source = repository(&bind);
     let list = PyList::empty(py);
     for (position, doc) in batch.each()?.enumerate() {
         match decode_instance(&mut decoder, plan, doc, &top) {

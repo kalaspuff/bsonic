@@ -131,6 +131,13 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   whose members a stored value cannot tell apart is refused when the class is created (models
   without such a field, `str | IPv4Address`), and so is a discriminator that is a function: reads
   must find the member from the stored document alone.
+- **References to other models** (`customer: bsonic.Ref[Customer]`, `tags: list[bsonic.Ref[Tag]]`)
+  store the target's id, as in native models ([references](modeling.md#references-between-models)).
+  Validation takes a reference, an instance of the model or its id (in JSON, the id's JSON form);
+  `model_dump()` gives the id, `model_dump(mode="json")` and FastAPI responses the id as the
+  target's id has it in JSON (an `ObjectId`'s 24 hexadecimal digits), and the JSON schema
+  describes that. A model whose fields are references stays exact: reads build the references
+  without validation.
 - **Types bsonic does not know** (`HttpUrl`, `EmailStr`, `IPv4Address`, `tuple[int, str]`,
   `dict[int, str]`, dataclasses, `RootModel`s) are stored as pydantic dumps them to JSON
   (`TypeAdapter(T).dump_python(value, mode="json")`), and validated back when read. Conditions on

@@ -25,6 +25,7 @@ recorded in [docs/adr](adr/README.md).
 │  aggregation.py Aggregation, accumulators: typed pipelines, result models    │
 │  indexes.py    ShardKey, the indexes a model declares, ensure_indexes()      │
 │  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
+│  refs.py       Ref's checks, fetch(), fetch_refs(), its pydantic schema      │
 │  client.py     Client: settings, lazy connection, event pump, metrics; the   │
 │                path of every operation (_call): middleware, spans, records;  │
 │                use(), set_default_client(): the default client of models     │
@@ -57,6 +58,7 @@ recorded in [docs/adr](adr/README.md).
 │  instance.rs   the four calls that build and read instances                  │
 │  reader.rs     reads BSON elements in place                                  │
 │  types.rs      ObjectId                                                      │
+│  reference.rs  Ref: a reference to a model, its id kept as bytes             │
 │  errors.rs     the exception classes and their attributes                    │
 │  runtime.rs    the Tokio runtime and the asyncio bridge                      │
 ├──────────────────────────────────────────────────────────────────────────────┤

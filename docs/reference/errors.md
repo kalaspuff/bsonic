@@ -32,6 +32,7 @@ BsonicError
 │   └── DocumentDecodeError     a stored document that does not fit its model     .model .id .errors
 │       └── ChangeDecodeError   a change of a model's change stream that does not decode  .resume_token
 ├── FieldNotLoadedError         a field without a value (also an AttributeError)
+├── RefNotFetchedError          the value of a reference nothing fetched (also a LookupError)
 ├── DocumentNotFoundError       no document of the model has the id               .model .id
 ├── ServerError                 MongoDB refused the operation
 │   ├── CommandError            a command failed
@@ -69,6 +70,7 @@ BsonicError
 | `ChangeDecodeError` | A change of a model's change stream (`client.model(Order).watch()`) whose document, key or updated fields do not fit the model; or, in a subclass's stream, a change without a document to tell its entity by (an image that was not kept, an `"update_lookup"` that found the document deleted). A `DocumentDecodeError`. The stream goes on after it | `.resume_token` is the token after the change: record it (or the change) and read on, or fix the document |
 | `ChangeStreamInvalidatedError` | A model's change stream ended because its collection (or database) was dropped or renamed. The stream reads nothing more | Go on with `watch(start_after=error.resume_token)`, which reads the collection created again |
 | `FieldNotLoadedError` | A field without a value was read: a projection left it out, or bsonic sets it on the first write (`created_at`). It is an `AttributeError`, so `getattr(user, "email", None)` and `hasattr()` work | Read the document with the field, or write it first |
+| `RefNotFetchedError` | `ref.value` of a reference (`bsonic.Ref`) that nothing fetched: reading the value never reads the database. A `LookupError`, not an `AttributeError` | `await ref.fetch()` first, or `await bsonic.fetch_refs(instances, Model.field)` for many; `ref.fetched` tells whether it holds its value |
 | `InvalidDocumentError` | A value BSON cannot store (a naive datetime, a set, an int over 64 bits, a key with NUL), named by its path (`document.tags[1]`) | Convert the value as the message says |
 | `ServerError` | Base class of the server's refusals | Check `.code` and `.code_name` |
 | `CommandError` | A command failed (an unknown index name in a hint, a conflicting index, a bad operator, `shard_collection()` off a sharded cluster) | Fix the command; `.code` says why |

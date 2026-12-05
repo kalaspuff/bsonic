@@ -1,0 +1,474 @@
+"""References between models (bsonic.Ref): the field type, conditions, fetching, and pydantic models."""
+
+from __future__ import annotations
+
+import copy
+import gc
+import json
+import pickle
+from collections.abc import AsyncIterator
+from typing import Annotated, Any
+
+import pytest
+
+import bsonic
+from bsonic import Attr, ObjectId, Ref, ValidationError, _core, field
+from bsonic._schema import schema_of
+from bsonic.expressions import _plain, compile_update
+from bsonic.testing import memory_client
+
+
+class Customer(bsonic.Model, collection="customers"):
+    name: Attr[str] = field(default="")
+
+
+class Product(bsonic.Model, collection="products"):
+    sku: Attr[str] = bsonic.id_field(min_length=3)
+    name: Attr[str] = field(default="")
+
+
+class Tag(bsonic.Model, collection="tags"):
+    id: Attr[int] = bsonic.id_field()
+
+
+class Line(bsonic.Document):
+    product: Attr[Ref[Product]]
+    qty: Attr[int] = field(default=1)
+
+
+class Order(bsonic.Model, collection="orders"):
+    customer: Attr[Ref[Customer]]
+    product: Attr[Ref[Product] | None] = field(default=None)
+    tags: Attr[list[Ref[Tag]]] = field(default_factory=list)
+    lines: Attr[list[Line]] = field(default_factory=list)
+
+
+class Category(bsonic.Model, collection="categories"):
+    parent: Attr[Ref[Category] | None] = field(default=None)
+
+
+class Author(bsonic.Model, collection="authors"):
+    favorite: Attr[Ref[Book] | None] = field(default=None)
+
+
+class Book(bsonic.Model, collection="books"):
+    author: Attr[Ref[Author]]
+
+
+class Payment(bsonic.Model, collection="payments"):
+    amount: Attr[int] = field(default=0)
+
+
+class Card(Payment, entity="card"):
+    last4: Attr[str] = field(default="")
+
+
+class Transfer(Payment, entity="transfer"):
+    iban: Attr[str] = field(default="")
+
+
+class Refund(bsonic.Model, collection="refunds"):
+    payment: Attr[Ref[Payment]]
+    card: Attr[Ref[Card] | None] = field(default=None)
+
+
+@pytest.fixture
+async def client() -> AsyncIterator[bsonic.Client]:
+    async with memory_client() as client:
+        yield client
+
+
+# ---- the field type ---------------------------------------------------------------------------
+
+
+def test_a_reference_is_built_from_an_instance_or_an_id() -> None:
+    ada = Customer(name="Ada")
+    order = Order(customer=ada)  # type: ignore[arg-type]
+    assert type(order.customer) is Ref
+    assert order.customer.model is Customer
+    assert order.customer.id == ada.id
+    assert order.customer.fetched
+    assert order.customer.value is ada
+    by_id = Order(customer=ada.id, product="lamp", tags=[1, 2])  # type: ignore[arg-type]
+    assert by_id.customer == order.customer
+    assert not by_id.customer.fetched
+    assert by_id.product == Ref(Product, "lamp")
+    assert by_id.tags == [Ref(Tag, 1), Ref(Tag, 2)]
+    assert Order(customer=str(ada.id)).customer.id == ada.id  # an ObjectId's digits, as its field takes them  # type: ignore[arg-type]
+    assert Order(customer=Ref(ada)).customer.value is ada
+    order.customer = Customer(name="Bob")  # type: ignore[assignment]
+    assert order.customer.value.name == "Bob"  # type: ignore[union-attr]
+
+
+def test_values_are_checked_against_the_target_id_when_built() -> None:
+    with pytest.raises(
+        ValidationError, match=r"customer: expected Ref\[Customer\]: a Customer, or its id \(ObjectId\)"
+    ):
+        Order(customer="nope")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match=r"expected Ref\[Customer\] \(a Customer or its id\), got Product"):
+        Order(customer=Product(sku="lamp"))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match=r"expected Ref\[Customer\], got a reference to Product"):
+        Order(customer=Ref(Product, "lamp"))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match=r"tags\[0\]: expected Ref\[Tag\]: a Tag, or its id \(int\)"):
+        Order(customer=ObjectId(), tags=["one"])  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match=r"product: expected Ref\[Product\]"):
+        Order(customer=ObjectId(), product=12)  # type: ignore[arg-type]
+    order = Order(customer=ObjectId())  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        order.customer = None  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="the id of Product is str, got int"):
+        Ref(Product, 12)
+    with pytest.raises(TypeError, match=r"Ref\(\) takes a model instance"):
+        Ref("lamp")  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="takes the id"):
+        Ref(Customer)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="takes a model class first"):
+        Ref(Line, "x")
+
+
+def test_references_are_stored_as_the_target_id_in_its_exact_type() -> None:
+    ada = Customer()
+    order = Order(customer=ada, product="lamp", tags=[Ref(Tag, 3)], lines=[Line(product=Product(sku="desk"), qty=2)])  # type: ignore[arg-type]
+    stored = order.to_document()
+    assert stored["customer"] == ada.id
+    assert type(stored["customer"]) is ObjectId
+    assert stored["product"] == "lamp"
+    assert stored["tags"] == [3]
+    assert stored["lines"] == [{"product": "desk", "qty": 2}]
+    read = Order.from_document(stored)
+    assert read.customer == order.customer
+    assert not read.customer.fetched
+    assert read.lines[0].product == Ref(Product, "desk")
+    assert read.to_document() == stored
+
+
+def test_a_stored_value_of_another_type_does_not_decode() -> None:
+    with pytest.raises(bsonic.DocumentDecodeError, match="customer: expected ObjectId, got BSON string"):
+        Order.from_document({"_id": ObjectId(), "customer": "ada"})
+
+
+def test_writes_refuse_references_put_in_a_list_after_validation() -> None:
+    order = Order(customer=Ref(Customer()), tags=[Ref(Tag, 1)])
+    order.tags.append(Ref(Customer()))  # type: ignore[arg-type]
+    with pytest.raises(bsonic.InvalidDocumentError, match=r"tags\[1\]: expected Ref\[Tag\], got Ref\[Customer\]"):
+        order.to_document()
+    order.tags[1] = 2  # type: ignore[call-overload]
+    with pytest.raises(bsonic.InvalidDocumentError, match=r"tags\[1\]: expected Ref\[Tag\], got int"):
+        order.to_document()
+
+
+def test_references_compare_and_hash_by_model_and_id() -> None:
+    first, second = ObjectId(), ObjectId()
+    assert Ref(Customer, first) == Ref(Customer, first)
+    assert Ref(Customer, first) != Ref(Customer, second)
+    assert Ref(Payment, first) != Ref(Card, first)
+    assert Ref(Customer, first) != first  # a reference is not its id
+    assert len({Ref(Customer, first), Ref(Customer, first), Ref(Customer, second)}) == 2
+    assert repr(Ref(Product, "lamp")) == "Ref(Product, 'lamp')"
+
+
+def test_copies_keep_the_id_and_pickles_drop_what_was_fetched() -> None:
+    ada = Customer(name="Ada")
+    ref = Ref(ada)
+    assert copy.copy(ref).value is ada
+    deep = copy.deepcopy(ref)
+    assert deep == ref
+    assert not deep.fetched
+    unpickled = pickle.loads(pickle.dumps(ref))
+    assert unpickled == ref
+    assert not unpickled.fetched
+    order = Order(customer=ada)  # type: ignore[arg-type]
+    assert order.copy().customer == order.customer
+
+
+def test_assignment_stores_a_reference_of_its_own() -> None:
+    ada = Customer(name="Ada")
+    first = Order(customer=Ref(ada))
+    assert first.customer.value is ada  # built from the instance: it holds it
+    second = Order(customer=first.customer)
+    assert second.customer is not first.customer
+    assert second.customer == first.customer
+    assert second.customer.value is ada
+    first.customer._set_value(None)  # what a later fetch through the first order does
+    assert second.customer.value is ada
+    third = Order(customer=Ref(Customer, ada.id))
+    second.customer = third.customer
+    assert second.customer is not third.customer
+    assert not second.customer.fetched
+
+
+def test_the_value_of_a_reference_nothing_fetched_is_refused_without_io() -> None:
+    ref = Ref(Customer, ObjectId())
+    assert not ref.fetched
+    with pytest.raises(bsonic.RefNotFetchedError, match="was not fetched") as caught:
+        _ = ref.value
+    assert isinstance(caught.value, LookupError)
+    assert not isinstance(caught.value, AttributeError)  # not read as a missing attribute by getattr()
+
+
+def test_a_reference_to_a_subclass_of_a_polymorphic_model_becomes_one_to_the_field_model() -> None:
+    card = Card(amount=3, last4="4242")
+    refund = Refund(payment=card)  # type: ignore[arg-type]
+    assert refund.payment.model is Payment
+    assert refund.payment.value is card
+    refund = Refund(payment=Ref(card), card=card)  # type: ignore[arg-type]
+    assert refund.payment.model is Payment
+    assert refund.card is not None
+    assert refund.card.model is Card
+    with pytest.raises(ValidationError, match=r"card: expected Ref\[Card\] \(a Card or its id\), got Transfer"):
+        Refund(payment=card, card=Transfer())  # type: ignore[arg-type]
+
+
+def test_references_in_cycles_and_to_their_own_model() -> None:
+    root = Category()
+    child = Category(parent=root)  # type: ignore[arg-type]
+    assert child.parent == Ref(root)
+    author = Author()
+    book = Book(author=author)  # type: ignore[arg-type]
+    author.favorite = book  # type: ignore[assignment]
+    assert author.favorite is not None
+    assert author.favorite.value is book
+    assert schema_of(Author).fields["favorite"].type.name == "Ref[Book] | None"
+
+
+class Base(bsonic.Model, abstract=True):
+    name: Attr[str] = field(default="")
+
+
+def test_the_class_refuses_what_cannot_be_referenced() -> None:
+    with pytest.raises(TypeError, match=r"Bad\.line: Ref\[Line\]: a reference points to a model with a collection"):
+
+        class Bad(bsonic.Model, collection="bad"):
+            line: Attr[Ref[Line]]
+
+    with pytest.raises(TypeError, match="Base has no collection"):
+
+        class Holder(bsonic.Model, collection="holders"):
+            base: Attr[Ref[Base]]
+
+    with pytest.raises(TypeError, match="the id cannot be a reference"):
+
+        class Profile(bsonic.Model, collection="profiles"):
+            id: Attr[Ref[Customer]] = bsonic.id_field()
+
+    with pytest.raises(TypeError, match="Ref takes the model"):
+
+        class Untyped(bsonic.Model, collection="untyped"):
+            target: Attr[Ref]  # type: ignore[type-arg]
+
+
+# ---- conditions --------------------------------------------------------------------------------
+
+
+def where(condition: bsonic.Condition) -> dict[str, Any]:
+    return condition.to_filter()
+
+
+def updated(*actions: bsonic.UpdateAction) -> dict[str, Any]:
+    compiled = compile_update(actions, Order)
+    return {key: {path: _plain(value) for path, value in fields.items()} for key, fields in compiled.update.items()}
+
+
+def test_conditions_take_an_instance_a_reference_or_an_id() -> None:
+    ada = Customer()
+    expected = {"customer": {"$eq": ada.id}}
+    assert where(Order.customer == ada) == expected
+    assert where(Order.customer == ada.id) == expected
+    assert where(Order.customer == Ref(ada)) == expected
+    assert where(Order.customer.is_in([ada, ada.id])) == {"customer": {"$in": [ada.id, ada.id]}}
+    assert where(Order.product == "lamp") == {"product": {"$eq": "lamp"}}
+    assert where(Order.product == None) == {"product": {"$eq": None}}  # noqa: E711
+    assert where(Order.tags.contains(Ref(Tag, 1))) == {"tags": {"$eq": 1}}
+    assert where(Order.tags.contains(1)) == {"tags": {"$eq": 1}}  # type: ignore[arg-type]
+    assert where(Order.lines.elem_match(lambda line: line.product == "lamp")) == {
+        "lines": {"$elemMatch": {"product": {"$eq": "lamp"}}}
+    }
+    card = Card()
+    assert where(Refund.payment == card) == {"payment": {"$eq": card.id}}
+
+
+def test_conditions_refuse_another_model_or_another_id_type_when_built() -> None:
+    with pytest.raises(ValidationError, match=r"Order\.customer: expected Ref\[Customer\] \(a Customer or its id\)"):
+        Order.customer == Product(sku="lamp")  # type: ignore[operator]  # noqa: B015
+    with pytest.raises(ValidationError, match=r"expected Ref\[Customer\]: a Customer, or its id \(ObjectId\), got int"):
+        Order.customer == 12  # noqa: B015
+    with pytest.raises(ValidationError, match="got a reference to Tag"):
+        Order.product.is_in([Ref(Tag, 1)])  # type: ignore[list-item]
+    with pytest.raises(ValidationError, match=r"expected Ref\[Tag\]: a Tag, or its id \(int\)"):
+        Order.tags.contains("one")  # type: ignore[arg-type]
+
+
+def test_updates_set_references_as_ids() -> None:
+    ada = Customer()
+    assert updated(Order.customer.set(ada)) == {"$set": {"customer": ada.id}}  # type: ignore[call-overload]
+    assert updated(Order.tags.append([Ref(Tag, 4), 5])) == {"$push": {"tags": {"$each": [4, 5]}}}  # type: ignore[list-item]
+
+
+def test_the_dict_level_api_stores_a_reference_as_its_id() -> None:
+    oid = ObjectId()
+    assert _core.decode(_core.encode({"customer": Ref(Customer, oid)})) == {"customer": oid}
+
+
+# ---- fetching ----------------------------------------------------------------------------------
+
+
+async def test_fetch_reads_through_the_repository_that_read_the_instance(client: bsonic.Client) -> None:
+    ada = await Customer.create(client, name="Ada")
+    order = await Order.create(client, customer=ada.id)
+    assert not order.customer.fetched
+    read = await Order.get(client, order.id)
+    assert read is not None
+    assert read.customer._source is client.model(Order)
+    found = await read.customer.fetch()
+    assert found == ada
+    assert read.customer.value == ada
+    await ada.delete()
+    assert await read.customer.fetch() is None  # a dangling reference reads as None
+    assert read.customer.fetched
+    assert read.customer.value is None
+
+
+async def test_fetch_takes_a_client_else_the_current_one(client: bsonic.Client) -> None:
+    ada = await Customer.create(client, name="Ada")
+    ref = Ref(Customer, ada.id)
+    with pytest.raises(TypeError, match=r"Ref.fetch\(\) needs a client: pass one"):
+        await ref.fetch()
+    assert await ref.fetch(client) == ada
+    with bsonic.use(client):
+        assert await Ref(Customer, ada.id).fetch() == ada
+    with pytest.raises(TypeError, match=r"Ref.fetch\(\) takes a bsonic.Client"):
+        await ref.fetch("client")  # type: ignore[arg-type]
+    async with memory_client() as other:
+        with bsonic.use(other):
+            assert await Ref(ada).fetch() == ada  # built from a bound instance: its repository
+            assert await Ref(Customer, ada.id).fetch() is None  # the current client's deployment
+
+
+async def test_fetch_of_a_polymorphic_target_reads_the_subclass(client: bsonic.Client) -> None:
+    card = await client.model(Card).create(Card(amount=3, last4="4242"))
+    transfer = await client.model(Transfer).create(Transfer(amount=4))
+    refund = await client.model(Refund).create(Refund(payment=card.id, card=transfer.id))
+    read = await client.model(Refund).get(refund.id)
+    assert read is not None
+    assert await read.payment.fetch() == card
+    assert read.card is not None
+    assert await read.card.fetch() is None  # a Card reference to a transfer: no card has the id
+
+
+async def test_fetch_refs_reads_once_per_model(client: bsonic.Client) -> None:
+    customers = [await Customer.create(client, name=name) for name in ("Ada", "Bob")]
+    for number in range(3):
+        await Tag.create(client, id=number)
+    await Product.create(client, sku="lamp")
+    for index in range(6):
+        await Order.create(  # type: ignore[call-overload]
+            client, customer=customers[index % 2].id, product="lamp" if index else "gone", tags=[index % 3, 9]
+        )
+    orders = await Order.find(client).sort(Order.id).all()
+    with bsonic.collect() as calls:
+        found = await bsonic.fetch_refs(orders, Order.customer)
+    assert [record.command for record in calls.records] == ["find"]
+    assert found == {Ref(customer): customer for customer in customers}
+    assert [order.customer.value for order in orders] == [customers[index % 2] for index in range(6)]
+    with bsonic.collect() as calls:
+        tags = await bsonic.fetch_refs(orders, Order.tags)
+    assert len(calls.records) == 1
+    assert sorted(ref.id for ref in tags) == [0, 1, 2]
+    assert [[tag.value.id if tag.value else None for tag in order.tags] for order in orders[:2]] == [
+        [0, None],
+        [1, None],
+    ]
+    products = await bsonic.fetch_refs(orders, Order.product)
+    assert list(products) == [Ref(Product, "lamp")]
+    assert orders[0].product is not None
+    assert orders[0].product.value is None  # dangling
+    mixed = await bsonic.fetch_refs([orders[0].customer, None, Ref(Tag, 1), Ref(Tag, 1)])
+    assert mixed == {orders[0].customer: customers[0], Ref(Tag, 1): Tag(id=1)}
+    with bsonic.collect() as calls:
+        assert await bsonic.fetch_refs([]) == {}
+    assert not calls.records
+
+
+async def test_fetch_refs_refuses_misuse_before_any_io(client: bsonic.Client) -> None:
+    orders = [Order(customer=ObjectId())]  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="holds int, not references"):
+        await bsonic.fetch_refs([Tag(id=1)], Tag.id)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="takes instances of Order, got Tag"):
+        await bsonic.fetch_refs([Tag(id=1)], Order.customer)
+    with pytest.raises(TypeError, match="takes the field of the model"):
+        await bsonic.fetch_refs(orders, Order.lines.each().product)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="takes references"):
+        await bsonic.fetch_refs([ObjectId()])  # type: ignore[list-item]
+    with pytest.raises(TypeError, match=r"fetch_refs\(\) needs a client"):
+        await bsonic.fetch_refs(orders, Order.customer)
+    assert await bsonic.fetch_refs(orders, Order.customer, client=client) == {}
+
+
+def test_the_garbage_collector_frees_cycles_through_references() -> None:
+    assert gc.is_tracked(Ref(Customer, ObjectId()))
+    gc.collect()
+    author = Author()
+    book = Book(author=author)  # type: ignore[arg-type]
+    author.favorite = book  # type: ignore[assignment]  # a cycle through what two references fetched
+    del author, book
+    assert gc.collect() > 0
+
+
+# ---- pydantic models ---------------------------------------------------------------------------
+
+
+pydantic = pytest.importorskip("pydantic")
+
+
+class Person(bsonic.PydanticModel, collection="people"):
+    name: str = ""
+
+
+class Shelf(bsonic.PydanticModel, collection="shelves"):
+    code: Annotated[str, bsonic.Id(), pydantic.Field(min_length=2)]
+
+
+class Loan(bsonic.PydanticModel, collection="loans"):
+    person: Ref[Person]
+    shelf: Ref[Shelf] | None = None
+    tags: list[Ref[Tag]] = pydantic.Field(default_factory=list)
+    parent: Ref[Loan] | None = None
+
+
+def test_pydantic_models_build_references_and_dump_the_id() -> None:
+    ada = Person(name="Ada")
+    loan = Loan(person=ada, shelf="A1", tags=[1])
+    assert loan.person.value is ada
+    assert loan.shelf == Ref(Shelf, "A1")
+    assert loan.model_dump(exclude={"id"}) == {"person": ada.id, "shelf": "A1", "tags": [1], "parent": None}
+    dumped = json.loads(loan.model_dump_json())
+    assert dumped["person"] == str(ada.id)
+    again = Loan.model_validate_json(loan.model_dump_json())
+    assert again.person == loan.person
+    assert again.tags == [Ref(Tag, 1)]
+    assert Loan.model_validate(loan.model_dump()).person == loan.person
+    with pytest.raises(pydantic.ValidationError, match=r"expected Ref\[Person\] \(a Person or its id\), got Tag"):
+        Loan(person=Tag(id=1))
+    stored = loan.to_document()
+    assert stored["person"] == ada.id
+    assert Loan.from_document(stored).person == loan.person
+
+
+def test_the_json_schema_of_a_reference_is_the_target_id() -> None:
+    properties = Loan.model_json_schema()["properties"]
+    assert properties["person"]["type"] == "string"
+    assert properties["person"]["pattern"] == "^[0-9a-fA-F]{24}$"
+    assert properties["tags"]["items"] == {"type": "integer"}
+    assert properties["shelf"]["anyOf"][0] == {"minLength": 2, "type": "string"}
+    serialization = Loan.model_json_schema(mode="serialization")["properties"]
+    assert serialization["person"] == {"title": "Person", "type": "string"}
+
+
+async def test_pydantic_references_read_and_fetch(client: bsonic.Client) -> None:
+    ada = await Person.create(client, name="Ada")
+    loan = await Loan.create(client, person=ada)
+    read = await Loan.get(client, loan.id)
+    assert read is not None
+    assert type(read.person) is Ref
+    assert await read.person.fetch() == ada
+    assert await client.model(Loan).find(Loan.person == ada).count() == 1

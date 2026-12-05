@@ -36,13 +36,14 @@ from typing import (
     override,
 )
 
-from bsonic._core import EncodedValue, ValueKind
+from bsonic._core import EncodedValue, Ref, ValueKind
 from bsonic._schema import Invalid, check_key, field_errors, mask_keys, schema_of
 from bsonic.errors import FieldError, validation_error
-from bsonic.types import Regex
+from bsonic.types import ObjectId, Regex
 
 if TYPE_CHECKING:
-    from datetime import timedelta
+    import uuid
+    from datetime import datetime, timedelta
 
     from bsonic._schema import FieldSpec, TypeSpec
     from bsonic.errors import ValidationError
@@ -88,6 +89,12 @@ _LOGICAL: Final = frozenset({"$and", "$or", "$nor", "$expr", "$text", "$where", 
 # types declare `self` as one of these protocols, so that `User.tags.append(["a"])` takes the
 # list's elements and `User.name.append(...)` is refused (`MutableSequence` and `MutableSet` are
 # invariant: a `list[str]` is not a `MutableSequence[str | int]`).
+
+
+#: The ids a condition on a reference takes besides the model's instances and references (type
+#: checkers know a model's id only as ``Any``; the field checks the id's type when the condition is
+#: built).
+type _RefId = ObjectId | str | int | uuid.UUID | bytes | Decimal | datetime
 
 
 class _Value[V](Protocol):
@@ -580,6 +587,10 @@ class Path[T]:
     @overload  # type: ignore[override]
     def __eq__(self: _Value[Decimal], other: Decimal | int | None, /) -> Condition: ...  # pyrefly: ignore[bad-override]
     @overload
+    def __eq__[M](self: Path[Ref[M]], other: M | Ref[M] | _RefId, /) -> Condition: ...
+    @overload
+    def __eq__[M](self: Path[Ref[M] | None], other: M | Ref[M] | _RefId | None, /) -> Condition: ...
+    @overload
     def __eq__(self, other: T | None, /) -> Condition: ...
     def __eq__(self, other: Any, /) -> Condition:  # pyright: ignore[reportIncompatibleMethodOverride]
         """``{path: {"$eq": value}}``: ``None`` matches null and missing; a set matches any order."""
@@ -602,6 +613,10 @@ class Path[T]:
 
     @overload  # type: ignore[override]
     def __ne__(self: _Value[Decimal], other: Decimal | int | None, /) -> Condition: ...  # pyrefly: ignore[bad-override]
+    @overload
+    def __ne__[M](self: Path[Ref[M]], other: M | Ref[M] | _RefId, /) -> Condition: ...
+    @overload
+    def __ne__[M](self: Path[Ref[M] | None], other: M | Ref[M] | _RefId | None, /) -> Condition: ...
     @overload
     def __ne__(self, other: T | None, /) -> Condition: ...
     def __ne__(self, other: Any, /) -> Condition:  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -662,14 +677,26 @@ class Path[T]:
             raise TypeError(f"{self!r}.between() takes two values, not None")
         return _Field(self, (("$gte", self._encode(low)), ("$lte", self._encode(high))))
 
-    def is_in(self, values: Iterable[T | None]) -> Condition:
+    @overload
+    def is_in[M](self: Path[Ref[M]], values: Iterable[M | Ref[M] | _RefId]) -> Condition: ...
+    @overload
+    def is_in[M](self: Path[Ref[M] | None], values: Iterable[M | Ref[M] | _RefId | None]) -> Condition: ...
+    @overload
+    def is_in(self, values: Iterable[T | None]) -> Condition: ...
+    def is_in(self, values: Iterable[Any]) -> Condition:
         """``{path: {"$in": [...]}}``: equals one of ``values``.
 
         No values match nothing; ``None`` matches null and missing.
         """
         return _Field(self, (("$in", self._candidates(values, "is_in")),))
 
-    def not_in(self, values: Iterable[T | None]) -> Condition:
+    @overload
+    def not_in[M](self: Path[Ref[M]], values: Iterable[M | Ref[M] | _RefId]) -> Condition: ...
+    @overload
+    def not_in[M](self: Path[Ref[M] | None], values: Iterable[M | Ref[M] | _RefId | None]) -> Condition: ...
+    @overload
+    def not_in(self, values: Iterable[T | None]) -> Condition: ...
+    def not_in(self, values: Iterable[Any]) -> Condition:
         """``{path: {"$nin": [...]}}``: equals none of ``values`` (also matches documents without the field)."""
         return _Field(self, (("$nin", self._candidates(values, "not_in")),))
 
