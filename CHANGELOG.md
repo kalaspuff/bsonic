@@ -30,9 +30,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ([#66](https://github.com/kalaspuff/bsonic/issues/66)): collection names that start with `.`
   (`InvalidNamespace`, 73); writes to `system.*` collections, to those a server keeps for itself
   (`system.profile`, `system.views`, ...) and to names with a `.system.` part, and, from 8.0 on,
-  the creation of a `system.buckets.*` collection by a write; `system.views` and the others a
-  server refuses in a transaction (263); and the read concerns `linearizable` and `snapshot` on a
-  standalone topology (`NotAReplicaSet`, 123), with the error classes a server's refusals have.
+  the creation of a `system.buckets.*` collection by a write; `system.profile`, `system.views`
+  and writes to `system.*` collections in a transaction (263, 50791; 7.0's codes for
+  `system.views`); and the read concerns `linearizable` and `snapshot` on a standalone topology
+  (`NotAReplicaSet`, 123), with the error classes a server's refusals have.
 - **In-memory MongoDB**: an aggregation whose results nest deeper than a server can return (200
   levels, where stages build them) fails with code 15, and errors of running a pipeline come in
   the batch a server reports them in: the `aggregate` command's, or the `getMore` that would read

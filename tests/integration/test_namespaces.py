@@ -113,16 +113,48 @@ async def test_system_collections_are_refused_in_transactions(
 ) -> None:
     if topology == "standalone":
         pytest.skip("transactions need a replica set or a sharded cluster")
-    await database["items"].insert_one({"_id": 0})
+    items = database["items"]
+    await items.insert_one({"_id": 0})
     async with client.start_session() as session:
         await session.start_transaction()
-        await database["items"].insert_one({"_id": 1}, session=session)
+        await items.insert_one({"_id": 1}, session=session)
         with pytest.raises(
-            bsonic.CommandError, match=r"Cannot run command against the '.*\.system\.views' collection in a transaction"
+            bsonic.CommandError,
+            match=r"Cannot run command against the '.*\.system\.profile' collection in a transaction",
         ) as caught:
-            await database["system.views"].find_one({}, session=session)
+            await database["system.profile"].find_one({}, session=session)
         assert caught.value.code == 263
         # The refusal leaves the transaction running.
-        await database["items"].insert_one({"_id": 2}, session=session)
+        await items.insert_one({"_id": 2}, session=session)
         await session.commit_transaction()
-    assert await database["items"].count_documents({}) == 3
+    assert await items.count_documents({}) == 3
+    # A write to a system collection aborts it, as 7.0's refusal to read system.views does.
+    old = await client.server_version() < (8, 0)
+    refusals: list[tuple[Callable[[bsonic.Session], Awaitable[Any]], str, int, str]] = [
+        (
+            lambda session: database["system.js"].insert_one({"_id": "f"}, session=session),
+            "insert",
+            50791,
+            f"Cannot write to system collection {database.name}.system.js within a transaction.",
+        ),
+        (
+            lambda session: database["system.views"].find_one({}, session=session),
+            "find",
+            51071 if old else 263,
+            "Cannot query system.views within a transaction"
+            if old
+            else f"Cannot run command against the '{database.name}.system.views' collection in a transaction.",
+        ),
+    ]
+    for refused_in, command, code, message in refusals:
+        async with client.start_session() as session:
+            await session.start_transaction()
+            await items.insert_one({"_id": 3}, session=session)
+            assert await refused(lambda: refused_in(session), command, topology, message) == code  # noqa: B023
+            if code == 263:
+                await session.abort_transaction()
+                continue
+            with pytest.raises(bsonic.CommandError) as caught:
+                await items.insert_one({"_id": 4}, session=session)
+            assert caught.value.code == 251  # NoSuchTransaction
+    assert await items.count_documents({}) == 3

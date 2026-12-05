@@ -405,9 +405,10 @@ impl MemoryBackend {
     fn refusal(&self, command: &Command<'_>, session: Option<&MemorySession>) -> Option<namespaces::Refusal> {
         let in_transaction = session.is_some_and(MemorySession::in_transaction_now);
         let what = Use::of(command.name);
+        let version = self.engine().version;
         let named = command.namespace.into_iter().chain(command.namespaces.iter().copied());
         if let Some(refusal) =
-            named.into_iter().find_map(|namespace| namespaces::check(namespace, what, in_transaction))
+            named.into_iter().find_map(|namespace| namespaces::check(namespace, what, in_transaction, version))
         {
             return Some(refusal);
         }

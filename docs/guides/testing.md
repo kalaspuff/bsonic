@@ -99,10 +99,11 @@ What bsonic sends, the way a server answers it:
   sessions.
 - **What a server refuses**: collection names that start with `.` (73), writes to `system.*`
   collections and to names with a `.system.` part (73 and 2), the creation of a
-  `system.buckets.*` collection by a write on 8.0 (20), the collections a transaction may not
-  read (263), the read concerns `linearizable` and `snapshot` on a standalone topology (123), and
-  results nested deeper than the 200 levels a server returns (15), each with the error class of
-  a server's refusal.
+  `system.buckets.*` collection by a write on 8.0 (20), what a transaction may not touch
+  (`system.profile` and `system.views`, 263; writes to `system.*`, 50791; 7.0's codes for
+  `system.views`), the read concerns `linearizable` and `snapshot` on a standalone topology
+  (123), and results nested deeper than the 200 levels a server returns (15), each with the
+  error class of a server's refusal.
 - **Write concerns**: as a replica set of one member answers them (`w` above 1 is applied, then
   reported as `UnsatisfiableWriteConcern`; an unknown tag as `UnknownReplWriteConcern`), or as a
   standalone server refuses them.
