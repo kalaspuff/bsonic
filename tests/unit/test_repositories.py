@@ -220,8 +220,9 @@ def test_queries_are_immutable_and_check_their_arguments(client: bsonic.Client) 
     assert query._filter() == query.filter()._filter()
     both = query.filter(User.name == "Ada")
     assert len(both._conditions) == 2
-    with pytest.raises(ValueError, match="limit must be from 1"):
-        query.limit(0)
+    assert query.limit(0)._limit == 0
+    with pytest.raises(ValueError, match="limit must be from 0"):
+        query.limit(-1)
     with pytest.raises(TypeError, match="limit must be an int"):
         query.limit(True)
     with pytest.raises(ValueError, match="skip must be from 0"):
@@ -334,6 +335,55 @@ def test_cursors_continue_the_order_they_were_made_for(client: bsonic.Client) ->
         query.after(5)  # type: ignore[arg-type]
     for values in ([None, ObjectId()], [30.5, ObjectId()], [bsonic.Int64(30), ObjectId()]):  # numbers sort as one
         assert query.after(cursor({"f": fingerprint, "v": values}))._after is not None
+
+
+async def test_a_limit_of_0_reads_nothing_and_sends_nothing(client: bsonic.Client) -> None:
+    # Nothing listens at URI: a request would fail.
+    query = client.model(User).find(User.age >= 18).sort(User.name).limit(0)
+    assert await query.all() == []
+    assert await query.first() is None
+    assert await query.count() == 0
+    assert await query.exists() is False
+    assert await query.ids() == []
+    assert await query.distinct(User.name) == []
+    assert [user async for user in query] == []
+    async with query.cursor() as cursor:
+        assert [user async for user in cursor] == []
+    with pytest.raises(bsonic.DocumentNotFoundError, match="its limit is 0"):
+        await query.one()
+    with pytest.raises(ValueError, match="skip\\(\\) and limit\\(\\)"):
+        await query.page()
+
+
+async def test_distinct_refuses_what_it_cannot_read_before_any_request(client: bsonic.Client) -> None:
+    users = client.model(User)
+    with pytest.raises(TypeError, match="takes a path of User"):
+        await users.find().distinct("name")  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="Note"):
+        await users.find().distinct(Note.title)
+    with pytest.raises(TypeError, match="names elements"):
+        await users.find().distinct(User.tags.each())
+    for query in (users.find().skip(1), users.find().limit(3), users.find().skip(0)):
+        with pytest.raises(ValueError, match="skip\\(\\) and limit\\(\\) would not apply"):
+            await query.distinct(User.name)
+
+
+def test_distinct_decodes_values_with_the_type_of_the_field() -> None:
+    from bsonic.query import _distinct_kind
+
+    def decode(path: bsonic.Path[Any], values: list[Any]) -> list[Any]:
+        kind = _distinct_kind(path._type())
+        errors: list[tuple[str, str]] = []
+        data = encode({str(position): value for position, value in enumerate(values)})
+        decoded = list(bsonic._core.decode_fields(data, lambda _: kind, errors).values())
+        assert not errors, errors
+        return decoded
+
+    assert decode(User.tags, ["a", "b"]) == ["a", "b"]  # an array's elements
+    assert decode(User.age, [None, 3]) == [None, 3]
+    assert decode(User.address, [{"street": "s", "city": "c"}]) == [Address(street="s", city="c")]
+    assert decode(User.anything, [1, "x"]) == [1, "x"]
+    assert decode(F("free"), [1, {"a": 2}]) == [1, {"a": 2}]
 
 
 async def test_page_refuses_skip_and_limit_before_any_request(client: bsonic.Client) -> None:

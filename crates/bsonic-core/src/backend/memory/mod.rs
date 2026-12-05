@@ -45,9 +45,9 @@ use self::session::MemorySession;
 use self::state::{Aborted, Collection, Failure, Reader, State, Stored, Writer, as_write_error, write_conflict};
 use super::{
     AggregateRequest, Backend, Batch, BulkWriteOutput, ChangeStreamPort, CountRequest, CursorPage, DeleteRequest,
-    FindAndModifyRequest, FindRequest, Hint, IndexSpec, Modification, Namespace, ReplaceRequest, ServerVersion,
-    SessionOptions, SessionPort, Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget, Write, WriteModel,
-    WriteOutcome,
+    DistinctRequest, FindAndModifyRequest, FindRequest, Hint, IndexSpec, Modification, Namespace, ReplaceRequest,
+    ServerVersion, SessionOptions, SessionPort, Update, UpdateOutput, UpdateRequest, WatchRequest, WatchTarget, Write,
+    WriteModel, WriteOutcome,
 };
 use crate::config::{Acknowledgment, ClientConfig, Concerns, WriteConcernConfig};
 use crate::error::{
@@ -769,10 +769,33 @@ impl MemoryBackend {
             .select_with(&docs, &|error| match query {
                 Query::Find => mql::find::executor_error(error, &name, version),
                 Query::FindAndModify => find_and_modify_error(error),
+                Query::Distinct => mql::distinct::executor_error(error),
                 Query::Other => error,
             })
             .map_err(engine_error)?;
         Ok(positions.into_iter().map(|position| documents[position].clone()).collect())
+    }
+
+    /// The values a distinct returns, as `reader` sees the collection.
+    fn distinct_values(
+        &self,
+        state: &State,
+        namespace: &Namespace,
+        distinct: &mql::distinct::Distinct,
+        request: &DistinctRequest,
+        reader: Reader,
+    ) -> Result<RawArrayBuf> {
+        let hint = request.options.hint.as_ref();
+        let found = self.select(state, namespace, distinct.find(), &request.filter, hint, reader, Query::Distinct)?;
+        let documents: Vec<Doc<'_>> = found.iter().map(|(_, document)| Doc::Raw(document)).collect();
+        let values = distinct.collect(&documents).map_err(engine_error)?;
+        let mut array = RawArrayBuf::new();
+        for value in values {
+            let value = RawBson::try_from(value.to_bson())
+                .map_err(|error| Error::new(ErrorKind::InvalidResponse, format!("a distinct value: {error}")))?;
+            array.push(value);
+        }
+        Ok(array)
     }
 
     /// `documents` as a find returns them: projected when it projects.
@@ -811,6 +834,8 @@ pub(super) enum Query {
     Find,
     /// A `findAndModify`: "Plan executor error during findAndModify".
     FindAndModify,
+    /// A `distinct`: "Executor error during distinct command".
+    Distinct,
     /// An update, a delete or a `count`: the cause alone.
     Other,
 }
@@ -2133,6 +2158,44 @@ impl Backend for MemoryBackend {
                 _ => 0,
             });
         Ok(count)
+    }
+
+    async fn distinct(
+        &self,
+        namespace: &Namespace,
+        request: DistinctRequest,
+        session: Option<&mut dyn SessionPort>,
+    ) -> Result<RawArrayBuf> {
+        let session = self.session(session)?;
+        let version = self.engine().version;
+        let parsed = if request.options.hint.is_some() && version < mql::Version::V8_0 {
+            // MongoDB 7.0's distinct has no hint (7.1 added it).
+            Err(Error::server(
+                40415,
+                Some("IDLUnknownField".to_owned()),
+                "BSON field 'distinct.hint' is an unknown field.",
+            ))
+        } else {
+            check_collation(request.options.collation.as_ref()).and_then(|()| {
+                mql::distinct::Distinct::parse(&request.key, Some(Doc::Raw(&request.filter)), self.engine())
+                    .map_err(engine_error)
+            })
+        };
+        let mut command = Command::read("distinct", Some(namespace), Retry::Read);
+        command.max_time = request.max_time;
+        command.read_concern = self.read_concern.as_deref();
+        self.run(command, session, |state, session| {
+            let distinct = match &parsed {
+                Ok(distinct) => distinct,
+                Err(error) => return Step::Done(Err(error.clone())),
+            };
+            let reader = match reader_of(state, session) {
+                Ok(reader) => reader,
+                Err(error) => return Step::Done(Err(error)),
+            };
+            Step::Done(self.distinct_values(state, namespace, distinct, &request, reader))
+        })
+        .await
     }
 
     async fn aggregate(

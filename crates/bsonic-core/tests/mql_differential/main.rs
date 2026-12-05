@@ -21,6 +21,7 @@
 // Errors of the server are answers, compared like documents: no need to box them.
 #![allow(clippy::result_large_err)]
 
+mod distincts;
 mod expressions;
 mod filters;
 mod finds;
@@ -45,6 +46,7 @@ fn main() {
             ("lookup", pipelines::lookups),
             ("slots", pipelines::slots),
             ("let", variables::cases),
+            ("distinct", distincts::cases),
         ],
         &[("generated-filter", generated::filters), ("generated-update", generated::updates)],
     );

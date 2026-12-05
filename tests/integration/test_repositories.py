@@ -613,6 +613,108 @@ async def test_queries_read_in_the_order_given(models: bsonic.Client) -> None:
     assert "<bsonic.Query User" in repr(adults)
 
 
+class Place(bsonic.Model, collection="places"):
+    id: Attr[str] = bsonic.id_field()
+    kind: Attr[str]
+    rating: Attr[float | None] = field(default=None)
+    tags: Attr[list[str]] = field(default_factory=list)
+    labels: Attr[list[int] | None] = field(default=None)
+    address: Attr[Address | None] = field(default=None)
+    opened: Attr[datetime | None] = field(default=None)
+
+
+async def make_places(models: bsonic.Client) -> None:
+    places = models.model(Place)
+    when = datetime(2024, 5, 1, tzinfo=UTC)
+    for id, kind, rating, tags, labels, address in [
+        ("p1", "cafe", 4.5, ["wifi", "quiet"], [1, 2], Address(street="a", city="Oslo")),
+        ("p2", "bar", 4.5, ["loud"], None, Address(street="b", city="Lund")),
+        ("p3", "cafe", None, ["wifi"], [], None),
+        ("p4", "park", 3.0, [], [2], Address(street="c", city="Oslo")),
+    ]:
+        await places.create(
+            Place(id=id, kind=kind, rating=rating, tags=tags, labels=labels, address=address, opened=when)
+        )
+
+
+async def test_distinct_reads_the_values_of_a_field_with_its_type(models: bsonic.Client) -> None:
+    await make_places(models)
+    places = models.model(Place)
+    assert await places.find().distinct(Place.kind) == ["bar", "cafe", "park"]
+    assert await places.find(Place.kind == "cafe").distinct(Place.kind) == ["cafe"]
+    assert await places.find().distinct(Place.rating) == [None, 3.0, 4.5]
+    # An array gives its elements; an optional one stored as null gives None.
+    assert await places.find().distinct(Place.tags) == ["loud", "quiet", "wifi"]
+    assert await places.find().distinct(Place.labels) == [None, 1, 2]
+    # Embedded documents decode into their class, and paths go into them.
+    assert await places.find().distinct(Place.address.city) == ["Lund", "Oslo"]
+    addresses = await places.find(Place.kind == "bar").distinct(Place.address)
+    assert addresses == [Address(street="b", city="Lund")]
+    opened = await places.find().distinct(Place.opened)
+    assert opened == [datetime(2024, 5, 1, tzinfo=UTC)]
+    assert opened[0].tzinfo is not None
+    assert await places.find().distinct(F("kind")) == ["bar", "cafe", "park"]
+    assert await places.find(Place.kind == "zoo").distinct(Place.kind) == []
+    # The order, the hint, the timeout and the comment of the query go with it (the hint from 7.1).
+    built = places.find(Place.rating >= 4).sort(Place.kind).hint("_id_").timeout(5).comment("why")
+    assert await built.distinct(Place.kind) == ["bar", "cafe"]
+    # A value that does not fit the field's type is refused, by name.
+    await places.collection.insert_one({"_id": "p5", "kind": 5})
+    with pytest.raises(bsonic.DocumentDecodeError, match=r"Place\.kind") as refused:
+        await places.find().distinct(Place.kind)
+    assert refused.value.model is Place
+    assert [error.path for error in refused.value.errors] == ["kind"]
+
+
+async def test_distinct_follows_the_session_and_settings_of_its_repository(
+    models: bsonic.Client, topology: str
+) -> None:
+    await make_places(models)
+    preferred = models.model(Place).with_options(read_preference="primaryPreferred", read_concern="local")
+    assert await preferred.find().distinct(Place.kind) == ["bar", "cafe", "park"]
+    if topology == "standalone":
+        return
+
+    async def read_in(session: bsonic.Session) -> tuple[list[str], list[str]]:
+        places = session.model(Place)
+        await places.create(Place(id="p9", kind="zoo"))
+        # The transaction sees its own write; reads outside it do not, until it commits.
+        return await places.find().distinct(Place.kind), await models.model(Place).find().distinct(Place.kind)
+
+    assert await models.run_transaction(read_in) == (["bar", "cafe", "park", "zoo"], ["bar", "cafe", "park"])
+    assert await models.model(Place).find().distinct(Place.kind) == ["bar", "cafe", "park", "zoo"]
+
+
+async def test_ids_read_the_ids_of_what_a_query_finds(models: bsonic.Client) -> None:
+    await make_places(models)
+    places = models.model(Place)
+    assert await places.find().sort(Place.id.desc()).ids() == ["p4", "p3", "p2", "p1"]
+    assert await places.find(Place.kind == "cafe").sort(Place.id).ids() == ["p1", "p3"]
+    assert await places.find().sort(Place.id).skip(1).limit(2).batch_size(1).ids() == ["p2", "p3"]
+    made = await make_users(models, 3)
+    assert await models.model(User).find().sort(User.email).ids() == [user.id for user in made]
+    assert all(isinstance(id, ObjectId) for id in await models.model(User).find().ids())
+    await places.collection.insert_one({"_id": 5, "kind": "odd"})
+    with pytest.raises(bsonic.DocumentDecodeError, match="_id of a Place document"):
+        await places.find(Place.kind == "odd").ids()
+
+
+async def test_a_limit_of_0_reads_no_documents(models: bsonic.Client) -> None:
+    await make_places(models)
+    places = models.model(Place)
+    with bsonic.collect() as usage:
+        empty = places.find().limit(0)
+        assert await empty.all() == []
+        assert await empty.first() is None
+        assert await empty.count() == 0
+        assert await empty.ids() == []
+        assert await empty.distinct(Place.kind) == []
+        assert not await empty.exists()
+        assert [place async for place in empty] == []
+    assert usage.records == []  # MongoDB reads a limit of 0 as none: nothing is sent
+    assert len(await places.find().limit(0).limit(None).all()) == 4
+
+
 async def test_iteration_reads_batches_ahead_and_closes(models: bsonic.Client) -> None:
     made = await make_users(models, 30)
     users = models.model(User)

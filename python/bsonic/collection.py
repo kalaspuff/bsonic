@@ -22,7 +22,7 @@ from bsonic.results import DeleteResult, InsertManyResult, InsertOneResult, Upda
 from bsonic.session import Session
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from datetime import timedelta
 
     from bsonic._core import (
@@ -1327,6 +1327,111 @@ class Collection:
             ),
             session=session,
         )
+
+    async def distinct(
+        self,
+        key: str,
+        filter: Filter | None = None,
+        *,
+        max_time: float | timedelta | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        session: Session | None = None,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+    ) -> list[Any]:
+        """The distinct values of a field among the documents the filter matches (MongoDB's ``distinct``).
+
+        An array counts by its elements (``{"tags": ["a", "b"]}`` gives ``"a"`` and ``"b"``), a
+        document without the field gives nothing, and ``None`` is a value. Values that MongoDB
+        compares as equal count once (``1`` and ``1.0``). The server returns them in its order of
+        comparison, and refuses a reply over 16 MiB.
+
+        Example::
+
+            cities = await users.distinct("address.city", {"active": {"$eq": True}})
+
+        Args:
+            key: The dotted path of the field.
+            filter: Which documents (default: all).
+            max_time: The server's time limit for the operation.
+            hint: The index to use (its name or keys; MongoDB 7.1 and later).
+            collation: Language-aware string comparison for the filter and the values.
+            comment: Shown with the operation in the server's logs and profiler.
+            session: Run it in this session (and its transaction, if one is in progress; MongoDB
+                refuses ``distinct`` on a sharded collection in a transaction).
+            read_preference: Which members serve the read (default: the collection's); not in a
+                transaction, which reads from the primary.
+            read_concern: The read concern level of the read (default: the collection's); not in a
+                transaction, which has its own.
+
+        Raises:
+            TypeError: A key that is not a ``str``, or another argument of the wrong type.
+        """
+        return await self._distinct(
+            key,
+            filter,
+            max_time=seconds(max_time, "max_time"),
+            hint=hint,
+            collation=collation,
+            comment=comment,
+            session=session,
+            read_preference=read_preference,
+            read_concern=read_concern,
+            raw=False,
+        )
+
+    async def _distinct_raw(
+        self,
+        key: str,
+        filter: Filter,
+        *,
+        max_time: float | None = None,
+        hint: Hint | None = None,
+        comment: str | None = None,
+    ) -> bytes:
+        """The values of :meth:`distinct` as the BSON array's bytes (for the model layer; arguments checked)."""
+        return await self._distinct(key, filter, max_time=max_time, hint=hint, comment=comment, raw=True)
+
+    async def _distinct(
+        self,
+        key: str,
+        filter: Filter | None,
+        *,
+        max_time: float | None,
+        hint: Hint | None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None,
+        session: Session | None = None,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        raw: bool,
+    ) -> Any:
+        if not isinstance(key, str):
+            raise TypeError(f"distinct() takes the dotted path of a field (a str), got {type(key).__name__}")
+        session = self._session if session is None else session
+        client = self._client
+        if read_preference is None and read_concern is None:
+            core = self._core_view or await self._core()
+        else:
+            core = await self._call_core(session, "distinct", read_preference, read_concern)
+        native = await _native(client, session)
+        database, name, query = self._database.name, self._name, {} if filter is None else filter
+        index = _hint(hint)
+
+        def perform(stats: CallStats | None) -> Awaitable[Any]:
+            if raw:
+                return core.distinct(
+                    database, name, key, query, max_time=max_time, hint=index, collation=collation,
+                    comment=comment, raw=True, session=native, stats=stats,
+                )  # fmt: skip
+            return core.distinct(
+                database, name, key, query, max_time=max_time, hint=index, collation=collation,
+                comment=comment, session=native, stats=stats,
+            )  # fmt: skip
+
+        return await client._call("distinct", self, perform, session=session)
 
     def aggregate(
         self,

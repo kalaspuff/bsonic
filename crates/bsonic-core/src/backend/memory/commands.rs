@@ -1,7 +1,7 @@
 //! The database commands an in-memory deployment answers (`Database.command`), and the changes
 //! of indexes and collections that commands and the backend's operations share.
 //!
-//! It answers the commands bsonic itself sends (`count`, `collMod` of an index), those of
+//! It answers the commands bsonic itself sends (`count`, `collMod` of an index), `distinct`, those of
 //! deployments' metadata (`ping`, `buildInfo`, `hello`, `listCollections`, `listDatabases`,
 //! `listIndexes`, `dbStats`), `create`, `drop` and `dropDatabase`, and `configureFailPoint` with
 //! the `failCommand` fail point. Other commands MongoDB has are refused as not implemented, and
@@ -14,10 +14,11 @@ use super::index::Index;
 use super::session::MemorySession;
 use super::state::{Reader, State};
 use super::{Command, MemoryBackend, Retry, Step, Topology, engine_error, not_implemented};
-use crate::backend::Namespace;
+use crate::backend::{DistinctRequest, Namespace, QueryOptions};
 use crate::error::{Error, Result};
 use crate::mql;
 use crate::mql::display::{self, Length};
+use crate::mql::distinct::Distinct;
 use crate::mql::find::{Find, FindSpec};
 use crate::mql::value::Doc;
 
@@ -40,7 +41,6 @@ const NOT_IMPLEMENTED: &[&str] = &[
     "currentOp",
     "dataSize",
     "delete",
-    "distinct",
     "dropIndexes",
     "dropUser",
     "explain",
@@ -141,6 +141,24 @@ pub(super) async fn run(
                     let found =
                         backend.select(state, namespace, find, filter, hint.as_ref(), reader, super::Query::Other);
                     Step::Done(found.map(|found| rawdoc! { "n": found.len() as i32, "ok": 1.0 }))
+                })
+                .await
+        }
+        "distinct" => {
+            let namespace = collection_namespace(namespace.as_ref(), name)?;
+            let request = distinct_request(command, backend.engine())?;
+            backend
+                .run(call(Retry::Never), session, |state, session| {
+                    let (distinct, request) = match &request {
+                        Ok(parsed) => parsed,
+                        Err(error) => return Step::Done(Err(error.clone())),
+                    };
+                    let reader = match super::reader_of(state, session) {
+                        Ok(reader) => reader,
+                        Err(error) => return Step::Done(Err(error)),
+                    };
+                    let values = backend.distinct_values(state, namespace, distinct, request, reader);
+                    Step::Done(values.map(|values| rawdoc! { "values": values, "ok": 1.0 }))
                 })
                 .await
         }
@@ -479,6 +497,44 @@ fn check_fields(command: &RawDocument, known: &[&str]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The distinct of a `distinct` command, and its request. Errors of the command's fields come at
+/// once; those of its query and key when it runs, as a server reports them.
+#[allow(clippy::type_complexity)]
+fn distinct_request(
+    command: &RawDocument,
+    options: &mql::Options,
+) -> Result<std::result::Result<(Distinct, DistinctRequest), Error>> {
+    check_fields(command, &["distinct", "key", "query", "hint", "collation"])?;
+    let collation = match command.get("collation") {
+        Ok(Some(RawBsonRef::Document(collation))) => Some(collation.to_owned()),
+        _ => None,
+    };
+    super::check_collation(collation.as_ref())?;
+    let hint = hint_of(command);
+    if hint.is_some() && options.version < mql::Version::V8_0 {
+        return Err(Error::server(
+            40415,
+            Some("IDLUnknownField".to_owned()),
+            "BSON field 'distinct.hint' is an unknown field.",
+        ));
+    }
+    let parsed = Distinct::arguments(Doc::Raw(command), options.version).and_then(|(key, query)| {
+        let distinct = Distinct::parse(key, query, options)?;
+        let filter = match query {
+            Some(Doc::Raw(query)) => query.to_owned(),
+            _ => RawDocumentBuf::new(),
+        };
+        let request = DistinctRequest {
+            key: key.to_owned(),
+            filter,
+            max_time: None,
+            options: QueryOptions { hint, collation, comment: None },
+        };
+        Ok((distinct, request))
+    });
+    Ok(parsed.map_err(super::engine_error))
 }
 
 /// The find of a `count` command: its query, skip and limit (a negative limit counts as its

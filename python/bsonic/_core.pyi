@@ -453,6 +453,38 @@ class CoreClient:
         stats: CallStats | None = None,
     ) -> Awaitable[int]: ...
     @overload
+    def distinct(
+        self,
+        database: str,
+        collection: str,
+        key: str,
+        filter: Mapping[str, Any],
+        *,
+        max_time: float | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[False] = False,
+        session: CoreSession | None = None,
+        stats: CallStats | None = None,
+    ) -> Awaitable[list[Any]]: ...
+    @overload
+    def distinct(
+        self,
+        database: str,
+        collection: str,
+        key: str,
+        filter: Mapping[str, Any],
+        *,
+        max_time: float | None = None,
+        hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        raw: Literal[True],
+        session: CoreSession | None = None,
+        stats: CallStats | None = None,
+    ) -> Awaitable[bytes]: ...
+    @overload
     def aggregate(
         self,
         database: str,

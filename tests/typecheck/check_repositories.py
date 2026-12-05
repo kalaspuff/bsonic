@@ -28,6 +28,18 @@ class Note(bsonic.Model, collection="notes"):
     title: Attr[str]
 
 
+class Address(bsonic.Document):
+    city: Attr[str]
+
+
+class Ticket(bsonic.Model, collection="tickets"):
+    id: Attr[str] = bsonic.id_field()
+    labels: Attr[list[str] | None] = field(default=None)
+    sizes: Attr[tuple[int, ...]] = field(default=())
+    address: Attr[Address | None] = field(default=None)
+    addresses: Attr[list[Address]] = field(default_factory=list)
+
+
 class UserRepository(Repository[User]):
     async def by_email(self, email: str) -> User | None:
         return await self.find(User.email == email).first()
@@ -86,6 +98,19 @@ async def queries(client: bsonic.Client) -> None:
         assert_type(cursor, QueryCursor[User])
         async for user in cursor:
             assert_type(user, User)
+    assert_type(query.limit(0), Query[User])
+    assert_type(await query.distinct(User.name), list[str])
+    assert_type(await query.distinct(User.age), list[int | None])
+    assert_type(await query.distinct(User.tags), list[str])
+    assert_type(await query.distinct(User.roles), list[str])
+    assert_type(await query.distinct(User.balance), list[Decimal])
+    assert_type(await query.ids(), list[Any])
+    tickets = client.model(Ticket).find()
+    assert_type(await tickets.distinct(Ticket.labels), list[str | None])
+    assert_type(await tickets.distinct(Ticket.sizes), list[int])
+    assert_type(await tickets.distinct(Ticket.addresses), list[Address])
+    assert_type(await tickets.ids(), list[str])
+    await query.distinct("name")  # type: ignore[call-overload]
     query.limit("5")  # type: ignore[arg-type]
     query.on_decode_error("ignore")  # type: ignore[arg-type]
     query.sort("name")  # type: ignore[arg-type]

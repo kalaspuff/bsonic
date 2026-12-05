@@ -207,6 +207,47 @@ async def test_count_documents_with_skip_and_limit(collection: bsonic.Collection
     assert await collection.count_documents({}, limit=0) == 10
 
 
+async def test_distinct(client: bsonic.Client, collection: bsonic.Collection) -> None:
+    assert await collection.distinct("city") == []  # no collection yet
+    await collection.insert_many(
+        [
+            {"_id": 1, "city": "Oslo", "tags": ["b", "a"], "n": 1},
+            {"_id": 2, "city": "Lund", "tags": ["a"], "n": 1.0},
+            {"_id": 3, "city": None, "tags": [], "n": 2},
+            {"_id": 4, "tags": [["nested"]], "n": 2},
+            {"_id": 5, "city": "Oslo", "address": [{"zip": "1"}, {"zip": ["2", "1"]}]},
+        ]
+    )
+    # A missing field gives nothing, null is a value, and values come in MongoDB's order.
+    assert await collection.distinct("city") == [None, "Lund", "Oslo"]
+    # An array gives its elements, and an array in an array stays one value.
+    assert await collection.distinct("tags") == ["a", "b", ["nested"]]
+    assert await collection.distinct("address.zip") == ["1", "2"]
+    # Equal numbers count once: the first one read.
+    assert await collection.distinct("n") == [1, 2]
+    assert await collection.distinct("city", {"_id": {"$gte": 2}}, comment="distinct") == [None, "Lund", "Oslo"]
+    assert await collection.distinct("city", {"_id": {"$in": [1, 5]}}, max_time=5) == ["Oslo"]
+    with pytest.raises(TypeError, match="takes the dotted path of a field"):
+        await collection.distinct(1)  # type: ignore[arg-type]
+    if await client.server_version() < (9, 0):  # 9.0 reads an empty key as a field named ""
+        with pytest.raises(bsonic.CommandError) as refused:
+            await collection.distinct("")
+        assert refused.value.code == 40352
+    with pytest.raises(bsonic.CommandError) as refused:
+        await collection.distinct("city", {"city": {"$bogus": 1}})
+    assert refused.value.code == 2
+    # A hint, from MongoDB 7.1.
+    if await client.server_version() >= (7, 1):
+        assert await collection.distinct("city", {}, hint="_id_") == [None, "Lund", "Oslo"]
+    else:
+        with pytest.raises(bsonic.CommandError) as refused:
+            await collection.distinct("city", {}, hint="_id_")
+        assert refused.value.code == 40415
+    # The command, as database.command() sends it.
+    reply = await collection.database.command({"distinct": collection.name, "key": "city", "query": {"_id": 2}})
+    assert reply["values"] == ["Lund"]
+
+
 async def test_aggregate(collection: bsonic.Collection) -> None:
     await collection.insert_many([{"country": country, "n": n} for n, country in enumerate("ABABA")])
     pipeline = [{"$group": {"_id": "$country", "users": {"$sum": 1}}}, {"$sort": {"_id": 1}}]
