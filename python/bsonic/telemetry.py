@@ -399,7 +399,7 @@ def handed_over(
 
 
 # The outcomes of a bulk write's writes, as the core answers them (``bsonic.batch`` reads them too).
-_INSERTED, _UPDATED, _DELETED, _FAILED, _NOT_SENT, _UNKNOWN = range(6)
+_INSERTED, _UPDATED, _DELETED, _FAILED, _NOT_SENT, _UNKNOWN_WRITE = range(6)
 
 
 def _bulk_outcome(answer: Any) -> tuple[str, BaseException | None, dict[str, int]]:
@@ -415,7 +415,7 @@ def _bulk_outcome(answer: Any) -> tuple[str, BaseException | None, dict[str, int
         elif code == _FAILED:
             counts["refused"] += 1
             refusal = payload if refusal is None else refusal
-        elif code == _UNKNOWN:
+        elif code == _UNKNOWN_WRITE:
             counts["unknown"] += 1
         else:
             counts["unsent"] += 1
