@@ -850,3 +850,42 @@ def test_after_load_refuses_an_async_method_when_the_class_is_created() -> None:
             @bsonic.after_load
             @bsonic.after_save
             async def loaded(self) -> None: ...
+
+
+def test_a_function_marked_in_two_classes_runs_for_the_events_of_each() -> None:
+    def touch(self: object) -> None: ...
+
+    class Saved(bsonic.Model, collection="saved"):
+        hook = bsonic.after_save(touch)
+
+    class Checked(bsonic.Model, collection="checked"):
+        hook = bsonic.before_save(touch)
+
+    assert schema_of(Saved).hooks == {"after_save": [Saved.hook]}
+    assert schema_of(Checked).hooks == {"before_save": [Checked.hook]}
+    assert not hasattr(touch, "__bsonic_marks__")  # the decorators marked copies
+    assert (Saved.hook.__name__, Saved.hook.__qualname__, Saved.hook.__code__) == (
+        touch.__name__,
+        touch.__qualname__,
+        touch.__code__,
+    )
+
+
+def test_stacked_decorators_mark_classmethods_and_keep_the_function_s_attributes() -> None:
+    def evict(self: object, *, now: bool = True) -> None:
+        """Evicts."""
+
+    evict.extra = 1  # type: ignore[attr-defined]
+    marked = bsonic.after_update(bsonic.after_save(evict))
+    assert marked.__bsonic_marks__ == ("after_save", "after_update")  # type: ignore[attr-defined]
+    assert (marked.__doc__, marked.__kwdefaults__, marked.extra) == ("Evicts.", {"now": True}, 1)  # type: ignore[attr-defined]
+    assert inspect.signature(marked) == inspect.signature(evict)
+
+    class Old(bsonic.Model, collection="old"):
+        @bsonic.upgrade
+        @classmethod
+        def fix(cls, document: dict[str, Any]) -> dict[str, Any]:
+            return document
+
+    assert isinstance(vars(Old)["fix"], classmethod)
+    assert schema_of(Old).upgrades == (Old.fix,)

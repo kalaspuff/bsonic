@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import copy as _copy
 import difflib
+import functools
 import inspect
 import keyword
 import linecache
@@ -20,7 +21,7 @@ import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, dataclass_transform, overload, override
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, dataclass_transform, overload, override
 
 from bsonic import _core
 from bsonic._schema import (
@@ -233,11 +234,26 @@ _ALONE: Final = ("validator", "upgrade")
 
 
 def _mark[F: Callable[..., Any]](function: F, mark: str) -> F:
-    """Adds ``mark`` to the function's marks: stacked decorators each add theirs (#83)."""
+    """The function with ``mark`` added to its marks: stacked decorators each add theirs (#83).
+
+    A plain function is copied, so that each chain of decorators marks a function of its own: one
+    function given to the decorators of two classes (``after_save(touch)`` in one,
+    ``before_save(touch)`` in another) runs for its own class's events only.
+    """
     target = getattr(function, "__func__", function)  # a classmethod or staticmethod
     marks: tuple[str, ...] = getattr(target, _MARK, ())
-    if mark not in marks:
-        setattr(target, _MARK, (*marks, mark))
+    if mark in marks:
+        return function
+    if type(target) is types.FunctionType:
+        copied = types.FunctionType(
+            target.__code__, target.__globals__, target.__name__, target.__defaults__, target.__closure__
+        )
+        functools.update_wrapper(copied, target)
+        copied.__dict__.pop("__wrapped__", None)  # the copy is the function, not a wrapper of it
+        copied.__kwdefaults__ = target.__kwdefaults__
+        setattr(copied, _MARK, (*marks, mark))
+        return cast("F", type(function)(copied) if function is not target else copied)
+    setattr(target, _MARK, (*marks, mark))
     return function
 
 
