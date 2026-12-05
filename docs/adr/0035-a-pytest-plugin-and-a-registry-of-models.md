@@ -49,7 +49,7 @@ dynamoxy has no plugin: its guide shows fixtures to copy.
   databases or indexes.
 * The registry does not forget: bsonic's native description of a model's fields (`DocumentPlan`)
   holds its class without telling the garbage collector, so no model class is ever freed (a
-  reference cycle the collector cannot see). Excluding models defined in functions keeps that out
+  reference cycle the collector cannot see, issue #98). Excluding models defined in functions keeps that out
   of the registry's answer; it does not fix the leak, which matters only to code that defines
   models in a loop.
 * The plugin's own tests run it with pytester (in memory, on a server, under pytest-asyncio, anyio
