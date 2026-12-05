@@ -138,6 +138,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | a `bsonic.Document` class, a pydantic `BaseModel` | embedded document |
 | `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
+| `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values; conditions compare milliseconds; no TTL index) |
 | other types | a `codec=` (`bsonic.Codec` subclass) |
 
 | `field()` option | Meaning |
@@ -162,7 +163,8 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
   (`id: Attr[str] = field(unique=True)` next to `internal_id: Attr[ObjectId] = field(stored_name="_id",
   default_factory=ObjectId)`). One id per model; it takes no `unique=`/`index=`.
 - Automatic fields: `bsonic.created_at()` (set by `create()`; `put()` and `save()` keep what the
-  instance holds), `bsonic.updated_at()` (set on every write),
+  instance holds), `bsonic.updated_at()` (set on every write; both take
+  `codec=bsonic.EpochMillisCodec()` to store epoch milliseconds),
   `bsonic.version()` (`Attr[str]`, a token every write replaces: optimistic locking),
   `bsonic.ttl()` (the datetime that expires the document; `bsonic.ttl(default=None)` with
   `Attr[datetime | None]` for documents that may never expire). Reading one before the first

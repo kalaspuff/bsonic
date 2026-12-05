@@ -83,6 +83,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | A field kept in step with others by a pre-save hook, to query it | `@computed_field` with `@bsonic.stored` (`@bsonic.stored` on native models): computed and stored by every write ([below](#computed-values-and-what-changed)) |
 | The ODM's set of modified fields (`is_dirty`, `__fields_set__` compared by hand) | `bsonic.changed(instance)`: the fields `save()` would write, in hooks too ([below](#computed-values-and-what-changed)) |
 | A BSON type of your own (a serializer) | `bsonic.Codec`, `field(codec=...)`, `bsonic.UseCodec(...)` |
+| Timestamps stored as integers of epoch milliseconds | `datetime` fields with `bsonic.EpochMillisCodec()`, for `created_at`/`updated_at` too ([below](#timestamps-stored-as-milliseconds)) |
 | A union of embedded models without a discriminator, each with a `Literal` tag of its own | The same union: the tag field is the discriminator ([below](#unions-of-embedded-models)) |
 | `async with session.start_transaction()` around every save | Nothing: a write of one document is atomic ([below](#a-transaction-per-save-becomes-an-atomic-write)); `client.transaction()` for several |
 | A mongod in Docker for the tests | `bsonic.testing.memory_client()` |
@@ -356,6 +357,40 @@ assert not found.email_verified
 Stored computed fields stay correct only through bsonic's writes of instances: `update()` by id,
 `update_many()` and the like are refused for such a model ([stored
 properties](modeling.md#stored-properties)).
+
+## Timestamps stored as milliseconds
+
+Applications whose documents hold timestamps as 64-bit integers of milliseconds since 1970 (an
+`int` field filled with `int(time.time() * 1000)`, or written by a JavaScript service) keep them as
+they are: declare the fields as `datetime`s stored by `bsonic.EpochMillisCodec()`, so that the code
+works with datetimes and the stored data does not move. The automatic fields take it too, and
+conditions compare the stored milliseconds:
+
+<!-- check -->
+```python
+from datetime import UTC, datetime, timedelta
+
+class Ticket(bsonic.PydanticModel, collection="tickets"):
+    title: str
+    due: Annotated[datetime | None, bsonic.UseCodec(bsonic.EpochMillisCodec())] = None  # was due_ms: int | None
+    created_at: Annotated[datetime | None, bsonic.CreatedAt(), bsonic.UseCodec(bsonic.EpochMillisCodec())] = None
+    updated_at: Annotated[datetime | None, bsonic.UpdatedAt(), bsonic.UseCodec(bsonic.EpochMillisCodec())] = None
+
+
+due = datetime(2025, 1, 31, 17, 0, tzinfo=UTC)
+ticket = await Ticket.create(client, title="Renew the certificate", due=due)
+stored = await client.collection("tickets").find_one({"_id": ticket.id})
+assert stored is not None and stored["due"] == 1738342800000  # an int64, as before
+soon = await Ticket.find(client, bsonic.attr(Ticket.due) <= due + timedelta(days=7)).all()  # in milliseconds
+assert soon == [ticket]
+```
+
+The codec is exact: a datetime without a time zone or with microseconds that are not whole
+milliseconds is refused rather than rounded, in conditions too (truncate `datetime.now(UTC)` to the
+millisecond before comparing with it), and a stored double that is not a whole number of
+milliseconds fails to read. A TTL index needs BSON dates, so a field that expires documents must
+move to them; so may any other, with an `@bsonic.upgrade` that converts what is still stored as
+numbers ([Datetimes as epoch milliseconds](modeling.md#datetimes-as-epoch-milliseconds) shows it).
 
 ## Unions of embedded models
 

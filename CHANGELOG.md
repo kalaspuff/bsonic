@@ -49,6 +49,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   (`ids(Account.internal_id)` is a `list[ObjectId]`), and refuses another path with `TypeError`.
   `ids()` without one is typed `list[Any]`: it was typed by the field named `id`, which is an
   ordinary field on a model whose id has another name (#90). Only the static type changes.
+- **Datetimes stored as epoch milliseconds** ([ADR 0032](docs/adr/0032-datetimes-as-epoch-milliseconds.md)).
+  `bsonic.EpochMillisCodec()` stores a `datetime` field as a 64-bit integer of milliseconds since
+  1970-01-01 in UTC, as other programs store `Date.now()`: `field(codec=bsonic.EpochMillisCodec())`,
+  or `bsonic.UseCodec(bsonic.EpochMillisCodec())` on a pydantic field. It is exact: naive datetimes
+  and microseconds that are not whole milliseconds are refused, and reads take integers and whole
+  doubles. Conditions and sorts compare the stored milliseconds. `bsonic.created_at()` and
+  `bsonic.updated_at()` take `codec=` (`CreatedAt()`/`UpdatedAt()` a `UseCodec`), and every write of
+  their time follows it; a TTL index on such a field (`TTL()`, `Index(expire_after=...)`) is refused
+  when the class is created, since MongoDB expires documents only by BSON dates.
 - **Stored properties** ([ADR 0033](docs/adr/0033-stored-properties-and-change-tracking.md)). A
   method marked `@bsonic.stored` (options `unique=`, `index=`, `stored_name=`) is a property whose
   value every write computes and stores under its name, so that conditions, sorts and indexes

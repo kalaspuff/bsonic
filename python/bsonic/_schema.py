@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from bsonic._core import DocumentPlan, EncodedValue, ObjectId, ValueKind
 from bsonic.attributes import MISSING, FieldInfo, Role
+from bsonic.codecs import EpochMillisCodec
 from bsonic.errors import FieldError, problem_text, validation_error
 
 if TYPE_CHECKING:
@@ -45,6 +46,8 @@ _INT64_MAX: Final = 2**63 - 1
 
 #: The BSON types (as ``$type`` names them) that values of a kind are stored as.
 _ALL_BSON: Final = frozenset({"*"})
+#: Those of :class:`bsonic.EpochMillisCodec`: a write stores a long, a read takes the others too.
+_EPOCH_MILLIS_BSON: Final = frozenset({"int", "long", "double"})
 
 
 # ---- problems ------------------------------------------------------------------------------
@@ -786,7 +789,10 @@ def _codec_spec(codec: Codec[Any], where: str) -> TypeSpec:
     def check(value: Any) -> Any:
         return codec.validate(value)
 
-    return TypeSpec(name, ("codec", name, "any", codec), check, lambda _: False, _ALL_BSON)
+    # The numbers that epoch milliseconds are stored and read as: pages sort on them, and an optional
+    # unique field's index leaves out the documents without one.
+    bson = _EPOCH_MILLIS_BSON if isinstance(codec, EpochMillisCodec) else _ALL_BSON
+    return TypeSpec(name, ("codec", name, "any", codec), check, lambda _: False, bson)
 
 
 def _unwrap_attr(annotation: Any) -> Any:
@@ -997,6 +1003,31 @@ def _require_hashable(spec: TypeSpec, where: str) -> None:
     kind = spec.kind[0] if isinstance(spec.kind, tuple) else spec.kind
     if kind in ("list", "set", "dict", "document", "tagged", "any"):
         raise TypeError(f"{where}: set elements must be hashable; {spec.name} is not")
+
+
+def epoch_millis(spec: TypeSpec) -> bool:
+    """Whether a field's values are stored by :class:`bsonic.EpochMillisCodec` (``| None`` too)."""
+    while spec.form == "optional" and spec.inner is not None:
+        spec = spec.inner
+    return spec.form == "codec" and isinstance(spec.kind[3], EpochMillisCodec)
+
+
+def is_time(spec: TypeSpec) -> bool:
+    """Whether a field holds a datetime that bsonic can set: a ``datetime`` field, or one of epoch milliseconds."""
+    return spec.name in ("datetime", "datetime | None") or epoch_millis(spec)
+
+
+def check_time_codec(where: str, what: str, info: FieldInfo, spelled: str) -> None:
+    """Refuses a codec on a field that bsonic sets (``created_at()``), but :class:`bsonic.EpochMillisCodec`.
+
+    Raises:
+        TypeError: Another codec.
+    """
+    if info.codec is not None and not isinstance(info.codec, EpochMillisCodec):
+        raise TypeError(
+            f"{where}: {what} declares a datetime that bsonic sets, stored as a BSON date or, with {spelled}, as "
+            "epoch milliseconds; it takes no other codec"
+        )
 
 
 # ---- fields --------------------------------------------------------------------------------
@@ -1585,11 +1616,13 @@ def _build_fields(cls: type, models: Any) -> Schema:
                 raise TypeError(f"{where}: the id cannot be None, Any or an array (MongoDB refuses arrays as _id)")
             if info.read_names:
                 raise TypeError(f"{where}: the id cannot have read_names")
-        if role in ("created_at", "updated_at") and spec.name not in ("datetime", "datetime | None"):
-            raise TypeError(f"{where}: bsonic.{role}() declares a datetime field (Attr[datetime])")
+        if role in ("created_at", "updated_at"):
+            check_time_codec(where, f"bsonic.{role}()", info, "codec=bsonic.EpochMillisCodec()")
+            if not is_time(spec):
+                raise TypeError(f"{where}: bsonic.{role}() declares a datetime field (Attr[datetime])")
         if role == "version" and spec.name not in ("str", "str | None"):
             raise TypeError(f"{where}: bsonic.version() declares a str field (Attr[str])")
-        if role == "ttl" and spec.name not in ("datetime", "datetime | None"):
+        if role == "ttl" and spec.name not in ("datetime", "datetime | None"):  # (ttl() takes no codec)
             raise TypeError(
                 f"{where}: bsonic.ttl() declares a datetime field (Attr[datetime] or Attr[datetime | None])"
             )

@@ -1083,3 +1083,39 @@ def test_stacked_decorators_mark_classmethods_and_keep_the_function_s_attributes
 
     assert isinstance(vars(Old)["fix"], classmethod)
     assert schema_of(Old).upgrades == (Old.fix,)
+
+
+# ---- automatic datetimes stored as epoch milliseconds ---------------------------------------------
+
+
+def test_created_at_and_updated_at_take_epoch_millis() -> None:
+    class Stamped(bsonic.Model, collection="stamped"):
+        created: Attr[datetime] = bsonic.created_at(codec=bsonic.EpochMillisCodec())
+        updated: Attr[datetime | None] = bsonic.updated_at(codec=bsonic.EpochMillisCodec())
+
+    fields = schema_of(Stamped).fields
+    assert fields["created"].role == "created_at"
+    assert fields["updated"].type.name == "datetime (epoch milliseconds) | None"
+    assert Stamped().to_document().keys() == {"_id"}  # both are set when written
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            "stamp: Attr[datetime] = bsonic.created_at(codec=bsonic.UUIDCodec(legacy='java'))",
+            r"Bad\.stamp: bsonic\.created_at\(\) declares a datetime that bsonic sets, stored as a BSON date or, with "
+            r"codec=bsonic\.EpochMillisCodec\(\), as epoch milliseconds; it takes no other codec",
+        ),
+        (
+            "expires: Attr[datetime] = field(codec=bsonic.EpochMillisCodec())\n"
+            "    gone = bsonic.Index('expires', expire_after=60)",
+            r"Bad\.gone: a TTL index \(expire_after=\) expires documents by a BSON date, and expires is stored as "
+            r"epoch milliseconds",
+        ),
+    ],
+)
+def test_epoch_millis_are_refused_where_bsonic_needs_dates(body: str, message: str) -> None:
+    source = f"class Bad(bsonic.Model, collection='bad'):\n    {body}\n"
+    with pytest.raises(TypeError, match=message):
+        exec(source, {"bsonic": bsonic, "Attr": Attr, "field": field, "datetime": datetime})

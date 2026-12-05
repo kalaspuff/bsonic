@@ -1448,3 +1448,76 @@ async def test_an_unknown_write_of_a_batch_is_settled_by_the_instance(
     assert isinstance(failed.error, bsonic.WriteOutcomeUnknownError)
     assert await notes.create(note) is note  # not applied: sent again
     assert await notes.find().count() == 1
+
+
+# ---- datetimes stored as epoch milliseconds -------------------------------------------------------
+
+MILLIS = bsonic.EpochMillisCodec()
+
+
+class Reading(bsonic.Model, collection="readings"):
+    sensor: Attr[str] = field(unique=True)
+    at: Attr[datetime] = field(codec=MILLIS)
+    value: Attr[int] = field(default=0)
+    created: Attr[datetime] = bsonic.created_at(codec=MILLIS)
+    updated: Attr[datetime] = bsonic.updated_at(codec=MILLIS)
+
+
+async def _all_stored_as_longs(models: bsonic.Client) -> None:
+    """Every document of Reading stores its three datetimes as 64-bit integers."""
+    collection = models.model(Reading).collection
+    total = await collection.count_documents({})
+    for key in ("at", "created", "updated"):
+        assert await collection.count_documents({key: {"$type": "long"}}) == total, key
+
+
+async def test_epoch_millis_are_stored_as_milliseconds_by_every_write(models: bsonic.Client, topology: str) -> None:
+    readings = models.model(Reading)
+    await models.ensure_indexes(Reading)
+    at = datetime(2024, 5, 1, 10, 30, 15, 123000, tzinfo=UTC)
+    first = await readings.create(Reading(sensor="a", at=at))
+    stored = await readings.collection.find_one({"_id": first.id})
+    assert stored is not None
+    assert stored["at"] == 1714559415123
+    assert stored["created"] == stored["updated"] == int(first.created.timestamp() * 1000)
+    assert await readings.get(first.id) == first
+    first.at = datetime(1970, 1, 1, tzinfo=UTC)  # 0: still a 64-bit integer
+    await first.save()
+    await first.update(Reading.value.increment(1))  # updated_at in the update's $set
+    await readings.update(first.id, Reading.at.set(at))
+    await readings.update(ObjectId(), Reading.sensor.set("b"), Reading.at.set(at), upsert=True)  # created on insert
+    made, created = await readings.get_or_create(Reading.sensor == "c", at=at)
+    assert created
+    assert made.created == made.updated
+    async with models.batch_writer() as batch:
+        batch.create(Reading(sensor="d", at=at))
+        made.value = 5
+        batch.save(made)
+    if topology != "standalone":
+        async with models.transaction() as transaction:
+            transaction.create(Reading(sensor="e", at=at))
+            transaction.update(first, Reading.value.increment(1))
+    await _all_stored_as_longs(models)
+    # Conditions and sorts compare the stored milliseconds.
+    later = await readings.find(Reading.at > datetime(2024, 5, 1, 10, 30, 15, 122000, tzinfo=UTC)).count()
+    assert later == await readings.find(Reading.at == at).count() == await readings.find().count()
+    assert await readings.find(Reading.at > at).count() == 0
+    newest = await readings.find().sort(Reading.updated.desc()).first()
+    assert newest is not None
+    await readings.collection.insert_one(
+        {"sensor": "js", "at": 1714559415123.0, "value": 0}
+    )  # a double from JavaScript
+    assert (await readings.find(Reading.sensor == "js").one()).at == at
+    # Pages sort on them: they are numbers, whatever their BSON type.
+    query = readings.find().sort(Reading.at.desc(), Reading.created).page_size(2)
+    seen: list[str] = []
+    cursor = None
+    while True:
+        page = await query.after(cursor).page()
+        seen.extend(reading.sensor for reading in page)
+        if page.cursor is None:
+            break
+        cursor = page.cursor
+    everything = await readings.find().sort(Reading.at.desc(), Reading.created, Reading.id).all()
+    assert seen == [reading.sensor for reading in everything]
+    assert len(seen) == len(everything) > 2

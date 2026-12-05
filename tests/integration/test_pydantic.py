@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 import pytest
@@ -310,3 +310,19 @@ async def test_operations_are_spans_of_the_model(
     assert (first, set(more)) == ("find customers", {"getMore customers"})
     (insert,) = [span for span in spans if span.name == "insert customers"]
     assert dict(insert.attributes or {})["bsonic.model"] == "Customer"
+
+
+class Measurement(bsonic.PydanticModel, collection="measurements"):
+    at: Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())]
+    updated: Annotated[datetime | None, bsonic.UpdatedAt(), bsonic.UseCodec(bsonic.EpochMillisCodec())] = None
+
+
+async def test_epoch_millis_store_milliseconds_and_compare_them(models: bsonic.Client) -> None:
+    at = datetime(2024, 5, 1, 10, 30, 15, 123000, tzinfo=UTC)
+    made = await Measurement.create(models, at=at)
+    await made.update()  # an update of updated_at alone
+    collection = models.model(Measurement).collection
+    assert await collection.count_documents({"at": 1714559415123, "updated": {"$type": "long"}}) == 1
+    assert await Measurement.find(models, bsonic.attr(Measurement.at) >= at).count() == 1
+    assert await Measurement.find(models, bsonic.attr(Measurement.at) > at).count() == 0
+    assert (await models.model(Measurement).get_or_raise(made.id)).at == at
