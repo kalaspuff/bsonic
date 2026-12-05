@@ -80,6 +80,8 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | `Field(alias=...)`, a stored key unlike the attribute | `field(stored_name=...)`, `bsonic.StoredName(...)`, and `read_names=` for the keys before a rename |
 | pydantic validators, constraints | The same ones on `bsonic.PydanticModel`; `field(min_length=..., validators=...)` on native models |
 | `pre_save`, `post_save`, `pre_delete`... | `@bsonic.before_save`, `after_save`, `before_update`, `after_update`, `before_delete`, `after_delete` |
+| A field kept in step with others by a pre-save hook, to query it | `@computed_field` with `@bsonic.stored` (`@bsonic.stored` on native models): computed and stored by every write ([below](#computed-values-and-what-changed)) |
+| The ODM's set of modified fields (`is_dirty`, `__fields_set__` compared by hand) | `bsonic.changed(instance)`: the fields `save()` would write, in hooks too ([below](#computed-values-and-what-changed)) |
 | A BSON type of your own (a serializer) | `bsonic.Codec`, `field(codec=...)`, `bsonic.UseCodec(...)` |
 | Timestamps stored as integers of epoch milliseconds | `datetime` fields with `bsonic.EpochMillisCodec()`, for `created_at`/`updated_at` too ([below](#timestamps-stored-as-milliseconds)) |
 | A union of embedded models without a discriminator, each with a `Literal` tag of its own | The same union: the tag field is the discriminator ([below](#unions-of-embedded-models)) |
@@ -314,6 +316,47 @@ given to a native field as `field(codec=MoneyCodec())` and to a pydantic field a
 `Annotated[Money | None, bsonic.UseCodec(MoneyCodec())]`, as `Customer.credit` shows above. The
 [codecs](modeling.md#codecs) section has the contract; types pydantic can dump to JSON (`HttpUrl`,
 IP addresses, dataclasses) need no codec: they are stored as pydantic dumps them.
+
+### Computed values and what changed
+
+A field that a pre-save hook kept in step with others, so
+that queries could reach it, becomes a stored computed field: a `@computed_field` marked
+`@bsonic.stored`, which every write computes and stores, and which reads compute again rather
+than trust. A hook that compared the instance with what it read, to act on a changed field,
+asks `bsonic.changed(self)`: the fields `save()` writes.
+
+<!-- check-setup
+from pydantic import computed_field
+-->
+<!-- check -->
+```python
+class Contact(bsonic.PydanticModel, collection="contacts"):
+    first_name: str
+    last_name: str
+    email: str
+    email_verified: bool = False
+
+    @computed_field
+    @bsonic.stored(index=True)
+    def search_name(self) -> str:  # was: self.search_name = ... in a pre-save hook
+        return f"{self.last_name} {self.first_name}".lower()
+
+    @bsonic.before_save
+    def reverify(self) -> None:  # was: a comparison with the document as read
+        if self.is_loaded and "email" in bsonic.changed(self):
+            self.email_verified = False
+
+
+grace = await Contact.create(client, first_name="Grace", last_name="Hopper", email="grace@example.com")
+found = await Contact.find(client, Contact.search_name == "hopper grace").one()
+found.email, found.email_verified = "grace@example.org", True
+await found.save()
+assert not found.email_verified
+```
+
+Stored computed fields stay correct only through bsonic's writes of instances: `update()` by id,
+`update_many()` and the like are refused for such a model ([stored
+properties](modeling.md#stored-properties)).
 
 ## Timestamps stored as milliseconds
 

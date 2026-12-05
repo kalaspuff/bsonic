@@ -662,7 +662,7 @@ async def _settle(planned: Sequence[_Planned], written: _Written) -> None:
     hook_errors: list[Exception] = []
     for write in done:  # every instance is final before the first hook runs
         try:
-            await _run_hooks(write.instance, write.info.schema, _AFTER_HOOKS[write.kind])
+            await _run_hooks(write.instance, write.info.schema, _AFTER_HOOKS[write.kind], write)
         except Exception as problem:  # noqa: BLE001 - raised once every hook ran
             hook_errors.append(problem)
     if hook_errors:

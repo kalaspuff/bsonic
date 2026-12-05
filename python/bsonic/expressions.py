@@ -178,7 +178,7 @@ def _secret_inside(spec: TypeSpec | None) -> str | None:
             continue
         seen.add(cls)
         try:
-            fields = schema_of(cls).fields.values()
+            fields = schema_of(cls).declared.values()
         except NameError:  # a subclass whose annotations name a class not defined yet: no instance yet
             continue
         for field in fields:
@@ -374,7 +374,7 @@ class Path[T]:
         field = self._field
         if field is _UNRESOLVED:
             assert self._model is not None
-            field = schema_of(self._model).fields[self._python]
+            field = schema_of(self._model).declared[self._python]
             self._spec = field.type
             self._field = field
         return field
@@ -487,11 +487,11 @@ class Path[T]:
             raise AttributeError(f"{self!r} is {spec.name}, which has no fields{hint}")
         found = []
         for cls in classes:
-            field = schema_of(cls).fields.get(name)
+            field = schema_of(cls).declared.get(name)
             if field is not None:
                 found.append(field)
         if not found:
-            names = sorted({field for cls in classes for field in schema_of(cls).fields})
+            names = sorted({field for cls in classes for field in schema_of(cls).declared})
             close = difflib.get_close_matches(name, [*names, *_METHODS], n=1)
             hint = f"; did you mean {close[0]!r}?" if close else ""
             owners = " | ".join(cls.__name__ for cls in classes)
@@ -1472,13 +1472,18 @@ def F(name: LiteralString) -> Path[Any]:  # noqa: N802 - the conventional name o
     return Path._make(None, _FREE, name, parts, None, None, False)
 
 
-def attr[T](path: T, /) -> Attr[T]:
+@overload
+def attr[T](path: Attr[T], /) -> Attr[T]: ...  # type: ignore[overload-overlap]  # a stored property's path
+@overload
+def attr[T](path: T, /) -> Attr[T]: ...
+def attr(path: Any, /) -> Attr[Any]:
     """A field of a pydantic model as type checkers see a native model's: ``bsonic.attr(Customer.email)``.
 
     At runtime ``Customer.email`` is already the field's path, and this returns it. Type checkers
     see a pydantic model's class attributes as values (``str``), so ``Customer.email == x`` is
     ``bool`` to them; ``bsonic.attr(Customer.email) == x`` is a typed condition, and
-    ``bsonic.attr(Customer.visits).increment()`` a typed update action, as on native models.
+    ``bsonic.attr(Customer.visits).increment()`` a typed update action, as on native models. A
+    stored property (``bsonic.stored``) is a path to type checkers already, and stays one.
 
     Raises:
         TypeError: ``path`` is not a path (a value, or a class attribute that is no field).
@@ -1487,7 +1492,7 @@ def attr[T](path: T, /) -> Attr[T]:
         raise TypeError(
             f"bsonic.attr() takes a field of a model's class (bsonic.attr(Customer.email)), got {type(path).__name__}"
         )
-    return cast("Attr[T]", path)
+    return cast("Attr[Any]", path)
 
 
 def path(model: type, name: str, *, allow: Iterable[Path[Any]]) -> Path[Any]:

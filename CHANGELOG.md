@@ -58,6 +58,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `bsonic.updated_at()` take `codec=` (`CreatedAt()`/`UpdatedAt()` a `UseCodec`), and every write of
   their time follows it; a TTL index on such a field (`TTL()`, `Index(expire_after=...)`) is refused
   when the class is created, since MongoDB expires documents only by BSON dates.
+- **Stored properties** ([ADR 0033](docs/adr/0033-stored-properties-and-change-tracking.md)). A
+  method marked `@bsonic.stored` (options `unique=`, `index=`, `stored_name=`) is a property whose
+  value every write computes and stores under its name, so that conditions, sorts and indexes
+  reach it (`Article.slug == "hello"`, typed `Attr[str]`); on a pydantic model it goes under
+  `@computed_field`, which keeps it in `model_dump()`. Reads do not assign the stored value: the
+  property computes it again. `save()` writes it when its value changed, and `update()` of an
+  instance computes it from the values its `set()` and `unset()` actions give, in the same atomic
+  write (other actions on the fields it reads are refused). For a model with stored properties,
+  writes that do not hold the document (`update()` by id, `update_many()`,
+  `find_one_and_update()`, `get_or_create()`) raise `ValueError`, and `only()` refuses one.
+- **`bsonic.changed(instance)`**: the fields `save()` would write now (every field of a new
+  instance; `created_at`, `updated_at` and `version` left out), for native and pydantic models.
+  In `before_save` hooks it is what the save will send, in `after_save` hooks what it sent.
+- `bsonic.attr()` of a path that type checkers already see as one (a stored property) keeps it
+  `Attr[T]`.
 - **The id under any name** ([ADR 0030](docs/adr/0030-the-id-under-any-name.md),
   [#84](https://github.com/kalaspuff/bsonic/issues/84)). Any one field of a model may be its id,
   stored as `_id`: `slug: Attr[str] = bsonic.id_field()`, `field(stored_name="_id")`, or

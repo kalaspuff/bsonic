@@ -416,6 +416,12 @@ class Query[M: _Persistence]:
                     f"{method}() takes top-level fields of {name}, not {typed!r}: give the field that holds it, or "
                     "read the fields into a smaller class with project()"
                 )
+            if field.role == "computed" and method == "only":
+                raise TypeError(
+                    f"only() of {name}: {name}.{field.name} is a stored property, which a read does not assign (the "
+                    "property computes it from the fields it reads): name the fields it reads, or read the stored "
+                    "value into a smaller class with project()"
+                )
             keys.add(field.stored)
             keys.update(field.info.read_names)
         return frozenset(keys)
@@ -1095,7 +1101,7 @@ def _model_keys(model: type) -> set[str]:
     """The stored keys of the fields of a model and of its subclasses."""
     keys: set[str] = set()
     for klass in [model, *subclasses(model)]:
-        for spec in schema_of(klass).fields.values():
+        for spec in schema_of(klass).declared.values():  # project() reads a stored property's value too
             keys.add(spec.stored)
             keys.update(spec.info.read_names)
     return keys

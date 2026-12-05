@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any, Literal, assert_type
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 import bsonic
 from bsonic import Attr, Query, Repository, UpdateAction
@@ -166,3 +166,21 @@ async def inferred_discriminators(client: bsonic.Client, payment: Payment) -> No
     assert_type(bsonic.attr(Payment.history), Attr[list[Card | Transfer]])
     assert_type(await Payment.find(client).all(), list[Payment])
     Payment(method="card")  # type: ignore[arg-type]
+
+
+class Post(bsonic.PydanticModel, collection="posts"):
+    title: str
+
+    @computed_field
+    @bsonic.stored(index=True)
+    def slug(self) -> str:
+        return self.title.lower()
+
+
+async def stored_properties(client: bsonic.Client, post: Post) -> None:
+    assert_type(Post.slug, Attr[str])
+    assert_type(post.slug, str)
+    assert_type(bsonic.attr(Post.slug), Attr[str])
+    assert_type(Post.slug == "hello", Condition)
+    assert_type(await Post.find(client, Post.slug == "hello").all(), list[Post])
+    assert_type(bsonic.changed(post), frozenset[str])

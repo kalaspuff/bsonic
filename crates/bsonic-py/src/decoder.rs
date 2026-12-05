@@ -722,6 +722,9 @@ impl<'py> Decoder<'py> {
                     continue; // read already, under its own key
                 }
                 let field = &fields[position];
+                if matches!(field.missing, Missing::Computed) {
+                    continue; // computed again by the instance's property
+                }
                 match at(self.value(&field.kind, tag, value, depth), || Segment::Field(field.label.clone())) {
                     Ok(decoded) => {
                         self.values[slot] = Some(decoded);
@@ -760,7 +763,7 @@ impl<'py> Decoder<'py> {
                         })
                     }
                     Missing::Required => {}
-                    Missing::Empty => {}
+                    Missing::Empty | Missing::Computed => {}
                     Missing::Value(value) => self.values[slot] = Some(value.bind(py).clone()),
                     Missing::Factory(factory) => self.values[slot] = Some(factory.bind(py).call0()?),
                 }
@@ -793,7 +796,9 @@ impl<'py> Decoder<'py> {
             for (position, field) in fields.iter().enumerate() {
                 match &self.values[base + position] {
                     Some(value) => self.builder.set_field(&instance, field.name.bind(py), value)?,
-                    None if refill => self.builder.clear_field(&instance, field.name.bind(py))?,
+                    None if refill && !matches!(field.missing, Missing::Computed) => {
+                        self.builder.clear_field(&instance, field.name.bind(py))?
+                    }
                     None => {}
                 }
             }

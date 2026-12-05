@@ -19,13 +19,14 @@ Type checkers then know the constructor (``User(email=..., name=...)``), the val
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, overload
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from datetime import datetime
 
     from bsonic.codecs import Codec
+    from bsonic.expressions import Attr
 
 __all__ = [
     "MISSING",
@@ -34,6 +35,7 @@ __all__ = [
     "FieldInfo",
     "Id",
     "Indexed",
+    "Stored",
     "StoredName",
     "Unique",
     "UpdatedAt",
@@ -42,6 +44,7 @@ __all__ = [
     "created_at",
     "field",
     "id_field",
+    "stored",
     "ttl",
     "updated_at",
     "version",
@@ -63,9 +66,9 @@ class _Missing:
 #: No value given (a field without a default, an option left out).
 MISSING: Final[Any] = _Missing()
 
-#: What a field is to bsonic: a plain field, the id, a value bsonic sets on writes, or the date
-#: that expires the document.
-type Role = Literal["id", "created_at", "updated_at", "version", "ttl"]
+#: What a field is to bsonic: a plain field, the id, a value bsonic sets on writes, the date that
+#: expires the document, or a value a property computes, stored on writes (:func:`stored`).
+type Role = Literal["id", "created_at", "updated_at", "version", "ttl", "computed"]
 
 
 class FieldInfo:
@@ -388,6 +391,142 @@ def ttl(
     return FieldInfo(
         default=default, default_factory=default_factory, stored_name=stored_name, description=description, role="ttl"
     )
+
+
+# ---- stored computed fields ----------------------------------------------------------------------
+
+
+if TYPE_CHECKING:
+
+    class Stored[T]:
+        """A property whose value is stored with the document: its path on the class, its value on instances."""
+
+        info: FieldInfo
+        name: str
+        fget: Callable[[Any], T]
+
+        def __init__(self, fget: Callable[[Any], T], /) -> None: ...
+        @overload
+        def __get__(self, instance: None, owner: type, /) -> Attr[T]: ...
+        @overload
+        def __get__(self, instance: object, owner: type | None = None, /) -> T: ...
+        def __get__(self, instance: object, owner: type | None = None, /) -> Any: ...
+
+else:
+
+    class Stored(property):
+        """A property whose value is stored with the document (see :func:`stored`).
+
+        It computes its value on instances, as a property does, and answers class access with
+        the field's path (``Article.slug == "x"``), once the class has one.
+        """
+
+        def __init__(self, fget: Callable[[Any], Any], /, info: FieldInfo | None = None) -> None:
+            if not callable(fget):
+                raise TypeError(f"bsonic.stored decorates a method (def slug(self) -> str), got {fget!r}")
+            super().__init__(fget, doc=getattr(fget, "__doc__", None))
+            self.info = info if info is not None else FieldInfo(role="computed", init=False)
+            self.name: str = getattr(fget, "__name__", "")
+
+        def __set_name__(self, owner: type, name: str) -> None:
+            self.name = name
+
+        def __get__(self, instance: object, owner: type | None = None, /) -> Any:
+            if instance is None:
+                if owner is not None:
+                    paths = getattr(owner, "__bsonic_paths__", None)
+                    path = paths.get(self.name) if isinstance(paths, dict) else None
+                    if path is not None:
+                        return path
+                return self
+            return super().__get__(instance, owner)
+
+        def __set__(self, instance: object, value: object) -> None:
+            raise AttributeError(
+                f"{type(instance).__name__}.{self.name} is computed by its property, and stored when the document is "
+                "written: set the fields it reads"
+            )
+
+
+class _StoredDecorator(Protocol):
+    """What ``bsonic.stored(...)`` with options returns: the decorator of the method."""
+
+    def __call__[T](self, fget: Callable[[Any], T], /) -> Stored[T]: ...
+
+
+@overload
+def stored[T](fget: Callable[[Any], T], /) -> Stored[T]: ...
+@overload
+def stored(
+    *,
+    stored_name: str | None = None,
+    unique: bool = False,
+    index: bool = False,
+    description: str | None = None,
+) -> _StoredDecorator: ...
+def stored(
+    fget: Callable[[Any], Any] | None = None,
+    /,
+    *,
+    stored_name: str | None = None,
+    unique: bool = False,
+    index: bool = False,
+    description: str | None = None,
+) -> Any:
+    """Makes a method a property whose value is stored with the document: a stored computed field.
+
+    Every write computes it and stores it under its name (or ``stored_name``), so that conditions,
+    sorts and indexes reach it (``Article.slug == "x"``, ``bsonic.Index("slug")``); a read does not
+    assign the stored value, since the property computes it again. ``save()`` writes it when its
+    value changed since the instance was read, which it does when a field it reads changed. On a
+    pydantic model, it goes under ``@computed_field``, which keeps it in ``model_dump()`` and the
+    JSON schema.
+
+    Example::
+
+        class Article(bsonic.Model, collection="articles"):
+            title: Attr[str]
+
+            @bsonic.stored(unique=True)
+            def slug(self) -> str:
+                return slugify(self.title)
+
+
+        class Post(bsonic.PydanticModel, collection="posts"):
+            title: str
+
+            @computed_field
+            @bsonic.stored
+            def slug(self) -> str:
+                return slugify(self.title)
+
+    The method's return annotation is the field's type, checked and stored as a field of that
+    type is. Type checkers see the field's path on the class (``Article.slug`` is ``Attr[str]``)
+    and its value on instances; the constructor does not take it, and assigning it raises
+    ``AttributeError``.
+
+    Args:
+        fget: The method that computes the value (``@bsonic.stored`` without options).
+        stored_name: The key it is stored under (default: its name).
+        unique: No two documents may have the same value (a unique index).
+        index: Index it (``ensure_indexes()`` creates the index).
+        description: Documentation of the field.
+
+    Returns:
+        The property, or with options a decorator that makes it.
+    """
+    if stored_name is not None and (not isinstance(stored_name, str) or not stored_name):
+        raise TypeError(f"stored_name must be a non-empty str, got {stored_name!r}")
+    info = FieldInfo(
+        stored_name=stored_name, unique=unique, index=index, description=description, role="computed", init=False
+    )
+    if fget is not None:
+        return Stored(fget, info)  # pyrefly: ignore[bad-argument-count]
+
+    def decorate(method: Callable[[Any], Any], /) -> Any:
+        return Stored(method, info)  # pyrefly: ignore[bad-argument-count]
+
+    return decorate
 
 
 # ---- markers of pydantic models ---------------------------------------------------------------

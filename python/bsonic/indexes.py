@@ -291,7 +291,7 @@ def model_indexes(cls: type) -> tuple[DeclaredIndex, ...]:
     for klass in classes:
         scope = _entity_filter(klass, root)
         schema = schema_of(klass)
-        for spec in schema.fields.values():
+        for spec in schema.declared.values():
             if spec.info.role == "ttl" or spec.info.unique or spec.info.index:
                 owner = _owner(klass, spec.name)
                 if owner is not klass and not (klass is root and _abstract(owner)):

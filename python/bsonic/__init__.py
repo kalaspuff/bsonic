@@ -81,6 +81,7 @@ from bsonic.attributes import (
     CreatedAt,
     Id,
     Indexed,
+    Stored,
     StoredName,
     Unique,
     UpdatedAt,
@@ -89,6 +90,7 @@ from bsonic.attributes import (
     created_at,
     field,
     id_field,
+    stored,
     ttl,
     updated_at,
     version,
@@ -182,7 +184,7 @@ from bsonic.models import (
     validator,
 )
 from bsonic.query import DecodeErrorPolicy, Page, Query, QueryCursor
-from bsonic.repository import Repository
+from bsonic.repository import Repository, changed
 from bsonic.results import (
     BatchWriteResult,
     DeleteResult,
@@ -308,6 +310,7 @@ __all__ = [
     "ShutdownError",
     "Sort",
     "SortKey",
+    "Stored",
     "StoredName",
     "Telemetry",
     "Timestamp",
@@ -344,6 +347,7 @@ __all__ = [
     "before_delete",
     "before_save",
     "before_update",
+    "changed",
     "collect",
     "count",
     "created_at",
@@ -362,6 +366,7 @@ __all__ = [
     "raw_pipeline",
     "raw_update",
     "set_default_client",
+    "stored",
     "ttl",
     "undeclared",
     "updated_at",

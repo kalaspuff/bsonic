@@ -1356,6 +1356,10 @@ class Schema:
         upgrades: The ``@bsonic.upgrade`` classmethods, in definition order.
         hooks: Lifecycle hooks by kind (``"before_save"``, ...).
         pydantic: What bsonic knows of a pydantic model (``None`` for other classes).
+        computed: The stored properties (``bsonic.stored``), which writes compute and store and
+            reads do not assign: they are not in :attr:`fields`, and are in :attr:`by_stored`
+            and :attr:`declared`.
+        declared: The fields and the stored properties by Python name: what paths name.
     """
 
     __slots__ = (
@@ -1363,6 +1367,8 @@ class Schema:
         "auto",
         "by_stored",
         "cls",
+        "computed",
+        "declared",
         "fields",
         "hooks",
         "id",
@@ -1382,10 +1388,13 @@ class Schema:
         validators: list[Callable[[Any], Any]],
         upgrades: list[Callable[[dict[str, Any]], dict[str, Any]]],
         hooks: dict[str, list[Callable[..., Any]]],
+        computed: Sequence[FieldSpec] = (),
     ) -> None:
         self.cls = cls
         self.fields = {spec.name: spec for spec in fields}
-        self.by_stored = {spec.stored: spec for spec in fields}
+        self.computed = tuple(computed)
+        self.declared = {**self.fields, **{spec.name: spec for spec in computed}}
+        self.by_stored = {spec.stored: spec for spec in (*fields, *computed)}
         self.init_fields = tuple(spec for spec in fields if spec.init)
         self.init_steps = tuple(spec.step for spec in self.init_fields)
         self.abstract: bool = type.__getattribute__(cls, "__bsonic_options__").abstract
@@ -1456,6 +1465,76 @@ def _own_hints(cls: type, names: Iterable[str]) -> dict[str, Any]:
     return typing.get_type_hints(carrier, globalns=globalns, localns=localns, include_extras=True)
 
 
+def stored_values(
+    schema: Schema, instance: Any, overrides: dict[str, Any] | None = None, *, lenient: bool = False
+) -> dict[str, Any] | None:
+    """What an encoding of ``instance`` takes besides its slots: its stored properties' values, and ``overrides``.
+
+    Each property computes its value now, which its field's check validates as it would a value
+    assigned (``ValidationError`` when the property returns what its type refuses). The plan
+    stores a stored property only from these: never from the instance.
+
+    ``lenient`` leaves out a stored property that reads a field a partial instance lacks, rather
+    than raise (comparisons of a partial instance with the document as read, which leaves it out
+    too).
+
+    Raises:
+        ValidationError: A stored property returned a value its type refuses.
+        FieldNotLoadedError: A stored property of a partial instance reads a field the read left out.
+    """
+    if not schema.computed:
+        return overrides
+    from bsonic.errors import FieldNotLoadedError
+
+    values = dict(overrides) if overrides else {}
+    errors: list[FieldError] = []
+    for spec in schema.computed:
+        try:
+            value = getattr(instance, spec.name)
+        except FieldNotLoadedError as error:
+            if lenient:
+                continue
+            name = type(instance).__name__
+            raise FieldNotLoadedError(
+                f"{name}.{spec.name} is a stored property, computed on every write, and it reads a field this instance "
+                f"does not hold ({error}): read the fields it reads too"
+            ) from error
+        try:
+            values[spec.name] = spec.check(value)
+        except (ValueError, Invalid) as error:
+            errors.extend(field_errors(spec.name, error, value))
+    if errors:
+        raise_invalid(schema.cls, errors)
+    return values
+
+
+def stored_hint(owner: type, attr: str, where: str) -> Any:
+    """The type of the stored property ``attr`` of ``owner``: its method's return annotation, evaluated."""
+    method = getattr(type.__getattribute__(owner, "__dict__").get(attr), "fget", None)
+    if method is None:  # a pydantic model's @computed_field wraps it
+        found = type.__getattribute__(owner, "__dict__").get(attr)
+        method = getattr(getattr(found, "wrapped", None), "fget", None)
+    if method is None:
+        raise TypeError(f"{where}: bsonic.stored decorates a method")
+    namespace = type.__getattribute__(owner, "__dict__")
+    globalns: dict[str, Any] | None = namespace.get("__bsonic_globalns__")
+    if globalns is None:
+        module = sys.modules.get(owner.__module__)
+        globalns = dict(vars(module)) if module is not None else {}
+    localns: dict[str, Any] = dict(namespace.get("__bsonic_localns__") or {})
+    localns.setdefault(owner.__name__, owner)
+    try:
+        hints = typing.get_type_hints(method, globalns=globalns, localns=localns, include_extras=True)
+    except NameError as error:
+        raise NameError(
+            f"{where}: the return annotation names {error.name!r}, which is not defined where the class is",
+            name=error.name,
+        ) from None
+    if "return" not in hints:
+        raise TypeError(f"{where}: annotate the return type of a stored property (def {attr}(self) -> str), its type")
+    return hints["return"]
+
+
 class _Annotations:
     """Holds annotations for :func:`typing.get_type_hints` to evaluate."""
 
@@ -1487,7 +1566,8 @@ def _build_fields(cls: type, models: Any) -> Schema:
     by_owner: dict[type, list[str]] = {}
     for attr, declared in infos.items():
         assert declared.owner is not None
-        by_owner.setdefault(declared.owner, []).append(attr)
+        if declared.info.role != "computed":
+            by_owner.setdefault(declared.owner, []).append(attr)
     for owner, names in by_owner.items():
         try:
             hints.update(_own_hints(owner, names))
@@ -1498,12 +1578,27 @@ def _build_fields(cls: type, models: Any) -> Schema:
                 name=error.name,
             ) from None
     specs: list[FieldSpec] = []
+    computed: list[FieldSpec] = []
     stored_names: dict[str, str] = {}
     nested: list[type] = []
     for attr, declared in infos.items():
         info = declared.info
         where = f"{name}.{attr}"
         role = info.role
+        if role == "computed":
+            assert declared.owner is not None
+            spec = resolve_type(stored_hint(declared.owner, attr, where), where, info)
+            stored = info.stored_name or attr
+            for key in (stored, *info.read_names):
+                problem = check_key(key)
+                if problem is not None:
+                    raise TypeError(f"{where}: the stored name {key!r} is refused: {problem}")
+                if key in stored_names:
+                    raise TypeError(f"{where}: {key!r} is also the stored name of {stored_names[key]}")
+                stored_names[key] = attr
+            computed.append(FieldSpec(attr, stored, spec, _constrained(spec, info, where), info, role, ("computed",)))
+            nested.extend(spec.documents)
+            continue
         if role == "id" and not is_model:
             raise TypeError(
                 f'{where}: an embedded document has no id: declare the field with field() (field(stored_name="_id") '
@@ -1573,7 +1668,10 @@ def _build_fields(cls: type, models: Any) -> Schema:
     plan: DocumentPlan = type.__getattribute__(cls, "__bsonic_plan__")
     if not plan.defined:
         plan.define(
-            [(spec.name, spec.stored, spec.type.kind, spec.missing, spec.info.read_names) for spec in specs],
+            [
+                (spec.name, spec.stored, spec.type.kind, spec.missing, spec.info.read_names)
+                for spec in (*specs, *computed)
+            ],
             undeclared=options.undeclared,
             extra_slot="_bsonic_extra",
             raw_slot="_bsonic_raw" if is_model else None,
@@ -1583,7 +1681,7 @@ def _build_fields(cls: type, models: Any) -> Schema:
             validate_reads=is_model and options.validate_reads,
         )
     validators, upgrades, hooks = models.collect_methods(cls)
-    schema = Schema(cls, specs, plan, validators, upgrades, hooks)
+    schema = Schema(cls, specs, plan, validators, upgrades, hooks, computed)
     type.__setattr__(cls, "__bsonic_schema__", schema)
     finish(cls, schema, nested)
     return schema

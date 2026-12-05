@@ -262,3 +262,29 @@ async def inferred_discriminators(client: bsonic.Client, purchase: Purchase) -> 
         assert_type(purchase.method.kind, Literal["card"])
     assert_type(await Purchase.find(client, Purchase.history.contains(CardMethod(last4="4242"))).all(), list[Purchase])
     Purchase(method="card")  # type: ignore[arg-type]
+
+
+class Essay(bsonic.Model, collection="essays"):
+    title: Attr[str]
+    tags: Attr[list[str]] = field(default_factory=list)
+
+    @bsonic.stored
+    def slug(self) -> str:
+        return self.title.lower()
+
+    @bsonic.stored(unique=True, stored_name="n")
+    def tag_count(self) -> int:
+        return len(self.tags)
+
+
+async def stored_properties(client: bsonic.Client, essay: Essay) -> None:
+    assert_type(Essay.slug, Attr[str])
+    assert_type(essay.slug, str)
+    assert_type(Essay.tag_count, Attr[int])
+    assert_type(essay.tag_count, int)
+    assert_type(Essay.slug == "hello", bsonic.Condition)
+    assert_type(await Essay.find(client, Essay.tag_count > 2).sort(Essay.slug).all(), list[Essay])
+    assert_type(bsonic.changed(essay), frozenset[str])
+    stored: bsonic.Stored[str] = bsonic.stored(lambda self: "x")
+    assert_type(stored, bsonic.Stored[str])
+    Essay(title="Hello", slug="hello")  # type: ignore[call-arg]

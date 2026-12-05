@@ -126,6 +126,16 @@ def pydantic_markers(account: Account) -> None:
     bsonic.UseCodec("uuid")  # type: ignore[arg-type]
 
 
+def stored_properties() -> None:
+    def label(self: object) -> str:
+        return "a label"
+
+    prop: bsonic.Stored[str] = bsonic.stored(label)
+    assert_type(prop, bsonic.Stored[str])
+    assert_type(bsonic.stored(stored_name="l")(label), bsonic.Stored[str])
+    bsonic.stored(unique="yes")  # type: ignore[call-overload]
+
+
 async def results(users: Collection, client: Client) -> None:
     inserted = await users.insert_many([{"name": "Ada"}])
     assert_type(inserted, bsonic.InsertManyResult)

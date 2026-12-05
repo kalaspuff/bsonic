@@ -95,6 +95,8 @@ impl<'py> Encoder<'py> {
             let value = match overrides.map(|overrides| overrides.get_item(name)).transpose().map_err(python)?.flatten()
             {
                 Some(value) => Some(value),
+                // A stored computed field: only the value the caller computed is written.
+                None if matches!(field.missing, crate::plan::Missing::Computed) => None,
                 None => get_field(instance, name).map_err(python)?,
             };
             // An empty slot: a field that a partial read left out (and that a write leaves alone).
