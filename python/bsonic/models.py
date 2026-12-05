@@ -1560,8 +1560,12 @@ class _Persistence:
     async def save(self, *, condition: Condition | bool | None = None) -> Self:
         """Writes what changed since the instance was read (``repository.save``).
 
+        An instance no repository read or wrote goes through ``client.model(Model)`` of the current
+        client (:func:`bsonic.use`, else :func:`bsonic.set_default_client`), which creates and
+        binds it; the other instance methods do the same, by id.
+
         Raises:
-            RuntimeError: No repository read or wrote the instance (``create(client)`` it).
+            RuntimeError: No repository read or wrote the instance, and no client is set.
         """
         return await _repository_of(self, "save").save(self, condition=condition)
 
@@ -1569,7 +1573,7 @@ class _Persistence:
         """Deletes the document (``repository.delete``) and returns it as it was, or ``None``.
 
         Raises:
-            RuntimeError: No repository read or wrote the instance.
+            RuntimeError: No repository read or wrote the instance, and no client is set.
         """
         return await _repository_of(self, "delete").delete(self, condition=condition)
 
@@ -1583,7 +1587,7 @@ class _Persistence:
             await user.update(User.visits.increment(), User.tags.append(["vip"]))
 
         Raises:
-            RuntimeError: No repository read or wrote the instance.
+            RuntimeError: No repository read or wrote the instance, and no client is set.
         """
         return await _repository_of(self, "update").update(self, *actions, condition=condition, upsert=upsert)
 
@@ -1591,7 +1595,7 @@ class _Persistence:
         """Reads the document again, in place, from the primary (``repository.refresh``).
 
         Raises:
-            RuntimeError: No repository read or wrote the instance.
+            RuntimeError: No repository read or wrote the instance, and no client is set.
             DocumentNotFoundError: The document is gone.
         """
         return await _repository_of(self, "refresh").refresh(self)
@@ -1616,7 +1620,7 @@ class _Persistence:
             await page.increment(Page.views)
 
         Raises:
-            RuntimeError: No repository read or wrote the instance.
+            RuntimeError: No repository read or wrote the instance, and no client is set.
         """
         repository = _repository_of(self, "increment")
         return await repository.update(self, _path_of(self, path, "increment").increment(amount), condition=condition)
@@ -1640,7 +1644,7 @@ class _Persistence:
         ``ValidationError`` and changes nothing.
 
         Raises:
-            RuntimeError: No repository read or wrote the instance.
+            RuntimeError: No repository read or wrote the instance, and no client is set.
         """
         repository = _repository_of(self, "decrement")
         return await repository.update(self, _path_of(self, path, "decrement").decrement(amount), condition=condition)
@@ -1668,7 +1672,7 @@ class _Persistence:
 
         Raises:
             TypeError: ``path`` holds neither numbers, sets nor lists.
-            RuntimeError: No repository read or wrote the instance.
+            RuntimeError: No repository read or wrote the instance, and no client is set.
         """
         repository = _repository_of(self, "add")
         target = _path_of(self, path, "add")
