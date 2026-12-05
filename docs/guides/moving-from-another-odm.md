@@ -293,8 +293,8 @@ except Exception as error:
 `@bsonic.before_save` and `@bsonic.after_save` (and `before_update`, `after_update`,
 `before_delete`, `after_delete`; sync or async). They run around the writes of instances: `create()`,
 `put()` and `save()` run the save hooks, `update()` and the `increment()` family the update hooks, and
-writes by filter or id run none. A `before_*` hook that raises aborts the write. One decorator per
-method.
+writes by filter or id run none. A `before_*` hook that raises aborts the write. A callback that
+the old ODM ran on several events keeps one method, with a decorator for each event stacked on it.
 
 **Custom BSON types** become codecs: a `bsonic.Codec` with `validate()`, `encode()` and `decode()`,
 given to a native field as `field(codec=MoneyCodec())` and to a pydantic field as

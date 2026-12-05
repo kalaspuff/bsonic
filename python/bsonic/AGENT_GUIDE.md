@@ -181,6 +181,7 @@ class Booking(bsonic.Model, collection="bookings"):
             raise ValueError("ends must be after starts")
 
     @bsonic.before_save  # also after_save, before_update, after_update, before_delete, after_delete (sync or async)
+    @bsonic.before_update  # stacked: runs for each event (not with validator or upgrade)
     def check(self) -> None: ...
 
     @bsonic.after_load  # sync; every instance built from a stored document

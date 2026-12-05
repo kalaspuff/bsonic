@@ -589,6 +589,31 @@ no instance hooks. `@bsonic.after_load` methods (sync) run on every instance bui
 a stored document: those that reads and queries return, an instance that `refresh()` or `update()`
 refilled, and the documents that deletes and writes by filter return.
 
+The decorators stack: a method marked with several runs for each event they name, so one method
+can invalidate a cache after every write:
+
+<!-- check -->
+```python
+class Plan(bsonic.Model, collection="plans"):
+    name: Attr[str]
+    price: Attr[int]
+
+    @bsonic.after_save
+    @bsonic.after_update
+    @bsonic.after_delete
+    async def evict(self) -> None:
+        print(f"evict plan {self.id}")  # or: await cache.delete(f"plan:{self.id}")
+
+
+plan = await Plan.create(client, name="Basic", price=10)  # evict() runs
+await plan.update(Plan.price.set(12))  # and again
+await plan.delete()  # and again
+```
+
+`@bsonic.validator` and `@bsonic.upgrade` stack with no other decorator, and `@bsonic.after_load`
+marks only synchronous methods: a class that breaks either rule raises `TypeError` when it is
+created.
+
 ## Polymorphic models
 
 The repository of the class that declares the collection reads every document as the class its

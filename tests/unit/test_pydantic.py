@@ -834,3 +834,25 @@ def test_pydantic_models_refuse_partial_reads_and_project_into_pydantic_classes(
     assert customers.find().read_only()._read() == 2  # read_only() reads pydantic models too
     with pytest.raises(TypeError, match="Customer is a model"):
         customers.find().project(Customer)
+
+
+class Evicted(bsonic.PydanticModel, collection="evicted"):
+    name: str
+
+    @bsonic.after_save
+    @bsonic.after_update
+    @bsonic.after_delete
+    def evict(self) -> None:
+        EVICTED.append(self.name)
+
+
+EVICTED: list[str] = []
+
+
+async def test_stacked_hook_decorators_run_one_method_for_each_event_of_a_pydantic_model() -> None:
+    EVICTED.clear()
+    async with memory_client() as client:
+        plan = await Evicted.create(client, name="a")
+        await plan.update(bsonic.attr(Evicted.name).set("b"))
+        await plan.delete()
+    assert EVICTED == ["a", "b", "b"]
