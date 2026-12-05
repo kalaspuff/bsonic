@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import difflib
 import hashlib
-from collections.abc import Mapping
+import sys
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -25,8 +26,9 @@ if TYPE_CHECKING:
     from bsonic._core import IndexDict
     from bsonic.client import Client
     from bsonic.collection import Collection
+    from bsonic.models import _Persistence
 
-__all__ = ["IndexEntry", "IndexReport", "ShardKey", "desc", "hashed"]
+__all__ = ["IndexEntry", "IndexReport", "ShardKey", "declared_models", "desc", "hashed"]
 
 #: MongoDB's limits: indexes per collection (``_id_`` included) and keys per compound index.
 MAX_INDEXES: Final = 64
@@ -51,6 +53,60 @@ def hashed(field: str) -> tuple[str, Literal["hashed"]]:
     if not isinstance(field, str) or not field:
         raise TypeError(f"hashed() takes a field name, got {field!r}")
     return (field, "hashed")
+
+
+def _model_classes() -> Iterator[type]:
+    """Every class derived from :class:`~bsonic.Model` and :class:`~bsonic.PydanticModel`, in definition order."""
+    from bsonic.models import Model
+
+    roots: list[type] = [Model]
+    pydantic = sys.modules.get("bsonic._pydantic")  # not imported: no pydantic model exists
+    if pydantic is not None:
+        roots.append(pydantic.PydanticModel)
+    for root in roots:
+        pending = [*reversed(type.__subclasses__(root))]
+        while pending:
+            klass = pending.pop()
+            if "__bsonic_infos__" in type.__getattribute__(klass, "__dict__"):
+                yield klass
+            pending.extend(reversed(type.__subclasses__(klass)))
+
+
+def declared_models(
+    *, module: str | Sequence[str] | None = None, local: bool = False
+) -> tuple[type[_Persistence], ...]:
+    """The concrete models defined so far, in the order their classes were defined.
+
+    ``client.ensure_indexes()`` takes them when given no models. Every class that derives from
+    :class:`~bsonic.Model` or :class:`~bsonic.PydanticModel` counts once it is created, except
+    abstract ones, so that an application's models are registered by importing them. The
+    registry is Python's own list of a class's subclasses: it holds classes weakly, but bsonic's
+    native description of a model's fields refers to its class in a cycle that the garbage
+    collector cannot see, so a model stays alive, and listed, for as long as the process runs.
+
+    That is why models defined inside a function (a test's own, the models of a factory) are left
+    out unless ``local=True``: a test that defines one would otherwise have every later
+    ``ensure_indexes()`` take it, whatever its indexes. Ensure those by naming them.
+
+    Example::
+
+        bsonic.declared_models(module="myapp")  # the models of myapp and its submodules
+
+    Args:
+        module: Only models defined in this module or its submodules (or in any of these, given
+            several; none given, no models).
+        local: Include models defined inside functions.
+    """
+    modules = (module,) if isinstance(module, str) else tuple(module or ())
+    prefixes = tuple(f"{name}." for name in modules)
+    found: list[type] = []
+    for klass in _model_classes():
+        if _abstract(klass) or (not local and "<locals>" in klass.__qualname__):
+            continue
+        if module is not None and klass.__module__ not in modules and not klass.__module__.startswith(prefixes):
+            continue
+        found.append(klass)
+    return tuple(found)  # type: ignore[arg-type]  # models, all of them
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -773,19 +829,34 @@ def _report(plans: Sequence[_CollectionPlan]) -> IndexReport:
     )
 
 
-async def plan_indexes(client: Client, models: Sequence[type]) -> IndexReport:
+def _models_of(models: Sequence[type], module: str | Sequence[str] | None) -> Sequence[type]:
+    """``models``, or every declared model (of ``module``) when none are given."""
+    if models:
+        if module is not None:
+            raise TypeError("give models or module=, not both")
+        return models
+    return declared_models(module=module)
+
+
+async def plan_indexes(
+    client: Client, models: Sequence[type], *, module: str | Sequence[str] | None = None
+) -> IndexReport:
     """What :func:`ensure_indexes` would do, without changing anything."""
+    models = _models_of(models, module)
     with client._model_span(models[0] if len(models) == 1 else None, "plan_indexes"):
         return _report(await _plans(client, models, modify=True))
 
 
-async def ensure_indexes(client: Client, models: Sequence[type], *, modify: bool = False) -> IndexReport:
+async def ensure_indexes(
+    client: Client, models: Sequence[type], *, modify: bool = False, module: str | Sequence[str] | None = None
+) -> IndexReport:
     """Creates the indexes that ``models`` declare and their collections lack (it drops nothing).
 
     Raises:
         IndexConflictError: An index exists with other keys or options than declared (before
             anything is changed), or MongoDB refuses one beside an existing index.
     """
+    models = _models_of(models, module)
     with client._model_span(models[0] if len(models) == 1 else None, "ensure_indexes"):
         return await _ensure(client, models, modify=modify)
 

@@ -169,7 +169,7 @@ from bsonic.expressions import (
     raw_pipeline,
     raw_update,
 )
-from bsonic.indexes import IndexEntry, IndexReport, ShardKey, desc, hashed
+from bsonic.indexes import IndexEntry, IndexReport, ShardKey, declared_models, desc, hashed
 from bsonic.middleware import CallNext, Middleware, Request, Response
 from bsonic.models import (
     Document,
@@ -357,6 +357,7 @@ __all__ = [
     "count",
     "created_at",
     "current_client",
+    "declared_models",
     "desc",
     "fetch_refs",
     "field",

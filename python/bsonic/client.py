@@ -858,8 +858,13 @@ class Client:
         with self._lock:
             return self._repositories.setdefault(model, built)
 
-    async def ensure_indexes(self, *models: type[_Persistence], modify: bool = False) -> IndexReport:
+    async def ensure_indexes(
+        self, *models: type[_Persistence], modify: bool = False, module: str | Sequence[str] | None = None
+    ) -> IndexReport:
         """Creates the indexes that ``models`` declare and their collections lack; it drops nothing.
+
+        Given no models, it takes every model defined so far (:func:`bsonic.declared_models`),
+        those of ``module`` (a module's name, or several; submodules included) when that is given.
 
         Run it as a deployment step rather than when an application starts: building an index
         on a large collection takes time, and every instance of the application would wait.
@@ -868,6 +873,8 @@ class Client:
 
             report = await client.ensure_indexes(User, Order)
             report.created  # the indexes it built
+
+            await client.ensure_indexes(module="myapp.models")  # every model of the module
 
         It compares indexes by name, keys and options. An index that exists with other keys or
         options raises :class:`~bsonic.errors.IndexConflictError` before anything changes, except
@@ -886,10 +893,12 @@ class Client:
         """
         from bsonic.indexes import ensure_indexes
 
-        return await ensure_indexes(self, models, modify=modify)
+        return await ensure_indexes(self, models, modify=modify, module=module)
 
-    async def plan_indexes(self, *models: type[_Persistence]) -> IndexReport:
+    async def plan_indexes(self, *models: type[_Persistence], module: str | Sequence[str] | None = None) -> IndexReport:
         """What :meth:`ensure_indexes` would do, without changing anything.
+
+        Given no models, it takes every model defined so far, as :meth:`ensure_indexes` does.
 
         Indexes whose TTL or ``hidden`` differ are listed in ``modified`` (``modify=True`` changes
         them), and collections that would be made to keep change stream images in
@@ -900,7 +909,7 @@ class Client:
         """
         from bsonic.indexes import plan_indexes
 
-        return await plan_indexes(self, models)
+        return await plan_indexes(self, models, module=module)
 
     async def shard_collection(self, model: type[_Persistence]) -> None:
         """Shards the collection of ``model`` on its :class:`~bsonic.ShardKey`, on a sharded cluster.

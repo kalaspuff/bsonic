@@ -498,3 +498,18 @@ async def test_ensure_indexes_makes_collections_keep_change_stream_images(models
     assert (await models.ensure_indexes(Credit)).change_stream_images == (entries.full_name,)
     assert await _images(models, "entries") == {"enabled": True}
     assert (await models.ensure_indexes(Member)).change_stream_images == ()
+
+
+async def test_ensure_indexes_without_models_takes_every_declared_model_of_the_module(models: bsonic.Client) -> None:
+    def names(entries: tuple[bsonic.IndexEntry, ...]) -> set[tuple[str, str]]:
+        return {(entry.collection, entry.name) for entry in entries}
+
+    explicit = await models.plan_indexes(Member, Payment)
+    assert explicit.created
+    planned = await models.plan_indexes(module=__name__)
+    assert names(explicit.created) <= names(planned.created)  # the models of this module, and more
+    report = await models.ensure_indexes(module=__name__)
+    assert names(report.created) == names(planned.created)
+    again = await models.ensure_indexes(module=__name__)
+    assert again.created == ()
+    assert names(explicit.created) <= names(again.unchanged)

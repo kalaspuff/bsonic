@@ -1,5 +1,138 @@
 # Testing
 
+## The pytest plugin
+
+bsonic ships an opt-in pytest plugin, `bsonic.testing.pytest`: a client for each test, in
+memory or on a server, with the indexes of your models ensured, and every model call in the test
+using it. Enable it in the `conftest.py` at the root of your tests (or give `-p
+bsonic.testing.pytest` to pytest):
+
+```python
+# conftest.py
+pytest_plugins = ["bsonic.testing.pytest"]
+```
+
+and configure it in `pyproject.toml` (or `pytest.ini`):
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"                      # pytest-asyncio: see "Async tests" below
+bsonic_use = true                          # run every test inside bsonic.use(its client)
+bsonic_index_modules = ["myapp.models"]    # ensure the indexes of these models for each test
+```
+
+```python
+# test_signup.py: no fixtures of your own, no client in sight
+import pytest
+
+import bsonic
+from myapp.models import User
+from myapp.signup import sign_up
+
+
+async def test_signup_refuses_a_taken_email() -> None:
+    await sign_up("ada@example.com", "Ada")  # calls User.create(...) without a client
+    with pytest.raises(bsonic.UniqueConstraintError) as refused:
+        await sign_up("ada@example.com", "Bob")
+    assert refused.value.field == "email"
+    assert await User.find().count() == 1  # a fresh in-memory MongoDB for each test
+```
+
+Nothing loads unless you ask for it: bsonic registers no `pytest11` entry point, and pytest is not
+a dependency of the package (the plugin imports it, so enable it where pytest is installed).
+
+| Fixture | What it is |
+| --- | --- |
+| `bsonic_client` | A new client for each test, closed after it: an in-memory MongoDB of its own (below), or a database of its own on a server |
+| `bsonic_use` | The same client, with model calls that pass none using it ([`bsonic.use()`](repositories.md#without-passing-the-client)); `bsonic_use = true` makes every test request it |
+| `bsonic_store` | The test's in-memory MongoDB (`bsonic.testing.MemoryStore`), for clients that share it; the test is skipped when the tests run on a server |
+| `bsonic_client_options` | The keyword arguments of the client (`default_database`, `timeout`, `retry_writes`, ...), empty unless you override the fixture |
+
+| Option | Where | What it does |
+| --- | --- | --- |
+| `bsonic_use` | configuration, or `--bsonic-use` | Run every test inside `bsonic.use(client)` |
+| `bsonic_index_modules` | configuration | Ensure the indexes of the models these modules (and their submodules) define for each test's client; `*` takes every declared model. Without it no indexes are created |
+| `bsonic_server_version` | configuration, or `--bsonic-server-version` | The MongoDB release the in-memory MongoDB answers as: `7.0` or `8.0` (the default) |
+| `bsonic_topology` | configuration, or `--bsonic-topology` | `replica_set` (the default) or `standalone` |
+| `--bsonic-uri` | command line, or the `BSONIC_TEST_URI` environment variable | Run against this MongoDB server instead of in memory |
+
+The command line wins over the configuration. Override `bsonic_client_options` in a module or a
+`conftest.py` to give the client options:
+
+```python
+@pytest.fixture
+def bsonic_client_options():
+    return {"timeout": 5, "collection_prefix": "t_"}
+```
+
+The client's default database is unique to the test (`bsonic_test_<test name>_<8 hex digits>`),
+which keeps tests apart whatever runs them. Models that name another database with `database=`
+are not isolated; leave it to the client. So is a `default_database` that `bsonic_client_options`
+gives: every test uses that database as it is and the plugin never drops it, so tests that run
+against a server share (and leave behind) its data, and parallel ones meet each other's. Leave
+`default_database` out of the options, except for in-memory runs, where each test has a deployment
+of its own anyway.
+
+### Indexes
+
+A model's indexes (`field(unique=True)`, `bsonic.Index(...)`) exist only once
+`client.ensure_indexes()` created them, and tests of unique constraints need them.
+`bsonic_index_modules` makes the fixture do that before the test starts, for the models of the
+modules you name: bsonic keeps a registry of the concrete models that have been defined
+(`bsonic.declared_models()`), which `client.ensure_indexes()` takes when you give it no models
+(`module=` limits it). Your application needs no calls "to make sure the collection exists", and
+a collection's indexes are never created lazily, one model at a time. In a test that defines its
+own models, name them: `await client.ensure_indexes(Local)`. The registry leaves out models
+defined inside functions, which would otherwise take part in every later `ensure_indexes()`.
+
+On the in-memory MongoDB ensuring the indexes of about twenty models takes a few milliseconds.
+
+### Running against a server
+
+Give the plugin a connection string and the same tests run on a real MongoDB, which catches what
+the [in-memory MongoDB](#the-in-memory-mongodb) does not reproduce:
+
+```sh
+BSONIC_TEST_URI=mongodb://localhost:27017 pytest
+pytest --bsonic-uri mongodb://localhost:27017 tests/integration
+```
+
+Each test's database is dropped after it, so a server needs no cleaning between tests, and tests
+that run in parallel (below) do not meet. `bsonic_server_version` and `bsonic_topology` mean
+nothing then. Mark tests that need what the in-memory MongoDB refuses:
+
+```python
+@pytest.mark.bsonic_server("uses $facet")
+async def test_dashboard_facets(bsonic_use) -> None: ...
+```
+
+They are skipped unless a connection string is given. `bsonic_store` skips its tests on a
+server, as it has no store.
+
+### Async tests, and parallel runs
+
+The fixtures are plain, synchronous ones. They create the client when the test starts, run the
+asynchronous setup (ensuring indexes) and teardown (closing the client, dropping the database) on
+an event loop of their own, and leave the event loop of your tests alone: a `Client` works from
+any loop. So they work the same with any way of running async tests, and a fixture of yours that
+needs the client requests `bsonic_client` or `bsonic_use`:
+
+- **pytest-asyncio**, in `auto` mode (`asyncio_mode = "auto"`) or `strict` mode (mark tests
+  `@pytest.mark.asyncio`, and write async fixtures with `@pytest_asyncio.fixture`). The
+  `bsonic_use` scope reaches the test, and fixtures that request it.
+- **anyio**, with `@pytest.mark.anyio` tests and an `anyio_backend` of `"asyncio"`; the scope of
+  `bsonic.use()` reaches the tests there too.
+- **pytest-xdist** (`pytest -n auto`): each worker is a process of its own, so every test has its
+  own in-memory MongoDB, or its own database on a shared server.
+- No async plugin at all, for tests that call `asyncio.run()` themselves (`bsonic_client` is a
+  client; `bsonic_use` sets the scope in the thread of the fixture, which a new event loop
+  started by the test copies as asyncio does).
+
+bsonic's own tests run the plugin on Python 3.15 with pytest 9.2, pytest-asyncio 1.5 (auto and
+strict), anyio 4.16 and pytest-xdist 3.8; by hand it also ran on pytest 8.2, 8.4 and 9.0,
+pytest-asyncio 0.24, 1.2 and 1.3, anyio 4.6 and 4.12, and pytest-xdist 3.6. The Trio backend of
+anyio is not supported: bsonic runs on asyncio.
+
 ## The in-memory MongoDB
 
 `bsonic.testing.memory_client()` returns a `Client` whose deployment runs in the process: an
@@ -7,6 +140,10 @@ in-memory MongoDB on bsonic's Rust query engine. It answers what bsonic sends as
 8.0 server answers it: the same documents, in the same order and with their fields in the same
 order, and the same error codes and messages. Tests need no server, network or Docker, and each gets a deployment of its
 own in a fraction of a millisecond.
+
+```python
+The plugin above is the way to use it in a test suite. To write the fixtures yourself (or to
+see what the plugin does), this is what one test needs:
 
 ```python
 import pytest

@@ -24,6 +24,10 @@ works too. :func:`purge_expired` deletes the documents TTL indexes say expired, 
 TTL monitor does every 60 seconds. Clients can share a :class:`MemoryStore`, and
 ``store.reset()`` empties it.
 
+Test suites need no fixtures of their own: the opt-in pytest plugin ``bsonic.testing.pytest``
+(``pytest_plugins = ["bsonic.testing.pytest"]``) gives each test a client of its own, in memory or
+on a server, with the models' indexes ensured and :func:`bsonic.use` active.
+
 See ``docs/guides/testing.md`` for what the in-memory MongoDB covers and where it differs from a
 server.
 """

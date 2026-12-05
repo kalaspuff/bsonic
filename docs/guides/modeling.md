@@ -614,6 +614,36 @@ collection takes a while. It compares by name, keys and options:
 
 `client.plan_indexes(*models)` reports what `ensure_indexes()` would do, without changing
 anything. The classes of a polymorphic model share a collection, so any of them stands for all.
+
+Given no models, both take every model that has been defined (`bsonic.declared_models()`), or
+those of a module and its submodules with `module=`, so that a deployment step needs no list to
+keep up to date:
+
+<!-- check-setup
+import bsonic
+from bsonic import Attr
+-->
+<!-- check -->
+```python
+class Gadget(bsonic.Model, collection="gadgets"):
+    sku: Attr[str] = bsonic.field(unique=True)
+
+
+async def deploy(client: bsonic.Client) -> None:
+    report = await client.ensure_indexes(module=__name__)  # the models this module defines
+    assert [entry.name for entry in report.created if entry.collection.endswith(".gadgets")] == ["sku_1"]
+    assert Gadget in bsonic.declared_models(module=__name__)
+```
+
+The registry holds the concrete models, native and pydantic, in the order their classes were
+defined: importing a module registers its models, abstract classes and embedded documents are
+left out, and so are models defined inside a function (a test's own, a factory's), which
+`declared_models(local=True)` would add. It holds them for the life of the process: bsonic's
+description of a model's fields refers to its class in a cycle the garbage collector cannot see.
+Ensure a model defined in a function by naming it: `client.ensure_indexes(Local)`. The [pytest
+plugin](testing.md#the-pytest-plugin) ensures the indexes of the models it is configured for before
+each test.
+
 A write that a unique index refuses raises `UniqueConstraintError`, which names the fields
 ([Reading and writing models](repositories.md#unique-fields)).
 

@@ -28,7 +28,7 @@ source of each page are run and type-checked in CI (`scripts/check_guides.py`).
 | [Errors and retries](guides/errors-and-retries.md) | What fails, retries, timeouts, cancellations, writes whose outcome is unknown |
 | [Observability](guides/observability.md) | Events and logging, OpenTelemetry spans and metrics, usage records per request, middleware |
 | [Performance](guides/performance.md) | What reads and writes cost the client, against PyMongo, and how to measure it again |
-| [Testing](guides/testing.md) | The in-memory MongoDB, what it covers and refuses, faults, time to live, events in tests |
+| [Testing](guides/testing.md) | The pytest plugin (a client for each test, in memory or on a server), the in-memory MongoDB, what it covers and refuses, faults, time to live, events in tests |
 | [Web applications](guides/web-applications.md) | FastAPI and GraphQL: a client per process, models in responses, Strawberry on pydantic models, N+1 reads, list endpoints with filters and sorts from the request, paging |
 | [Application patterns](guides/patterns.md) | Migrations that run once, a job queue, soft deletes, tenants and access filters, counters and read models, caches, evolving data |
 | [Constraints and concurrency](guides/constraints-and-concurrency.md) | Unique values, versions, conditions as business rules, immutable fields, idempotency, when a transaction is needed |

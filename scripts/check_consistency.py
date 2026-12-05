@@ -38,6 +38,7 @@ CONFIGURATION: dict[str, Any] = {
     "`Index(...)`": bsonic.Index,
     "`ShardKey(...)`": bsonic.ShardKey,
     "`Client.ensure_indexes(...)`": bsonic.Client.ensure_indexes,
+    "`bsonic.declared_models(...)`": bsonic.declared_models,
     "`Collection.find(...)`": bsonic.Collection.find,
     "`Collection.aggregate(...)`": bsonic.Collection.aggregate,
     "`Aggregation` options": (
