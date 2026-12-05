@@ -384,6 +384,7 @@ def test_async_work_runs_on_a_loop_of_its_own() -> None:
 
 def test_the_help_names_the_options_that_exist(pytester: pytest.Pytester) -> None:
     pytester.makeconftest(CONFTEST)
+    pytester.makeini("[pytest]\nasyncio_default_fixture_loop_scope = function\n")
     text = " ".join(pytester.runpytest("--help").stdout.str().split())  # the help wraps lines
     assert "--bsonic-uri" in text
     assert "(also the BSONIC_TEST_URI variable)" in text
