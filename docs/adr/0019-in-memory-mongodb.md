@@ -65,5 +65,6 @@ indexes, cursors, sessions and transactions) and say so wherever it does not.
   indexes and the operators of partial filters are not checked as a server checks them.
 * Left for later releases: change streams, pipeline-style updates, the stages and operators the
   engine does not have yet, `$lookup` with a pipeline, positional updates and projections, and
-  `explain`. `let` variables of `aggregate` run since 0.2.0; collations other than the simple
-  one stay refused ([ADR 0025](0025-in-memory-collations.md)).
+  `explain`. `let` variables of `aggregate` run since [issue
+  #44](https://github.com/kalaspuff/bsonic/issues/44); collations other than the simple one stay
+  refused ([ADR 0025](0025-in-memory-collations.md)).
