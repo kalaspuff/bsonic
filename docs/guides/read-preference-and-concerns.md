@@ -10,6 +10,14 @@ primary, read concern `"local"`, and write concern `"majority"` on replica sets.
 On the client, a database, a collection and a call. The narrowest one given applies, and a
 collection takes its database's:
 
+<!-- check-setup
+uri = "mongodb://localhost:27017"
+day = "2026-12-05"
+order_id = bsonic.ObjectId()
+order = {"_id": order_id, "day": day}
+entry = {"event": "created"}
+-->
+<!-- check -->
 ```python
 client = bsonic.Client(uri, write_concern=bsonic.WriteConcern.majority(timeout=5))
 
@@ -49,6 +57,7 @@ client's.
 A mode's name works wherever a read preference is expected; `bsonic.ReadPreference` adds tags and
 a staleness limit:
 
+<!-- check -->
 ```python
 nearby = bsonic.ReadPreference.nearest(tags=[{"region": "eu"}, {}], max_staleness=120)
 ```
@@ -69,6 +78,11 @@ does so in a causally consistent session, whose reads wait for its earlier write
 8.0, a `"majority"` write is acknowledged before the secondaries apply it, so a read right after
 it may not see it otherwise):
 
+<!-- check-setup
+orders = client["app"]["orders"]
+order = {"_id": bsonic.ObjectId(), "day": day}
+-->
+<!-- check -->
 ```python
 async with client.start_session() as session:
     await orders.insert_one(order, session=session)

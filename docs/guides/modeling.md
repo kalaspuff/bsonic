@@ -30,7 +30,7 @@ class User(bsonic.Model, collection="users"):
 user = User(email="Ada@Example.com", name="Ada", age=36)
 user.email                                # "ada@example.com": the validator normalized it
 user.age = -1                             # ValidationError: age: must be >= 0
-User.age                                 # the field's path, for queries and indexes
+User.age                                  # the field's path, for queries and indexes
 ```
 
 Type checkers know the constructor (which fields are required, and their types), the values on
