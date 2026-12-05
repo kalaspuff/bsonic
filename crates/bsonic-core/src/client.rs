@@ -327,7 +327,8 @@ fn outcome_unknown(error: &Error, sends: u32, commands: u32, in_transaction: boo
 /// The request of a write that finishes on a task of its own when its caller stops waiting for
 /// it (the call is cancelled) after it may have been sent ([`metrics::sending`]): a write is not
 /// cut off half way, and its outcome is reported as an [`EventKind::OperationCancelled`] event.
-/// One that was not sent yet is dropped, and never sent.
+/// One that was not sent yet is dropped, and never sent. Once it ends, it gives its report back
+/// for [`Undelivered`].
 struct Detachable<T: Send + 'static> {
     request: Option<BoxFuture<'static, Result<T>>>,
     sends: Arc<AtomicU32>,
@@ -344,22 +345,42 @@ struct Cancelled {
     commands: u32,
 }
 
+/// What a write that ended did, as an [`EventKind::OperationCancelled`] event says it: applied,
+/// refused or unknown, and the error that ended it (its kind's name, and its code).
+#[derive(Clone, Copy, Debug)]
+struct Outcome {
+    outcome: &'static str,
+    error: Option<(&'static str, Option<i32>)>,
+}
+
 impl Cancelled {
+    /// What the write did, which ended with `result` (the backend's, before the error of an
+    /// unknown outcome is made) after checking out `sends` connections.
+    fn outcome<T>(&self, result: &Result<T>, sends: u32) -> Outcome {
+        let (outcome, error) = match result {
+            Ok(_) => ("applied", None),
+            Err(error) if error.kind == ErrorKind::WriteConcern => ("applied", Some(error)),
+            Err(error)
+                if outcome_unknown(error, attempts(&*self.backend, sends, self.commands), self.commands, false) =>
+            {
+                ("unknown", Some(error))
+            }
+            Err(error) => ("refused", Some(error)),
+        };
+        Outcome { outcome, error: error.map(|error| (error.kind.name(), error.code)) }
+    }
+
     /// Reports the outcome of the detached write, which ended with `result` after checking out
     /// `sends` connections.
     fn report<T>(self, result: &Result<T>, sends: u32) {
+        let outcome = self.outcome(result, sends);
+        self.emit(outcome);
+    }
+
+    /// Emits the event of a write that its caller stopped waiting for, which did `outcome`.
+    fn emit(self, Outcome { outcome, error }: Outcome) {
         let operation = self.operation.as_str();
         self.events.emit(EventKind::OperationCancelled, || {
-            let (outcome, error) = match result {
-                Ok(_) => ("applied", None),
-                Err(error) if error.kind == ErrorKind::WriteConcern => ("applied", Some(error)),
-                Err(error)
-                    if outcome_unknown(error, attempts(&*self.backend, sends, self.commands), self.commands, false) =>
-                {
-                    ("unknown", Some(error))
-                }
-                Err(error) => ("refused", Some(error)),
-            };
             let event = Event::new(
                 EventKind::OperationCancelled,
                 format!("{operation} was cancelled after it was sent, and finished on its own ({outcome})"),
@@ -367,9 +388,9 @@ impl Cancelled {
             .field("operation", operation)
             .field("outcome", outcome);
             let mut event = with_namespace(event, Some(&self.namespace));
-            if let Some(error) = error {
-                event = event.field("error", error.kind.name());
-                if let Some(code) = error.code {
+            if let Some((name, code)) = error {
+                event = event.field("error", name);
+                if let Some(code) = code {
                     event = event.field("code", code);
                 }
             }
@@ -379,15 +400,16 @@ impl Cancelled {
 }
 
 impl<T: Send + 'static> Future for Detachable<T> {
-    type Output = Result<T>;
+    type Output = (Result<T>, Option<Cancelled>);
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<T>> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Some(request) = self.request.as_mut() else {
-            return Poll::Ready(Err(Error::new(ErrorKind::Other, "internal error: a write was polled after it ended")));
+            let error = Error::new(ErrorKind::Other, "internal error: a write was polled after it ended");
+            return Poll::Ready((Err(error), None));
         };
         let result = std::task::ready!(request.as_mut().poll(cx));
         self.request = None;
-        Poll::Ready(result)
+        Poll::Ready((result, self.report.take()))
     }
 }
 
@@ -407,6 +429,65 @@ impl<T: Send + 'static> Drop for Detachable<T> {
             report.report(&result, sends.load(Ordering::Relaxed));
         });
     }
+}
+
+tokio::task_local! {
+    /// Where a write leaves its [`Undelivered`] outcome for [`delivering`].
+    static UNDELIVERED: std::cell::Cell<Option<Undelivered>>;
+}
+
+/// The outcome of a write that finished, until its caller takes it: dropped before
+/// [`Undelivered::delivered`] (the caller stopped waiting just as the write finished, before it
+/// took the outcome), it reports what the write did as an [`EventKind::OperationCancelled`] event,
+/// as a write cancelled while it runs does ([`Detachable`]).
+///
+/// The binding holds it with the outcome until the event loop hands the outcome over: a call
+/// whose asyncio future is cancelled once the write finished on the runtime drops it unbuilt.
+#[must_use = "dropping it reports the write as cancelled"]
+pub struct Undelivered(Option<(Cancelled, Outcome)>);
+
+impl Undelivered {
+    /// The caller took the outcome: nothing is reported.
+    pub fn delivered(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Undelivered {
+    fn drop(&mut self) {
+        if let Some((report, outcome)) = self.0.take() {
+            report.emit(outcome);
+        }
+    }
+}
+
+impl std::fmt::Debug for Undelivered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let outcome = self.0.as_ref().map(|(report, outcome)| (report.operation.as_str(), outcome.outcome));
+        f.debug_tuple("Undelivered").field(&outcome).finish()
+    }
+}
+
+/// Runs `future`, the call of a [`Client`]'s write, and returns its output with the write's
+/// [`Undelivered`] outcome: `None` when nothing was sent, or when nothing listens for
+/// [`EventKind::OperationCancelled`] events.
+pub async fn delivering<F: Future>(future: F) -> (F::Output, Option<Undelivered>) {
+    UNDELIVERED
+        .scope(std::cell::Cell::new(None), async move {
+            let output = future.await;
+            (output, UNDELIVERED.with(std::cell::Cell::take))
+        })
+        .await
+}
+
+/// Leaves the [`Undelivered`] outcome of a write that ended with `result` after checking out
+/// `sends` connections for [`delivering`], when it may have been sent and an event would say so.
+fn undelivered<T>(report: Cancelled, result: &Result<T>, sends: u32) {
+    if sends == 0 || !report.events.is_enabled(EventKind::OperationCancelled) {
+        return;
+    }
+    let outcome = report.outcome(result, sends);
+    let _ = UNDELIVERED.try_with(|slot| slot.set(Some(Undelivered(Some((report, outcome))))));
 }
 
 /// The most documents the driver sends in one `insert` command: the servers'
@@ -806,6 +887,9 @@ impl Client {
     ///   been sent finishes on a task of its own, within the client's timeout, and reports its
     ///   outcome ([`Detachable`]); one not sent yet is never sent. A write that sends several
     ///   commands is dropped where it is.
+    /// - A write that ended after it may have been sent leaves its outcome for [`delivering`]
+    ///   ([`Undelivered`]): a caller that stops waiting once it ended, before it took the outcome,
+    ///   reports it as a cancelled write does.
     async fn write<T, W>(
         &self,
         operation: Operation,
@@ -836,20 +920,24 @@ impl Client {
                     port.as_mut().and_then(|port| port.as_mut()).map(|port| port.as_mut() as &mut dyn SessionPort);
                 request(session).await
             });
-            let result = if detachable {
-                let report = Cancelled {
-                    events: Arc::clone(&self.inner.events),
-                    backend: Arc::clone(&self.inner.backend),
-                    operation,
-                    namespace: namespace.clone(),
-                    commands: expected.commands,
-                };
+            let report = Cancelled {
+                events: Arc::clone(&self.inner.events),
+                backend: Arc::clone(&self.inner.backend),
+                operation,
+                namespace: namespace.clone(),
+                commands: expected.commands,
+            };
+            let (result, report) = if detachable {
                 let request: BoxFuture<'static, Result<T>> = Box::pin(within(deadline, sending));
                 Detachable { request: Some(request), sends: Arc::clone(&sends), report: Some(report) }.await
             } else {
-                within(deadline, sending).await
+                (within(deadline, sending).await, Some(report))
             };
             drop(busy);
+            // Nothing awaits after this: a caller that stops waiting now finds the write finished.
+            if let Some(report) = report {
+                undelivered(report, &result, sends.load(Ordering::Relaxed));
+            }
             result
         };
         let expected = Expected { timed_inside: true, ..expected };
@@ -2137,5 +2225,55 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         let fields: std::collections::HashMap<_, _> = events[0].fields.iter().cloned().collect();
         assert_eq!((fields["outcome"].as_str(), fields["error"].as_str()), ("unknown", "timeout"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_write_whose_outcome_is_not_taken_reports_it_as_cancelled() {
+        let takes = Duration::from_millis(10);
+        let refused = Error::duplicate_key(None, Some("_id_".to_owned()), None, None);
+        let backend = Scripted::with([
+            Step { sends: 1, takes, answer: Ok(()) },
+            Step { sends: 1, takes, answer: Err(refused) },
+            Step { sends: 1, takes, answer: Err(network()) },
+        ]);
+        let client = scripted(&backend, None);
+        for (outcome, error) in [("applied", None), ("refused", Some("duplicate_key")), ("unknown", Some("network"))] {
+            let (result, undelivered) = delivering(insert(&client)).await;
+            assert_eq!(result.is_ok(), outcome == "applied");
+            assert!(cancelled(&client).is_empty(), "nothing is reported while the caller may take the outcome");
+            drop(undelivered.expect("the write was sent"));
+            let events = cancelled(&client);
+            assert_eq!(events.len(), 1, "{events:?}");
+            let fields: std::collections::HashMap<_, _> = events[0].fields.iter().cloned().collect();
+            assert_eq!(fields["outcome"], outcome);
+            assert_eq!(fields.get("error").map(String::as_str), error);
+            assert_eq!(fields.get("code").map(String::as_str), (outcome == "refused").then_some("11000"));
+            assert_eq!((fields["operation"].as_str(), fields["collection"].as_str()), ("insert_one", "items"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delivered_outcome_or_a_write_not_sent_reports_nothing() {
+        let backend = Scripted::with([
+            Step::sent(Ok(())),
+            Step { sends: 0, ..Step::sent(Err(Error::new(ErrorKind::ServerSelection, "no primary"))) },
+            Step::sent(Ok(())),
+        ]);
+        let client = scripted(&backend, None);
+        let (result, undelivered) = delivering(insert(&client)).await;
+        assert!(result.is_ok());
+        undelivered.expect("the write was sent").delivered();
+        let (result, undelivered) = delivering(insert(&client)).await;
+        assert_eq!(result.unwrap_err().kind, ErrorKind::ServerSelection);
+        assert!(undelivered.is_none(), "nothing was sent");
+        client.events().set_enabled(&[]);
+        let (_, undelivered) = delivering(insert(&client)).await;
+        assert!(undelivered.is_none(), "nothing listens for the event");
+        client.events().set_enabled(EventKind::ALL);
+        assert!(cancelled(&client).is_empty());
+        // Outside `delivering`, nothing is kept.
+        backend.steps.lock().push_back(Step::sent(Ok(())));
+        insert(&client).await.unwrap();
+        assert!(cancelled(&client).is_empty());
     }
 }
