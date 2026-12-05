@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 import bsonic
-from bsonic import Attr, ObjectId, Ref, field
+from bsonic import Attr, F, ObjectId, Ref, field
 
 
 class Customer(bsonic.Model, collection="customers"):
@@ -209,3 +209,41 @@ async def test_a_dangling_reference_is_none_never_an_error(models: bsonic.Client
     assert await order.customer.fetch(models) is None
     assert await bsonic.fetch_refs([order.customer, *order.tags], client=models) == {}
     assert order.tags[0].value is None
+
+
+async def test_lookup_of_a_reference_path_joins_the_documents_it_refers_to(models: bsonic.Client) -> None:
+    ada, bob = await Customer.create(models, name="Ada"), await Customer.create(models, name="Bob")
+    for number in range(3):
+        await Tag.create(models, id=number, label=f"t{number}")
+    await Order.create(models, customer=Ref(ada), tags=[Ref(Tag, 2), Ref(Tag, 0), Ref(Tag, 9)], status="paid")
+    await Order.create(models, customer=Ref(bob), status="paid")
+    await Order.create(models, customer=Ref(Customer, ObjectId()))
+    rows = await (
+        Order.aggregate(models)
+        .sort(Order.id)
+        .lookup(Order.customer, into="customer")
+        .lookup(Order.tags, into="tags")
+        .all()
+    )
+    assert [[customer["name"] for customer in row["customer"]] for row in rows] == [["Ada"], ["Bob"], []]
+    assert sorted(tag["label"] for tag in rows[0]["tags"]) == ["t0", "t2"]  # the dangling 9 adds nothing
+    spent = await (
+        Order.aggregate(models)
+        .match(Order.status == "paid")
+        .lookup(Order.customer, into="customer")
+        .unwind(F("customer"))
+        .group(Customer.name, orders=bsonic.count())
+        .sort(F("_id"))
+        .all()
+    )
+    assert spent == [{"_id": "Ada", "orders": 1}, {"_id": "Bob", "orders": 1}]
+
+
+async def test_lookup_of_a_reference_to_a_subclass_finds_its_entities(models: bsonic.Client) -> None:
+    card = await models.model(Card).create(Card(amount=3, last4="4242"))
+    transfer = await models.model(Transfer).create(Transfer(amount=4, iban="SE00"))
+    refunds = models.model(Refund)
+    await refunds.create(Refund(payment=Ref(card), card=Ref(card)))
+    await refunds.create(Refund(payment=Ref(transfer), card=Ref(Card, transfer.id)))
+    rows = await refunds.aggregate().sort(Refund.id).lookup(Refund.card, into="card").all()
+    assert [[found["last4"] for found in row["card"]] for row in rows] == [["4242"], []]

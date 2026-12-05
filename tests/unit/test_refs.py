@@ -6,13 +6,14 @@ import copy
 import gc
 import json
 import pickle
+import re
 from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
 import pytest
 
 import bsonic
-from bsonic import Attr, ObjectId, Ref, ValidationError, _core, field
+from bsonic import Attr, F, ObjectId, Ref, ValidationError, _core, field
 from bsonic._schema import schema_of
 from bsonic.expressions import _plain, compile_update
 from bsonic.testing import memory_client
@@ -396,6 +397,64 @@ def test_the_garbage_collector_frees_cycles_through_references() -> None:
     author.favorite = book  # type: ignore[assignment]  # a cycle through what two references fetched
     del author, book
     assert gc.collect() > 0
+
+
+# ---- lookups -----------------------------------------------------------------------------------
+
+
+def test_lookup_of_a_reference_path_joins_its_target_by_id(client: bsonic.Client) -> None:
+    orders = client.model(Order).aggregate()
+
+    def lookup(path: Any) -> dict[str, Any]:
+        (stage,) = orders.lookup(path, into="found").to_pipeline()
+        return stage["$lookup"]
+
+    assert lookup(Order.customer) == {
+        "from": "customers",
+        "localField": "customer",
+        "foreignField": "_id",
+        "as": "found",
+    }
+    assert lookup(Order.product)["from"] == "products"  # an optional reference; the id is Product.sku
+    assert lookup(Order.tags)["localField"] == "tags"  # a list: each reference's document, once
+    assert lookup(Order.lines.product)["localField"] == "lines.product"
+    joined = orders.lookup(Order.customer, into="customer")
+    assert (
+        joined.to_pipeline()
+        == orders.lookup(Customer, local=Order.customer, foreign=Customer.id, into="customer").to_pipeline()
+    )
+    # The target's paths name the documents it added.
+    assert joined.match(Customer.name == "Ada").to_pipeline()[-1] == {"$match": {"customer.name": {"$eq": "Ada"}}}
+    assert orders.lookup(Order.product, into="p").unwind(F("p")).group(Product.name).to_pipeline()[-1] == {
+        "$group": {"_id": "$p.name"}
+    }
+    # A reference to a subclass of a polymorphic model finds its own entities only.
+    assert client.model(Refund).aggregate().lookup(Refund.card, into="card").to_pipeline()[1] == {
+        "$set": {
+            "card": {
+                "$filter": {"input": "$card", "as": "found", "cond": {"$in": ["$$found._type", {"$literal": ["card"]}]}}
+            }
+        }
+    }
+
+
+def test_lookup_of_a_reference_path_refuses_misuse(client: bsonic.Client) -> None:
+    orders = client.model(Order).aggregate()
+    with pytest.raises(TypeError, match=re.escape("lookup(): Order.id holds ObjectId, not references")):
+        orders.lookup(Order.id, into="x")  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="leave out local= and foreign="):
+        orders.lookup(Order.customer, local=Order.customer, foreign=Customer.id, into="x")  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match=re.escape("or a path of references (lookup(Order.customer, into=...))")):
+        orders.lookup(Customer, into="x")  # type: ignore[call-overload]
+
+    class Remote(bsonic.Model, collection="remote", database="elsewhere"):
+        pass
+
+    class Link(bsonic.Model, collection="links"):
+        remote: Attr[Ref[Remote]]
+
+    with pytest.raises(TypeError, match="stored in the database 'elsewhere'"):
+        client.model(Link).aggregate().lookup(Link.remote, into="remote")
 
 
 # ---- pydantic models ---------------------------------------------------------------------------

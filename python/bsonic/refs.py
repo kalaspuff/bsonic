@@ -282,25 +282,37 @@ async def fetch_refs(
     return found
 
 
+def _target(path: Path[Any], call: str) -> type[_Persistence]:
+    """The model that the references at ``path`` point to (one, optional, or a list, tuple or set of them).
+
+    Raises:
+        TypeError: ``path`` does not hold references.
+    """
+    from bsonic.expressions import _unwrap
+
+    spec = _unwrap(path._type())
+    if spec is not None and spec.form in ("list", "tuple", "set", "frozenset"):
+        spec = _unwrap(spec.element)
+    if spec is None or spec.form != "ref":
+        shown = "an untyped value" if spec is None else spec.name
+        raise TypeError(f"{call}: {path!r} holds {shown}, not references (Attr[bsonic.Ref[Model]])")
+    return typing.cast("type[_Persistence]", spec.kind[3])  # ("ref", name, the id's kind, the model)
+
+
 def _refs_at(instances: Iterable[Any], path: Path[Any]) -> list[Ref[Any]]:
     """The references that the field ``path`` of each instance holds.
 
     Raises:
         TypeError: ``path`` is not a field of references of a model, or an instance is not of its model.
     """
-    from bsonic.expressions import Path, _unwrap
+    from bsonic.expressions import Path
 
     if not isinstance(path, Path) or path._model is None or len(path._stored) != 1 or path._root != 0:
         raise TypeError(
             "fetch_refs() takes the field of the model that holds the references (fetch_refs(orders, Order.customer)), "
             f"got {path!r}"
         )
-    spec = _unwrap(path._type())
-    if spec is not None and spec.form in ("list", "tuple", "set", "frozenset"):
-        spec = _unwrap(spec.element)
-    if spec is None or spec.form != "ref":
-        shown = "an untyped value" if spec is None else spec.name
-        raise TypeError(f"fetch_refs(): {path!r} holds {shown}, not references (Attr[bsonic.Ref[Model]])")
+    _target(path, "fetch_refs()")
     model = path._model
     name = path._python
     refs: list[Ref[Any]] = []

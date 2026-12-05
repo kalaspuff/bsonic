@@ -76,6 +76,13 @@ target, conditions take a customer or an id, and the customers of many orders co
   `Order.tags.contains(...)` and `Order.customer.set(...)` compile to the stored id, and a value of
   the wrong model or id type is refused when the condition is built. The dict-level API stores a
   `Ref` as its id.
+* **Aggregations join references by their path.** `lookup(Order.customer, into="customer")` takes a
+  path of references (one, optional, or lists, tuples and sets of them) in place of the model, and
+  joins its target by id: it is `lookup(Customer, local=Order.customer, foreign=Customer.id,
+  into="customer")`, with the same checks (the target's collection in the same database, a
+  subclass's entities only) and the target's paths naming the documents it added afterwards.
+  `local=` and `foreign=` with a path are refused, as is a path that holds no references. The
+  result is a list, as every lookup's is: a dangling reference adds nothing.
 * **Pydantic models dump the id.** `Ref`'s pydantic schema validates a reference, an instance or an
   id (in JSON, the id's JSON form), dumps the id (`model_dump()`), in JSON as the target's id has it
   (an ObjectId's hex digits), and its JSON schema is the id's. Models with references stay exact.
@@ -89,6 +96,9 @@ target, conditions take a customer or an id, and the customers of many orders co
   and cascading saves and deletes. The modeling guide shows the explicit way of each: `fetch()`,
   `fetch_refs()` or `lookup()`; saving each instance (in a transaction when they go together); and
   `delete_many(Order.customer == ada)`.
+* **Moving from an ODM that stored DBRefs**: a `Ref` field does not read `{"$ref": ..., "$id": ...}`;
+  an `@bsonic.upgrade` keeps its `$id`, and the next save stores the id alone (the guide for moving
+  from another ODM shows it).
 
 ## Alternatives considered
 
@@ -104,9 +114,10 @@ target, conditions take a customer or an id, and the customers of many orders co
 
 ## Consequences
 
-* The moved backend's reference fields become `Attr[bsonic.Ref[...]]`, its eager loads `fetch()` or
-  one `fetch_refs()` per list, and its resolvers a DataLoader over `fetch_refs()`; the `cast()`s go,
-  since `ref.value` and `fetch()` are typed by the field.
+* The moved backend's reference fields become `Attr[bsonic.Ref[...]]`, its eager loads `fetch()`,
+  one `fetch_refs()` per list or a `lookup()` by the reference's path, and its resolvers a
+  DataLoader over `fetch_refs()`; the `cast()`s go, since `ref.value` and `fetch()` are typed by
+  the field.
 * Decoding a reference costs what decoding its id costs. `fetch_refs()` of the customers of 1,000
   orders (100 customers) is one read: 1.6 ms (1.4 ms of CPU) against 151 ms (98 ms of CPU) for a loop
   of `fetch()`, on the `--profile dist` wheel and a local MongoDB 9.0 standalone server, the median

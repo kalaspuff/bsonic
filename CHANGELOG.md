@@ -47,7 +47,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   found. Fields take `bsonic.Ref(ada)`, `bsonic.Ref(Customer, ada_id)`, and at run time the instance
   or the id; lists and optional references work too. `await bsonic.fetch_refs(orders, Order.customer)`
   fetches the references of many instances with one read per model and fills their values.
-  Conditions take an instance, a reference or an id (`Order.customer == ada`). Pydantic models dump
+  Conditions take an instance, a reference or an id (`Order.customer == ada`), and an aggregation's
+  `lookup(Order.customer, into="customer")` joins the documents references point to. Pydantic models dump
   the id, and their JSON schemas describe it. Decoding a reference costs what decoding its id costs.
   Nothing is loaded, saved or deleted implicitly (`bsonic.RefNotFetchedError` for a value nothing
   fetched).

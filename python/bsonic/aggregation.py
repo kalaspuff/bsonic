@@ -69,12 +69,26 @@ if TYPE_CHECKING:
     from decimal import Decimal
     from types import TracebackType
 
-    from bsonic._core import RawBatch
+    from bsonic._core import RawBatch, Ref
     from bsonic._schema import FieldSpec, Schema, TypeSpec
     from bsonic.concerns import ReadConcern, ReadPreference, ReadPreferenceMode
     from bsonic.cursor import RawBatchCursor
     from bsonic.models import _Persistence
     from bsonic.repository import Repository
+
+    #: A path of references, which :meth:`Aggregation.lookup` joins to the documents they refer to.
+    type _RefPath = (
+        Path[Ref[Any]]
+        | Path[Ref[Any] | None]
+        | Path[list[Ref[Any]]]
+        | Path[list[Ref[Any]] | None]
+        | Path[tuple[Ref[Any], ...]]
+        | Path[tuple[Ref[Any], ...] | None]
+        | Path[set[Ref[Any]]]
+        | Path[set[Ref[Any]] | None]
+        | Path[frozenset[Ref[Any]]]
+        | Path[frozenset[Ref[Any]] | None]
+    )
 
 __all__ = [
     "Accumulator",
@@ -971,8 +985,20 @@ class Aggregation[R]:
             _preserved=frozenset(preserved & unwound),
         )
 
+    @overload
     def lookup(
         self, model: type[_Persistence], /, *, local: Path[Any], foreign: Path[Any], into: LiteralString
+    ) -> Aggregation[dict[str, Any]]: ...
+    @overload
+    def lookup(self, reference: _RefPath, /, *, into: LiteralString) -> Aggregation[dict[str, Any]]: ...
+    def lookup(
+        self,
+        model: type[_Persistence] | _RefPath,
+        /,
+        *,
+        local: Path[Any] | None = None,
+        foreign: Path[Any] | None = None,
+        into: LiteralString,
     ) -> Aggregation[dict[str, Any]]:
         """Adds the documents of another model whose ``foreign`` path equals the ``local`` one (``$lookup``).
 
@@ -980,16 +1006,40 @@ class Aggregation[R]:
         matches. The other model's collection must be in the same database; a subclass of a
         polymorphic model finds its own documents only.
 
+        Given a path of references (``Attr[bsonic.Ref[Customer]]``, optional, or a list of them)
+        instead of a model, it adds the documents they refer to: the model is the references'
+        target, ``local`` the path and ``foreign`` the target's id. A reference to no document adds
+        nothing, so the list is empty, or shorter than a list of references.
+
         Example::
 
             users.aggregate().lookup(Order, local=User.id, foreign=Order.customer_id, into="orders")
+            orders.aggregate().lookup(Order.customer, into="customer")  # the same as below
+            orders.aggregate().lookup(Customer, local=Order.customer, foreign=Customer.id, into="customer")
 
         Raises:
-            TypeError: ``model`` is not a model, its collection is in another database, or a path
-                does not name a field of its documents.
+            TypeError: ``model`` is not a model or a path of references, ``local=`` and
+                ``foreign=`` are missing with a model or given with a path, the model's collection
+                is in another database, or a path does not name a field of its documents.
             ValueError: ``into`` is a name MongoDB would read as an operator or a path.
         """
         repository = self._repository
+        if isinstance(model, Path):
+            if local is not None or foreign is not None:
+                raise TypeError(
+                    f"lookup({model!r}, ...) joins the documents its references point to: leave out local= and "
+                    "foreign=, or pass the model instead of the path"
+                )
+            from bsonic.refs import _target
+
+            local = model
+            model = _target(model, "lookup()")
+            foreign = repository.client.model(model)._id_path
+        elif local is None or foreign is None:
+            raise TypeError(
+                "lookup() takes the model and the paths to compare (lookup(Order, local=User.id, "
+                "foreign=Order.customer_id, into=...)), or a path of references (lookup(Order.customer, into=...))"
+            )
         other = repository.client.model(model)
         if other.collection.database.name != repository.collection.database.name:
             raise TypeError(

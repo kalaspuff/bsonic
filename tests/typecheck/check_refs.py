@@ -86,5 +86,15 @@ async def many(orders: list[Order], loans: list[Loan], refs: list[bsonic.Ref[Cus
     await bsonic.fetch_refs(orders, Customer.name)  # type: ignore[arg-type]
 
 
+def lookups(client: bsonic.Client, loans: bsonic.Aggregation[dict[str, Any]]) -> None:
+    orders = client.model(Order).aggregate()
+    assert_type(orders.lookup(Order.customer, into="customer"), bsonic.Aggregation[dict[str, Any]])
+    assert_type(orders.lookup(Order.product, into="product"), bsonic.Aggregation[dict[str, Any]])
+    assert_type(orders.lookup(Order.tags, into="tags"), bsonic.Aggregation[dict[str, Any]])
+    assert_type(loans.lookup(bsonic.attr(Loan.person), into="person"), bsonic.Aggregation[dict[str, Any]])
+    orders.lookup(Customer.name, into="name")  # type: ignore[arg-type]
+    orders.lookup(Customer, into="customer")  # type: ignore[call-overload]
+
+
 def not_fetched(error: bsonic.RefNotFetchedError) -> tuple[LookupError, bsonic.BsonicError]:
     return error, error
