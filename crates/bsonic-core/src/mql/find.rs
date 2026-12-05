@@ -66,6 +66,15 @@ enum Order {
 impl Find {
     /// Parses a find, with the server's errors in the server's order.
     pub fn parse(spec: FindSpec<'_>, options: &Options) -> Result<Find> {
+        // One time for the filter and the projection, which their optimizer folds as `$$NOW`.
+        let timed;
+        let options = match options.constants.now {
+            Some(_) => options,
+            None => {
+                timed = options.at(bson::DateTime::now());
+                &timed
+            }
+        };
         // What nests too deep is refused before anything is read.
         for (field, document) in [("filter", spec.filter), ("sort", spec.sort), ("projection", spec.projection)] {
             if let Some(document) = document {

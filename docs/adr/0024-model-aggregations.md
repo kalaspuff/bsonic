@@ -1,6 +1,6 @@
 # 0024: Model aggregations are immutable builders whose paths follow the documents of each stage, with results decoded by result models' plans
 
-Status: Accepted
+Status: Accepted, amended by [0025](0025-in-memory-collations.md)
 
 ## Context
 
@@ -61,7 +61,9 @@ repository.
   of accumulators, lookups and unwind indexes are checked as keys. Raw stages are sent as given.
 * **The in-memory MongoDB runs what the builder emits**, and refuses by name the two options it
   lacks: `let` variables and collations other than the simple one. Tests that need them run on
-  a server (`@pytest.mark.server`).
+  a server (`@pytest.mark.server`). (`let` variables run there since [issue
+  #44](https://github.com/kalaspuff/bsonic/issues/44); collations stay refused, [ADR
+  0025](0025-in-memory-collations.md).)
 * **One span per read.** `all()` runs in a `User.aggregate` model span, the parent of its
   `aggregate` and `getMore` commands ([ADR 0016](0016-observability.md)).
 
@@ -75,4 +77,5 @@ repository.
 * `group()`, `unwind()`, `lookup()` and `stage()` return `Aggregation[dict[str, Any]]`: type
   checkers know the result model from `into()` and `project()` only.
 * The in-memory MongoDB learns `let` variables and collations in a later change; until then a
-  test of an aggregation that uses them needs a server.
+  test of an aggregation that uses them needs a server. (It learned `let` variables; collations
+  stay refused, [ADR 0025](0025-in-memory-collations.md).)
