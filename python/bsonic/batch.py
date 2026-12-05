@@ -151,8 +151,9 @@ class Settled:
     found: dict[str, int] = field(default_factory=dict)
     #: The places of those writes in the batch: they are done, and never queued again.
     done: set[int] = field(default_factory=set)
-    #: The place of the write whose settling raised, and what it raised: nothing is sent.
-    raised: tuple[int, Exception] | None = None
+    #: The place of the write whose settling raised, and what it raised (a cancellation too, in an
+    #: ``after_*`` hook): nothing is sent.
+    raised: tuple[int, BaseException] | None = None
 
     def result(self) -> BatchWriteResult:
         """What the writes found applied count as."""
@@ -176,9 +177,10 @@ async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled | None:
     sent again. A write that a read cannot settle (an update of a model without a version, say) keeps
     the batch's write from being sent: it fails with ``WriteOutcomeUnknownError``, whose ``.document``
     is the document read, and an ordered batch sends nothing after it. What settling a write raised
-    (an ``after_*`` hook, or a ``ValueError``: an update that was applied changed fields that the
-    instance has unsaved changes of) is in ``.raised``, noted with its place in the batch, and stops
-    the settling there.
+    (an ``after_*`` hook, a cancellation while one runs, or a ``ValueError``: an update that was
+    applied changed fields that the instance has unsaved changes of) is in ``.raised``, noted with
+    its place in the batch, and stops the settling there: its write is not sent, and the writes found
+    done before it stay done.
 
     Raises:
         Exception: A read failed: nothing is sent.
@@ -220,7 +222,7 @@ async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled | None:
         except WriteOutcomeUnknownError as error:
             unknown[position] = error
             continue
-        except Exception as error:  # noqa: BLE001 - the caller raises it
+        except BaseException as error:  # noqa: BLE001 - the caller raises it, once it kept what was found
             note(error, position, entry)
             settled.raised = (position, error)
             return settled

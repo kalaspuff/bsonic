@@ -78,6 +78,26 @@ class Ticket(bsonic.Model, collection="tickets"):
             raise ValueError("a refused title")
 
 
+class Gated(bsonic.Model, collection="gated"):
+    """A model whose async ``after_save`` hook waits, once a test gives it a gate, until it is cancelled."""
+
+    title: Attr[str]
+
+    __slots__ = ("entered",)
+
+    def gate(self) -> asyncio.Event:
+        """Makes its ``after_save`` wait: the event is set as it starts to."""
+        self.entered = asyncio.Event()
+        return self.entered
+
+    @bsonic.after_save
+    async def saved(self) -> None:
+        entered = getattr(self, "entered", None)
+        if entered is not None:
+            entered.set()
+            await asyncio.Event().wait()
+
+
 class Cart(bsonic.Model, collection="carts"):
     items: Attr[list[str]] = field(default_factory=list)
 
@@ -828,6 +848,45 @@ async def test_a_batch_that_raises_before_it_sends_names_the_writes_it_found_don
         "as settling found: done, and not to be sent again)",
     ]
     assert await tickets.find().count() == 2
+
+
+async def test_a_batch_cancelled_while_it_settles_keeps_the_writes_it_found_done(models: bsonic.Client) -> None:
+    gated = models.model(Gated)
+    done, waiting, other = Gated(title="done"), Gated(title="waiting"), Gated(title="other")
+    await cancel_once_answered(gated.create(done))  # applied
+    await cancel_once_answered(gated.create(waiting))
+    entered = waiting.gate()  # its after_save, as settling finds the create applied, waits
+
+    async def cancelled_in_the_hook(call: Awaitable[Any], entered: asyncio.Event) -> asyncio.CancelledError:
+        task = asyncio.ensure_future(call)
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        return caught.value
+
+    batch = models.batch_writer()
+    for instance in (done, waiting, other):
+        batch.create(instance)
+    await cancelled_in_the_hook(batch.flush(), entered)
+    # The write found done is counted and not queued again; the one whose hook was cancelled (its
+    # earlier create applied) is not sent; the others stay queued.
+    assert batch.result == bsonic.BatchWriteResult(created=1, found_applied=1)
+    assert len(batch) == 1
+    assert await batch.flush() == bsonic.BatchWriteResult(created=1)
+    assert await gated.find().count() == 3
+
+    # batch_create() names the writes it found done on the cancellation.
+    first, second = Gated(title="first"), Gated(title="second")
+    await cancel_once_answered(gated.create(first))
+    await cancel_once_answered(gated.create(second))
+    cancelled = await cancelled_in_the_hook(gated.batch_create([first, second]), second.gate())
+    assert cancelled.__notes__ == [
+        "(write 1 of the batch: create() of a Gated)",
+        "(an earlier attempt had applied write 0 (create() of a Gated) of the batch, as settling found: done, "
+        "and not to be sent again)",
+    ]
+    assert await gated.find().count() == 5
 
 
 # ---- middleware and usage records ------------------------------------------------------------------
