@@ -95,6 +95,8 @@ from bsonic._schema import (
     resolve_id,
     resolve_type,
     schema_of,
+    stored_hint,
+    stored_values,
 )
 from bsonic.attributes import (
     MISSING,
@@ -104,6 +106,7 @@ from bsonic.attributes import (
     Id,
     Indexed,
     Role,
+    Stored,
     StoredName,
     Unique,
     UpdatedAt,
@@ -450,6 +453,10 @@ def _install(cls: type[PydanticModel]) -> None:
         path = _FieldPath(cls, field_name, declared.info.stored_name or field_name)
         paths[field_name] = path
         type.__setattr__(cls, field_name, path)
+    for field_name, declared in _stored_properties(cls).items():
+        # The property stays the class attribute: it answers class access with this path.
+        infos[field_name] = declared
+        paths[field_name] = Attr(cls, field_name, declared.info.stored_name or field_name)
     if "id" not in infos and infos and hides_id(cls):
         type.__setattr__(cls, "id", _NoField(next(iter(infos))))  # its id has another name
     type.__setattr__(cls, "__bsonic_infos__", infos)
@@ -474,6 +481,36 @@ def _install(cls: type[PydanticModel]) -> None:
             schema_of(cls)
             if not options.abstract:
                 model_indexes(cls)  # refuses indexes that MongoDB would, now rather than at ensure_indexes()
+
+
+def _stored_properties(cls: type) -> dict[str, Declared]:
+    """The stored properties (``bsonic.stored``) of a pydantic model, its bases' too, by name.
+
+    Under ``@computed_field`` or not, the class keeps the property itself.
+    """
+    found: dict[str, Declared] = {}
+    for attr, pydantic_field in cls.__pydantic_fields__.items():  # pyrefly: ignore[missing-attribute]
+        if isinstance(pydantic_field.default, Stored):  # a method named as a field, which pydantic took as its default
+            raise TypeError(f"{cls.__name__}.{attr}: {attr} is both a field and a stored property")
+    for klass in cls.__mro__:
+        if klass is PydanticModel or not issubclass(klass, BaseModel):
+            continue
+        for attr, value in type.__getattribute__(klass, "__dict__").items():
+            if attr in found or not isinstance(value, Stored):
+                continue
+            where = f"{cls.__name__}.{attr}"
+            if attr in cls.__pydantic_fields__:  # pyrefly: ignore[missing-attribute]
+                raise TypeError(f"{where}: {attr} is both a field and a stored property")
+            if attr.startswith("_"):
+                raise TypeError(f"{where}: field names cannot start with '_'; use stored_name={attr!r}")
+            if attr in _MODEL_API:
+                raise TypeError(
+                    f"{where}: {attr} is a name of the model API; name the method differently and keep the stored "
+                    f"name with bsonic.stored(stored_name={attr!r})"
+                )
+            value.name = attr
+            found[attr] = Declared(value.info, klass)
+    return found
 
 
 def prepare(cls: type) -> DocumentPlan:
@@ -1031,6 +1068,7 @@ def build_schema(cls: type) -> Schema:
     name = cls.__name__
     fields: dict[str, PydanticFieldInfo] = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
     infos = _infos(cls, is_model=is_model)
+    stored_properties = _stored_properties(cls) if is_model else {}
     if is_model:
         key = shard_key_of(cls)
         for top in {field.split(".", 1)[0] for field, _ in key.keys} if key is not None else ():
@@ -1045,7 +1083,7 @@ def build_schema(cls: type) -> Schema:
             stored = declared.info.stored_name or attr
             if path is not None and path._stored != (stored,):
                 path._stored = (stored,)
-    type.__setattr__(cls, "__bsonic_infos__", infos)
+    type.__setattr__(cls, "__bsonic_infos__", {**infos, **stored_properties})
     reasons = _inexact(cls, options)  # pyrefly: ignore[bad-argument-type]
     exact = not reasons
     fallback = _Fallback(exact=exact, enum_values=bool(cls.model_config.get("use_enum_values")))
@@ -1083,6 +1121,21 @@ def build_schema(cls: type) -> Schema:
         nested.extend(spec.documents)
     if is_model and (not specs or specs[0].role != "id"):
         raise TypeError(f"{name}: a model's first field is its id")
+    computed: list[FieldSpec] = []
+    for attr, declared in stored_properties.items():
+        info = declared.info
+        where = f"{name}.{attr}"
+        assert declared.owner is not None
+        spec = resolve_type(stored_hint(declared.owner, attr, where), where, info, fallback=fallback)
+        stored = info.stored_name or attr
+        problem = check_key(stored)
+        if problem is not None:
+            raise TypeError(f"{where}: the stored name {stored!r} is refused: {problem}")
+        if stored in stored_names:
+            raise TypeError(f"{where}: {stored!r} is also the stored name of {stored_names[stored]}")
+        stored_names[stored] = attr
+        computed.append(FieldSpec(attr, stored, spec, spec.check, info, "computed", ("computed",)))
+        nested.extend(spec.documents)
     entity_key = options.type_attribute or "_type"
     if is_model and entity_key in stored_names:
         raise TypeError(
@@ -1096,7 +1149,10 @@ def build_schema(cls: type) -> Schema:
     plan: DocumentPlan = type.__getattribute__(cls, "__dict__")["__bsonic_plan__"]
     if not plan.defined:
         plan.define(
-            [(spec.name, spec.stored, spec.type.kind, spec.missing, spec.info.read_names) for spec in specs],
+            [
+                (spec.name, spec.stored, spec.type.kind, spec.missing, spec.info.read_names)
+                for spec in (*specs, *computed)
+            ],
             undeclared=options.undeclared,
             extra_slot="_bsonic_extra",
             raw_slot="_bsonic_raw" if is_model else None,
@@ -1105,7 +1161,7 @@ def build_schema(cls: type) -> Schema:
             pydantic=(
                 exact,
                 cls.__pydantic_validator__.validate_python,  # pyrefly: ignore[missing-attribute]
-                [inputs[spec.name] for spec in specs],
+                [*(inputs[spec.name] for spec in specs), *(spec.name for spec in computed)],  # never read
                 extra_allow,
                 PydanticValidationError,
                 functools.partial(_problems_of, names=names),
@@ -1115,7 +1171,7 @@ def build_schema(cls: type) -> Schema:
     validators, upgrades, hooks = collect_methods(cls)
     if revalidates:
         validators.insert(0, _Revalidate(inputs))
-    schema = Schema(cls, specs, plan, validators, upgrades, hooks)
+    schema = Schema(cls, specs, plan, validators, upgrades, hooks, computed)
     extra = PydanticSchema(exact=exact, reasons=reasons, inputs=inputs, times=())
     schema.pydantic = extra
     type.__setattr__(cls, "__bsonic_schema__", schema)
@@ -1288,7 +1344,8 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         Raises:
             InvalidDocumentError: A value is not of its field's type.
         """
-        return _core.encode_model(schema_of(type(self)).plan, self).decode()
+        schema = schema_of(type(self))
+        return _core.encode_model(schema.plan, self, stored_values(schema, self)).decode()
 
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> Self:

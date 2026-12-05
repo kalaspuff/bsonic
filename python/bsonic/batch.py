@@ -429,7 +429,7 @@ async def write_batch(
     for write in done:  # every instance is final before the first hook runs
         if write.instance is not None and _AFTER[write.kind] in write.info.schema.hooks:
             try:
-                await _run_hooks(write.instance, write.info.schema, _AFTER[write.kind])
+                await _run_hooks(write.instance, write.info.schema, _AFTER[write.kind], write)
             except Exception as problem:  # noqa: BLE001 - raised once every hook ran
                 hook_errors.append(problem)
     found_applied = sum(found.found.values()) if found is not None else 0

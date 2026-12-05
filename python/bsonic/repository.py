@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import copy as _copy
 import dataclasses
 import difflib
@@ -32,7 +33,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload, override
 
 from bsonic import _core
-from bsonic._schema import mask_keys, schema_of, subclasses
+from bsonic._schema import mask_keys, schema_of, stored_values, subclasses
 from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
@@ -1105,7 +1106,7 @@ class Repository[M: _Persistence]:
             _run_validators(instance, schema)
         now = _now() if kind.timed else None
         stamps = _stamps(kind, now, created=now)
-        document = _core.encode_model(kind.schema.plan, instance, stamps or None)
+        document = _core.encode_model(kind.schema.plan, instance, stored_values(kind.schema, instance, stamps or None))
         return _Prepared(
             "create", self, cls, kind, instance, _get(instance, self._id_name), document=document, stamps=stamps
         )
@@ -1124,7 +1125,7 @@ class Repository[M: _Persistence]:
         _forget(instance)
         self._written(instance, write.document, write.stamps)
         if "after_save" in write.info.schema.hooks:
-            await _run_hooks(instance, write.info.schema, "after_save")
+            await _run_hooks(instance, write.info.schema, "after_save", write)
         return instance
 
     async def put(self, instance: M, /) -> M:
@@ -1151,7 +1152,7 @@ class Repository[M: _Persistence]:
                 raise await self._duplicate(write.cls, write.id_value, error) from error
             _forget(instance)
             self._written(instance, write.document, write.stamps)
-            await _run_hooks(instance, write.info.schema, "after_save")
+            await _run_hooks(instance, write.info.schema, "after_save", write)
             return instance
 
     async def _prepare_put(self, instance: Any, method: str) -> _Prepared:
@@ -1172,13 +1173,13 @@ class Repository[M: _Persistence]:
             )
         if kind.immutable and raw is not MISSING and raw is not None:
             _, as_read, _, _ = self._baseline(instance, kind, raw)
-            _refuse_immutable(cls, kind, *_core.diff_documents(_core.encode_model(kind.schema.plan, instance), as_read))
+            _refuse_immutable(cls, kind, *_core.diff_documents(_encode(kind.schema, instance), as_read))
         now = _now() if kind.timed else None
         created = MISSING
         if kind.created_at is not None:
             created = _get(instance, kind.created_at.name)
         stamps = _stamps(kind, now, created=now if created is MISSING or created is None else created)
-        document = _core.encode_model(kind.schema.plan, instance, stamps or None)
+        document = _core.encode_model(kind.schema.plan, instance, stored_values(kind.schema, instance, stamps or None))
         id_value = _get(instance, self._id_name)
         filter = self._id_filter(id_value)
         if self._shard:
@@ -1225,7 +1226,7 @@ class Repository[M: _Persistence]:
                 raise await write.refusal("save")
             _forget(instance)
             self._written(instance, write.document, write.stamps)
-            await _run_hooks(instance, write.info.schema, "after_save")
+            await _run_hooks(instance, write.info.schema, "after_save", write)
             return instance
 
     def _check_save(self, instance: Any, condition: Condition | bool | None, method: str) -> None:
@@ -1251,7 +1252,8 @@ class Repository[M: _Persistence]:
         if schema.validators:
             _run_validators(instance, schema)
         loaded, as_read, baseline, old_keys = self._baseline(instance, kind, raw)
-        current = _core.encode_model(schema.plan, instance)
+        computed = stored_values(schema, instance)
+        current = _core.encode_model(schema.plan, instance, computed)
         changes, removals = _core.diff_documents(current, baseline)
         if changes is None and removals is None and not old_keys:
             return None
@@ -1260,7 +1262,7 @@ class Repository[M: _Persistence]:
             _refuse_immutable(cls, kind, *_core.diff_documents(current, as_read))
         stamps = _stamps(kind, _now(), created=None)
         if stamps:
-            current = _core.encode_model(schema.plan, instance, stamps)
+            current = _core.encode_model(schema.plan, instance, {**computed, **stamps} if computed else stamps)
             changes, removals = _core.diff_documents(current, baseline)
         update: dict[str, Any] = {}
         if changes is not None:
@@ -1314,8 +1316,8 @@ class Repository[M: _Persistence]:
                 upgraded = self._upgraded(raw, error)
             except DocumentDecodeError:
                 return None, raw, raw, []
-            return upgraded, bytes(_core.encode_model(plan, upgraded)), raw, []
-        as_read = bytes(_core.encode_model(plan, loaded))
+            return upgraded, bytes(_encode(kind.schema, upgraded)), raw, []
+        as_read = bytes(_encode(kind.schema, loaded))
         if not kind.renamed:
             return loaded, as_read, as_read, []
         old_keys: list[str] = []
@@ -1332,7 +1334,7 @@ class Repository[M: _Persistence]:
                 object.__delattr__(moved, name)
         if moved is None:
             return loaded, as_read, as_read, old_keys
-        return loaded, as_read, bytes(_core.encode_model(plan, moved)), old_keys
+        return loaded, as_read, bytes(_encode(kind.schema, moved)), old_keys
 
     def _write_filter(
         self,
@@ -1483,7 +1485,7 @@ class Repository[M: _Persistence]:
         plan = info.schema.plan
         fields = info.schema.fields
         _, as_read, _, _ = self._baseline(instance, info, raw)
-        edited = [name for name in _changed_fields(_core.encode_model(plan, instance), as_read, info) if name in fields]
+        edited = [name for name in _changed_fields(_encode(info.schema, instance), as_read, info) if name in fields]
         if not edited:
             return {}
         try:
@@ -1491,7 +1493,7 @@ class Repository[M: _Persistence]:
         except DocumentDecodeError as error:
             stored = self._upgraded(data, error)
         if type(stored) is type(instance):  # otherwise filling the instance refuses the document
-            changed = _changed_fields(_core.encode_model(plan, stored), as_read, info)
+            changed = _changed_fields(_encode(info.schema, stored), as_read, info)
             both = [name for name in edited if name in changed]
             if both:
                 raise ValueError(
@@ -1674,6 +1676,8 @@ class Repository[M: _Persistence]:
         if instance is None and isinstance(target, _Persistence):
             raise TypeError(f"{method}() of {model.__name__} got a {type(target).__name__}: use client.model() of it")
         kind = self._kind(cls)
+        if instance is None:
+            _refuse_stored(kind, cls, f"{method}() by id")
         update, array_filters, guards = self._compile_update(actions, cls, kind)
         write = _Prepared(
             "update",
@@ -1706,6 +1710,8 @@ class Repository[M: _Persistence]:
             write.id_value = _get(instance, self._id_name)
             write.expected = _version_of(instance, kind) if loaded else _UNCHECKED
             write.shard = self._shard_of(instance)
+        if kind.schema.computed:
+            self._stored_update(write, "update")
         model = self.model_class
         guard_filters = [compile_filter(guard, model) for guard, _ in write.guards]
         conditions = [*write.conditions, *guard_filters]
@@ -1720,6 +1726,94 @@ class Repository[M: _Persistence]:
                 partial.update(parts)
             self._complete(write.update, write.cls, kind, instance, frozenset(given), partial)
         return write
+
+    def _stored_update(self, write: _Prepared, method: str) -> None:
+        """Adds the new values of the stored properties that an update of an instance changes, or refuses it.
+
+        bsonic computes them before MongoDB applies the update: from the instance, with the
+        values that the update's ``$set`` and ``$unset`` give the fields they read. They join the
+        update, which stays one atomic write; without a version to check, the filter requires the
+        other fields they read to hold the instance's values. Any other change of a field they
+        read (an increment, an element appended) is refused, since bsonic would not know the
+        result: set the field, or change it on the instance and ``save()`` it.
+        """
+        kind = write.info
+        schema = kind.schema
+        cls = write.cls
+        name = cls.__name__
+        instance = write.instance
+        assert instance is not None  # refused by _plan_update
+        update = write.update
+        if isinstance(update, list):
+            raise TypeError(
+                f"{method}() of {name} with a raw_pipeline(): bsonic computes its stored properties "
+                f"({_names(schema.computed)}) from the document, and cannot tell what a pipeline stores; change the "
+                "fields on the instance and save() it"
+            )
+        stamps = {spec.stored for spec in (kind.updated_at, kind.version) if spec is not None}
+        changed: dict[str, list[tuple[str, str]]] = {}
+        for operator, keys in update.items():
+            if operator == "$setOnInsert":
+                continue
+            for key in keys:
+                top = key.partition(".")[0]
+                if top in stamps:
+                    continue
+                spec = schema.by_stored.get(top)
+                if spec is not None and spec.role == "computed":
+                    raise ValueError(
+                        f"{method}() of {name}: {name}.{spec.name} is a stored property, which computes its value; "
+                        "change the fields it reads"
+                    )
+                changed.setdefault(spec.name if spec is not None else top, []).append((operator, key))
+        reads = _reads(instance, schema) if changed else set()
+        affected = [field for field in changed if reads is None or field in reads]
+        if affected:
+            others = [key for field in affected for operator, key in changed[field] if operator not in _SIMULATED]
+            if others:
+                raise ValueError(
+                    f"{method}() of {name}: it changes {', '.join(others)} in a way bsonic cannot compute, and the "
+                    f"stored properties ({_names(schema.computed)}) read {', '.join(affected)}: set the whole field "
+                    f"({name}.{affected[0]}.set(...)), or change it on the instance and save() it"
+                )
+            document = _encode(schema, instance).decode()
+            for operator, keys in update.items():
+                if operator not in _SIMULATED:
+                    continue
+                for key, value in keys.items():
+                    if key.partition(".")[0] not in stamps and not _apply(document, key, value, operator):
+                        raise ValueError(
+                            f"{method}() of {name}: bsonic cannot compute what {key} stores, and the stored "
+                            f"properties ({_names(schema.computed)}) read {key.partition('.')[0]}: set the whole "
+                            "field, or change it on the instance and save() it"
+                        )
+            result = _core.decode_model(schema.plan, _core.encode(document), keep_raw=False)
+            values = stored_values(schema, result)
+            assert values is not None
+            sets = update.setdefault("$set", {})
+            for spec in schema.computed:
+                sets[spec.stored] = spec.type.encode(values[spec.name], f"{name}.{spec.name}")
+            if write.expected is _UNCHECKED or kind.version is None:
+                # What the values were computed from: the fields read that the update leaves alone.
+                paths: Mapping[str, Path[Any]] = type.__getattribute__(cls, "__bsonic_paths__")
+                held = [
+                    compile_filter(paths[field] == value, cls)
+                    for field in (schema.fields if reads is None else sorted(reads))
+                    if field in schema.fields
+                    and field not in changed
+                    and schema.fields[field].role != "id"
+                    and (value := _get(instance, field)) is not MISSING
+                ]
+                write.conditions = [*write.conditions, *held]
+        if write.upsert:
+            # An insert stores the instance's values (and those the update sets).
+            inserts = update.setdefault("$setOnInsert", {})
+            sets = update.get("$set", {})
+            values = stored_values(schema, instance)
+            assert values is not None
+            for spec in schema.computed:
+                if spec.stored not in sets:
+                    inserts.setdefault(spec.stored, spec.type.encode(values[spec.name], f"{name}.{spec.name}"))
 
     def _compile_update(
         self, actions: Sequence[UpdateAction | RawPipeline], cls: type, kind: _Kind
@@ -1871,6 +1965,7 @@ class Repository[M: _Persistence]:
             model = self.model_class
             name = model.__name__
             kind = self._kind(model)
+            _refuse_stored(kind, model, "get_or_create()")
             document = compile_filter(_condition(filter), model)
             equal = _equal_values(document)
             index = self._unique_index(frozenset(equal)) if equal else None
@@ -2137,6 +2232,7 @@ class Repository[M: _Persistence]:
                 raise ValueError(f'return_document is "before" or "after", got {return_document!r}')
             model = self.model_class
             kind = self._kind(model)
+            _refuse_stored(kind, model, "find_one_and_update()")
             update, array_filters, guards = self._compile_update(actions, model, kind)
             document = compile_filter(_condition(filter), model)
             guard_filters = [compile_filter(guard, model) for guard, _ in guards]
@@ -2190,6 +2286,7 @@ class Repository[M: _Persistence]:
         """
         model = self.model_class
         kind = self._kind(model)
+        _refuse_stored(kind, model, "update_many()")
         update, array_filters, guards = self._compile_update(actions, model, kind)
         document = compile_filter(_condition(filter), model)
         guard_filters = [compile_filter(guard, model) for guard, _ in guards]
@@ -2484,11 +2581,109 @@ def _after_load(instance: Any) -> None:
             )
 
 
-async def _run_hooks(instance: Any, schema: Schema, kind: str) -> None:
-    for hook in schema.hooks.get(kind, ()):
-        result = hook(instance)
-        if inspect.isawaitable(result):
-            await result
+async def _run_hooks(instance: Any, schema: Schema, kind: str, write: _Prepared | None = None) -> None:
+    hooks = schema.hooks.get(kind, ())
+    if not hooks:
+        return
+    # In after_save hooks, changed() answers what the write sent (the instance matches it now).
+    token = _JUST_SAVED.set((instance, write)) if write is not None and kind == "after_save" else None
+    try:
+        for hook in hooks:
+            result = hook(instance)
+            if inspect.isawaitable(result):
+                await result
+    finally:
+        if token is not None:
+            _JUST_SAVED.reset(token)
+
+
+#: The instance whose after_save hooks run, and its write (:func:`changed`).
+_JUST_SAVED: Final[contextvars.ContextVar[tuple[Any, _Prepared] | None]] = contextvars.ContextVar(
+    "bsonic_just_saved", default=None
+)
+
+#: The roles of the fields that bsonic sets on writes, which :func:`changed` leaves out.
+_STAMPED: Final = frozenset({"created_at", "updated_at", "version"})
+
+
+def changed(instance: object, /) -> frozenset[str]:
+    """The fields (by attribute name) that ``save()`` of the instance would write now.
+
+    For an instance read from MongoDB, the top-level fields whose values differ from what it
+    read: those whose changes ``save()`` sends, stored properties included when their computed
+    value changed. For a new instance, which ``save()`` creates, every field it holds. The fields
+    that bsonic sets on every write (``created_at``, ``updated_at``, ``version``) are left out:
+    an empty set means that ``save()`` sends nothing.
+
+    In ``before_save`` hooks it answers what the save will write, with what earlier hooks
+    changed; in ``after_save`` hooks, what the write sent (the instance matches its document
+    then, so outside them the answer is empty); in ``before_update``, ``after_update`` and
+    ``after_load`` hooks it is empty, since ``update()`` refuses an instance with unsaved changes
+    and fills it with the stored document.
+
+    Example::
+
+        @bsonic.before_save
+        def audit(self) -> None:
+            if "email" in bsonic.changed(self):
+                self.email_verified = False
+
+    Raises:
+        TypeError: ``instance`` is not an instance of a model.
+        ValueError: The instance was read with ``read_only()``, which keeps no copy of the document
+            to compare with.
+    """
+    if not isinstance(instance, _Persistence):
+        raise TypeError(f"changed() takes an instance of a model, got {type(instance).__name__}")
+    just = _JUST_SAVED.get()
+    if just is not None and just[0] is instance:
+        return _sent_fields(just[1])
+    cls = type(instance)
+    schema = schema_of(cls)
+    raw = _get(instance, "_bsonic_raw")
+    if raw is MISSING or raw is None:
+        _refuse_read_only(instance, "changed")
+        return _fields_of(schema, _encode(schema, instance).decode())
+    repository: Repository[Any] | Any = _get(instance, "_bsonic_repo")
+    if repository is MISSING or repository is None:
+        raise ValueError(f"changed(): this {cls.__name__} holds a document but no repository; refresh() it")
+    kind = repository._kind(cls)
+    _, _, baseline, old_keys = repository._baseline(instance, kind, raw)
+    names = set(_changed_fields(_encode(schema, instance), baseline, kind))
+    for key in old_keys:  # read under an old name: written under its stored name
+        spec = kind.schema.by_stored.get(key) or next(
+            (spec for spec in kind.schema.fields.values() if key in spec.info.read_names), None
+        )
+        if spec is not None:
+            names.add(spec.name)
+    return frozenset(name for name in names if (spec := schema.declared.get(name)) is None or spec.role not in _STAMPED)
+
+
+def _fields_of(schema: Schema, document: Mapping[str, Any]) -> frozenset[str]:
+    """The fields (by attribute name) whose stored keys ``document`` holds, but those bsonic sets on writes."""
+    by_stored = schema.by_stored
+    return frozenset(
+        spec.name for key in document if (spec := by_stored.get(key)) is not None and spec.role not in _STAMPED
+    )
+
+
+def _sent_fields(write: _Prepared) -> frozenset[str]:
+    """The fields that a write of one document sent (for :func:`changed` in ``after_save`` hooks)."""
+    schema = write.info.schema
+    if write.kind != "save":  # create and put write the document whole
+        return _fields_of(schema, write.document.decode() if write.document is not None else {})
+    tops: dict[str, None] = {}
+    for operator in ("$set", "$unset"):
+        keys = write.update.get(operator) if isinstance(write.update, dict) else None
+        for key in keys.decode() if isinstance(keys, _core.RawDocument) else keys or ():
+            tops[key.partition(".")[0]] = None
+    by_stored = schema.by_stored
+    named = {key: spec for spec in schema.fields.values() for key in spec.info.read_names}
+    return frozenset(
+        spec.name
+        for key in tops
+        if (spec := by_stored.get(key) or named.get(key)) is not None and spec.role not in _STAMPED
+    )
 
 
 def _stamps(kind: _Kind, now: datetime | None, *, created: datetime | None) -> dict[str, Any]:
@@ -2569,6 +2764,92 @@ def _refuse_immutable(cls: type, kind: _Kind, changes: RawDocument | None, remov
                 raise ValueError(f"{cls.__name__}.{name} is immutable: it cannot change once stored")
 
 
+def _refuse_stored(kind: _Kind, cls: type, what: str) -> None:
+    """Refuses a write that cannot compute the model's stored properties: it does not hold the document."""
+    if kind.schema.computed:
+        raise ValueError(
+            f"{what} of {cls.__name__}: its stored properties ({_names(kind.schema.computed)}) are computed from the "
+            "document on every write, and this write does not hold it; update an instance (update(instance, ...)), "
+            "or change it and save() it"
+        )
+
+
+#: The update operators whose result bsonic computes for the stored properties.
+_SIMULATED: Final = frozenset({"$set", "$unset"})
+
+
+def _names(specs: Sequence[FieldSpec]) -> str:
+    return ", ".join(spec.name for spec in specs)
+
+
+def _apply(document: dict[str, Any], key: str, value: Any, operator: str) -> bool:
+    """Applies ``$set`` or ``$unset`` of ``key`` to a decoded document; ``False`` for a path it cannot follow."""
+    *parents, last = key.split(".")
+    target: Any = document
+    for segment in parents:
+        target = target.get(segment) if isinstance(target, dict) else None
+        if not isinstance(target, dict):
+            return False
+    if not isinstance(target, dict) or last.isdigit() or last.startswith("$"):
+        return False
+    if operator == "$unset":
+        target.pop(last, None)
+    else:
+        target[last] = value
+    return True
+
+
+class _Reading:
+    """A stand-in of an instance that records the fields a stored property reads (:func:`_reads`)."""
+
+    __slots__ = ("_bsonic_fields", "_bsonic_instance", "_bsonic_read_names")
+
+    def __init__(self, instance: Any, fields: Mapping[str, Any]) -> None:
+        self._bsonic_instance = instance
+        self._bsonic_fields = fields
+        self._bsonic_read_names: set[str] = set()
+
+    def __getattr__(self, name: str) -> Any:
+        instance = self._bsonic_instance
+        if name in self._bsonic_fields:
+            self._bsonic_read_names.add(name)
+            return getattr(instance, name)
+        found = inspect.getattr_static(type(instance), name, None)
+        if isinstance(found, property) and found.fget is not None:
+            return found.fget(self)  # another property, or a stored one: what it reads
+        if isinstance(found, types.FunctionType):
+            return types.MethodType(found, self)
+        return getattr(instance, name)
+
+
+def _reads(instance: Any, schema: Schema) -> set[str] | None:
+    """The fields that the stored properties read on ``instance``; ``None`` when that cannot be told.
+
+    A property is run on a stand-in that records the fields asked of it (through the model's
+    other properties and methods too): with the same values, a property that depends on its
+    fields only reads the same fields, so an update that changes none of them leaves its value
+    as it is. A property that needs the instance itself (``isinstance()``, pydantic's methods)
+    fails on the stand-in: every field counts as read then.
+    """
+    reading = _Reading(instance, schema.fields)
+    for spec in schema.computed:
+        method = getattr(inspect.getattr_static(type(instance), spec.name, None), "fget", None)
+        if method is None:
+            return None
+        try:
+            method(reading)
+        except Exception:  # noqa: BLE001 - any failure of the stand-in: every field counts
+            return None
+    return reading._bsonic_read_names
+
+
+def _encode(schema: Schema, instance: Any) -> RawDocument:
+    """The instance's document as a write would store it, with its stored properties computed (no stamps)."""
+    if schema.computed:
+        return _core.encode_model(schema.plan, instance, stored_values(schema, instance))
+    return _core.encode_model(schema.plan, instance)
+
+
 def _changed_fields(document: RawDocument, as_read: bytes, kind: _Kind) -> list[str]:
     """The top-level fields (by attribute name; a key that is no field by itself) that differ in ``document``."""
     changes, removals = _core.diff_documents(document, as_read)
@@ -2616,7 +2897,7 @@ def _refuse_partial(instance: Any, method: str) -> None:
 def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:
     """Refuses an update of an instance whose fields changed since it was read: its refresh would lose them."""
     _, as_read, _, _ = repository._baseline(instance, kind, raw)  # a key read under an old name is no change
-    names = _changed_fields(_core.encode_model(kind.schema.plan, instance), as_read, kind)
+    names = _changed_fields(_encode(kind.schema, instance), as_read, kind)
     if not names:
         return
     cls = type(instance)

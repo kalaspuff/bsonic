@@ -41,8 +41,9 @@ from bsonic._schema import (
     raise_invalid,
     resolve_id,
     schema_of,
+    stored_values,
 )
-from bsonic.attributes import MISSING, FieldInfo, created_at, field, id_field, ttl, updated_at, version
+from bsonic.attributes import MISSING, FieldInfo, Stored, created_at, field, id_field, ttl, updated_at, version
 from bsonic.client import Client
 from bsonic.client import _current as _current_client
 from bsonic.errors import DocumentDecodeError, FieldError, FieldNotLoadedError
@@ -640,8 +641,26 @@ class ModelMeta(type):
                     f"stored name with field(stored_name={attr!r})"
                 )
             value = namespace.pop(attr, MISSING)
+            if isinstance(value, Stored):
+                raise TypeError(f"{where}.{attr}: {attr} is both an annotated field and a stored property")
             info = value if isinstance(value, FieldInfo) else FieldInfo(default=value)
             declared = Declared(info, None)
+            infos[attr] = declared
+            own.append(declared)
+        for attr, value in namespace.items():
+            if not isinstance(value, Stored):
+                continue
+            if attr.startswith("_"):
+                raise TypeError(f"{where}.{attr}: field names cannot start with '_'; use stored_name={attr!r}")
+            if attr in reserved:
+                raise TypeError(
+                    f"{where}.{attr}: {attr} is a name of the model API; name the method differently and keep the "
+                    f"stored name with bsonic.stored(stored_name={attr!r})"
+                )
+            if any(declared is infos.get(attr) for declared in own):
+                raise TypeError(f"{where}.{attr}: {attr} is both an annotated field and a stored property")
+            value.name = attr
+            declared = Declared(value.info, None)
             infos[attr] = declared
             own.append(declared)
         if is_model:
@@ -672,7 +691,7 @@ class ModelMeta(type):
         else:
             internal = _MODEL_SLOTS if is_model else _DOCUMENT_SLOTS
             namespace["__slots__"] = (
-                tuple(attr for attr in infos if attr not in slotted)
+                tuple(attr for attr, declared in infos.items() if attr not in slotted and not _is_computed(declared))
                 + tuple(slot for slot in internal if slot not in slotted)
                 + tuple(user_slots)
             )
@@ -715,7 +734,7 @@ class ModelMeta(type):
         if abstract:
             # No slots to shadow: the paths are class attributes.
             for attr, path in paths_of_class.items():
-                if attr not in slotted:
+                if attr not in slotted and not _is_computed(infos[attr]):  # a stored property answers itself
                     type.__setattr__(cls, attr, path)
         if is_model and "id" not in infos and infos:
             _hide_default_id(cls, next(iter(infos)))
@@ -742,6 +761,11 @@ class ModelMeta(type):
                 if is_model and not abstract:
                     model_indexes(cls)  # refuses indexes that MongoDB would, now rather than at ensure_indexes()
         return cls  # pyrefly: ignore[bad-return]
+
+
+def _is_computed(declared: Declared) -> bool:
+    """Whether a field is a stored property (``bsonic.stored``), which keeps no value of its own."""
+    return declared.info.role == "computed"
 
 
 #: The field ``id`` that ``bsonic.Model`` declares (an ``ObjectId``), set once it exists: a model
@@ -887,6 +911,10 @@ def _read_problems(instance: Any, prefix: tuple[str | int, ...], problems: list[
 def _unexpected(cls: type, schema: Schema, values: Mapping[str, Any]) -> typing.NoReturn:
     """Raises the ``TypeError`` of the keyword arguments of a constructor that take no field."""
     unknown = next(iter(values))
+    if unknown in schema.declared and unknown not in schema.fields:
+        raise TypeError(
+            f"{cls.__name__}.{unknown} is a stored property: it computes its value from the fields; do not pass it"
+        )
     if unknown in schema.fields:
         raise TypeError(f"{cls.__name__}.{unknown} is set when the document is written; do not pass it")
     raise TypeError(f"{cls.__name__}() got an unexpected keyword argument {unknown!r}")
@@ -1141,6 +1169,10 @@ class Document(metaclass=ModelMeta, abstract=True):
             schema = type.__getattribute__(cls, "__dict__").get("__bsonic_schema__")
             spec = schema.fields.get(name) if schema is not None else None
             if spec is None:
+                if schema is not None and name in schema.declared:
+                    # A stored property raised AttributeError (a field it reads was not read), which
+                    # Python answers by calling this: run it again, to raise its own error.
+                    return _vars_lookup(cls, name).fget(self)
                 if name == "id" and schema is not None and schema.id is not None:  # its id has another name
                     _NoField(schema.id.name).__get__(self, cls)
                 raise AttributeError(f"{cls.__name__!r} object has no attribute {name!r}")
@@ -1178,10 +1210,14 @@ class Document(metaclass=ModelMeta, abstract=True):
         Fields that a partial read left out, and automatic fields not written yet, are left out.
         """
         result: dict[str, Any] = {}
-        for name in _schema(self).fields:
+        schema = _schema(self)
+        for name in schema.fields:
             value = _get(self, name)
             if value is not MISSING:
                 result[name] = _plain(value)
+        for spec in schema.computed:  # as pydantic's model_dump() has computed fields
+            with contextlib.suppress(FieldNotLoadedError):  # a partial instance lacks a field it reads
+                result[spec.name] = _plain(getattr(self, spec.name))
         return result
 
     def to_document(self) -> dict[str, Any]:
@@ -1191,7 +1227,8 @@ class Document(metaclass=ModelMeta, abstract=True):
             InvalidDocumentError: A value is not of its field's type (a list appended to after
                 validation, say).
         """
-        return _core.encode_model(type(self).__bsonic_plan__, self).decode()
+        schema = _schema(self)
+        return _core.encode_model(schema.plan, self, stored_values(schema, self)).decode()
 
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> Self:
