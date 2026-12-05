@@ -12,6 +12,7 @@ import gc
 import os
 import sys
 import threading
+import time
 import weakref
 from collections.abc import Callable
 from typing import Any
@@ -189,29 +190,48 @@ def _open_descriptors() -> int:
     pytest.skip("cannot count the open file descriptors here")
 
 
+def _settled_descriptors(since: int) -> int:
+    """The open file descriptors, once those the clients' connection attempts held have closed.
+
+    A client closed on a loop may leave the driver closing a socket on the runtime for a moment:
+    it waits up to 5 s for the count to come down to ``since``.
+    """
+    for _ in range(500):
+        count = _open_descriptors()
+        if count <= since:
+            return count
+        time.sleep(0.01)
+    return _open_descriptors()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="the proactor loop is woken threadsafe, without sockets")
 def test_closed_loops_that_stay_alive_keep_no_sockets(new_loop: Callable[[], asyncio.AbstractEventLoop]) -> None:
     # A framework may keep a reference to every loop it ran (a test client may run one per
-    # test): each such loop must not keep its port's socket pair open.
+    # test): each such loop must not keep its port's socket pair open, which closes as the loop
+    # closes and lets go of its reader.
     async def call() -> None:
         core = await core_client()
         await core.wait_events(0.001)
         await core.close()
 
+    class NoReaders(asyncio.SelectorEventLoop):  # woken threadsafe: its port has no socket pair
+        def add_reader(self, *args: Any, **kwargs: Any) -> None:
+            raise NotImplementedError
+
     kept: list[asyncio.AbstractEventLoop] = []
-    loop = new_loop()  # the bridge and the loop's own descriptors warmed up
-    loop.run_until_complete(call())
-    loop.close()
-    kept.append(loop)
+    warm = NoReaders()  # the runtime's and the driver's descriptors, without a socket pair left open
+    warm.run_until_complete(call())
+    warm.close()
+    new_loop().close()  # what the loop's implementation opens once per process (libuv's signal pipe)
     before = _open_descriptors()
     for _ in range(30):
         loop = new_loop()
         loop.run_until_complete(call())
         loop.close()
         kept.append(loop)
-    assert _open_descriptors() - before <= 2, "only the last loop's pair, until another loop registers"
+    assert _settled_descriptors(before) - before <= 0, "every closed loop's pair is closed, the last one's too"
     assert asyncio.run(scenario(), loop_factory=new_loop) == EXPECTED, "a new loop still works"
-    assert _open_descriptors() - before <= 2
+    assert _settled_descriptors(before) - before <= 0
 
 
 def test_uvloop() -> None:
@@ -311,8 +331,11 @@ def test_another_threads_closed_loop_is_released_once_that_thread_exited(
     finally:
         leave.set()
         thread.join(timeout=60)
-    assert asyncio.run(scenario(), loop_factory=new_loop) == EXPECTED  # released now
-    gc.collect()
+    for _ in range(50):  # the thread's marker is dropped as it exits, a moment after join() returns
+        assert asyncio.run(scenario(), loop_factory=new_loop) == EXPECTED  # released now
+        gc.collect()
+        if closed[0]() is None:
+            break
     assert closed[0]() is None
 
 
