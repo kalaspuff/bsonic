@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import inspect
 import itertools
 import pickle
@@ -880,6 +881,15 @@ def test_stacked_decorators_mark_classmethods_and_keep_the_function_s_attributes
     assert marked.__bsonic_marks__ == ("after_save", "after_update")  # type: ignore[attr-defined]
     assert (marked.__doc__, marked.__kwdefaults__, marked.extra) == ("Evicts.", {"now": True}, 1)  # type: ignore[attr-defined]
     assert inspect.signature(marked) == inspect.signature(evict)
+    assert not hasattr(marked, "__wrapped__")
+
+    @functools.wraps(evict)
+    def logged(*args: Any, **kwargs: Any) -> None:
+        evict(*args, **kwargs)
+
+    marked = bsonic.after_save(logged)
+    assert marked.__wrapped__ is evict  # type: ignore[attr-defined]
+    assert str(inspect.signature(marked)) == "(self: 'object', *, now: 'bool' = True) -> 'None'"
 
     class Old(bsonic.Model, collection="old"):
         @bsonic.upgrade

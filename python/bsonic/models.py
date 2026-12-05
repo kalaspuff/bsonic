@@ -249,7 +249,13 @@ def _mark[F: Callable[..., Any]](function: F, mark: str) -> F:
             target.__code__, target.__globals__, target.__name__, target.__defaults__, target.__closure__
         )
         functools.update_wrapper(copied, target)
-        copied.__dict__.pop("__wrapped__", None)  # the copy is the function, not a wrapper of it
+        # The copy is the function, not a wrapper of it: it keeps the function's own __wrapped__
+        # (a method under functools.wraps), so that inspect.signature() still follows it.
+        wrapped = target.__dict__.get("__wrapped__", MISSING)
+        if wrapped is MISSING:
+            del copied.__dict__["__wrapped__"]
+        else:
+            copied.__dict__["__wrapped__"] = wrapped
         copied.__kwdefaults__ = target.__kwdefaults__
         setattr(copied, _MARK, (*marks, mark))
         return cast("F", type(function)(copied) if function is not target else copied)
