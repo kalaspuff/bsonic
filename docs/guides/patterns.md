@@ -142,7 +142,10 @@ async def work(client: bsonic.Client, worker: str) -> bool:
     except Exception:
         # back to the queue, a minute later, if it has attempts left
         retry = Job.status.set("queued" if job.attempts < 5 else "failed")
-        await job.update(retry, Job.run_at.set(datetime.now(UTC) + timedelta(minutes=1)), condition=Job.worker == worker)
+        try:
+            await job.update(retry, Job.run_at.set(datetime.now(UTC) + timedelta(minutes=1)), condition=Job.worker == worker)
+        except bsonic.ConditionalCheckFailedError:
+            pass  # the lease ran out and another worker took the job: it is theirs now
         return True
     try:
         await job.update(Job.status.set("done"), condition=Job.worker == worker)  # still mine?
@@ -259,9 +262,14 @@ class NoteRepository(bsonic.Repository[Note]):
     async def get_visible(self, note_id: bsonic.ObjectId) -> Note | None:
         return await self.mine(Note.id == note_id).first()  # another tenant's id is "not found"
 
+    def writable(self) -> bsonic.Condition:
+        """What the caller may change: the tenant's notes, and of those only their own (an admin: all)."""
+        tenant = Note.tenant_id == self.tenant_id
+        return tenant if self.admin else tenant & (Note.owner == self.user)
+
     async def write(self, note: Note, *actions: bsonic.UpdateAction) -> Note:
-        # the condition makes the write fail, changing nothing, unless the note is the caller's
-        return await self.update(note, *actions, condition=Note.tenant_id == self.tenant_id)
+        # the condition makes the write fail, changing nothing, unless the caller may change the note
+        return await self.update(note, *actions, condition=self.writable())
 
     async def add(self, text: str) -> Note:
         return await self.create(Note(tenant_id=self.tenant_id, owner=self.user, text=text))  # never from a body
@@ -284,7 +292,8 @@ assert await bo_notes.mine(Note.text.contains_text("note")).all() == []
 - **Reads by id are not filtered.** `get(id)` returns whatever has that id. For documents of a
   tenant, read with `find(Note.id == id, ...)` with the caller's filter and `.first()`, as `get_visible()` does, and an id
   of another tenant is simply not found (a 404, not a 403 that confirms it exists).
-- **Writes carry the filter as a condition**: `update(..., condition=...)` and
+- **Writes carry a rule as a condition** (what the caller may change, which can be narrower than
+  what they may see: a shared note is readable by the tenant, writable by its owner): `update(..., condition=...)` and
   `delete(..., condition=...)` raise `ConditionalCheckFailedError` and change nothing for a document
   that is not the caller's. `immutable=True` on the tenant field makes moving a document between
   tenants an error, so a bug cannot do it.
@@ -435,7 +444,7 @@ class Person(bsonic.Model, collection="people"):
 
 
 async def rewrite_people(client: bsonic.Client, batch: int = 100) -> int:
-    """Saves every person still stored in an old shape; True when none is left."""
+    """Saves every person still stored in an old shape; how many it saved; fewer than `batch` in the last round means none is left."""
     rewritten = 0
     people = client.model(Person)
     while True:

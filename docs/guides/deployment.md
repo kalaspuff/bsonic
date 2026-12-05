@@ -43,7 +43,9 @@ async with bsonic.Client(os.environ["MONGODB_URI"], app_name="shop-api") as clie
 ```
 
 Creating a client sends nothing: the first operation (or `await client.connect()`) parses the
-connection string, looks up SRV records, and waits up to `server_selection_timeout` for a server.
+connection string and looks up SRV records, and an operation (or `ping()`) waits up to
+`server_selection_timeout` for a server: `connect()` itself does not wait, since servers are
+contacted in the background.
 An error in the connection string therefore shows at first use, not when `Client(...)` is called:
 `ping()` at startup brings it forward, and fails the process before it takes traffic.
 [Web applications](web-applications.md) shows the same in a FastAPI lifespan.
@@ -77,7 +79,7 @@ server and per client**:
 
 | Option | Default | Decide |
 | --- | --- | --- |
-| `max_pool_size` | 100 | Connections per server, per process. The deployment has a limit on all of them: `processes × max_pool_size × servers` must stay under it (a small Atlas tier allows a few hundred connections in all). Operations over the limit wait for a connection (the `pool.checkout_failed` event, and `timeouts` in the metrics) |
+| `max_pool_size` | 100 | Connections per server, per process. The deployment has a limit on all of them: `processes × max_pool_size × servers` must stay under it (a small Atlas tier allows a few hundred connections in all). Operations over the limit wait for a connection: it shows as `pending` and longer latencies in the metrics' pools, not as `pool.checkout_failed` (an unreachable server or a cleared pool) |
 | `min_pool_size` | 0 | Connections kept open per server: raise it to have the first requests after a quiet period not pay for new connections (a few, not a hundred) |
 | `max_idle_time` | none | Close connections idle this long: set it below the idle timeout of a load balancer or proxy in between, which drops idle connections silently |
 | `connect_timeout` | 10 s | Establishing a connection, TLS included |
@@ -101,8 +103,8 @@ client = bsonic.Client(
 
 A rule for `max_pool_size`: the number of operations one process runs at the same time (its
 concurrent requests × the operations each runs in parallel), not its number of requests. A pool
-that is too large shows as connection limits on the server; one that is too small as `pool.*` events
-and waits.
+that is too large shows as connection limits on the server; one that is too small as a pool's `pending`
+(`client.metrics()`) and as operations that wait.
 
 **What a timeout does to a write.** `timeout` that expires after a write was sent raises
 `WriteOutcomeUnknownError`, since the write may have been applied; one that expires while waiting
@@ -131,7 +133,8 @@ a keyword given to `Client(...)` overrides what the string says.
   database user of the application with only the roles it needs. `retryWrites=true&w=majority`,
   which Atlas's strings carry, are the defaults here too.
 - **Credentials** in the string must be percent-encoded (`@` and `/` in a password break it): give
-  them as keywords instead (`Client(uri, username=..., password=...)`), which need no encoding, and
+  them as keywords instead (`Client(uri, username=..., password=...)`), which need no encoding (name the database that holds the user with `auth_source=` when it is
+  not `admin`: a user in the string's `app` database is looked up in `admin` otherwise), and
   the password stays out of `repr()`, messages and events. Read them from the environment or a
   secret store, never from the repository; connection strings with passwords go in no log line.
 - **`appName`** (or `app_name=`): at most 128 bytes; one per service.
@@ -253,8 +256,8 @@ pools = {pool.address: (pool.connections, pool.in_use, pool.pending) for pool in
   for a log line or a header of the response.
 - **Health checks**: `await client.ping()` answers whether a server is selectable. A liveness probe
   should not depend on it (a database outage then restarts every pod); a readiness probe can.
-- **What to alert on**: `server.changed` to `Unknown` (a member unreachable), rising `retries`, pool
-  `timeouts`, `operation.slow`, `ServerSelectionError` and `WriteOutcomeUnknownError` counts.
+- **What to alert on**: `server.changed` to `Unknown` (a member unreachable), rising `retries`, a pool's
+  `pending`, `operation.slow`, `ServerSelectionError` and `WriteOutcomeUnknownError` counts.
 
 ## Production checklist
 

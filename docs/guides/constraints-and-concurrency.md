@@ -85,7 +85,7 @@ except bsonic.UniqueConstraintError as error:
   gives the index a partial filter. A unique index counts every document of the collection,
   deleted-by-flag ones too: scope it with a partial filter ([soft deletes](patterns.md#soft-deletes)).
 - **A new unique index on existing data** is refused if two documents already hold a value
-  (`IndexConflictError` from `ensure_indexes()`, before anything changes): find the duplicates
+  (the index build fails with `bsonic.DuplicateKeyError`; `IndexConflictError` is for an index of the same name that differs): find the duplicates
   (an [aggregation](aggregation.md) that groups by the field and keeps the groups of two or more)
   and fix them first.
 - Unique means unique in **one collection** (and, in a sharded one, an index that contains the
@@ -253,12 +253,15 @@ assert created and not again
   field takes `field(unique=True)` and `UniqueConstraintError`. Keys scoped to a caller are a
   compound unique index (`bsonic.Index("caller", "key", unique=True)`).
 - **Unknown outcomes.** A write that raises `WriteOutcomeUnknownError` (the connection broke after
-  the request left) may have been applied. An instance remembers the write: calling the same write
-  again reads the document first and sends it again only if it was not applied, so a repeated
-  `create()` is safe, and a repeated increment is not. [Errors and
+  the request left) may have been applied. An instance remembers the write: on a versioned model, calling the
+  same `create()`, `save()` or `update()` again reads the document first and does not send what was
+  applied (a repeated increment included); `put()` and an unconditional `save()` of an unversioned
+  model are sent again (they write the same values), and an unversioned `update()` raises
+  `WriteOutcomeUnknownError` again until `refresh()`. [Errors and
   retries](errors-and-retries.md#writes-whose-outcome-is-unknown) has the rules; a write that must
   apply once needs a version or an idempotency key.
-- **Increments** are not idempotent: `increment()` twice adds twice. Make them idempotent with a
+- **Increments** of a document you did not read (`update(id, ...)`, `find_one_and_update()`) are not
+  idempotent: sent twice they add twice. Make them idempotent with a
   document that records what was applied (a unique `(event_id)` in a collection of processed events,
   created in the same [transaction](#when-a-transaction-is-needed) as the increment).
 - The driver retries a read, and a write where MongoDB makes it safe, once after a network error

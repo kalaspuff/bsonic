@@ -183,18 +183,26 @@ def article_out(article: Article) -> ArticleOut:
 ```
 
 Errors map to responses in one place: `app.exception_handler`. A `bsonic.UniqueConstraintError` is a
-409, a `bsonic.ValidationError` a 422, `bsonic.DocumentNotFoundError` a 404, and a
+409, a `bsonic.ValidationError` (a write's check) or a `pydantic.ValidationError` (constructing or
+assigning a `PydanticModel`) a 422, `bsonic.DocumentNotFoundError` a 404, and a
 `bsonic.VersionConflictError` or `ConditionalCheckFailedError` a 409 or 412 (see [Constraints and
-concurrency](constraints-and-concurrency.md)). Their messages never quote values, so they are safe
-to return.
+concurrency](constraints-and-concurrency.md)). bsonic's messages never quote values; pydantic's `str(error)` does (`input_value=`), so
+the handler builds the answer from `error.errors()` and leaves `input` out.
 
 ```python
+import pydantic
 from fastapi.responses import JSONResponse
 
 
 @app.exception_handler(bsonic.UniqueConstraintError)
 async def taken(request: Request, error: bsonic.UniqueConstraintError) -> JSONResponse:
     return JSONResponse({"detail": f"{error.field} is taken"}, status_code=409)
+
+
+@app.exception_handler(pydantic.ValidationError)  # construction and assignment of a PydanticModel
+async def invalid_model(request: Request, error: pydantic.ValidationError) -> JSONResponse:
+    problems = [{"path": ".".join(map(str, e["loc"])), "message": e["msg"]} for e in error.errors()]  # not e["input"]
+    return JSONResponse({"detail": problems}, status_code=422)
 
 
 @app.exception_handler(bsonic.ValidationError)
