@@ -273,6 +273,15 @@ class _Unresolved:
     conditional: bool
 
 
+@dataclass(slots=True)
+class _Settling:
+    """What settling an instance's unresolved write takes: the write, its model's kind, and the filter of its read."""
+
+    unresolved: _Unresolved
+    info: _Kind
+    filter: dict[str, Any]
+
+
 def _actions(write: _Prepared) -> Any:
     """An update as its caller asked for it: without the fields bsonic sets on every update or insert."""
     info = write.info
@@ -1339,27 +1348,48 @@ class Repository[M: _Persistence]:
             ValueError: An update that was applied changed fields that the instance has unsaved
                 changes of.
         """
+        settling = self._settling(instance, method)
+        if settling is None:
+            return None
+        return await self._settled(instance, method, planned, settling, await self._settling_read(settling))
+
+    def _settling(self, instance: Any, method: str) -> _Settling | None:
+        """What settling the instance's unresolved write takes: ``None`` when it has none, or needs no read.
+
+        Writes that are the same when sent again (``put()``, and ``save()`` without a condition, of a
+        model without a version) are forgotten without a read.
+        """
         unresolved = _get(instance, "_bsonic_unresolved")
         if unresolved is MISSING or unresolved is None:
             return None
         info = self._kind(self._own(instance, method))
         kind = unresolved.kind
-        unversioned = info.version is None and kind in ("put", "save", "update")
-        if unversioned and (kind == "put" or (kind == "save" and not unresolved.conditional)):
+        if info.version is None and (kind == "put" or (kind == "save" and not unresolved.conditional)):
             _forget(instance)  # sent again, it writes the same values
             return None
         filter = self._id_filter(unresolved.id_value)
         if unresolved.shard:
             filter.update(unresolved.shard)
-        data = await self.collection._find_one_raw(filter, read_preference=self._primary())
-        if unversioned:
+        return _Settling(unresolved, info, filter)
+
+    async def _settling_read(self, settling: _Settling) -> bytes | None:
+        """The read that settles an unresolved write: its document as stored, from the primary."""
+        return await self.collection._find_one_raw(settling.filter, read_preference=self._primary())
+
+    async def _settled(
+        self, instance: Any, method: str, planned: _Prepared | None, settling: _Settling, data: bytes | None
+    ) -> str | None:
+        """Settles the instance's unresolved write from ``data``, its document as stored (see :meth:`_settle`)."""
+        unresolved, info = settling.unresolved, settling.info
+        kind = unresolved.kind
+        if info.version is None and kind in ("put", "save", "update"):
             if data is None:  # gone: whatever the write did, the call goes on without it
                 _forget(instance)
                 return None
-            raise self._still_unknown(instance, unresolved, info)
+            raise self._still_unknown(instance, unresolved, info, data)
         applied = _applied(unresolved, info, data)
         if applied is None:
-            raise self._still_unknown(instance, unresolved, info)
+            raise self._still_unknown(instance, unresolved, info, data)
         if not applied:
             return None
         if kind == "update":
@@ -1419,8 +1449,13 @@ class Repository[M: _Persistence]:
                 )
         return {name: value for name in edited if (value := _get(instance, name)) is not MISSING}
 
-    def _still_unknown(self, instance: Any, unresolved: _Unresolved, info: _Kind) -> WriteOutcomeUnknownError:
-        """The error of a write of an instance whose unresolved write a read cannot settle."""
+    def _still_unknown(
+        self, instance: Any, unresolved: _Unresolved, info: _Kind, data: bytes | None
+    ) -> WriteOutcomeUnknownError:
+        """The error of a write of an instance whose unresolved write a read cannot settle.
+
+        Its ``.document`` is the document the read found (``data``), as the model decodes it.
+        """
         name = type(instance).__name__
         kind = unresolved.kind
         if kind == "create":
@@ -1437,9 +1472,12 @@ class Repository[M: _Persistence]:
             why = "the instance was not read, so the update did not check its version"
         error = WriteOutcomeUnknownError(
             f"{name}: whether its {kind}() was applied is still unknown: {why}; refresh() the instance (it reads "
-            "the document and forgets the write), see what it holds, and write again"
+            "the document and forgets the write), see what it holds, and write again (the error's .document is the "
+            "document as stored)"
         )
         error.message = str(error)
+        if data is not None:
+            error.document = _decoded(self._root_plan if self._scope is not None else self._plan, data)
         return error
 
     # ---- updates -------------------------------------------------------------------------------
@@ -2196,7 +2234,7 @@ class Repository[M: _Persistence]:
         self, kind: Literal["create", "put", "delete"], targets: Iterable[Any], ordered: bool, method: str
     ) -> BatchWriteResult:
         with self.client._model_span(self.model_class, method):
-            from bsonic.batch import Queued, prepare, requests, write_batch
+            from bsonic.batch import Queued, note_done, prepare, requests, settle, write_batch
 
             if self._in_transaction():
                 raise ValueError(
@@ -2225,12 +2263,27 @@ class Repository[M: _Persistence]:
                         "instance once (MongoDB may apply the writes of a batch in any order)"
                     )
                 seen.add(key)
-            prepared = await prepare(queued)
+            found = await settle(queued, ordered=ordered)
+            if found is None:
+                prepared = await prepare(queued)
+            elif found.raised is not None:  # nothing was sent, but the writes found done are
+                error = found.raised[1]
+                note_done(error, queued, found)
+                raise error
+            else:
+                try:
+                    prepared = await prepare(
+                        [entry for _, entry in found.sending], [place for place, _ in found.sending]
+                    )
+                except Exception as error:
+                    note_done(error, queued, found)
+                    raise
             collection = self.collection
             return await write_batch(
                 prepared,
                 lambda part, answered: collection._bulk_write(requests(part), ordered=ordered, answered=answered),
                 ordered=ordered,
+                found=found,
             )
 
     # ---- why a write was refused ------------------------------------------------------------------

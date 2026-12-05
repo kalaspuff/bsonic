@@ -34,7 +34,7 @@ raises after the answer came, the writes are settled from it, and the exception 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 from bsonic.attributes import MISSING
@@ -51,7 +51,7 @@ from bsonic.errors import (
     WriteOutcomeUnknownError,
 )
 from bsonic.models import _get, _Persistence
-from bsonic.repository import _UNCHECKED, Repository, _compiled, _forget, _remember, _run_hooks
+from bsonic.repository import _UNCHECKED, Repository, _compiled, _forget, _remember, _run_hooks, _Settling
 from bsonic.results import BatchWriteResult
 from bsonic.telemetry import _DELETED, _FAILED, _INSERTED, _NOT_SENT, _UPDATED
 
@@ -132,15 +132,127 @@ class Queued:
         return repository._prepare_delete(self.plan)
 
 
-async def prepare(queued: Sequence[Queued]) -> list[tuple[Queued, _Prepared]]:
+#: What a write that an earlier attempt had applied counts as in a ``BatchWriteResult``.
+_FOUND: dict[str, str] = {"create": "created", "update": "updated", "delete": "deleted"}
+
+
+@dataclass(slots=True)
+class Settled:
+    """What settling the earlier writes of a batch's instances found (:func:`settle`)."""
+
+    #: The writes to prepare and send, with their places in the batch.
+    sending: list[tuple[int, Queued]]
+    #: The writes whose instance's earlier write is still unknown, in order, each with the number of
+    #: writes to send before it and its error.
+    unknown: list[tuple[int, Queued, WriteOutcomeUnknownError]] = field(default_factory=list)
+    #: The writes of an ordered batch after the first of those: not sent.
+    unsent: list[Queued] = field(default_factory=list)
+    #: The writes that an earlier attempt had applied, counted as their kind counts in a result.
+    found: dict[str, int] = field(default_factory=dict)
+    #: The places of those writes in the batch: they are done, and never queued again.
+    done: set[int] = field(default_factory=set)
+    #: The place of the write whose settling raised, and what it raised: nothing is sent.
+    raised: tuple[int, Exception] | None = None
+
+    def result(self) -> BatchWriteResult:
+        """What the writes found applied count as."""
+        return BatchWriteResult(**self.found, found_applied=sum(self.found.values()))
+
+    def pending(self, queued: Sequence[Queued], *, but: int | None = None) -> list[Queued]:
+        """The writes of the batch that are not done, but the one at ``but``: to be queued again."""
+        return [entry for position, entry in enumerate(queued) if position not in self.done and position != but]
+
+
+async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled | None:
+    """Settles the earlier writes of the batch's instances whose outcome is unknown, before the batch is prepared.
+
+    ``None`` when none of them has one to settle, as is common: the batch goes as it is.
+
+    An instance's write that was sent without an answer, or cancelled, is settled as the instance's
+    next write of its own settles it (``Repository._settle``): with one read of its document, the
+    reads of the batch's instances made together, and settled in the batch's order. A write applied
+    leaves the instance as it left the document (its ``after_*`` hooks run); the batch's write of the
+    same kind (``create()``, ``delete()``, ``update()`` with the same actions) is then done, and is not
+    sent again. A write that a read cannot settle (an update of a model without a version, say) keeps
+    the batch's write from being sent: it fails with ``WriteOutcomeUnknownError``, whose ``.document``
+    is the document read, and an ordered batch sends nothing after it. What settling a write raised
+    (an ``after_*`` hook, or a ``ValueError``: an update that was applied changed fields that the
+    instance has unsaved changes of) is in ``.raised``, noted with its place in the batch, and stops
+    the settling there.
+
+    Raises:
+        Exception: A read failed: nothing is sent.
+    """
+    get = object.__getattribute__  # the check of every write of every batch: kept cheap
+    for entry in queued:
+        try:
+            if get(entry.target, "_bsonic_unresolved") is not None:
+                break
+        except AttributeError:  # an instance read from a document, or the id of a delete
+            continue
+    else:
+        return None
+    settling: list[tuple[int, Queued, _Settling]] = []
+    for position, entry in enumerate(queued):
+        instance = entry.target
+        if not isinstance(instance, _Persistence):  # a delete by id
+            continue
+        unresolved = _get(instance, "_bsonic_unresolved")
+        if unresolved is MISSING or unresolved is None:
+            continue
+        needed = entry.repository._settling(instance, entry.kind)
+        if needed is not None:
+            settling.append((position, entry, needed))
+    if not settling:
+        return None
+    reads = await asyncio.gather(
+        *(entry.repository._settling_read(needed) for _, entry, needed in settling), return_exceptions=True
+    )
+    for read in reads:
+        if isinstance(read, BaseException):
+            raise read
+    settled = Settled([])
+    unknown: dict[int, WriteOutcomeUnknownError] = {}
+    for (position, entry, needed), data in zip(settling, reads, strict=True):
+        planned = entry.plan if entry.kind == "update" else None
+        try:
+            outcome = await entry.repository._settled(entry.target, entry.kind, planned, needed, data)  # pyrefly: ignore[bad-argument-type]
+        except WriteOutcomeUnknownError as error:
+            unknown[position] = error
+            continue
+        except Exception as error:  # noqa: BLE001 - the caller raises it
+            note(error, position, entry)
+            settled.raised = (position, error)
+            return settled
+        if outcome == "done":
+            settled.done.add(position)
+            counted = _FOUND[entry.kind]
+            settled.found[counted] = settled.found.get(counted, 0) + 1
+    stopped = False  # an ordered batch stops at a write that is still unknown
+    for position, entry in enumerate(queued):
+        if position in settled.done:
+            continue
+        if position in unknown:
+            settled.unknown.append((len(settled.sending), entry, unknown[position]))
+            stopped = stopped or ordered
+        elif stopped:
+            settled.unsent.append(entry)
+        else:
+            settled.sending.append((position, entry))
+    return settled
+
+
+async def prepare(queued: Sequence[Queued], positions: Sequence[int] | None = None) -> list[tuple[Queued, _Prepared]]:
     """Prepares the writes of a batch in order: hooks before the write, validators, encodings.
+
+    ``positions`` are their places in the batch, when some of its writes are not sent (:func:`settle`).
 
     Raises:
         Exception: What the first write that cannot be prepared raised, with a note of its place
             in the batch (nothing is sent).
     """
     prepared: list[tuple[Queued, _Prepared]] = []
-    for position, entry in enumerate(queued):
+    for position, entry in zip(positions if positions is not None else range(len(queued)), queued, strict=True):
         try:
             write = await entry.prepared()
         except Exception as error:
@@ -154,6 +266,25 @@ async def prepare(queued: Sequence[Queued]) -> list[tuple[Queued, _Prepared]]:
 def note(error: BaseException, position: int, entry: Queued) -> None:
     """Notes on ``error`` which write of a batch raised it."""
     error.add_note(f"(write {position} of the batch: {entry.kind}() of a {entry.model.__name__})")
+
+
+def note_done(error: BaseException, queued: Sequence[Queued], found: Settled) -> None:
+    """Notes on ``error``, raised before the batch sent anything, the writes that settling found done.
+
+    An earlier attempt had applied them: their instances say so (bound, hooks run), and sent again
+    they would fail (a ``create()`` as a duplicate). A batch writer drops them from its queue and
+    counts them in its result instead.
+    """
+    if not found.done:
+        return
+    writes = [
+        f"{position} ({queued[position].kind}() of a {queued[position].model.__name__})"
+        for position in sorted(found.done)
+    ]
+    which = f"write {writes[0]}" if len(writes) == 1 else f"writes {', '.join(writes[:-1])} and {writes[-1]}"
+    error.add_note(
+        f"(an earlier attempt had applied {which} of the batch, as settling found: done, and not to be sent again)"
+    )
 
 
 def requests(part: Part) -> list[BulkWriteSpec]:
@@ -175,13 +306,15 @@ async def write_batch(
     *,
     ordered: bool = False,
     settled: Callable[[BatchWriteResult], object] | None = None,
+    found: Settled | None = None,
 ) -> BatchWriteResult:
     """Sends prepared writes with ``send``, settles each with its outcome, and runs ``after_*`` hooks.
 
     ``send`` sends a part of the batch, whose writes are all in one database, and applies the
     batch's order; ``ordered`` says whether it does, so that the batch stops at a write that
     matched nothing too (:func:`_send`). ``settled`` gets what was written once the writes are
-    settled, before anything is raised.
+    settled, before anything is raised. ``found`` is what settling the instances' earlier writes
+    found (:func:`settle`): writes done already, counted, and writes not sent, which fail.
 
     Middleware that raises after the server answered a part does not make its writes look unsent:
     they are settled from the answer, and the middleware's exception is raised once the batch is
@@ -194,12 +327,15 @@ async def write_batch(
         Exception: An ``after_*`` hook raised, or middleware raised after the server answered;
             the writes are settled.
     """
-    if not prepared:
+    if not prepared and (found is None or not (found.unknown or found.found)):
         return BatchWriteResult()
     late: list[Exception] = []
     begun: set[int] = set()  # the writes of the parts handed to ``send``
     try:
-        outcomes, concern, error, explained = await _send(prepared, send, ordered, late, begun)
+        if prepared:
+            outcomes, concern, error, explained = await _send(prepared, send, ordered, late, begun)
+        else:  # every write was settled
+            outcomes, concern, error, explained = [], None, None, {}
     except asyncio.CancelledError:
         # The core finishes what it sent (an ``operation.cancelled`` event says what), and never
         # sends the rest: the instances remember the writes that may have been sent, as they do
@@ -210,6 +346,9 @@ async def write_batch(
                 _remember(write)
         raise
     counts = {"created": 0, "replaced": 0, "updated": 0, "deleted": 0}
+    if found is not None:
+        for kind, count in found.found.items():
+            counts[kind] += count
     done: list[_Prepared] = []
     failed: dict[int, BsonicError] = {}
     unsent: list[BatchWrite] = []
@@ -282,19 +421,31 @@ async def write_batch(
                 await _run_hooks(write.instance, write.info.schema, _AFTER[write.kind])
             except Exception as problem:  # noqa: BLE001 - raised once every hook ran
                 hook_errors.append(problem)
-    result = BatchWriteResult(**counts)
+    found_applied = sum(found.found.values()) if found is not None else 0
+    result = BatchWriteResult(**counts, found_applied=found_applied)
     if settled is not None:
         settled(result)
     # Raised once the batch is settled: a hook's exception, or middleware's after an answer.
     surfaced = hook_errors[0] if hook_errors else late[0] if late else None
-    if failed or unsent or concern is not None:
-        failures = [
-            FailedWrite(entry.kind, entry.target, entry.model, failed[index])
-            for index, (entry, _) in enumerate(prepared)
-            if index in failed
-        ]
+    unknown = found.unknown if found is not None else []
+    if found is not None:
+        unsent.extend(entry.described() for entry in found.unsent)  # after every write sent, in order
+    if failed or unsent or unknown or concern is not None:
+        failures: list[FailedWrite] = []
+        settling = iter(unknown)  # in the batch's order: each before the writes sent after it
+        waiting = next(settling, None)
+        for index, (entry, _) in enumerate(prepared):
+            while waiting is not None and waiting[0] <= index:
+                failures.append(FailedWrite(waiting[1].kind, waiting[1].target, waiting[1].model, waiting[2]))
+                waiting = next(settling, None)
+            if index in failed:
+                failures.append(FailedWrite(entry.kind, entry.target, entry.model, failed[index]))
+        while waiting is not None:
+            failures.append(FailedWrite(waiting[1].kind, waiting[1].target, waiting[1].model, waiting[2]))
+            waiting = next(settling, None)
+        total = len(prepared) + found_applied + len(unknown) + (len(found.unsent) if found is not None else 0)
         raised = BatchWriteError(
-            _message(len(prepared), failures, unsent, concern),
+            _message(total, failures, unsent, concern),
             failed=failures,
             unsent=unsent,
             result=result,
@@ -534,25 +685,6 @@ def _message(total: int, failed: Sequence[FailedWrite], unsent: Sequence[BatchWr
     return "; ".join(parts) + " (see .failed, .unsent and .write_concern_error; .result counts what was written)"
 
 
-def _refuse_unguarded(instance: Any) -> None:
-    """Refuses a batch update of an instance whose earlier update has an unknown outcome that no version check guards.
-
-    A write of its own settles it first (``Repository._settle``, a read); a batch does not read. Without a version
-    checked (a model without one, or an instance that was not read), the update cannot be told from one not applied,
-    and sent again it could apply twice (``$inc``, ``$push``).
-    """
-    unresolved = _get(instance, "_bsonic_unresolved")
-    if unresolved is MISSING or unresolved is None or unresolved.kind != "update" or unresolved.checked:
-        return
-    error = WriteOutcomeUnknownError(
-        f"batch.update() of a {type(instance).__name__}: whether its earlier update() was applied is unknown, and no "
-        "version check guards it, so the batch's update could apply twice; refresh() the instance (it reads the "
-        "document and forgets the earlier update), see what it holds, and queue the update again"
-    )
-    error.message = str(error)
-    raise error
-
-
 class BatchWriter:
     """Collects writes of instances, of any models, and sends them together.
 
@@ -669,13 +801,8 @@ class BatchWriter:
         Raises:
             TypeError: An action or the condition is not one, or is of another model.
             ValueError: There is no action, or an action sets an automatic field.
-            WriteOutcomeUnknownError: An earlier ``update()`` of the instance has an unknown
-                outcome and no version check guards it: a batch does not read the document to
-                settle it, as a write of its own does, and sent again the update could apply
-                twice. ``refresh()`` the instance first.
         """
         repository = self._repository(instance, "update")
-        _refuse_unguarded(instance)
         plan = repository._plan_update(instance, actions, condition, upsert, {}, "update")
         self._queue(Queued("update", repository, instance, condition, plan))
 
@@ -710,17 +837,27 @@ class BatchWriter:
             return await self._flush(pending)
 
     async def _flush(self, pending: list[Queued]) -> BatchWriteResult:
+        try:
+            found = await settle(pending, ordered=self.ordered)
+        except BaseException:  # a read failed, or was cancelled: nothing was sent
+            self._requeue(pending)
+            raise
+        if found is not None and found.raised is not None:
+            # Nothing was sent: the writes stay queued, but the one that raised and those done.
+            position, error = found.raised
+            self._unsent(pending, found, but=position)
+            raise error
         prepared: list[tuple[Queued, _Prepared]] = []
-        for position, entry in enumerate(pending):
+        for position, entry in enumerate(pending) if found is None else found.sending:
             try:
                 write = await entry.prepared()
             except Exception as error:
-                # Nothing was sent: the writes stay queued, but the one that raised.
+                # Nothing was sent: the writes stay queued, but the one that raised and those done.
                 note(error, position, entry)
-                self._requeue([*pending[:position], *pending[position + 1 :]])
+                self._unsent(pending, found, but=position)
                 raise
             except BaseException:  # cancelled: nothing was sent
-                self._requeue(pending)
+                self._unsent(pending, found)
                 raise
             if write is not None:
                 prepared.append((entry, write))
@@ -738,11 +875,24 @@ class BatchWriter:
             )
 
         try:
-            return await write_batch(prepared, send, ordered=self.ordered, settled=self._count)
+            return await write_batch(prepared, send, ordered=self.ordered, settled=self._count, found=found)
+        except BatchWriteError:
+            raise  # the writes are settled, and are no longer queued
         except Exception:
-            if not answered:
-                self._requeue(pending)  # the core raises only when nothing was sent
+            if not answered:  # the core raises only when nothing was sent
+                self._unsent(pending, found)
             raise
+
+    def _unsent(self, pending: list[Queued], found: Settled | None, *, but: int | None = None) -> None:
+        """Queues the writes of a flush that sent nothing again, but the one at ``but`` and those settling found done.
+
+        The writes found done count in :attr:`result`.
+        """
+        if found is None:
+            self._requeue(pending if but is None else [*pending[:but], *pending[but + 1 :]])
+            return
+        self._requeue(found.pending(pending, but=but))
+        self._count(found.result())
 
     def _count(self, result: BatchWriteResult) -> None:
         """Adds what a flush wrote to :attr:`result`, also when it raises."""
