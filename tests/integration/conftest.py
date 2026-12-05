@@ -173,6 +173,22 @@ async def cancel_once_answered(read: Awaitable[Any]) -> None:
         await task
 
 
+async def cancel_once_handed_over(call: Awaitable[Any]) -> None:
+    """Cancels ``call`` after the event loop handed its answer over, before its task resumed.
+
+    The loop is blocked while the server answers; then, in one iteration of asyncio's loop, the
+    native call's future is resolved first and the cancellation comes next (a timer that expires
+    as the answer comes does that). uvloop runs its timers first, which cancels the call before its
+    answer is handed over, as :func:`cancel_once_answered` does.
+    """
+    task = asyncio.ensure_future(call)
+    await asyncio.sleep(0)  # the call sends its request
+    time.sleep(0.3)  # noqa: ASYNC251 - blocks the loop on purpose while the answer comes
+    asyncio.get_running_loop().call_later(0, task.cancel)
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
 class FailPoints:
     """Makes the server fail commands of one client (``failCommand``, a test command).
 

@@ -49,10 +49,6 @@ bsonic is alpha: the API may change in 0.x minor versions, and the
   cancelled `insert_many()` that the driver split into several commands, is dropped where it is
   and leaves no trace on its instances ([issue #38](https://github.com/kalaspuff/bsonic/issues/38);
   [Batches](guides/repositories.md#batches)).
-- A write whose task is cancelled just after its native call finished reports no
-  `operation.cancelled` event
-  ([issue #52](https://github.com/kalaspuff/bsonic/issues/52);
-  [Errors and retries](guides/errors-and-retries.md)).
 - Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
   Kubernetes (`ENVIRONMENT:k8s`). The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and
   Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client keys and zstd
@@ -63,10 +59,7 @@ bsonic is alpha: the API may change in 0.x minor versions, and the
 - The in-memory MongoDB refuses by name what it does not implement: change streams, collations
   other than the simple one ([ADR 0025](adr/0025-in-memory-collations.md) says why),
   pipeline-style updates, text, geospatial and wildcard indexes, and many aggregation stages and
-  expression operators ([Testing](guides/testing.md) lists them). It also accepts a few things
-  a server refuses: `system.*` collection names and names that start with `.`, the read concerns
-  `linearizable` and `snapshot` on a standalone topology, and results nested deeper than a server
-  can return ([issue #66](https://github.com/kalaspuff/bsonic/issues/66)).
+  expression operators ([Testing](guides/testing.md) lists them).
 - Free-threaded Python (3.14t, 3.15t) is beta: the test suite passes without the GIL, but it has
   seen less use, and uvloop's event loop crashed once on 3.15t as it closed
   ([issue #65](https://github.com/kalaspuff/bsonic/issues/65)).

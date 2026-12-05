@@ -28,6 +28,7 @@ accounting or tests::
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import sys
 import threading
@@ -38,6 +39,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import unquote
+
+from bsonic import _core
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
@@ -82,6 +85,23 @@ COMMANDS: Final[dict[str, str]] = {
     "watch": "aggregate",
     "watch_get_more": "getMore",
 }
+
+#: Operations of one write whose caller the core cannot tell of its outcome once the event loop
+#: handed it over (:func:`handed_over`).
+WRITES: Final = frozenset(
+    {
+        "insert_one",
+        "insert_many",
+        "update_one",
+        "update_many",
+        "replace_one",
+        "delete_one",
+        "delete_many",
+        "find_one_and_update",
+        "find_one_and_replace",
+        "find_one_and_delete",
+    }
+)
 
 #: Operations whose documents are rows returned (``db.client.response.returned_rows``).
 READS: Final = frozenset(
@@ -287,6 +307,72 @@ def error_description(operation: str, error: BaseException) -> str:
     elif isinstance(code, int):
         detail += f" (code {code})"
     return f"{operation} failed: {detail}"
+
+
+#: The names the core's events give the errors of each class (``ErrorKind::name`` in
+#: crates/bsonic-core/src/error.rs): an error is named by the first class of its MRO found here.
+_ERROR_KINDS: Final[dict[type[BaseException], str]] = {
+    _core.DuplicateKeyError: "duplicate_key",
+    _core.BulkWriteError: "bulk_write",
+    _core.WriteError: "write",
+    _core.WriteConcernError: "write_concern",
+    _core.CommandError: "command",
+    _core.ServerSelectionError: "server_selection",
+    _core.NetworkError: "network",
+    _core.OperationTimeoutError: "timeout",
+    _core.AuthenticationError: "authentication",
+    _core.ShutdownError: "shutdown",
+    _core.UnsupportedTopologyError: "unsupported_topology",
+    _core.ConfigurationError: "configuration",
+    _core.ValidationError: "invalid_argument",
+    _core.InvalidResponseError: "invalid_response",
+    _core.UnsupportedFeatureError: "unsupported",
+    _core.WriteOutcomeUnknownError: "outcome_unknown",
+}
+
+
+def _error_kind(error: BaseException) -> str:
+    return next((_ERROR_KINDS[cls] for cls in type(error).__mro__ if cls in _ERROR_KINDS), "other")
+
+
+def handed_over(
+    operation: str, database: str | None, collection: str | None, call: object
+) -> tuple[str, dict[str, str]] | None:
+    """The ``operation.cancelled`` event of a write whose answer came, but whose caller was cancelled before it took it.
+
+    ``call`` is the native call the cancelled task awaited: when the event loop resolved its future
+    and the task was cancelled before it resumed, the outcome is in the future, and the core, which
+    reports a write cancelled while it runs, or before the event loop hands its outcome over, never
+    learns of it. The event says what the core's would: the outcome (``applied``, ``refused`` or
+    ``unknown``), the error's kind and its code. Returns the event's message and fields, or ``None``
+    when ``call`` is no future that holds an outcome, or its error says that nothing was sent.
+    """
+    if not asyncio.isfuture(call) or not call.done() or call.cancelled():
+        return None
+    error = call.exception()
+    if error is None:
+        outcome, cause = "applied", None
+    elif isinstance(error, _core.WriteConcernError):
+        outcome, cause = "applied", error
+    elif isinstance(error, _core.WriteOutcomeUnknownError):
+        outcome, cause = "unknown", error.__cause__ or error
+    elif isinstance(error, _core.ServerError) or (
+        isinstance(error, _core.OperationTimeoutError) and error.code is not None  # the server's time limit
+    ):
+        outcome, cause = "refused", error
+    else:
+        return None  # refused before it was sent, or not sent: a failure after a send is an unknown outcome
+    fields = {"operation": operation, "outcome": outcome}
+    if database is not None:
+        fields["database"] = database
+    if collection is not None:
+        fields["collection"] = collection
+    if cause is not None:
+        fields["error"] = _error_kind(cause)
+        code = getattr(cause, "code", None)
+        if isinstance(code, int):
+            fields["code"] = str(code)
+    return f"{operation} was cancelled after it was sent, and finished on its own ({outcome})", fields
 
 
 class _PoolInstruments:

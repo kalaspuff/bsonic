@@ -11,7 +11,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, F, ObjectId, field
-from tests.integration.conftest import FailPoints, cancel_once_answered
+from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over
 
 
 class Address(bsonic.Document):
@@ -882,6 +882,32 @@ async def test_a_cancelled_create_that_was_applied_is_settled_by_creating_again(
     assert await users.find().count() == 1
     ada.name = "Ada Lovelace"
     await ada.save()
+
+
+@pytest.mark.parametrize("cancel", [cancel_once_answered, cancel_once_handed_over])
+async def test_a_write_cancelled_once_it_finished_is_reported_and_remembered(
+    models: bsonic.Client, cancel: Callable[[Awaitable[object]], Awaitable[None]]
+) -> None:
+    reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
+    models.on("operation.cancelled", reported.put_nowait)
+    notes = models.model(Note)
+    note = await notes.create(Note(title="draft"))
+    await cancel(notes.update(note, Note.stars.increment()))
+    event = await asyncio.wait_for(reported.get(), 10)
+    assert (event.fields["outcome"], event.fields["operation"]) == ("applied", "find_one_and_update")
+    assert note.stars == 0  # as before the call, with the update remembered
+    with pytest.raises(bsonic.WriteOutcomeUnknownError, match=r"refresh\(\) the instance"):
+        await notes.update(note, Note.stars.increment())
+    await notes.refresh(note)
+    assert note.stars == 1
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    await cancel(users.update(ada, User.visits.increment()))
+    assert (await asyncio.wait_for(reported.get(), 10)).fields["outcome"] == "applied"
+    assert await users.update(ada, User.visits.increment()) is ada  # its retry: settled, not sent again
+    assert ada.visits == 1
+    assert (await stored(models, User, ada.id))["visits"] == 1
+    assert reported.empty()
 
 
 async def test_a_create_whose_answer_was_lost_is_sent_again_by_the_next_call(

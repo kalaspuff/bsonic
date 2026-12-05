@@ -20,7 +20,7 @@ use bsonic_core::bson::{RawDocumentBuf, Timestamp};
 use bsonic_core::config::WriteConcernConfig;
 use bsonic_core::events::{EventBus, EventKind};
 use bsonic_core::metrics::{CallStats, LATENCY_BUCKETS_MS};
-use bsonic_core::{Client, ClientConfig, Concerns, Namespace, Session};
+use bsonic_core::{Client, ClientConfig, Concerns, Namespace, Session, Undelivered, delivering};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
@@ -179,6 +179,25 @@ fn finish<T: Send + 'static>(
         Ok(output) => Deferred::new(move |py| convert(py, output)),
         Err(error) => Deferred::new(move |py| Err(error_in(py, error))),
     }
+}
+
+/// The outcome of a finished write, as [`finish`] builds it, with the write's [`Undelivered`]
+/// outcome from [`delivering`]: the event loop hands the outcome over when it builds it, and drops
+/// it unbuilt when the call's future was cancelled once the write finished, which reports the
+/// write as cancelled.
+fn finish_write<T: Send + 'static>(
+    (result, undelivered): (bsonic_core::Result<T>, Option<Undelivered>),
+    convert: impl for<'py> FnOnce(Python<'py>, T) -> PyResult<Py<PyAny>> + Send + 'static,
+) -> Deferred {
+    Deferred::new(move |py| {
+        if let Some(undelivered) = undelivered {
+            undelivered.delivered();
+        }
+        match result {
+            Ok(output) => convert(py, output),
+            Err(error) => Err(error_in(py, error)),
+        }
+    })
 }
 
 /// The first page of a cursor: `(documents, cursor or None)`, the documents decoded in steps (or
@@ -730,7 +749,7 @@ impl PyCoreClient {
         let document = encode(document, "document", true)?;
         let namespace = Namespace::new(database, collection);
         self.observe(py, stats, async move {
-            finish(client.insert_one(&namespace, document, session.as_ref()).await, |py, id| {
+            finish_write(delivering(client.insert_one(&namespace, document, session.as_ref())).await, |py, id| {
                 Ok(decode_value(py, id.as_raw_bson_ref())?.unbind())
             })
         })
@@ -759,13 +778,16 @@ impl PyCoreClient {
         }
         let namespace = Namespace::new(database, collection);
         self.observe(py, stats, async move {
-            finish(client.insert_many(&namespace, encoded, ordered, session.as_ref()).await, |py, ids| {
-                let list = PyList::empty(py);
-                for id in &ids {
-                    list.append(decode_value(py, id.as_raw_bson_ref())?)?;
-                }
-                Ok(list.into_any().unbind())
-            })
+            finish_write(
+                delivering(client.insert_many(&namespace, encoded, ordered, session.as_ref())).await,
+                |py, ids| {
+                    let list = PyList::empty(py);
+                    for id in &ids {
+                        list.append(decode_value(py, id.as_raw_bson_ref())?)?;
+                    }
+                    Ok(list.into_any().unbind())
+                },
+            )
         })
     }
 
@@ -931,9 +953,10 @@ impl PyCoreClient {
         };
         let namespace = Namespace::new(database, collection);
         self.observe(py, stats, async move {
-            finish(client.find_and_modify(&namespace, request, session.as_ref()).await, move |py, document| {
-                one_document(py, document, raw)
-            })
+            finish_write(
+                delivering(client.find_and_modify(&namespace, request, session.as_ref())).await,
+                move |py, document| one_document(py, document, raw),
+            )
         })
     }
 
@@ -975,7 +998,7 @@ impl PyCoreClient {
         };
         let namespace = Namespace::new(database, collection);
         self.observe(py, stats, async move {
-            finish(client.update(&namespace, request, session.as_ref()).await, update_output)
+            finish_write(delivering(client.update(&namespace, request, session.as_ref())).await, update_output)
         })
     }
 
@@ -1005,7 +1028,7 @@ impl PyCoreClient {
         };
         let namespace = Namespace::new(database, collection);
         self.observe(py, stats, async move {
-            finish(client.replace_one(&namespace, request, session.as_ref()).await, update_output)
+            finish_write(delivering(client.replace_one(&namespace, request, session.as_ref())).await, update_output)
         })
     }
 
@@ -1033,7 +1056,9 @@ impl PyCoreClient {
         };
         let namespace = Namespace::new(database, collection);
         self.observe(py, stats, async move {
-            finish(client.delete(&namespace, request, session.as_ref()).await, |py, count| count.into_py_any(py))
+            finish_write(delivering(client.delete(&namespace, request, session.as_ref())).await, |py, count| {
+                count.into_py_any(py)
+            })
         })
     }
 

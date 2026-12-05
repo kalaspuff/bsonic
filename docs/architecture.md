@@ -448,7 +448,10 @@ These are relied upon across layers; tests cover each of them.
   2.3 times as long and decoding batches a quarter longer.
 * Cancelling an awaitable aborts its Tokio task, except a write that may have been sent: that one
   finishes on a task of its own, within the client's `timeout`, and reports its outcome as an
-  `operation.cancelled` event ([ADR 0021](adr/0021-unknown-write-outcomes.md)). A cursor read by
+  `operation.cancelled` event ([ADR 0021](adr/0021-unknown-write-outcomes.md)). A write that
+  finished before its caller took the outcome reports it too: the core keeps its report with the
+  outcome (`Undelivered`) until the event loop hands it over, and `Client._call` reports one that
+  the loop handed over to a task cancelled before it resumed. A cursor read by
   several tasks fetches one batch at a time and hands each document to one task. Cursors and
   change streams fetch each batch in a task of their own, which a read waits for with
   `asyncio.wait()`: a cancelled read leaves it to the next read (the server has moved past the

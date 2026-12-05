@@ -8,6 +8,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Writes whose outcome the caller never saw
+
+- A write whose task is cancelled just after the write finished, before the task took its
+  outcome, reports it as an `operation.cancelled` event (applied, refused or unknown), as a write
+  cancelled while it runs does; its model instance remembers the write, as before
+  ([#52](https://github.com/kalaspuff/bsonic/issues/52)).
+
 ### Features
 
 - **In-memory MongoDB**: the `let` variables of `aggregate()` (and of a model aggregation's
@@ -19,6 +26,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 - **In-memory MongoDB**: `$$NOW` is a constant of the command that the optimizer folds, as a
   server's is: an expression of it that fails fails the command before any document is read.
+- **In-memory MongoDB**: it refuses what a server refuses
+  ([#66](https://github.com/kalaspuff/bsonic/issues/66)): collection names that start with `.`
+  (`InvalidNamespace`, 73); writes to `system.*` collections, to those a server keeps for itself
+  (`system.profile`, `system.views`, ...) and to names with a `.system.` part, and, from 8.0 on,
+  the creation of a `system.buckets.*` collection by a write; `system.views` and the others a
+  server refuses in a transaction (263); and the read concerns `linearizable` and `snapshot` on a
+  standalone topology (`NotAReplicaSet`, 123), with the error classes a server's refusals have.
+- **In-memory MongoDB**: an aggregation whose results nest deeper than a server can return (200
+  levels, where stages build them) fails with code 15, and errors of running a pipeline come in
+  the batch a server reports them in: the `aggregate` command's, or the `getMore` that would read
+  past the documents before them. The stages after the query layer read its documents ahead as a
+  server does, so an error of the query layer comes where a server's comes.
 
 ### Known limitations
 
