@@ -127,6 +127,9 @@ async def test_the_field_named_id_is_an_ordinary_field_with_its_own_unique_index
     await ada.refresh()
     assert (ada.id, ada.balance) == ("acc-2", 5)
     assert await accounts.find().ids() == [ada.internal_id]
+    assert await accounts.find().ids(Account.internal_id) == [ada.internal_id]  # typed list[ObjectId]
+    with pytest.raises(TypeError, match=r"ids\(\) takes the path of the id of Account \(Account\.internal_id\)"):
+        await accounts.find().ids(Account.id)  # the field id, not the id
     page = await accounts.find().sort(Account.id).page_size(1).page()
     assert [account.id for account in page] == ["acc-2"]
 

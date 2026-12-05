@@ -115,7 +115,10 @@ async def queries(client: bsonic.Client) -> None:
     assert_type(await tickets.distinct(Ticket.labels), list[str | None])
     assert_type(await tickets.distinct(Ticket.sizes), list[int])
     assert_type(await tickets.distinct(Ticket.addresses), list[Address])
-    assert_type(await tickets.ids(), list[str])
+    assert_type(await tickets.ids(), list[Any])  # `id` may be an ordinary field: the id's path types them
+    assert_type(await tickets.ids(Ticket.id), list[str])
+    await tickets.ids(Ticket.labels)  # (refused at runtime: not the id)
+    await tickets.ids("id")  # type: ignore[call-overload]
     # Partial and shaped reads (docs/design/api.md 5.5).
     assert_type(query.only(User.name, User.age), Query[User])
     assert_type(query.exclude(User.tags).read_only(), Query[User])

@@ -1,6 +1,8 @@
 # 0030: The id under any name
 
-Status: Accepted (amends the [API design](../design/api.md)'s section 3.2)
+Status: Accepted (amends the [API design](../design/api.md)'s section 3.2); amended by
+[0031](0031-inferred-discriminators-and-typed-ids.md), which types `Query.ids()` as `list[Any]`, and
+`ids(path)` by the id's path
 
 ## Context
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Any, assert_type
+from typing import Annotated, Any, Literal, assert_type
 
 from pydantic import BaseModel, Field
 
@@ -122,4 +122,32 @@ async def ids_of_other_names(client: bsonic.Client, item: Item, member: Member) 
     assert_type(bsonic.attr(Member.id) == "m-1", Condition)
     assert_type(await Item.get(client, "lamp"), Item | None)
     assert_type(await Member.get(client, member.internal_id), Member | None)
+    assert_type(await Member.find(client).ids(), list[Any])
+    assert_type(await Member.find(client).ids(bsonic.attr(Member.internal_id)), list[bsonic.ObjectId])
     Item(sku=1, name="Lamp")  # type: ignore[arg-type]
+
+
+# ---- unions of models told apart by their Literal tags (no discriminator) -----------------------
+
+
+class Card(BaseModel):
+    kind: Literal["card"] = "card"
+    last4: str
+
+
+class Transfer(BaseModel):
+    kind: Literal["transfer"] = "transfer"
+    iban: str
+
+
+class Payment(bsonic.PydanticModel, collection="payments"):
+    method: Card | Transfer
+    history: list[Card | Transfer] = Field(default_factory=list)
+
+
+async def inferred_discriminators(client: bsonic.Client, payment: Payment) -> None:
+    assert_type(Payment(method=Card(last4="4242")), Payment)
+    assert_type(payment.method, Card | Transfer)
+    assert_type(bsonic.attr(Payment.history), Attr[list[Card | Transfer]])
+    assert_type(await Payment.find(client).all(), list[Payment])
+    Payment(method="card")  # type: ignore[arg-type]

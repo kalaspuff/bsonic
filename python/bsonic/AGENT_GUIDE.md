@@ -136,7 +136,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `list[T]`, `tuple[T, ...]`, `set[T]`, `frozenset[T]` | array (list and tuple fields take lists and tuples; set fields take any of the four) |
 | `dict[str, T]` | document (keys may not be empty, start with `$` or contain `.`) |
 | a `bsonic.Document` class, a pydantic `BaseModel` | embedded document |
-| `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need `discriminator=`) |
+| `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
 | other types | a `codec=` (`bsonic.Codec` subclass) |
 
@@ -334,7 +334,7 @@ every = await query.all()
 count = await query.count()  # exact (countDocuments)
 any_ = await query.exists()
 cities = await users.find(User.active == True).distinct(User.city)  # list[str]; a list field gives its elements
-ids = await query.ids()  # the ids alone, in the query's order, typed as the model's id
+ids = await query.ids()  # the ids alone, in the query's order (list[Any]; ids(Model.<id field>) types them)
 await query.limit(0).all()  # []: limit(0) is no documents, and sends nothing
 cards = await query.only(User.name, User.email).all()  # partial instances (exclude() is the reverse)
 summaries = await query.project(UserCard).all()  # list[UserCard]: a smaller Document or BaseModel

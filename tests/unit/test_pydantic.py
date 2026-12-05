@@ -33,7 +33,7 @@ from pydantic import (
 import bsonic
 from bsonic import DocumentDecodeError, InvalidDocumentError, ObjectId
 from bsonic._schema import schema_of
-from bsonic.expressions import Path
+from bsonic.expressions import Path, compile_filter
 from bsonic.indexes import model_indexes
 from bsonic.models import _get
 from bsonic.testing import memory_client
@@ -212,13 +212,17 @@ def test_the_model_api_and_misplaced_markers_are_refused() -> None:
             name: str
 
 
+class Untagged(BaseModel):
+    number: int
+
+
 def test_unions_that_reads_cannot_tell_apart_are_refused() -> None:
     with pytest.raises(
-        TypeError, match=r"Card and Invoice are both stored as BSON object.*Field\(discriminator=\.\.\.\)"
+        TypeError, match=r"Card and Untagged are both stored as BSON object.*Field\(discriminator=\.\.\.\)"
     ):
 
         class Bad(bsonic.PydanticModel, collection="bad"):
-            payment: Card | Invoice
+            payment: Card | Untagged
 
     with pytest.raises(TypeError, match="give the discriminator as a field name"):
 
@@ -970,3 +974,53 @@ async def test_stacked_hook_decorators_run_one_method_for_each_event_of_a_pydant
         await plan.update(bsonic.attr(Evicted.name).set("b"))
         await plan.delete()
     assert EVICTED == ["a", "b", "b"]
+
+
+# ---- discriminators inferred from Literal tags ----------------------------------------------------
+
+
+class Checkout(bsonic.PydanticModel, collection="checkouts"):
+    """``Order`` without ``discriminator=``: ``kind``, a Literal of one value in each member, tells them apart."""
+
+    payment: Card | Invoice
+    history: list[Card | Invoice] = Field(default_factory=list)
+    refund: Card | Invoice | None = None
+
+
+def test_a_union_of_models_with_literal_tags_infers_its_discriminator() -> None:
+    explicit = schema_of(Order).fields
+    inferred = schema_of(Checkout).fields
+    assert inferred["payment"].type.form == explicit["payment"].type.form == "tagged"
+    assert inferred["history"].type.name == explicit["history"].type.name
+    checkout = Checkout(payment=Invoice(number=7), history=[Card(last4="4242"), Invoice(number=8)])
+    document = checkout.to_document()
+    assert document["payment"] == {"kind": "invoice", "number": 7}
+    back = Checkout.from_document(document)
+    assert back == checkout
+    assert isinstance(back.history[0], Card)
+    for model in (Order, Checkout):
+        with pytest.raises(DocumentDecodeError, match=r"a discriminator value that Card \| Invoice does not declare"):
+            model.from_document({**document, "payment": {"kind": "cheque"}})
+    assert compile_filter(bsonic.attr(Checkout.payment) == Card(last4="1"), Checkout) == compile_filter(
+        bsonic.attr(Order.payment) == Card(last4="1"), Order
+    )
+
+
+def test_a_union_of_models_with_several_tags_that_would_do_is_refused() -> None:
+    class Ticket(BaseModel):
+        kind: Literal["ticket"] = "ticket"
+        version: Literal[1] = 1
+
+    class Seal(BaseModel):
+        kind: Literal["seal"] = "seal"
+        version: Literal[2] = 2
+
+    with pytest.raises(TypeError, match=r"the fields 'kind' and 'version' each tell .* Field\(discriminator=\.\.\.\)"):
+
+        class Bad(bsonic.PydanticModel, collection="bad"):
+            item: Ticket | Seal
+
+    class Good(bsonic.PydanticModel, collection="good"):
+        item: Ticket | Seal = Field(discriminator="version")
+
+    assert Good(item=Seal()).to_document()["item"] == {"kind": "seal", "version": 2}

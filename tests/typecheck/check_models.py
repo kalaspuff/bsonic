@@ -205,6 +205,37 @@ async def ids_of_other_names(client: bsonic.Client, product: Product, account: A
     assert_type(await Account.find(client, Account.id == "acc-1").one(), Account)
     assert_type(await client.model(Product).find().distinct(Product.sku), list[str])
     assert_type(await client.model(Account).find().distinct(Account.internal_id), list[ObjectId])
+    assert_type(await client.model(Account).find().ids(), list[Any])  # not list[str], the field id's type
+    assert_type(await client.model(Account).find().ids(Account.internal_id), list[ObjectId])
+    assert_type(await Product.find(client).ids(Product.sku), list[str])
     Product(name="Lamp")  # type: ignore[call-arg]
     Product(sku=1, name="Lamp")  # type: ignore[arg-type]
     account.id = 1  # type: ignore[assignment]
+
+
+# ---- unions of documents told apart by their Literal tags (no discriminator=) -------------------
+
+
+class CardMethod(bsonic.Document):
+    kind: Attr[Literal["card"]] = field(default="card")
+    last4: Attr[str]
+
+
+class TransferMethod(bsonic.Document):
+    kind: Attr[Literal["transfer"]] = field(default="transfer")
+    iban: Attr[str]
+
+
+class Purchase(bsonic.Model, collection="purchases"):
+    method: Attr[CardMethod | TransferMethod]
+    history: Attr[list[CardMethod | TransferMethod]] = field(default_factory=list)
+
+
+async def inferred_discriminators(client: bsonic.Client, purchase: Purchase) -> None:
+    assert_type(Purchase(method=CardMethod(last4="4242")), Purchase)
+    assert_type(purchase.method, CardMethod | TransferMethod)
+    assert_type(purchase.history, list[CardMethod | TransferMethod])
+    if isinstance(purchase.method, CardMethod):
+        assert_type(purchase.method.kind, Literal["card"])
+    assert_type(await Purchase.find(client, Purchase.history.contains(CardMethod(last4="4242"))).all(), list[Purchase])
+    Purchase(method="card")  # type: ignore[arg-type]
