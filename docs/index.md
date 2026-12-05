@@ -57,8 +57,7 @@ bsonic is alpha: the API may change in 0.x minor versions, and the
   ([configuration](reference/configuration.md)).
 - No client-side field level encryption, queryable encryption or GridFS.
 - The in-memory MongoDB refuses by name what it does not implement: change streams, collations
-  other than the simple one and `let` variables
-  ([issue #44](https://github.com/kalaspuff/bsonic/issues/44) tracks them in pipelines),
+  other than the simple one ([ADR 0025](adr/0025-in-memory-collations.md) says why),
   pipeline-style updates, text, geospatial and wildcard indexes, and many aggregation stages and
   expression operators ([Testing](guides/testing.md) lists them). It also accepts a few things
   a server refuses: `system.*` collection names and names that start with `.`, the read concerns

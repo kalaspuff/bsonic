@@ -217,7 +217,6 @@ async def test_aggregate(collection: bsonic.Collection) -> None:
     assert await above.to_list() == [{"n": 3}, {"n": 4}]
 
 
-@pytest.mark.server("aggregate's let variables")
 async def test_aggregate_let(collection: bsonic.Collection) -> None:
     await collection.insert_many([{"n": n} for n in range(5)])
     limited = collection.aggregate(
@@ -225,6 +224,42 @@ async def test_aggregate_let(collection: bsonic.Collection) -> None:
         let={"minimum": 3},
     )
     assert await limited.to_list() == [{"n": 3}, {"n": 4}]
+    # Each variable is an expression, evaluated once before any document is read, which may read
+    # the variables before it; the stages read paths into them.
+    grouped = collection.aggregate(
+        [{"$group": {"_id": "$$key.name", "total": {"$sum": {"$add": ["$n", "$$step"]}}}}],
+        let={"key": {"name": "all"}, "base": 10, "step": {"$multiply": ["$$base", 2]}},
+    )
+    assert await grouped.to_list() == [{"_id": "all", "total": 110}]
+
+
+async def test_aggregate_let_errors_are_the_servers(collection: bsonic.Collection) -> None:
+    await collection.insert_one({"n": 1})
+    with pytest.raises(bsonic.ServerError, match="Use of undefined variable: nope") as undefined:
+        await collection.aggregate([{"$project": {"v": "$$nope"}}], let={"other": 1}).to_list()
+    assert undefined.value.code == 17276
+    with pytest.raises(bsonic.ServerError, match="Command let Expression tried to access a field") as field:
+        await collection.aggregate([], let={"v": "$n"}).to_list()
+    assert field.value.code == 4890500
+    with pytest.raises(bsonic.ServerError, match="'Upper' starts with an invalid character") as name:
+        await collection.aggregate([], let={"Upper": 1}).to_list()
+    assert name.value.code == 9
+    # An error of a variable comes before any document is read, even of an empty collection.
+    with pytest.raises(bsonic.ServerError, match=r"can't \$divide by zero"):
+        await collection.database["empty"].aggregate([], let={"v": {"$divide": [1, 0]}}).to_list()
+
+
+async def test_aggregate_let_reads_now(collection: bsonic.Collection) -> None:
+    await collection.insert_one({"n": 1})
+    version = await collection.database.client.server_version()
+    pipeline = [{"$project": {"_id": 0, "same": {"$eq": ["$$started", "$$NOW"]}}}]
+    if version.major == 7:
+        # The command's time, the one its stages read.
+        assert await collection.aggregate(pipeline, let={"started": "$$NOW"}).to_list() == [{"same": True}]
+    else:
+        # MongoDB 8.0 evaluates the variables before it sets the time.
+        with pytest.raises(bsonic.ServerError, match=r"Builtin variable '\$\$NOW' is not available"):
+            await collection.aggregate(pipeline, let={"started": "$$NOW"}).to_list()
 
 
 async def test_pipelines_must_be_stages(collection: bsonic.Collection) -> None:

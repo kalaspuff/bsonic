@@ -32,6 +32,7 @@ each against each release.
 | `group` | 36 | `$group`: its specification and errors, single and compound `_id`s (missing values, numbers of every type as one key), and the accumulators `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$mergeObjects` with their types and errors |
 | `lookup` | 29 | `$lookup` by `localField` and `foreignField`: arrays, `null`, missing values and regular expressions on either side, paths through arrays and positions in them, `as` paths, the `$unwind` it takes in, and the errors of its specification |
 | `slots` | 61 | Where MongoDB 8.0 runs `$group` and `$lookup` in its slot-based engine and what that engine answers differently (below): arithmetic, errors of its own, accumulators, and what keeps a pipeline in the classic engine |
+| `let` | 47 | The `let` variables of `aggregate`: each evaluated once, in order, before any document is read (their errors come after the names of the stages and before the stages are parsed), the variables before it visible, field paths refused (`4890500`); stages read them, and paths into them, as constants the optimizer folds, and so is `$$NOW`; their names as `$let` takes them, the system variables they may not set (`4738901`), `CURRENT`, which they may; and the slot-based engine they leave a `$group` in |
 | `generated-filter` | 300 locally, 1,000 in CI | Random filters over random documents |
 | `generated-update` | 300 locally, 1,000 in CI | Random updates (a quarter of them upserts) over random documents |
 
@@ -57,7 +58,8 @@ the server does there is on record:
   error names the stage); `$lookup` with a `pipeline` (and `let`), without `from` or from another
   database; accumulators other than `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`,
   `$addToSet` and `$mergeObjects`; and `$group`'s `$doingMerge`.
-- Collations other than the simple one, in finds, updates and pipelines.
+- Collations other than the simple one, in finds, updates and pipelines: a server's come from
+  ICU 57.1 ([ADR 0025](../adr/0025-in-memory-collations.md)).
 
 ## Where the releases differ
 
@@ -74,6 +76,8 @@ The engine takes the release to follow (`mql::Version`) and gives that release's
 - **The length of a pipeline.** A pipeline has at most 1,000 stages. 8.0 counts the stages as
   given before it parses them (`7749501`) and again once parsed, when a `$count` has become two
   (`5054701`); 7.0 counts them once parsed, as a `FailedToParse` error.
+- **`$$NOW` in `let` variables.** 7.0 gives them the command's time, which the stages read too;
+  8.0 evaluates them before it sets the time and refuses `$$NOW` there (`51144`).
 - **`$sum` of a constant.** 8.0's classic engine adds a literal (`{$sum: 1}`) as plain integers
   that widen on overflow, not in the double-double arithmetic of other sums.
 - **The engine that runs a pipeline.** 7.0 runs every pipeline in its classic engine. 8.0 runs the
@@ -103,7 +107,8 @@ The engine takes the release to follow (`mql::Version`) and gives that release's
     position in an array (`a.0`), or the stages before a `$group` compute what the slot-based
     engine does not compile (`$arrayElemAt`, `$first` and `$last` of arrays, the accumulator
     expressions, `$filter`, `$in`, `$map`, `$size`, `$slice`, `$strLenCP`, `$type` and the
-    conversion to a boolean the optimizer makes of `$and` and `$or`). A `$lookup` stays there when
+    conversion to a boolean the optimizer makes of `$and` and `$or`), or so does a `let`
+    variable of the command (all its stages then stay classic). A `$lookup` stays there when
     it took in an `$unwind` or either of its fields has a position in an array.
 
 ## Known differences

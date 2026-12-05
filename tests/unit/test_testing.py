@@ -229,6 +229,8 @@ async def test_what_it_does_not_implement_it_refuses_naming_it() -> None:
         refusals = [
             (items.find({"$text": {"$search": "ada"}}).to_list(), "$text"),
             (items.find({}, collation={"locale": "en"}).to_list(), "collations"),
+            (items.aggregate([{"$sort": {"name": 1}}], collation={"locale": "en"}).to_list(), "collations"),
+            (items.count_documents({}, collation={"locale": "en", "strength": 2}), "collations"),
             (items.update_one({}, [{"$set": {"a": 1}}]), "pipeline-style updates"),
             (items.aggregate([{"$facet": {}}]).to_list(), "$facet"),
             (items.create_indexes([bsonic.Index("name", unique=True, collation={"locale": "en"})]), "unique indexes"),

@@ -28,6 +28,10 @@ mod sort;
 pub mod update;
 pub mod value;
 
+use std::sync::Arc;
+
+use bson::{Bson, DateTime};
+
 pub use collation::Collator;
 pub use error::{Error, Result};
 
@@ -54,19 +58,45 @@ impl Version {
     }
 }
 
-/// What every evaluation depends on: the release the engine follows, and the collation of
-/// string comparisons.
+/// What every evaluation depends on: the release the engine follows, the collation of string
+/// comparisons, and the constants of the command.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     /// The release whose answers to give.
     pub version: Version,
     /// How strings compare.
     pub collator: Collator,
+    /// The constants the command's expressions read.
+    pub(crate) constants: Arc<Constants>,
+}
+
+/// The constants of a command, which its expressions read and the optimizer folds
+/// (`Variables::hasConstantValue`): its `let` variables, and the time `$$NOW` gives.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Constants {
+    /// The `let` variables, in the order they were defined, with their values (`None`: missing).
+    pub variables: Vec<(String, Option<Bson>)>,
+    /// The time `$$NOW` gives; `None`: the time the expression is optimized.
+    pub now: Option<DateTime>,
+}
+
+impl Constants {
+    /// The index of the variable a name defines, the last one of that name.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        self.variables.iter().rposition(|(defined, _)| defined == name)
+    }
 }
 
 impl Options {
     /// The options of a release, with the simple collation.
     pub fn new(version: Version) -> Self {
-        Options { version, collator: Collator::simple() }
+        Options { version, collator: Collator::simple(), constants: Arc::default() }
+    }
+
+    /// These options for a command that runs at `now`: `$$NOW` gives that time in all its
+    /// expressions, as the server gives one time to all those of a command.
+    pub fn at(&self, now: DateTime) -> Options {
+        let constants = Constants { now: Some(now), ..(*self.constants).clone() };
+        Options { constants: Arc::new(constants), ..self.clone() }
     }
 }

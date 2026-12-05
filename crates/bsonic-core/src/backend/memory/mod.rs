@@ -2065,14 +2065,13 @@ impl Backend for MemoryBackend {
         for stage in &request.pipeline {
             stages.push(stage.as_ref());
         }
-        let parsed = check_collation(request.options.collation.as_ref())
-            .and_then(|()| match &request.let_vars {
-                Some(variables) if !variables.is_empty() => Err(not_implemented("aggregate's let variables")),
-                _ => Ok(()),
-            })
-            .and_then(|()| {
-                Pipeline::parse(Arr::Raw(&stages), &namespace.database, self.engine()).map_err(engine_error)
-            });
+        // One time for the command: its `let` variables and stages read it as `$$NOW`.
+        let context = Context::default();
+        let parsed = check_collation(request.options.collation.as_ref()).and_then(|()| {
+            let variables = request.let_vars.as_deref().map(Doc::Raw);
+            Pipeline::parse_with_variables(Arr::Raw(&stages), variables, &namespace.database, self.engine(), &context)
+                .map_err(engine_error)
+        });
         let mut command = Command::read("aggregate", Some(namespace), Retry::Read);
         command.max_time = request.max_time;
         let found = self
@@ -2101,7 +2100,7 @@ impl Backend for MemoryBackend {
                 };
                 let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
                 let catalog = StateCatalog { state, database: &namespace.database, reader };
-                let results = pipeline.run(&docs, &catalog, &Context::default()).map_err(engine_error);
+                let results = pipeline.run(&docs, &catalog, &context).map_err(engine_error);
                 Step::Done(results.and_then(|results| {
                     results.iter().map(|document| raw(document).map(Arc::new)).collect::<Result<Vec<Stored>>>()
                 }))

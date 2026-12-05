@@ -16,8 +16,9 @@ pub enum Request {
     Find(Find),
     /// An `update` command of one statement.
     Update(Update),
-    /// An `aggregate` command (its stages are documents, but for cases of what else they may be).
-    Aggregate { pipeline: Vec<Bson>, collation: Option<Document> },
+    /// An `aggregate` command (its stages are documents, but for cases of what else they may be),
+    /// with its `let` variables.
+    Aggregate { pipeline: Vec<Bson>, collation: Option<Document>, variables: Option<Document> },
 }
 
 /// The options of a `find` command.
@@ -105,7 +106,7 @@ pub fn aggregate_values(name: impl Into<String>, documents: &[Document], pipelin
         name: name.into(),
         documents: documents.to_vec(),
         collections: Vec::new(),
-        request: Request::Aggregate { pipeline, collation: None },
+        request: Request::Aggregate { pipeline, collation: None, variables: None },
         refused: false,
         unordered: false,
         any_order: false,
@@ -154,6 +155,15 @@ impl Case {
             Request::Find(find) => find.collation = Some(collation),
             Request::Update(update) => update.collation = Some(collation),
             Request::Aggregate { collation: slot, .. } => *slot = Some(collation),
+        }
+        self
+    }
+
+    /// The `let` variables of an `aggregate` case.
+    pub fn variables(mut self, variables: Document) -> Self {
+        match &mut self.request {
+            Request::Aggregate { variables: slot, .. } => *slot = Some(variables),
+            _ => panic!("{} is not an aggregate case", self.name),
         }
         self
     }
@@ -427,10 +437,13 @@ pub fn describe_request(request: &Request) -> String {
             out.push_str(" }");
             out
         }
-        Request::Aggregate { pipeline, collation } => {
+        Request::Aggregate { pipeline, collation, variables } => {
             let mut out = format!("aggregate: {}", shell(&Bson::Array(pipeline.clone())));
             if let Some(collation) = collation {
                 let _ = write!(out, ", collation: {}", shell_document(collation));
+            }
+            if let Some(variables) = variables {
+                let _ = write!(out, ", let: {}", shell_document(variables));
             }
             out
         }
@@ -672,10 +685,13 @@ pub fn run_on_server(database: &Database, case: &Case) -> Answer {
                 documents: all_documents(database),
             }
         }
-        Request::Aggregate { pipeline, collation } => {
+        Request::Aggregate { pipeline, collation, variables } => {
             let mut request = doc! {"aggregate": "c", "pipeline": pipeline.clone(), "cursor": {"batchSize": 100_000}};
             if let Some(collation) = collation {
                 request.insert("collation", collation.clone());
+            }
+            if let Some(variables) = variables {
+                request.insert("let", variables.clone());
             }
             match command(database, request) {
                 Ok(reply) => Answer::Documents(first_batch(&reply)),
@@ -691,11 +707,11 @@ pub fn run_on_engine(case: &Case, version: mql::Version, database: &str) -> Answ
     match &case.request {
         Request::Find(find) => engine_find(&case.documents, find, &options).unwrap_or_else(Answer::from),
         Request::Update(update) => engine_update(&case.documents, update, &options),
-        Request::Aggregate { pipeline, collation } => {
+        Request::Aggregate { pipeline, collation, variables } => {
             if collation.is_some() {
                 return Answer::NotImplemented("collations".to_owned());
             }
-            engine_aggregate(case, pipeline, &options, database).unwrap_or_else(Answer::from)
+            engine_aggregate(case, pipeline, variables.as_ref(), &options, database).unwrap_or_else(Answer::from)
         }
     }
 }
@@ -703,18 +719,25 @@ pub fn run_on_engine(case: &Case, version: mql::Version, database: &str) -> Answ
 fn engine_aggregate(
     case: &Case,
     pipeline: &[Bson],
+    variables: Option<&Document>,
     options: &mql::Options,
     database: &str,
 ) -> Result<Answer, mql::Error> {
     let stages = pipeline.to_vec();
-    let parsed = mql::pipeline::Pipeline::parse(mql::value::Arr::Owned(&stages), database, options)?;
+    let context = mql::expression::Context::default();
+    let parsed = mql::pipeline::Pipeline::parse_with_variables(
+        mql::value::Arr::Owned(&stages),
+        variables.map(Into::into),
+        database,
+        options,
+        &context,
+    )?;
     let mut catalog: HashMap<String, Vec<Document>> = case.collections.iter().cloned().collect();
     catalog.insert("c".to_owned(), case.documents.clone());
     let mut docs: Vec<mql::value::Doc<'_>> = case.documents.iter().map(Into::into).collect();
     if parsed.reads_id_index() {
         in_id_order(&mut docs);
     }
-    let context = mql::expression::Context::default();
     Ok(Answer::Documents(parsed.run(&docs, &catalog, &context)?))
 }
 
