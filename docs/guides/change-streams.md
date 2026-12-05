@@ -11,6 +11,49 @@ bsonic).
 `client.model(Order).watch()` reports the changes to a model's documents as `Change[Order]`
 objects, with the documents as instances of the model:
 
+<!-- check-setup
+from typing import Any
+
+from bsonic import Attr
+
+orders = client["app"]["orders"]
+database = client["app"]
+region = "eu"
+stopping = asyncio.Event()
+
+
+class Checkpoints:
+    async def store(self, token: object) -> None: ...
+
+    async def load(self) -> dict[str, Any] | None: ...
+
+
+class Archive:
+    async def write(self, data: bytes) -> None: ...
+
+
+checkpoints = Checkpoints()
+archive = Archive()
+
+
+async def index(order: object) -> None: ...
+
+
+async def notify(order: object) -> None: ...
+
+
+async def unindex(order_id: object) -> None: ...
+
+
+async def ship(document: object) -> None: ...
+
+
+async def cancel(order_id: object) -> None: ...
+
+
+async def handle(change: object) -> None: ...
+-->
+<!-- check: types -->
 ```python
 class Order(bsonic.Model, collection="orders", change_stream_images=True):
     status: Attr[str]
@@ -23,7 +66,7 @@ async with client.model(Order).watch(full_document="when_available") as stream:
             case "insert" | "replace":
                 await index(change.new)  # an Order
             case "update":
-                if change.update.touches(Order.status):
+                if change.update and change.update.touches(Order.status):
                     await notify(change.new)
             case "delete":
                 await unindex(change.id)
@@ -95,6 +138,7 @@ events as dicts. Nothing is
 sent until it starts: when it is entered (`async with`), started (`await stream.start()`) or first
 read. Changes made after it started are reported, so start it before the writes you want to see:
 
+<!-- check: types -->
 ```python
 async with orders.watch() as stream:
     async for change in stream:
@@ -114,6 +158,7 @@ and replaces), `updateDescription` (updates: `updatedFields`, `removedFields`,
 with `try_next()`, which returns `None` when no change came within the server's wait
 (`max_await_time`, 1 second by default):
 
+<!-- check: types -->
 ```python
 async with orders.watch(max_await_time=5) as stream:
     while not stopping.is_set():
@@ -131,6 +176,7 @@ A pipeline after the change stream stage filters and reshapes the events: `$matc
 `$addFields`, `$replaceRoot`, `$set`, `$unset`. It must keep `_id`, the resume token. Values from
 user input go in `{"$eq": value}`, as in any filter:
 
+<!-- check: server -->
 ```python
 pipeline = [{"$match": {"operationType": "insert", "fullDocument.region": {"$eq": region}}}]
 async with orders.watch(pipeline) as stream:
@@ -154,6 +200,10 @@ pre-image).
 Post- and pre-images are kept only for collections that ask for them (for models, declare
 `change_stream_images=True` and run `await client.ensure_indexes(Order)`, naming those models):
 
+<!-- check-setup
+await orders.insert_one({"region": region})
+-->
+<!-- check: server -->
 ```python
 await database.command({"collMod": "orders", "changeStreamPreAndPostImages": {"enabled": True}})
 ```
@@ -168,6 +218,7 @@ while nothing changes too (the server's token of each empty batch), so a program
 now and then never misses a change, and never sees one twice if it stores the token after the
 change's effect:
 
+<!-- check: types -->
 ```python
 token = await checkpoints.load()
 async with orders.watch(resume_after=token) as stream:
@@ -211,6 +262,7 @@ are `RawBatch`es of BSON change events, as the server sent them, not decoded: fo
 forwarding changes without building Python objects. `stream.resume_token` is the token after the
 last batch returned.
 
+<!-- check: types -->
 ```python
 async with orders.watch_raw_batches() as stream:
     async for batch in stream:

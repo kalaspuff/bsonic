@@ -54,7 +54,7 @@ PAGES = (
 PYTHON_VERSION = "3.12"
 
 MARKER = re.compile(r"^<!-- check(?:: (?P<options>[\w ,]+))? -->\s*$")
-OPTION = re.compile(r"^(?:script|alone|server|raises [A-Z]\w+)$")
+OPTION = re.compile(r"^(?:script|alone|server|types|raises [A-Z]\w+)$")
 SETUP = re.compile(r"^<!-- check-setup\s*$")
 FENCE = re.compile(r"^```python\s*$")
 # What goes at the top of a module rather than into the body of the async function: classes must
@@ -113,7 +113,8 @@ class Part:
     code: str
     line: int
     server: bool = False  # needs a MongoDB server: left out of the run on the in-memory MongoDB
-    raises: str | None = None  # the exception the block's last statement raises
+    raises: str | None = None  # the exception a statement of the block raises
+    types: bool = False  # only type-checked: the block waits for events or loops without end
 
 
 @dataclass
@@ -162,7 +163,7 @@ def collect(page: Path) -> list[Program]:
                 if option and not OPTION.match(option):
                     sys.exit(f"{page.relative_to(ROOT)}:{index + 1}: unknown check option {option!r}")
             raises = next((option.split()[1] for option in options if option.startswith("raises ")), None)
-            part = Part("\n".join(lines[start + 1 : end]), start + 2, "server" in options, raises)
+            part = Part("\n".join(lines[start + 1 : end]), start + 2, "server" in options, raises, "types" in options)
             if "script" in options:
                 # A complete program: the setup comments right before it come first.
                 code = "\n".join([*(kept.code for kept in setups), part.code])
@@ -229,6 +230,7 @@ def source(program: Program) -> str:
         assert isinstance(tree, ast.Module)
         lines = part.code.splitlines()
         raising = raising_statement(part, tree)
+        wrapped: list[str] = []
         for position, node in enumerate(tree.body):
             # From the decorators on, to the end of the statement's last line (and its comment).
             first = min([node.lineno, *(decorator.lineno for decorator in getattr(node, "decorator_list", []))])
@@ -237,6 +239,8 @@ def source(program: Program) -> str:
             origin = f"# {where}:{part.line + first - 1}"
             if isinstance(node, TOP_LEVEL):
                 top.extend(["", origin, text])
+            elif part.types:
+                wrapped.extend([origin, *text.splitlines()])
             elif position == raising:
                 expected = part.raises if hasattr(builtins, part.raises) else f"bsonic.{part.raises}"
                 body.extend([origin, "try:", *(f"    {line}" if line else "" for line in text.splitlines())])
@@ -245,6 +249,11 @@ def source(program: Program) -> str:
                 )
             else:
                 body.extend([origin, *text.splitlines()])
+        if wrapped:
+            # Checked, never run: a function that is defined and not called.
+            body.extend(
+                [f"async def _types_{part.line}() -> None:", *(f"    {line}" if line else "" for line in wrapped)]
+            )
     indented = [f"    {line}" if line else "" for line in body] or ["    pass"]
     return "\n".join(
         [
