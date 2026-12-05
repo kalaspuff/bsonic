@@ -689,7 +689,4 @@ async def test_signup(client: bsonic.Client) -> None:
 - Batches report an unknown outcome and do not settle it, and refuse an `update()` that could
   then apply twice; a cancelled batch, or a cancelled `insert_many()` the driver split into
   several commands, is dropped where it is (section 8; issue #38).
-- The in-memory MongoDB accepts a few things a server refuses: `system.*` collection names and
-  names that start with `.`, the read concerns `linearizable` and `snapshot` on a standalone
-  topology, and results nested deeper than a server can return (issue #66).
 - No client-side field level encryption or queryable encryption, and no GridFS API.

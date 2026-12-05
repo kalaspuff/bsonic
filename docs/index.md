@@ -59,10 +59,7 @@ bsonic is alpha: the API may change in 0.x minor versions, and the
 - The in-memory MongoDB refuses by name what it does not implement: change streams, collations
   other than the simple one ([ADR 0025](adr/0025-in-memory-collations.md) says why),
   pipeline-style updates, text, geospatial and wildcard indexes, and many aggregation stages and
-  expression operators ([Testing](guides/testing.md) lists them). It also accepts a few things
-  a server refuses: `system.*` collection names and names that start with `.`, the read concerns
-  `linearizable` and `snapshot` on a standalone topology, and results nested deeper than a server
-  can return ([issue #66](https://github.com/kalaspuff/bsonic/issues/66)).
+  expression operators ([Testing](guides/testing.md) lists them).
 - Free-threaded Python (3.14t, 3.15t) is beta: the test suite passes without the GIL, but it has
   seen less use, and uvloop's event loop crashed once on 3.15t as it closed
   ([issue #65](https://github.com/kalaspuff/bsonic/issues/65)).

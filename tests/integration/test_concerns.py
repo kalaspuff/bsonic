@@ -252,3 +252,29 @@ async def test_snapshot_sessions_read_with_snapshot_whatever_the_level_around_th
         assert concern.get("level") == "snapshot", comment
         # The first read of the session sets the time the later ones read at.
         assert "atClusterTime" in concern or comment == "client's", comment
+
+
+async def test_standalone_servers_refuse_linearizable_and_snapshot_reads(
+    database: bsonic.Database, topology: str
+) -> None:
+    if topology != "standalone":
+        pytest.skip("a replica set or a sharded cluster reads with every read concern")
+    items = database["items"]
+    await items.insert_one({"_id": 1})
+    linearizable = items.with_options(read_concern="linearizable")
+    for read in (linearizable.find_one({}), linearizable.aggregate([]).to_list(), linearizable.count_documents({})):
+        with pytest.raises(
+            bsonic.CommandError, match=r"node needs to be a replica set member to use read concern$"
+        ) as caught:
+            await read
+        assert caught.value.code == 123
+    snapshot = items.with_options(read_concern="snapshot")
+    for read in (snapshot.find_one({}), snapshot.aggregate([]).to_list()):
+        with pytest.raises(bsonic.UnsupportedTopologyError, match="snapshot reads need a replica set") as caught:
+            await read
+        assert caught.value.code == 123
+    # The collection's name is checked first, and writes take no read concern.
+    with pytest.raises(bsonic.CommandError, match="Collection names cannot start with"):
+        await database[".items"].with_options(read_concern="linearizable").find_one({})
+    assert (await linearizable.update_one({"_id": 1}, {"$set": {"a": 1}})).modified_count == 1
+    assert await items.find_one({}) == {"_id": 1, "a": 1}
