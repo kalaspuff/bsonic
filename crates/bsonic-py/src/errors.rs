@@ -239,6 +239,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     bulk.setattr("write_errors", PyTuple::empty(py))?;
     bulk.setattr("write_concern_error", py.None())?;
     bulk.setattr("inserted", PyTuple::empty(py))?;
+    // The document as stored when bsonic settled the write, if it read one (set in Python).
+    py.get_type::<WriteOutcomeUnknownError>().setattr("document", py.None())?;
     py.get_type::<NetworkError>().setattr("retryable", true)?;
     py.get_type::<OperationTimeoutError>().setattr("retryable", true)?;
     py.get_type::<TransactionConflictError>().setattr("retryable", true)?;
