@@ -11,6 +11,10 @@ Every event has a kind (`category.action`), a message, structured fields and a l
 to the `bsonic.<category>` loggers (`bsonic.operation`, `bsonic.server`, `bsonic.pool`, ...) and
 to hooks. The [events reference](../reference/events.md) lists every kind with its level.
 
+<!-- check-setup
+uri = "mongodb://localhost:27017"
+-->
+<!-- check: alone -->
 ```python
 import logging
 
@@ -69,6 +73,14 @@ their connections.
 
 ## Hooks
 
+<!-- check-setup
+class Pager:
+    async def notify(self, message: str, fields: object) -> None: ...
+
+
+pager = Pager()
+-->
+<!-- check -->
 ```python
 @client.on("operation.slow")
 def slow(event: bsonic.Event) -> None:
@@ -209,9 +221,20 @@ attributes, of which an operation records three.
 
 ## Usage per request
 
+<!-- check-setup
+import logging
+
+logger = logging.getLogger(__name__)
+users = client["app"]["users"]
+orders = client["app"]["orders"]
+email = "ada@example.com"
+await users.insert_one({"email": email})
+-->
+<!-- check -->
 ```python
 with bsonic.collect() as usage:
     user = await users.find_one({"email": {"$eq": email}})
+    assert user is not None
     await orders.find({"user": {"$eq": user["_id"]}}).to_list()
 logger.info("mongodb usage", extra=usage.summary())
 # {"calls": 3, "duration_ms": 1.92, "errors": 0, "retries": 0, "documents_read": 41,
@@ -227,6 +250,16 @@ getting every record. `client.collect()` is the same.
 
 ## Middleware
 
+<!-- check-setup
+import logging
+
+audit = logging.getLogger("audit")
+
+
+def current_tenant_database() -> str:
+    return "app"
+-->
+<!-- check: alone -->
 ```python
 async def tenant_guard(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
     if request.database is not None and request.database != current_tenant_database():
@@ -261,6 +294,10 @@ settled from its answer even when middleware raises afterwards, and are never se
 
 ## Metrics snapshot
 
+<!-- check-setup
+await client["app"]["users"].find({}).to_list()
+-->
+<!-- check -->
 ```python
 snapshot = client.metrics()
 snapshot.operations["find"].calls, snapshot.operations["find"].errors

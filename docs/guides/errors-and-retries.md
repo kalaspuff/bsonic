@@ -18,6 +18,11 @@ retryable either, whatever its code and labels say: a `WriteConcernError`
 ([below](#write-concerns)), or the `BulkWriteError` of an `insert_many()` that inserted documents.
 So a retryable error of a write says that it was not applied.
 
+<!-- check-setup
+orders = client["app"]["orders"]
+order = {"day": "2026-12-05"}
+-->
+<!-- check -->
 ```python
 try:
     await orders.insert_one(order)
