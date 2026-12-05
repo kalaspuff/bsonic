@@ -192,6 +192,11 @@ repository of a session raises `ValueError` for batches in a transaction (`batch
 batch's writes each have their own outcome, and `client.batch_writer()` writes outside any
 session), and for change streams (`watch()`), which do not run in a session.
 
+Pass the session to every model call of the function. A call without a client
+(`Account.get(source_id)`) uses the [default client](repositories.md#without-passing-the-client)
+of a `bsonic.use(client)` block or `bsonic.set_default_client(client)`, which is not in the
+session or its transaction; `bsonic.use()` takes a client, not a session.
+
 Writes that MongoDB refuses in the transaction raise the same errors as outside one: a unique
 index (`UniqueConstraintError`), a version (`VersionConflictError`). Documents the function only
 reads are not protected from other writers: `await instance.update()` without actions replaces

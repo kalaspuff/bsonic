@@ -182,3 +182,18 @@ def callables(client: Client) -> None:
     client.use(middleware)
     not_a_hook: bsonic.EventHook = call_through  # type: ignore[assignment]
     del not_a_hook
+
+
+def default_client(client: Client, session: bsonic.Session) -> None:
+    with bsonic.use(client) as scoped:
+        assert_type(scoped, Client)
+    assert_type(bsonic.use(client), bsonic.client.ClientScope)
+    bsonic.use("client")  # type: ignore[arg-type]
+    bsonic.use(None)  # type: ignore[arg-type]
+    bsonic.use(session)  # type: ignore[arg-type]
+    bsonic.set_default_client(client)
+    bsonic.set_default_client(None)
+    bsonic.set_default_client("client")  # type: ignore[arg-type]
+    bsonic.set_default_client(session)  # type: ignore[arg-type]
+    assert_type(bsonic.current_client(), Client)
+    assert_type(bsonic.current_client().transaction(), bsonic.Transaction)

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import threading
 import time
+from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING, Any, Final, Literal, Self, Unpack, overload, override
 from urllib.parse import unquote
 
@@ -67,7 +68,7 @@ if TYPE_CHECKING:
     from bsonic.transactions import Transaction
     from bsonic.types import Timestamp
 
-__all__ = ["DEFAULT_URI", "Client", "Compressor"]
+__all__ = ["DEFAULT_URI", "Client", "ClientScope", "Compressor", "current_client", "set_default_client", "use"]
 
 #: The context of a model-level operation that no span traces (``Client._model_span``).
 _NO_SPAN: Final = contextlib.nullcontext()
@@ -1342,6 +1343,141 @@ class Client:
     async def drop_database(self, name: str) -> None:
         """Deletes the database ``name`` and everything in it (nothing happens if it does not exist)."""
         await self.database(name).drop()
+
+
+# ---- the default client ----------------------------------------------------------------------
+#
+# Model calls without a client (``User.get(user_id)``) take the innermost ``use()`` scope of the
+# current context, else the process-wide default. The process-wide default is the one piece of
+# global mutable state bsonic keeps on purpose (ADR 0026): one module-level reference, which
+# assignments replace atomically, also on free-threaded Python.
+
+_SCOPED: ContextVar[Client | None] = ContextVar("bsonic_client", default=None)
+_default: Client | None = None
+
+
+class ClientScope:
+    """The context manager of :func:`bsonic.use`: model calls without a client use its client.
+
+    Each ``use()`` call returns a scope of its own, to enter once at a time.
+    """
+
+    __slots__ = ("_client", "_token")
+
+    def __init__(self, client: Client) -> None:
+        self._client = client
+        self._token: Token[Client | None] | None = None
+
+    @override
+    def __repr__(self) -> str:
+        return f"bsonic.use({self._client!r})"
+
+    def __enter__(self) -> Client:
+        if self._token is not None:
+            raise RuntimeError("this bsonic.use() scope is active already: nest a new one, bsonic.use(client)")
+        self._token = _SCOPED.set(self._client)
+        return self._client
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        token, self._token = self._token, None
+        if token is not None:
+            _SCOPED.reset(token)
+
+
+def use(client: Client) -> ClientScope:
+    """A scope in which model calls without a client use ``client``.
+
+    ``with bsonic.use(client):`` sets the client of model calls that pass none
+    (``User.get(user_id)``, ``User.find(...)``, ``User.create(...)``, ``User.aggregate()``, the
+    methods of instances no repository read or wrote), in the block and in the tasks created
+    inside it: asyncio copies the context when it creates a task. Scopes nest (the innermost
+    wins), concurrent tasks do not see each other's, and a client passed explicitly always wins.
+    A thread started in the block does not see it unless it runs in a copy of the context:
+    ``asyncio.to_thread`` copies it, and so does ``threading.Thread`` where
+    ``sys.flags.thread_inherit_context`` is set (the default of free-threaded builds of Python
+    3.14 and later). Outside every scope, model calls fall back on :func:`set_default_client`.
+    Instances read or written in the scope stay bound to ``client`` after it.
+
+    It is a plain ``with``, which works in ``async`` code. It neither opens nor closes the
+    client, and takes a client, not a session: pass a session to each call that runs in it.
+
+    Example::
+
+        async with bsonic.Client("mongodb://localhost/app") as client:
+            with bsonic.use(client):
+                ada = await User.get(user_id)
+                await User.create(email="bo@example.com", name="Bo")
+
+    Raises:
+        TypeError: ``client`` is not a ``bsonic.Client``.
+    """
+    if not isinstance(client, Client):
+        hint = (
+            ": a scope takes a client; pass the session to each call (User.get(session, id))"
+            if isinstance(client, Session)
+            else ""
+        )
+        raise TypeError(f"bsonic.use() takes a bsonic.Client, got {type(client).__name__}{hint}")
+    return ClientScope(client)
+
+
+def set_default_client(client: Client | None) -> None:
+    """Sets the process-wide client of model calls that pass none, or clears it (``None``).
+
+    The process-wide default applies where no :func:`use` scope is active, from any task, thread
+    or event loop. Set it where the application creates its client (a web framework's lifespan,
+    whose context does not reach request handlers), and clear it where the application closes
+    the client. A client passed explicitly, and a ``use()`` scope, win over it.
+
+    Example::
+
+        client = bsonic.Client("mongodb://localhost/app")
+        bsonic.set_default_client(client)
+        ada = await User.get(user_id)
+        ...
+        bsonic.set_default_client(None)
+        await client.close()
+
+    Raises:
+        TypeError: ``client`` is neither a ``bsonic.Client`` nor ``None``.
+    """
+    global _default  # the one process-wide default, on purpose (ADR 0026)
+    if client is not None and not isinstance(client, Client):
+        raise TypeError(f"bsonic.set_default_client() takes a bsonic.Client or None, got {type(client).__name__}")
+    _default = client
+
+
+def current_client() -> Client:
+    """The client a model call without one would use: the innermost ``use()`` scope's, else the default.
+
+    For what is not a model call: transactions, sessions, batch writers, change streams and the
+    dict-level API take a client of their own.
+
+    Example::
+
+        async with bsonic.current_client().transaction() as tx:
+            tx.create(User(email="cy@example.com", name="Cy"))
+
+    Raises:
+        RuntimeError: No ``use()`` scope is active and no process-wide default is set.
+    """
+    client = _SCOPED.get()
+    if client is None:
+        client = _default
+        if client is None:
+            raise RuntimeError(
+                "bsonic.current_client(): no client is set; set one with `with bsonic.use(client):` "
+                "or `bsonic.set_default_client(client)`, or pass the client where it is needed"
+            )
+    return client
+
+
+def _current() -> Client | None:
+    """The client of model calls without one, or ``None`` when none is set."""
+    client = _SCOPED.get()
+    return client if client is not None else _default
 
 
 def _names(target: Database | Collection | None) -> tuple[str | None, str | None, type | None]:

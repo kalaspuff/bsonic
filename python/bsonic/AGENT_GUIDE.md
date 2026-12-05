@@ -26,7 +26,10 @@ testing · limits of this release.
    `client.model(User)` (a `bsonic.Repository[User]`) for every typed operation. Collect an
    aggregate's queries in a `bsonic.Repository[User]` subclass rather than scattering raw calls.
    Instances a repository read or wrote write themselves: `await user.save()`,
-   `await user.increment(User.visits)`, `await user.delete()`.
+   `await user.increment(User.visits)`, `await user.delete()`. The client is optional in model
+   calls: without it they use the innermost `with bsonic.use(client):` block, else
+   `bsonic.set_default_client(client)` (section 5, "A default client"). Pass it explicitly where
+   an application has several clients.
 3. **Pick the write that states the intent.** `create()` never overwrites (`DocumentAlreadyExistsError`),
    `save()` sends what changed and checks the version, `update()` applies atomic actions without
    a read, `put()` replaces the whole document, `delete()` removes it. Prefer `update()` with
@@ -339,11 +342,48 @@ Cursors are opaque text that cannot change the filter, but are not signed: never
 authorization. `page()` refuses `skip()`/`limit()`, sorts on secret fields (or documents that
 hold one) and on fields whose values MongoDB sorts across types (`str | int`, `Any`, arrays).
 
+### A default client
+
+The client (or session) of `User.get`, `User.find`, `User.aggregate`, `User.create` and
+`user.create()` is optional. A call without one uses the innermost `bsonic.use(client)` block of
+the current context, else the process-wide `bsonic.set_default_client(client)`; with neither, it
+raises `TypeError` before any I/O. A client passed explicitly always wins.
+
+```python
+with bsonic.use(client):  # this block and the tasks created in it; blocks nest
+    user = await User.get(user_id)  # User | None, as User.get(client, user_id)
+    adults = await User.find(User.age >= 18).sort(User.name).all()
+    await User.create(email="bo@example.com", name="Bo")
+    await User(email="cy@example.com", name="Cy").save()  # unbound: through the current client
+    async with bsonic.current_client().transaction() as tx:  # for what is not a model call
+        tx.create(order)
+
+bsonic.set_default_client(client)  # process-wide: any task, thread or event loop
+bsonic.set_default_client(None)  # clears it
+```
+
+- A first positional argument is the client only when it is a `bsonic.Client` or a
+  `bsonic.Session`: `User.get(user_id)` reads the id. `None` is never "no client":
+  `User.find(None)` raises `TypeError`, and `bsonic.use()` refuses `None` and sessions.
+- Instances read or written without a client stay bound to the client that did it, also after
+  the block. Methods of instances nothing read or wrote use the current client, as
+  `client.model(User).save(user)` would.
+- Concurrent tasks do not see each other's blocks; a thread sees one only through a copied
+  context (`asyncio.to_thread` copies it, and `threading.Thread` does on free-threaded 3.14+).
+- Web applications: a `use()` block in the lifespan does not reach request handlers (another
+  task); call `set_default_client(client)` there and `set_default_client(None)` before the
+  client closes, or wrap requests in `use()` with a middleware.
+- In `run_transaction`'s function, pass the session: a call without a client is not in the
+  transaction.
+- Tests: wrap each test in `with bsonic.use(memory_client):` (section 17).
+- Repository subclasses (`UserRepository(client)`), transactions, batch writers and collections
+  keep taking the client explicitly.
+
 ## 6. Writing
 
 | Call | MongoDB | Refused with |
 | --- | --- | --- |
-| `users.create(user)`, `User.create(client, **values)`, `user.create(client)` | `insertOne` | `DocumentAlreadyExistsError`, `UniqueConstraintError` |
+| `users.create(user)`, `User.create(client, **values)`, `user.create(client)` (the client optional) | `insertOne` | `DocumentAlreadyExistsError`, `UniqueConstraintError` |
 | `users.put(user)` | `replaceOne` with upsert, by id | `UniqueConstraintError` |
 | `users.save(user)` / `user.save()` | new: `create()`; loaded: `updateOne` of what changed, filtered on id and version read | `DocumentNotFoundError`, `VersionConflictError` |
 | `users.update(user or id, *actions)` / `user.update(...)` | `findOneAndUpdate`, returns the stored result | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard) |
@@ -357,7 +397,9 @@ hold one) and on fields whose values MongoDB sorts across types (`str | int`, `A
   `$setOnInsert`). `update()` of an instance with unsaved assignments raises `ValueError`.
 - Instance shortcuts: `user.increment(User.visits)`, `user.decrement(...)`,
   `user.add(User.roles, "admin")`, `user.update(*actions)`, `user.refresh()`, `user.delete()`,
-  `user.is_loaded`. Unbound instances (new, `copy()`, `from_document()`) raise `RuntimeError`.
+  `user.is_loaded`. Unbound instances (new, `copy()`, `from_document()`, unpickled) go through
+  the current client (`bsonic.use()`, `set_default_client()`) as `client.model(User)` would, and
+  raise `RuntimeError` without one.
 - Writes by filter: `find_one_and_update(condition, *actions, sort=...)`,
   `find_one_and_delete(condition, sort=...)`, `update_many(condition, *actions)`,
   `delete_many(condition)` (`bsonic.raw_filter({})` for every document). They run no hooks.
@@ -619,6 +661,10 @@ async def test_signup(client: bsonic.Client) -> None:
         await User.create(client, email="ada@example.com", name="Bob")
 ```
 
+- Code under test that calls models without a client: enter `with bsonic.use(client):` in the
+  fixture and yield inside it (pytest-asyncio runs the test in the fixture's context); tests stay
+  apart. Avoid
+  `set_default_client()` in tests: it is shared by the whole process.
 - `testing.inject_fault(client, commands="insert", error="not_primary", times=2)`; also
   `close_connection=True`, `lose_response=True` (applied, answer lost), `write_concern_error=64`,
   `latency=0.5`; `testing.clear_faults(client)`. Commands are MongoDB's: model updates and

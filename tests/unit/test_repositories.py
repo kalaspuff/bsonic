@@ -149,6 +149,42 @@ async def test_unbound_instances_name_the_call_to_use(client: bsonic.Client) -> 
         await client.model(User).save(Note(title="t"))  # type: ignore[arg-type]
 
 
+def test_model_calls_take_the_client_passed_then_the_scope_then_the_default() -> None:
+    scoped, default, explicit = bsonic.Client(URI), bsonic.Client(URI), bsonic.Client(URI)
+    session = explicit.start_session()
+    raw = bsonic.raw_pipeline([{"$match": {"name": "Ada"}}])
+    try:
+        bsonic.set_default_client(default)
+        assert User.find()._repository is default.model(User)
+        assert User.aggregate()._repository is default.model(User)
+        with bsonic.use(scoped):
+            assert User.find(User.age > 3)._repository is scoped.model(User)
+            assert User.aggregate(raw)._repository is scoped.model(User)
+            assert User.find(explicit, User.age > 3)._repository is explicit.model(User)
+            assert User.find(session)._repository is session.model(User)
+            assert User.aggregate(explicit, raw)._repository is explicit.model(User)
+            assert User.aggregate(session)._repository is session.model(User)
+            with bsonic.use(explicit):
+                assert bsonic.current_client() is explicit
+            assert bsonic.current_client() is scoped
+        assert bsonic.current_client() is default
+        bsonic.set_default_client(None)
+        with pytest.raises(RuntimeError, match=r"^bsonic\.current_client\(\): no client is set"):
+            bsonic.current_client()
+        with pytest.raises(TypeError, match=r"^User\.find\(\) needs a client: pass one \(`User\.find\(client, "):
+            User.find()
+    finally:
+        bsonic.set_default_client(None)
+
+
+async def test_unbound_instances_write_through_the_current_client(client: bsonic.Client) -> None:
+    user = User(email="a@example.com", name="A")
+    with bsonic.use(client):
+        assert bsonic.models._repository_of(user, "save") is client.model(User)
+    with pytest.raises(RuntimeError, match=r"no client is set: .*or set one with `with bsonic\.use\(client\):`"):
+        await user.save()
+
+
 def test_models_declare_what_queries_do_with_documents_that_do_not_fit() -> None:
     def keep(error: bsonic.DocumentDecodeError) -> None:
         return None

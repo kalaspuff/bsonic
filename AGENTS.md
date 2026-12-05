@@ -235,7 +235,10 @@ what exists, and links to the docs.
 * Threads or Tokio runtimes outside the binding's runtime module; calling into Python (or taking
   the GIL) from Rust threads.
 * Holding a `parking_lot` lock across `.await`.
-* Long timeouts in tests; `time.sleep` in async code; global mutable state in Python modules.
+* Long timeouts in tests; `time.sleep` in async code; global mutable state in Python modules. The
+  one exception is the process-wide default client of `bsonic.set_default_client()` (`_default` in
+  `client.py`, [ADR 0026](docs/adr/0026-a-default-client-for-model-calls.md)); add no other, and
+  keep that one a single reference that an assignment replaces.
 * Logging document contents or key values (they may contain personal data).
 * Weakening validation to make a test pass.
 * Committing MongoDB binaries, or anything under `spikes/` into the build, lint or CI.

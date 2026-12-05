@@ -1,4 +1,4 @@
-# 0026: Batches settle an instance's earlier unknown write before they send its new one, and `WriteOutcomeUnknownError.document` is the document found
+# 0027: Batches settle an instance's earlier unknown write before they send its new one, and `WriteOutcomeUnknownError.document` is the document found
 
 Status: Accepted
 

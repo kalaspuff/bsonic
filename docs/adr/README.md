@@ -23,16 +23,17 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0011](0011-change-streams.md) | Change streams read as raw batches, resumed by bsonic as MongoDB's drivers resume them | Accepted |
 | [0012](0012-typed-paths-compiled-against-the-schema.md) | Typed paths build conditions and updates, compiled against the model's schema | Accepted |
 | [0013](0013-read-preference-and-concerns.md) | Read preference, read concern and write concern per client, database, collection and call, checked before anything is sent | Accepted |
-| [0014](0014-repositories.md) | Repositories read and write models, with conditional writes of one document explained on failure | Accepted |
+| [0014](0014-repositories.md) | Repositories read and write models, with conditional writes of one document explained on failure | Accepted, amended by 0026 |
 | [0015](0015-indexes-declared-on-models.md) | Indexes and shard keys declared on models, named as MongoDB names them, created and never dropped by `ensure_indexes()` | Accepted |
 | [0016](0016-observability.md) | Every operation runs through one path that observes it only when something asks: spans per command in OpenTelemetry's conventions, three measurements, retries from connection checkouts, never values | Accepted |
 | [0017](0017-batch-writes.md) | Batches give each write its own outcome on every MongoDB version: one `bulkWrite` on 8.0, a request per conditional write before | Accepted |
 | [0018](0018-no-unsafe-code.md) | No `unsafe` code in either crate: instances are built with safe PyO3 calls, since a bug must raise rather than crash | Accepted |
 | [0019](0019-in-memory-mongodb.md) | An in-memory MongoDB behind the backend port, answering what bsonic sends and refusing the rest by name | Accepted, amended by 0025 |
 | [0020](0020-pydantic-models.md) | Pydantic models built in Rust as `model_construct()` builds them when that gives what validation would, and validated by pydantic per document otherwise | Accepted |
-| [0021](0021-unknown-write-outcomes.md) | A write sent without an answer is never sent again: it raises `WriteOutcomeUnknownError`, a cancelled one finishes detached, and a model instance settles it with a read | Accepted, amended by 0026 |
+| [0021](0021-unknown-write-outcomes.md) | A write sent without an answer is never sent again: it raises `WriteOutcomeUnknownError`, a cancelled one finishes detached, and a model instance settles it with a read | Accepted, amended by 0027 |
 | [0022](0022-model-change-streams.md) | Model change streams decode raw events by route and entity, join split events, and move their token only past whole changes | Accepted |
 | [0023](0023-model-transactions.md) | Model transactions send prepared writes again rather than run code again, checks write a version, and sessions go where clients go | Accepted |
-| [0024](0024-model-aggregations.md) | Model aggregations are immutable builders whose paths follow the documents of each stage, with results decoded by result models' plans | Accepted, amended by 0025 |
+| [0024](0024-model-aggregations.md) | Model aggregations are immutable builders whose paths follow the documents of each stage, with results decoded by result models' plans | Accepted, amended by 0025 and 0026 |
 | [0025](0025-in-memory-collations.md) | The in-memory MongoDB keeps refusing collations other than the simple one, since a server's come from ICU 57.1 | Accepted |
-| [0026](0026-batches-settle-unknown-writes.md) | Batches settle an instance's earlier unknown write before they send its new one, and `WriteOutcomeUnknownError.document` is the document found | Accepted |
+| [0026](0026-a-default-client-for-model-calls.md) | A default client for model calls: `bsonic.use(client)` (a scope of the current context) and `bsonic.set_default_client(client)` (process-wide); a client passed explicitly wins | Accepted |
+| [0027](0027-batches-settle-unknown-writes.md) | Batches settle an instance's earlier unknown write before they send its new one, and `WriteOutcomeUnknownError.document` is the document found | Accepted |
