@@ -72,6 +72,7 @@ testing · limits of this release.
 
 ## 2. A complete program
 
+<!-- check: script -->
 ```python
 import asyncio
 from datetime import datetime
@@ -182,6 +183,8 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 
 ### Validators, hooks and shapes
 
+<!-- check-setup-file: scripts/guide_setups/agent_guide.txt -->
+<!-- check -->
 ```python
 class Booking(bsonic.Model, collection="bookings"):
     starts: Attr[datetime]
@@ -218,6 +221,10 @@ class Booking(bsonic.Model, collection="bookings"):
 
 ### Stored properties and what changed
 
+<!-- check-setup
+article = await Article.create(client, title="Hello")
+-->
+<!-- check -->
 ```python
 class Article(bsonic.Model, collection="articles"):
     title: Attr[str]
@@ -243,13 +250,21 @@ bsonic.changed(article)  # frozenset of the fields save() would write ("title", 
 
 ### References between models
 
+<!-- check-setup
+ada = await Customer.create(client, name="Ada")
+ada_id = ada.id
+urgent = await Tag.create(client, name="urgent")
+-->
+<!-- check -->
 ```python
 class Order(bsonic.Model, collection="orders"):
     customer: Attr[bsonic.Ref[Customer]] = field(index=True)  # stores the customer's id
     tags: Attr[list[bsonic.Ref[Tag]]] = field(default_factory=list)
 
 
-order = await Order.create(client, customer=bsonic.Ref(ada))  # or bsonic.Ref(Customer, ada_id)
+order = await Order.create(
+    client, customer=bsonic.Ref(ada), tags=[bsonic.Ref(urgent)]
+)  # or bsonic.Ref(Customer, ada_id)
 customer = await order.customer.fetch()  # Customer | None, one read when asked
 order.customer.id  # the id (typed Any)
 orders = await Order.find(client, Order.customer == ada).all()  # conditions take an instance, ref or id
@@ -269,6 +284,7 @@ orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)
 
 ### Polymorphic models
 
+<!-- check -->
 ```python
 class Payment(bsonic.Model, collection="payments", type_attribute="kind"):  # default "_type"
     amount: Attr[Decimal]
@@ -284,6 +300,7 @@ of unknown entities.
 
 ### Indexes and shard keys
 
+<!-- check -->
 ```python
 class Member(bsonic.Model, collection="members"):
     email: Attr[str] = field(unique=True)
@@ -313,6 +330,10 @@ class Member(bsonic.Model, collection="members"):
 
 ### Pydantic models
 
+<!-- check-setup
+ada = await Customer.create(client, email="ada@example.com", name="Ada")
+-->
+<!-- check: alone -->
 ```python
 from typing import Annotated
 from pydantic import BaseModel, Field
@@ -377,6 +398,10 @@ when built.
 
 ## 5. Reading
 
+<!-- check-setup
+await User.create(client, email="vip@example.com", name="Vip", age=40, tags=["vip"])
+-->
+<!-- check -->
 ```python
 users = client.model(User)  # the same repository on every call
 
@@ -413,6 +438,7 @@ Builders return new queries: `filter()`, `sort()`, `limit()`, `skip()`, `batch_s
 `prefetch(n)` (batches read ahead, default 1), `hint(User.by_email)`, `comment()`,
 `timeout(seconds)`, `on_decode_error(policy)`, `page_size()`, `after(cursor)`.
 
+<!-- check -->
 ```python
 recent = users.find(User.age >= 18).sort(User.created_at.desc()).page_size(50)
 page = await recent.page()  # page.items, page.cursor (None on the last page)
@@ -441,6 +467,10 @@ The client (or session) of `User.get`, `User.find`, `User.aggregate`, `User.crea
 the current context, else the process-wide `bsonic.set_default_client(client)`; with neither, it
 raises `TypeError` before any I/O. A client passed explicitly always wins.
 
+<!-- check-setup
+order = Order(customer=bsonic.Ref(ada))
+-->
+<!-- check -->
 ```python
 with bsonic.use(client):  # this block and the tasks created in it; blocks nest
     user = await User.get(user_id)  # User | None, as User.get(client, user_id)
@@ -500,6 +530,13 @@ bsonic.set_default_client(None)  # clears it
 
 ## 7. Unique values and versions
 
+<!-- check-setup
+members = client.model(Member)
+await client.ensure_indexes(Member)
+email = "m@example.com"
+org = bsonic.ObjectId()
+-->
+<!-- check -->
 ```python
 try:
     await members.create(Member(email=email, org_id=org, number=7))
@@ -519,6 +556,17 @@ again a write that was applied. A write that must apply exactly once needs a ver
 
 ## 8. Batches
 
+<!-- check-setup
+order = Order(customer=bsonic.Ref(ada))
+new_users = [User(email="n1@example.com", name="N1")]
+users_to_write = [User(email="w1@example.com", name="W1")]
+other_id = bsonic.ObjectId()
+account = await Account.create(client, balance=100)
+amount = 10
+cart = await Cart.create(client)
+old_cart = await Cart.create(client)
+-->
+<!-- check -->
 ```python
 result = await users.batch_create(new_users)  # result.created
 await users.batch_put(users_to_write)  # .created, .replaced
@@ -547,6 +595,12 @@ transactions for writes that must apply once.
 
 ## 9. Transactions and sessions
 
+<!-- check-setup
+source = await Account.create(client, balance=100)
+target = await Account.create(client, balance=0)
+fees = await Account.create(client)
+-->
+<!-- check -->
 ```python
 async with client.transaction() as tx:  # sent when the block ends; a block that raises sends nothing
     tx.update(source, Account.balance.decrement(amount), condition=Account.balance >= amount)
@@ -569,6 +623,7 @@ async with client.transaction() as tx:  # sent when the block ends; a block that
 
 ## 10. Aggregations
 
+<!-- check -->
 ```python
 class CityStats(bsonic.Document):
     city: Attr[str | None] = field(stored_name="_id")  # None: the users without an address
@@ -601,6 +656,21 @@ through `let(name=value)` and `$$name`. Options: `allow_disk_use()`, `batch_size
 
 ## 11. Change streams
 
+<!-- check-setup
+from bsonic import Attr
+
+
+async def notify(order: object) -> None: ...
+
+
+class Checkpoints:
+    async def store(self, token: object) -> None: ...
+
+
+checkpoints = Checkpoints()
+saved = "..."
+-->
+<!-- check: alone, types -->
 ```python
 class Order(bsonic.Model, collection="orders", change_stream_images=True):
     status: Attr[str]
@@ -608,7 +678,7 @@ class Order(bsonic.Model, collection="orders", change_stream_images=True):
 
 async with client.model(Order).watch(full_document="when_available") as stream:
     async for change in stream:  # bsonic.Change[Order]
-        if change.operation_type == "update" and change.update.touches(Order.status):
+        if change.operation_type == "update" and change.update and change.update.touches(Order.status):
             await notify(change.new)
         await checkpoints.store(change.resume_token.to_text())  # after the effect: at least once
 
@@ -624,6 +694,11 @@ and `client.watch()` give dict events.
 
 ## 12. Collections of dicts
 
+<!-- check-setup
+email = "ada@example.com"
+user_id = bsonic.ObjectId()
+-->
+<!-- check: alone -->
 ```python
 users = client["app"]["users"]  # or client.database("app").collection("users")
 await users.insert_one({"email": "ada@example.com"})  # .inserted_id; the dict is not changed
@@ -644,11 +719,21 @@ Also `insert_many`, `update_many`, `delete_one`, `delete_many`, `count_documents
 
 ## 13. Read preference and concerns
 
+<!-- check-setup
+from bsonic import Attr
+
+uri = "mongodb://localhost:27017"
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str]
+-->
+<!-- check: alone -->
 ```python
 client = bsonic.Client(uri, write_concern=bsonic.WriteConcern.majority(timeout=5))
 reports = client["app"]["orders"].with_options(read_preference=bsonic.ReadPreference.secondary_preferred())
 await reports.find({}, read_concern="majority").to_list()
-User.find(client, ...)  # repositories: client.model(User).with_options(read_preference="nearest")
+User.find(client, User.email.exists())  # repositories: client.model(User).with_options(read_preference="nearest")
 ```
 
 Client, database, collection and call: the narrowest one applies. `w=0` is refused (every write's
@@ -701,6 +786,15 @@ server errors add `.code`, `.code_name`, `.labels`, `.details`. Messages never q
 
 ## 16. Observability
 
+<!-- check-setup
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+async def handle_request() -> None: ...
+-->
+<!-- check: alone -->
 ```python
 import logging
 
@@ -744,11 +838,21 @@ bsonic_index_modules = ["myapp.models"]  # ensure these models' indexes for each
 # bsonic_server_version = "7.0" / bsonic_topology = "standalone" choose what memory answers as
 ```
 
+<!-- check: script -->
 ```python
 # conftest.py (the root of the tests)
 pytest_plugins = ["bsonic.testing.pytest"]
 ```
 
+<!-- check-setup
+from bsonic import Attr, field
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+-->
+<!-- check: alone -->
 ```python
 # test_signup.py
 import pytest
@@ -775,6 +879,15 @@ async def test_signup_refuses_a_taken_email() -> None:
   left out, so a test's own model is named: `ensure_indexes(Local)`).
 - Without the plugin, a fixture does the same by hand:
 
+<!-- check-setup
+import bsonic
+from bsonic import Attr
+
+
+class User(bsonic.Model, collection="users"):
+    name: Attr[str]
+-->
+<!-- check: script -->
 ```python
 import pytest
 
