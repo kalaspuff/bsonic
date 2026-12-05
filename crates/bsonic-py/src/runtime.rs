@@ -240,9 +240,10 @@ impl<F: Future> Future for CatchUnwind<F> {
 /// How the runtime's threads wake an event loop.
 enum Wake {
     /// Write one byte to a socket pair whose other end the loop watches with `add_reader`. Both
-    /// ends are closed together, under the lock that writes take, once the loop is closed (see
-    /// [`release_closed`]): no write ever meets a closed peer, and a closed loop that something
-    /// keeps alive keeps no file descriptors open.
+    /// ends are closed together, under the lock that writes take, when the loop lets go of its
+    /// [`Reader`] (as it closes, on its own thread, or when it is freed): no write ever meets a
+    /// closed peer, a closed loop that something keeps alive keeps no file descriptors open, and
+    /// no other thread closes a socket that the loop may still poll.
     #[cfg(unix)]
     Socket(Mutex<Option<Sockets>>),
     /// `loop.call_soon_threadsafe(port.drain)` from a blocking thread (needs the GIL). Weak
@@ -346,6 +347,40 @@ pub struct Port {
     next_id: AtomicU64,
     event_loop: Py<PyWeakrefReference>,
     pid: u32,
+    /// The thread that last registered the loop's port: the one that runs the loop
+    /// ([`release_closed`]).
+    owner: Mutex<Weak<()>>,
+}
+
+/// The callback of a loop's reader (`loop.add_reader`) on its port's socket: drains the port.
+///
+/// The loop holds it for as long as it watches the socket, and lets go of it as it closes (on the
+/// loop's thread: uvloop as it stops the reader's poll handle, asyncio's selector loops once their
+/// selector is closed) or when it is freed: then the socket pair is closed. Closing it any earlier,
+/// or on another thread, could close a socket that the loop still polls: uvloop says it is closed
+/// before it stops its handles, and without the GIL another thread runs in between (#65).
+#[cfg(unix)]
+#[pyclass(frozen, module = "bsonic._core")]
+pub struct Reader {
+    port: Py<Port>,
+}
+
+#[cfg(unix)]
+#[pymethods]
+impl Reader {
+    fn __call__(&self, py: Python<'_>) -> PyResult<()> {
+        Port::drain(self.port.bind(py))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if let Some(Wake::Socket(sockets)) = self.port.get().shared.wake.get() {
+            let pair = sockets.lock().take();
+            drop(pair);
+        }
+    }
 }
 
 #[pymethods]
@@ -505,6 +540,8 @@ impl Canceller {
 thread_local! {
     /// The port of the event loop that last made a call on this thread.
     static CURRENT: RefCell<Option<Py<Port>>> = const { RefCell::new(None) };
+    /// This thread, for the ports of the loops it runs ([`Port::owner`]): gone once it exited.
+    static THREAD: Arc<()> = Arc::new(());
 }
 
 static GET_RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -533,7 +570,11 @@ fn port_for<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<'py
     }
     let registry = ports(py)?;
     let port = match registry.call_method1(intern!(py, "get"), (event_loop,))?.cast_into::<Port>() {
-        Ok(port) if serves(&port, event_loop, pid) => port,
+        Ok(port) if serves(&port, event_loop, pid) => {
+            // Another thread runs the loop now (or this one, after another loop).
+            *port.get().owner.lock() = THREAD.with(Arc::downgrade);
+            port
+        }
         _ => {
             release_closed(registry)?;
             let port = create_port(event_loop, pid)?;
@@ -549,11 +590,15 @@ fn port_for<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<'py
 
 /// Releases what the ports of closed event loops hold: their pending calls, whose futures nobody
 /// can await any more and would keep the loop (and, through the registry, the port) alive for
-/// good (asyncio drops the callbacks of a closed loop too; their tasks finish on their own), the
-/// outcomes of calls that finished meanwhile, and their socket pairs, which a closed loop that
-/// something else keeps alive (a framework that keeps a reference to every loop it ran) would
-/// otherwise keep open. The ports leave the registry. It runs when a loop registers its port, so
-/// at most the loops closed since the last registration hold their sockets.
+/// good (asyncio drops the callbacks of a closed loop too; their tasks finish on their own), and
+/// the outcomes of calls that finished meanwhile. The ports leave the registry. It runs when a
+/// loop registers its port. (Their socket pairs closed as the loops let go of their [`Reader`].)
+///
+/// Only the ports of the loops this thread ran, or whose thread exited: a loop says it is closed
+/// as its `close()` starts, and the futures of another thread's loop, freed here, could free its
+/// tasks, whose coroutines then finish on this thread and may call the loop (cancel a timer)
+/// while its thread closes it. The others stay registered until their thread registers another
+/// loop, or until the loop is freed.
 ///
 /// It goes over a copy of the registry's dict (weak references to loops, and their ports), taken
 /// in one step: before Python 3.15 `WeakKeyDictionary.items()` iterates the dict itself in Python
@@ -562,10 +607,12 @@ fn release_closed(registry: &Bound<'_, PyAny>) -> PyResult<()> {
     let py = registry.py();
     let entries = registry.getattr(intern!(py, "data"))?.cast_into::<PyDict>()?.copy()?;
     let mut closed = Vec::new();
+    let this = THREAD.with(Arc::downgrade);
     for (reference, port) in entries.iter() {
         let event_loop = reference.call0()?;
         if !event_loop.is_none()
             && let Ok(port) = port.cast_into::<Port>()
+            && releasable(port.get(), &this)
             && event_loop.call_method0(intern!(py, "is_closed"))?.is_truthy()?
         {
             closed.push((event_loop, port));
@@ -581,13 +628,15 @@ fn release_closed(registry: &Bound<'_, PyAny>) -> PyResult<()> {
         drop(converting);
         let finished = std::mem::take(&mut *port.shared.finished.lock());
         drop(finished);
-        #[cfg(unix)]
-        if let Some(Wake::Socket(sockets)) = port.shared.wake.get() {
-            let pair = sockets.lock().take();
-            drop(pair);
-        }
     }
     Ok(())
+}
+
+/// Whether [`release_closed`] on the thread `this` may release `port`: this thread runs its loop,
+/// or the thread that did has exited.
+fn releasable(port: &Port, this: &Weak<()>) -> bool {
+    let owner = port.owner.lock();
+    Weak::ptr_eq(&owner, this) || owner.strong_count() == 0
 }
 
 fn create_port<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<'py, Port>> {
@@ -611,12 +660,14 @@ fn create_port<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<
             next_id: AtomicU64::new(0),
             event_loop: PyWeakrefReference::new(event_loop)?.unbind(),
             pid,
+            owner: Mutex::new(THREAD.with(Arc::downgrade)),
         },
     )?;
     #[cfg(unix)]
     {
         let fd = reader.as_raw_fd();
-        match event_loop.call_method1(intern!(py, "add_reader"), (fd, port.getattr(intern!(py, "drain"))?)) {
+        let callback = Reader { port: port.clone().unbind() };
+        match event_loop.call_method1(intern!(py, "add_reader"), (fd, callback)) {
             Ok(_) => {
                 let _ = shared.wake.set(Wake::Socket(Mutex::new(Some(Sockets { reader, writer }))));
                 return Ok(port);

@@ -18,7 +18,13 @@ bsonic has the same needs, and documents larger than DynamoDB's items.
   exception), queued on the event loop's `Port`.
 * A `Port` per event loop owns the completion queue and a socket pair whose read end the loop
   watches (`loop.add_reader`); loops without `add_reader` (the Windows proactor loop) are woken
-  with `call_soon_threadsafe` from a blocking thread instead.
+  with `call_soon_threadsafe` from a blocking thread instead. The socket pair belongs to the
+  reader callback the loop holds (`Reader`), and closes when the loop lets go of it: as it
+  closes, on its own thread, or when it is freed. A loop says it is closed as its `close()`
+  starts (uvloop before it stops polling), so no other thread may close it, nor free the futures
+  of a closed loop, whose tasks could then call the loop while it closes: a thread releases the
+  pending calls of the closed loops it ran when it registers another loop, and those of loops
+  whose thread exited (#65).
 * Results are built on the loop's thread for about 5 ms at a time (`STEP_BUDGET`): the
   documents of a batch decode in steps (`Deferred::in_steps`, `BatchDecoder`), and the loop
   runs other tasks between the steps. dynamoxy's 1 ms steps cost more here: CPython's garbage
