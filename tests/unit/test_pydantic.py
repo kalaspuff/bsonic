@@ -900,6 +900,18 @@ def test_a_pydantic_model_s_id_takes_no_index_of_its_own() -> None:
             id: Annotated[str, bsonic.Indexed()]
 
 
+def test_a_subclass_of_a_pydantic_model_keeps_its_id() -> None:
+    with pytest.raises(TypeError, match=r"Moved: code and id are both declared the id; .*keeps the id of Customer"):
+
+        class Moved(Customer):
+            code: Annotated[str, bsonic.Id()]
+
+    with pytest.raises(TypeError, match=r"Coded: sku and code are both declared the id"):
+
+        class Coded(Item):
+            code: Annotated[str, bsonic.StoredName("_id")]
+
+
 async def test_pydantic_models_with_an_id_of_another_name_run_on_the_in_memory_mongodb() -> None:
     async with memory_client() as client:
         await client.ensure_indexes(Member)

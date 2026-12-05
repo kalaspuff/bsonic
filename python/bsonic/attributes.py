@@ -206,7 +206,8 @@ def field(
             field. Each instance gets its own copy of a mutable one (a list, a dict, a document).
         default_factory: Creates the value when none is given (``list``, ``uuid4``, ...).
         stored_name: The key the field is stored under (default: its name). It cannot be empty,
-            start with ``$`` or contain ``.``.
+            start with ``$`` or contain ``.``. ``"_id"`` makes the field the model's id (as
+            :func:`id_field` does).
         read_names: Keys the field was stored under before a rename: a document without the
             field's key reads it from the first of them it has, and ``save()`` moves it.
         codec: How the value is stored, for a type bsonic does not store itself
@@ -271,17 +272,23 @@ def id_field(
     validators: Sequence[Callable[[Any], Any]] = (),
     description: str | None = None,
 ) -> Any:
-    """Declares the type of a model's id: the field ``id``, stored as ``_id``.
+    """Declares a model's id: the field, stored as ``_id``, that ``get()`` and every write find documents by.
 
     ``bsonic.Model`` declares ``id: Attr[bsonic.ObjectId] = bsonic.id_field(default_factory=
-    bsonic.ObjectId)``; a model redeclares it for another type. Without a default, the id is
-    required in the constructor (a natural key). An id cannot change once stored, and cannot be a
-    list, a tuple or a set (MongoDB refuses arrays as ``_id``).
+    bsonic.ObjectId)``; a model redeclares it for another type, or declares another field the id
+    (``slug: Attr[str] = bsonic.id_field()``), and then has no field ``id``: a field named ``id``
+    that it declares is an ordinary one. Without a default, the id is required in the constructor
+    (a natural key). An id cannot change once stored, and cannot be a list, a tuple or a set
+    (MongoDB refuses arrays as ``_id``). A model has one id.
 
     Example::
 
         class Country(bsonic.Model, collection="countries"):
             id: Attr[str] = bsonic.id_field()  # "SE", "NO", ...
+
+
+        class Product(bsonic.Model, collection="products"):
+            sku: Attr[str] = bsonic.id_field()  # Product.get(client, "lamp-01"); Product.sku == ... is _id
 
     Returns:
         The declaration (type checkers see the field's type).
@@ -375,12 +382,19 @@ def ttl(
 
 @dataclass(frozen=True, slots=True)
 class Id:
-    """Marks the id of a pydantic model: the field ``id``, stored as ``_id`` (as :func:`id_field` declares it).
+    """Marks the id of a pydantic model, stored as ``_id`` (as :func:`id_field` declares it).
 
-    ``bsonic.PydanticModel`` declares an ``ObjectId`` id; a model redeclares it for another type::
+    ``bsonic.PydanticModel`` declares an ``ObjectId`` field ``id``; a model redeclares it for
+    another type, or marks another field the id, and then has no field ``id`` (a field named
+    ``id`` that it declares is an ordinary one)::
 
         class Country(bsonic.PydanticModel, collection="countries"):
             id: Annotated[str, bsonic.Id()]  # a natural key: required
+
+
+        class Account(bsonic.PydanticModel, collection="accounts"):
+            internal_id: Annotated[ObjectId, bsonic.Id()] = Field(default_factory=ObjectId)
+            id: Annotated[str, bsonic.Unique()] = Field()  # the application's id
     """
 
 
@@ -399,7 +413,8 @@ class StoredName:
     """The key a field of a pydantic model is stored under (``field(stored_name=..., read_names=...)``).
 
     Pydantic's aliases name a field in its input and output (an API's JSON); the stored name
-    names it in documents, filters, updates and indexes.
+    names it in documents, filters, updates and indexes. ``StoredName("_id")`` makes the field the
+    model's id (as :class:`Id` does).
 
     Attributes:
         name: The stored key.

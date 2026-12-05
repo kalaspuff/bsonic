@@ -198,7 +198,7 @@ Class keywords:
 
 ### 3.2 The id
 
-Every model has the field `id`, stored as `_id`. `bsonic.Model` declares it as
+Every model has an id, stored as `_id`. By default it is the field `id`: `bsonic.Model` declares
 `id: Attr[bsonic.ObjectId] = bsonic.id_field(default_factory=bsonic.ObjectId)`. A model
 redeclares it to use another type:
 
@@ -231,9 +231,26 @@ class DailyStat(bsonic.Model, collection="daily_stats"):
   `Model[IdT = ObjectId]` each fail one of them; the generic one also makes mypy refuse
   `User.id`). A model that wants its ObjectId typed redeclares it
   ([ADR 0010](../adr/0010-models-in-slots-built-by-rust-plans.md)).
-- The Python name is always `id`. Pydantic treats names with a leading underscore as private,
-  and API clients expect `id`. With one name in every model, `User.get(client, id)` and
-  `user.id` read the same everywhere.
+- Any one field may be the id instead, by name: `bsonic.id_field()` on it, or
+  `field(stored_name="_id")` (`Annotated[..., bsonic.Id()]` or `bsonic.StoredName("_id")` on a
+  pydantic model). The model then has no field `id` (`Model.id` and `instance.id` raise an
+  `AttributeError` that names the id; there is no alias), and a field named `id` that it declares
+  is an ordinary field, stored as `id`. The field named `id` is the id only when no other field is
+  declared one. Everything that knows the id follows the field: `get()`, `batch_get()`, `ids()`,
+  conditions and sorts on its path (compiled to `_id`), the filters of writes, batches and
+  transactions, partial reads, page cursors, shard keys, change events and indexes
+  ([ADR 0030](../adr/0030-the-id-under-any-name.md)):
+
+  ```python
+  class Account(bsonic.Model, collection="accounts"):
+      internal_id: Attr[bsonic.ObjectId] = field(stored_name="_id", default_factory=bsonic.ObjectId)
+      id: Attr[str] = field(unique=True)  # the application's id: an ordinary field
+  ```
+
+- A model has one id. Two fields declared the id, a subclass that declares another than its
+  bases', and an id with `unique=True` or `index=True` (MongoDB's `_id` index is both) are
+  refused when the class is created. Pydantic treats names with a leading underscore as private,
+  so the Python name of the id is never `_id`.
 - Ids are generated when an instance is constructed, not when it is written. The instance has
   its id before `create()`, and every attempt of the insert sends the same id.
 - An id cannot change. MongoDB makes `_id` immutable, of any type but an array or a regular

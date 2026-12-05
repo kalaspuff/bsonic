@@ -76,7 +76,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | `find_one_and_update(..., sort=...)` | `client.model(User).find_one_and_update(condition, *actions, sort=...)` |
 | `aggregate([...])` with dict stages | `User.aggregate(client).match(...).group(...)`, raw stages as `bsonic.raw_pipeline([...])` |
 | Collection and index settings in a model's `Config` or `model_config` | Class keywords (`collection="users"`) and `bsonic.Index(...)` class attributes; `await client.ensure_indexes(User)` as a deployment step |
-| A primary field with a Python name other than `id` | The field must be named `id` ([below](#a-primary-field-with-another-name)) |
+| A primary field with a Python name other than `id` | The same name, declared the id: `bsonic.Id()`, `bsonic.id_field()` or the stored name `_id` ([below](#a-primary-field-with-another-name)) |
 | `Field(alias=...)`, a stored key unlike the attribute | `field(stored_name=...)`, `bsonic.StoredName(...)`, and `read_names=` for the keys before a rename |
 | pydantic validators, constraints | The same ones on `bsonic.PydanticModel`; `field(min_length=..., validators=...)` on native models |
 | `pre_save`, `post_save`, `pre_delete`... | `@bsonic.before_save`, `after_save`, `before_update`, `after_update`, `before_delete`, `after_delete` |
@@ -174,41 +174,52 @@ the old library created them at start-up, that call becomes a step of the deploy
 
 ## A primary field with another name
 
-bsonic's primary key is the field **`id`**, stored as `_id`; it is a new `bsonic.ObjectId` by default,
-and a model redeclares it for another type (`id: Attr[str] = bsonic.id_field()`,
-`id: Annotated[str, bsonic.Id()] = Field()` on a pydantic model, or `default_factory=uuid4`). A field
-of another Python name cannot be the `_id`: `slug: Attr[str] = field(stored_name="_id")`, and
-`bsonic.Id()` or `id_field()` on a field not named `id`, raise `TypeError` when the class is created
-("name it id"). For other fields, `bsonic.StoredName("key")` or `field(stored_name="key")` gives a
-field a stored key unlike its attribute name ([issue #84](https://github.com/kalaspuff/bsonic/issues/84)
-asks for another name for the id).
-
-When the application's code says `slug` everywhere, rename the field to `id` where the data is
-already stored under `_id` (nothing changes in the database), and keep the old name as a read-only
-property until its callers are changed:
+bsonic's id is stored as `_id`, and it is the field `id` unless the model names another: a model
+keeps the Python name its code and API schemas already use for its primary field. `bsonic.Id()` (or
+`bsonic.StoredName("_id")`) on a pydantic model's field, and `bsonic.id_field()` (or
+`field(stored_name="_id")`) on a native model's, make that field the id:
 
 <!-- check -->
 ```python
 class Country(bsonic.PydanticModel, collection="countries"):
-    id: Annotated[str, bsonic.Id()] = Field()  # was `code`: the document's _id
+    code: Annotated[str, bsonic.Id()]  # the document's _id, under the name the code uses
     name: str
 
-    @property
-    def code(self) -> str:  # for callers that still say .code
-        return self.id
 
-
-sweden = await Country.create(client, id="SE", name="Sweden")
-assert sweden.code == "SE" and (await Country.get(client, "SE")) is not None
+sweden = await Country.create(client, code="SE", name="Sweden")
+assert await Country.get(client, "SE") == sweden
+assert await Country.find(client, bsonic.attr(Country.code) == "SE").ids() == ["SE"]  # {"_id": {"$eq": "SE"}}
 ```
 
-Conditions and update paths use `Country.id` (or `bsonic.attr(Country.id)` on pydantic models,
-for type checkers). A natural key that the application chooses has to be given when the instance is
-created (the field is required); `create()` of an id that exists raises `DocumentAlreadyExistsError`,
-which is also how an [idempotency key](constraints-and-concurrency.md#idempotency) works. If the
-old key is not unique and not the stored `_id`, it is a field like another one with
-`field(unique=True)` (a `UniqueConstraintError` for a second document) and the model keeps its
-`ObjectId` id.
+The field named `id` is then free. A common shape keeps the `_id` as an `ObjectId` that only the
+database uses, next to an application id named `id` that the API exposes, with a unique index of
+its own:
+
+<!-- check -->
+```python
+class Account(bsonic.PydanticModel, collection="accounts"):
+    internal_id: Annotated[bsonic.ObjectId, bsonic.Id()] = Field(default_factory=bsonic.ObjectId)
+    id: Annotated[str, bsonic.Unique()] = Field()  # the application's id: stored as id, with the index id_1
+    owner: str
+
+
+await client.ensure_indexes(Account)  # creates id_1; the _id needs none
+account = await Account.create(client, id="acc-7f3k", owner="Ada")
+same = await Account.find(client, bsonic.attr(Account.id) == "acc-7f3k").one()  # reads by the unique index
+assert same.internal_id == account.internal_id
+assert await Account.get(client, account.internal_id) == account  # get() takes the _id
+assert account.model_dump() == {"internal_id": account.internal_id, "id": "acc-7f3k", "owner": "Ada"}
+```
+
+Conditions and update paths use the field by its name (`bsonic.attr(Country.code)` on pydantic
+models, for type checkers), and bsonic sends them as `_id`. (pyright wants `= Field()` on a required
+field named `id`, since type checkers see `PydanticModel`'s `id`, which has a default.) On such a model, `Country.id` raises
+`AttributeError` that names the id: bsonic keeps no alias, so the old ODM's `.id` calls show up at
+the first run rather than reading another field. A natural key that the application chooses has to
+be given when the instance is created (the field is required); `create()` of an id that exists
+raises `DocumentAlreadyExistsError`, which is also how an
+[idempotency key](constraints-and-concurrency.md#idempotency) works. A second document with the
+`id` of `Account` raises `UniqueConstraintError`.
 
 A model with **no** `_id` of its own in the stored data (documents whose `_id` is an `ObjectId` the
 application never reads) needs nothing: `id` is there anyway.

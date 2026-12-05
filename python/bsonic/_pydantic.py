@@ -88,6 +88,7 @@ from bsonic._schema import (
     _check_timedelta,
     _is_immutable,
     check_key,
+    check_same_id,
     finish,
     raise_invalid,
     render,
@@ -210,7 +211,6 @@ class _ModelMetaclass(ModelMetaclass):
             return super().__new__(mcs, name, bases, namespace, **kwargs)
         finally:
             _BUILDING.reset(token)
-
 
     def __getattr__(cls, name: str) -> Any:
         # Called only for names the class does not have: `Model.id` of a model whose id has
@@ -441,6 +441,9 @@ def _install(cls: type[PydanticModel]) -> None:
     _refuse_api_names(name, cls.__pydantic_fields__)  # the fields of plain pydantic bases too
     options: ModelOptions = type.__getattribute__(cls, "__bsonic_options__")
     infos = _infos(cls, is_model=True)
+    for base in cls.__bases__:
+        if isinstance(base, _ModelMetaclass) and base is not PydanticModel:
+            check_same_id(name, base, infos)
     paths: dict[str, Attr[Any]] = {}
     for field_name, declared in infos.items():
         path = _FieldPath(cls, field_name, declared.info.stored_name or field_name)
@@ -1203,8 +1206,10 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
     ``Annotated`` markers (:class:`bsonic.Unique`, :class:`bsonic.StoredName`, ...), and indexes
     are class attributes (``by_city = bsonic.Index("address.city")``).
 
-    Every model has the field ``id``, stored as ``_id``: a new :class:`bsonic.ObjectId` for each
-    new instance, unless the model redeclares it (``id: Annotated[str, bsonic.Id()]``).
+    Every model has an id, stored as ``_id``: the field ``id``, a new :class:`bsonic.ObjectId` for
+    each new instance, unless the model redeclares it (``id: Annotated[str, bsonic.Id()]``) or
+    marks another field the id (``sku: Annotated[str, bsonic.Id()]``), which leaves the model no
+    field ``id``.
     Assignments are validated (``validate_assignment=True``), and model validators run again
     before every write. At runtime ``Customer.name`` is the field's path; type checkers see the
     field's type there, and ``bsonic.attr(Customer.name)`` types it as a path.

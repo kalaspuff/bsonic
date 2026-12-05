@@ -67,7 +67,7 @@ field are markers in its `Annotated[...]`, which pydantic ignores:
 | `bsonic.Version()` | A `str \| None = None` that every write replaces, for optimistic locking (`version()`). |
 | `bsonic.TTL()` | The `datetime` (or `datetime \| None`) that expires the document (`ttl()`). |
 | `bsonic.UseCodec(codec)` | How a type is stored, with a [codec](modeling.md#codecs) (`codec=`). |
-| `bsonic.Id()` | The id: the field `id`, stored as `_id`. |
+| `bsonic.Id()` | The id, stored as `_id` (`id_field()`): the field `id` by default, or the field it marks. |
 
 Pydantic's own options mean what they do for native fields: `default` and `default_factory`,
 `Field(frozen=True)` (pydantic refuses to assign the field, stored or not, with a `ValidationError`
@@ -93,6 +93,17 @@ a default:
 ```python
 class Country(bsonic.PydanticModel, collection="countries"):
     id: Annotated[str, bsonic.Id()] = Field()  # a natural key: required
+    name: str
+```
+
+`bsonic.Id()` (or `bsonic.StoredName("_id")`) on a field of another name makes that field the id:
+the model then has no field `id`, in pydantic's fields too (`model_dump()`, the JSON schema), and a
+field named `id` that it declares is an ordinary one, stored as `id`
+([The id](modeling.md#the-id)):
+
+```python
+class Product(bsonic.PydanticModel, collection="products"):
+    sku: Annotated[str, bsonic.Id()]  # Product.get(client, "lamp"); bsonic.attr(Product.sku) == ... is _id
     name: str
 ```
 

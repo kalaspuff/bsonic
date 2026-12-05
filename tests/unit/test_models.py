@@ -793,6 +793,9 @@ def test_any_field_may_be_the_id() -> None:
     assert repr(product) == "Product(sku='abc', name='Lamp')"
     assert product.copy(name="Desk").sku == "abc"
     assert product.to_dict() == {"sku": "abc", "name": "Lamp"}
+    assert pickle.loads(pickle.dumps(product)) == product
+    assert copy.deepcopy(product).sku == "abc"
+    assert product.copy(sku="xyz").to_document() == {"_id": "xyz", "name": "Lamp"}
     assert (Product.sku == "abc").to_filter() == {"_id": {"$eq": "abc"}}
     assert compile_sort([Product.sku.desc()]) == {"_id": -1}
     with pytest.raises(ValidationError, match="sku: must have a length of at least 3"):
@@ -901,6 +904,14 @@ def test_a_subclass_keeps_the_id_of_its_bases() -> None:
 
         class Renamed(Keyed, collection="renamed"):
             id: Attr[str] = bsonic.id_field()
+
+    class Plain(bsonic.Model, collection="plain"):
+        name: Attr[str]
+
+    with pytest.raises(TypeError, match=r"Moved: code and id are both declared the id; .*keeps the id of Plain"):
+
+        class Moved(Plain):
+            code: Attr[str] = field(stored_name="_id")
 
     with pytest.raises(TypeError, match=r"Embedded\.code: an embedded document has no id"):
 

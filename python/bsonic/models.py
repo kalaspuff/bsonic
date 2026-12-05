@@ -37,6 +37,7 @@ from bsonic._schema import (
     exact_test,
     field_errors,
     is_pydantic,
+    check_same_id,
     raise_invalid,
     resolve_id,
     schema_of,
@@ -645,6 +646,8 @@ class ModelMeta(type):
             own.append(declared)
         if is_model:
             infos = resolve_id(where, infos, _DEFAULT_ID, unique="unique=True", index="index=True")
+            for base in model_bases:
+                check_same_id(where, base, infos)
         if not is_model and not abstract:
             _refuse_indexes_of_embedded(where, infos)
         for attr, value in namespace.items():
@@ -1805,8 +1808,10 @@ class Model(Document, _Persistence, abstract=True):
     """A model: documents of one collection, typed.
 
     Declare the collection with class keywords, and the fields with ``Attr[T]`` annotations. Every
-    model has the field ``id``, stored as ``_id``: a new :class:`bsonic.ObjectId` for each new
-    instance, unless the model redeclares it (``id: Attr[str] = bsonic.id_field()``).
+    model has an id, stored as ``_id``: the field ``id``, a new :class:`bsonic.ObjectId` for each
+    new instance, unless the model redeclares it (``id: Attr[str] = bsonic.id_field()``) or
+    declares another field the id (``sku: Attr[str] = bsonic.id_field()``), which leaves the model
+    no field ``id``.
 
     Class keywords:
         collection: The logical collection name (the client maps it to a physical one).

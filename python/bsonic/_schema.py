@@ -1008,6 +1008,25 @@ def resolve_id(
     return {name: item, **{attr: other for attr, other in infos.items() if attr != name}}
 
 
+def check_same_id(where: str, base: type, infos: Mapping[str, Declared]) -> None:
+    """Refuses a subclass of a concrete model whose id is another field than its base's.
+
+    The documents of a polymorphic model share one collection, and its repositories one id.
+
+    Raises:
+        TypeError: The subclass declares another field the id.
+    """
+    options = type.__getattribute__(base, "__dict__").get("__bsonic_options__")
+    if options is None or options.abstract or not options.is_model:
+        return
+    ids = list(type.__getattribute__(base, "__bsonic_infos__"))[:1]
+    if ids and infos and next(iter(infos)) != ids[0]:
+        raise TypeError(
+            f"{where}: {next(iter(infos))} and {ids[0]} are both declared the id; a model has one id, and a subclass "
+            f"keeps the id of {base.__name__}"
+        )
+
+
 _IMMUTABLE_DEFAULTS: Final = (
     type(None),
     str,
