@@ -25,7 +25,7 @@ checks the examples (scripts/check_typing.py).
 
 Usage::
 
-    uv run python scripts/check_guides.py            # every page
+    uv run python scripts/check_guides.py            # every page, or the pages named
     python scripts/mongodb.py run -- uv run python scripts/check_guides.py --server  # the blocks that need a server
     uv run python scripts/check_guides.py --keep DIR # and keep the programs in DIR
 """
@@ -54,7 +54,7 @@ PAGES = (
 PYTHON_VERSION = "3.12"
 
 MARKER = re.compile(r"^<!-- check(?:: (?P<options>[\w ,]+))? -->\s*$")
-OPTION = re.compile(r"^(?:script|server|raises [A-Z]\w+)$")
+OPTION = re.compile(r"^(?:script|alone|server|raises [A-Z]\w+)$")
 SETUP = re.compile(r"^<!-- check-setup\s*$")
 FENCE = re.compile(r"^```python\s*$")
 # What goes at the top of a module rather than into the body of the async function: classes must
@@ -123,13 +123,14 @@ class Program:
     page: Path
     parts: list[Part] = field(default_factory=list)
     script: bool = False
+    alone: bool = False  # a module of its own, with the setups right before its block
     server: bool = False  # the variant that holds the blocks that need a server
 
     @property
     def name(self) -> str:
         relative = self.page.relative_to(ROOT).with_suffix("")
         name = re.sub(r"\W", "_", str(relative)).strip("_").lower()
-        name = f"{name}_line_{self.parts[0].line}" if self.script else name
+        name = f"{name}_line_{self.parts[-1].line}" if self.script or self.alone else name
         return f"{name}_server" if self.server else name
 
 
@@ -142,6 +143,7 @@ def collect(page: Path) -> list[Program]:
     lines = page.read_text(encoding="utf-8").splitlines()
     module = Program(page)
     scripts: list[Program] = []
+    setups: list[Part] = []  # the setup comments since the last block
     index = 0
     while index < len(lines):
         line = lines[index]
@@ -163,15 +165,21 @@ def collect(page: Path) -> list[Program]:
             part = Part("\n".join(lines[start + 1 : end]), start + 2, "server" in options, raises)
             if "script" in options:
                 scripts.append(Program(page, [part], script=True))
+            elif "alone" in options:
+                # Its own module: the setup comments right before it come along, and stay out of the page's.
+                module.parts = [kept for kept in module.parts if kept not in setups]
+                scripts.append(Program(page, [*setups, part], alone=True, server=part.server))
             else:
                 module.parts.append(part)
+            setups = []
             index = end + 1
             continue
         if SETUP.match(line):
             end = next((at for at in range(index + 1, len(lines)) if lines[at].strip() == "-->"), None)
             if end is None:
                 sys.exit(f"{page.relative_to(ROOT)}:{index + 1}: the check-setup comment is not closed with -->")
-            module.parts.append(Part("\n".join(lines[index + 1 : end]), index + 2))
+            setups.append(Part("\n".join(lines[index + 1 : end]), index + 2))
+            module.parts.append(setups[-1])
             index = end + 1
             continue
         index += 1
@@ -180,6 +188,21 @@ def collect(page: Path) -> list[Program]:
         # The page's program again with its blocks that need a server: it runs only against one.
         programs.append(Program(page, module.parts, server=True))
     return programs
+
+
+def raising_statement(part: Part, tree: ast.Module) -> int | None:
+    """The position of the statement of a block that raises its ``raises`` error.
+
+    It is the last statement that starts before the first comment that names the error (``# TypeError:
+    ...``, on its line or the lines after it), or else the last statement.
+    """
+    if part.raises is None or not tree.body:
+        return None
+    named = re.compile(rf"#\s*{part.raises}\b")
+    comment = next((number for number, text in enumerate(part.code.splitlines(), 1) if named.search(text)), None)
+    if comment is None:
+        return len(tree.body) - 1
+    return max((position for position, node in enumerate(tree.body) if node.lineno <= comment), default=0)
 
 
 def source(program: Program) -> str:
@@ -202,6 +225,7 @@ def source(program: Program) -> str:
             sys.exit(f"{where}:{part.line + (error.lineno or 1) - 1}: {error.msg}")
         assert isinstance(tree, ast.Module)
         lines = part.code.splitlines()
+        raising = raising_statement(part, tree)
         for position, node in enumerate(tree.body):
             # From the decorators on, to the end of the statement's last line (and its comment).
             first = min([node.lineno, *(decorator.lineno for decorator in getattr(node, "decorator_list", []))])
@@ -210,7 +234,7 @@ def source(program: Program) -> str:
             origin = f"# {where}:{part.line + first - 1}"
             if isinstance(node, TOP_LEVEL):
                 top.extend(["", origin, text])
-            elif part.raises and position == len(tree.body) - 1:
+            elif position == raising:
                 expected = part.raises if hasattr(builtins, part.raises) else f"bsonic.{part.raises}"
                 body.extend([origin, "try:", *(f"    {line}" if line else "" for line in text.splitlines())])
                 body.extend(
@@ -271,13 +295,15 @@ def main() -> int:
         action="store_true",
         help="run only the programs that need a server, against BSONIC_TEST_URI (no type checks)",
     )
+    parser.add_argument("pages", nargs="*", type=Path, help="check only these pages (all by default)")
     parser.add_argument("--keep", type=Path, help="write the programs to this directory and keep them")
     arguments = parser.parse_args()
     if arguments.server and not os.environ.get("BSONIC_TEST_URI"):
         sys.exit(
             "--server needs a server: python scripts/mongodb.py run -- uv run python scripts/check_guides.py --server"
         )
-    programs = [program for page in PAGES for program in collect(page)]
+    chosen = {page.resolve() for page in arguments.pages}
+    programs = [program for page in PAGES if not chosen or page in chosen for program in collect(page)]
     if arguments.server:
         programs = [program for program in programs if program.server]
     with tempfile.TemporaryDirectory(prefix="bsonic-guides-") as temporary:

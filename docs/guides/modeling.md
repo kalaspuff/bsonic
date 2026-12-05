@@ -4,6 +4,7 @@ A model is a class whose instances are the documents of one collection. Its fiel
 validated when they are set, and stored as the BSON types their annotations say. Embedded
 documents are classes too.
 
+<!-- check: raises ValidationError -->
 ```python
 from datetime import datetime
 
@@ -121,9 +122,10 @@ Values are validated when an instance is constructed and when a field is assigne
 `ValidationError` lists every problem in `.errors`, one `FieldError(path, message, value)` each.
 Messages never quote values (they may be personal data), and mask the keys of dicts:
 
+<!-- check -->
 ```python
 try:
-    User(name="", age=-1)
+    User(name="", age=-1)  # type: ignore[call-arg]
 except bsonic.ValidationError as error:
     for problem in error.errors:
         print(problem.path, problem.message)  # email is required; name must have a length of ...
@@ -134,6 +136,17 @@ checked, on construction, in `instance.validate()` and before each write (`creat
 `put()`), and raise `ValueError`; a write of an instance they refuse raises `ValidationError` and
 sends nothing:
 
+<!-- check-setup
+from datetime import datetime
+
+from bsonic import Attr
+-->
+<!-- check-setup
+from datetime import datetime
+
+from bsonic import Attr
+-->
+<!-- check: alone -->
 ```python
 class Booking(bsonic.Model, collection="bookings"):
     starts: Attr[datetime]
@@ -162,6 +175,10 @@ and `@bsonic.validator` methods), and keeps the values its validators return. A 
 fails to validate is a `DocumentDecodeError`, which queries raise, skip or replace as
 `on_decode_error=` says ([Documents that do not fit](repositories.md#documents-that-do-not-fit)):
 
+<!-- check-setup
+from bsonic import Attr, field
+-->
+<!-- check: alone -->
 ```python
 class Signup(bsonic.Model, collection="signups", validate_reads=True):
     email: Attr[str] = field(validators=(str.lower,))
@@ -173,6 +190,12 @@ class Signup(bsonic.Model, collection="signups", validate_reads=True):
 Every model has an id, stored as `_id`. By default it is the field `id`: a new `ObjectId` for each
 new instance. A model redeclares it for another type:
 
+<!-- check-setup
+from uuid import UUID, uuid4
+
+from bsonic import Attr
+-->
+<!-- check: alone -->
 ```python
 class Country(bsonic.Model, collection="countries"):
     id: Attr[str] = bsonic.id_field()  # a natural key: required in the constructor
@@ -363,7 +386,7 @@ optional ones work as other types do, and so do references in embedded documents
 <!-- check-setup
 from bsonic import Attr, field
 -->
-<!-- check -->
+<!-- check: alone -->
 ```python
 class Customer(bsonic.Model, collection="customers"):
     name: Attr[str]
@@ -498,6 +521,12 @@ Stored documents outlive the code that wrote them. bsonic reads them as follows:
 * **Anything else** goes through an upgrade, a classmethod marked `@bsonic.upgrade`. It runs only
   for documents that fail to read, gets the document as a `dict` and returns it fixed:
 
+<!-- check-setup
+from typing import Any
+
+from bsonic import Attr
+-->
+<!-- check: alone -->
 ```python
 class User(bsonic.Model, collection="users"):
     age: Attr[int]
@@ -516,6 +545,15 @@ One collection of related shapes, told apart by a field, is a common MongoDB des
 of a model with `entity=` share its collection, and store their entity name in the type
 attribute (`"_type"` by default, `type_attribute=` where the collection is declared):
 
+<!-- check-setup
+from datetime import date
+from decimal import Decimal
+
+from bsonic import Attr
+
+document = {"_id": bsonic.ObjectId(), "kind": "card", "amount": Decimal("9.99"), "last4": "4242"}
+-->
+<!-- check: alone -->
 ```python
 class Payment(bsonic.Model, collection="payments", type_attribute="kind"):
     amount: Attr[Decimal]
@@ -540,6 +578,12 @@ the undeclared keys; when the base is `abstract=True`, such a document cannot be
 A model declares the indexes of its collection: `field(unique=True)`, `field(index=True)` and
 `bsonic.ttl()` on one field, and `bsonic.Index` class attributes for the others.
 
+<!-- check-setup
+from datetime import datetime
+
+from bsonic import Attr, field
+-->
+<!-- check: alone -->
 ```python
 from datetime import timedelta
 
@@ -694,6 +738,13 @@ A write that a unique index refuses raises `UniqueConstraintError`, which names 
 
 ## Shard keys
 
+<!-- check-setup
+from bsonic import Attr, field
+
+customer_id = bsonic.ObjectId()
+order_id = bsonic.ObjectId()
+-->
+<!-- check: alone -->
 ```python
 class Order(bsonic.Model, collection="orders"):
     customer_id: Attr[bsonic.ObjectId]
@@ -728,6 +779,18 @@ A field of a type bsonic does not store itself takes a codec: an object with `va
 (checks an assigned value), `encode()` (to a value bsonic stores) and `decode()` (back).
 Subclass `bsonic.Codec`:
 
+<!-- check-setup
+from dataclasses import dataclass
+
+from bsonic import Attr, field
+
+
+@dataclass
+class Money:
+    cents: int
+    currency: str
+-->
+<!-- check: alone -->
 ```python
 class MoneyCodec(bsonic.Codec[Money]):
     def validate(self, value: object) -> Money:
@@ -824,6 +887,10 @@ collection keep the documents before and after each change, which change streams
 `change.old` and `change.new`; `client.ensure_indexes(Order)` turns that on. See
 [Change streams](change-streams.md#models).
 
+<!-- check-setup
+from bsonic import Attr
+-->
+<!-- check: alone -->
 ```python
 class Order(bsonic.Model, collection="orders", change_stream_images=True):
     status: Attr[str]
