@@ -659,7 +659,8 @@ async def test_signup(client: bsonic.Client) -> None:
 ```
 
 - Code under test that calls models without a client: enter `with bsonic.use(client):` in the
-  fixture and yield inside it; tests stay apart, also concurrent ones. Avoid
+  fixture and yield inside it (pytest-asyncio runs the test in the fixture's context); tests stay
+  apart. Avoid
   `set_default_client()` in tests: it is shared by the whole process.
 - `testing.inject_fault(client, commands="insert", error="not_primary", times=2)`; also
   `close_connection=True`, `lose_response=True` (applied, answer lost), `write_concern_error=64`,

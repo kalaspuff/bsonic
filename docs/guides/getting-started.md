@@ -185,9 +185,9 @@ class DefaultClient:
 ```
 
 Set the default in each worker process, after any `fork()`, as the client itself is created
-there. In tests, wrap each test in `with bsonic.use(memory_client):` (a fixture that yields inside
-the block): tests stay apart, also when they run concurrently in one event loop, while the
-process-wide default would be shared by every test of the process.
+there. In tests, wrap each test in `with bsonic.use(memory_client):`, in a fixture that yields
+inside the block ([a default client per test](testing.md#a-default-client-per-test)): tests stay
+apart, while the process-wide default would be shared by every test of the process.
 
 ## Next
 

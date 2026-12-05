@@ -57,6 +57,31 @@ async def client(store: testing.MemoryStore):
         yield client
 ```
 
+### A default client per test
+
+Code that calls models without a client (`await User.get(user_id)`) gets one from
+`bsonic.use(client)` ([without passing the client](repositories.md#without-passing-the-client)).
+A fixture that wraps each test in a block keeps the tests apart: the block is a context variable,
+so each test, and the tasks it creates, sees only its own client.
+
+```python
+@pytest.fixture
+async def client():
+    async with testing.memory_client() as client:
+        await client.ensure_indexes(User, Order)
+        with bsonic.use(client):
+            yield client
+
+
+async def test_signup(client: bsonic.Client) -> None:
+    await sign_up("ada@example.com", "Ada")  # calls User.create(...) without a client
+    assert await User.find(User.email == "ada@example.com").exists()
+```
+
+pytest-asyncio runs a test in the context its fixtures set up, sync and async fixtures alike.
+Prefer `use()` to `bsonic.set_default_client()` in tests: the process-wide default outlives the
+test unless a fixture clears it, and every test of the process shares it.
+
 ## What it covers
 
 What bsonic sends, the way a server answers it:
