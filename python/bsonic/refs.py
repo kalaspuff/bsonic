@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
     from bsonic.client import Client
     from bsonic.expressions import Path
+    from bsonic.models import _Persistence
     from bsonic.repository import Repository
     from bsonic.session import Session
 
@@ -99,7 +100,9 @@ def _not_fetched(model: type) -> RefNotFetchedError:
     )
 
 
-def _repository[M](model: type[M], client: Client | Session | None, source: Any, call: str) -> Repository[M]:
+def _repository[M: _Persistence](
+    model: type[M], client: Client | Session | None, source: Any, call: str
+) -> Repository[M]:
     """Where a fetch of ``model`` reads: the client passed, else what ``source`` read through, else the current client.
 
     Raises:
@@ -197,6 +200,10 @@ def _id_annotation(target: Any) -> Any:
 async def fetch_refs[M](
     refs: Iterable[Ref[M] | None], /, *, client: Client | Session | None = None
 ) -> dict[Ref[M], M]: ...
+@overload
+async def fetch_refs(
+    refs: Iterable[Ref[Any] | None], /, *, client: Client | Session | None = None
+) -> dict[Ref[Any], Any]: ...
 @overload
 async def fetch_refs[M](
     instances: Iterable[object], path: Path[Ref[M]], /, *, client: Client | Session | None = None

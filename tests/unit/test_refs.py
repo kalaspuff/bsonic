@@ -83,37 +83,37 @@ async def client() -> AsyncIterator[bsonic.Client]:
 
 def test_a_reference_is_built_from_an_instance_or_an_id() -> None:
     ada = Customer(name="Ada")
-    order = Order(customer=ada)
+    order = Order(customer=ada)  # type: ignore[arg-type]
     assert type(order.customer) is Ref
     assert order.customer.model is Customer
     assert order.customer.id == ada.id
     assert order.customer.fetched
     assert order.customer.value is ada
-    by_id = Order(customer=ada.id, product="lamp", tags=[1, 2])
+    by_id = Order(customer=ada.id, product="lamp", tags=[1, 2])  # type: ignore[arg-type]
     assert by_id.customer == order.customer
     assert not by_id.customer.fetched
     assert by_id.product == Ref(Product, "lamp")
     assert by_id.tags == [Ref(Tag, 1), Ref(Tag, 2)]
-    assert Order(customer=str(ada.id)).customer.id == ada.id  # an ObjectId's digits, as its field takes them
+    assert Order(customer=str(ada.id)).customer.id == ada.id  # an ObjectId's digits, as its field takes them  # type: ignore[arg-type]
     assert Order(customer=Ref(ada)).customer.value is ada
-    order.customer = Customer(name="Bob")
-    assert order.customer.value.name == "Bob"
+    order.customer = Customer(name="Bob")  # type: ignore[assignment]
+    assert order.customer.value.name == "Bob"  # type: ignore[union-attr]
 
 
 def test_values_are_checked_against_the_target_id_when_built() -> None:
     with pytest.raises(
         ValidationError, match=r"customer: expected Ref\[Customer\]: a Customer, or its id \(ObjectId\)"
     ):
-        Order(customer="nope")
+        Order(customer="nope")  # type: ignore[arg-type]
     with pytest.raises(ValidationError, match=r"expected Ref\[Customer\] \(a Customer or its id\), got Product"):
-        Order(customer=Product(sku="lamp"))
+        Order(customer=Product(sku="lamp"))  # type: ignore[arg-type]
     with pytest.raises(ValidationError, match=r"expected Ref\[Customer\], got a reference to Product"):
-        Order(customer=Ref(Product, "lamp"))
+        Order(customer=Ref(Product, "lamp"))  # type: ignore[arg-type]
     with pytest.raises(ValidationError, match=r"tags\[0\]: expected Ref\[Tag\]: a Tag, or its id \(int\)"):
-        Order(customer=ObjectId(), tags=["one"])
+        Order(customer=ObjectId(), tags=["one"])  # type: ignore[arg-type]
     with pytest.raises(ValidationError, match=r"product: expected Ref\[Product\]"):
-        Order(customer=ObjectId(), product=12)
-    order = Order(customer=ObjectId())
+        Order(customer=ObjectId(), product=12)  # type: ignore[arg-type]
+    order = Order(customer=ObjectId())  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         order.customer = None  # type: ignore[assignment]
     with pytest.raises(ValueError, match="the id of Product is str, got int"):
@@ -128,7 +128,7 @@ def test_values_are_checked_against_the_target_id_when_built() -> None:
 
 def test_references_are_stored_as_the_target_id_in_its_exact_type() -> None:
     ada = Customer()
-    order = Order(customer=ada, product="lamp", tags=[Ref(Tag, 3)], lines=[Line(product=Product(sku="desk"), qty=2)])
+    order = Order(customer=ada, product="lamp", tags=[Ref(Tag, 3)], lines=[Line(product=Product(sku="desk"), qty=2)])  # type: ignore[arg-type]
     stored = order.to_document()
     assert stored["customer"] == ada.id
     assert type(stored["customer"]) is ObjectId
@@ -167,7 +167,7 @@ def test_copies_keep_the_id_and_pickles_drop_what_was_fetched() -> None:
     unpickled = pickle.loads(pickle.dumps(ref))
     assert unpickled == ref
     assert not unpickled.fetched
-    order = Order(customer=ada)
+    order = Order(customer=ada)  # type: ignore[arg-type]
     assert order.copy().customer == order.customer
 
 
@@ -182,23 +182,23 @@ def test_the_value_of_a_reference_nothing_fetched_is_refused_without_io() -> Non
 
 def test_a_reference_to_a_subclass_of_a_polymorphic_model_becomes_one_to_the_field_model() -> None:
     card = Card(amount=3, last4="4242")
-    refund = Refund(payment=card)
+    refund = Refund(payment=card)  # type: ignore[arg-type]
     assert refund.payment.model is Payment
     assert refund.payment.value is card
-    refund = Refund(payment=Ref(card), card=card)
+    refund = Refund(payment=Ref(card), card=card)  # type: ignore[arg-type]
     assert refund.payment.model is Payment
     assert refund.card is not None
     assert refund.card.model is Card
     with pytest.raises(ValidationError, match=r"card: expected Ref\[Card\] \(a Card or its id\), got Transfer"):
-        Refund(payment=card, card=Transfer())
+        Refund(payment=card, card=Transfer())  # type: ignore[arg-type]
 
 
 def test_references_in_cycles_and_to_their_own_model() -> None:
     root = Category()
-    child = Category(parent=root)
+    child = Category(parent=root)  # type: ignore[arg-type]
     assert child.parent == Ref(root)
     author = Author()
-    book = Book(author=author)
+    book = Book(author=author)  # type: ignore[arg-type]
     author.favorite = book  # type: ignore[assignment]
     assert author.favorite is not None
     assert author.favorite.value is book
@@ -253,7 +253,7 @@ def test_conditions_take_an_instance_a_reference_or_an_id() -> None:
     assert where(Order.product == "lamp") == {"product": {"$eq": "lamp"}}
     assert where(Order.product == None) == {"product": {"$eq": None}}  # noqa: E711
     assert where(Order.tags.contains(Ref(Tag, 1))) == {"tags": {"$eq": 1}}
-    assert where(Order.tags.contains(1)) == {"tags": {"$eq": 1}}
+    assert where(Order.tags.contains(1)) == {"tags": {"$eq": 1}}  # type: ignore[arg-type]
     assert where(Order.lines.elem_match(lambda line: line.product == "lamp")) == {
         "lines": {"$elemMatch": {"product": {"$eq": "lamp"}}}
     }
@@ -269,13 +269,13 @@ def test_conditions_refuse_another_model_or_another_id_type_when_built() -> None
     with pytest.raises(ValidationError, match="got a reference to Tag"):
         Order.product.is_in([Ref(Tag, 1)])  # type: ignore[list-item]
     with pytest.raises(ValidationError, match=r"expected Ref\[Tag\]: a Tag, or its id \(int\)"):
-        Order.tags.contains("one")
+        Order.tags.contains("one")  # type: ignore[arg-type]
 
 
 def test_updates_set_references_as_ids() -> None:
     ada = Customer()
-    assert updated(Order.customer.set(ada)) == {"$set": {"customer": ada.id}}
-    assert updated(Order.tags.append([Ref(Tag, 4), 5])) == {"$push": {"tags": {"$each": [4, 5]}}}
+    assert updated(Order.customer.set(ada)) == {"$set": {"customer": ada.id}}  # type: ignore[call-overload]
+    assert updated(Order.tags.append([Ref(Tag, 4), 5])) == {"$push": {"tags": {"$each": [4, 5]}}}  # type: ignore[list-item]
 
 
 def test_the_dict_level_api_stores_a_reference_as_its_id() -> None:
@@ -335,7 +335,7 @@ async def test_fetch_refs_reads_once_per_model(client: bsonic.Client) -> None:
         await Tag.create(client, id=number)
     await Product.create(client, sku="lamp")
     for index in range(6):
-        await Order.create(
+        await Order.create(  # type: ignore[call-overload]
             client, customer=customers[index % 2].id, product="lamp" if index else "gone", tags=[index % 3, 9]
         )
     orders = await Order.find(client).sort(Order.id).all()
@@ -364,7 +364,7 @@ async def test_fetch_refs_reads_once_per_model(client: bsonic.Client) -> None:
 
 
 async def test_fetch_refs_refuses_misuse_before_any_io(client: bsonic.Client) -> None:
-    orders = [Order(customer=ObjectId())]
+    orders = [Order(customer=ObjectId())]  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="holds int, not references"):
         await bsonic.fetch_refs([Tag(id=1)], Tag.id)  # type: ignore[call-overload]
     with pytest.raises(TypeError, match="takes instances of Order, got Tag"):
@@ -382,7 +382,7 @@ def test_the_garbage_collector_frees_cycles_through_references() -> None:
     assert gc.is_tracked(Ref(Customer, ObjectId()))
     gc.collect()
     author = Author()
-    book = Book(author=author)
+    book = Book(author=author)  # type: ignore[arg-type]
     author.favorite = book  # type: ignore[assignment]  # a cycle through what two references fetched
     del author, book
     assert gc.collect() > 0
