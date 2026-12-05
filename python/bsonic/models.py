@@ -227,13 +227,17 @@ def check_concrete_bases(name: str, bases: Sequence[type]) -> None:
 
 # ---- decorators ------------------------------------------------------------------------------
 
-_MARK: Final = "__bsonic_mark__"
-_HOOKS: Final = ("before_save", "after_save", "before_update", "after_update", "before_delete", "after_delete")
+_MARK: Final = "__bsonic_marks__"
+#: The marks that stand alone: a validator or an upgrade is no event, and stacks with no other mark.
+_ALONE: Final = ("validator", "upgrade")
 
 
 def _mark[F: Callable[..., Any]](function: F, mark: str) -> F:
+    """Adds ``mark`` to the function's marks: stacked decorators each add theirs (#83)."""
     target = getattr(function, "__func__", function)  # a classmethod or staticmethod
-    setattr(target, _MARK, mark)
+    marks: tuple[str, ...] = getattr(target, _MARK, ())
+    if mark not in marks:
+        setattr(target, _MARK, (*marks, mark))
     return function
 
 
@@ -279,6 +283,20 @@ def upgrade[F: Callable[..., Any]](function: F) -> F:
 def before_save[F: Callable[..., Any]](function: F) -> F:
     """Marks a method (sync or async) that runs before the instance is written by ``create()``,
     ``put()`` or ``save()``; it may change the instance, and raising aborts the write.
+
+    The hook decorators stack: a method marked with several runs for each of their events.
+    ``@bsonic.validator`` and ``@bsonic.upgrade`` stack with none of them.
+
+    Example::
+
+        class Plan(bsonic.Model, collection="plans"):
+            price: Attr[int]
+
+            @bsonic.after_save
+            @bsonic.after_update
+            @bsonic.after_delete
+            async def evict(self) -> None:
+                await cache.delete(f"plan:{self.id}")
     """  # noqa: D205
     return _mark(function, "before_save")
 
@@ -317,27 +335,40 @@ def collect_methods(
     cls: type,
 ) -> tuple[list[Callable[[Any], Any]], list[Callable[[dict[str, Any]], dict[str, Any]]], dict[str, list[Any]]]:
     """The validators, upgrades and hooks of a class, its bases' first, by name (overrides win)."""
-    found: dict[str, tuple[str, Any]] = {}
+    found: dict[str, tuple[tuple[str, ...], Any]] = {}
     for klass in reversed(cls.__mro__):
         for name, value in vars(klass).items():
-            mark = getattr(getattr(value, "__func__", value), _MARK, None)
-            if mark is not None:
-                found[name] = (mark, value)
+            marks = getattr(getattr(value, "__func__", value), _MARK, None)
+            if marks:
+                found[name] = (marks, value)
             elif name in found:
                 del found[name]  # overridden without the mark
     validators: list[Callable[[Any], Any]] = []
     upgrades: list[Callable[[dict[str, Any]], dict[str, Any]]] = []
     hooks: dict[str, list[Any]] = {}
-    for name, (mark, _) in found.items():
+    for name, (marks, value) in found.items():
+        alone = next((mark for mark in marks if mark in _ALONE), None)
+        if alone is not None and len(marks) > 1:
+            others = ", ".join(f"@bsonic.{mark}" for mark in marks if mark != alone)
+            raise TypeError(
+                f"{cls.__name__}.{name}: @bsonic.{alone} stacks with no other decorator ({others}): "
+                "give each its own method"
+            )
         bound = getattr(cls, name)
-        if mark == "validator":
-            validators.append(getattr(cls, name))
-        elif mark == "upgrade":
+        if alone == "validator":
+            validators.append(bound)
+        elif alone == "upgrade":
             if not isinstance(_vars_lookup(cls, name), classmethod):
                 raise TypeError(f"{cls.__name__}.{name}: @bsonic.upgrade marks a classmethod")
             upgrades.append(bound)
         else:
-            hooks.setdefault(mark, []).append(getattr(cls, name))
+            if "after_load" in marks and inspect.iscoroutinefunction(getattr(value, "__func__", value)):
+                raise TypeError(
+                    f"{cls.__name__}.{name}: @bsonic.after_load marks a synchronous method (it runs as documents "
+                    "are read): make it a def, or give the async work a method of its own"
+                )
+            for mark in marks:
+                hooks.setdefault(mark, []).append(bound)
     return validators, upgrades, hooks
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import itertools
 import pickle
 import traceback
 from datetime import UTC, datetime, timedelta, timezone
@@ -764,3 +765,88 @@ def test_validate_reads_checks_documents_as_constructing_them_would() -> None:
     assert caught.value.errors[0].path == "slot.__model__"
     # Without it, reads check types only: constraints hold for what the application sets.
     assert User.from_document({"_id": ObjectId(), "email": "A", "name": "", "age": -1}).age == -1
+
+
+# ---- stacked hook decorators ---------------------------------------------------------------------
+
+EVENTS = ("before_save", "after_save", "before_update", "after_update", "before_delete", "after_delete", "after_load")
+
+
+@pytest.mark.parametrize(("outer", "inner"), list(itertools.permutations(EVENTS, 2)))
+def test_stacked_hook_decorators_mark_one_method_for_each_event(outer: str, inner: str) -> None:
+    def evict(self: object) -> None: ...
+
+    class Plan(bsonic.Model, collection="plans"):
+        name: Attr[str]
+        hook = getattr(bsonic, outer)(getattr(bsonic, inner)(evict))
+
+    hooks = schema_of(Plan).hooks
+    assert sorted(hooks) == sorted((outer, inner))
+    assert hooks[outer] == hooks[inner] == [Plan.hook]
+
+
+def test_every_event_hook_decorator_stacks_on_one_method() -> None:
+    class Plan(bsonic.Model, collection="plans"):
+        name: Attr[str]
+
+        @bsonic.before_save
+        @bsonic.before_update
+        @bsonic.before_delete
+        @bsonic.after_save
+        @bsonic.after_update
+        @bsonic.after_delete
+        @bsonic.after_load
+        @bsonic.after_load  # twice: once
+        def touch(self) -> None: ...
+
+        @bsonic.after_save
+        def other(self) -> None: ...
+
+    hooks = schema_of(Plan).hooks
+    assert sorted(hooks) == sorted(EVENTS)
+    assert all(found == [Plan.touch] for event, found in hooks.items() if event != "after_save")
+    assert hooks["after_save"] == [Plan.touch, Plan.other]
+
+
+def test_a_subclass_overrides_the_events_of_a_stacked_hook() -> None:
+    class Plan(bsonic.Model, abstract=True):
+        @bsonic.after_save
+        @bsonic.after_update
+        def evict(self) -> None: ...
+
+    class Priced(Plan, collection="priced"):
+        @bsonic.after_delete
+        def evict(self) -> None: ...
+
+    class Free(Plan, collection="free"):
+        def evict(self) -> None: ...  # without a mark: no hook
+
+    assert schema_of(Priced).hooks == {"after_delete": [Priced.evict]}
+    assert schema_of(Free).hooks == {}
+
+
+def test_validators_and_upgrades_stack_with_no_other_mark() -> None:
+    with pytest.raises(TypeError, match=r"Plan\.check: @bsonic\.validator stacks with no other decorator"):
+
+        class Plan(bsonic.Model, collection="plans"):
+            @bsonic.before_save
+            @bsonic.validator
+            def check(self) -> None: ...
+
+    with pytest.raises(TypeError, match=r"Old\.fix: @bsonic\.upgrade stacks with no other decorator"):
+
+        class Old(bsonic.Model, collection="old"):
+            @bsonic.upgrade
+            @bsonic.after_load
+            @classmethod
+            def fix(cls, document: dict[str, Any]) -> dict[str, Any]:
+                return document
+
+
+def test_after_load_refuses_an_async_method_when_the_class_is_created() -> None:
+    with pytest.raises(TypeError, match=r"Plan\.loaded: @bsonic\.after_load marks a synchronous method"):
+
+        class Plan(bsonic.Model, collection="plans"):
+            @bsonic.after_load
+            @bsonic.after_save
+            async def loaded(self) -> None: ...

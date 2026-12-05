@@ -572,6 +572,52 @@ async def test_hooks_run_around_writes_and_after_reads(models: bsonic.Client) ->
     assert await hooked.get(keep.id) is not None
 
 
+class Cached(bsonic.Model, collection="cached"):
+    name: Attr[str]
+
+    __slots__ = ("evictions",)
+
+    @bsonic.before_save
+    @bsonic.before_update
+    @bsonic.before_delete
+    def check(self) -> None:
+        if self.name == "frozen":
+            raise ValueError("frozen")
+
+    @bsonic.after_save
+    @bsonic.after_update
+    @bsonic.after_delete
+    async def evict(self) -> None:
+        await asyncio.sleep(0)
+        self.evictions = [*getattr(self, "evictions", []), self.name]
+
+
+async def test_one_method_runs_for_each_event_its_stacked_hook_decorators_name(models: bsonic.Client) -> None:
+    cached = models.model(Cached)
+    item = await cached.create(Cached(name="a"))
+    assert item.evictions == ["a"]
+    await item.update(Cached.name.set("b"))
+    assert item.evictions == ["a", "b"]
+    item.name = "c"
+    await item.save()
+    assert item.evictions == ["a", "b", "c"]
+    await cached.update(item, Cached.name.set("d"), returning=False)
+    assert item.evictions == ["a", "b", "c", "c"]  # not refreshed: the name it holds
+    deleted = await item.delete()
+    assert deleted is not None
+    assert item.evictions == ["a", "b", "c", "c", "c"]
+    frozen = await cached.create(Cached(name="x"))
+    frozen.name = "frozen"
+    with pytest.raises(ValueError, match="frozen"):
+        await frozen.save()
+    with pytest.raises(ValueError, match="frozen"):
+        await frozen.update(Cached.name.set("y"))
+    with pytest.raises(ValueError, match="frozen"):
+        await frozen.delete()
+    assert (await stored(models, Cached, frozen.id))["name"] == "x"
+    assert frozen.evictions == ["x"]
+
+
 # ---- queries -------------------------------------------------------------------------------------
 
 

@@ -77,6 +77,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- Hook decorators stack: a method marked `@bsonic.after_save` and `@bsonic.after_update` (or any
+  other set of `before_*`, `after_*` and `after_load`) runs for each of those events, where only
+  the outermost decorator counted before, silently. `@bsonic.validator` and `@bsonic.upgrade`
+  stacked with another decorator, and `@bsonic.after_load` on an `async def`, raise `TypeError`
+  when the class is created ([#83](https://github.com/kalaspuff/bsonic/issues/83)).
 - **In-memory MongoDB**: `$$NOW` is a constant of the command that the optimizer folds, as a
   server's is: an expression of it that fails fails the command before any document is read.
 - **In-memory MongoDB**: it refuses what a server refuses
