@@ -12,13 +12,14 @@ from __future__ import annotations
 import difflib
 import hashlib
 import sys
+import warnings
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bsonic import _core
-from bsonic.collection import Index, _index_keys
+from bsonic.collection import Index, LintCode, _index_keys
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
     from bsonic.collection import Collection
     from bsonic.models import _Persistence
 
-__all__ = ["IndexEntry", "IndexReport", "ShardKey", "declared_models", "desc", "hashed"]
+__all__ = ["IndexEntry", "IndexLint", "IndexReport", "IndexWarning", "ShardKey", "declared_models", "desc", "hashed"]
 
 #: MongoDB's limits: indexes per collection (``_id_`` included) and keys per compound index.
 MAX_INDEXES: Final = 64
@@ -157,6 +158,38 @@ class IndexEntry:
     keys: Mapping[str, int | str]
 
 
+class IndexWarning(UserWarning):
+    """The category of the warnings that ``client.ensure_indexes()`` and ``plan_indexes()`` give about declared indexes.
+
+    An index that starts with the id (it is unique already, so no query needs the index to find
+    a document by it), and an index that another one of the model starts with (the longer one
+    serves every query the shorter one does). They are warnings, not refusals: the indexes are
+    created. Silence one with ``Index(..., allow="id_prefix")`` or ``allow="redundant"``, or all of
+    them with ``warnings.filterwarnings("ignore", category=bsonic.IndexWarning)``;
+    ``report.warnings`` lists them either way.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class IndexLint:
+    """What the lint of declared indexes found, in an :class:`IndexReport`.
+
+    Attributes:
+        collection: The collection's full name (``"app.users"``).
+        index: The index's name.
+        code: ``"id_prefix"`` (the index starts with the id) or ``"redundant"`` (another index
+            starts with its keys): what ``Index(allow=...)`` silences.
+        message: What is wrong, and what to do about it.
+        other: The index that makes it redundant (``None`` for ``"id_prefix"``).
+    """
+
+    collection: str
+    index: str
+    code: LintCode
+    message: str
+    other: str | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class IndexReport:
     """What ``client.ensure_indexes()`` did, or ``client.plan_indexes()`` would do.
@@ -170,6 +203,9 @@ class IndexReport:
         undeclared: Indexes of the collections that no model declares: left alone.
         change_stream_images: The collections (full names) that now keep pre- and post-images
             for change streams, as their models declare (``change_stream_images=True``).
+        warnings: What the lint of the declared indexes found (also given as
+            :class:`IndexWarning` warnings): indexes that start with the id, and indexes that
+            another one starts with. Silenced ones (``Index(allow=...)``) are not listed.
     """
 
     created: tuple[IndexEntry, ...] = ()
@@ -178,6 +214,7 @@ class IndexReport:
     unchanged: tuple[IndexEntry, ...] = ()
     undeclared: tuple[IndexEntry, ...] = ()
     change_stream_images: tuple[str, ...] = ()
+    warnings: tuple[IndexLint, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,7 +394,9 @@ def model_indexes(cls: type) -> tuple[DeclaredIndex, ...]:
                     unique=spec.info.unique or None,
                     expire_after=0 if spec.info.role == "ttl" else None,
                 )
-                declared.append(_resolve(klass, index, f"{klass.__name__}.{spec.name}", scope))
+                # Declared by a field option: no Index of the class's body stands for it.
+                resolved = _resolve(klass, index, f"{klass.__name__}.{spec.name}", scope)
+                declared.append(replace(resolved, source=None))
         bases = [klass] if klass is not root else [klass, *(base for base in klass.__mro__[1:] if _abstract(base))]
         for owner in bases:
             for attr, index in _own(owner, Index):
@@ -719,6 +758,77 @@ def differences(declared: DeclaredIndex, existing: Mapping[str, Any]) -> list[st
     return found
 
 
+def _silence(index: DeclaredIndex, what: str) -> str:
+    """How to silence a warning about ``index``."""
+    if index.source is not None:
+        return f", or silence the warning with allow={what!r} on the Index"
+    return ", or silence the warning with warnings.filterwarnings('ignore', category=bsonic.IndexWarning)"
+
+
+def _serves(longer: DeclaredIndex, shorter: DeclaredIndex) -> bool:
+    """Whether every query that ``shorter`` supports is supported by ``longer`` (it starts with its keys)."""
+    count = len(shorter.keys)
+    if len(longer.keys) <= count:
+        return False
+    if longer.keys[:count] == shorter.keys:
+        return True
+    # One key of a b-tree index is read in either direction.
+    (field, kind), (other, other_kind) = shorter.keys[0], longer.keys[0]
+    return count == 1 and field == other and kind in (1, -1) and other_kind in (1, -1)
+
+
+def lint_indexes(collection: str, declared: Sequence[DeclaredIndex]) -> list[IndexLint]:
+    """What is wrong with the indexes a collection's models declare, which are created all the same.
+
+    * ``id_prefix``: an index that starts with the id. The id is unique and indexed already, so
+      no query needs the index to find a document by it, and the index costs every write.
+      Hashed ids (shard keys) and the index that supports a shard key are left alone.
+    * ``redundant``: an index whose keys another index starts with, with the same partial filter
+      and collation: the longer one serves every query the shorter one does. Unique indexes
+      (which enforce something), TTL indexes and hidden ones (a hidden index is being tried out
+      for removal) are never redundant, and neither is an index beside a hidden one.
+    """
+    found: list[IndexLint] = []
+    for index in declared:
+        if index.declared_by.endswith(".shard_key"):
+            continue  # the index bsonic adds for a shard key
+        id_field = index.fields[0] if index.keys[0][0] == "_id" else None
+        if id_field is not None and index.keys[0][1] != "hashed" and "id_prefix" not in _allowed(index):
+            what = (
+                "duplicates the index every collection has on the id"
+                if len(index.keys) == 1
+                else f"starts with the id ({id_field}), which is unique already, so no query needs this index to "
+                "find a document by it, and it costs every write"
+            )
+            message = f"{index.declared_by}: the index {index.name} {what}; remove it" + _silence(index, "id_prefix")
+            found.append(IndexLint(collection, index.name, "id_prefix", message))
+            continue
+        if index.unique or index.expire_after is not None or index.hidden or "redundant" in _allowed(index):
+            continue
+        if any(kind == "hashed" for _, kind in index.keys):
+            continue
+        for other in declared:
+            if (
+                other is not index
+                and not other.hidden
+                and other.partial_filter == index.partial_filter
+                and other.collation == index.collation
+                and other.expire_after is None
+                and _serves(other, index)
+            ):
+                message = (
+                    f"{index.declared_by}: the index {index.name} is redundant: {other.name} "
+                    f"({other.declared_by}) starts with its keys and serves the same queries; remove it"
+                ) + _silence(index, "redundant")
+                found.append(IndexLint(collection, index.name, "redundant", message, other.name))
+                break
+    return found
+
+
+def _allowed(index: DeclaredIndex) -> tuple[str, ...]:
+    return index.source.allow if index.source is not None else ()
+
+
 @dataclass(slots=True)
 class _CollectionPlan:
     collection: Collection
@@ -727,6 +837,7 @@ class _CollectionPlan:
     adopted: list[IndexEntry]
     unchanged: list[IndexEntry]
     undeclared: list[IndexEntry]
+    lint: list[IndexLint] = dc_field(default_factory=list)
     #: Whether pre- and post-images are to be turned on, and whether the collection exists.
     images: bool = False
     exists: bool = True
@@ -767,7 +878,7 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
         seen.add(collection.full_name)
         declared = model_indexes(model)
         existing = {index["name"]: index for index in await collection.list_indexes()}
-        plan = _CollectionPlan(collection, [], [], [], [], [])
+        plan = _CollectionPlan(collection, [], [], [], [], [], lint_indexes(collection.full_name, declared))
         if type.__getattribute__(model, "__bsonic_options__").change_stream_images:
             info = await _collection_info(collection)
             plan.exists = info is not None
@@ -826,7 +937,18 @@ def _report(plans: Sequence[_CollectionPlan]) -> IndexReport:
         unchanged=tuple(entry for plan in plans for entry in plan.unchanged),
         undeclared=tuple(entry for plan in plans for entry in plan.undeclared),
         change_stream_images=tuple(plan.collection.full_name for plan in plans if plan.images),
+        warnings=tuple(lint for plan in plans for lint in plan.lint),
     )
+
+
+def _warn(plans: Sequence[_CollectionPlan], stacklevel: int) -> None:
+    """Gives the lint of ``plans`` as :class:`IndexWarning` warnings, at the caller of ``ensure_indexes()``.
+
+    ``stacklevel`` counts from the function that calls this one, as ``warnings.warn()``'s does.
+    """
+    for plan in plans:
+        for lint in plan.lint:
+            warnings.warn(lint.message, IndexWarning, stacklevel=stacklevel + 1)
 
 
 def _models_of(models: Sequence[type], module: str | Sequence[str] | None) -> Sequence[type]:
@@ -844,7 +966,9 @@ async def plan_indexes(
     """What :func:`ensure_indexes` would do, without changing anything."""
     models = _models_of(models, module)
     with client._model_span(models[0] if len(models) == 1 else None, "plan_indexes"):
-        return _report(await _plans(client, models, modify=True))
+        plans = await _plans(client, models, modify=True)
+        _warn(plans, 3)  # plan_indexes <- Client.plan_indexes <- the caller
+        return _report(plans)
 
 
 async def ensure_indexes(
@@ -865,6 +989,7 @@ async def _ensure(client: Client, models: Sequence[type], *, modify: bool) -> In
     from bsonic.errors import CommandError, IndexConflictError
 
     plans = await _plans(client, models, modify=modify)
+    _warn(plans, 4)  # _ensure <- ensure_indexes <- Client.ensure_indexes <- the caller
     for plan in plans:
         collection = plan.collection
         if plan.images:

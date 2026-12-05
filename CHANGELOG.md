@@ -52,6 +52,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `client.ensure_indexes()` and `client.plan_indexes()` take them when given no models, or those
   of `module=`. `bsonic.testing` is a package now (`bsonic.testing.memory_client` and the rest are
   where they were).
+- **An index lint**: `client.plan_indexes()` and `client.ensure_indexes()` warn
+  (`bsonic.IndexWarning`, and `report.warnings` with the new `bsonic.IndexLint`) about a declared
+  index that starts with the id (the id is unique already) and about one that another index starts
+  with (same partial filter and collation; unique, TTL and hidden indexes are never redundant).
+  The indexes are created all the same; `bsonic.Index(..., allow="id_prefix")` or
+  `allow="redundant"` silences one, and `warnings.filterwarnings` all of them.
 - **References between models** ([ADR 0034](docs/adr/0034-references-between-models.md)).
   `customer: Attr[bsonic.Ref[Customer]]` (`customer: bsonic.Ref[Customer]` in a `PydanticModel`)
   stores the id of a `Customer` document, in the exact type of its id, and holds a `bsonic.Ref`:

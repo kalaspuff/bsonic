@@ -513,3 +513,36 @@ async def test_ensure_indexes_without_models_takes_every_declared_model_of_the_m
     again = await models.ensure_indexes(module=__name__)
     assert again.created == ()
     assert names(explicit.created) <= names(again.unchanged)
+
+
+async def test_linted_indexes_are_created_all_the_same_and_warned_about(models: bsonic.Client) -> None:
+    class Gizmo(bsonic.Model, collection="lint_gizmos"):
+        a: Attr[int]
+        b: Attr[int]
+        short = bsonic.Index("a", name="short")
+        long = bsonic.Index("a", "b", name="long")
+        by_id = bsonic.Index("id", "b", name="by_id")
+        quiet = bsonic.Index("b", "a", name="quiet", allow="redundant")
+
+    with pytest.warns(bsonic.IndexWarning) as warned:
+        report = await models.ensure_indexes(Gizmo)
+    assert {(lint.index, lint.code) for lint in report.warnings} == {("short", "redundant"), ("by_id", "id_prefix")}
+    assert len(warned) == 2
+    assert {entry.name for entry in report.created} == {"short", "long", "by_id", "quiet"}
+    names = {index["name"] for index in await models.model(Gizmo).collection.list_indexes()}
+    assert {"_id_", "short", "long", "by_id", "quiet"} == names
+    with pytest.warns(bsonic.IndexWarning):
+        again = await models.ensure_indexes(Gizmo)  # warned about again, and nothing changes
+    assert again.created == () and len(again.warnings) == 2
+
+
+async def test_an_index_on_the_id_alone_is_warned_about_before_the_server_refuses_it(models: bsonic.Client) -> None:
+    class Widget(bsonic.Model, collection="lint_widgets"):
+        a: Attr[int]
+        by_id = bsonic.Index("id")
+
+    with pytest.warns(bsonic.IndexWarning, match="duplicates the index every collection has on the id"):
+        try:
+            await models.ensure_indexes(Widget)
+        except bsonic.IndexConflictError:
+            pass  # a server refuses a second index on the id (85); the in-memory MongoDB takes it

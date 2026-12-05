@@ -222,6 +222,12 @@ def _index_keys(keys: tuple[Any, ...]) -> tuple[tuple[str, int | str], ...]:
     return tuple(checked)
 
 
+#: What the lint of model indexes finds (``Index(allow=...)`` silences each): an index that starts
+#: with the id, and one that is the prefix of another.
+LINT_CODES: Final = ("id_prefix", "redundant")
+type LintCode = Literal["id_prefix", "redundant"]
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class Index:
     """An index: of a collection (:meth:`Collection.create_indexes`), or declared on a model.
@@ -259,6 +265,9 @@ class Index:
             condition of its fields (``bsonic.Index("rating", partial_filter=Place.kind == "open")``).
         hidden: Hide the index from the query planner (it is still maintained).
         collation: The index's collation (language-aware string comparison).
+        allow: Index lint warnings to silence for this index (models only, see
+            :class:`~bsonic.IndexWarning`): ``"id_prefix"`` (it starts with the id) and
+            ``"redundant"`` (another index of the model starts with its keys), one or several.
     """
 
     keys: tuple[tuple[str, int | str], ...]
@@ -269,6 +278,7 @@ class Index:
     partial_filter: Mapping[str, Any] | Condition | None
     hidden: bool | None
     collation: Mapping[str, Any] | None
+    allow: tuple[LintCode, ...]
 
     def __init__(
         self,
@@ -280,6 +290,7 @@ class Index:
         partial_filter: Mapping[str, Any] | Condition | None = None,
         hidden: bool | None = None,
         collation: Mapping[str, Any] | None = None,
+        allow: LintCode | Sequence[LintCode] = (),
     ) -> None:
         expire = seconds(expire_after, "expire_after", allow_zero=True)
         if expire is not None and not expire.is_integer():
@@ -293,6 +304,10 @@ class Index:
             raise TypeError(f"partial_filter must be a filter or a condition, got {type(partial_filter).__name__}")
         if collation is not None and not isinstance(collation, Mapping):
             raise TypeError(f"collation must be a mapping, got {type(collation).__name__}")
+        allowed: tuple[LintCode, ...] = (allow,) if isinstance(allow, str) else tuple(allow)
+        for code in allowed:
+            if code not in LINT_CODES:
+                raise ValueError(f"allow= takes {' and '.join(repr(known) for known in LINT_CODES)}, got {code!r}")
         object.__setattr__(self, "keys", _index_keys(keys))
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "unique", unique)
@@ -301,6 +316,7 @@ class Index:
         object.__setattr__(self, "partial_filter", partial_filter)
         object.__setattr__(self, "hidden", hidden)
         object.__setattr__(self, "collation", collation)
+        object.__setattr__(self, "allow", tuple(dict.fromkeys(allowed)))
 
     def to_core(self) -> IndexDict:
         """The native index specification (``IndexArg`` in ``crates/bsonic-py/src/client.rs``)."""

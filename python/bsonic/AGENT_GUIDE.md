@@ -301,7 +301,9 @@ class Member(bsonic.Model, collection="members"):
   other names, never drops, and raises `IndexConflictError` before changing anything when an
   index of the same name differs (`modify=True` changes a TTL or `hidden` in place). Run it as a
   deployment step. `client.plan_indexes(...)` reports what it would do. With no models both take
-  every model defined so far (`module="myapp.models"` limits it).
+  every model defined so far (`module="myapp.models"` limits it). They warn (`bsonic.IndexWarning`,
+  `report.warnings`) about indexes that start with the id or that another index starts with;
+  remove them, or `Index(..., allow="redundant")` / `allow="id_prefix"` keeps one.
 - Index rules (64 per collection, one hashed key, TTL on one field, allowed partial filter
   operators) are checked when the class is created. Text, geospatial and wildcard indexes are
   created with `Collection.create_indexes()`.

@@ -177,6 +177,7 @@ takes the same options), or declared on a model as a class attribute
 | `partial_filter` | `None` | Index only the documents this filter matches: a filter, or a condition (`bsonic.F("kind") == "open"`) |
 | `hidden` | `None` | Hide the index from the query planner (it is still maintained) |
 | `collation` | `None` | The index's collation (language-aware string comparison) |
+| `allow` | `()` | Models only: the index lint warnings to silence for this index, `"id_prefix"` and `"redundant"`, one or several ([the lint](../guides/modeling.md#the-index-lint)) |
 
 ## `ShardKey(...)`
 
@@ -199,8 +200,10 @@ It returns an `IndexReport`: `created`, `adopted` (the declared keys and options
 name), `modified`, `unchanged` and `undeclared` (left alone), each a tuple of `IndexEntry`
 (`.collection`, `.name`, `.keys`), and `change_stream_images`, the collections (full names) it
 made keep pre- and post-images for change streams, as models declared with
-`change_stream_images=True` ask (creating them first if they did not exist).
-`client.plan_indexes(*models, module=None)` returns the report of what it would do, and changes
+`change_stream_images=True` ask (creating them first if they did not exist), and `warnings`, a
+tuple of `IndexLint` (`.collection`, `.index`, `.code`, `.message`, `.other`): what the
+[index lint](../guides/modeling.md#the-index-lint) found, also given as `bsonic.IndexWarning`
+warnings. `client.plan_indexes(*models, module=None)` returns the report of what it would do, and changes
 nothing.
 
 ## `bsonic.declared_models(...)`

@@ -526,3 +526,231 @@ async def test_ensure_indexes_takes_every_declared_model_when_given_none() -> No
         await client.plan_indexes(Place, module=__name__)
     report = await bsonic.testing.memory_client().plan_indexes(module="no.such.module")  # nothing declared there
     assert report.created == ()
+
+
+# ---- the index lint ---------------------------------------------------------------------------
+
+
+def lint_of(model: type) -> dict[str, bsonic.IndexLint]:
+    """The lint of a model's collection, by index name."""
+    from bsonic.indexes import lint_indexes
+
+    return {lint.index: lint for lint in lint_indexes("app.things", model_indexes(model))}
+
+
+def test_an_index_that_starts_with_the_id_is_linted() -> None:
+    class Thing(bsonic.Model, collection="lint_id_prefix"):
+        number: Attr[int]
+        by_id = bsonic.Index("id", "number")
+        by_id_descending = bsonic.Index(bsonic.desc("id"), name="by_id_descending")
+        by_number = bsonic.Index("number", "id")  # the id second is a different index
+        by_id_hashed = bsonic.Index(bsonic.hashed("id"))  # what a hashed shard key needs
+
+    found = lint_of(Thing)
+    assert sorted(found) == ["by_id_descending", "_id_1_number_1"] or set(found) == {
+        "_id_1_number_1",
+        "by_id_descending",
+    }
+    compound = found["_id_1_number_1"]
+    assert (compound.collection, compound.code, compound.other) == ("app.things", "id_prefix", None)
+    assert "Thing.by_id: the index _id_1_number_1 starts with the id (id), which is unique already" in compound.message
+    assert "allow='id_prefix'" in compound.message
+    assert "duplicates the index every collection has on the id" in found["by_id_descending"].message
+
+
+def test_the_message_names_the_field_that_is_the_id() -> None:
+    class Sku(bsonic.Model, collection="lint_sku"):
+        sku: Attr[str] = bsonic.id_field()
+        stock: Attr[int]
+        by_sku = bsonic.Index("sku", "stock")
+
+    assert "starts with the id (sku)" in lint_of(Sku)["_id_1_stock_1"].message
+
+
+def test_an_index_another_starts_with_is_redundant() -> None:
+    class Thing(bsonic.Model, collection="lint_redundant"):
+        a: Attr[int]
+        b: Attr[int]
+        c: Attr[int]
+        short = bsonic.Index("a")
+        long = bsonic.Index("a", "b")
+        longer = bsonic.Index("a", "b", "c")
+        other = bsonic.Index("b", "a")  # keys in another order: no prefix
+        flipped = bsonic.Index(bsonic.desc("b"), "c")  # b descending: not a prefix of anything
+
+    found = lint_of(Thing)
+    assert set(found) == {"a_1", "a_1_b_1"}
+    assert (found["a_1"].code, found["a_1"].other) == ("redundant", "a_1_b_1")
+    assert (found["a_1_b_1"].code, found["a_1_b_1"].other) == ("redundant", "a_1_b_1_c_1")
+    assert "Thing.short: the index a_1 is redundant: a_1_b_1 (Thing.long) starts with its keys" in found["a_1"].message
+    assert "allow='redundant'" in found["a_1"].message
+
+
+def test_one_key_is_read_in_either_direction_but_compound_directions_must_match() -> None:
+    class Thing(bsonic.Model, collection="lint_directions"):
+        a: Attr[int]
+        b: Attr[int]
+        down = bsonic.Index(bsonic.desc("a"))  # a_1_b_1 serves it: one key reads either way
+        up_then_b = bsonic.Index("a", "b")
+        b_down_a = bsonic.Index("b", bsonic.desc("a"))  # b_1_a_1_id_1 does not start with these directions
+        b_a_id = bsonic.Index("b", "a", "id", name="b_a_id")
+
+    assert set(lint_of(Thing)) == {"a_-1"}
+
+
+def test_what_enforces_or_expires_or_differs_is_not_redundant() -> None:
+    class Thing(bsonic.Model, collection="lint_not_redundant"):
+        a: Attr[int]
+        b: Attr[int]
+        expires: Attr[datetime | None] = bsonic.ttl(default=None)
+        unique_a = bsonic.Index("a", unique=True)  # enforces what the longer one does not
+        filtered = bsonic.Index("b", partial_filter=F("a") > 0, name="filtered_b")
+        collated = bsonic.Index("b", collation={"locale": "en"}, name="collated_b")
+        hidden_a = bsonic.Index("a", hidden=True, name="hidden_a")  # being tried out for removal
+        a_b = bsonic.Index("a", "b", name="a_b")
+        b_a = bsonic.Index("b", "a", name="b_a")  # not filtered, not collated, so unlike the two above
+
+    assert lint_of(Thing) == {}
+
+
+def test_an_index_beside_a_hidden_one_is_not_redundant() -> None:
+    class Thing(bsonic.Model, collection="lint_beside_hidden"):
+        a: Attr[int]
+        b: Attr[int]
+        short = bsonic.Index("a", name="short")
+        long = bsonic.Index("a", "b", hidden=True, name="long")  # the planner does not use it
+
+    assert lint_of(Thing) == {}
+
+
+def test_a_unique_index_makes_a_shorter_one_redundant_but_not_the_reverse() -> None:
+    class Thing(bsonic.Model, collection="lint_unique_long"):
+        a: Attr[int]
+        b: Attr[int]
+        short = bsonic.Index("a", name="short")
+        long = bsonic.Index("a", "b", unique=True, name="long")
+        keep = bsonic.Index("b", unique=True, name="keep")
+        longer = bsonic.Index("b", "a", name="longer")
+
+    assert set(lint_of(Thing)) == {"short"}
+
+
+def test_allow_silences_a_lint_of_that_index_only() -> None:
+    class Thing(bsonic.Model, collection="lint_allow"):
+        a: Attr[int]
+        b: Attr[int]
+        short = bsonic.Index("a", name="short", allow="redundant")
+        shorter = bsonic.Index("a", name="shorter")
+        long = bsonic.Index("a", "b", name="long")
+        by_id = bsonic.Index("id", "b", name="by_id", allow=("id_prefix",))
+        by_id_too = bsonic.Index("id", "a", name="by_id_too", allow="redundant")  # another lint
+
+    assert set(lint_of(Thing)) == {"shorter", "by_id_too"}
+
+
+def test_the_index_of_a_shard_key_is_not_linted() -> None:
+    class Sharded(bsonic.Model, collection="lint_sharded"):
+        region: Attr[str]
+        shard_key = bsonic.ShardKey("id", "region")  # bsonic creates the index (_id, region)
+
+    assert lint_of(Sharded) == {}
+
+
+def test_the_indexes_of_fields_are_linted_too() -> None:
+    class Thing(bsonic.Model, collection="lint_fields"):
+        a: Attr[int] = field(index=True)
+        pair = bsonic.Index("a", "id")
+
+    found = lint_of(Thing)
+    assert set(found) == {"a_1"}
+    assert "Thing.a: the index a_1 is redundant" in found["a_1"].message
+    assert "warnings.filterwarnings('ignore', category=bsonic.IndexWarning)" in found["a_1"].message
+
+
+def test_a_subclass_index_is_scoped_to_its_entities() -> None:
+    class Vehicle(bsonic.Model, collection="lint_vehicles", type_attribute="kind"):
+        wheels: Attr[int]
+        by_wheels = bsonic.Index("wheels")
+
+    class Car(Vehicle, entity="car"):
+        doors: Attr[int]
+        by_wheels_doors = bsonic.Index("wheels", "doors")  # only cars: the filter differs from Vehicle's
+
+    assert lint_of(Vehicle) == {}
+
+
+def test_allow_is_checked_and_normalized() -> None:
+    assert bsonic.Index("a").allow == ()
+    assert bsonic.Index("a", allow="redundant").allow == ("redundant",)
+    assert bsonic.Index("a", allow=["redundant", "id_prefix", "redundant"]).allow == ("redundant", "id_prefix")
+    with pytest.raises(ValueError, match="allow= takes 'id_prefix' and 'redundant', got 'duplicate'"):
+        bsonic.Index("a", allow="duplicate")  # type: ignore[arg-type]
+    assert bsonic.Index("a", allow="redundant") != bsonic.Index("a")
+
+
+async def test_ensure_and_plan_indexes_warn_and_report_and_still_create() -> None:
+    class Thing(bsonic.Model, collection="lint_report"):
+        a: Attr[int]
+        b: Attr[int]
+        short = bsonic.Index("a", name="short")
+        long = bsonic.Index("a", "b", name="long")
+        by_id = bsonic.Index("id", "b", name="by_id")
+        quiet = bsonic.Index("b", name="quiet", allow="redundant")
+        quieter = bsonic.Index("b", "a", name="quieter")
+
+    async with bsonic.testing.memory_client() as client:
+        with pytest.warns(bsonic.IndexWarning) as warned:
+            planned = await client.plan_indexes(Thing)
+        assert [(lint.index, lint.code) for lint in planned.warnings] == [
+            ("short", "redundant"),
+            ("by_id", "id_prefix"),
+        ]
+        assert sorted(str(warning.message) for warning in warned) == sorted(lint.message for lint in planned.warnings)
+        assert all(warning.filename == __file__ for warning in warned)  # at the caller
+        assert all(lint.collection.endswith(".lint_report") for lint in planned.warnings)
+        assert await client.model(Thing).collection.list_indexes() == []  # nothing was created
+
+        with pytest.warns(bsonic.IndexWarning) as warned:
+            report = await client.ensure_indexes(Thing)
+        assert report.warnings == planned.warnings
+        assert all(warning.filename == __file__ for warning in warned)
+        assert {entry.name for entry in report.created} == {"short", "long", "by_id", "quiet", "quieter"}  # all created
+
+        with pytest.warns(bsonic.IndexWarning):
+            assert (await client.ensure_indexes(Thing)).warnings == planned.warnings  # still, when nothing changes
+
+
+async def test_the_warnings_filter_silences_them_all_and_the_report_still_lists_them() -> None:
+    import warnings
+
+    class Thing(bsonic.Model, collection="lint_filtered"):
+        a: Attr[int]
+        short = bsonic.Index("a", name="short")
+        long = bsonic.Index("a", "id", name="long")
+
+    async with bsonic.testing.memory_client() as client:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            warnings.filterwarnings("ignore", category=bsonic.IndexWarning)
+            report = await client.ensure_indexes(Thing)
+        assert [lint.index for lint in report.warnings] == ["short"]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # unfiltered, a warning raises: what the lint tells you in a test run
+            with pytest.raises(bsonic.IndexWarning, match="redundant"):
+                await client.plan_indexes(Thing)
+
+
+async def test_models_without_lint_give_no_warnings() -> None:
+    import warnings
+
+    class Clean(bsonic.Model, collection="lint_clean"):
+        a: Attr[int]
+        b: Attr[int]
+        by_a = bsonic.Index("a")
+        by_b_a = bsonic.Index("b", "a")
+
+    async with bsonic.testing.memory_client() as client:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            report = await client.ensure_indexes(Clean)
+        assert report.warnings == ()
