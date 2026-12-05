@@ -39,6 +39,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **References between models** ([ADR 0034](docs/adr/0034-references-between-models.md)).
+  `customer: Attr[bsonic.Ref[Customer]]` (`customer: bsonic.Ref[Customer]` in a `PydanticModel`)
+  stores the id of a `Customer` document, in the exact type of its id, and holds a `bsonic.Ref`:
+  `order.customer.id`, `await order.customer.fetch()` (`Customer | None`, through the client passed,
+  else what read the order, else the default client), and `order.customer.value`, what the last fetch
+  found. Fields take `bsonic.Ref(ada)`, `bsonic.Ref(Customer, ada_id)`, and at run time the instance
+  or the id; lists and optional references work too. `await bsonic.fetch_refs(orders, Order.customer)`
+  fetches the references of many instances with one read per model and fills their values.
+  Conditions take an instance, a reference or an id (`Order.customer == ada`). Pydantic models dump
+  the id, and their JSON schemas describe it. Decoding a reference costs what decoding its id costs.
+  Nothing is loaded, saved or deleted implicitly (`bsonic.RefNotFetchedError` for a value nothing
+  fetched).
 - **Discriminators inferred from `Literal` tags** ([ADR 0031](docs/adr/0031-inferred-discriminators-and-typed-ids.md)).
   A union of embedded documents without `discriminator=` (`Attr[Card | Transfer]`, or a pydantic
   `Card | Transfer`), which raised `TypeError` when the class was created, takes the field that each

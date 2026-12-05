@@ -99,6 +99,7 @@ A field's annotation decides how its values are stored:
 | `set[T]`, `frozenset[T]` | array | lists, tuples, sets and frozensets (sets refuse duplicates when read) |
 | `dict[str, T]` | document | any `Mapping` with `str` keys |
 | a `bsonic.Document` class | document | |
+| `bsonic.Ref[M]`, a reference to a document of the model `M` | `M`'s id, as `M`'s id is stored | an `M` instance, or its id ([References](#references-between-models)) |
 | `X \| None` | `X`, or null | |
 | `X \| Y` | `X` or `Y` | |
 | `Any`, `bsonic.JsonValue` | any BSON value, as the client decodes it | |
@@ -351,6 +352,123 @@ Reads, writes and conditions do the same with the field inferred as with it name
 document is read as the member its value names, and one with another value, or none, fails to read
 with `DocumentDecodeError`. The discriminator applies to the union wherever it is in the field:
 alone, in a list or a dict, or with `| None`.
+
+## References between models
+
+A field annotated `bsonic.Ref[Customer]` refers to a `Customer` document: it stores the customer's
+id, in the exact type of `Customer`'s id (an `ObjectId` for bsonic's default id, or the field a
+model declares its id, such as a `str` SKU), and holds a `bsonic.Ref`. Lists of references and
+optional ones work as other types do, and so do references in embedded documents.
+
+<!-- check-setup
+from bsonic import Attr, field
+-->
+<!-- check -->
+```python
+class Customer(bsonic.Model, collection="customers"):
+    name: Attr[str]
+
+
+class Label(bsonic.Model, collection="labels"):
+    slug: Attr[str] = bsonic.id_field()
+
+
+class Purchase(bsonic.Model, collection="purchases"):
+    customer: Attr[bsonic.Ref[Customer]] = field(index=True)
+    labels: Attr[list[bsonic.Ref[Label]]] = field(default_factory=list)
+    gift_for: Attr[bsonic.Ref[Customer] | None] = field(default=None)
+
+
+ada = await Customer.create(client, name="Ada")
+await Label.create(client, slug="gift")
+purchase = await Purchase.create(client, customer=bsonic.Ref(ada), labels=[bsonic.Ref(Label, "gift")])
+# stored as {"_id": ..., "customer": ObjectId(...), "labels": ["gift"], "gift_for": None}
+assert purchase.customer.id == ada.id
+bought = await client.model(Purchase).get_or_raise(purchase.id)
+customer = await bought.customer.fetch()  # Customer | None: one read, when asked
+assert customer == ada
+assert bought.customer.value == ada  # what the fetch found, kept on the reference
+```
+
+A reference is built from an instance, `bsonic.Ref(ada)`, or from a model and an id,
+`bsonic.Ref(Customer, ada_id)`; the id is checked against the type of the model's id, so
+`bsonic.Ref(Customer, "x")` raises `ValueError`. A field also takes the instance or the id itself
+when it is assigned (`Purchase(customer=ada)`, `purchase.customer = ada_id`), and checks them the
+same way, with `ValidationError` for an instance of another model or an id of another type. Type
+checkers take a `Ref` there: they see the field's type, so typed code writes `bsonic.Ref(ada)`.
+
+A reference has:
+
+* `ref.id`: the id (`Any` to type checkers, which know a model's id only by the name `id`,
+  [ADR 0030](../adr/0030-the-id-under-any-name.md)), and `ref.model`, the model.
+* `await ref.fetch()`: reads the document, `Customer | None`; a reference whose document was
+  deleted reads `None`, never an error. It reads through the client passed
+  (`await ref.fetch(client)`, or a session), else the client or session that read the document
+  holding the reference (a reference built from an instance: the client that read or wrote that
+  instance), else the current default client ([`bsonic.use()` and
+  `bsonic.set_default_client()`](repositories.md)); without any, it raises `TypeError` before
+  any I/O.
+* `ref.value`: what the last fetch found (`None`: no document), without I/O. A reference that
+  nothing fetched raises `bsonic.RefNotFetchedError` (a `LookupError`); `ref.fetched` tells
+  which. A reference built from an instance holds that instance.
+
+The value is a snapshot: nothing refreshes it. `fetch()` always reads again, and a reference read
+with its document, assigned, unpickled or deep-copied starts without one (a shallow copy shares
+it). References compare equal when they point to the same model and id, and hash by their id.
+
+**Many at once.** `await bsonic.fetch_refs(purchases, Purchase.customer)` fetches the references
+that a field of many instances holds with one `batch_get()` for each model they point to, never
+one read per instance; the field may hold one reference, an optional one, or a list, tuple or
+set of them. It also takes the references themselves (`fetch_refs([p.customer for p in
+purchases])`, of any models). Each reference keeps what was found as its `value`, and the result
+maps each reference whose document exists to it:
+
+<!-- check -->
+```python
+purchases = await Purchase.find(client).all()
+customers = await bsonic.fetch_refs(purchases, Purchase.customer)  # one read
+for item in purchases:
+    buyer = item.customer.value  # no I/O: fetch_refs() filled it (None for a deleted customer)
+    assert buyer is None or customers[item.customer] is buyer
+labels = await bsonic.fetch_refs(purchases, Purchase.labels)  # every label of every purchase: one read
+```
+
+`fetch_refs()` reads through `client=`, else what read the first reference, else the current
+client. It is the tool for list endpoints and GraphQL DataLoaders ([Web
+applications](web-applications.md)).
+
+**Conditions** on a reference take an instance, a reference or an id, and compare the stored id:
+`Purchase.customer == ada`, `Purchase.customer.is_in([ada, bob_id])`,
+`Purchase.labels.contains(bsonic.Ref(Label, "gift"))` ([Queries](queries.md)). A value of another
+model, or an id of another type, raises `ValidationError` when the condition is built. A reference
+field can have an index (`field(index=True)`), a unique one included.
+
+**What may be referenced.** The target is a model with a collection (`bsonic.Model` or
+`bsonic.PydanticModel`); an embedded document, or an abstract model without a collection, is
+refused when the class is created, and so is an id that is a reference. A model may refer to itself
+(`parent: Attr[bsonic.Ref[Category] | None]`), and models may refer to each other. A reference to
+a polymorphic model fetches the subclass the document is; a reference to a subclass (`Ref[Card]`)
+fetches only its entities (`None` for a document of a sibling), and a reference to a subclass
+assigned to a field of its base becomes one to the base. The target may be in another database of
+the same client (`database=`); `fetch()` and `fetch_refs()` read it there.
+
+**Left out on purpose** ([design section 16](../design/api.md#16-left-out-on-purpose)). A
+reference never loads itself, and reads and writes never follow references:
+
+* *Implicit loading* (an order read with its customer): read the order, then `fetch()` its
+  reference, or `fetch_refs()` the references of many orders, or join them in an aggregation with
+  `lookup()` ([Aggregation](aggregation.md)).
+* *Cascading saves* (saving an order saves its customer): save each instance you changed,
+  `await customer.save()`, or both in one transaction ([Transactions](transactions-and-sessions.md)).
+* *Cascading deletes* (deleting a customer deletes their orders): delete what refers to it by a
+  condition, `await client.model(Purchase).delete_many(Purchase.customer == ada)`, in the same
+  transaction when both must go together. MongoDB keeps no foreign keys: a document may refer to
+  one that was deleted, and its reference then fetches `None`.
+
+Pydantic models declare `customer: bsonic.Ref[Customer]` ([Pydantic models](pydantic.md)):
+`model_dump()` and JSON give the id, in the form the target's id has in JSON (an `ObjectId`'s 24
+hexadecimal digits), and JSON schemas describe it so; validation takes a reference, an instance or
+the id. [ADR 0034](../adr/0034-references-between-models.md) has the reasons.
 
 ## Enums and literals
 

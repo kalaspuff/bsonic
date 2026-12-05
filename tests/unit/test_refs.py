@@ -147,6 +147,16 @@ def test_a_stored_value_of_another_type_does_not_decode() -> None:
         Order.from_document({"_id": ObjectId(), "customer": "ada"})
 
 
+def test_writes_refuse_references_put_in_a_list_after_validation() -> None:
+    order = Order(customer=Ref(Customer()), tags=[Ref(Tag, 1)])
+    order.tags.append(Ref(Customer()))  # type: ignore[arg-type]
+    with pytest.raises(bsonic.InvalidDocumentError, match=r"tags\[1\]: expected Ref\[Tag\], got Ref\[Customer\]"):
+        order.to_document()
+    order.tags[1] = 2  # type: ignore[call-overload]
+    with pytest.raises(bsonic.InvalidDocumentError, match=r"tags\[1\]: expected Ref\[Tag\], got int"):
+        order.to_document()
+
+
 def test_references_compare_and_hash_by_model_and_id() -> None:
     first, second = ObjectId(), ObjectId()
     assert Ref(Customer, first) == Ref(Customer, first)

@@ -66,6 +66,7 @@ Repositories take conditions, sort keys and update actions
 | `~(User.age > 3)`, `bsonic.not_(...)` | `{"age": {"$not": {"$gt": 3}}}`, which also matches a missing key |
 | `~(a \| b)` | `{"$nor": [a, b]}`: neither |
 | `~(a & b)` | `{"$nor": [{"$and": [a, b]}]}`: not both |
+| `Order.customer == ada` (a `bsonic.Ref[Customer]` field), `== ada.id`, `== bsonic.Ref(ada)` | `{"customer": {"$eq": <ada's id>}}`: the stored id ([references](#references)) |
 
 Values are checked by the field's type when the condition is built: `User.age > "3"` raises
 `ValidationError`, and so does `User.email == {"$ne": None}`, the classic injection. They are
@@ -76,6 +77,17 @@ they are always a mistake; combine conditions with `&`, `|` and `~`.
 
 `to_filter()` gives the filter with values as bsonic reads them back, for logs and tests, and
 `repr(condition)` shows it.
+
+## References
+
+A condition on a reference field (`Attr[bsonic.Ref[Customer]]`,
+[references](modeling.md#references-between-models)) compares the id it stores, and takes a
+`Customer`, a reference to one, or the id: `Order.customer == ada`, `Order.customer == ada.id`,
+`Order.customer.is_in([ada, bob.id])`, `Order.tags.contains(bsonic.Ref(Tag, "new"))`, and so do
+update actions (`Order.customer.set(bob)`). Each value is checked when the condition is built: an
+instance of another model, a reference to one, or an id of another type than the model's id raises
+`ValidationError` there, before anything is sent. Type checkers take the model's instances,
+references and ids in `==`, `!=`, `is_in()` and `not_in()`, and refuse another model's.
 
 ## Embedded documents and arrays
 

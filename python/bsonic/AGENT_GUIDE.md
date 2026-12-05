@@ -136,6 +136,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `list[T]`, `tuple[T, ...]`, `set[T]`, `frozenset[T]` | array (list and tuple fields take lists and tuples; set fields take any of the four) |
 | `dict[str, T]` | document (keys may not be empty, start with `$` or contain `.`) |
 | a `bsonic.Document` class, a pydantic `BaseModel` | embedded document |
+| `bsonic.Ref[Customer]` (lists, `\| None`) | the referenced document's id, in the type of its id (see References) |
 | `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
 | `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values; conditions compare milliseconds; no TTL index) |
@@ -235,6 +236,31 @@ bsonic.changed(article)  # frozenset of the fields save() would write ("title", 
 - `bsonic.changed(instance)`: the fields `save()` would send (all fields of a new instance; the
   fields bsonic stamps left out). In `before_save` what will be written, in `after_save` what
   was written, empty in update hooks.
+
+### References between models
+
+```python
+class Order(bsonic.Model, collection="orders"):
+    customer: Attr[bsonic.Ref[Customer]] = field(index=True)  # stores the customer's id
+    tags: Attr[list[bsonic.Ref[Tag]]] = field(default_factory=list)
+
+
+order = await Order.create(client, customer=bsonic.Ref(ada))  # or bsonic.Ref(Customer, ada_id)
+customer = await order.customer.fetch()  # Customer | None, one read when asked
+order.customer.id  # the id (typed Any)
+orders = await Order.find(client, Order.customer == ada).all()  # conditions take an instance, ref or id
+await bsonic.fetch_refs(orders, Order.tags)  # one read for all their tags
+orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)
+```
+
+- Nothing loads, saves or deletes through a reference: `fetch()` one, `fetch_refs()` many (list
+  endpoints, GraphQL DataLoaders: never `fetch()` in a loop), save each instance, and delete what
+  refers to a document with `delete_many(Order.customer == ada)`.
+- `fetch()` reads through the client passed, else what read the holder, else the default client;
+  a dangling reference fetches `None`. `ref.value` without a fetch raises `RefNotFetchedError`.
+- Fields also take the instance or the id at run time (`Order(customer=ada)`), checked against the
+  target's id type; type checkers take a `Ref`. Pydantic: `customer: bsonic.Ref[Customer]`, dumped as
+  the id.
 
 ### Polymorphic models
 

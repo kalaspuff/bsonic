@@ -49,7 +49,7 @@ class Refund(bsonic.Model, collection="refunds"):
     card: Attr[Ref[Card] | None] = field(default=None)
 
 
-async def stored(client: bsonic.Client, model: type[bsonic.Model], id: Any) -> dict[str, Any] | None:  # noqa: A002
+async def stored(client: bsonic.Client, model: type[bsonic.Model], id: Any) -> dict[str, Any] | None:
     return await client.model(model).collection.find_one({"_id": id})
 
 
@@ -57,7 +57,9 @@ async def test_references_store_the_target_id_and_read_back(models: bsonic.Clien
     ada = await Customer.create(models, name="Ada")
     lamp = await Product.create(models, sku="lamp", price=10)
     tags = [await Tag.create(models, id=number, label=f"t{number}") for number in range(3)]
-    order = await Order.create(models, customer=bsonic.Ref(ada), product=bsonic.Ref(lamp), tags=[Ref(tags[0]), Ref(tags[2])])
+    order = await Order.create(
+        models, customer=bsonic.Ref(ada), product=bsonic.Ref(lamp), tags=[Ref(tags[0]), Ref(tags[2])]
+    )
     assert await stored(models, Order, order.id) == {
         "_id": order.id,
         "customer": ada.id,
@@ -98,7 +100,7 @@ async def test_conditions_match_the_stored_id(models: bsonic.Client) -> None:
     assert sorted(await orders.find().distinct(Order.customer), key=str) == sorted(
         [Ref(Customer, ada.id), Ref(Customer, bob.id)], key=str
     )
-    await orders.update_many(Order.customer == bob, Order.customer.set(ada))
+    await orders.update_many(Order.customer == bob, Order.customer.set(Ref(ada)))
     assert await orders.find(Order.customer == ada).count() == 3
 
 

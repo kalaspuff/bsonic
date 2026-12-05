@@ -384,12 +384,16 @@ A document read from a stored document remembers the keys that its class does no
 writes them back ([dynamoxy ADR 0020][dynamoxy-adr-0020]). A document that the application
 builds writes only its own fields.
 
-**References.** Declared as `customer: Attr[bsonic.Ref[Customer]]` in place of `customer_id`,
-an order's field stores the customer's id, typed: `order.customer.id` is the id,
-`await order.customer.fetch(client)` reads the customer, and a condition on the field takes a
-customer or an id. Nothing is fetched implicitly
-([section 16](#16-left-out-on-purpose)): the customers of many orders come from one
-`batch_get()`.
+**References** ([ADR 0034](../adr/0034-references-between-models.md)). Declared as
+`customer: Attr[bsonic.Ref[Customer]]` in place of `customer_id`, an order's field stores the
+customer's id in the exact type of `Customer`'s id, and holds a `bsonic.Ref`: `order.customer.id`
+is the id, `await order.customer.fetch()` reads the customer (`Customer | None`; through the client
+passed, else what read the order, else the default client) and keeps it as
+`order.customer.value`. The field takes `bsonic.Ref(ada)`, `bsonic.Ref(Customer, ada_id)`, and at
+run time the instance or the id; a condition on it takes a customer, a reference or an id. Nothing
+is fetched implicitly ([section 16](#16-left-out-on-purpose)):
+`await bsonic.fetch_refs(orders, Order.customer)` fetches the customers of many orders with one
+`batch_get()`, and fills each reference's value.
 
 ### 3.7 Validation and hooks
 
@@ -1974,7 +1978,7 @@ Performance claims in docs and pull requests come from this benchmark, with how 
 | --- | --- |
 | A synchronous API | bsonic is async, like dynamoxy. Wrapping each call in an event loop would cost the speed that is the point. |
 | A client held by the model class | Models hold no client. A default client for calls that pass none, scoped (`bsonic.use(client)`, a context variable) or process-wide (`bsonic.set_default_client(client)`), came with [ADR 0026](../adr/0026-a-default-client-for-model-calls.md); a client passed explicitly always wins. |
-| References between documents that load themselves | Hidden queries, N+1 reads and unclear consistency. `Ref[...]` fields fetch when asked ([section 3.6](#36-embedded-documents)), and `lookup()` in aggregations says what it reads. |
+| References between documents that load themselves, and cascading saves and deletes | Hidden queries, N+1 reads and unclear consistency. `Ref[...]` fields fetch when asked, many at once with `bsonic.fetch_refs()` ([section 3.6](#36-embedded-documents), [ADR 0034](../adr/0034-references-between-models.md)), and `lookup()` in aggregations says what it reads. Writes save and delete what they are given. |
 | Updates that read other fields (`User.last_seen.set(User.created_at)`), and `set_if_not_exists()` | They need pipeline updates, whose expressions need `$literal` everywhere ([section 4.2](#42-values-stay-values)). `raw_update([...])` covers them until a typed form is designed. |
 | Typed conditions on full documents in change streams | A `$match` on looked-up documents can lose its resume token while documents are deleted quickly ([change streams][change-streams]). Filter by operation type, or use `raw_pipeline`. |
 | GridFS, time series and capped collections, views | Other access patterns. The dict-level API reaches them. |
