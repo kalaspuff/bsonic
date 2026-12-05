@@ -10,10 +10,10 @@ Python objects in Rust.
 import io
 from datetime import timedelta
 
-users = client["app"]["users"]
-events = client["app"]["events"]
-jobs = client["app"]["jobs"]
-sessions = client["app"]["sessions"]
+users = client.collection("users")
+events = client.collection("events")
+jobs = client.collection("jobs")
+sessions = client.collection("sessions")
 archive = io.BytesIO()
 day = "2026-12-05"
 user_id = bsonic.ObjectId()

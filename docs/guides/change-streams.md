@@ -16,8 +16,8 @@ from typing import Any
 
 from bsonic import Attr
 
-orders = client["app"]["orders"]
-database = client["app"]
+orders = client.collection("orders")
+database = orders.database
 region = "eu"
 stopping = asyncio.Event()
 
