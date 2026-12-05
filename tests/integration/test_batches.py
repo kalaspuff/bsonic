@@ -727,6 +727,36 @@ async def test_an_unknown_outcome_found_unknown_again_carries_the_document_as_st
     assert again.value.document is not paid
 
 
+async def test_a_batch_whose_settling_fails_sends_nothing(
+    models: bsonic.Client, members: bsonic.Repository[Member], fail_points: FailPoints
+) -> None:
+    accounts = models.model(Account)
+    member = await members.create(Member(email="ada@example.com"))
+    await cancel_once_answered(members.update(member, Member.visits.increment()))  # applied
+    other = Account(owner="grace")
+    batch = models.batch_writer()
+    batch.create(other)
+    batch.update(member, Member.name.set("Ada"))
+    # The read that settles the update fails: nothing is sent, and the writes stay queued.
+    async with fail_points.fail(["find"], errorCode=2):
+        with pytest.raises(bsonic.BsonicError):
+            await batch.flush()
+    assert len(batch) == 2
+    assert not other.is_loaded
+    assert await accounts.find().count() == 0
+    # The update was applied, and changed a field that the instance has unsaved changes of: the
+    # batch raises with the write's place, and keeps the others queued.
+    member.visits = 7
+    with pytest.raises(ValueError, match="changed visits, which the instance has unsaved changes") as caught:
+        await batch.flush()
+    assert caught.value.__notes__ == ["(write 1 of the batch: update() of a Member)"]
+    assert len(batch) == 1
+    assert await accounts.find().count() == 0
+    assert await batch.flush() == bsonic.BatchWriteResult(created=1)
+    assert other.is_loaded
+    assert (await stored(models, Member, member.id) or {})["name"] == ""  # never sent
+
+
 # ---- middleware and usage records ------------------------------------------------------------------
 
 
