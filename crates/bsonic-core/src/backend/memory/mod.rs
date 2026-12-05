@@ -23,6 +23,7 @@ mod commands;
 mod cursor;
 mod faults;
 mod index;
+mod namespaces;
 mod session;
 mod state;
 
@@ -39,6 +40,7 @@ use tokio::sync::Notify;
 use self::faults::Faults;
 pub use self::faults::{Fault, WriteConcernFault, code_name, code_of};
 use self::index::Index;
+use self::namespaces::Use;
 use self::session::MemorySession;
 use self::state::{Aborted, Collection, Failure, Reader, State, Stored, Writer, as_write_error, write_conflict};
 use super::{
@@ -191,6 +193,7 @@ impl MemoryStore {
             retry_writes: config.retry_writes.unwrap_or(true),
             closed: Arc::new(AtomicBool::new(false)),
             write_concern: config.write_concern.clone(),
+            read_concern: config.read_concern.clone(),
         }
     }
 
@@ -287,6 +290,8 @@ pub struct MemoryBackend {
     closed: Arc<AtomicBool>,
     /// The write concern of the client, or of the database, collection or call that gives one.
     write_concern: Option<WriteConcernConfig>,
+    /// The read concern level of the client, or of the database, collection or call that gives one.
+    read_concern: Option<String>,
 }
 
 impl fmt::Debug for MemoryBackend {
@@ -331,6 +336,10 @@ struct Command<'a> {
     write_concern: Option<&'a WriteConcernConfig>,
     /// What the driver refuses to send once it has a connection (a document too large to insert).
     refused: Option<&'a Error>,
+    /// The other collections it writes, besides `namespace` (those of a `bulkWrite`).
+    namespaces: &'a [&'a Namespace],
+    /// The read concern level it reads with (outside a transaction).
+    read_concern: Option<&'a str>,
 }
 
 impl<'a> Command<'a> {
@@ -344,11 +353,13 @@ impl<'a> Command<'a> {
             max_time: None,
             write_concern: None,
             refused: None,
+            namespaces: &[],
+            read_concern: None,
         }
     }
 
     fn write(name: &'a str, namespace: Option<&'a Namespace>, retry: Retry) -> Self {
-        Command { name, namespace, retry, write: true, bulk: false, max_time: None, write_concern: None, refused: None }
+        Command { write: true, ..Command::read(name, namespace, retry) }
     }
 }
 
@@ -386,6 +397,32 @@ impl MemoryBackend {
     /// The query engine's options.
     fn engine(&self) -> &mql::Options {
         &self.store.engine
+    }
+
+    /// What a server refuses of `command` before it runs it, in the order it checks: the
+    /// collections it names ([`namespaces`]), then its read concern, which a standalone server
+    /// refuses when it is `linearizable` (123) or `snapshot` (123, as the driver reports it).
+    fn refusal(&self, command: &Command<'_>, session: Option<&MemorySession>) -> Option<namespaces::Refusal> {
+        let in_transaction = session.is_some_and(MemorySession::in_transaction_now);
+        let what = Use::of(command.name);
+        let version = self.engine().version;
+        let named = command.namespace.into_iter().chain(command.namespaces.iter().copied());
+        if let Some(refusal) =
+            named.into_iter().find_map(|namespace| namespaces::check(namespace, what, in_transaction, version))
+        {
+            return Some(refusal);
+        }
+        if self.store.options.topology != Topology::Standalone || in_transaction {
+            return None;
+        }
+        let error = match command.read_concern? {
+            "linearizable" => {
+                Error::server(123, Some(code_name(123)), "node needs to be a replica set member to use read concern")
+            }
+            "snapshot" => Error::standalone_snapshot(),
+            _ => return None,
+        };
+        Some(namespaces::Refusal { error, aborts: false })
     }
 
     /// The fault for the next attempt of `command`, if one applies.
@@ -567,6 +604,17 @@ impl MemoryBackend {
         mut session: Option<&mut MemorySession>,
         attempt: &mut (impl FnMut(&mut State, Option<&mut MemorySession>) -> Step<T> + Send),
     ) -> Result<T> {
+        if let Some(refusal) = self.refusal(command, session.as_deref()) {
+            if let Some(session) = session.as_deref_mut() {
+                let mut state = self.store.state.lock();
+                if refusal.aborts {
+                    session.failed(&mut state);
+                } else {
+                    session.faulted(&mut state);
+                }
+            }
+            return Err(refusal.error);
+        }
         // A limit past what the clock counts is none.
         let limit = command.max_time.and_then(|limit| Instant::now().checked_add(limit));
         loop {
@@ -965,7 +1013,13 @@ fn id_first(document: RawDocumentBuf) -> RawDocumentBuf {
 /// Inserts `document` as a new record, refused as the server refuses an `_id` that is not valid
 /// for storage (`fixDocumentForInsert`): an array, a regular expression, undefined, or a document
 /// with `$`-prefixed fields but those of DBRefs.
-fn insert(state: &mut State, namespace: &Namespace, document: &Stored, writer: Writer) -> Result<u64, Failure> {
+fn insert(
+    state: &mut State,
+    namespace: &Namespace,
+    document: &Stored,
+    writer: Writer,
+    version: mql::Version,
+) -> Result<u64, Failure> {
     if let Ok(Some(id)) = document.get("_id")
         && matches!(
             id,
@@ -979,6 +1033,12 @@ fn insert(state: &mut State, namespace: &Namespace, document: &Stored, writer: W
             state.check_writer(writer)?;
             return Err(Failure::Refused(error));
         }
+    }
+    if state.collection(namespace).is_none()
+        && let Err(error) = namespaces::creates_buckets(namespace, version)
+    {
+        state.check_writer(writer)?;
+        return Err(Failure::Refused(error));
     }
     state.write(namespace, None, Some(Arc::clone(document)), writer)
 }
@@ -1242,6 +1302,11 @@ impl MemoryBackend {
             Err(error) => return Step::Done(Err(error)),
         };
         let upserted_id = id_of(&inserted);
+        if state.collection(namespace).is_none()
+            && let Err(error) = namespaces::creates_buckets(namespace, self.engine().version)
+        {
+            return Step::Done(Err(as_write_error(error, None)));
+        }
         match state.write(namespace, None, Some(Arc::new(inserted)), writer) {
             Ok(_) => Step::Done(Ok(UpdateOutput { matched_count: 0, modified_count: 0, upserted_id })),
             Err(failure) => refused(failure, None),
@@ -1382,12 +1447,18 @@ impl Backend for MemoryBackend {
         "memory"
     }
 
-    /// One copy of the data serves every read preference and read concern; a write concern
-    /// decides what the deployment answers a write with.
+    /// One copy of the data serves every read preference and read concern (but those a
+    /// standalone server refuses); a write concern decides what the deployment answers a write
+    /// with.
     fn with_concerns(&self, concerns: &Concerns) -> Result<Option<Arc<dyn Backend>>> {
-        Ok(concerns.write_concern.as_ref().map(|concern| {
-            Arc::new(MemoryBackend { write_concern: Some(concern.clone()), ..self.clone() }) as Arc<dyn Backend>
-        }))
+        if concerns.write_concern.is_none() && concerns.read_concern.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(MemoryBackend {
+            write_concern: concerns.write_concern.clone().or_else(|| self.write_concern.clone()),
+            read_concern: concerns.read_concern.clone().or_else(|| self.read_concern.clone()),
+            ..self.clone()
+        })))
     }
 
     async fn server_version(&self) -> Result<ServerVersion> {
@@ -1467,7 +1538,7 @@ impl Backend for MemoryBackend {
                 Ok(writer) => writer,
                 Err(error) => return Step::Done(Err(error)),
             };
-            match insert(state, namespace, &document, writer) {
+            match insert(state, namespace, &document, writer, self.engine().version) {
                 Ok(_) => Step::Done(Ok(())),
                 Err(Failure::Refused(error)) if error.code != Some(251) => {
                     Step::Done(Err(as_write_error(named_only(error), None)))
@@ -1500,7 +1571,7 @@ impl Backend for MemoryBackend {
                 Err(error) => return Step::Done(Err(error)),
             };
             while next < documents.len() {
-                match insert(state, namespace, &documents[next], writer) {
+                match insert(state, namespace, &documents[next], writer, self.engine().version) {
                     Ok(_) => {}
                     Err(Failure::Refused(error)) if error.code != Some(251) => {
                         write_errors.push(as_write_error(named_only(error), Some(next)));
@@ -1554,6 +1625,7 @@ impl Backend for MemoryBackend {
         });
         let mut command = Command::read("find", Some(namespace), Retry::Read);
         command.max_time = request.max_time;
+        command.read_concern = self.read_concern.as_deref();
         let found = self
             .run(command, session, |state, session| {
                 let find = match &parsed {
@@ -1586,7 +1658,7 @@ impl Backend for MemoryBackend {
             }
             return Ok(CursorPage { batch: Batch::new(array), cursor: None });
         }
-        Ok(cursor::page(self, namespace, found, batch_size))
+        Ok(cursor::page(self, namespace, found, batch_size, None))
     }
 
     async fn find_one(
@@ -1740,7 +1812,10 @@ impl Backend for MemoryBackend {
             .first()
             .map(|write| &write.namespace)
             .filter(|first| writes.iter().all(|write| write.namespace == **first));
-        let command = self.write_command("bulkWrite", shared, if multi { Retry::Never } else { Retry::Write });
+        let mut command = self.write_command("bulkWrite", shared, if multi { Retry::Never } else { Retry::Write });
+        let named: Vec<&Namespace> = writes.iter().map(|write| &write.namespace).collect();
+        command.namespaces = &named;
+        let version = self.engine().version;
         let mut outcomes = vec![WriteOutcome::NotSent; count];
         // Where the bulk write is, across waits for transactions: the next write, and what the
         // current one did so far.
@@ -1780,7 +1855,8 @@ impl Backend for MemoryBackend {
                                 None,
                             ))
                         }
-                        (Ok(Planned::Insert(document)), _) => match insert(state, namespace, document, writer) {
+                        (Ok(Planned::Insert(document)), _) => match insert(state, namespace, document, writer, version)
+                        {
                             Ok(_) => Ok(WriteOutcome::Inserted),
                             Err(Failure::Refused(error)) if error.code != Some(251) => Err(as_write_error(error, None)),
                             Err(failure) => return refused(failure, Some(next)),
@@ -1993,6 +2069,11 @@ impl Backend for MemoryBackend {
                         Step::Done(Ok(Some(if request.return_after { after } else { document })))
                     }
                     None if request.upsert => {
+                        if state.collection(namespace).is_none()
+                            && let Err(error) = namespaces::creates_buckets(namespace, self.engine().version)
+                        {
+                            return Step::Done(Err(error));
+                        }
                         let inserted = match update.upsert(find.filter(), &mut state.update_clock, new_id) {
                             Ok(inserted) => inserted,
                             Err(error) => return Step::Done(Err(engine_error(find_and_modify_error(error)))),
@@ -2074,6 +2155,7 @@ impl Backend for MemoryBackend {
         });
         let mut command = Command::read("aggregate", Some(namespace), Retry::Read);
         command.max_time = request.max_time;
+        command.read_concern = self.read_concern.as_deref();
         let found = self
             .run(command, session, |state, session| {
                 let pipeline = match &parsed {
@@ -2100,13 +2182,29 @@ impl Backend for MemoryBackend {
                 };
                 let docs: Vec<Doc<'_>> = documents.iter().map(|(_, document)| Doc::Raw(document)).collect();
                 let catalog = StateCatalog { state, database: &namespace.database, reader };
-                let results = pipeline.run(&docs, &catalog, &context).map_err(engine_error);
-                Step::Done(results.and_then(|results| {
-                    results.iter().map(|document| raw(document).map(Arc::new)).collect::<Result<Vec<Stored>>>()
-                }))
+                // The server reports an error of running the pipeline in the batch that would
+                // hold the next document: this command's or a getMore's.
+                let (results, error) = pipeline.run_until_error(&docs, &catalog, &context);
+                let results =
+                    match results.iter().map(|document| raw(document).map(Arc::new)).collect::<Result<Vec<_>>>() {
+                        Ok(results) => results,
+                        Err(error) => return Step::Done(Err(error)),
+                    };
+                let error = match error {
+                    Some(error) if cursor::fails_first_batch(&results, request.batch_size) => {
+                        return Step::Done(Err(engine_error(mql::projection::context(
+                            error,
+                            "PlanExecutor error during aggregation",
+                        ))));
+                    }
+                    error => error
+                        .map(|error| engine_error(mql::projection::context(error, "Executor error during getMore"))),
+                };
+                Step::Done(Ok((results, error)))
             })
             .await?;
-        Ok(cursor::page(self, namespace, found, request.batch_size))
+        let (found, error) = found;
+        Ok(cursor::page(self, namespace, found, request.batch_size, error))
     }
 
     async fn create_indexes(&self, namespace: &Namespace, indexes: Vec<IndexSpec>) -> Result<Vec<String>> {
@@ -2119,6 +2217,11 @@ impl Backend for MemoryBackend {
                 Some(Err(error)) => return Step::Done(Err(error)),
                 None => return Step::Done(Err(Error::new(ErrorKind::Other, "internal error: indexes built twice"))),
             };
+            if state.collection(namespace).is_none()
+                && let Err(error) = namespaces::creates_buckets(namespace, self.engine().version)
+            {
+                return Step::Done(Err(error));
+            }
             Step::Done(commands::add_indexes(state, namespace, built))
         })
         .await
@@ -2134,7 +2237,7 @@ impl Backend for MemoryBackend {
                     .unwrap_or_default()))
             })
             .await?;
-        Ok(cursor::page(self, namespace, specs, None))
+        Ok(cursor::page(self, namespace, specs, None, None))
     }
 
     async fn drop_index(&self, namespace: &Namespace, name: &str) -> Result<()> {

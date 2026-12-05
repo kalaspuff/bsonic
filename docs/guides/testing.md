@@ -97,6 +97,14 @@ What bsonic sends, the way a server answers it:
   does (but for the first of a transaction, which then never starts); snapshot reads; retryable
   reads and writes, which retry after the faults below as the driver does; causally consistent
   sessions.
+- **What a server refuses**: collection names that start with `.` (73), writes to `system.*`
+  collections, to names with a `.system.` part and to namespaces longer than 255 bytes (73, 2
+  and 73), the creation of a
+  `system.buckets.*` collection by a write on 8.0 (20), what a transaction may not touch
+  (`system.profile` and `system.views`, 263; writes to `system.*`, 50791; 7.0's codes for
+  `system.views`), the read concerns `linearizable` and `snapshot` on a standalone topology
+  (123), and results nested deeper than the 200 levels a server returns (15), each with the
+  error class of a server's refusal.
 - **Write concerns**: as a replica set of one member answers them (`w` above 1 is applied, then
   reported as `UnsatisfiableWriteConcern`; an unknown tag as `UnknownReplWriteConcern`), or as a
   standalone server refuses them.
@@ -165,6 +173,7 @@ answers with a guess.
   which returns nothing. A find reads every document it returns when it is sent (up to its
   limit, as a server stops there too), where a server reads them a batch at a time: a filter that
   fails on a document of a later batch (through `$expr`) fails the find rather than a `getMore`.
+  An aggregation reports such an error in the batch a server reports it in.
 - **TTL indexes** delete documents only when `testing.purge_expired()` is called (below).
 - **Databases**: `list_database_names()` leaves out `admin`, `config` and `local`, which a
   server lists.
@@ -180,13 +189,6 @@ answers with a guess.
   command too large for a server to read (an update or replacement document over 16 MiB and
   16 KiB): a server refuses the whole command (`CommandError`, code 10334), where the in-memory
   MongoDB refuses the update as one whose document would be too large (`WriteError`, 17419).
-
-It also accepts a few things a server refuses
-([issue #66](https://github.com/kalaspuff/bsonic/issues/66)): collection names that start with
-`system.` or `.` (a server refuses them on insert), the read concerns `linearizable` and `snapshot`
-on a standalone topology (a server refuses them, code 123), and results nested deeper than a server
-can return (a server fails the command with code 15; bsonic refuses the result with
-`InvalidResponseError`).
 
 A test suite that runs against both catches what these differences hide: bsonic's own
 integration tests run on a server and on the in-memory MongoDB (`BSONIC_TEST_BACKEND=memory`),
