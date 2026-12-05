@@ -8,6 +8,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Features
+
+- **In-memory MongoDB**: the `let` variables of `aggregate()` (and of a model aggregation's
+  `let()`) run as on a server: each is evaluated once, in order, before any document is read, and
+  every stage reads it as `$$name`, with MongoDB's errors for undefined variables, invalid names
+  and variables that read a field ([#44](https://github.com/kalaspuff/bsonic/issues/44)).
+
+### Bug fixes
+
+- **In-memory MongoDB**: `$$NOW` is a constant of the command that the optimizer folds, as a
+  server's is: an expression of it that fails fails the command before any document is read.
+
+### Known limitations
+
+- The in-memory MongoDB keeps refusing collations other than the simple one: a server compares
+  strings with ICU 57.1, whose orderings it would have to reproduce for about 100 locales
+  ([ADR 0025](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0025-in-memory-collations.md)).
+
 ## [0.1.0] - 2026-12-04
 
 First release.

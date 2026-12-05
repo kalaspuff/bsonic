@@ -29,6 +29,7 @@ mod harness;
 mod pipelines;
 mod projections;
 mod updates;
+mod variables;
 
 fn main() {
     harness::main(
@@ -43,6 +44,7 @@ fn main() {
             ("group", pipelines::groups),
             ("lookup", pipelines::lookups),
             ("slots", pipelines::slots),
+            ("let", variables::cases),
         ],
         &[("generated-filter", generated::filters), ("generated-update", generated::updates)],
     );

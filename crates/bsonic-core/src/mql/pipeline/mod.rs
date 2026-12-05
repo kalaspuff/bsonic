@@ -25,6 +25,8 @@ mod optimize;
 mod split;
 mod stage;
 
+use std::sync::Arc;
+
 use bson::{Bson, Document};
 
 use self::stage::Stage;
@@ -32,7 +34,7 @@ use super::dependencies::{Dependencies, Modified, is_path_prefix_of};
 use super::depth;
 use super::document::{Fields, Val};
 use super::error::{Error, Result};
-use super::expression::{Context, Engine, Expression};
+use super::expression::{Context, Engine, Expression, evaluate_variables};
 use super::field_path;
 use super::find::{is_simple_id_query, reads_id_index};
 use super::path::is_strict_position;
@@ -170,6 +172,20 @@ impl Pipeline {
     /// Parses a pipeline for a collection of `database` (for the messages of `$lookup`), with
     /// the server's errors in the server's order, and optimizes it as the server does.
     pub fn parse(pipeline: Arr<'_>, database: &str, options: &Options) -> Result<Pipeline> {
+        Pipeline::parse_with_variables(pipeline, None, database, options, &Context::default())
+    }
+
+    /// [`Pipeline::parse`] with the `let` variables of the `aggregate` command, for a command
+    /// that runs in `context` (whose `$$NOW` the variables and the stages read). The variables
+    /// are evaluated once, after the names of the stages are checked and before the stages are
+    /// parsed, and the stages read them as constants (see [`super::expression`]).
+    pub fn parse_with_variables(
+        pipeline: Arr<'_>,
+        variables: Option<Doc<'_>>,
+        database: &str,
+        options: &Options,
+        context: &Context,
+    ) -> Result<Pipeline> {
         for stage in pipeline.iter() {
             if !matches!(stage, Value::Document(_)) {
                 return Err(Error::type_mismatch("Each element of the 'pipeline' array must be an object"));
@@ -189,6 +205,14 @@ impl Pipeline {
                 format!("Pipeline length must be no longer than {MAX_STAGES} stages."),
             ));
         }
+        let (options, compatible) = match variables {
+            Some(variables) => {
+                let (constants, compatible) = evaluate_variables(variables, &options.at(context.now), context)?;
+                (Options { constants: Arc::new(constants), ..options.clone() }, compatible)
+            }
+            None => (options.at(context.now), true),
+        };
+        let options = &options;
         let mut stages = Vec::with_capacity(named.len());
         for (name, value) in named {
             stages.extend(stage::parse(name, value, database, options)?);
@@ -200,7 +224,7 @@ impl Pipeline {
                 Version::V8_0 => Error::server(5_054_701, message),
             });
         }
-        mark_slots(&mut stages);
+        mark_slots(&mut stages, compatible);
         optimize::optimize(&mut stages, options)?;
         let (query, id_lookup) = query_layer(&mut stages, options)?;
         let (fetch, no_fields) = fetch(&stages, options)?;
@@ -295,9 +319,10 @@ fn query_layer(stages: &mut Vec<Stage>, options: &Options) -> Result<(Vec<Stage>
 /// Marks the `$group` and `$lookup` stages that MongoDB 8.0's slot-based engine compiles, as the
 /// server marks them while it parses (`ExpressionContext::sbeCompatibility`): those that it
 /// compiles every expression parsed before them, and their own. The expressions of `$match` and
-/// `$replaceRoot` do not count; those of a `$project` or a `$set` count for every later stage.
-fn mark_slots(stages: &mut [Stage]) {
-    let mut compatible = true;
+/// `$replaceRoot` do not count; those of a `$project` or a `$set` count for every later stage,
+/// and those of the command's `let` variables (`compatible`) for all.
+fn mark_slots(stages: &mut [Stage], compatible: bool) {
+    let mut compatible = compatible;
     for stage in stages {
         match stage {
             Stage::Project(projection) | Stage::AddFields(projection) => {

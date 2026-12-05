@@ -624,7 +624,7 @@ async def test_signup(client: bsonic.Client) -> None:
 - `testing.MemoryStore` shared between clients (`memory_client(store=store)`), `store.reset()`;
   `testing.purge_expired(client)` for TTL indexes; `testing.capture_events(client, "operation.*")`.
 - It refuses, with `UnsupportedFeatureError`: change streams, collations other than the simple
-  one, pipeline-style updates, `let` variables, `$lookup` with a pipeline, `$where`, `$text`,
+  one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text`,
   geospatial and bitwise operators, text, geospatial and wildcard indexes, positional (`$`)
   updates and projections, and stages, accumulators and expression operators it does not
   implement yet. Time does not pass, and TTL deletes only at `purge_expired()`.

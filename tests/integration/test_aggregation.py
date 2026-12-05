@@ -485,7 +485,6 @@ async def test_raw_stages_and_options_reach_the_server(models: bsonic.Client) ->
         await User.aggregate(models).hint("no_such_index").all()
 
 
-@pytest.mark.server("the in-memory MongoDB refuses aggregate's let variables")
 async def test_let_variables_pass_values_to_raw_stages(models: bsonic.Client) -> None:
     await people(models)
     minimum = 70
@@ -510,7 +509,7 @@ async def test_subclasses_keep_their_entities_after_stages_that_must_come_first(
     assert [place["name"] for place in await Place.aggregate(models, near).all()] == ["shop", "cafe", "far cafe"]
 
 
-@pytest.mark.server("the in-memory MongoDB compares strings by their bytes only (the simple collation)")
+@pytest.mark.server("the in-memory MongoDB refuses collations other than the simple one (ADR 0025)")
 async def test_collations_order_and_group_by_language(models: bsonic.Client) -> None:
     users = models.model(User)
     for name in ("b", "A", "a", "B"):

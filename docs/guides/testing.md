@@ -70,12 +70,14 @@ What bsonic sends, the way a server answers it:
   [Parity of the query engine](../parity/README.md): query operators (`$expr` included), update
   operators, projections, aggregation expressions and the stages `$match`, `$sort`, `$skip`,
   `$limit`, `$project`, `$unset`, `$set`, `$addFields`, `$replaceRoot`, `$replaceWith`,
-  `$unwind`, `$group`, `$count` and `$lookup`.
+  `$unwind`, `$group`, `$count` and `$lookup`, and the `let` variables of `aggregate()`, each
+  evaluated once before any document is read and read as `$$name` by every stage.
 - **Models**: everything repositories and instances do (`create`, `get`, `find` and its
   queries and keyset pages, `save` of what changed, `update`, `put`, `delete`,
   `get_or_create`, version checks), of `bsonic.Model` and [`bsonic.PydanticModel`](pydantic.md)
   alike, since they send the commands above, and every stage and accumulator of
-  [aggregations of models](aggregation.md) (but their `let()` variables and collations).
+  [aggregations of models](aggregation.md), their `let()` variables included (but their
+  collations).
 - **Batches**: `batch_create()`, `batch_put()`, `batch_delete()` and `client.batch_writer()`,
   as one `bulkWrite` command as MongoDB 8.0 (an outcome for each write, ordered or not), and as
   a request per write as 7.0, which has no `bulkWrite`; a batch of inserts alone goes as `insert`
@@ -117,7 +119,9 @@ answers with a guess.
 - Change streams (`watch()`).
 - Collations other than the simple one in queries, updates and pipelines; unique indexes with
   one, TTL indexes with one and a partial filter, and hints of indexes with one. Other indexes may
-  have one, since no query uses it.
+  have one, since no query uses it. A server compares strings with ICU 57.1, whose ordering of
+  about 100 locales the engine would have to reproduce exactly; [ADR
+  0025](../adr/0025-in-memory-collations.md) says why it refuses them instead.
 - Pipeline-style updates (an update given as a list of stages), the `$bit` update operator,
   positional (`$`) updates and projections, and sorts by `$meta`.
 - The query operators `$where`, `$text`, `$jsonSchema`, `$sampleRate`, the geospatial and the
@@ -125,8 +129,8 @@ answers with a guess.
 - Stages other than those [above](#what-it-covers): among them `$facet`, `$bucket`,
   `$bucketAuto`, `$sortByCount`, `$sample`, `$out`, `$merge`, `$unionWith`, `$graphLookup`,
   `$geoNear`, `$setWindowFields`, `$densify`, `$fill`, `$redact`, `$search` and
-  `$vectorSearch`; `$lookup` with a `pipeline` (and so with `let`), without `from`, or from
-  another database; and `let` variables of `aggregate()` (and of a model aggregation's `let()`).
+  `$vectorSearch`; and `$lookup` with a `pipeline` (and so with `let`), without `from`, or from
+  another database.
 - Accumulators other than `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`,
   `$addToSet` and `$mergeObjects`: `$count`, `$firstN`, `$lastN`, `$minN`, `$maxN`, `$top`,
   `$topN`, `$bottom`, `$bottomN`, `$median`, `$percentile`, `$stdDevPop`, `$stdDevSamp` and

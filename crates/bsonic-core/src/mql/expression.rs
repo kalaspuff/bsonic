@@ -7,6 +7,7 @@
 //! Operators the engine does not implement are refused when parsed, naming them.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use bson::{Bson, DateTime, Decimal128, Document};
 
@@ -20,7 +21,7 @@ use super::document::{Fields, Val};
 use super::error::{Error, Result, codes};
 use super::field_path;
 use super::value::{Doc, Value, type_name};
-use super::{Options, Version};
+use super::{Constants, Options, Version};
 
 mod slots;
 
@@ -32,6 +33,8 @@ pub struct Expression {
     /// How many user variables (`$let`, `$map`, `$filter`) it defines.
     variables: usize,
     version: Version,
+    /// The constants of the command it belongs to: `let` variables and `$$NOW`.
+    constants: Arc<Constants>,
 }
 
 /// What an expression reads besides the document: the time `$$NOW` gives, and which of the
@@ -42,11 +45,14 @@ pub struct Context {
     pub now: DateTime,
     /// The engine whose answers to give, which a pipeline decides for each of its stages.
     pub(crate) engine: Engine,
+    /// `$$NOW` has no value yet: MongoDB 8.0 evaluates the `let` variables of a command before
+    /// it sets the time.
+    pub(crate) now_unavailable: bool,
 }
 
 impl Default for Context {
     fn default() -> Self {
-        Context { now: DateTime::now(), engine: Engine::Classic }
+        Context { now: DateTime::now(), engine: Engine::Classic, now_unavailable: false }
     }
 }
 
@@ -95,6 +101,8 @@ enum Variable {
     Remove,
     Now,
     User(usize),
+    /// A `let` variable of the command, by its index in [`Constants::variables`].
+    Let(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,7 +231,13 @@ impl Expression {
     }
 
     fn new(node: Node, options: &Options, variables: usize) -> Expression {
-        Expression { node, collator: options.collator.clone(), variables, version: options.version }
+        Expression {
+            node,
+            collator: options.collator.clone(),
+            variables,
+            version: options.version,
+            constants: Arc::clone(&options.constants),
+        }
     }
 
     /// A constant.
@@ -233,6 +247,7 @@ impl Expression {
             collator: Collator::simple(),
             variables: 0,
             version: Version::default(),
+            constants: Arc::default(),
         }
     }
 
@@ -290,7 +305,13 @@ impl Expression {
     /// drop what their constant arguments decide.
     pub fn optimize(&mut self) -> Result<()> {
         let node = std::mem::replace(&mut self.node, Node::Missing);
-        let optimizer = Optimizer { collator: &self.collator, slots: self.variables, version: self.version };
+        let optimizer = Optimizer {
+            collator: &self.collator,
+            slots: self.variables,
+            version: self.version,
+            constants: &self.constants,
+            now: self.constants.now.unwrap_or_else(DateTime::now),
+        };
         self.node = optimizer.node(node)?;
         Ok(())
     }
@@ -304,6 +325,7 @@ impl Expression {
             collator: &self.collator,
             variables: vec![None; self.variables],
             version: self.version,
+            constants: &self.constants.variables,
         };
         scope.eval_val(&self.node)
     }
@@ -324,9 +346,58 @@ impl Expression {
             collator: &self.collator,
             variables: vec![None; self.variables],
             version: self.version,
+            constants: &self.constants.variables,
         };
         scope.eval(&self.node)
     }
+}
+
+/// The system variables a command's `let` may not set (`Variables::kSystemVarValidators`).
+const INTERNAL_CONSTANTS: [&str; 3] = ["NOW", "CLUSTER_TIME", "USER_ROLES"];
+
+/// The constants of a command with `let` variables (`Variables::seedVariablesWithLetParameters`):
+/// each variable's expression is parsed, in order, seeing the variables before it, refused if it
+/// reads the document, and evaluated once, before any document is read. Also returns whether
+/// MongoDB 8.0's slot-based engine compiles every one of them: when it does not, the whole
+/// pipeline runs in the classic engine.
+///
+/// MongoDB 8.0 evaluates them before it sets the time `$$NOW` gives, which it then refuses;
+/// MongoDB 7.0 gives the command's time (`context.now`).
+pub(crate) fn evaluate_variables(
+    variables: Doc<'_>,
+    options: &Options,
+    context: &Context,
+) -> Result<(Constants, bool)> {
+    let mut constants = Constants { variables: Vec::new(), now: Some(context.now) };
+    let mut compatible = true;
+    let empty = Document::new();
+    let evaluation =
+        Context { now: context.now, engine: Engine::Classic, now_unavailable: options.version >= Version::V8_0 };
+    for (name, value) in variables.iter() {
+        if INTERNAL_CONSTANTS.contains(&name) {
+            return Err(Error::server(4_738_901, format!("Attempt to set internal constant: {name}")));
+        }
+        // CURRENT may be set, as in `$let`: field paths then read it.
+        if name != "CURRENT" {
+            validate_variable_name(name, true)
+                .map_err(|error| super::projection::context(error, "Invalid 'let' parameter"))?;
+        }
+        let scoped = Options { constants: Arc::new(constants.clone()), ..options.clone() };
+        let expression = Expression::parse(value, &scoped)?;
+        let mut dependencies = Dependencies::new();
+        expression.add_dependencies(&mut dependencies);
+        if dependencies.whole_document || !dependencies.paths().is_empty() {
+            return Err(Error::server(
+                4_890_500,
+                "Command let Expression tried to access a field, but this is not allowed becauseCommand let \
+                 Expressions run before the query examines any documents.",
+            ));
+        }
+        compatible &= expression.is_sbe_compatible();
+        let value = expression.evaluate(Doc::Owned(&empty), &evaluation)?;
+        constants.variables.push((name.to_owned(), value));
+    }
+    Ok((constants, compatible))
 }
 
 impl Parser<'_> {
@@ -385,6 +456,9 @@ impl Parser<'_> {
     fn variable(&self, name: &str) -> Result<Variable> {
         if let Some((_, slot)) = self.scope.iter().rev().find(|(defined, _)| defined == name) {
             return Ok(Variable::User(*slot));
+        }
+        if let Some(index) = self.options.constants.find(name) {
+            return Ok(Variable::Let(index));
         }
         match name {
             "ROOT" => Ok(Variable::Root),
@@ -946,6 +1020,8 @@ struct Scope<'a, 'c> {
     collator: &'c Collator,
     variables: Vec<Option<Bson>>,
     version: Version,
+    /// The `let` variables of the command.
+    constants: &'c [(String, Option<Bson>)],
 }
 
 /// A number of one of BSON's numeric types.
@@ -1172,12 +1248,15 @@ impl<'a> Scope<'a, '_> {
             Variable::Root | Variable::Current => self.root,
             Variable::Remove => return Ok(None),
             Variable::Now => {
-                base = Some(Bson::DateTime(self.context.now));
+                base = Some(Bson::DateTime(self.now()?));
                 return Ok(walk(base.as_ref().map(Value::from), path));
             }
             Variable::User(slot) => {
                 base = self.variables[slot].clone();
                 return Ok(walk(base.as_ref().map(Value::from), path));
+            }
+            Variable::Let(index) => {
+                return Ok(walk(self.constants[index].1.as_ref().map(Value::from), path));
             }
         };
         Ok(walk(Some(value), path))
@@ -1393,7 +1472,7 @@ impl<'a> Scope<'a, '_> {
     /// Evaluates a node keeping the removed fields of the documents it builds or reads.
     fn eval_val(&mut self, node: &Node) -> Result<Option<Val>> {
         Ok(match node {
-            Node::Path(variable, path) => self.path_val(*variable, path),
+            Node::Path(variable, path) => self.path_val(*variable, path)?,
             Node::Object(fields) => {
                 let mut out = Fields::new();
                 for (name, node) in fields {
@@ -1459,19 +1538,28 @@ impl<'a> Scope<'a, '_> {
         })
     }
 
-    fn path_val(&mut self, variable: Variable, path: &[String]) -> Option<Val> {
-        match variable {
+    fn path_val(&mut self, variable: Variable, path: &[String]) -> Result<Option<Val>> {
+        Ok(match variable {
             Variable::Root | Variable::Current => walk_val(Some(self.root), path),
             Variable::Remove => None,
             Variable::Now => {
-                let now = Bson::DateTime(self.context.now);
+                let now = Bson::DateTime(self.now()?);
                 walk(Some(Value::from(&now)), path).map(Val::Bson)
             }
             Variable::User(slot) => {
                 let base = self.variables[slot].clone();
                 walk(base.as_ref().map(Value::from), path).map(Val::Bson)
             }
+            Variable::Let(index) => walk(self.constants[index].1.as_ref().map(Value::from), path).map(Val::Bson),
+        })
+    }
+
+    /// The time `$$NOW` gives.
+    fn now(&self) -> Result<DateTime> {
+        if self.context.now_unavailable {
+            return Err(Error::server(51144, "Builtin variable '$$NOW' is not available"));
         }
+        Ok(self.context.now)
     }
 
     /// `ExpressionFromAccumulator`: one argument that is an array gives its elements, else each
@@ -2097,19 +2185,24 @@ struct Optimizer<'e> {
     collator: &'e Collator,
     slots: usize,
     version: Version,
+    /// The constants of the command, which the optimizer folds.
+    constants: &'e Constants,
+    /// The time `$$NOW` gives.
+    now: DateTime,
 }
 
 impl Optimizer<'_> {
     /// A constant of what a node gives (`ExpressionConstant::create(evaluate(Document()))`).
     fn fold(&self, node: Node) -> Result<Node> {
         let empty = Document::new();
-        let context = Context::default();
+        let context = Context { now: self.now, ..Context::default() };
         let mut scope = Scope {
             root: Value::Document(Doc::Owned(&empty)),
             context: &context,
             collator: self.collator,
             variables: vec![None; self.slots],
             version: self.version,
+            constants: &self.constants.variables,
         };
         Ok(match scope.eval_val(&node)? {
             None => Node::Missing,
@@ -2122,6 +2215,8 @@ impl Optimizer<'_> {
         match node {
             Node::Constant(_) | Node::Missing | Node::Folded(_) => Ok(node),
             Node::Path(Variable::Remove, _) => Ok(Node::Missing),
+            // The constants of the command (`ExpressionFieldPath::optimize`).
+            Node::Path(Variable::Now | Variable::Let(_), _) => self.fold(node),
             Node::Path(..) => Ok(node),
             Node::Object(fields) => {
                 let mut out = Vec::with_capacity(fields.len());
