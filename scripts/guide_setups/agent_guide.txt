@@ -1,0 +1,63 @@
+# Hidden setup of python/bsonic/AGENT_GUIDE.md (scripts/check_guides.py): a hypothetical application's
+# models and data, kept here so that `bsonic guide` does not print them.
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+from bsonic import Attr, field
+
+
+class Address(bsonic.Document):
+    city: Attr[str]
+
+
+class Line(bsonic.Document):
+    sku: Attr[str]
+    qty: Attr[int] = field(default=1)
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+    age: Attr[int | None] = field(default=None)
+    active: Attr[bool] = field(default=True)
+    city: Attr[str | None] = field(default=None)
+    visits: Attr[int] = field(default=0)
+    tags: Attr[list[str]] = field(default_factory=list)
+    roles: Attr[set[str]] = field(default_factory=set)
+    address: Attr[Address | None] = field(default=None)
+    lines: Attr[list[Line]] = field(default_factory=list)
+    created_at: Attr[datetime] = bsonic.created_at()
+
+
+class UserCard(bsonic.Document):
+    name: Attr[str]
+    email: Attr[str]
+
+
+class Customer(bsonic.Model, collection="customers"):
+    name: Attr[str]
+
+
+class Tag(bsonic.Model, collection="tags"):
+    name: Attr[str]
+
+
+class Account(bsonic.Model, collection="accounts"):
+    balance: Attr[int] = field(default=0)
+    status: Attr[str] = field(default="active")
+    version: Attr[str] = bsonic.version()
+
+
+class Transfer(bsonic.Model, collection="transfers"):
+    source: Attr[bsonic.ObjectId]
+    target: Attr[bsonic.ObjectId]
+    amount: Attr[int]
+
+
+class Cart(bsonic.Model, collection="carts"):
+    items: Attr[list[str]] = field(default_factory=list)
+
+
+user_id = (await User.create(client, email="ada@example.com", name="Ada", age=36)).id
+id1, id2 = user_id, bsonic.ObjectId()

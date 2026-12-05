@@ -60,6 +60,7 @@ It is authoritative for the installed version; this skill only summarizes it.
 
 ## Skeleton
 
+<!-- check: alone -->
 ```python
 from datetime import datetime
 
@@ -94,6 +95,7 @@ async def main() -> None:
 Enable the opt-in plugin and let it make the clients: no fixtures for clients, databases or
 indexes, and no calls "to make sure a collection exists".
 
+<!-- check: script -->
 ```python
 # conftest.py (the root of the tests)
 pytest_plugins = ["bsonic.testing.pytest"]
@@ -107,6 +109,18 @@ bsonic_use = true                        # every test runs inside bsonic.use(its
 bsonic_index_modules = ["myapp.models"]  # their indexes are ensured for each test
 ```
 
+<!-- check-setup
+import pytest
+
+import bsonic
+from bsonic import Attr, field
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+-->
+<!-- check: script -->
 ```python
 async def test_emails_are_unique() -> None:  # a fresh in-memory MongoDB for each test
     await User.create(email="ada@example.com", name="Ada")
