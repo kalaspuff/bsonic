@@ -123,12 +123,14 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
 - **Plain pydantic models** (`BaseModel` subclasses without a collection) are embedded documents,
   at any depth, in lists and dicts too. Native models can embed them as well
   (`address: Attr[Address]`).
-- **Unions of models** need a discriminator, a `Literal` field of each member
-  (`payment: Card | Invoice = Field(discriminator="kind")`, or `Annotated[Card | Invoice,
-  Field(discriminator="kind")]` in a list): a stored document is read as the member its value
-  names. A union whose members a stored value cannot tell apart is refused when the class is
-  created (`Card | Invoice` without one, `str | IPv4Address`), and so is a discriminator that is a
-  function: reads must find the member from the stored document alone.
+- **Unions of models** need a discriminator, a field that each member declares as a `Literal` of
+  one value: a stored document is read as the member its value names. When the members have one
+  such field, under the same name, it is the discriminator (`payment: Card | Invoice`, each with its
+  own `kind: Literal[...]`); `Field(discriminator="kind")` (or `Annotated[Card | Invoice,
+  Field(discriminator="kind")]` in a list) names it, and must when several fields would do. A union
+  whose members a stored value cannot tell apart is refused when the class is created (models
+  without such a field, `str | IPv4Address`), and so is a discriminator that is a function: reads
+  must find the member from the stored document alone.
 - **Types bsonic does not know** (`HttpUrl`, `EmailStr`, `IPv4Address`, `tuple[int, str]`,
   `dict[int, str]`, dataclasses, `RootModel`s) are stored as pydantic dumps them to JSON
   (`TypeAdapter(T).dump_python(value, mode="json")`), and validated back when read. Conditions on
@@ -258,7 +260,36 @@ bsonic.attr(Customer.visits) >= "1"  # refused by pyright, mypy and pyrefly (and
 ```
 
 A path into a union of models whose members declare a field differently (each its own `Literal`
-tag) is `bsonic.F("payment.kind")`.
+tag) is `bsonic.F("payment.kind")`:
+
+<!-- check -->
+```python
+from typing import Literal
+
+
+class Card(BaseModel):
+    kind: Literal["card"] = "card"
+    last4: str
+
+
+class Transfer(BaseModel):
+    kind: Literal["transfer"] = "transfer"
+    iban: str
+
+
+class Order(bsonic.PydanticModel, collection="orders"):
+    payment: Card | Transfer  # told apart by kind, a Literal of one value in each
+    refunds: list[Card | Transfer] = Field(default_factory=list)
+
+
+order = await Order.create(client, payment=Transfer(iban="SE35 5000 0000 0549 1000 0003"))
+read = await client.model(Order).get_or_raise(order.id)
+assert isinstance(read.payment, Transfer)
+assert await Order.find(client, bsonic.F("payment.kind") == "transfer").count() == 1
+```
+
+The ids of a query are typed by the id's path, `ids(bsonic.attr(Product.sku))` a `list[str]`, where
+`ids()` is a `list[Any]` ([The id](modeling.md#the-id)).
 
 ## Existing models
 

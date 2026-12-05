@@ -48,6 +48,9 @@ no public name.
   refused before any request. Without a version to check, the filter requires the other fields it
   reads to hold the instance's values, so that a concurrent write of them fails the update
   (`ConditionalCheckFailedError`) rather than leave a stale value.
+* **Only models have stored properties.** The encoder computes them for the document it writes,
+  not for the documents embedded in it, so an embedded document class (native, or a pydantic
+  model a model embeds) that declares one raises `TypeError` rather than never store it.
 * **Writes that do not hold the document are refused** for a model with stored properties:
   `update()` by id, `update_many()`, `find_one_and_update()` and `get_or_create()` raise
   `ValueError` before any request. A raw pipeline update of an instance raises `TypeError`.

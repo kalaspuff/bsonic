@@ -483,6 +483,16 @@ def _install(cls: type[PydanticModel]) -> None:
                 model_indexes(cls)  # refuses indexes that MongoDB would, now rather than at ensure_indexes()
 
 
+def _class_attributes(cls: type) -> list[tuple[str, Any]]:
+    """The attributes that the pydantic classes of ``cls``'s MRO define."""
+    return [
+        (attr, value)
+        for klass in cls.__mro__
+        if issubclass(klass, BaseModel) and klass is not BaseModel
+        for attr, value in type.__getattribute__(klass, "__dict__").items()
+    ]
+
+
 def _stored_properties(cls: type) -> dict[str, Declared]:
     """The stored properties (``bsonic.stored``) of a pydantic model, its bases' too, by name.
 
@@ -1069,6 +1079,13 @@ def build_schema(cls: type) -> Schema:
     fields: dict[str, PydanticFieldInfo] = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
     infos = _infos(cls, is_model=is_model)
     stored_properties = _stored_properties(cls) if is_model else {}
+    if not is_model:
+        for attr, value in _class_attributes(cls):
+            if isinstance(value, Stored):
+                raise TypeError(
+                    f"{name}.{attr}: bsonic.stored stores a property of a model, and {name} is embedded in one: "
+                    "declare the stored property on the models that embed it"
+                )
     if is_model:
         key = shard_key_of(cls)
         for top in {field.split(".", 1)[0] for field, _ in key.keys} if key is not None else ():

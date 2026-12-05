@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from pydantic import computed_field
+from pydantic import BaseModel, computed_field
 
 import bsonic
 from bsonic import Attr, _core, field
@@ -240,3 +240,27 @@ def test_changed_of_a_read_instance_is_what_save_would_write() -> None:
     assert bsonic.changed(article) == {"views", "title", "slug"}
     article.tags.append("x")
     assert bsonic.changed(article) == {"views", "title", "slug", "tags", "tag_count"}
+
+
+def test_embedded_documents_refuse_stored_properties() -> None:
+    with pytest.raises(TypeError, match="Address.label: bsonic.stored stores a property of a model"):
+
+        class Address(bsonic.Document):
+            city: Attr[str]
+
+            @bsonic.stored
+            def label(self) -> str:
+                return self.city
+
+    class Place(BaseModel):
+        city: str
+
+        @computed_field
+        @bsonic.stored
+        def label(self) -> str:
+            return self.city
+
+    with pytest.raises(TypeError, match="Place.label: bsonic.stored stores a property of a model"):
+
+        class Visit(bsonic.PydanticModel, collection="visits"):
+            place: Place

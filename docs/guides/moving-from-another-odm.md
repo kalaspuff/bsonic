@@ -83,6 +83,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | A field kept in step with others by a pre-save hook, to query it | `@computed_field` with `@bsonic.stored` (`@bsonic.stored` on native models): computed and stored by every write ([below](#computed-values-and-what-changed)) |
 | The ODM's set of modified fields (`is_dirty`, `__fields_set__` compared by hand) | `bsonic.changed(instance)`: the fields `save()` would write, in hooks too ([below](#computed-values-and-what-changed)) |
 | A BSON type of your own (a serializer) | `bsonic.Codec`, `field(codec=...)`, `bsonic.UseCodec(...)` |
+| A union of embedded models without a discriminator, each with a `Literal` tag of its own | The same union: the tag field is the discriminator ([below](#unions-of-embedded-models)) |
 | `async with session.start_transaction()` around every save | Nothing: a write of one document is atomic ([below](#a-transaction-per-save-becomes-an-atomic-write)); `client.transaction()` for several |
 | A mongod in Docker for the tests | `bsonic.testing.memory_client()` |
 | A hash of `model_dump_json()` | A hash of a pinned set of fields ([below](#hashes-of-a-models-json)) |
@@ -355,6 +356,41 @@ assert not found.email_verified
 Stored computed fields stay correct only through bsonic's writes of instances: `update()` by id,
 `update_many()` and the like are refused for such a model ([stored
 properties](modeling.md#stored-properties)).
+
+## Unions of embedded models
+
+A union of embedded models that pydantic tells apart in smart mode, with no `discriminator`, works
+as it is when each member declares the same field as a `Literal` of one value of its own (a `kind`
+or `type` tag): bsonic reads a stored document as the member its tag names, as `Field(discriminator=
+"kind")` would make it. A union whose members have no such field is refused when the class is
+created, since a stored document would not say which member it is: add the tag (with a default, so
+that the application's constructors need no change, and an `@bsonic.upgrade` for documents stored
+without it):
+
+<!-- check -->
+```python
+from typing import Literal
+
+
+class CardPayment(BaseModel):
+    kind: Literal["card"] = "card"
+    last4: str
+
+
+class BankTransfer(BaseModel):
+    kind: Literal["transfer"] = "transfer"
+    iban: str
+
+
+class Bill(bsonic.PydanticModel, collection="bills"):
+    number: int
+    paid_with: CardPayment | BankTransfer | None = None  # told apart by kind
+
+
+bill = await Bill.create(client, number=1, paid_with=BankTransfer(iban="SE35 5000 0000 0549 1000 0003"))
+read = await client.model(Bill).get_or_raise(bill.id)
+assert isinstance(read.paid_with, BankTransfer)
+```
 
 ## A transaction per save becomes an atomic write
 

@@ -219,9 +219,11 @@ subclass that declares another, raise `TypeError` when the class is created.
 Type checkers see the inherited id as `Any`, so that models can redeclare it; a model that wants its
 ObjectId typed redeclares it too: `id: Attr[bsonic.ObjectId] = bsonic.id_field(default_factory=bsonic.ObjectId)`.
 They know the id only by the name `id`: on a model whose id has another name they still accept
-`Product.id` and `Product(id=...)`, which fail when they run, and type `ids()` by the field `id`
-(`list[Any]` without one; `find().distinct(Account.internal_id)` is typed by the id's field).
-[ADR 0030](../adr/0030-the-id-under-any-name.md) has the reasons.
+`Product.id` and `Product(id=...)`, which fail when they run. For the same reason `ids()` is typed
+`list[Any]`, since `id` may be an ordinary field; given the id's path, it is typed by the id's field:
+`await Account.find(client).ids(Account.internal_id)` is a `list[ObjectId]` (a path that is not the
+id raises `TypeError`). [ADR 0030](../adr/0030-the-id-under-any-name.md) and
+[ADR 0031](../adr/0031-inferred-discriminators-and-typed-ids.md) have the reasons.
 
 ## Fields that bsonic sets
 
@@ -290,7 +292,9 @@ assert await Article.find(client, Article.slug == "typed-models").count() == 1
   `save()` of a partial instance raises `FieldNotLoadedError` when a stored property reads a
   field it lacks. `project()` reads the stored value into a field of the smaller class.
 - The constructor does not take a stored property, assigning it raises `AttributeError`, and
-  `to_document()` and `to_dict()` include it.
+  `to_document()` and `to_dict()` include it. Models have stored properties, embedded documents
+  none: a `bsonic.Document` (or a pydantic model a model embeds) that declares one raises
+  `TypeError`.
 
 Pydantic models mark a `@computed_field` the same way ([pydantic models](pydantic.md)).
 [ADR 0033](../adr/0033-stored-properties-and-change-tracking.md) has the reasons.
@@ -306,8 +310,15 @@ fields, validation and methods as models, without a collection or an id.
 A union's members must be stored as different BSON types, so that a stored value says which one
 it is: `int | str` works, `int | timedelta` (both stored as integers) is refused when the class
 is created. Documents are all stored as documents, so a union of document classes needs a
-discriminator: a field that each class declares as a `Literal` of one value.
+discriminator: a field that each class declares as a `Literal` of one value, a value of its own in
+each. When the members have one such field, under the same name, it is the discriminator:
 
+<!-- check-setup
+from typing import Literal
+
+from bsonic import Attr, field
+-->
+<!-- check -->
 ```python
 class Circle(bsonic.Document):
     kind: Attr[Literal["circle"]] = field(default="circle")
@@ -320,11 +331,23 @@ class Square(bsonic.Document):
 
 
 class Drawing(bsonic.Model, collection="drawings"):
-    shapes: Attr[list[Circle | Square]] = field(default_factory=list, discriminator="kind")
+    shapes: Attr[list[Circle | Square]] = field(default_factory=list)  # told apart by kind
+    main: Attr[Circle | Square | None] = field(default=None, discriminator="kind")  # the same, named
+
+
+drawing = await Drawing.create(client, shapes=[Circle(radius=1), Square(side=2)])
+read = await client.model(Drawing).get_or_raise(drawing.id)
+assert isinstance(read.shapes[1], Square)  # stored as {"kind": "square", "side": 2.0}
+assert await Drawing.find(client, Drawing.shapes.contains(Square(side=2))).count() == 1
 ```
 
-The discriminator applies to the union wherever it is in the field: alone, in a list or a dict,
-or with `| None`.
+`discriminator=` names the field, and a union whose members have several such fields (a `kind`
+and a `version` that differ in each) must name one; without one, or with a field whose value
+repeats or that is stored under different names, the union is refused when the class is created.
+Reads, writes and conditions do the same with the field inferred as with it named: a stored
+document is read as the member its value names, and one with another value, or none, fails to read
+with `DocumentDecodeError`. The discriminator applies to the union wherever it is in the field:
+alone, in a list or a dict, or with `| None`.
 
 ## Enums and literals
 

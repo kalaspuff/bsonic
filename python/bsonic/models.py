@@ -659,6 +659,11 @@ class ModelMeta(type):
                 )
             if any(declared is infos.get(attr) for declared in own):
                 raise TypeError(f"{where}.{attr}: {attr} is both an annotated field and a stored property")
+            if not is_model and not abstract:
+                raise TypeError(
+                    f"{where}.{attr}: bsonic.stored stores a property of a model, and {where} is an embedded "
+                    "document: declare the stored property on the models that embed it"
+                )
             value.name = attr
             declared = Declared(value.info, None)
             infos[attr] = declared

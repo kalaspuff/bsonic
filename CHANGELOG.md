@@ -39,6 +39,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **Discriminators inferred from `Literal` tags** ([ADR 0031](docs/adr/0031-inferred-discriminators-and-typed-ids.md)).
+  A union of embedded documents without `discriminator=` (`Attr[Card | Transfer]`, or a pydantic
+  `Card | Transfer`), which raised `TypeError` when the class was created, takes the field that each
+  member declares as a `Literal` of one value of its own, under the same name, as `discriminator=`
+  would name it: reads, writes and conditions are the same. A union whose members have several such
+  fields must name one; one whose members have none is refused as before.
+- **`Query.ids(path)`** takes the path of the model's id for its static type
+  (`ids(Account.internal_id)` is a `list[ObjectId]`), and refuses another path with `TypeError`.
+  `ids()` without one is typed `list[Any]`: it was typed by the field named `id`, which is an
+  ordinary field on a model whose id has another name (#90). Only the static type changes.
 - **Stored properties** ([ADR 0033](docs/adr/0033-stored-properties-and-change-tracking.md)). A
   method marked `@bsonic.stored` (options `unique=`, `index=`, `stored_name=`) is a property whose
   value every write computes and stores under its name, so that conditions, sorts and indexes
