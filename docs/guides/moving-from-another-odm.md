@@ -85,7 +85,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | A BSON type of your own (a serializer) | `bsonic.Codec`, `field(codec=...)`, `bsonic.UseCodec(...)` |
 | Timestamps stored as integers of epoch milliseconds | `datetime` fields with `bsonic.EpochMillisCodec()`, for `created_at`/`updated_at` too ([below](#timestamps-stored-as-milliseconds)) |
 | A union of embedded models without a discriminator, each with a `Literal` tag of its own | The same union: the tag field is the discriminator ([below](#unions-of-embedded-models)) |
-| A reference field that loads its document on every read (a `$lookup` each time), saves in cascade, or a field of ids resolved one at a time | `bsonic.Ref[Customer]` (`Attr[bsonic.Ref[Customer]]` on native models), stored as the id; `await invoice.customer.fetch()` for one, `bsonic.fetch_refs(invoices, ...)` for a list, `lookup(Invoice.customer, ...)` in aggregations ([below](#references-that-loaded-themselves)) |
+| A reference field that loads its document on every read (a `$lookup` each time), saves in cascade, or a field of ids resolved one at a time | `bsonic.Ref[Customer]` (`Attr[bsonic.Ref[Customer]]` on native models), stored as the id; `await invoice.customer.fetch()` for one, `bsonic.fetch_refs(invoices, ...)` for a list, `lookup(bsonic.attr(Invoice.customer), ...)` in aggregations ([below](#references-that-loaded-themselves)) |
 | `async with session.start_transaction()` around every save | Nothing: a write of one document is atomic ([below](#a-transaction-per-save-becomes-an-atomic-write)); `client.transaction()` for several |
 | A mongod in Docker for the tests | `bsonic.testing.memory_client()` |
 | A hash of `model_dump_json()` | A hash of a pinned set of fields ([below](#hashes-of-a-models-json)) |
@@ -471,12 +471,12 @@ What the old ODM did implicitly becomes one explicit call:
 
 - **Loading on read** becomes `fetch()` where one document needs its target, and one
   `bsonic.fetch_refs()` for a list (one query for each target model, however long the list), or
-  `lookup(Invoice.customer, into="customer")` in an aggregation
+  `lookup(bsonic.attr(Invoice.customer), into="customer")` in an aggregation
   ([Aggregations](aggregation.md#references)). Resolvers that read references one at a time
   become a DataLoader over `fetch_refs()` ([Web applications](web-applications.md#with-references)).
 - **Saving in cascade** becomes a `save()` of each changed instance, in `client.transaction()` when
   they must change together.
-- **Deleting in cascade** becomes a delete of what refers to it: `delete_many(Invoice.customer == ada)`.
+- **Deleting in cascade** becomes a delete of what refers to it: `delete_many(bsonic.attr(Invoice.customer) == ada)`.
 
 A reference stored as the plain id (what most ODMs and drivers store) reads as it is. A DBRef
 (`{"$ref": ..., "$id": ...}`) does not: an upgrade keeps its id, as above, and the next `save()`
