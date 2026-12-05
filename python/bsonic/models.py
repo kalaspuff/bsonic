@@ -40,9 +40,12 @@ from bsonic._schema import (
     schema_of,
 )
 from bsonic.attributes import MISSING, FieldInfo, created_at, field, id_field, ttl, updated_at, version
+from bsonic.client import Client
+from bsonic.client import _current as _current_client
 from bsonic.errors import DocumentDecodeError, FieldError, FieldNotLoadedError
-from bsonic.expressions import Attr, Path, _unwrap
+from bsonic.expressions import Attr, Condition, Path, RawPipeline, _unwrap
 from bsonic.indexes import ShardKey, check_declarations, model_indexes
+from bsonic.session import Session
 from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
@@ -52,11 +55,9 @@ if TYPE_CHECKING:
 
     from bsonic._core import DocumentPlan
     from bsonic.aggregation import Aggregation
-    from bsonic.client import Client
-    from bsonic.expressions import Condition, RawPipeline, UpdateAction, _Sequence, _Set, _Value
+    from bsonic.expressions import UpdateAction, _Sequence, _Set, _Value
     from bsonic.query import DecodeErrorPolicy, Query
     from bsonic.repository import Repository
-    from bsonic.session import Session
 
 #: The ``condition=`` of the persistence methods.
 type _Condition = Condition | bool | None
@@ -1253,10 +1254,23 @@ def undeclared(instance: Document | _Persistence | Any) -> dict[str, Any]:
 #: How the classmethods of models are called, for the messages of wrong calls.
 _USAGE: Final = {
     "create": "`await {name}.create(client, field=value, ...)`; to write an instance, `await instance.create(client)`",
+    "instance.create": "`await instance.create(client)`",
     "get": "`await {name}.get(client, id)`",
     "find": "`{name}.find(client, {name}.field == value, ...)`",
     "aggregate": "`{name}.aggregate(client).match({name}.field == value)...`",
 }
+
+#: Where the client of model calls without one comes from, for the messages of calls without one.
+_SET_CLIENT: Final = "set one with `with bsonic.use(client):` or `bsonic.set_default_client(client)`"
+
+
+def _not_a_client(model: type, method: str, value: object) -> TypeError:
+    """The error of a classmethod whose first positional argument is neither a client nor what may come first."""
+    usage = _USAGE[method].format(name=model.__name__)
+    return TypeError(
+        f"{model.__name__}.{method}() takes a bsonic.Client (or a bsonic.Session) first, got "
+        f"{type(value).__name__}: {usage}"
+    )
 
 
 def _model_on[M: _Persistence](model: type[M], client: object, method: str) -> Repository[M]:
@@ -1265,28 +1279,38 @@ def _model_on[M: _Persistence](model: type[M], client: object, method: str) -> R
     Raises:
         TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``.
     """
-    from bsonic.client import Client
-    from bsonic.session import Session
-
     if not isinstance(client, (Client, Session)):
+        raise _not_a_client(model, method, client)
+    return client.model(model)
+
+
+def _default_model[M: _Persistence](model: type[M], method: str) -> Repository[M]:
+    """``client.model(model)`` of the current client, for the classmethod ``method`` called without one.
+
+    Raises:
+        TypeError: No ``bsonic.use()`` scope is active and no process-wide default is set.
+    """
+    client = _current_client()
+    if client is None:
         usage = _USAGE[method].format(name=model.__name__)
-        raise TypeError(
-            f"{model.__name__}.{method}() takes a bsonic.Client (or a bsonic.Session) first, got "
-            f"{type(client).__name__}: {usage}"
-        )
+        name = "create" if method == "instance.create" else method
+        raise TypeError(f"{model.__name__}.{name}() needs a client: pass one ({usage}), or {_SET_CLIENT}")
     return client.model(model)
 
 
 def _repository_of(instance: _Persistence, method: str) -> Repository[Any]:
-    """The repository that last read or wrote ``instance``.
+    """The repository that last read or wrote ``instance``, else ``client.model()`` of the current client.
 
     A session's repository until the session ended, then the same repository without it.
 
     Raises:
-        RuntimeError: No repository read or wrote it.
+        RuntimeError: No repository read or wrote it, and no client is set.
     """
     repository = _get(instance, "_bsonic_repo")
     if repository is MISSING or repository is None:
+        client = _current_client()
+        if client is not None:
+            return client.model(type(instance))
         name = type(instance).__name__
         call = (
             "update(instance, ...)" if method in ("increment", "decrement", "add", "update") else f"{method}(instance)"
@@ -1295,7 +1319,8 @@ def _repository_of(instance: _Persistence, method: str) -> Repository[Any]:
             call = "create(instance)"
         raise RuntimeError(
             f"{name}.{method}(): this instance is not bound to a repository (none read or wrote it; new instances, "
-            f"copies and unpickled instances are not): use `await client.model({name}).{call}` once, which binds it"
+            f"copies and unpickled instances are not) and no client is set: use `await client.model({name}).{call}` "
+            f"once, which binds it, or {_SET_CLIENT}"
         )
     session = repository.session
     if session is not None and session.ended:
@@ -1312,38 +1337,49 @@ def _path_of(instance: _Persistence, path: object, method: str) -> Path[Any]:
     return path
 
 
-async def _create_from_values(model: Any, client: Client | Session, /, *args: Any, **kwargs: Any) -> Any:
+async def _create_from_values(model: Any, /, *args: Any, **kwargs: Any) -> Any:
     """``Model.create(client, **values)``: builds an instance and inserts it as a new document.
 
     It is ``await client.model(Model).create(Model(**values))``: the values are validated as
     constructor arguments, the insert fails when the id is taken, and the instance returned is
     bound to ``client.model(Model)``. The client comes first and positionally, so a field may be
-    named ``client``.
+    named ``client``. Without one, ``await Model.create(**values)`` uses the current client
+    (:func:`bsonic.use`, else :func:`bsonic.set_default_client`).
 
     Raises:
         DocumentAlreadyExistsError: A document has the id.
         ValidationError: A value is invalid, before any I/O.
-        TypeError: ``client`` is not a ``bsonic.Client``, or a value is positional.
+        TypeError: Before any I/O: the first positional argument is not a ``bsonic.Client`` or a
+            ``bsonic.Session``, no client is passed or set, or a value is positional.
     """
-    repository = _model_on(model, client, "create")
-    if args:
-        usage = _USAGE["create"].format(name=model.__name__)
-        raise TypeError(f"{model.__name__}.create() takes field values as keyword arguments: {usage}")
+    if not args:
+        repository = _default_model(model, "create")
+    else:
+        repository = _model_on(model, args[0], "create")  # field values are keywords: only the client comes first
+        if len(args) > 1:
+            usage = _USAGE["create"].format(name=model.__name__)
+            raise TypeError(f"{model.__name__}.create() takes field values as keyword arguments: {usage}")
     return await repository.create(model(**kwargs))
 
 
-async def _create_instance(instance: Any, client: Client | Session, /) -> Any:
+async def _create_instance(instance: Any, client: Any = MISSING, /) -> Any:
     """``instance.create(client)``: inserts this instance as a new document and binds it.
+
+    Without a client, ``await instance.create()`` uses the current client (:func:`bsonic.use`,
+    else :func:`bsonic.set_default_client`).
 
     Raises:
         DocumentAlreadyExistsError: A document has the id.
-        TypeError: ``client`` is not a ``bsonic.Client``.
+        TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``, or no client is
+            passed or set, before any I/O.
     """
+    if client is MISSING:
+        return await _default_model(type(instance), "instance.create").create(instance)
     return await _model_on(type(instance), client, "create").create(instance)
 
 
 class _CreateMethod:
-    """``create`` of models: ``Model.create(client, **values)`` on the class, ``instance.create(client)``.
+    """``create`` of models: ``Model.create([client], **values)`` on the class, ``instance.create([client])``.
 
     Type checkers see the overloads in :class:`Model` instead (they type the class form with the
     model's constructor, which a descriptor's ``__get__`` cannot do for mypy).
@@ -1361,18 +1397,27 @@ class _Persistence:
     """The persistence methods of models, through ``client.model(Model)``.
 
     :class:`Model` and :class:`bsonic.PydanticModel` share them: ``Model.create(client, ...)``,
-    ``Model.get(client, id)`` and ``Model.find(client, ...)`` on the class, and ``save()``,
-    ``delete()``, ``update()``, ``refresh()``, ``increment()``, ``decrement()`` and ``add()`` on
-    instances that a repository read or wrote. Repositories, queries and batches take the classes
-    that derive from it.
+    ``Model.get(client, id)``, ``Model.find(client, ...)`` and ``Model.aggregate(client)`` on the
+    class, and ``save()``, ``delete()``, ``update()``, ``refresh()``, ``increment()``,
+    ``decrement()`` and ``add()`` on instances that a repository read or wrote. Repositories,
+    queries and batches take the classes that derive from it.
+
+    The client is optional: without one, the classmethods and ``instance.create()`` use the
+    current client, the innermost :func:`bsonic.use` scope's, else the process-wide
+    :func:`bsonic.set_default_client`, and raise ``TypeError`` before any I/O when there is none.
+    A first positional argument is the client when it is a ``bsonic.Client`` or a
+    ``bsonic.Session``; an id or a condition never is one. Instances no repository read or wrote
+    (new ones, ``from_document()``, ``copy()``, unpickled ones) go through ``client.model(Model)``
+    of the current client, which binds them, and raise ``RuntimeError`` before any I/O when
+    there is none.
     """
 
     __slots__ = ()
 
     if TYPE_CHECKING:
         # `cls` is typed as the constructor, so type checkers check the field values of
-        # `Model.create(client, ...)` like those of `Model(...)`. The second form is
-        # `instance.create(client)`, which takes no values.
+        # `Model.create(client, ...)` and `Model.create(...)` like those of `Model(...)`. The last
+        # two forms are `instance.create(client)` and `instance.create()`, which take no values.
         @overload
         @classmethod
         async def create[**P, M](
@@ -1380,15 +1425,27 @@ class _Persistence:
         ) -> M: ...
         @overload
         @classmethod
-        async def create[M](cls: type[M], client: Client | Session, /) -> M: ...
+        async def create[**P, M](cls: Callable[P, M], /, *args: P.args, **kwargs: P.kwargs) -> M: ...
+        @overload
         @classmethod
-        async def create(cls, client: Client | Session, /, *args: Any, **kwargs: Any) -> Any:
-            """``Model.create(client, **values)`` or ``instance.create(client)``: inserts a new document."""
+        async def create[M](cls: type[M], client: Client | Session, /) -> M: ...
+        @overload
+        @classmethod
+        async def create[M](cls: type[M], /) -> M: ...
+        @classmethod
+        async def create(cls, /, *args: Any, **kwargs: Any) -> Any:
+            """``Model.create([client], **values)`` or ``instance.create([client])``: inserts a new document."""
     else:
         create = _CreateMethod()
 
+    @overload
     @classmethod
-    async def get(cls, client: Client | Session, id: Any, /, **shard_key: Any) -> Self | None:
+    async def get(cls, client: Client | Session, id: Any, /, **shard_key: Any) -> Self | None: ...
+    @overload
+    @classmethod
+    async def get(cls, id: Any, /, **shard_key: Any) -> Self | None: ...
+    @classmethod
+    async def get(cls, /, *args: Any, **shard_key: Any) -> Self | None:
         """The document with this id, or ``None`` (``client.model(Model).get(id)``).
 
         The instance returned is bound to ``client.model(Model)``; given a session, it is read
@@ -1396,31 +1453,81 @@ class _Persistence:
         values of its shard key fields as keywords, so that the read goes to one shard
         (``Order.get(client, order_id, customer_id=...)``).
 
-        Raises:
-            TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``, or a keyword
-                is not a field of the shard key.
-        """
-        return await _model_on(cls, client, "get").get(id, **shard_key)
+        The client is optional: without it (``User.get(user_id)``), the current client is used
+        (:func:`bsonic.use`, else :func:`bsonic.set_default_client`). The first of two positional
+        arguments is the client; an id alone is never taken for one.
 
+        Example::
+
+            ada = await User.get(client, user_id)
+            with bsonic.use(client):
+                ada = await User.get(user_id)
+
+        Raises:
+            TypeError: Before any I/O: the client is not a ``bsonic.Client`` or a
+                ``bsonic.Session``, no client is passed or set, or a keyword is not a field of
+                the shard key.
+        """
+        if len(args) == 2:
+            client = args[0]
+            if isinstance(client, (Client, Session)):
+                return await client.model(cls).get(args[1], **shard_key)
+            raise _not_a_client(cls, "get", client)
+        if len(args) == 1 and not isinstance(args[0], (Client, Session)):
+            return await _default_model(cls, "get").get(args[0], **shard_key)
+        usage = _USAGE["get"].format(name=cls.__name__)
+        raise TypeError(f"{cls.__name__}.get() takes an id, after the client when one is passed: {usage}")
+
+    @overload
     @classmethod
-    def find(cls, client: Client | Session, /, *conditions: Condition | bool) -> Query[Self]:
+    def find(cls, client: Client | Session, /, *conditions: Condition | bool) -> Query[Self]: ...
+    @overload
+    @classmethod
+    def find(cls, /, *conditions: Condition | bool) -> Query[Self]: ...
+    @classmethod
+    def find(cls, /, *conditions: Any) -> Query[Self]:
         """A query of the documents that meet every condition (``client.model(Model).find(...)``).
+
+        The client is optional: without it (``User.find(User.age >= 18)``), the current client is
+        used (:func:`bsonic.use`, else :func:`bsonic.set_default_client`) when ``find`` is called.
 
         Example::
 
             adults = await User.find(client, User.age >= 18).sort(User.name).all()
+            with bsonic.use(client):
+                adults = await User.find(User.age >= 18).sort(User.name).all()
 
         Raises:
-            TypeError: ``client`` is not a ``bsonic.Client``, or a condition uses a path of another
-                model.
+            TypeError: The first argument is neither a client, a session nor a condition, no
+                client is passed or set, or a condition uses a path of another model.
         """
-        return _model_on(cls, client, "find").find(*conditions)
+        if conditions:
+            first = conditions[0]
+            if isinstance(first, (Client, Session)):
+                return first.model(cls).find(*conditions[1:])
+            if not isinstance(first, (Condition, bool)):
+                raise _not_a_client(cls, "find", first)
+        return _default_model(cls, "find").find(*conditions)
 
+    @overload
     @classmethod
-    def aggregate(cls, client: Client | Session, /, pipeline: RawPipeline | None = None) -> Aggregation[dict[str, Any]]:
+    def aggregate(
+        cls, client: Client | Session, /, pipeline: RawPipeline | None = None
+    ) -> Aggregation[dict[str, Any]]: ...
+    @overload
+    @classmethod
+    def aggregate(cls, pipeline: RawPipeline, /) -> Aggregation[dict[str, Any]]: ...
+    @overload
+    @classmethod
+    def aggregate(cls, /, *, pipeline: RawPipeline | None = None) -> Aggregation[dict[str, Any]]: ...
+    @classmethod
+    def aggregate(cls, client: Any = MISSING, /, pipeline: RawPipeline | None = None) -> Aggregation[dict[str, Any]]:
         """An aggregation of the model's documents (``client.model(Model).aggregate(...)``); nothing is read yet.
 
-        Given a session, it reads in the session and its transaction.
+        Given a session, it reads in the session and its transaction. The client is optional:
+        without it (``User.aggregate()``, ``User.aggregate(bsonic.raw_pipeline([...]))``), the
+        current client is used (:func:`bsonic.use`, else :func:`bsonic.set_default_client`) when
+        ``aggregate`` is called.
 
         Example::
 
@@ -1433,9 +1540,16 @@ class _Persistence:
             )
 
         Raises:
-            TypeError: ``client`` is not a ``bsonic.Client`` or a ``bsonic.Session``.
+            TypeError: The first argument is neither a client, a session nor a raw pipeline, or no
+                client is passed or set.
         """
-        return _model_on(cls, client, "aggregate").aggregate(pipeline)
+        if isinstance(client, (Client, Session)):
+            return client.model(cls).aggregate(pipeline)
+        if client is MISSING:
+            return _default_model(cls, "aggregate").aggregate(pipeline)
+        if isinstance(client, RawPipeline) and pipeline is None:
+            return _default_model(cls, "aggregate").aggregate(client)
+        raise _not_a_client(cls, "aggregate", client)
 
     @property
     def is_loaded(self) -> bool:

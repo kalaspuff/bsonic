@@ -69,6 +69,14 @@ async def aggregations(client: bsonic.Client, session: bsonic.Session, name: str
     assert_type(User.aggregate(session), Aggregation[dict[str, Any]])
     assert_type(session.model(User).aggregate(), Aggregation[dict[str, Any]])
     assert_type(User.aggregate(client, bsonic.raw_pipeline([{"$sample": {"size": 1}}])), Aggregation[dict[str, Any]])
+    # Without a client (bsonic.use(), bsonic.set_default_client()): the same results.
+    assert_type(User.aggregate(), Aggregation[dict[str, Any]])
+    assert_type(User.aggregate(bsonic.raw_pipeline([{"$sample": {"size": 1}}])), Aggregation[dict[str, Any]])
+    assert_type(User.aggregate(pipeline=bsonic.raw_pipeline([{"$sample": {"size": 1}}])), Aggregation[dict[str, Any]])
+    assert_type(User.aggregate().group(User.address.city, users=bsonic.count()).into(CityStats), Aggregation[CityStats])
+    User.aggregate(None)  # type: ignore[call-overload]
+    User.aggregate("client")  # type: ignore[call-overload]
+    User.aggregate(client, client)  # type: ignore[call-overload]
     matched = users.match(User.age >= 18).sort(User.age.desc(), User.name).skip(1).limit(10)
     assert_type(matched, Aggregation[dict[str, Any]])
     grouped = matched.group(User.address.city, users=bsonic.count(), average=bsonic.avg(User.age))
