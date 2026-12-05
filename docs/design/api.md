@@ -327,9 +327,11 @@ changes no query: MongoDB compares all numeric types as equivalent
 A union must be decidable from the stored value. Members stored as the same BSON type (two
 document classes, `str` and a `StrEnum` or a `Literal` of strings, `datetime` and `date`, `int`
 and `timedelta`) are refused when the class is defined. Document classes are the exception when
-they have a discriminator, `field(discriminator="kind")` (pydantic: `Field(discriminator="kind")`),
-for which each class declares `kind` as a `Literal`: Rust reads the discriminator first and
-decodes with that class's plan. `int | float` is accepted: int32 and int64 read as `int`,
+they have a discriminator, a field that each class declares as a `Literal` of a value of its own:
+Rust reads the discriminator first and decodes with that class's plan. `field(discriminator="kind")`
+(pydantic: `Field(discriminator="kind")`) names it; without it, the one field that every member
+declares so, under the same stored name, is the discriminator, and a union with several such fields
+must name one ([ADR 0031](../adr/0031-inferred-discriminators-and-typed-ids.md)). `int | float` is accepted: int32 and int64 read as `int`,
 doubles as `float`.
 
 Why datetimes are truncated when they are validated: a BSON date holds milliseconds. When a
@@ -967,7 +969,7 @@ total = await User.find(client, User.age >= 18).count()  # countDocuments: exact
 present = await adults.exists()
 cities = await User.find(client).distinct(User.address.city)  # list[str]
 tags = await User.find(client).distinct(User.tags)  # a list[str] field: its elements, list[str]
-ids = await adults.ids()  # the ids alone, typed as the model's id
+ids = await adults.ids(User.id)  # the ids alone, typed by the id's path (ids() alone: list[Any])
 none = await adults.limit(0).all()  # []: limit(0) is no documents, and sends nothing
 plan = await adults.explain()  # the server's explain output, as a dict
 approximate = await users.estimated_count()  # from collection metadata
@@ -984,7 +986,9 @@ an array gives its elements, a document without the field gives nothing, and nul
 values come in MongoDB's order of comparison, each decoded with the field's type. It reads with
 the query's session, settings, timeout and comment, and with its hint on MongoDB 7.1 and later
 (7.0's `distinct` takes none). It refuses `skip()` and `limit()`, which `distinct` cannot apply.
-`ids()` reads the `_id` of each document the query finds, in its order. `limit(0)` is no
+`ids()` reads the `_id` of each document the query finds, in its order; it is typed `list[Any]`,
+since type checkers cannot know that the field named `id` is the id, and `ids(Model.<id field>)` is
+typed by the id's field ([ADR 0031](../adr/0031-inferred-discriminators-and-typed-ids.md)). `limit(0)` is no
 documents, as the slice `[:0]` is: reads return `[]`, `None`, 0 or `False` without a request, since
 MongoDB reads a limit of 0 as no limit.
 

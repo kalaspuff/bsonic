@@ -1,6 +1,7 @@
 # 0031: Discriminators inferred from `Literal` tags, and `ids()` typed by the id's path
 
-Status: Accepted (amends [0030](0030-the-id-under-any-name.md) on the static type of `Query.ids()`)
+Status: Accepted (amends [0030](0030-the-id-under-any-name.md) on the static type of `Query.ids()`, and the
+[API design](../design/api.md)'s sections on unions and on `ids()`)
 
 ## Context
 
