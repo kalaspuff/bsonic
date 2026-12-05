@@ -650,9 +650,10 @@ async def test_distinct_reads_the_values_of_a_field_with_its_type(models: bsonic
     assert await places.find().distinct(Place.address.city) == ["Lund", "Oslo"]
     addresses = await places.find(Place.kind == "bar").distinct(Place.address)
     assert addresses == [Address(street="b", city="Lund")]
-    opened = await places.find().distinct(Place.opened)
-    assert opened == [datetime(2024, 5, 1, tzinfo=UTC)]
-    assert opened[0].tzinfo is not None
+    (opened,) = await places.find().distinct(Place.opened)
+    assert opened == datetime(2024, 5, 1, tzinfo=UTC)
+    assert opened is not None
+    assert opened.tzinfo is not None
     assert await places.find().distinct(F("kind")) == ["bar", "cafe", "park"]
     assert await places.find(Place.kind == "zoo").distinct(Place.kind) == []
     # The order, the hint, the timeout and the comment of the query go with it (the hint from 7.1).

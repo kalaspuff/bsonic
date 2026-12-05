@@ -32,6 +32,7 @@ adults = await users.find({"age": {"$gte": 18}}).to_list()      # all of them
 first_ten = await users.find({}).to_list(10)                     # at most ten
 
 n = await users.count_documents({"active": True})
+cities = await users.distinct("address.city", {"active": {"$eq": True}})  # an array's elements count one by one
 ```
 
 `find()` returns a `Cursor` without sending anything. The first read sends the query; the
@@ -41,6 +42,10 @@ which the event loop runs other tasks, so a large result does not stall the appl
 `cursor.batches()` hands the documents over a batch at a time. A cursor not read to its end is
 closed on the server by `await cursor.close()`, at the end of `async with cursor:`, or when it
 is garbage collected.
+
+`distinct()` is MongoDB's `distinct`: the values of a field among the documents a filter matches,
+each counted once, in MongoDB's order of comparison. A field that holds an array gives its
+elements, a document without the field gives nothing, and the reply must fit in 16 MiB.
 
 `find_raw_batches()` and `aggregate_raw_batches()` take the same arguments as `find()` and
 `aggregate()`, and return a `RawBatchCursor` of the server's batches as they came, not decoded:
