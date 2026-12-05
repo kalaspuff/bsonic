@@ -13,6 +13,7 @@ pub mod decimal;
 pub mod dependencies;
 pub mod depth;
 pub mod display;
+pub mod distinct;
 pub mod document;
 pub mod error;
 pub mod expression;

@@ -239,6 +239,16 @@ async def test_records_count_the_documents_and_bytes_read_and_written(items: bso
     assert usage.documents_written == 10
 
 
+async def test_distinct_is_recorded_with_the_values_it_read(items: bsonic.Collection) -> None:
+    await items.insert_many([{"_id": n, "kind": "ab"[n % 2]} for n in range(5)])
+    with bsonic.collect() as usage:
+        assert await items.distinct("kind") == ["a", "b"]
+    (record,) = usage.records
+    assert (record.operation, record.command, record.collection) == ("distinct", "distinct", items.name)
+    assert record.documents_read == 2
+    assert record.bytes_read == size({"0": "a", "1": "b"}) - 5
+
+
 async def test_retries_are_counted_and_reported(
     traced: bsonic.Client, items: bsonic.Collection, fail_points: FailPoints
 ) -> None:

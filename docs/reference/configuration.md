@@ -137,7 +137,7 @@ refused (`ValueError`). See [read preference and concerns](../guides/read-prefer
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `read_preference` | `None` (the level above's) | A `ReadPreference` or a mode's name: which members serve reads (`find`, `find_one`, `count_documents`, `aggregate`, change streams) |
+| `read_preference` | `None` (the level above's) | A `ReadPreference` or a mode's name: which members serve reads (`find`, `find_one`, `count_documents`, `distinct`, `aggregate`, change streams) |
 | `read_concern` | `None` (the level above's) | The read concern level of those reads (and of change streams) |
 | `write_concern` | `None` (the level above's) | A `WriteConcern`: inserts, updates, replaces, deletes, `$out` and `$merge`, index operations and drops |
 
@@ -205,7 +205,9 @@ made keep pre- and post-images for change streams, as models declared with
 
 `find_one` takes the same options but `limit`, `batch_size` and `allow_disk_use`;
 `count_documents` takes `filter`, `skip`, `limit`, `max_time`, `hint`, `collation`, `comment`,
-`session`, `read_preference` and `read_concern`.
+`session`, `read_preference` and `read_concern`; `distinct` takes the field's dotted path (`key`),
+then `filter`, `max_time`, `hint` (MongoDB 7.1 and later), `collation`, `comment`, `session`,
+`read_preference` and `read_concern`.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
@@ -242,7 +244,7 @@ made keep pre- and post-images for change streams, as models declared with
 | `write_concern` | `None` (the collection's) | How the writes of `$out` and `$merge` are acknowledged |
 
 Every operation on documents takes `session=` (inserts, updates, replaces, deletes, `find_one`,
-`count_documents`, the raw batch cursors) and so does `Database.command`; index operations and
+`count_documents`, `distinct`, the raw batch cursors) and so does `Database.command`; index operations and
 drops do not. Inserts, updates, replaces and deletes take `write_concern=`, a `WriteConcern`
 (default: the collection's; refused in a transaction).
 

@@ -39,6 +39,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **Distinct values, ids and empty queries** ([ADR 0028](docs/adr/0028-distinct-values-ids-and-empty-queries.md)).
+  `Query.distinct(path)` reads the distinct values of a field among the documents a query matches
+  (MongoDB's `distinct`), typed by the path and decoded with the field's type: a `list[str]` field
+  gives its elements, a stored null is `None`, and the values come in MongoDB's order. It reads
+  with the query's session, read preference, read concern, timeout, comment and (from MongoDB 7.1)
+  hint, and refuses `skip()` and `limit()`, which `distinct` cannot apply. `Query.ids()` reads the
+  ids alone, typed as the model's id. `limit(0)` is no documents rather than a `ValueError`: reads
+  return `[]`, `None`, 0 or `False` and send nothing. `Collection.distinct(key, filter)` is the
+  form for dicts, and the in-memory MongoDB runs `distinct` (and the `distinct` command), with
+  differential cases against MongoDB 7.0 and 8.0.
 - **A default client for model calls** ([ADR 0026](docs/adr/0026-a-default-client-for-model-calls.md)).
   `Model.create`, `Model.get`, `Model.find`, `Model.aggregate` and `instance.create()` take the
   client (or a session) as an optional first argument: without one, they use the innermost

@@ -279,7 +279,7 @@ request), `command`, `list_database_names`, `drop_database`, `list_collection_na
 `insert_one`, `insert_many`, `bulk_write` (the batch writes of models), `find_one`, `find` (the
 first batch of a query), `get_more` (each further batch), `update_one`, `update_many`,
 `replace_one`, `delete_one`, `delete_many`, `find_one_and_update`, `find_one_and_replace`,
-`find_one_and_delete`, `count_documents`, `aggregate`, `create_indexes`, `list_indexes`,
+`find_one_and_delete`, `count_documents`, `distinct`, `aggregate`, `create_indexes`, `list_indexes`,
 `drop_index` and `drop`, the session operations of the core, `start_session`,
 `commit_transaction` and `abort_transaction`, and change streams: `watch` (opening one) and
 `watch_get_more` (each batch, which waits for changes up to `max_await_time`, so it never emits

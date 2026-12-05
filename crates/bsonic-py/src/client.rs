@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use bsonic_core::backend::{
     AggregateRequest, BulkWriteOutput, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage, CursorPort,
-    DeleteRequest, FindAndModifyRequest, FindRequest, FullDocument, FullDocumentBeforeChange, Hint, IndexSpec,
-    Modification, QueryOptions, ReplaceRequest, SessionOptions, StartPoint, TransactionOptions, Update, UpdateRequest,
-    WatchRequest, WatchTarget, Write, WriteModel, WriteOutcome,
+    DeleteRequest, DistinctRequest, FindAndModifyRequest, FindRequest, FullDocument, FullDocumentBeforeChange, Hint,
+    IndexSpec, Modification, QueryOptions, ReplaceRequest, SessionOptions, StartPoint, TransactionOptions, Update,
+    UpdateRequest, WatchRequest, WatchTarget, Write, WriteModel, WriteOutcome,
 };
 use bsonic_core::bson::{RawDocumentBuf, Timestamp};
 use bsonic_core::config::WriteConcernConfig;
@@ -1092,6 +1092,51 @@ impl PyCoreClient {
         self.observe(py, stats, async move {
             finish(client.count_documents(&namespace, request, session.as_ref()).await, |py, count| {
                 count.into_py_any(py)
+            })
+        })
+    }
+
+    /// The distinct values of `key` among the documents `filter` matches: a list of values, or
+    /// with `raw` the BSON array's bytes (a document whose keys are the positions).
+    #[pyo3(signature = (database, collection, key, filter, *, max_time = None, hint = None, collation = None, comment = None, raw = false, session = None, stats = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn distinct<'py>(
+        &self,
+        py: Python<'py>,
+        database: String,
+        collection: String,
+        key: String,
+        filter: &Bound<'py, PyAny>,
+        max_time: Option<f64>,
+        hint: Option<&Bound<'py, PyAny>>,
+        collation: Option<&Bound<'py, PyAny>>,
+        comment: Option<String>,
+        raw: bool,
+        session: Option<PyRef<'py, PyCoreSession>>,
+        stats: Option<PyRef<'py, PyCallStats>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client()?;
+        let session = session_of(session)?;
+        let request = DistinctRequest {
+            key,
+            filter: encode(filter, "filter", false)?,
+            max_time: seconds(max_time, "max_time")?,
+            options: query_options(hint, collation, comment)?,
+        };
+        let namespace = Namespace::new(database, collection);
+        self.observe(py, stats, async move {
+            finish(client.distinct(&namespace, request, session.as_ref()).await, move |py, values| {
+                if raw {
+                    return Ok(PyBytes::new(py, values.as_bytes()).into_any().unbind());
+                }
+                let list = PyList::empty(py);
+                for value in &values {
+                    let value = value.map_err(|error| {
+                        crate::errors::InvalidResponseError::new_err(format!("invalid BSON: {error}"))
+                    })?;
+                    list.append(decode_value(py, value)?)?;
+                }
+                Ok(list.into_any().unbind())
             })
         })
     }

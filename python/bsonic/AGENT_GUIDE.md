@@ -10,6 +10,12 @@ bsonic guide            # or: python -m bsonic guide
 
 The full guides are in the repository's [docs](https://github.com/kalaspuff/bsonic/blob/main/docs/index.md).
 
+For real applications, read the [web applications](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md),
+[patterns](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/patterns.md),
+[constraints and concurrency](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/constraints-and-concurrency.md),
+[deployment](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/deployment.md) and
+[moving from another ODM](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/moving-from-another-odm.md) guides.
+
 Contents: rules of thumb · a complete program · modeling · queries and paths · reading · writing ·
 unique values and versions · batches · transactions and sessions · aggregations · change streams ·
 collections of dicts · read preference and concerns · configuration · errors · observability ·
@@ -321,6 +327,9 @@ only = await query.one()  # DocumentNotFoundError for none, ValueError for sever
 every = await query.all()
 count = await query.count()  # exact (countDocuments)
 any_ = await query.exists()
+cities = await users.find(User.active == True).distinct(User.city)  # list[str]; a list field gives its elements
+ids = await query.ids()  # the ids alone, in the query's order, typed as the model's id
+await query.limit(0).all()  # []: limit(0) is no documents, and sends nothing
 await users.estimated_count()  # from the collection's metadata
 
 async with users.find(User.age >= 18).cursor() as cursor:  # closes the server cursor at the end
@@ -337,6 +346,9 @@ recent = users.find(User.age >= 18).sort(User.created_at.desc()).page_size(50)
 page = await recent.page()  # page.items, page.cursor (None on the last page)
 next_page = await recent.after(page.cursor).page()  # keyset: nothing skipped or repeated
 ```
+
+`distinct()` is MongoDB's (values in its order of comparison, a 16 MiB reply) and refuses
+`skip()`/`limit()`; its values are decoded with the field's type.
 
 Cursors are opaque text that cannot change the filter, but are not signed: never use them for
 authorization. `page()` refuses `skip()`/`limit()`, sorts on secret fields (or documents that
@@ -544,7 +556,7 @@ await users.create_index("email", unique=True)
 await client["app"].command({"dbStats": 1})
 ```
 
-Also `insert_many`, `update_many`, `delete_one`, `delete_many`, `count_documents`,
+Also `insert_many`, `update_many`, `delete_one`, `delete_many`, `count_documents`, `distinct`,
 `find_raw_batches()` and `aggregate_raw_batches()` (BSON batches, not decoded), `list_indexes`,
 `drop_index`, `drop`. Every BSON type has a Python type: `bsonic.ObjectId`, `Int64`, `Binary`,
 `Timestamp`, `Regex`, `Code`, `MinKey`, `MaxKey`; datetimes are aware UTC.

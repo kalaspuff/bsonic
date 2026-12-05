@@ -61,6 +61,7 @@ async def test_read_concerns_reach_the_server(database: bsonic.Database, topolog
         "collection's": lambda comment: majority.find_one({}, comment=comment),
         "call's": lambda comment: majority.find({}, read_concern="available", comment=comment).to_list(),
         "count": lambda comment: majority.count_documents({}, comment=comment),
+        "distinct": lambda comment: majority.distinct("_id", {}, comment=comment),
         "aggregate": lambda comment: items.aggregate(
             [{"$match": {}}], read_concern="majority", comment=comment
         ).to_list(),
@@ -75,6 +76,7 @@ async def test_read_concerns_reach_the_server(database: bsonic.Database, topolog
         "collection's": "majority",
         "call's": "available",
         "count": "majority",
+        "distinct": "majority",
         "aggregate": "majority",
     }
 
@@ -197,6 +199,9 @@ async def test_transactions_use_their_own_settings(
             items.find({}, read_preference="primary", read_concern="majority", session=session)
         with pytest.raises(ValueError, match="count_documents in a transaction cannot take read_concern"):
             await items.count_documents({}, read_concern="snapshot", session=session)
+        assert await elsewhere.distinct("_id", {}, session=session) == [0, 1]
+        with pytest.raises(ValueError, match="distinct in a transaction cannot take read_preference"):
+            await items.distinct("_id", {}, read_preference="secondary", session=session)
         await session.commit_transaction()
     assert await items.count_documents({}) == 2
 

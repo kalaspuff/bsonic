@@ -1,6 +1,6 @@
 # bsonic
 
-> A typed, async MongoDB ORM for Python (3.12+) with a Rust core on the official MongoDB driver: models with `Attr[T]` fields or pydantic, repositories, typed queries and update actions, keyset pages, saves with version checks, unique fields and indexes declared on models, batches, transactions, change streams, typed aggregations, OpenTelemetry, and an in-memory MongoDB for tests.
+> A typed, async MongoDB ORM for Python (3.12+) with a Rust core on the official MongoDB driver: models with `Attr[T]` fields or pydantic, repositories, typed queries (distinct values, ids) and update actions, keyset pages, saves with version checks, unique fields and indexes declared on models, batches, transactions, change streams, typed aggregations, OpenTelemetry, and an in-memory MongoDB for tests.
 
 Read the usage guide first; it ships with the package (`bsonic guide`) and always matches the installed version.
 
@@ -11,6 +11,11 @@ Read the usage guide first; it ships with the package (`bsonic guide`) and alway
 - [A default client](docs/guides/getting-started.md#without-passing-the-client): model calls without a client use `bsonic.use(client)` (a scope) or `bsonic.set_default_client(client)` (process-wide)
 - [Examples](examples/README.md): runnable programs (quickstart, models, pydantic models, aggregations, transactions, change streams, read preference, observability, testing)
 - [Guides](docs/index.md): getting started, modeling, pydantic models, queries and updates, reading and writing models and documents, aggregations, transactions and sessions, change streams, read preference and concerns, errors and retries, observability, performance, testing
+- [Web applications](docs/guides/web-applications.md): FastAPI and Strawberry GraphQL, N+1 reads, list endpoints with filters and sorts from requests, paging
+- [Application patterns](docs/guides/patterns.md): migrations that run once, job queue, soft deletes, tenants, counters, caches, evolving data
+- [Constraints and concurrency](docs/guides/constraints-and-concurrency.md): unique values, versions, conditions, immutable fields, idempotency, transactions
+- [Deployment](docs/guides/deployment.md): clients and forks, pool and timeouts, TLS and Atlas, authentication, limits, production checklist
+- [Moving from another ODM](docs/guides/moving-from-another-odm.md): mapping table and step-by-step plan from PyMongo, Motor or a pydantic-based ODM
 
 ## Reference
 

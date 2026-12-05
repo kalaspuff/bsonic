@@ -2494,7 +2494,7 @@ the engine refuses this on purpose
 ### filter/refused/sample-rate
 documents: as above
 find: { filter: { $sampleRate: 0.5 } }
-answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 5, a: 2.5 }, { _id: 7, a: null }, { _id: 8 }, { _id: 9, a: [ 1, 2 ] }, { _id: 10, a: [ [ 1, 2 ], 3 ] }, { _id: 12, a: [] }, { _id: 14, a: NaN }, { _id: 15, a: MinKey }, { _id: 16, a: MaxKey }, { _id: 17, a: undefined }, { _id: 21, a: /ab/i }, { _id: 22, a: BinData(0, '0102') }, { _id: 25, a: Infinity }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 34, a: 0.1 }, { _id: 35, a: { b: 1, c: 2 } }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
+answer: [ { _id: 2, a: Long(1) }, { _id: 3, a: 1.0 }, { _id: 5, a: 2.5 }, { _id: 9, a: [ 1, 2 ] }, { _id: 11, a: { b: 1 } }, { _id: 14, a: NaN }, { _id: 16, a: MaxKey }, { _id: 24, a: -0.0 }, { _id: 27, a: [ null ] }, { _id: 28, a: [ { b: 1 }, { b: 2 } ] }, { _id: 29, a: Symbol("abc") }, { _id: 31, a: Long(9007199254740993) }, { _id: 33, a: Decimal128('0.1') }, { _id: 34, a: 0.1 }, { _id: 36, a: { c: 2, b: 1 } }, { _id: 38, a: Code("y", { v: 1 }) }, { _id: 39, a: [ MinKey, 5 ] }, { _id: 40, a: Long(-1) } ]
 the engine refuses this on purpose
 
 ## find
@@ -8859,4 +8859,166 @@ answer: error 7157723: PlanExecutor error during aggregation :: caused by :: onl
 documents: as above
 aggregate: [ { $group: { _id: null, s: { $sum: { $add: [ "$score", "$$text" ] } } } } ], let: { text: { $arrayElemAt: [ [ "x" ], 0 ] } }
 answer: error 14: PlanExecutor error during aggregation :: caused by :: $add only supports numeric or date types, not string
+
+## distinct
+
+### distinct/missing-keys-give-nothing-and-null-is-a-value
+documents: [ { _id: 1, a: "pear" }, { _id: 2, a: "apple" }, { _id: 3, a: "pear" }, { _id: 4 }, { _id: 5, a: null } ]
+distinct: { key: "a" }
+answer: [ { values: [ null, "apple", "pear" ] } ]
+
+### distinct/equal-values-count-once
+documents: as above
+distinct: { key: "a", query: { a: { $ne: null } } }
+answer: [ { values: [ "apple", "pear" ] } ]
+
+### distinct/an-array-gives-its-elements
+documents: [ { _id: 1, a: [ 3, 1, 2 ] }, { _id: 2, a: [ [ 4, 5 ], 1 ] }, { _id: 3, a: [] }, { _id: 4, a: 6 }, { _id: 5, a: [ null ] } ]
+distinct: { key: "a" }
+answer: [ { values: [ null, 1, 2, 3, 6, [ 4, 5 ] ] } ]
+
+### distinct/no-document-gives-no-values
+documents: [ { _id: 1, a: "pear" }, { _id: 2, a: "apple" }, { _id: 3, a: "pear" }, { _id: 4 }, { _id: 5, a: null } ]
+distinct: { key: "a", query: { _id: 99 } }
+answer: [ { values: [] } ]
+
+### distinct/an-unknown-field-gives-no-values
+documents: as above
+distinct: { key: "nothing" }
+answer: [ { values: [] } ]
+
+### distinct/paths-go-through-arrays-of-documents
+documents: [ { _id: 1, a: [ { b: "x" }, { b: [ "y", "x" ] }, { c: 1 }, 5, [ { b: "w" } ] ] }, { _id: 2, a: { b: "z" } }, { _id: 3, a: [ { b: { c: 1 } }, { b: { c: 1 } } ] }, { _id: 4, a: "b" } ]
+distinct: { key: "a.b" }
+answer: [ { values: [ "x", "y", "z", { c: 1 } ] } ]
+
+### distinct/paths-end-in-documents
+documents: as above
+distinct: { key: "a.b.c" }
+answer: [ { values: [ 1 ] } ]
+
+### distinct/a-dotted-field-name-is-read-first
+documents: [ { _id: 1, "a.b": 1, a: { b: 2 } }, { _id: 2, a: { b: 3 } } ]
+distinct: { key: "a.b" }
+answer: [ { values: [ 2, 3 ] } ]
+
+### distinct/a-position-reads-that-element
+documents: [ { _id: 1, a: [ { b: 1 }, { b: 2 } ] }, { _id: 2, a: [ [ 10, 11 ], [ 12 ] ] }, { _id: 3, a: { "0": { b: 9 } } }, { _id: 4, a: [ { "0": { b: 8 } } ] } ]
+distinct: { key: "a.0.b" }
+answer: [ { values: [ 1, 9 ] } ]
+
+### distinct/a-position-at-the-end-reads-the-element
+documents: as above
+distinct: { key: "a.1" }
+answer: [ { values: [ 12, { b: 2 } ] } ]
+
+### distinct/a-position-with-a-leading-zero
+documents: as above
+distinct: { key: "a.01" }
+answer: [ { values: [] } ]
+
+### distinct/the-id
+documents: [ { _id: 1, a: "pear" }, { _id: 2, a: "apple" }, { _id: 3, a: "pear" }, { _id: 4 }, { _id: 5, a: null } ]
+distinct: { key: "_id" }
+answer: [ { values: [ 1, 2, 3, 4, 5 ] } ]
+
+### distinct/the-whole-document-path-of-an-embedded-document
+documents: [ { _id: 1, a: [ { b: "x" }, { b: [ "y", "x" ] }, { c: 1 }, 5, [ { b: "w" } ] ] }, { _id: 2, a: { b: "z" } }, { _id: 3, a: [ { b: { c: 1 } }, { b: { c: 1 } } ] }, { _id: 4, a: "b" } ]
+distinct: { key: "a" }
+answer: [ { values: [ 5, "b", { c: 1 }, { b: "x" }, { b: "z" }, { b: { c: 1 } }, { b: [ "y", "x" ] }, [ { b: "w" } ] ] } ]
+
+### distinct/numbers-of-different-types-count-once
+documents: [ { _id: 1, n: 2.0 }, { _id: 2, n: Long(2) }, { _id: 3, n: 2 }, { _id: 4, n: [ 1, 1.0, Decimal128('0E-6176') ] }, { _id: 5, n: NaN } ]
+distinct: { key: "n" }
+answer: [ { values: [ NaN, Decimal128('0E-6176'), 1, 2.0 ] } ]
+
+### distinct/values-come-in-the-order-of-comparison
+documents: [ { _id: 1, v: "text" }, { _id: 2, v: 7 }, { _id: 3, v: { k: 1 } }, { _id: 4, v: true }, { _id: 5, v: Date(0) }, { _id: 6, v: [ false, "abc" ] }, { _id: 7, v: null } ]
+distinct: { key: "v" }
+answer: [ { values: [ null, 7, "abc", "text", { k: 1 }, false, true, Date(0) ] } ]
+
+### distinct/the-order-is-not-the-order-read
+documents: [ { _id: 1, kind: "fruit", name: "pear" }, { _id: 2, kind: "fruit", name: "apple" }, { _id: 3, kind: "nut", name: "almond" } ]
+distinct: { key: "name" }
+answer: [ { values: [ "almond", "apple", "pear" ] } ]
+
+### distinct/the-query-picks-the-documents
+documents: as above
+distinct: { key: "name", query: { kind: "fruit" } }
+answer: [ { values: [ "apple", "pear" ] } ]
+
+### distinct/a-query-on-the-id
+documents: as above
+distinct: { key: "name", query: { _id: { $gte: 2 } } }
+answer: [ { values: [ "almond", "apple" ] } ]
+
+### distinct/a-null-query-is-none
+documents: as above
+distinct: { key: "kind", query: null }
+answer: [ { values: [ "fruit", "nut" ] } ]
+
+### distinct/an-expr-query
+documents: as above
+distinct: { key: "kind", query: { $expr: { $eq: [ "$kind", "nut" ] } } }
+answer: [ { values: [ "nut" ] } ]
+
+### distinct/an-expr-query-that-fails
+documents: as above
+distinct: { key: "kind", query: { $expr: { $divide: [ 1, "$_id" ] }, kind: { $exists: false } } }
+answer: [ { values: [] } ]
+
+### distinct/an-expr-error-while-it-runs
+documents: as above
+distinct: { key: "kind", query: { $expr: { $add: [ "$name", 1 ] } } }
+answer: error 14: Executor error during distinct command :: caused by :: $add only supports numeric or date types, not string
+
+### distinct/an-invalid-query
+documents: as above
+distinct: { key: "kind", query: { kind: { $bogus: 1 } } }
+answer: error 2: unknown operator: $bogus
+
+### distinct/a-query-of-the-wrong-type
+documents: as above
+distinct: { key: "kind", query: 1 }
+answer: error 14: BSON field 'distinctCommandRequest.query' is the wrong type 'int', expected type 'object'
+
+### distinct/a-key-of-the-wrong-type
+documents: as above
+distinct: { key: 1 }
+answer: error 14: BSON field 'distinctCommandRequest.key' is the wrong type 'int', expected type 'string'
+
+### distinct/an-empty-key
+documents: [ { _id: 1, "": 5 } ]
+distinct: { key: "" }
+answer: error 40352: FieldPath cannot be constructed with empty string
+
+### distinct/an-empty-part
+documents: [ { _id: 1, kind: "fruit", name: "pear" }, { _id: 2, kind: "fruit", name: "apple" }, { _id: 3, kind: "nut", name: "almond" } ]
+distinct: { key: "a..b" }
+answer: error 15998: Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not be empty strings.
+
+### distinct/a-key-that-ends-with-a-dot
+documents: as above
+distinct: { key: "kind." }
+answer: error 40353: FieldPath must not end with a '.'.
+
+### distinct/a-key-that-starts-with-a-dollar
+documents: as above
+distinct: { key: "$kind" }
+answer: error 16410: Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not start with '$', given '$kind'.
+
+### distinct/a-part-that-starts-with-a-dollar
+documents: as above
+distinct: { key: "kind.$x" }
+answer: error 16410: Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not start with '$', given '$x'.
+
+### distinct/the-key-is-checked-before-the-query
+documents: as above
+distinct: { key: "", query: { kind: { $bogus: 1 } } }
+answer: error 2: unknown operator: $bogus
+
+### distinct/a-missing-key
+documents: as above
+distinct: { key: null }
+answer: error 40414: BSON field 'distinctCommandRequest.key' is missing but a required field
 

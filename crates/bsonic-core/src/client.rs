@@ -11,15 +11,15 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 
-use bson::{RawBson, RawDocument, RawDocumentBuf, cstr};
+use bson::{RawArrayBuf, RawBson, RawDocument, RawDocumentBuf, cstr};
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 
 use crate::backend::driver::DriverBackend;
 use crate::backend::{
     AggregateRequest, Backend, Batch, BulkWriteOutput, ChangeBatch, ChangeStreamPort, CountRequest, CursorPage,
-    CursorPort, DeleteRequest, FindAndModifyRequest, FindRequest, IndexSpec, Modification, Namespace, ReplaceRequest,
-    ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput, UpdateRequest, WatchRequest,
-    WatchTarget, Write, WriteModel, WriteOutcome, bulk,
+    CursorPort, DeleteRequest, DistinctRequest, FindAndModifyRequest, FindRequest, IndexSpec, Modification, Namespace,
+    ReplaceRequest, ServerVersion, SessionOptions, SessionPort, TransactionOptions, Update, UpdateOutput,
+    UpdateRequest, WatchRequest, WatchTarget, Write, WriteModel, WriteOutcome, bulk,
 };
 use crate::config::{ClientConfig, Concerns};
 use crate::error::{Error, ErrorKind, Result, UNKNOWN_TRANSACTION_COMMIT_RESULT};
@@ -1542,6 +1542,29 @@ impl Client {
             snapshot.as_ref().unwrap_or(&self.backend).count_documents(namespace, request, port(&mut turn)).await
         })
         .await
+    }
+
+    /// The distinct values of a field among the matching documents (MongoDB's `distinct`), in the
+    /// order the server returns them: an array's elements count one by one, and a document without
+    /// the field adds nothing.
+    pub async fn distinct(
+        &self,
+        namespace: &Namespace,
+        request: DistinctRequest,
+        session: Option<&Session>,
+    ) -> Result<RawArrayBuf> {
+        self.call(Operation::Distinct, Some(namespace), async {
+            let (mut turn, snapshot) = self.lock_for_read(session).await?;
+            snapshot.as_ref().unwrap_or(&self.backend).distinct(namespace, request, port(&mut turn)).await
+        })
+        .await
+        .inspect(|values| {
+            if metrics::observed() {
+                // Each value counts as one returned, and the array's bytes (less its framing) as read.
+                let count = values.into_iter().count() as u64;
+                metrics::read(count, values.as_bytes().len().saturating_sub(5));
+            }
+        })
     }
 
     /// Runs an aggregation pipeline: the first batch, and the cursor when the server has more. A

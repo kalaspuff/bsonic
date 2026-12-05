@@ -90,8 +90,8 @@ What bsonic sends, the way a server answers it:
   projections, `skip`, `limit`, `batch_size`, hints and `max_time`, cursors read batch by batch,
   `find_one`, `update_one` and `update_many` with every update operator but `$bit`, and array
   filters, `replace_one`, upserts, `delete_one` and `delete_many`, `find_one_and_update`,
-  `find_one_and_replace` and `find_one_and_delete`, `count_documents`, and aggregation
-  pipelines. The query engine and its parity with MongoDB are described in
+  `find_one_and_replace` and `find_one_and_delete`, `count_documents`, `distinct` (a hint from
+  8.0, as 7.0 has none), and aggregation pipelines. The query engine and its parity with MongoDB are described in
   [Parity of the query engine](../parity/README.md): query operators (`$expr` included), update
   operators, projections, aggregation expressions and the stages `$match`, `$sort`, `$skip`,
   `$limit`, `$project`, `$unset`, `$set`, `$addFields`, `$replaceRoot`, `$replaceWith`,
@@ -133,7 +133,7 @@ What bsonic sends, the way a server answers it:
 - **Write concerns**: as a replica set of one member answers them (`w` above 1 is applied, then
   reported as `UnsatisfiableWriteConcern`; an unknown tag as `UnknownReplWriteConcern`), or as a
   standalone server refuses them.
-- **Commands** through `database.command()`: `ping`, `hello`, `buildInfo`, `count`, `create`
+- **Commands** through `database.command()`: `ping`, `hello`, `buildInfo`, `count`, `distinct`, `create`
   (of a collection that keeps change stream images, `changeStreamPreAndPostImages`, or of none),
   `drop`, `dropDatabase`, `listCollections`, `listDatabases`, `listIndexes`, `collMod` (of
   `changeStreamPreAndPostImages`, and of an index by `name` or `keyPattern`: its `hidden` and
@@ -184,7 +184,7 @@ answers with a guess.
 - Through `database.command()`: the commands bsonic sends through its own methods (`find`,
   `insert`, `update`, `aggregate`, `createIndexes`, `dropIndexes`, ...), the options of `create`
   and `collMod` other than those above (`validator`, `capped`, `timeseries`, `viewOn`, ...), and
-  other commands such as `mapReduce`, `distinct`, `explain`, `collStats`, `dataSize`, `validate`,
+  other commands such as `mapReduce`, `explain`, `collStats`, `dataSize`, `validate`,
   `renameCollection`, `serverStatus`, `getParameter`, `replSetGetStatus`, `currentOp`, `profile`,
   and the commands of users and roles.
 - Fail points other than `failCommand`, and modes other than `"off"`, `"alwaysOn"`, `{times: n}`

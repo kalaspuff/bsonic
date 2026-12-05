@@ -4,7 +4,7 @@ bsonic's in-memory query engine (`bsonic_core::mql`, [ADR 0008](../adr/0008-quer
 answers as MongoDB 7.0 and 8.0 do. Its differential tests (`crates/bsonic-core/tests/mql_differential`)
 run each case on the engine and on a real `mongod` and compare the answers: documents byte for byte
 (field order included), errors by code and message, and the matched and modified counts and
-upserted `_id` of updates. The cases cover finds, updates and aggregation pipelines. CI runs them
+upserted `_id` of updates. The cases cover finds, updates, aggregation pipelines and `distinct`. CI runs them
 against MongoDB 7.0.48 and 8.0.38.
 
 The two logs record every hand-written case as the server answered it: the documents, the request
@@ -33,6 +33,7 @@ each against each release.
 | `lookup` | 29 | `$lookup` by `localField` and `foreignField`: arrays, `null`, missing values and regular expressions on either side, paths through arrays and positions in them, `as` paths, the `$unwind` it takes in, and the errors of its specification |
 | `slots` | 61 | Where MongoDB 8.0 runs `$group` and `$lookup` in its slot-based engine and what that engine answers differently (below): arithmetic, errors of its own, accumulators, and what keeps a pipeline in the classic engine |
 | `let` | 47 | The `let` variables of `aggregate`: each evaluated once, in order, before any document is read (their errors come after the names of the stages and before the stages are parsed), the variables before it visible, field paths refused (`4890500`); stages read them, and paths into them, as constants the optimizer folds, and so is `$$NOW`; their names as `$let` takes them, the system variables they may not set (`4738901`), `CURRENT`, which they may; and the slot-based engine they leave a `$group` in |
+| `distinct` | 32 | `distinct`: what a field gives (an array its elements, an array inside it one value, a missing field nothing, `null` a value), paths through embedded documents, arrays of documents and positions, equal values of several numeric types (the first read is kept), the order the values come in (MongoDB's order of comparison, not the order read), the query (and its errors while it runs), and what the command refuses: its fields' types (named `distinct.` on 7.0 and `distinctCommandRequest.` on 8.0), the key as a field path, checked after the query |
 | `generated-filter` | 300 locally, 1,000 in CI | Random filters over random documents |
 | `generated-update` | 300 locally, 1,000 in CI | Random updates (a quarter of them upserts) over random documents |
 
