@@ -1518,6 +1518,6 @@ async def test_epoch_millis_are_stored_as_milliseconds_by_every_write(models: bs
         if page.cursor is None:
             break
         cursor = page.cursor
-    everything = await readings.find().sort(Reading.at.desc(), Reading.created).all()
+    everything = await readings.find().sort(Reading.at.desc(), Reading.created, Reading.id).all()
     assert seen == [reading.sensor for reading in everything]
     assert len(seen) == len(everything) > 2
