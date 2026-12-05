@@ -652,7 +652,7 @@ only cost writes. The indexes are created all the same: they are warnings, not r
 
 | Code | What it finds |
 | --- | --- |
-| `id_prefix` | An index that starts with the id (the field that is the id, [ADR 0030](../adr/0030-the-id-under-any-name.md)): the id is unique and indexed already, so no query needs the index to find a document by it. Hashed ids, and the index bsonic adds for a shard key, are left alone |
+| `id_prefix` | An index that starts with the id (the field that is the id, [ADR 0030](../adr/0030-the-id-under-any-name.md)): the id is unique and indexed already, so no query needs the index to find a document by it. Hashed ids, and the indexes that start with the shard key (bsonic adds one, or you declare it), are left alone |
 | `redundant` | An index that another index of the collection starts with, with the same partial filter and collation (`Index("a")` beside `Index("a", "b")`): the longer one serves every query the shorter one does. Unique indexes (they enforce something), TTL and hidden ones (a hidden index is being tried out for removal) are never redundant, and neither is an index beside a hidden one. One key is read in either direction; a compound index must match its directions |
 
 Remove the index, or silence the warning for one index with `allow=`: `bsonic.Index("a",

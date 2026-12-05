@@ -16,8 +16,8 @@ every write and memory, and MongoDB creates them all without a word.
   not refusals: the indexes are created, so that adopting the lint never breaks a deployment, and
   a test run that wants them fatal says `filterwarnings = error::bsonic.IndexWarning`.
 * Two findings: `id_prefix` (a non-hashed index starting with the id's stored key `_id`, whatever
-  the id field is called, [ADR 0030](0030-the-id-under-any-name.md); a hashed key and the index
-  bsonic adds for a shard key are exempt), and `redundant` (another index of the collection starts
+  the id field is called, [ADR 0030](0030-the-id-under-any-name.md); a hashed key and the indexes
+  that start with the collection's shard key, added by bsonic or declared, are exempt), and `redundant` (another index of the collection starts
   with its keys, with equal partial filters and collations). A single key is read in either
   direction; compound indexes must match directions. An index is never redundant if it is unique
   (it enforces something the longer one does not, though a unique longer index makes a shorter
