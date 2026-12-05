@@ -144,8 +144,11 @@ pub fn drop_elsewhere<T: Send + 'static>(value: T) {
     drop(handle().spawn_blocking(move || drop(value)));
 }
 
-/// Forgets the runtime inherited from a parent process (called after `fork()`).
+/// Forgets the runtime inherited from a parent process (called after `fork()`), and the cancelled
+/// calls and detached writes in progress there, which never end in the child.
 pub fn reset_after_fork() {
+    ABORTED.reset();
+    tracker::detached_writes().reset();
     let pid = std::process::id();
     let mut guard = RUNTIME.lock();
     if guard.as_ref().is_some_and(|(owner, _)| *owner != pid)

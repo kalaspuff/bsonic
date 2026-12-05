@@ -47,6 +47,13 @@ impl Tracker {
         self.state.lock().running.is_empty()
     }
 
+    /// Forgets the work in progress: in a child process after `fork()`, where the threads that
+    /// would end it do not exist (their tickets are never dropped there).
+    pub fn reset(&self) {
+        self.state.lock().running.clear();
+        self.ended.notify_waiters();
+    }
+
     /// Waits until the work begun before `mark` ([`Tracker::mark`]) has ended.
     pub async fn ended_before(&self, mark: u64) {
         loop {
@@ -109,6 +116,17 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap().unwrap();
         assert!(!tracker.is_idle());
         drop(later);
+        assert!(tracker.is_idle());
+    }
+
+    #[tokio::test]
+    async fn a_reset_forgets_the_work_in_progress() {
+        let tracker = Arc::new(Tracker::default());
+        let inherited = tracker.begin();
+        tracker.reset();
+        assert!(tracker.is_idle());
+        tracker.ended_before(tracker.mark()).await;
+        drop(inherited); // a ticket dropped after the reset changes nothing
         assert!(tracker.is_idle());
     }
 }
