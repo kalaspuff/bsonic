@@ -43,7 +43,8 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     ├── InvalidResponseError        a reply bsonic cannot read
     ├── ShutdownError               the client is closed or the interpreter is exiting
     ├── UnsupportedFeatureError     (also a NotImplementedError) what the in-memory MongoDB does not implement
-    └── FieldNotLoadedError         (also an AttributeError) a field that a partial read left out
+    ├── FieldNotLoadedError         (also an AttributeError) a field that a partial read left out
+    └── RefNotFetchedError          (also a LookupError) the value of a reference nothing fetched
 
 Validation errors of models carry ``.errors``, a :class:`FieldError` for each field that failed (its
 path, such as ``"address.city"`` or ``"tags[2]"``, and what is wrong). bsonic's messages never quote
@@ -112,6 +113,7 @@ __all__ = [
     "InvalidResponseError",
     "NetworkError",
     "OperationTimeoutError",
+    "RefNotFetchedError",
     "ServerError",
     "ServerSelectionError",
     "ShutdownError",
@@ -272,6 +274,14 @@ class FieldNotLoadedError(BsonicError, AttributeError):
     """A field without a value: a partial read left it out, or bsonic sets it on the first write.
 
     It is an ``AttributeError``, so ``getattr(user, "email", None)`` and ``hasattr()`` work.
+    """
+
+
+class RefNotFetchedError(BsonicError, LookupError):
+    """``ref.value`` of a reference that nothing fetched: reading the value never reads the database.
+
+    Fetch it first: ``await order.customer.fetch()``, or the references of many instances at once
+    with :func:`bsonic.fetch_refs`. ``ref.fetched`` tells whether a reference holds its value.
     """
 
 

@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
-from bsonic._core import DocumentPlan, EncodedValue, ObjectId, ValueKind
+from bsonic._core import DocumentPlan, EncodedValue, ObjectId, Ref, ValueKind
 from bsonic.attributes import MISSING, FieldInfo, Role
 from bsonic.codecs import EpochMillisCodec
 from bsonic.errors import FieldError, problem_text, validation_error
@@ -795,6 +795,95 @@ def _codec_spec(codec: Codec[Any], where: str) -> TypeSpec:
     return TypeSpec(name, ("codec", name, "any", codec), check, lambda _: False, bson)
 
 
+def _ref_spec(annotation: Any, where: str) -> TypeSpec:
+    """The spec of ``Ref[Model]``: a reference stored as the target's id, in the id's exact type.
+
+    Values are references to the model (a reference to a subclass is made one to the model, as a
+    read builds it), or what one is built from: an instance of the model, or its id, checked by
+    the type of the model's id.
+
+    Raises:
+        TypeError: ``Ref`` without a model, or with a class that is not a model with a collection.
+    """
+    arguments = typing.get_args(annotation)
+    if len(arguments) != 1:
+        raise TypeError(f"{where}: Ref takes the model it refers to: Ref[Customer]")
+    (target,) = arguments
+    while isinstance(target, typing.TypeAliasType):
+        target = target.__value__
+    from bsonic.models import _Persistence
+
+    if not isinstance(target, type) or not issubclass(target, _Persistence):
+        shown = getattr(target, "__name__", None) or repr(target)
+        raise TypeError(
+            f"{where}: Ref[{shown}]: a reference points to a model with a collection (bsonic.Model or "
+            "bsonic.PydanticModel); embed a bsonic.Document instead"
+        )
+    options = type.__getattribute__(target, "__bsonic_options__")
+    if options.collection is None:
+        raise TypeError(
+            f"{where}: Ref[{target.__name__}]: {target.__name__} has no collection, so no document can be "
+            "referenced; refer to the model that declares one (collection=...)"
+        )
+    id_spec = target_id(target)[1]
+    name = f"Ref[{target.__name__}]"
+    id_check = id_spec.check
+    make = Ref._make
+
+    def check(value: Any) -> Any:
+        if type(value) is Ref:
+            model = value.model
+            if model is target:
+                return value
+            if isinstance(model, type) and issubclass(model, target):
+                return make(target, value.id, value._source, (value.value,) if value.fetched else None)
+            raise ValueError(f"expected {name}, got a reference to {model.__name__}")
+        if isinstance(value, target):
+            built = Ref(value)
+            return make(target, built.id, built._source, (value,))
+        if isinstance(value, _Persistence):
+            raise ValueError(f"expected {name} (a {target.__name__} or its id), got {_got(value)}")
+        try:
+            checked = id_check(value)
+        except (ValueError, Invalid):
+            raise ValueError(
+                f"expected {name}: a {target.__name__}, or its id ({id_spec.name}), got {_got(value)}"
+            ) from None
+        return make(target, checked, None, None)
+
+    return TypeSpec(
+        name,
+        ("ref", name, id_spec.kind, target),
+        check,
+        lambda value: type(value) is Ref and value.model is target,
+        id_spec.bson,
+        documents=id_spec.documents,
+    )
+
+
+def target_id(target: type) -> tuple[str, TypeSpec]:
+    """The name and the type of the id of the model ``target``, for references to it.
+
+    A model whose schema is being built (references in a cycle: an order refers to a customer
+    that refers to orders, or a category to its parent) has its id resolved alone.
+    """
+    schema = type.__getattribute__(target, "__dict__").get("__bsonic_schema__")
+    if schema is None and target not in _BUILDING:
+        schema = schema_of(target)
+    if schema is not None:
+        assert schema.id is not None
+        return schema.id.name, schema.id.type
+    if is_pydantic(target):
+        from bsonic._pydantic import id_spec
+
+        return id_spec(target)
+    infos: dict[str, Declared] = type.__getattribute__(target, "__bsonic_infos__")
+    name, declared = next(iter(infos.items()))  # the id first (resolve_id)
+    assert declared.owner is not None
+    hint = _own_hints(declared.owner, (name,))[name]
+    return name, resolve_type(_unwrap_attr(hint), f"{target.__name__}.{name}", declared.info)
+
+
 def _unwrap_attr(annotation: Any) -> Any:
     """``Attr[X]`` → ``X``."""
     from bsonic.expressions import Attr
@@ -897,6 +986,8 @@ def resolve_type(
         raise TypeError(f"{where}: discriminator= is for a union of documents ({example}, or in a list or dict)")
     if annotation is Any or annotation is object:
         return ANY
+    if origin is Ref or annotation is Ref:
+        return _ref_spec(annotation, where)
     primitive = _PRIMITIVES.get(annotation)
     if primitive is not None:
         return primitive
@@ -1622,6 +1713,11 @@ def _build_fields(cls: type, models: Any) -> Schema:
         if role == "id":
             if spec.nullable or spec.kind[0] in ("list", "tuple", "set", "frozenset") or spec.kind == "any":
                 raise TypeError(f"{where}: the id cannot be None, Any or an array (MongoDB refuses arrays as _id)")
+            if spec.form == "ref":
+                raise TypeError(
+                    f"{where}: the id cannot be a reference: declare it the referenced model's id type, and the "
+                    "reference as a field of its own"
+                )
             if info.read_names:
                 raise TypeError(f"{where}: the id cannot have read_names")
         if role in ("created_at", "updated_at"):

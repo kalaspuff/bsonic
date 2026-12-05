@@ -1202,6 +1202,28 @@ def build_schema(cls: type) -> Schema:
     return schema
 
 
+def id_spec(cls: type) -> tuple[str, TypeSpec]:
+    """The name and the type of the id of a model whose schema is being built (references in a cycle)."""
+    _resolve_annotations(cls)  # pyrefly: ignore[bad-argument-type]
+    name, declared = next(iter(_infos(cls, is_model=True).items()))  # the id first (resolve_id)
+    field = cls.__pydantic_fields__[name]  # pyrefly: ignore[missing-attribute]
+    annotation: Any = field.annotation
+    if field.metadata:
+        annotation = Annotated[(annotation, *field.metadata)]  # pyrefly: ignore[invalid-annotation]
+    fallback = _Fallback(exact=True, enum_values=bool(cls.model_config.get("use_enum_values")))  # pyrefly: ignore
+    return name, resolve_type(annotation, f"{cls.__name__}.{name}", declared.info, fallback=fallback)
+
+
+def id_annotation(cls: type) -> Any:
+    """The annotation of the id of the pydantic model ``cls`` (with its ``Annotated`` metadata)."""
+    _resolve_annotations(cls)  # pyrefly: ignore[bad-argument-type]
+    name = next(iter(_infos(cls, is_model=True)))
+    field = cls.__pydantic_fields__[name]  # pyrefly: ignore[missing-attribute]
+    if field.metadata:
+        return Annotated[(field.annotation, *field.metadata)]  # pyrefly: ignore[invalid-annotation]
+    return field.annotation
+
+
 def _refuse_model_markers(name: str, attr: str, info: FieldInfo) -> None:
     """Refuses the markers of models on a field of a plain pydantic model, which is an embedded document."""
     where = f"{name}.{attr}"
@@ -1223,6 +1245,11 @@ def _check_role(where: str, role: Role | None, spec: TypeSpec, info: FieldInfo, 
     if role == "id":
         if spec.nullable or spec.form in ("list", "tuple", "set", "frozenset") or spec.kind == "any":
             raise TypeError(f"{where}: the id cannot be None, Any or an array (MongoDB refuses arrays as _id)")
+        if spec.form == "ref":
+            raise TypeError(
+                f"{where}: the id cannot be a reference: declare it the referenced model's id type, and the "
+                "reference as a field of its own"
+            )
         if info.read_names:
             raise TypeError(f"{where}: the id cannot have read_names")
     elif role in ("created_at", "updated_at", "version"):
