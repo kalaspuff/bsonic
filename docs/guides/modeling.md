@@ -27,14 +27,14 @@ class User(bsonic.Model, collection="users"):
     version: Attr[str] = bsonic.version()
 
 
-ada = User(email="Ada@Example.com", name="Ada", age=36)
-ada.email                                # "ada@example.com": the validator normalized it
-ada.age = -1                             # ValidationError: age: must be >= 0
+user = User(email="Ada@Example.com", name="Ada", age=36)
+user.email                                # "ada@example.com": the validator normalized it
+user.age = -1                             # ValidationError: age: must be >= 0
 User.age                                 # the field's path, for queries and indexes
 ```
 
 Type checkers know the constructor (which fields are required, and their types), the values on
-instances (`ada.age` is `int | None`) and the paths on the class (`User.age` is
+instances (`user.age` is `int | None`) and the paths on the class (`User.age` is
 `Attr[int | None]`), which build conditions and updates ([Queries and updates](queries.md)).
 Reading a value runs no Python code: values live in the instance's `__slots__`. The constructor
 takes the fields as keyword arguments: each class compiles its own as its first instance is built,
@@ -386,7 +386,7 @@ optional ones work as other types do, and so do references in embedded documents
 <!-- check-setup
 from bsonic import Attr, field
 -->
-<!-- check: alone -->
+<!-- check -->
 ```python
 class Customer(bsonic.Model, collection="customers"):
     name: Attr[str]
