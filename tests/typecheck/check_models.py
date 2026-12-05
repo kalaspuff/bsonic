@@ -176,3 +176,35 @@ def codecs(invoice: Invoice) -> None:
     assert_type(MoneyCodec().validate(1), Money)
     assert_type(bsonic.UUIDCodec(legacy="java").decode(b""), uuid.UUID)
     bsonic.UUIDCodec(legacy="ruby")  # type: ignore[arg-type]
+
+
+class Product(bsonic.Model, collection="products"):
+    sku: Attr[str] = bsonic.id_field()
+    name: Attr[str]
+
+
+class Account(bsonic.Model, collection="accounts"):
+    internal_id: Attr[ObjectId] = field(stored_name="_id", default_factory=ObjectId)
+    id: Attr[str] = field(unique=True)  # an ordinary field: the id is internal_id
+
+
+async def ids_of_other_names(client: bsonic.Client, product: Product, account: Account) -> None:
+    assert_type(Product(sku="lamp", name="Lamp"), Product)
+    assert_type(Account(id="acc-1"), Account)
+    assert_type(Product.sku, Attr[str])
+    assert_type(product.sku, str)
+    assert_type(Account.internal_id, Attr[ObjectId])
+    assert_type(account.internal_id, ObjectId)
+    assert_type(Account.id, Attr[str])
+    assert_type(account.id, str)
+    assert_type(await Product.get(client, "lamp"), Product | None)
+    assert_type(await Account.get(client, account.internal_id), Account | None)
+    assert_type(await client.model(Product).get_or_raise("lamp"), Product)
+    assert_type(await client.model(Product).batch_get(["lamp"]), list[Product])
+    assert_type(await Product.find(client, Product.sku == "lamp").all(), list[Product])
+    assert_type(await Account.find(client, Account.id == "acc-1").one(), Account)
+    assert_type(await client.model(Product).find().distinct(Product.sku), list[str])
+    assert_type(await client.model(Account).find().distinct(Account.internal_id), list[ObjectId])
+    Product(name="Lamp")  # type: ignore[call-arg]
+    Product(sku=1, name="Lamp")  # type: ignore[arg-type]
+    account.id = 1  # type: ignore[assignment]
