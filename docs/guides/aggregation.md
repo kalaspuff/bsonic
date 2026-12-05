@@ -196,7 +196,10 @@ cards = await users.aggregate().project(UserCard, city=bsonic.F("address.city"),
 ```
 
 Results are not stored documents: a `bsonic.Model` result is not bound to a repository, and
-`save()` on it raises `RuntimeError`. Its hooks that run after a load (`after_load`) do run.
+`save()` on it raises `RuntimeError` when no client is current. With one (`bsonic.use()` or
+`bsonic.set_default_client()`, [ADR 0026](../adr/0026-a-default-client-for-model-calls.md)) it
+does what the repository does with an instance it never read: `save()` creates a document from
+the result, so do not save results. Its hooks that run after a load (`after_load`) do run.
 
 A result that does not fit the model raises `DocumentDecodeError`, unless
 `on_decode_error("skip")` (or the `on_decode_error=` class keyword of a `bsonic.Model` result; a
