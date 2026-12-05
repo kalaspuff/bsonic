@@ -19,11 +19,12 @@ application would have to get exactly right.
   `Annotated[datetime, bsonic.UseCodec(...)]`), holds aware datetimes in UTC as a `datetime` field
   does, and stores `bsonic.Int64` milliseconds. AGENTS.md's rule for types that need no Rust applies:
   the Rust plans call a codec's `encode()` and `decode()`, and conditions and update actions encode
-  their values through it, so `Event.at >= since` compares the stored milliseconds, and sorts order
-  them, with no change to the query layer.
+  their values through it, so `Event.at >= since` compares the stored milliseconds, and sorts (pages
+  too) order them, with no change to the query layer.
 * **Exact, as bsonic's other conversions.** A naive datetime, or one with microseconds that are not
   whole milliseconds, is refused when assigned (and when written, for a pydantic model, whose
-  assignments pydantic validates) rather than rounded; datetime fields truncate to the millisecond,
+  assignments pydantic validates), and in the values of conditions and update actions, which a field
+  checks as it checks assignments, rather than rounded; datetime fields truncate to the millisecond,
   but a codec that rounded would make an instance and its document disagree silently. Reads take
   32- and 64-bit integers and doubles of whole numbers up to 2^53 (JavaScript's drivers store large
   numbers as doubles), within the years 1 to 9999 that Python's datetime holds; anything else is a
@@ -46,7 +47,11 @@ application would have to get exactly right.
 * Applications keep their stored timestamps and work with datetimes; conditions written with
   datetimes reach the documents of other writers.
 * Values that are not whole milliseconds raise where a `datetime` field would truncate them: code
-  that assigns `datetime.now(UTC)` to such a field truncates first
+  that assigns `datetime.now(UTC)` to such a field, or compares the field with it
+  (`Event.at >= datetime.now(UTC) - timedelta(days=1)`), truncates first
   (`now.replace(microsecond=now.microsecond // 1000 * 1000)`). The automatic fields need nothing.
+* A codec's values are stored as any BSON type, so pages refused to sort on codec fields; this one
+  declares the numbers it is stored and read as (int, long, double), which sort as one, so pages
+  sort on it, and a unique index on an optional one leaves out the documents without a value.
 * Writes of models without the codec are unchanged: the automatic fields' times go through the
   field's type only when it is the codec's.

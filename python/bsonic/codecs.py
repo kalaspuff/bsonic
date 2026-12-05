@@ -157,8 +157,10 @@ class EpochMillisCodec(Codec[_dt.datetime]):
     compare the stored integers, so ``Event.at >= since`` sends ``{"at": {"$gte": <milliseconds>}}``.
 
     The conversion is exact: a datetime with microseconds that are not whole milliseconds, or
-    without a time zone, is refused rather than rounded, and so is a stored number that is not a
-    whole count of milliseconds within the years 1 to 9999. A read takes 32- and 64-bit integers,
+    without a time zone, is refused rather than rounded (where it is assigned, and in the values of
+    conditions and update actions, which the field checks the same way: truncate
+    ``datetime.now(UTC)`` first), and so is a stored number that is not a whole count of
+    milliseconds within the years 1 to 9999. A read takes 32- and 64-bit integers,
     and doubles that hold a whole number exactly (as JavaScript's drivers store large numbers);
     a write stores a 64-bit integer. ``bsonic.created_at()`` and ``bsonic.updated_at()`` take it
     (``codec=``); a TTL index does not, since MongoDB expires documents only by BSON dates.

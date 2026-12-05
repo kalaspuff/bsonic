@@ -492,6 +492,9 @@ def test_conditions_and_sorts_on_epoch_millis_compare_milliseconds() -> None:
     }
     with pytest.raises(ValidationError, match="has microseconds"):
         _ = Reading.at > datetime(2024, 1, 1, 0, 0, 0, 1, tzinfo=UTC)
+    now = datetime.now(UTC)
+    _ = Reading.at > now.replace(microsecond=now.microsecond // 1000 * 1000)  # whole milliseconds, as documented
+    assert schema_of(Reading).fields["until"].type.bson == {"int", "long", "double", "null"}  # pages sort on it
 
 
 # ---- nested documents and discriminated unions -----------------------------------------------

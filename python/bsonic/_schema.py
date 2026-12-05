@@ -46,6 +46,8 @@ _INT64_MAX: Final = 2**63 - 1
 
 #: The BSON types (as ``$type`` names them) that values of a kind are stored as.
 _ALL_BSON: Final = frozenset({"*"})
+#: Those of :class:`bsonic.EpochMillisCodec`: a write stores a long, a read takes the others too.
+_EPOCH_MILLIS_BSON: Final = frozenset({"int", "long", "double"})
 
 
 # ---- problems ------------------------------------------------------------------------------
@@ -736,7 +738,10 @@ def _codec_spec(codec: Codec[Any], where: str) -> TypeSpec:
     def check(value: Any) -> Any:
         return codec.validate(value)
 
-    return TypeSpec(name, ("codec", name, "any", codec), check, lambda _: False, _ALL_BSON)
+    # The numbers that epoch milliseconds are stored and read as: pages sort on them, and an optional
+    # unique field's index leaves out the documents without one.
+    bson = _EPOCH_MILLIS_BSON if isinstance(codec, EpochMillisCodec) else _ALL_BSON
+    return TypeSpec(name, ("codec", name, "any", codec), check, lambda _: False, bson)
 
 
 def _unwrap_attr(annotation: Any) -> Any:

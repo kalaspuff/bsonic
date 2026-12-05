@@ -1508,3 +1508,16 @@ async def test_epoch_millis_are_stored_as_milliseconds_by_every_write(models: bs
         {"sensor": "js", "at": 1714559415123.0, "value": 0}
     )  # a double from JavaScript
     assert (await readings.find(Reading.sensor == "js").one()).at == at
+    # Pages sort on them: they are numbers, whatever their BSON type.
+    query = readings.find().sort(Reading.at.desc(), Reading.created).page_size(2)
+    seen: list[str] = []
+    cursor = None
+    while True:
+        page = await query.after(cursor).page()
+        seen.extend(reading.sensor for reading in page)
+        if page.cursor is None:
+            break
+        cursor = page.cursor
+    everything = await readings.find().sort(Reading.at.desc(), Reading.created).all()
+    assert seen == [reading.sensor for reading in everything]
+    assert len(seen) == len(everything) > 2

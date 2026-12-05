@@ -342,7 +342,8 @@ assert soon == [ticket]
 ```
 
 The codec is exact: a datetime without a time zone or with microseconds that are not whole
-milliseconds is refused rather than rounded, and a stored double that is not a whole number of
+milliseconds is refused rather than rounded, in conditions too (truncate `datetime.now(UTC)` to the
+millisecond before comparing with it), and a stored double that is not a whole number of
 milliseconds fails to read. A TTL index needs BSON dates, so a field that expires documents must
 move to them; so may any other, with an `@bsonic.upgrade` that converts what is still stored as
 numbers ([Datetimes as epoch milliseconds](modeling.md#datetimes-as-epoch-milliseconds) shows it).

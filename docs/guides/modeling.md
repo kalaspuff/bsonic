@@ -496,8 +496,10 @@ assert since == [event]
 ```
 
 The conversion is exact, as bsonic's others are: a datetime without a time zone, or with microseconds
-that are not whole milliseconds, is refused (`ValidationError` when it is assigned), rather than
-rounded; and a stored value that is not a whole number of milliseconds in the years 1 to 9999 fails
+that are not whole milliseconds, is refused (`ValidationError`) rather than rounded, where it is
+assigned and in the values of conditions and update actions alike, which `datetime.now(UTC)` nearly
+always has: truncate such values first
+(`now.replace(microsecond=now.microsecond // 1000 * 1000)`), as a `datetime` field would; and a stored value that is not a whole number of milliseconds in the years 1 to 9999 fails
 to read with `DocumentDecodeError`. Reads take 32- and 64-bit integers, and doubles of whole numbers
 (JavaScript's drivers store large numbers as doubles); writes store 64-bit integers. Conditions and
 sorts on the field compare the stored milliseconds, so a condition reaches the documents of other
