@@ -41,6 +41,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -331,43 +332,26 @@ def main() -> int:
         (directory / "pyrightconfig.json").write_text(json.dumps({"pythonVersion": PYTHON_VERSION}), encoding="utf-8")
         server_runner = directory / "_run_on_server.py"
         server_runner.write_text(SERVER_RUNNER, encoding="utf-8")
-        results = []
+        jobs: list[tuple[list[str], str, dict[str, str] | None]] = []
         for program, path in zip(programs, files, strict=True):
             if program.server:
                 if arguments.server:
                     environment = {**os.environ, "BSONIC_GUIDE_DATABASE": program.name[:40]}
-                    results.append(
-                        run([sys.executable, str(server_runner), str(path)], f"run {path.name}", environment)
-                    )
+                    jobs.append(([sys.executable, str(server_runner), str(path)], f"run {path.name}", environment))
             elif not arguments.server:
-                results.append(run([sys.executable, str(runner), str(path)], f"run {path.name}"))
-        if arguments.server:
-            return report(results, programs, "runs against the server")
-        names = [str(path) for path in files]
-        results.append(
-            run(
-                [sys.executable, "-m", "pyright", "--pythonpath", sys.executable, "--project", str(directory), *names],
-                "pyright",
-            )
-        )
-        results.append(
-            run(
-                [
-                    sys.executable,
-                    "-m",
-                    "mypy",
-                    "--python-version",
-                    PYTHON_VERSION,
-                    "--strict-equality",
-                    "--no-incremental",
-                    "--cache-dir",
-                    str(directory / ".mypy_cache"),
-                    *names,
-                ],
-                "mypy",
-            )
-        )
-        return report(results, programs, "runs on the in-memory MongoDB and passes pyright and mypy")
+                jobs.append(([sys.executable, str(runner), str(path)], f"run {path.name}", None))
+        what = "runs against the server"
+        if not arguments.server:
+            names = [str(path) for path in files]
+            pyright = [sys.executable, "-m", "pyright", "--pythonpath", sys.executable, "--project", str(directory)]
+            mypy = [sys.executable, "-m", "mypy", "--python-version", PYTHON_VERSION, "--strict-equality"]
+            mypy += ["--no-incremental", "--cache-dir", str(directory / ".mypy_cache")]
+            jobs = [([*pyright, *names], "pyright", None), ([*mypy, *names], "mypy", None), *jobs]
+            what = "runs on the in-memory MongoDB and passes pyright and mypy"
+        # The programs, pyright and mypy are independent processes: run them side by side.
+        with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+            results = list(pool.map(lambda job: run(*job), jobs))
+        return report(results, programs, what)
 
 
 def report(results: list[tuple[bool, str]], programs: list[Program], what: str) -> int:
