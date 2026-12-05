@@ -2264,9 +2264,12 @@ class Repository[M: _Persistence]:
                     )
                 seen.add(key)
             found = await settle(queued, ordered=ordered)
-            if found.raised is not None:
+            if found is None:
+                prepared = await prepare(queued)
+            elif found.raised is not None:
                 raise found.raised[1]
-            prepared = await prepare([entry for _, entry in found.sending], [place for place, _ in found.sending])
+            else:
+                prepared = await prepare([entry for _, entry in found.sending], [place for place, _ in found.sending])
             collection = self.collection
             return await write_batch(
                 prepared,

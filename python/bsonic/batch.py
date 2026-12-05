@@ -163,8 +163,10 @@ class Settled:
         return [entry for position, entry in enumerate(queued) if position not in self.done and position != but]
 
 
-async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled:
+async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled | None:
     """Settles the earlier writes of the batch's instances whose outcome is unknown, before the batch is prepared.
+
+    ``None`` when none of them has one to settle, as is common: the batch goes as it is.
 
     An instance's write that was sent without an answer, or cancelled, is settled as the instance's
     next write of its own settles it (``Repository._settle``): with one read of its document, the
@@ -181,6 +183,15 @@ async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled:
     Raises:
         Exception: A read failed: nothing is sent.
     """
+    get = object.__getattribute__  # the check of every write of every batch: kept cheap
+    for entry in queued:
+        try:
+            if get(entry.target, "_bsonic_unresolved") is not None:
+                break
+        except AttributeError:  # an instance read from a document, or the id of a delete
+            continue
+    else:
+        return None
     settling: list[tuple[int, Queued, _Settling]] = []
     for position, entry in enumerate(queued):
         instance = entry.target
@@ -193,7 +204,7 @@ async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled:
         if needed is not None:
             settling.append((position, entry, needed))
     if not settling:
-        return Settled(list(enumerate(queued)))
+        return None
     reads = await asyncio.gather(
         *(entry.repository._settling_read(needed) for _, entry, needed in settling), return_exceptions=True
     )
@@ -812,25 +823,22 @@ class BatchWriter:
         except BaseException:  # a read failed, or was cancelled: nothing was sent
             self._requeue(pending)
             raise
-        if found.raised is not None:
+        if found is not None and found.raised is not None:
             # Nothing was sent: the writes stay queued, but the one that raised and those done.
             position, error = found.raised
-            self._requeue(found.pending(pending, but=position))
-            self._count(found.result())
+            self._unsent(pending, found, but=position)
             raise error
         prepared: list[tuple[Queued, _Prepared]] = []
-        for position, entry in found.sending:
+        for position, entry in enumerate(pending) if found is None else found.sending:
             try:
                 write = await entry.prepared()
             except Exception as error:
                 # Nothing was sent: the writes stay queued, but the one that raised and those done.
                 note(error, position, entry)
-                self._requeue(found.pending(pending, but=position))
-                self._count(found.result())
+                self._unsent(pending, found, but=position)
                 raise
             except BaseException:  # cancelled: nothing was sent
-                self._requeue(found.pending(pending))
-                self._count(found.result())
+                self._unsent(pending, found)
                 raise
             if write is not None:
                 prepared.append((entry, write))
@@ -853,9 +861,19 @@ class BatchWriter:
             raise  # the writes are settled, and are no longer queued
         except Exception:
             if not answered:  # the core raises only when nothing was sent
-                self._requeue(found.pending(pending))
-                self._count(found.result())
+                self._unsent(pending, found)
             raise
+
+    def _unsent(self, pending: list[Queued], found: Settled | None, *, but: int | None = None) -> None:
+        """Queues the writes of a flush that sent nothing again, but the one at ``but`` and those settling found done.
+
+        The writes found done count in :attr:`result`.
+        """
+        if found is None:
+            self._requeue(pending if but is None else [*pending[:but], *pending[but + 1 :]])
+            return
+        self._requeue(found.pending(pending, but=but))
+        self._count(found.result())
 
     def _count(self, result: BatchWriteResult) -> None:
         """Adds what a flush wrote to :attr:`result`, also when it raises."""
