@@ -262,7 +262,9 @@ class Order(bsonic.Model, collection="orders"):
     tags: Attr[list[bsonic.Ref[Tag]]] = field(default_factory=list)
 
 
-order = await Order.create(client, customer=bsonic.Ref(ada), tags=[bsonic.Ref(urgent)])  # or bsonic.Ref(Customer, ada_id)
+order = await Order.create(
+    client, customer=bsonic.Ref(ada), tags=[bsonic.Ref(urgent)]
+)  # or bsonic.Ref(Customer, ada_id)
 customer = await order.customer.fetch()  # Customer | None, one read when asked
 order.customer.id  # the id (typed Any)
 orders = await Order.find(client, Order.customer == ada).all()  # conditions take an instance, ref or id
