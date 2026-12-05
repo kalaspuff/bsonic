@@ -29,7 +29,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **In-memory MongoDB**: it refuses what a server refuses
   ([#66](https://github.com/kalaspuff/bsonic/issues/66)): collection names that start with `.`
   (`InvalidNamespace`, 73); writes to `system.*` collections, to those a server keeps for itself
-  (`system.profile`, `system.views`, ...) and to names with a `.system.` part, and, from 8.0 on,
+  (`system.profile`, `system.views`, ...) to names with a `.system.` part and to namespaces (`database.collection`) longer than 255
+  bytes, and, from 8.0 on,
   the creation of a `system.buckets.*` collection by a write; `system.profile`, `system.views`
   and writes to `system.*` collections in a transaction (263, 50791; 7.0's codes for
   `system.views`); and the read concerns `linearizable` and `snapshot` on a standalone topology

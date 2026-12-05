@@ -98,7 +98,8 @@ What bsonic sends, the way a server answers it:
   reads and writes, which retry after the faults below as the driver does; causally consistent
   sessions.
 - **What a server refuses**: collection names that start with `.` (73), writes to `system.*`
-  collections and to names with a `.system.` part (73 and 2), the creation of a
+  collections, to names with a `.system.` part and to namespaces longer than 255 bytes (73, 2
+  and 73), the creation of a
   `system.buckets.*` collection by a write on 8.0 (20), what a transaction may not touch
   (`system.profile` and `system.views`, 263; writes to `system.*`, 50791; 7.0's codes for
   `system.views`), the read concerns `linearizable` and `snapshot` on a standalone topology

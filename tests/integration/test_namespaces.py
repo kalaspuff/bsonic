@@ -158,3 +158,15 @@ async def test_system_collections_are_refused_in_transactions(
                 await items.insert_one({"_id": 4}, session=session)
             assert caught.value.code == 251  # NoSuchTransaction
     assert await items.count_documents({}) == 3
+
+
+async def test_writes_name_at_most_255_bytes_of_namespace(database: bsonic.Database, topology: str) -> None:
+    longest = database["x" * (255 - len(database.name) - 1)]
+    await longest.insert_one({"_id": 1})
+    assert await longest.count_documents({}) == 1
+    longer = database["x" * (256 - len(database.name) - 1)]
+    # Reads of a collection that cannot exist find nothing.
+    assert await longer.find_one({}) is None
+    message = f"Fully qualified namespace is too long. Namespace: {database.name}.{longer.name} Max: 255"
+    for command, write in writes(longer).items():
+        assert await refused(write, command, topology, message) == 73, command
