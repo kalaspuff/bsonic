@@ -65,7 +65,9 @@ class's fields to stored keys, how pages work with a projection, or what `raw()`
   `items()`, each value decoded as it is read, with `bytes(doc)` the BSON. `RawBatch.raw_documents()`
   builds them without checking each document again (the server's documents are checked as they
   are read, and invalid bytes raise `InvalidResponseError`). `only()` and `exclude()` apply;
-  `on_decode_error()` does not. Its repr shows the size, never values.
+  `on_decode_error()` does not. Its repr shows the size, never values. A key that repeats (MongoDB stores
+  the bytes it is sent) is one key of its first value to every method of the mapping, as `get()`
+  reads it; `decode()` keeps the last, as the dicts of reads do.
 * **A page reads the fields of its sort, whole**, with any projection, since its cursor takes the
   sort values from the page's last document. `page()` of `project(cls)` refuses, before any
   request, a class declared `undeclared="forbid"` that lacks those keys (and `_id`), which its

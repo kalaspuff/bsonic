@@ -584,14 +584,32 @@ impl PyRawDocument {
         }
     }
 
-    /// The keys, in their stored order.
+    /// The keys, in their stored order, each once: a key that repeats is the mapping's key of
+    /// its first value, as `get()` reads it.
     fn key_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let list = PyList::empty(py);
+        let mut seen = std::collections::HashSet::new();
         for element in self.document()? {
             let (key, _) = element.map_err(invalid_response)?;
-            list.append(key.as_str())?;
+            if seen.insert(key.as_str()) {
+                list.append(key.as_str())?;
+            }
         }
         Ok(list)
+    }
+
+    /// The mapping as a dict, in one pass: each key with its first value, as `get()` reads it
+    /// (`decode()` keeps the last value of a key that repeats, as the dicts of reads do).
+    fn first_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        for element in self.document()? {
+            let (key, value) = element.map_err(invalid_response)?;
+            let key = PyString::new(py, key.as_str());
+            if !dict.contains(&key)? {
+                dict.set_item(key, crate::codec::decode_value(py, value)?)?;
+            }
+        }
+        Ok(dict)
     }
 
     /// The document's bytes, with a new ObjectId as `_id` first when `add_id` and it has none.
@@ -668,12 +686,12 @@ impl PyRawDocument {
 
     /// The number of keys.
     fn __len__(&self) -> PyResult<usize> {
-        let mut count = 0;
+        let mut seen = std::collections::HashSet::new();
         for element in self.document()? {
-            element.map_err(invalid_response)?;
-            count += 1;
+            let (key, _) = element.map_err(invalid_response)?;
+            seen.insert(key.as_str());
         }
-        Ok(count)
+        Ok(seen.len())
     }
 
     /// The keys, in their stored order.
@@ -686,15 +704,15 @@ impl PyRawDocument {
         view(slf, intern!(slf.py(), "KeysView"))
     }
 
-    /// The decoded values, in one pass over the document (a view of the dict of `decode()`).
+    /// The decoded values, in one pass over the document (a key that repeats gives its first).
     fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.decode(py)?.call_method0(intern!(py, "values"))
+        self.first_values(py)?.call_method0(intern!(py, "values"))
     }
 
-    /// The keys and decoded values, in one pass over the document (a view of the dict of
-    /// `decode()`): a view of the mapping would look each key up from the document's start.
+    /// The keys and decoded values, in one pass over the document (a key that repeats gives its
+    /// first value): a view of the mapping would look each key up from the document's start.
     fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.decode(py)?.call_method0(intern!(py, "items"))
+        self.first_values(py)?.call_method0(intern!(py, "items"))
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {

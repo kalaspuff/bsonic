@@ -342,6 +342,10 @@ def test_raw_documents_are_read_only_mappings() -> None:
     with pytest.raises(KeyError):
         raw["x"]
     assert repr(raw) == f"<bsonic.RawDocument of {raw.nbytes} bytes>"  # never the values
+    # A key that repeats (MongoDB stores what it is sent) is one key of its first value, everywhere.
+    twice = bsonic.RawDocument(bytes.fromhex("1a00000010610001000000106200030000001061000200000000"))
+    assert (twice["a"], twice.get("a"), len(twice), list(twice)) == (1, 1, 2, ["a", "b"])
+    assert (dict(twice.items()), list(twice.values()), list(twice.keys())) == ({"a": 1, "b": 3}, [1, 3], ["a", "b"])
 
 
 class Named(bsonic.Document):
