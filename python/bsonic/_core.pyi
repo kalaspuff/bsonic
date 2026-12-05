@@ -760,7 +760,6 @@ def decode_model(
     partial: bool = False,
     bind: Sequence[tuple[str, Any]] | None = None,
     target: object | None = None,
-    source: object | None = None,
 ) -> Any: ...
 def decode_models(
     plan: DocumentPlan,
@@ -770,7 +769,6 @@ def decode_models(
     partial: bool = False,
     bind: Sequence[tuple[str, Any]] | None = None,
     errors: list[tuple[int, BaseException]] | None = None,
-    source: object | None = None,
 ) -> list[Any]: ...
 def decode_fields(
     data: bytes, kind_of: Callable[[str], ValueKind | None], errors: list[tuple[str, str]]

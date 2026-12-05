@@ -833,9 +833,8 @@ def _ref_spec(annotation: Any, where: str) -> TypeSpec:
     def check(value: Any) -> Any:
         if type(value) is Ref:
             model = value.model
-            if model is target:
-                return value
-            if isinstance(model, type) and issubclass(model, target):
+            if model is target or (isinstance(model, type) and issubclass(model, target)):
+                # A reference of its own: a fetch through one holder does not change another's.
                 return make(target, value.id, value._source, (value.value,) if value.fetched else None)
             raise ValueError(f"expected {name}, got a reference to {model.__name__}")
         if isinstance(value, target):

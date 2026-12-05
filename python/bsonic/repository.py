@@ -715,7 +715,7 @@ class Repository[M: _Persistence]:
     def _load(self, data: bytes) -> M:
         """A document the repository read, as a bound instance (upgraded if it must be; ``after_load`` run)."""
         try:
-            instance = _core.decode_model(self._plan, data, bind=self._binding, source=self)
+            instance = _core.decode_model(self._plan, data, bind=self._binding)
         except DocumentDecodeError as error:
             instance = self._upgraded(data, error)
         if self._loads:
@@ -757,14 +757,10 @@ class Repository[M: _Persistence]:
         try:
             if read:
                 instance = _core.decode_model(
-                    self._plan,
-                    upgraded,
-                    partial=bool(read & _PARTIAL),
-                    bind=(*self._binding, ("_bsonic_read", read)),
-                    source=self,
+                    self._plan, upgraded, partial=bool(read & _PARTIAL), bind=(*self._binding, ("_bsonic_read", read))
                 )
             else:
-                instance = _core.decode_model(self._plan, upgraded, bind=self._binding, source=self)
+                instance = _core.decode_model(self._plan, upgraded, bind=self._binding)
         except DocumentDecodeError:
             raise error from None
         object.__setattr__(instance, "_bsonic_raw", None if read & _READ_ONLY else data)
@@ -782,10 +778,9 @@ class Repository[M: _Persistence]:
                 "keep_raw": not read & _READ_ONLY,
                 "partial": bool(read & _PARTIAL),
                 "bind": (*self._binding, ("_bsonic_read", read)),
-                "source": self,
             }
         else:
-            options = {"bind": self._binding, "source": self}
+            options = {"bind": self._binding}
         if policy == "raise" and not self._upgrades:
             instances: list[M] = _core.decode_models(self._plan, batch, **options)
         else:
@@ -851,7 +846,7 @@ class Repository[M: _Persistence]:
         cls = type(instance)
         if not self._kind(cls).branches:
             try:
-                _core.decode_model(cls.__bsonic_plan__, data, bind=self._binding, target=instance, source=self)
+                _core.decode_model(cls.__bsonic_plan__, data, bind=self._binding, target=instance)
             except DocumentDecodeError as error:
                 upgraded = self._upgraded(data, error)
                 _copy_slots(upgraded, instance)
@@ -860,7 +855,7 @@ class Repository[M: _Persistence]:
         # A class with subclasses: the document may name another class, whose fields the
         # instance has no slots for, so it is decoded apart first.
         try:
-            fresh = _core.decode_model(cls.__bsonic_plan__, data, bind=self._binding, source=self)
+            fresh = _core.decode_model(cls.__bsonic_plan__, data, bind=self._binding)
         except DocumentDecodeError as error:
             fresh = self._upgraded(data, error)
         if type(fresh) is not cls:

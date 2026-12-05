@@ -182,6 +182,22 @@ def test_copies_keep_the_id_and_pickles_drop_what_was_fetched() -> None:
     assert order.copy().customer == order.customer
 
 
+def test_assignment_stores_a_reference_of_its_own() -> None:
+    ada = Customer(name="Ada")
+    first = Order(customer=Ref(ada))
+    assert first.customer.value is ada  # built from the instance: it holds it
+    second = Order(customer=first.customer)
+    assert second.customer is not first.customer
+    assert second.customer == first.customer
+    assert second.customer.value is ada
+    first.customer._set_value(None)  # what a later fetch through the first order does
+    assert second.customer.value is ada
+    third = Order(customer=Ref(Customer, ada.id))
+    second.customer = third.customer
+    assert second.customer is not third.customer
+    assert not second.customer.fetched
+
+
 def test_the_value_of_a_reference_nothing_fetched_is_refused_without_io() -> None:
     ref = Ref(Customer, ObjectId())
     assert not ref.fetched

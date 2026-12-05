@@ -413,8 +413,10 @@ A reference has:
   which. A reference built from an instance holds that instance.
 
 The value is a snapshot: nothing refreshes it. `fetch()` always reads again, and a reference read
-with its document, assigned, unpickled or deep-copied starts without one (a shallow copy shares
-it). References compare equal when they point to the same model and id, and hash by their id.
+with its document, built from an id, unpickled or deep-copied starts without one. A field
+assigned a reference holds a reference of its own with the same id and value (as a shallow copy
+does), so a later fetch through one instance leaves another's as it was. References compare equal
+when they point to the same model and id, and hash by their id.
 
 **Many at once.** `await bsonic.fetch_refs(purchases, Purchase.customer)` fetches the references
 that a field of many instances holds with one `batch_get()` for each model they point to, never
