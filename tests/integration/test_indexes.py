@@ -533,7 +533,8 @@ async def test_linted_indexes_are_created_all_the_same_and_warned_about(models: 
     assert {"_id_", "short", "long", "by_id", "quiet"} == names
     with pytest.warns(bsonic.IndexWarning):
         again = await models.ensure_indexes(Gizmo)  # warned about again, and nothing changes
-    assert again.created == () and len(again.warnings) == 2
+    assert again.created == ()
+    assert len(again.warnings) == 2
 
 
 async def test_an_index_on_the_id_alone_is_warned_about_before_the_server_refuses_it(models: bsonic.Client) -> None:
