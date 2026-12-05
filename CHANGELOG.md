@@ -156,6 +156,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **Free-threaded Python**: a thread that registered its event loop with bsonic's bridge closed
+  the wake-up sockets of every closed loop, and released their pending calls. A loop says it is
+  closed as its `close()` starts (uvloop before it stops polling), so another thread could close a
+  socket that a closing loop still polled, which could crash uvloop's `close()`. A loop's sockets
+  now close when the loop lets go of its reader (as it closes, on its own thread, or when it is
+  freed), and a closed loop's pending calls are released by the thread that ran it, or once that
+  thread exited ([#65](https://github.com/kalaspuff/bsonic/issues/65)).
 - Hook decorators stack: a method marked `@bsonic.after_save` and `@bsonic.after_update` (or any
   other set of `before_*`, `after_*` and `after_load`) runs for each of those events, where only
   the outermost decorator counted before, silently. `@bsonic.validator` and `@bsonic.upgrade`
