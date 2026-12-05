@@ -259,7 +259,7 @@ def source(program: Program) -> str:
                 top.extend(["", origin, text])
             elif part.types:
                 wrapped.extend([origin, *text.splitlines()])
-            elif position == raising:
+            elif position == raising and part.raises is not None:
                 expected = part.raises if hasattr(builtins, part.raises) else f"bsonic.{part.raises}"
                 body.extend([origin, "try:", *(f"    {line}" if line else "" for line in text.splitlines())])
                 body.extend(
