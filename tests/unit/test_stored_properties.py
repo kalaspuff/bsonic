@@ -243,7 +243,7 @@ def test_changed_of_a_read_instance_is_what_save_would_write() -> None:
 
 
 def test_embedded_documents_refuse_stored_properties() -> None:
-    with pytest.raises(TypeError, match="Address.label: bsonic.stored stores a property of a model"):
+    with pytest.raises(TypeError, match=r"Address\.label: bsonic\.stored stores a property of a model"):
 
         class Address(bsonic.Document):
             city: Attr[str]
@@ -260,7 +260,7 @@ def test_embedded_documents_refuse_stored_properties() -> None:
         def label(self) -> str:
             return self.city
 
-    with pytest.raises(TypeError, match="Place.label: bsonic.stored stores a property of a model"):
+    with pytest.raises(TypeError, match=r"Place\.label: bsonic\.stored stores a property of a model"):
 
         class Visit(bsonic.PydanticModel, collection="visits"):
             place: Place
