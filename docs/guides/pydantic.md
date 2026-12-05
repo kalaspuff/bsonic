@@ -90,6 +90,7 @@ Every model has the field `id`: a new `bsonic.ObjectId` for each instance. A mod
 for another type; pyright wants `= Field()` on a field without a default that overrides one with
 a default:
 
+<!-- check -->
 ```python
 class Country(bsonic.PydanticModel, collection="countries"):
     id: Annotated[str, bsonic.Id()] = Field()  # a natural key: required
@@ -101,6 +102,7 @@ the model then has no field `id`, in pydantic's fields too (`model_dump()`, the 
 field named `id` that it declares is an ordinary one, stored as `id`
 ([The id](modeling.md#the-id)):
 
+<!-- check -->
 ```python
 class Product(bsonic.PydanticModel, collection="products"):
     sku: Annotated[str, bsonic.Id()]  # Product.get(client, "lamp"); bsonic.attr(Product.sku) == ... is _id
@@ -266,8 +268,9 @@ if first is not None:
     await first.update(bsonic.attr(Customer.visits).increment())
 ```
 
+<!-- check: raises ValidationError -->
 ```python
-bsonic.attr(Customer.visits) >= "1"  # refused by pyright, mypy and pyrefly (and by bsonic: ValidationError)
+bsonic.attr(Customer.visits) >= "1"  # type: ignore[operator]  # refused by pyright, mypy and pyrefly (and by bsonic: ValidationError)
 ```
 
 A path into a union of models whose members declare a field differently (each its own `Literal`
@@ -307,6 +310,7 @@ The ids of a query are typed by the id's path, `ids(bsonic.attr(Product.sku))` a
 A pydantic model that an application has already is stored by subclassing it together with
 `bsonic.PydanticModel`, and redeclaring only the fields that need a marker:
 
+<!-- check -->
 ```python
 class Event(BaseModel):
     title: str

@@ -7,6 +7,7 @@ memory or on a server, with the indexes of your models ensured, and every model 
 using it. Enable it in the `conftest.py` at the root of your tests (or give `-p
 bsonic.testing.pytest` to pytest):
 
+<!-- check: alone -->
 ```python
 # conftest.py
 pytest_plugins = ["bsonic.testing.pytest"]
@@ -59,6 +60,10 @@ a dependency of the package (the plugin imports it, so enable it where pytest is
 The command line wins over the configuration. Override `bsonic_client_options` in a module or a
 `conftest.py` to give the client options:
 
+<!-- check-setup
+import pytest
+-->
+<!-- check: alone -->
 ```python
 @pytest.fixture
 def bsonic_client_options():
@@ -101,6 +106,10 @@ Each test's database is dropped after it, so a server needs no cleaning between 
 that run in parallel (below) do not meet. `bsonic_server_version` and `bsonic_topology` mean
 nothing then. Mark tests that need what the in-memory MongoDB refuses:
 
+<!-- check-setup
+import pytest
+-->
+<!-- check: alone -->
 ```python
 @pytest.mark.bsonic_server("uses $facet")
 async def test_dashboard_facets(bsonic_use) -> None: ...
@@ -141,10 +150,23 @@ in-memory MongoDB on bsonic's Rust query engine. It answers what bsonic sends as
 order, and the same error codes and messages. Tests need no server, network or Docker, and each gets a deployment of its
 own in a fraction of a millisecond.
 
-```python
 The plugin above is the way to use it in a test suite. To write the fixtures yourself (or to
 see what the plugin does), this is what one test needs:
 
+<!-- check-setup
+import bsonic
+from bsonic import Attr, field
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+
+
+class Order(bsonic.Model, collection="orders"):
+    total: Attr[int] = field(default=0)
+-->
+<!-- check: script -->
 ```python
 import pytest
 
@@ -181,6 +203,12 @@ Each memory client has a deployment of its own unless clients share one: a
 for example between the application under test and the test's assertions. `store.reset()` drops
 every database.
 
+<!-- check-setup
+import pytest
+
+from bsonic import testing
+-->
+<!-- check: script -->
 ```python
 @pytest.fixture(scope="session")
 def store() -> testing.MemoryStore:
@@ -201,6 +229,26 @@ Code that calls models without a client (`await User.get(user_id)`) gets one fro
 A fixture that wraps each test in a block keeps the tests apart: the block is a context variable,
 so each test, and the tasks it creates, sees only its own client.
 
+<!-- check-setup
+import pytest
+
+import bsonic
+from bsonic import Attr, field, testing
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+
+
+class Order(bsonic.Model, collection="orders"):
+    total: Attr[int] = field(default=0)
+
+
+async def sign_up(email: str, name: str) -> None:
+    await User.create(email=email, name=name)
+-->
+<!-- check: script -->
 ```python
 @pytest.fixture
 async def client():
@@ -360,6 +408,10 @@ and mark the few that need a server.
 
 `testing.inject_fault()` makes the next commands fail, wait or lose their answer:
 
+<!-- check-setup
+from bsonic import testing
+-->
+<!-- check: alone -->
 ```python
 testing.inject_fault(client, commands="insert", error="not_primary")       # retried once, then succeeds
 testing.inject_fault(client, commands="insert", error=10107, times=2)      # the retry fails too
@@ -390,6 +442,7 @@ fault's `database` and `collection` match when every write of the batch goes to 
 inserts alone is `insert` commands, as on 7.0. MongoDB's `failCommand` fail point works too,
 through the `admin` database, as tests against a server set it:
 
+<!-- check: alone -->
 ```python
 await client["admin"].command({
     "configureFailPoint": "failCommand",
@@ -409,6 +462,33 @@ or seconds since the epoch.
 
 ## Events and costs
 
+<!-- check-setup
+from types import SimpleNamespace
+
+from bsonic import Attr, field, testing
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+
+
+class Order(bsonic.Model, collection="orders"):
+    total: Attr[int] = field(default=0)
+
+
+users = client.model(User)
+user = User(email="ada@example.com", name="Ada")
+user_id = bsonic.ObjectId()
+
+
+async def dashboard(user_id: object) -> None:
+    await users.get(user_id)
+
+
+service = SimpleNamespace(dashboard=dashboard)
+-->
+<!-- check: alone -->
 ```python
 with testing.capture_events(client, "operation.*") as events:
     await users.create(user)

@@ -190,6 +190,9 @@ jobs:
         run: uv run python scripts/mongodb.py run --server-version "$MONGODB" --topology "$TOPOLOGY" -- uv run pytest tests/integration -n 4 --dist worksteal
         env:
           BSONIC_TEST_EVENT_LOOP: uvloop
+      - name: Code of the guides that needs a server (change streams, pipeline updates, 2dsphere indexes)
+        if: matrix.topology == 'replset'
+        run: uv run python scripts/mongodb.py run --server-version "$MONGODB" --topology "$TOPOLOGY" -- uv run python scripts/check_guides.py --server
       - name: Rust driver tests
         run: uv run python scripts/mongodb.py run --server-version "$MONGODB" --topology "$TOPOLOGY" -- cargo test -p bsonic-core --test driver
 

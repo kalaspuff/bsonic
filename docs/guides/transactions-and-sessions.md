@@ -107,6 +107,7 @@ refuses aborts the transaction, and nothing is applied: `TransactionCanceledErro
 `.errors` has the error of each write that failed, as the repository's method raises it, and
 `.cancellation_reasons` says what each write did:
 
+<!-- check -->
 ```python
 try:
     async with client.transaction() as tx:
@@ -207,6 +208,17 @@ matches, so a write raises `VersionConflictError` rather than writing over anoth
 
 Collections take the session as `session=`:
 
+<!-- check-setup
+accounts = client["app"]["accounts"]
+amount = 10
+source_id, target_id = bsonic.ObjectId(), bsonic.ObjectId()
+await accounts.insert_many([{"_id": source_id, "balance": 100}, {"_id": target_id, "balance": 0}])
+
+
+class InsufficientFunds(Exception):
+    pass
+-->
+<!-- check: alone -->
 ```python
 async def transfer(session: bsonic.Session) -> int:
     source = await accounts.find_one({"_id": {"$eq": source_id}}, session=session)
@@ -257,6 +269,7 @@ Each retry emits a `transaction.retry` event (`retry` is `"transaction"` or `"co
 
 ### Options of a function
 
+<!-- check -->
 ```python
 await client.run_transaction(
     transfer,
@@ -285,6 +298,18 @@ transaction or not, as it would have.
 `run_transaction` covers most needs. To control each step, start a session and call its
 methods:
 
+<!-- check-setup
+users = client["app"]["users"]
+orders = client["app"]["orders"]
+stock = client["app"]["stock"]
+audit = client["app"]["audit"]
+order = {"_id": bsonic.ObjectId(), "sku": "lamp"}
+item = "lamp"
+await stock.insert_one({"_id": item, "count": 5})
+pipeline: list[dict[str, object]] = [{"$match": {}}]
+batch: list[dict[str, object]] = [{"_id": bsonic.ObjectId(), "email": "b@example.com"}]
+-->
+<!-- check -->
 ```python
 async with client.start_session() as session:
     await session.start_transaction()
@@ -309,6 +334,7 @@ operation on documents takes `session=`: inserts, updates, replaces, deletes, `f
 `find_one`, `count_documents`, `aggregate`, the raw batch cursors, and `database.command`.
 Index operations and drops do not.
 
+<!-- check -->
 ```python
 async with client.start_session() as session:
     await users.insert_one({"email": "ada@example.com"}, session=session)
@@ -328,6 +354,7 @@ raises `ValidationError`), runs no transactions, and needs a replica set or a sh
 (`UnsupportedTopologyError` on a standalone server). Its reads use read concern `"snapshot"`,
 whatever the client's, a database's or a collection's.
 
+<!-- check -->
 ```python
 async with client.start_session(snapshot=True) as session:
     orders_count = await orders.count_documents({}, session=session)
@@ -342,6 +369,7 @@ raises `ValidationError` at once rather than waiting. (A cursor read that was ca
 timeout around it, leaves its batch on its way: the session's next operation waits for it.) Tasks that run at the same time
 (`asyncio.gather`, a `TaskGroup`) each need a session of their own:
 
+<!-- check -->
 ```python
 async def import_user(user: dict[str, object]) -> None:
     async with client.start_session() as session:

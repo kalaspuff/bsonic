@@ -6,7 +6,7 @@ repository read or wrote remember it, so they write themselves.
 
 <!-- check -->
 ```python
-from datetime import datetime
+from datetime import UTC, datetime
 
 import bsonic
 from bsonic import Attr, field
@@ -85,6 +85,15 @@ await bo.increment(User.visits)  # bound to the client that wrote it, outside th
 
 ## Reads by id
 
+<!-- check-setup
+user_id = ada.id
+id1, id2, id3 = ada.id, bsonic.ObjectId(), bsonic.ObjectId()
+
+
+def done(user: User) -> bool:
+    return True
+-->
+<!-- check -->
 ```python
 user = await users.get(user_id)  # None when missing
 user = await users.get_or_raise(user_id)  # DocumentNotFoundError (with .id) when missing
@@ -136,6 +145,7 @@ its round trip overlaps with decoding and with the loop's own work. Memory stays
 batch being read and those read ahead. A loop that stops early leaves its server cursor to be
 closed when the iterator is freed; to close it at a known point, use a block:
 
+<!-- check -->
 ```python
 async with users.find(User.age >= 18).cursor() as cursor:
     async for user in cursor:
@@ -244,6 +254,7 @@ Groups, lookups and other pipelines are aggregations: `users.aggregate()`
 Pages for API clients follow keyset cursors: the next page starts after the last document of the
 page before, so documents written meanwhile are neither skipped nor repeated.
 
+<!-- check -->
 ```python
 recent = users.find(User.age >= 18).sort(User.created_at.desc()).page_size(50)
 page = await recent.page()
@@ -341,6 +352,7 @@ await users.update(user, User.visits.increment())
 An update can also be a pipeline in MongoDB's own language (servers run it; the in-memory MongoDB
 refuses it):
 
+<!-- check: server -->
 ```python
 await users.update(user, bsonic.raw_pipeline([{"$set": {"name": {"$toUpper": "$name"}}}]))
 ```
@@ -375,6 +387,23 @@ A write that a unique index of the model's collection refuses raises `UniqueCons
 ([Indexes](modeling.md#indexes)). It names the model's fields and the index, and keeps the value
 out of the message, in `.value`:
 
+<!-- check-setup
+from bsonic import Attr, field
+
+
+class Member(bsonic.Model, collection="members"):
+    email: Attr[str] = field(unique=True)
+    org_id: Attr[bsonic.ObjectId]
+    number: Attr[int]
+
+
+members = client.model(Member)
+await client.ensure_indexes(Member)
+await members.create(Member(email="taken@example.com", org_id=bsonic.ObjectId(), number=1))
+email = "taken@example.com"
+org = bsonic.ObjectId()
+-->
+<!-- check: alone -->
 ```python
 try:
     await members.create(Member(email=email, org_id=org, number=7))
@@ -392,6 +421,22 @@ and keeps the server's code (11000). `create()` of an id that is taken stays
 `get_or_create(filter, **values)` returns the document that meets the filter, or creates it from
 the filter's equalities, `values` and the defaults, in one `findOneAndUpdate` with `upsert`:
 
+<!-- check-setup
+from bsonic import Attr, field
+
+
+class Member(bsonic.Model, collection="members"):
+    email: Attr[str] = field(unique=True)
+    org_id: Attr[bsonic.ObjectId]
+    number: Attr[int]
+
+
+members = client.model(Member)
+await client.ensure_indexes(Member)
+email = "new@example.com"
+org = bsonic.ObjectId()
+-->
+<!-- check: alone -->
 ```python
 member, created = await members.get_or_create(Member.email == email, org_id=org, number=7)
 ```
@@ -448,6 +493,7 @@ applied is not sent again (it counts in the result by its kind, and in
 `BatchWriteResult.found_applied`), and one whose earlier write a read cannot tell is not sent: it
 fails in `BatchWriteError.failed` with `WriteOutcomeUnknownError`.
 
+<!-- check -->
 ```python
 try:
     await user.save()
@@ -457,12 +503,21 @@ except bsonic.WriteOutcomeUnknownError:
 
 ## Writes by filter
 
+<!-- check-setup
+class Order(bsonic.Model, collection="orders"):
+    status: Attr[str]
+    placed_at: Attr[datetime]
+
+
+orders = client.model(Order)
+-->
+<!-- check -->
 ```python
 order = await orders.find_one_and_update(
     Order.status == "placed", Order.status.set("packing"), sort=Order.placed_at
 )  # claims the oldest placed order atomically (return_document="before" for the old one)
 gone = await orders.find_one_and_delete(Order.status == "cancelled", sort=Order.placed_at)
-result = await users.update_many(User.age < 18, User.visits.set(0))  # .matched_count, .modified_count
+updated = await users.update_many(User.age < 18, User.visits.set(0))  # .matched_count, .modified_count
 removed = await users.delete_many(User.visits == 0)  # how many
 ```
 
@@ -478,6 +533,25 @@ up to the caller.
 
 ## Batches
 
+<!-- check-setup
+class Account(bsonic.Model, collection="accounts"):
+    balance: Attr[int] = field(default=0)
+
+
+class Cart(bsonic.Model, collection="carts"):
+    items: Attr[list[str]] = field(default_factory=list)
+
+
+order = Order(status="placed", placed_at=datetime.now(UTC))
+account = await Account.create(client, balance=100)
+amount = 10
+cart = await Cart.create(client)
+old_cart = await Cart.create(client)
+new_users = [User(email="n1@example.com", name="N1"), User(email="n2@example.com", name="N2")]
+users_to_write = [User(email="w1@example.com", name="W1")]
+other_id = (await User.create(client, email="o@example.com", name="O")).id
+-->
+<!-- check -->
 ```python
 result = await users.batch_create(new_users)  # one call: result.created
 await users.batch_put(users_to_write)  # each created, or replaced by id: .created, .replaced
@@ -563,12 +637,16 @@ or wrote it, or `client.model()` of its class.
 
 ## Instances write themselves
 
+<!-- check-setup
+user_id = (await User.create(client, email="robert@example.com", name="Rob")).id
+-->
+<!-- check -->
 ```python
 user = await users.get_or_raise(user_id)
 user.name = "Robert"
 await user.save()  # users.save(user)
 await user.increment(User.visits)  # users.update(user, User.visits.increment())
-await user.add(User.roles, "admin")  # an element of a set, an element of a list, or to a number
+await user.add(User.tags, "admin")  # an element of a set, an element of a list, or to a number
 await user.update(User.tags.pull("old"))
 await user.refresh()
 await user.delete()  # no longer loaded afterwards: save() would create it again

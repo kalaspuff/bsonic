@@ -45,8 +45,21 @@ top = await (
 )  # list[CityStats]
 ```
 
+<!-- check-setup
+from decimal import Decimal
+
+users = client.model(User)
+body = {"name": "Ada"}
+aggregation = (
+    User.aggregate(client)
+    .match(User.name == "Ada")
+    .group(User.address.city, users=bsonic.count(), average_age=bsonic.avg(User.age))
+    .into(CityStats)
+)
+-->
 That sends:
 
+<!-- check -->
 ```python
 [
     {"$match": {"active": {"$eq": True}}},
@@ -102,11 +115,28 @@ which read a path through an array as the list of its elements' values, so that
 array is unwound: `unwind(Order.lines)`, and `unwind(bsonic.F("orders"))` for the list of
 documents a lookup added.
 
+<!-- check-setup
+from bsonic import Attr
+
+
+class Line(bsonic.Document):
+    sku: Attr[str]
+    qty: Attr[int]
+
+
+class Order(bsonic.Model, collection="orders"):
+    lines: Attr[list[Line]]
+
+
+orders = client.model(Order)
+-->
+<!-- check: alone -->
 ```python
 orders.aggregate().unwind(Order.lines).group(Order.lines.sku, items=bsonic.sum(Order.lines.qty))
 # [{"$unwind": {"path": "$lines"}}, {"$group": {"_id": "$lines.sku", "items": {"$sum": "$lines.qty"}}}]
 ```
 
+<!-- check: raises TypeError -->
 ```python
 users.aggregate().group(User.address.city, users=bsonic.count()).sort(User.name)
 # TypeError: User.name: after group(), the documents are the groups, not User documents: declare
@@ -121,6 +151,7 @@ compile.
 `group(by, **accumulators)` makes one document per value of `by`, its `_id`, with a field for
 each accumulator. A result model names the `_id` with `field(stored_name="_id")`.
 
+<!-- check -->
 ```python
 users.aggregate().group(User.address.city, users=bsonic.count())              # _id: the city
 users.aggregate().group({"city": User.address.city, "active": User.active})   # _id: {"city": ..., "active": ...}
@@ -155,6 +186,7 @@ from the server's batches. `Model` is a `bsonic.Document`, a `bsonic.Model` or a
 of the documents, and checks before sending that they fill every required field of the model,
 and that each accumulator fills a field that can hold its values:
 
+<!-- check: raises TypeError -->
 ```python
 users.aggregate().group(User.address.city, users=bsonic.avg(User.age)).into(CityStats)
 # TypeError: into(CityStats): CityStats.users is int, which cannot hold the value of
@@ -167,6 +199,7 @@ kept empty): the users without an address group under `None` when grouped by
 `User.address.city`, and `group(None)` makes one group whose `_id` is `None`. A field that takes
 such an `_id` must hold `None`:
 
+<!-- check: raises TypeError -->
 ```python
 class City(bsonic.Document):
     name: Attr[str] = field(stored_name="_id")
@@ -185,6 +218,7 @@ field that holds `None` or has a default.
 it reads), and decodes into it. A keyword gives a field a value: a path of the documents, or a
 constant that the field checks and that is sent as a `$literal`:
 
+<!-- check -->
 ```python
 class UserCard(bsonic.Document):
     name: Attr[str]
@@ -210,6 +244,7 @@ function returns an instance in its place
 
 ## Lookups
 
+<!-- check -->
 ```python
 class Order(bsonic.Model, collection="orders"):
     customer_id: Attr[bsonic.ObjectId]
@@ -294,6 +329,7 @@ fields). In their expressions a string that starts with `$` is a field path, so 
 input go in `let()` variables, which bsonic sends as `$literal`s, and the stages name them
 `$$name`:
 
+<!-- check -->
 ```python
 named = await (
     users.aggregate()
@@ -341,6 +377,7 @@ operation at a time ([Transactions and sessions](transactions-and-sessions.md)).
 
 ## Reading the results
 
+<!-- check -->
 ```python
 async for stats in aggregation:                 # batch by batch, the next read ahead
     ...

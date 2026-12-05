@@ -23,6 +23,7 @@ What this release does not do yet is listed in the [documentation's index](../in
 
 ## Connect
 
+<!-- check: script -->
 ```python
 import asyncio
 
@@ -61,6 +62,7 @@ the top of a script, `await` is a `SyntaxError`).
 bsonic supports MongoDB 7.0 and later. `await client.server_version()` says which version a
 client talks to, for code that depends on it: a `ServerVersion`, which compares with tuples.
 
+<!-- check -->
 ```python
 version = await client.server_version()  # ServerVersion(major=8, minor=0, patch=4); str(): "8.0.4"
 if version >= (8, 0):
@@ -73,10 +75,11 @@ so a client created before an upgrade reports the old version until it is create
 
 ## Databases and collections
 
+<!-- check -->
 ```python
 users = client["app"]["users"]            # or client.database("app").collection("users")
 await users.insert_one({"email": "ada@example.com", "name": "Ada"})
-ada = await users.find_one({"email": "ada@example.com"})
+document = await users.find_one({"email": "ada@example.com"})
 ```
 
 Databases and collections are created by MongoDB when something is written to them; creating
@@ -86,6 +89,7 @@ stores UTC, and bsonic refuses naive ones rather than guess their time zone.
 
 ## Models
 
+<!-- check -->
 ```python
 from datetime import datetime
 
@@ -98,11 +102,11 @@ class User(bsonic.Model, collection="users"):
     created_at: Attr[datetime] = bsonic.created_at()
 
 
-async with bsonic.Client("mongodb://localhost:27017/app") as client:
-    ada = await User.create(client, email="ada@example.com", name="Ada")
+async with bsonic.Client("mongodb://localhost:27017/app") as app:
+    ada = await User.create(app, email="ada@example.com", name="Ada")
     ada.name = "Ada Lovelace"
     await ada.save()
-    found = await User.find(client, User.name == "Ada Lovelace").first()
+    found = await User.find(app, User.name == "Ada Lovelace").first()
 ```
 
 A model's collection is in the database of the connection string (`/app`) or of
@@ -115,17 +119,6 @@ Every model call above takes the client first. It is optional: a call without on
 client of the innermost `bsonic.use(client)` block of the current context, else the
 process-wide default that `bsonic.set_default_client(client)` sets:
 
-<!-- check-setup
-from datetime import datetime
-
-from bsonic import Attr, field
-
-
-class User(bsonic.Model, collection="users"):
-    email: Attr[str]
-    name: Attr[str] = field(min_length=1)
-    created_at: Attr[datetime] = bsonic.created_at()
--->
 <!-- check -->
 ```python
 with bsonic.use(client):  # this block, and the tasks created in it

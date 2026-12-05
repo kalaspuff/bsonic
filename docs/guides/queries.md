@@ -5,6 +5,7 @@ a path builds a condition, and its methods build conditions, sort keys and updat
 value is checked by its field and stored as the field stores it, so a value from user input is
 never read by MongoDB as an operator.
 
+<!-- check -->
 ```python
 from datetime import timedelta
 
