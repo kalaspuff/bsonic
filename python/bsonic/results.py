@@ -111,12 +111,16 @@ class BatchWriteResult:
         replaced: Documents that ``put()`` replaced.
         updated: Documents that ``save()`` or ``update()`` changed.
         deleted: Documents deleted.
+        found_applied: Of the writes counted above, those that an earlier attempt had applied: the
+            instance's earlier write of the same kind had an unknown outcome, and the batch found it
+            applied as it settled the instance (a read), so it did not send the write again.
     """
 
     created: int = 0
     replaced: int = 0
     updated: int = 0
     deleted: int = 0
+    found_applied: int = 0
 
     def __add__(self, other: BatchWriteResult) -> BatchWriteResult:
         """Both results counted together (a batch writer's flushes)."""
@@ -127,6 +131,7 @@ class BatchWriteResult:
             self.replaced + other.replaced,
             self.updated + other.updated,
             self.deleted + other.deleted,
+            self.found_applied + other.found_applied,
         )
 
     @property

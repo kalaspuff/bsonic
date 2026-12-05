@@ -1,6 +1,7 @@
 # 0021: A write sent without an answer is never sent again: it raises `WriteOutcomeUnknownError`, a cancelled one finishes detached, and a model instance settles it with a read
 
-Status: Accepted
+Status: Accepted, amended by [0026](0026-batches-settle-unknown-writes.md) (batches settle an
+instance's earlier write too, and the error's `.document`)
 
 ## Context
 
@@ -74,5 +75,6 @@ nobody learnt what it did. The design of the model layer ([api.md](../design/api
 * Settling costs one read, and only instances with an unresolved write pay it.
 * A cancelled batch costs a read for each instance whose request had started, as its next write
   settles it, even when the request was never sent.
-* Left for later: batches do not settle an earlier unresolved write of an instance before they
-  send a new one; `WriteOutcomeUnknownError` has no `.document`.
+* Batches settle an instance's earlier unresolved write before they send a new one, and
+  `WriteOutcomeUnknownError.document` is the document a read found
+  ([ADR 0026](0026-batches-settle-unknown-writes.md)).

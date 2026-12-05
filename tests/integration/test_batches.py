@@ -620,6 +620,113 @@ async def test_a_batch_cancelled_once_it_finished_is_reported_and_remembered(
     assert reported.empty()
 
 
+# ---- earlier writes whose outcome is unknown (design section 6.7) -----------------------------------
+
+
+async def test_a_batch_settles_an_earlier_write_it_finds_applied_and_does_not_send_it_again(
+    models: bsonic.Client, members: bsonic.Repository[Member]
+) -> None:
+    accounts = models.model(Account)
+    member = await members.create(Member(email="ada@example.com"))
+    gone = await accounts.create(Account(owner="old"))
+    new = Account(owner="grace")
+    # Each write is applied, and cancelled once its answer came: its instance remembers it.
+    await cancel_once_answered(members.update(member, Member.visits.increment()))
+    await cancel_once_answered(accounts.create(new))
+    await cancel_once_answered(accounts.delete(gone))
+    assert member.visits == 0
+    assert not new.is_loaded
+    batch = models.batch_writer()
+    batch.update(member, Member.visits.increment())  # the same update: done
+    batch.create(new)
+    batch.delete(gone)
+    created = Account(owner="alan")
+    batch.create(created)
+    result = await batch.flush()
+    assert result == bsonic.BatchWriteResult(created=2, updated=1, deleted=1, found_applied=3)
+    assert result.written == 4
+    assert member.visits == 1  # as the update left the document
+    assert (await stored(models, Member, member.id) or {})["visits"] == 1  # applied once
+    assert new.is_loaded
+    assert created.is_loaded
+    assert await accounts.find().count() == 2
+    assert await stored(models, Account, gone.id) is None
+    # Settled: the instances' next writes are their own.
+    await members.update(member, Member.visits.increment())
+    assert (await stored(models, Member, member.id) or {})["visits"] == 2
+
+
+async def test_a_batch_sends_an_earlier_write_it_finds_was_not_applied(
+    models: bsonic.Client, members: bsonic.Repository[Member], fail_points: FailPoints
+) -> None:
+    accounts = models.model(Account)
+    new = Account(owner="grace")
+    member = await members.create(Member(email="ada@example.com"))
+    async with fail_points.fail(["insert", "findAndModify"], times=4, closeConnection=True):  # the retries' too
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await accounts.create(new)
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await members.update(member, Member.visits.increment())
+    result = await accounts.batch_create([new])  # read: not there, so it is sent
+    assert result == bsonic.BatchWriteResult(created=1)
+    async with models.batch_writer() as batch:
+        batch.update(member, Member.visits.increment())  # read: its version is not the update's
+    assert batch.result == bsonic.BatchWriteResult(updated=1)
+    assert (await stored(models, Member, member.id) or {})["visits"] == 1
+    assert await accounts.find().count() == 1
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+async def test_a_batch_does_not_send_a_write_whose_earlier_one_is_still_unknown(
+    models: bsonic.Client, ordered: bool
+) -> None:
+    accounts = models.model(Account)
+    paid = await accounts.create(Account(owner="ada", balance=1))
+    await cancel_once_answered(accounts.update(paid, Account.balance.increment(5)))  # applied, unversioned
+    first, last = Account(owner="grace"), Account(owner="alan")
+    batch = models.batch_writer(ordered=ordered)
+    batch.create(first)
+    batch.update(paid, Account.balance.increment(5))  # queued: the batch settles it as it is sent
+    batch.create(last)
+    with pytest.raises(bsonic.BatchWriteError) as caught:
+        await batch.flush()
+    (failure,) = caught.value.failed
+    assert (failure.kind, failure.target) == ("update", paid)
+    error = failure.error
+    assert isinstance(error, bsonic.WriteOutcomeUnknownError)
+    assert "Account has no version" in str(error)
+    assert isinstance(error.document, Account)
+    assert (error.document.id, error.document.balance) == (paid.id, 6)  # as stored: applied once
+    assert error.document is not paid
+    if ordered:  # it stops there
+        assert [write.target for write in caught.value.unsent] == [last]
+        assert caught.value.result == bsonic.BatchWriteResult(created=1)
+    else:
+        assert caught.value.unsent == ()
+        assert caught.value.result == bsonic.BatchWriteResult(created=2)
+    assert len(batch) == 0  # settled: no longer queued
+    assert (await stored(models, Account, paid.id) or {})["balance"] == 6
+    await accounts.refresh(paid)
+    assert await accounts.update(paid, Account.balance.increment(5)) is paid
+    assert paid.balance == 11
+
+
+async def test_an_unknown_outcome_found_unknown_again_carries_the_document_as_stored(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    accounts = models.model(Account)
+    paid = await accounts.create(Account(owner="ada", balance=1))
+    async with fail_points.fail(["findAndModify"], times=2, closeConnection=True):
+        with pytest.raises(bsonic.WriteOutcomeUnknownError) as lost:
+            await accounts.update(paid, Account.balance.increment(5))
+    assert lost.value.document is None  # nothing was read
+    with pytest.raises(bsonic.WriteOutcomeUnknownError, match=r"\.document is the document as stored") as again:
+        await accounts.update(paid, Account.balance.increment(5))
+    assert isinstance(again.value.document, Account)
+    assert (again.value.document.id, again.value.document.balance) == (paid.id, 1)  # not applied, as it happens
+    assert again.value.document is not paid
+
+
 # ---- middleware and usage records ------------------------------------------------------------------
 
 

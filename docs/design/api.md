@@ -1383,11 +1383,16 @@ then. Unversioned models can tell less: `put()`, `save()` (whose `$set` is the s
 and `delete()` (on the same terms) can be sent again, but an increment, a push, a write with a
 condition or a write by filter cannot be told apart from another writer's, so bsonic raises
 `WriteOutcomeUnknownError` again until the instance is refreshed or its document is gone (as for an
-update of a versioned instance that was not read). A write that must apply once needs a version. A
-write of a batch whose outcome is unknown is remembered too; batches do not settle an instance's
-earlier write before they send theirs, and one that succeeds forgets it when it created, replaced or
-deleted the document, or checked the version read ([ADR
-0021](../adr/0021-unknown-write-outcomes.md)).
+update of a versioned instance that was not read). That error's `.document` is the document the read
+found, as the model decodes it (`None` on the error of the write itself, when nothing was read). A
+write that must apply once needs a version. A write of a batch whose outcome is unknown is
+remembered too, and a batch settles its instances' earlier writes before it sends its own: the
+reads of the batch's instances together, then each write as the instance's next write of its own
+would settle it. The batch's write that an earlier attempt applied is not sent again, and counts in
+`BatchWriteResult` by its kind and in `.found_applied`; one whose earlier write is still unknown is
+not sent, and fails in `BatchWriteError.failed` with `WriteOutcomeUnknownError` (an ordered batch
+stops there) ([ADR 0021](../adr/0021-unknown-write-outcomes.md),
+[ADR 0026](../adr/0026-batches-settle-unknown-writes.md)).
 
 ## 7. Transactions and sessions
 
@@ -1688,7 +1693,7 @@ BsonicError
 ├── BatchWriteError                       .failed, .unsent, .result, .write_concern_error
 ├── ChangeStreamInvalidatedError          .resume_token
 ├── TransportError                        network failures, server selection and timeouts
-│   └── WriteOutcomeUnknownError          __cause__; not retryable (section 6.7)
+│   └── WriteOutcomeUnknownError          __cause__, .document; not retryable (section 6.7)
 └── ShutdownError
 ```
 

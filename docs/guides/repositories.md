@@ -309,21 +309,17 @@ reads the document and forgets the write (also when the document is gone):
 
 A write that must apply once needs a version (`bsonic.version()`). A request that arrives after the
 read that settled it (a cancelled write still on its way) makes the call's own write match nothing
-or meet its own id; the call then settles it again and goes on from there. A write of a batch whose
-outcome is unknown (in `BatchWriteError.failed`) is remembered in the same way. Batches send their
-writes without settling an instance's earlier one; one that succeeds forgets it when it created,
-replaced or deleted the document, or checked the version the instance was read with. A batch
-refuses to queue an `update()` of an instance whose earlier `update()` is unknown and checked no
-version (a model without one, or an instance that was not read): sent again, it could apply twice.
-`refresh()` the instance first.
+or meet its own id; the call then settles it again and goes on from there. The
+`WriteOutcomeUnknownError` raised again carries the document as stored in `.document` (an instance
+of the model, not bound; `None` on the error of the write itself, which read nothing), to see
+whether the write shows.
 
-In 0.1.0 that has consequences ([issue #38](https://github.com/kalaspuff/bsonic/issues/38)). In a
-batch, a versioned write fails with `VersionConflictError`, and a repeated `create()` with
-`DocumentAlreadyExistsError`, even when the earlier write was the instance's own. So after
-`WriteOutcomeUnknownError` or a cancellation, `refresh()` the instance, or write it once
-on its own (which settles it, or raises `WriteOutcomeUnknownError` again until `refresh()`), before
-queueing it in a batch. `WriteOutcomeUnknownError` carries no `.document`: the id is the
-instance's, or the `target` of the batch's `FailedWrite`.
+A write of a batch whose outcome is unknown (in `BatchWriteError.failed`) is remembered in the same
+way, and [batches](#batches) settle their instances' earlier writes before they send their own,
+with one read of each such instance, made together: the batch's write that an earlier attempt
+applied is not sent again (it counts in the result by its kind, and in
+`BatchWriteResult.found_applied`), and one whose earlier write a read cannot tell is not sent: it
+fails in `BatchWriteError.failed` with `WriteOutcomeUnknownError`.
 
 ```python
 try:
@@ -406,9 +402,13 @@ refused document too, for a quarter of the client's CPU.
   an `operation.cancelled` event counts what its writes did (`applied`, `refused`, `unknown`,
   `unsent`); the requests not sent yet are never sent, a batch writer does not queue its writes
   again, and their instances remember the writes that may have been sent, as after a cancelled
-  write of one document. A batch does not settle an instance's earlier unknown write: write such
-  an instance once on its own, or `refresh()` it, before queueing it
-  ([above](#unknown-outcomes-and-cancelled-writes), issue #38).
+  write of one document. Before it sends anything, a batch settles its instances' earlier writes
+  whose outcome is unknown, as their next write of their own would
+  ([above](#unknown-outcomes-and-cancelled-writes)): one read of each, made together. A write found
+  applied is not sent again when the batch's write is the same (`create()`, `delete()`, `update()`
+  with the same actions), and counts by its kind and in `BatchWriteResult.found_applied`; a write
+  whose earlier one a read cannot tell (an `update()` of a model without a version) is not sent,
+  and fails with `WriteOutcomeUnknownError` (an ordered batch stops there).
 - **Answered is settled.** [Middleware](observability.md#middleware) that raises after the server
   answered does not make the writes look unsent: they are settled from the answer (bound, hooks
   run, counted in the result), a batch writer does not queue them again, and the exception is raised
@@ -424,7 +424,8 @@ refused document too, for a quarter of the client's CPU.
   `BatchWriteError.write_concern_error` says so.
 
 A batch writer sends its writes when the `async with` block ends, or at `await batch.flush()`,
-which returns a `BatchWriteResult` (`.created`, `.replaced`, `.updated`, `.deleted`); `batch.result`
+which returns a `BatchWriteResult` (`.created`, `.replaced`, `.updated`, `.deleted`, and
+`.found_applied`, the writes of those that an earlier attempt had applied); `batch.result`
 adds up its flushes. A block that raises sends nothing: the writes stay queued (`len(batch)`) for
 `flush()`. So do the writes of a flush that found no server, or whose writes could not be prepared
 (but the one that raised). The writer writes each instance through the repository that last read

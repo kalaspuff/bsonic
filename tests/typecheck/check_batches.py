@@ -44,6 +44,7 @@ async def repositories(client: bsonic.Client, account: Account, account_id: bson
     result = await accounts.batch_create([])
     assert_type(result.created + result.replaced + result.updated + result.deleted, int)
     assert_type(result.written, int)
+    assert_type(result.found_applied, int)
     assert_type(result + result, BatchWriteResult)
 
 
@@ -57,6 +58,8 @@ def errors(error: bsonic.BatchWriteError) -> None:
     assert_type(failed.target, Any)
     assert_type(failed.model, type)
     assert isinstance(failed, BatchWrite)
+    if isinstance(failed.error, bsonic.WriteOutcomeUnknownError):
+        assert_type(failed.error.document, Any)  # the model's instance as stored, or None
 
 
 async def refused(client: bsonic.Client, account: Account) -> None:
