@@ -433,8 +433,9 @@ def the_binding_caches_survive_fork() -> Iterator[str]:
         if path.name == "once.rs":
             continue
         text = path.read_text(encoding="utf-8")
-        # The whole text: rustfmt wraps a long `use pyo3::{...}` over several lines.
-        for found in re.finditer(r"\bPyOnceLock\b|pyo3::(\{[^}]*\bintern\b|intern\b)", text):
+        # Whole `use pyo3::...;` statements, which rustfmt wraps over lines and may nest groups in.
+        imports = [found for found in re.finditer(r"\buse\s+pyo3::[^;]*;", text) if re.search(r"\bintern\b", found[0])]
+        for found in [*imports, *re.finditer(r"\bPyOnceLock\b|\bpyo3::intern\b", text)]:
             where = f"{path.relative_to(ROOT)}:{text.count(chr(10), 0, found.start()) + 1}"
             yield f"{where}: use crate::once::{{Cache, intern}}, not PyO3's PyOnceLock or intern! (fork safety)"
 
