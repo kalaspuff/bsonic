@@ -1,6 +1,6 @@
 ---
 name: bsonic
-description: Build MongoDB data access in Python with bsonic (typed async ORM with a Rust core) - models, repositories, typed queries and updates, unique fields and indexes, version checks, batches, transactions, aggregations, change streams, tests with the in-memory MongoDB. Use when code imports bsonic or a Python service that uses bsonic needs to read or write MongoDB.
+description: Build MongoDB data access in Python with bsonic (typed async ODM with a Rust core) - models, repositories, typed queries and updates, unique fields and indexes, version checks, batches, transactions, aggregations, change streams, tests with the in-memory MongoDB. Use when code imports bsonic or a Python service that uses bsonic needs to read or write MongoDB.
 ---
 
 # Using bsonic

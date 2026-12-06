@@ -1,6 +1,6 @@
 # bsonic documentation
 
-bsonic is a typed, async MongoDB ORM for Python with a Rust core. Start with
+bsonic is a typed, async MongoDB ODM (object-document mapper) for Python with a Rust core. Start with
 [Getting started](guides/getting-started.md); the compact all-in-one reference is the
 [usage guide](../python/bsonic/AGENT_GUIDE.md) (also printed by `bsonic guide`).
 
