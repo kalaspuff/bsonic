@@ -16,8 +16,10 @@ description: Add or change a configuration option of bsonic (a Client parameter,
      plan). Index option: "New index option" there.
 2. **Rust configuration**, only when the core needs it: a field of `ClientConfig` in
    `crates/bsonic-core/src/config.rs` (`#[serde(default)]`; `deny_unknown_fields` stays), its
-   check in `validate`, and the mapping in `Client.to_core()`. The names are the Python names and
-   durations are float seconds. A connection string option belongs to the driver
+   check in `validate`, and the entry of the `self._config` dict that `Client.__init__` builds
+   (checked by `_core.validate_config`). Most keys are the parameter's name, durations are float
+   seconds, and some differ (`event_buffer` is `event_capacity` in the core). A connection string
+   option belongs to the driver
    ([ADR 0002](../../../docs/adr/0002-official-driver-transport.md)): check how the client
    passes or refuses it before adding a parameter for it.
 3. **Stub**: if the binding's signature changed, `python/bsonic/_core.pyi` too (CI compares names
