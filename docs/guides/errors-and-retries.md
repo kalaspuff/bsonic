@@ -119,9 +119,11 @@ the key: it may be personal data.
 ## Documents that are too large
 
 A document over MongoDB's 16 MiB limit (`maxBsonObjectSize`) raises `DocumentTooLargeError`, a
-`ValidationError` (so handlers of that still catch it) that is not a `WriteError`. bsonic refuses an
-insert or a replacement as soon as it is encoded, before anything is sent, with the sizes in the
-message and never the values; the server's refusals (`BSONObjectTooLarge`, code 10334, and 17419
+`ValidationError` (so handlers of that still catch it) that is not a `WriteError`. bsonic refuses
+the insert or replacement of one document (and an `insert_many()`) as soon as it is encoded, before
+anything is sent, with the sizes in the message and never the values; the writes of a batch and a
+transaction go to the deployment, which refuses a too-large one itself (or the driver does, as
+before: `.code` tells); the server's refusals (`BSONObjectTooLarge`, code 10334, and 17419
 and 17420 for the document an update or an upsert would store) become it too, with their `.code`.
 In a batch it is the `.error` of the `FailedWrite`, in a transaction one of
 `TransactionCanceledError.errors`. It is not retryable: store the large value elsewhere (GridFS or

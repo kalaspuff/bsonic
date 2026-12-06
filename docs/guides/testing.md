@@ -399,8 +399,8 @@ answers with a guess.
 - **Connections**: no authentication, TLS or pool; the connection string and its settings are
   not used.
 - **Documents over 16 MiB** are refused as a server and the driver refuse them
-  (`DocumentTooLargeError` either way): an insert or a replacement by bsonic before it is sent
-  (no `.code`), the rest, except in a command too large for a server to read (an update document
+  (`DocumentTooLargeError` either way): the insert or replacement of one document by bsonic before
+  it is sent (no `.code`; the writes of a batch go to the deployment), the rest, except in a command too large for a server to read (an update document
   over 16 MiB and 16 KiB), by the deployment: a server refuses the whole command (code 10334),
   where the in-memory MongoDB refuses the update as one whose document would be too large (code
   17419). Both raise `DocumentTooLargeError`; only its `.code` differs.

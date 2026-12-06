@@ -166,8 +166,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **`DocumentTooLargeError`**, a `ValidationError`, for a document or update over the 16 MiB a
   server stores: before, a plain `ValidationError` (from the driver's check, or the in-memory
   MongoDB's) or a `WriteError` or `CommandError` with code 10334, 17419 or 17420 that only its
-  message told from other refusals. bsonic now refuses an insert or a replacement over the limit as
-  soon as it is encoded, before it connects, and the server's `BSONObjectTooLarge` of a write
+  message told from other refusals. bsonic now refuses `insert_one()`, `insert_many()`, `replace_one()` and
+  `find_one_and_replace()` of a document over the limit as soon as it is encoded, before it
+  connects (the writes of a batch or a transaction are refused by the driver or the server, as
+  before), and the server's `BSONObjectTooLarge` of a write
   becomes it too (a `WriteError` or `CommandError` handler no longer catches those; a
   `ValidationError` handler does). Its message names the sizes, never the values; it is in the
   error tree, the errors reference, the usage guide and the limits of the deployment guide
