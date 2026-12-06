@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -453,6 +454,97 @@ async def test_upserts_take_whole_fields_from_the_filter(models: bsonic.Client) 
     assert vip is not None
     assert vip.tags == ["vip", "x"]
     assert (await stored(models, User, vip.id))["tags"] == ["vip", "x"]
+
+
+class Stay(bsonic.Model, collection="stays"):
+    """Rules across fields, which an update() of sets and removals runs on the instance it would leave."""
+
+    guest: Attr[str]
+    starts: Attr[int]
+    ends: Attr[int | None] = field(default=None)
+    checked_out: Attr[bool] = field(default=False)
+    address: Attr[Address | None] = field(default=None)
+    version: Attr[str] = bsonic.version()
+
+    @bsonic.validator
+    def ordered(self) -> None:
+        if self.ends is not None and self.ends < self.starts:
+            raise ValueError("a stay ends after it starts")
+
+    @bsonic.validator
+    def ended(self) -> None:
+        if self.checked_out and self.ends is None:
+            raise ValueError("a stay checked out has an end")
+
+    @bsonic.validator
+    def somewhere(self) -> None:
+        if self.address is not None and self.address.city == "Nowhere":
+            raise ValueError("a stay is somewhere")
+
+
+async def test_update_of_an_instance_runs_the_rules_on_its_sets_and_removals(
+    models: bsonic.Client, topology: str
+) -> None:
+    stays = models.model(Stay)
+    stay = await Stay.create(
+        models, guest="Ada", starts=5, ends=9, checked_out=True, address=Address(street="S", city="C")
+    )
+    as_stored = await stored(models, Stay, stay.id)
+    refused = (
+        (Stay.ends.set(1), "a stay ends after it starts"),
+        (Stay.ends.remove(), "a stay checked out has an end"),
+        (Stay.address.city.set("Nowhere"), "a stay is somewhere"),  # pyright: ignore[reportAttributeAccessIssue]
+        (Stay.address.set(Address(street="S", city="Nowhere")), "a stay is somewhere"),
+    )
+    for action, message in refused:
+        for update in (stay.update, functools.partial(stays.update, stay)):
+            with bsonic.collect() as usage, pytest.raises(bsonic.ValidationError) as caught:
+                await update(action)
+            assert type(caught.value) is bsonic.ValidationError  # as save() raises it, before anything is sent
+            assert str(caught.value) == f"Stay is invalid: {message}"
+            assert [(error.path, error.message) for error in caught.value.errors] == [("__model__", message)]
+            assert usage.records == []
+        async with models.batch_writer() as batch:
+            batch.update(stay, action)
+            with pytest.raises(bsonic.ValidationError, match=message):
+                await batch.flush()  # nothing sent, and the write that could not be prepared is dropped
+        if topology != "standalone":
+            with pytest.raises(bsonic.ValidationError, match=message):
+                async with models.transaction() as transaction:
+                    transaction.update(stay, action)
+    assert await stored(models, Stay, stay.id) == as_stored
+    assert (stay.ends, stay.checked_out) == (9, True)  # the instance is left as it was
+    # What the rules take is applied, with the other actions of the update.
+    await stay.update(Stay.ends.set(7), Stay.starts.set(6))
+    assert (stay.starts, stay.ends) == (6, 7)
+    await stay.update(Stay.checked_out.set(False), Stay.ends.remove())
+    assert (await stored(models, Stay, stay.id)).get("ends") is None
+    async with models.batch_writer() as batch:
+        batch.update(stay, Stay.ends.set(8))
+    await stay.refresh()
+    assert stay.ends == 8
+    # A partial instance: the rules that read a field it lacks have nothing to judge, as before save().
+    card = await stays.find(Stay.id == stay.id).only(Stay.starts, Stay.ends).one()
+    with pytest.raises(bsonic.ValidationError, match="a stay ends after it starts"):
+        await card.update(Stay.ends.set(1))
+    await card.update(Stay.ends.set(9))
+    assert (await stays.get_or_raise(stay.id)).ends == 9
+
+
+async def test_updates_the_rules_cannot_judge_are_applied_as_sent(models: bsonic.Client) -> None:
+    """Only the server knows what other actions store: they, and writes by id or filter, run no rules."""
+    stays = models.model(Stay)
+    stay = await Stay.create(models, guest="Ada", starts=5, ends=9)
+    await stay.update(Stay.starts.increment(10))  # ends before it starts now
+    assert (stay.starts, stay.ends) == (15, 9)
+    await stays.update(stay.id, Stay.ends.set(1))
+    await stays.update_many(Stay.guest == "Ada", Stay.ends.set(0))
+    found = await stays.find_one_and_update(Stay.guest == "Ada", Stay.ends.set(2))
+    assert found is not None
+    assert found.ends == 2
+    await stay.refresh()
+    await stay.update(Stay.ends.set(3), Stay.starts.increment(1))  # mixed: the server computes starts
+    assert (stay.starts, stay.ends) == (16, 3)
 
 
 # ---- delete --------------------------------------------------------------------------------------

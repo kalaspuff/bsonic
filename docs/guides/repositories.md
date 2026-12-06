@@ -315,7 +315,7 @@ upgrade changed: a job that saves each document migrates a collection.
 | `put(user)` | `replaceOne` with `upsert`, by id; a loaded instance writes back its undeclared keys and keeps its `created_at` | `UniqueConstraintError` |
 | `save(user)`, new instance | `create()`: a new instance never overwrites a document | as `create()` |
 | `save(user)`, loaded instance | `updateOne` of what changed, filtered on the id and the version read | `DocumentNotFoundError` (gone), `VersionConflictError` (written by another writer since) |
-| `update(user or id, *actions)` | `findOneAndUpdate`, returning the document after the update | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard) |
+| `update(user or id, *actions)` | `findOneAndUpdate`, returning the document after the update | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard, or a rule across fields) |
 | `delete(user or id)` | `findOneAndDelete`, returning the deleted document, or `None` when it was gone | `VersionConflictError` |
 
 Every write of a model raises `UniqueConstraintError` when a unique index refuses a value
@@ -368,6 +368,16 @@ await users.update(user, bsonic.raw_pipeline([{"$set": {"name": {"$toUpper": "$n
 - The filter is the id, the version an instance was read with, `condition=` and the guards of the
   actions ([Queries and updates](queries.md#update-actions)): a guard that fails raises
   `ValidationError` for its field, and changes nothing.
+- An update of an instance whose actions all set or remove fields runs the model's rules across
+  fields (`@bsonic.validator`, pydantic's model validators) first, on the instance with those
+  values applied, as `save()` would: a rule that refuses raises `ValidationError`, and nothing is
+  sent. With `upsert=True`, the `set_on_insert()` values are checked too, as the insert would store
+  them (even when the document exists and the server would ignore them), since bsonic cannot tell
+  which it will do. Other updates (increments and the other actions, pipelines, updates by id) cannot run them,
+  since only the server knows what they store ([Rules across
+  fields](constraints-and-concurrency.md#conditions-as-business-rules)). When the document such an
+  update returns does not fit the model, its `DocumentDecodeError` says that the update was
+  applied.
 - Every update sets `updated_at` and a new `version`; `update(user)` with no action does only that,
   which checks that the version is still the one read.
 - `returning=False` sends `updateOne`, which costs the server less than `findOneAndUpdate`, and

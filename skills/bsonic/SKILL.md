@@ -37,7 +37,8 @@ It is authoritative for the installed version; this skill only summarizes it.
 4. Pick the write that states the intent: `create` (new only), `save` (what changed, version
    checked), `update` with typed actions (`User.visits.increment()`), `put` (replace), `delete`;
    `get_or_create` for find-or-insert on a unique key. `condition=` for business rules (rules across
-   fields, `@bsonic.validator`, guard `create`/`save`/`put` only, not `update()` actions).
+   fields, `@bsonic.validator`, guard `create`/`save`/`put` and an instance's `update()` of
+   `set()`/`remove()` actions only, not increments and other actions or writes by id or filter).
 5. Conditions are typed paths (`User.age >= 18`, `&`, `|`, `~`), never dicts built from input.
    Values from requests go into typed conditions and actions, which check them by the field and
    compare with `$eq`; with collections of dicts, `{"$eq": value}` and `{"$literal": value}`.

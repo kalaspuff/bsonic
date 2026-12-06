@@ -850,8 +850,13 @@ def _read_as(instance: object) -> int:
     return 0 if value is None or value is MISSING else value
 
 
-def _run_validators(instance: Any, schema: Schema) -> None:
-    for check in schema.validators:
+def _run_validators(instance: Any, schema: Schema, checks: Sequence[Callable[[Any], Any]] | None = None) -> None:
+    """Runs the model validators (``checks``: those of them) on an instance, as before its writes.
+
+    Raises:
+        ValidationError: A validator raised ``ValueError``.
+    """
+    for check in schema.validators if checks is None else checks:
         try:
             check(instance)
         except ValueError as error:
@@ -1752,8 +1757,13 @@ class _Persistence:
 
             await user.update(User.visits.increment(), User.tags.append(["vip"]))
 
+        When every action sets or removes a field, the model's ``@bsonic.validator`` methods run
+        first, on the instance with those values applied, as before ``save()``.
+
         Raises:
             RuntimeError: No repository read or wrote the instance, and no client is set.
+            ValidationError: A rule across fields refused the instance as the update would leave
+                it (nothing is sent), or a guard failed.
         """
         return await _repository_of(self, "update").update(self, *actions, condition=condition, upsert=upsert)
 
