@@ -228,7 +228,9 @@ Nothing creates indexes as a side effect, so a forgotten step leaves `field(uniq
 unenforced. Make the application's start-up (or its readiness check) assert that the step ran:
 `await client.verify_indexes(module="myapp.models")` does what `plan_indexes()` does and raises
 `MissingIndexError`, naming each model and index, when a unique or TTL index is missing (or a TTL
-differs); `strict=True` demands every declared index. It changes nothing and returns the report.
+differs); `strict=True` demands every declared index. It changes nothing and returns the report, and it raises
+`ConfigurationError` when it finds no model to check (a module that is not imported, or misspelled), so that
+it cannot pass without checking anything.
 
 <!-- check -->
 ```python

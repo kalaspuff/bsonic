@@ -932,7 +932,11 @@ class Client:
 
             await client.verify_indexes(module="myapp.models")  # at start-up: raises when the step was forgotten
 
+        With no model to check (``module=`` names modules that define none: not imported yet, or
+        misspelled) it raises instead of passing, since a check that found nothing proves nothing.
+
         Raises:
+            ConfigurationError: There are no models to check.
             MissingIndexError: A unique or TTL index (``strict=True``: any index) does not exist.
             IndexConflictError: An index exists with other keys or options than declared.
         """

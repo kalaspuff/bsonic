@@ -563,11 +563,7 @@ async def test_verify_indexes_refuses_missing_unique_and_ttl_indexes_naming_them
         assert declared in message
     assert "Member.name" not in message  # a plain index is no correctness matter
     assert "ensure_indexes()" in message
-    assert {entry.name for entry in raised.value.missing} >= {
-        "email_1",
-        "expires_1",
-        "number_per_org",
-    } or raised.value.missing
+    assert {"email_1", "expires_1", "org_id_1_number_1"} <= {entry.name for entry in raised.value.missing}
     assert raised.value.collection == models.model(Member).collection.full_name
     assert raised.value.index in {entry.name for entry in raised.value.missing}
     assert await models.model(Member).collection.list_indexes() == []  # nothing was created, not even the collection
@@ -620,3 +616,11 @@ async def test_verify_indexes_leaves_an_index_conflict_to_raise(models: bsonic.C
     await models.model(Member).collection.create_indexes([bsonic.Index("email")])  # not unique
     with pytest.raises(bsonic.IndexConflictError):
         await models.verify_indexes(Member)
+
+
+async def test_verify_indexes_refuses_to_check_no_models(models: bsonic.Client) -> None:
+    # A module that is not imported, or misspelled, would pass a start-up check without checking anything.
+    with pytest.raises(bsonic.ConfigurationError, match=r"no models found .*\bmyapp\.nowhere\b"):
+        await models.verify_indexes(module="myapp.nowhere")
+    with pytest.raises(bsonic.ConfigurationError, match="no models found"):
+        await models.verify_indexes(module=["myapp.nowhere", "myapp.nothing"], strict=True)
