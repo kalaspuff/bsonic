@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, overload, override
 
 from bsonic import _core
-from bsonic._schema import is_pydantic, schema_of, subclasses
+from bsonic._schema import epoch_millis, is_pydantic, schema_of, subclasses
 from bsonic._utils import count, seconds
 from bsonic.errors import BsonicError, DocumentDecodeError, DocumentNotFoundError, FieldError
 from bsonic.expressions import (
@@ -369,7 +369,9 @@ class Query[M: _Persistence]:
 
         Raises:
             TypeError: ``cls`` is not such a class (a model's instances are read with
-                :meth:`only`), or a required field of ``cls`` is not stored by the model.
+                :meth:`only`), a required field of ``cls`` is not stored by the model, or a
+                ``datetime`` field of ``cls`` reads a field that the model stores as epoch
+                milliseconds (give it the same ``bsonic.EpochMillisCodec()``).
             ValueError: The query has an ``only()`` or an ``exclude()``: ``cls`` chooses the fields.
         """
         if self._fields is not None:
@@ -1055,7 +1057,8 @@ def _projected_class(cls: object, model: type) -> type:
 
     Raises:
         TypeError: Not a ``bsonic.Document`` or pydantic ``BaseModel`` class, a model, an abstract
-            class, or one with a required field that the model does not store.
+            class, one with a required field that the model does not store, or one with a plain
+            ``datetime`` field where the model stores epoch milliseconds.
     """
     if not isinstance(cls, type) or not (issubclass(cls, Document) or is_pydantic(cls)):
         got = cls.__name__ if isinstance(cls, type) else type(cls).__name__
@@ -1076,6 +1079,15 @@ def _projected_class(cls: object, model: type) -> type:
             f"project(): {cls.__name__}.{spec.name} is required, and {model.__name__} stores no {spec.stored!r} field: "
             f'name it as {model.__name__} stores it (field(stored_name=...), "_id" for the id), or give it a default'
         )
+    stored_as_millis = _epoch_millis_keys(model)
+    for spec in schema.fields.values():
+        if spec.type.name in ("datetime", "datetime | None") and spec.stored in stored_as_millis:
+            raise TypeError(
+                f"project(): {cls.__name__}.{spec.name} is a datetime, and {model.__name__} stores {spec.stored!r} "
+                "as epoch milliseconds: give the field the same codec "
+                "(field(codec=bsonic.EpochMillisCodec()), or "
+                "Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())])"
+            )
     return cls
 
 
@@ -1105,6 +1117,16 @@ def _model_keys(model: type) -> set[str]:
             keys.add(spec.stored)
             keys.update(spec.info.read_names)
     return keys
+
+
+def _epoch_millis_keys(model: type) -> set[str]:
+    """The stored keys of the fields of a model (and of its subclasses) that hold epoch milliseconds."""
+    return {
+        spec.stored
+        for klass in [model, *subclasses(model)]
+        for spec in schema_of(klass).declared.values()
+        if epoch_millis(spec.type)
+    }
 
 
 def _class_keys(cls: type) -> set[str]:

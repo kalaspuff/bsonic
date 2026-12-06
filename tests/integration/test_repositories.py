@@ -1148,6 +1148,26 @@ async def test_project_reads_the_fields_of_a_smaller_class(models: bsonic.Client
     assert len(await query.on_decode_error("skip").project(Named).all()) == 4
 
 
+async def test_project_reads_epoch_milliseconds_into_fields_with_the_codec(models: bsonic.Client) -> None:
+    class Event(bsonic.Model, collection="project_millis_events"):
+        name: Attr[str]
+        at: Attr[datetime] = field(codec=bsonic.EpochMillisCodec())
+        made: Attr[datetime] = bsonic.created_at()
+
+    class Same(bsonic.Document):
+        at: Attr[datetime] = field(codec=bsonic.EpochMillisCodec())
+        made: Attr[datetime]  # a BSON date in the model: no codec
+
+    class Raw(bsonic.Document):
+        at: Attr[int]  # the stored number itself
+
+    at = datetime(2026, 12, 6, 12, 0, 0, 123000, tzinfo=UTC)
+    events = models.model(Event)
+    created = await events.create(Event(name="launch", at=at))
+    assert [(card.at, card.made) for card in await events.find().project(Same).all()] == [(at, created.made)]
+    assert [card.at for card in await events.find().project(Raw).all()] == [1796558400123]
+
+
 async def test_raw_reads_raw_documents(models: bsonic.Client) -> None:
     made = await make_users(models, 2)
     users = models.model(User)
