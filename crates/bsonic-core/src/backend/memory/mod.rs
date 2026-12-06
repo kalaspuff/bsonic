@@ -1006,7 +1006,7 @@ fn raw(document: &bson::Document) -> Result<RawDocumentBuf> {
 
 /// The largest document a server stores (`maxBsonObjectSize`), which the driver checks each
 /// document it inserts against.
-const MAX_BSON_OBJECT_SIZE: usize = 16 * 1024 * 1024;
+const MAX_BSON_OBJECT_SIZE: usize = crate::validate::MAX_BSON_OBJECT_SIZE;
 
 /// The driver's refusal of an insert command whose documents, of these sizes, include one larger
 /// than a server stores: it sends none of them. (A server refuses the larger documents of a

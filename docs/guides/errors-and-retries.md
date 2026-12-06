@@ -113,7 +113,31 @@ again. Writes that must apply once need a version (`bsonic.version()`).
 
 `DuplicateKeyError` names the unique index (`.index_name`, `.key_pattern`) and carries the key
 (`.key_value`) for updates, replacements and `find_one_and_*()`; inserts and the writes of a batch
-only name the index (the driver does not keep the server's reply for them). Messages never quote the key: it may be personal data.
+only name the index (the driver does not keep the server's reply for them). Messages never quote
+the key: it may be personal data.
+
+## Documents that are too large
+
+A document over MongoDB's 16 MiB limit (`maxBsonObjectSize`) raises `DocumentTooLargeError`, a
+`ValidationError` (so handlers of that still catch it) that is not a `WriteError`. bsonic refuses an
+insert or a replacement as soon as it is encoded, before anything is sent, with the sizes in the
+message and never the values; the server's refusals (`BSONObjectTooLarge`, code 10334, and 17419
+and 17420 for the document an update or an upsert would store) become it too, with their `.code`.
+In a batch it is the `.error` of the `FailedWrite`, in a transaction one of
+`TransactionCanceledError.errors`. It is not retryable: store the large value elsewhere (GridFS or
+object storage) and keep a reference to it in the document.
+
+<!-- check-setup
+orders = client["app"]["orders"]
+upload = b"x" * (16 * 1024 * 1024)
+-->
+<!-- check -->
+```python
+try:
+    await orders.insert_one({"attachment": upload})
+except bsonic.DocumentTooLargeError:
+    ...  # answer 413, or put the value in object storage
+```
 
 ## Time limits
 

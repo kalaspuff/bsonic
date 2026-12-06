@@ -7,6 +7,8 @@ conftest.py), limited to the test client's ``appName``.
 from __future__ import annotations
 
 import asyncio
+import copy
+import pickle
 import re
 
 import pytest
@@ -124,17 +126,43 @@ async def test_a_write_refused_before_it_was_sent_keeps_its_error(
 MAX_DOCUMENT = 16 * 1024 * 1024
 
 
-async def test_a_document_too_large_for_the_server_keeps_the_drivers_error(collection: bsonic.Collection) -> None:
-    # The driver refuses it once it has a connection to send it on: nothing was sent (#34).
-    with pytest.raises(bsonic.ValidationError, match="16777216 bytes") as caught:
+async def test_a_document_too_large_for_the_server_is_refused_before_it_is_sent(collection: bsonic.Collection) -> None:
+    # bsonic refuses it once the document is encoded (the driver would, once it has a connection): nothing was sent.
+    with pytest.raises(bsonic.DocumentTooLargeError, match="must be within 16777216 bytes") as caught:
         await collection.insert_one({"blob": b"x" * MAX_DOCUMENT})
     assert caught.value.__cause__ is None
+    assert isinstance(caught.value, bsonic.ValidationError)
+    assert caught.value.operation == "insert_one"
+    assert "maxBsonObjectSize" in str(caught.value)
+    assert "keep a reference" in str(caught.value)
     # {"_id": 1, "blob": b"..."}: 4 bytes of length, 9 of the id, 11 of the blob's header and a NUL.
-    with pytest.raises(bsonic.ValidationError, match="document provided is 16777217 bytes"):
+    with pytest.raises(bsonic.DocumentTooLargeError, match="the document is 16777217 bytes"):
         await collection.insert_one({"_id": 1, "blob": b"x" * (MAX_DOCUMENT - 4 - 9 - 11 - 1 + 1)})
-    with pytest.raises(bsonic.ValidationError, match="16777216 bytes"):
+    with pytest.raises(bsonic.DocumentTooLargeError, match="16777216 bytes") as many:
         await collection.insert_many([{"_id": 2}, {"_id": 3, "blob": b"x" * MAX_DOCUMENT}, {"_id": 4}], ordered=False)
+    assert many.value.operation == "insert_many"
+    with pytest.raises(bsonic.DocumentTooLargeError, match="replacement document must be within 16777216 bytes"):
+        await collection.replace_one({"_id": {"$eq": 1}}, {"blob": b"x" * MAX_DOCUMENT})
+    with pytest.raises(bsonic.DocumentTooLargeError, match="replacement document must be within 16777216 bytes"):
+        await collection.find_one_and_replace({"_id": {"$eq": 1}}, {"blob": b"x" * MAX_DOCUMENT})
     assert await collection.count_documents() == 0
+
+
+async def test_the_message_of_a_document_too_large_never_holds_its_values(collection: bsonic.Collection) -> None:
+    secret = "ada@example.com"
+    with pytest.raises(bsonic.DocumentTooLargeError) as caught:
+        await collection.insert_one({"email": secret, "blob": b"x" * MAX_DOCUMENT})
+    assert secret not in str(caught.value)
+    assert secret not in repr(caught.value)
+
+
+async def test_a_document_too_large_error_pickles_like_the_other_errors(collection: bsonic.Collection) -> None:
+    with pytest.raises(bsonic.DocumentTooLargeError) as caught:
+        await collection.insert_one({"blob": b"x" * MAX_DOCUMENT})
+    for copied in (pickle.loads(pickle.dumps(caught.value)), copy.copy(caught.value), copy.deepcopy(caught.value)):
+        assert type(copied) is bsonic.DocumentTooLargeError
+        assert str(copied) == str(caught.value)
+        assert (copied.operation, copied.retryable, copied.index) == ("insert_one", False, None)
 
 
 async def test_inserts_refuse_ids_that_are_not_valid_for_storage(collection: bsonic.Collection) -> None:
@@ -176,18 +204,17 @@ async def test_updates_whose_document_would_be_too_large_are_refused_by_the_serv
     await collection.insert_one({"_id": 1})
     newer = await client.server_version() >= (9, 0)  # the plan executor reports it, as BSONObjectTooLarge
     code, prefix = (10334, "Plan executor error during update :: caused by :: ") if newer else (17419, "")
-    with pytest.raises(bsonic.WriteError) as updated:
+    with pytest.raises(bsonic.DocumentTooLargeError) as updated:
         await collection.update_one({"_id": {"$eq": 1}}, {"$set": {"blob": b"x" * MAX_DOCUMENT}})
+    assert isinstance(updated.value, bsonic.ValidationError)
+    assert not isinstance(updated.value, bsonic.WriteError)
     assert updated.value.code == code
     assert str(updated.value) == f"update_one: {prefix}Resulting document after update is larger than 16777216"
-    with pytest.raises(bsonic.WriteError) as replaced:
-        await collection.replace_one({"_id": {"$eq": 1}}, {"blob": b"x" * MAX_DOCUMENT})
-    assert replaced.value.code == code
-    with pytest.raises(bsonic.WriteError) as upserted:
+    with pytest.raises(bsonic.DocumentTooLargeError) as upserted:
         await collection.update_one({"_id": {"$eq": 2}}, {"$set": {"blob": b"x" * MAX_DOCUMENT}}, upsert=True)
     assert upserted.value.code == (10334 if newer else 17420)
     assert str(upserted.value) == f"update_one: {prefix}Document to upsert is larger than 16777216"
-    with pytest.raises(bsonic.CommandError) as found:
+    with pytest.raises(bsonic.DocumentTooLargeError) as found:
         await collection.find_one_and_update({"_id": {"$eq": 1}}, {"$set": {"blob": b"x" * MAX_DOCUMENT}})
     assert str(found.value) == (
         "find_one_and_update: Plan executor error during findAndModify :: caused by :: "

@@ -132,9 +132,9 @@ TOO_LARGE = b"x" * (16 * 1024 * 1024)
 async def test_documents_too_large_to_store_are_refused_and_nothing_else_is_lost(models: bsonic.Client) -> None:
     attachments = models.model(Attachment)
     # Inserts go in insert commands, which the driver refuses before sending anything (#34).
-    with pytest.raises(bsonic.ValidationError, match="must be within 16777216 bytes"):
+    with pytest.raises(bsonic.DocumentTooLargeError, match="must be within 16777216 bytes"):
         await attachments.create(Attachment(content=TOO_LARGE))
-    with pytest.raises(bsonic.ValidationError, match="must be within 16777216 bytes"):
+    with pytest.raises(bsonic.DocumentTooLargeError, match="must be within 16777216 bytes"):
         await attachments.batch_create([Attachment(), Attachment(content=TOO_LARGE), Attachment()])
     assert await attachments.collection.count_documents() == 0
     read = await attachments.create(Attachment())
@@ -149,10 +149,11 @@ async def test_documents_too_large_to_store_are_refused_and_nothing_else_is_lost
     if await models.server_version() >= (8, 0):
         (failed,) = caught.value.failed
         assert (failed.target, failed.error.code) == (big, 10334)
+        assert isinstance(failed.error, bsonic.DocumentTooLargeError)
         assert "object to insert too large" in str(failed.error)
     else:
         assert caught.value.unsent == (bsonic.BatchWrite("create", big, Attachment),)
-        assert isinstance(caught.value.__cause__, bsonic.ValidationError)
+        assert isinstance(caught.value.__cause__, bsonic.DocumentTooLargeError)
     assert [attachment.views for attachment in await attachments.find().all()] == [1]
 
 
@@ -1091,3 +1092,20 @@ async def test_usage_records_count_what_a_batch_wrote(
     # One bulkWrite command on MongoDB 8.0 and later; before, an insert, an update and a delete.
     commands = 1 if version >= (8, 0) else 3
     assert (record.attempts, record.retries) == (commands, 0)
+
+
+async def test_a_grown_document_and_a_large_update_raise_document_too_large(models: bsonic.Client) -> None:
+    attachments = models.model(Attachment)
+    attachment = await attachments.create(Attachment(content=b"small"))
+    attachment.content = TOO_LARGE
+    with pytest.raises(bsonic.DocumentTooLargeError):
+        await attachment.save()
+    read = await attachments.get_or_raise(attachment.id)
+    with pytest.raises(bsonic.DocumentTooLargeError):
+        await read.update(Attachment.content.set(TOO_LARGE))
+    with pytest.raises(bsonic.DocumentTooLargeError):
+        await attachments.put(Attachment(content=TOO_LARGE))
+    # Nothing was changed, and a handler that catches ValidationError still catches it.
+    assert (await attachments.get_or_raise(attachment.id)).content == b"small"
+    with pytest.raises(bsonic.ValidationError):
+        await attachments.create(Attachment(content=TOO_LARGE))
