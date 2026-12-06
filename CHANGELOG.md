@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Bug fixes
+
+- **Model classes are freed**: a model class (or embedded document class) that nothing refers to
+  any more, such as one a function or a factory defines, is freed by Python's garbage collector,
+  with its schema. bsonic's native description of its fields referred to the class in a cycle the
+  collector could not see, so every such class stayed alive for the life of the process
+  ([#98](https://github.com/kalaspuff/bsonic/issues/98)). A client keeps the models it was used with
+  for as long as it lives, and a polymorphic model keeps its subclasses' entities.
+
 ## [0.2.0] - 2026-12-06
 
 bsonic 0.2.0 models more of what applications store, and reads less of it: references between
