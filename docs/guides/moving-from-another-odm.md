@@ -743,6 +743,7 @@ Beanie is pydantic-based and async, so its models carry over closely: a Beanie `
 | `Settings.timeseries`, `is_view`, `DocumentWithSoftDelete` | Create time series collections and views with `client.database(...).command({"create": ...})` and read them with a model; soft deletes are a repository method ([Patterns](patterns.md)) |
 | `beanie migrate` | `@bsonic.upgrade`, `read_names=` and `after_load` change shapes on read; a one-time rewrite is a loop of `save()` ([Patterns](patterns.md#evolving-data)) |
 | `PydanticObjectId` | `bsonic.ObjectId`, which validates from a 24-digit string and dumps as one |
+| `Model.model_validate(raw_document)` of a dict with `_id` (Beanie aliases `id` to `_id`) | `Model.from_document(raw_document)`. bsonic never reads `_id` as an input key of `model_validate()`, `model_validate_json()` or the constructor: they raise a `ValidationError` that says so, rather than give the instance a new id. Validate input with `id` |
 
 ### Inheritance and `_class_id`
 

@@ -8,6 +8,7 @@ import dataclasses
 import enum
 import inspect
 import ipaddress
+import json
 import pickle
 import subprocess
 import sys
@@ -1189,3 +1190,105 @@ def test_a_union_of_models_with_several_tags_that_would_do_is_refused() -> None:
         item: Ticket | Seal = Field(discriminator="version")
 
     assert Good(item=Seal()).to_document()["item"] == {"kind": "seal", "version": 2}
+
+
+# ---- the stored key of the id is not an input key ---------------------------------------------------
+
+
+class Plain(bsonic.PydanticModel, collection="plain_ids"):
+    email: str
+
+
+class Keyed(bsonic.PydanticModel, collection="keyed_ids"):
+    sku: Annotated[str, bsonic.Id()]
+    name: str = "x"
+
+
+class Typed(bsonic.PydanticModel, collection="typed_ids"):
+    id: Annotated[str, bsonic.Id()]
+    name: str = "x"
+
+
+class Validated(bsonic.PydanticModel, collection="validated_ids"):
+    name: str
+
+    @field_validator("name")
+    @classmethod
+    def lower(cls, value: str) -> str:
+        return value.lower()
+
+
+class Aliased(bsonic.PydanticModel, collection="aliased_ids"):
+    id: Annotated[ObjectId, bsonic.Id()] = Field(default_factory=ObjectId, alias="_id")
+    name: str = "x"
+
+
+ID_NAMES = {Plain: "id", Keyed: "sku", Typed: "id", Validated: "id"}
+DATA = {Plain: {"email": "a"}, Keyed: {"name": "n"}, Typed: {"name": "n"}, Validated: {"name": "N"}}
+
+
+@pytest.mark.parametrize("model", [Plain, Keyed, Typed, Validated])
+def test_the_stored_key_of_the_id_is_refused_as_input(model: Any) -> None:
+    oid = ObjectId()
+    data = {**DATA[model], "_id": str(oid)}
+    with pytest.raises(pydantic.ValidationError, match=r"from_document\(\)"):
+        model.model_validate(data)
+    with pytest.raises(pydantic.ValidationError, match=r"from_document\(\)"):
+        model.model_validate_json(json.dumps(data))
+    with pytest.raises(pydantic.ValidationError, match=r"from_document\(\)"):
+        model(**data)
+    # The message names the id field to use instead.
+    with pytest.raises(pydantic.ValidationError, match=f"`{ID_NAMES[model]}`"):
+        model.model_validate(data)
+
+
+def test_the_id_by_its_name_and_stored_documents_still_work() -> None:
+    oid = ObjectId()
+    assert Plain.model_validate({"id": str(oid), "email": "a"}).id == oid
+    assert Plain.model_validate_json(json.dumps({"id": str(oid), "email": "a"})).id == oid
+    assert Plain(id=oid, email="a").id == oid
+    assert Keyed.model_validate({"sku": "s1"}).sku == "s1"
+    assert Typed.model_validate({"id": "t1"}).id == "t1"
+    assert Plain.from_document({"_id": oid, "email": "a"}).id == oid
+    assert Validated.from_document({"_id": oid, "name": "N"}).name == "n"
+    assert Validated.from_document({"_id": oid, "name": "N"}).id == oid
+    # A model that declares `_id` as the alias of its id takes it.
+    assert Aliased.model_validate({"_id": str(oid)}).id == oid
+
+
+def test_a_nested_model_refuses_it_too() -> None:
+    class Wrapper(BaseModel):
+        user: Plain
+
+    with pytest.raises(pydantic.ValidationError, match=r"from_document\(\)"):
+        Wrapper.model_validate({"user": {"_id": str(ObjectId()), "email": "a"}})
+
+
+def test_the_refusal_costs_no_pydantic_validator_to_exact_models() -> None:
+    # The refusal is not a model validator of the class: reads of Plain stay exact.
+    assert schema_of(Plain).pydantic is not None
+    assert schema_of(Plain).pydantic.exact is True
+
+
+class UserKeyed(bsonic.PydanticModel, collection="user_keyed_ids"):
+    id: Annotated[ObjectId, bsonic.Id()] = Field(default_factory=ObjectId, alias="userId")
+    name: str = "x"
+
+
+def test_the_refusal_names_the_key_that_validation_reads_the_id_from() -> None:
+    oid = ObjectId()
+    with pytest.raises(pydantic.ValidationError, match="`userId`"):
+        UserKeyed.model_validate({"_id": str(oid)})
+    assert UserKeyed.model_validate({"userId": str(oid)}).id == oid
+
+
+def test_a_mapping_that_is_not_a_dict_is_checked_too() -> None:
+    from collections import OrderedDict
+    from types import MappingProxyType
+
+    oid = str(ObjectId())
+    for data in (OrderedDict(email="a", _id=oid), MappingProxyType({"email": "a", "_id": oid})):
+        with pytest.raises(pydantic.ValidationError, match=r"from_document\(\)"):
+            Plain.model_validate(data)
+    assert Plain.model_validate(OrderedDict(email="a", id=oid)).id == ObjectId(oid)
+    assert Plain.model_validate(MappingProxyType({"email": "a"})).email == "a"
