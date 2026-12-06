@@ -210,6 +210,10 @@ or replace them, when `on_decode_error=` says so ([repositories](repositories.md
   validates them: its type, constraints and field validators (but those that take a
   `ValidationInfo`, which may read other fields). A wrong value raises `bsonic.ValidationError`
   when the action is built.
+  Rules across fields (`@model_validator`) do not run for update actions: the server applies them
+  to a document bsonic does not hold, so an `update()` can store what the model then refuses to
+  read. Keep such a rule in the write's `condition=`, or `save()` the changed instance
+  ([constraints](constraints-and-concurrency.md#conditions-as-business-rules)).
 - `save()` sends what changed since the document was read, and `put()` replaces it, keeping the
   keys that the model does not declare. `bsonic.changed(instance)` lists those fields, as on
   native models ([what changed](repositories.md#what-changed)).

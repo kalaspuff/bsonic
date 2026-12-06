@@ -19,7 +19,7 @@ Windows, and for the free-threaded 3.14t and 3.15t, on which bsonic runs without
 free-threaded Python as beta: the test suite passes on it, but it has seen less use, and
 uvloop's event loop crashed once on 3.15t as it closed ([issue #65](https://github.com/kalaspuff/bsonic/issues/65)). bsonic is
 alpha (0.x): minor versions may change the API, and the [changelog](../../CHANGELOG.md) says how.
-What this release does not do yet is listed in the [documentation's index](../index.md#what-010-does-not-do).
+What this release does not do yet is listed in the [documentation's index](../index.md#what-bsonic-does-not-do-yet).
 
 ## Connect
 

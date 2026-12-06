@@ -22,7 +22,8 @@ It is authoritative for the installed version; this skill only summarizes it.
 2. Models subclass `bsonic.Model` (or `bsonic.PydanticModel`) with `collection="..."`; fields are
    `Attr[T]` with `field(...)` (defaults in `field(default=...)`); embedded documents subclass
    `bsonic.Document`; automatic fields use `bsonic.created_at()`, `updated_at()`, `version()`,
-   `ttl()`; the id is `id` (stored as `_id`), redeclared with `bsonic.id_field()`.
+   `ttl()`; the id is `id` (stored as `_id`), redeclared with `bsonic.id_field()`, or another
+   field made the id (`sku: Attr[str] = bsonic.id_field()`; a field named `id` is then an ordinary one).
 3. All access goes through the model's classmethods (`User.create(client, ...)`,
    `User.get(client, id)`, `User.find(client, ...)`, `User.aggregate(client)`), the client's
    repository (`client.model(User)`) or a `bsonic.Repository[User]` subclass with domain methods.
@@ -35,7 +36,8 @@ It is authoritative for the installed version; this skill only summarizes it.
    passes them, and `run_transaction` functions pass their session.
 4. Pick the write that states the intent: `create` (new only), `save` (what changed, version
    checked), `update` with typed actions (`User.visits.increment()`), `put` (replace), `delete`;
-   `get_or_create` for find-or-insert on a unique key. `condition=` for business rules.
+   `get_or_create` for find-or-insert on a unique key. `condition=` for business rules (rules across
+   fields, `@bsonic.validator`, guard `create`/`save`/`put` only, not `update()` actions).
 5. Conditions are typed paths (`User.age >= 18`, `&`, `|`, `~`), never dicts built from input.
    Values from requests go into typed conditions and actions, which check them by the field and
    compare with `$eq`; with collections of dicts, `{"$eq": value}` and `{"$literal": value}`.

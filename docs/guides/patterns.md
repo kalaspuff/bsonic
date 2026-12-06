@@ -394,6 +394,38 @@ await basic.update(Plan.price.set(12))  # evicts it
 assert (await plan_by_id(client, basic.id)).price == 12  # type: ignore[union-attr]
 ```
 
+To evict only when a field that the cache holds changed, ask `bsonic.changed(self)` in `after_save`: it
+lists what the save sent (every field after a `create()` or `put()`). `after_update` has no such
+list (`update()` applies actions to the stored document, so `changed()` is empty there): evict
+unconditionally in it.
+
+<!-- check -->
+```python
+class Product(bsonic.Model, collection="cached_products"):
+    name: Attr[str]
+    stock: Attr[int] = field(default=0, ge=0)  # changes often, and the cache does not hold it
+    price: Attr[int] = field(ge=0)
+
+    evictions: ClassVar[list[str]] = []
+
+    @bsonic.after_save
+    def evict_when_the_listing_changed(self) -> None:
+        if {"name", "price"} & bsonic.changed(self):
+            Product.evictions.append(self.name)  # here: Plan.cache.pop(self.id, None) as above
+
+    @bsonic.after_update  # no list of what changed: evict whatever the actions were
+    def evict_after_update(self) -> None:
+        Product.evictions.append(self.name)
+
+
+widget = await Product.create(client, name="widget", price=10)  # new: every field counts
+widget.stock = 7
+await widget.save()  # only stock changed: nothing evicted
+widget.price = 12
+await widget.save()
+assert Product.evictions == ["widget", "widget"]
+```
+
 What the hooks do **not** cover, and so what the design must:
 
 - Writes **by id or filter** (`update(plan_id, ...)`, `update_many()`, `find_one_and_update()`,

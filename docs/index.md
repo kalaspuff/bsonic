@@ -44,7 +44,7 @@ source of each page are run and type-checked in CI (`scripts/check_guides.py`).
 | [Events](reference/events.md) | Every event kind with its logger and level (generated) |
 | [BSON types](reference/bson-types.md) | How documents convert between BSON and Python |
 
-## What 0.1.0 does not do
+## What bsonic does not do yet
 
 bsonic is alpha: the API may change in 0.x minor versions, and the
 [changelog](../CHANGELOG.md) says what changed. Known limits of this release:
