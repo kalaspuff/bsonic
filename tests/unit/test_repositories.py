@@ -1041,7 +1041,7 @@ async def test_a_page_cursor_is_of_the_collation_its_query_had(client: bsonic.Cl
     cursor = _encode_cursor(plain, bytes(encode({"name": "a", "_id": ObjectId()})), FOLDED)
     keys.collation(FOLDED).after(cursor)
     for other in (keys, keys.collation({"locale": "sv"})):
-        with pytest.raises(ValueError, match="another order"):
+        with pytest.raises(ValueError, match="another order; sort the query, and give it the collation"):
             other.after(cursor)
     # A collation set after after() is noticed as the query reads.
     late = keys.after(_encode_cursor(plain, bytes(encode({"name": "a", "_id": ObjectId()}))))

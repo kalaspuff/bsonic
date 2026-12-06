@@ -1563,7 +1563,10 @@ def _decode_cursor(cursor: str, fingerprint: str, size: int) -> list[Any]:
     if not isinstance(values, list) or len(values) != size or not isinstance(payload.get("f"), str):
         raise ValueError("after(): this is not a page cursor bsonic wrote")
     if payload["f"] != fingerprint:
-        raise ValueError("after(): the cursor is of a page in another order; sort the query as that page's was")
+        raise ValueError(
+            "after(): the cursor is of a page in another order; sort the query, and give it the collation, "
+            "as that page's was"
+        )
     return cast("list[Any]", values)
 
 
