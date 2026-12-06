@@ -8,63 +8,35 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
-### Writes whose outcome the caller never saw
+### Bug fixes
 
-- A write whose task is cancelled just after the write finished, before the task took its
-  outcome, reports it as an `operation.cancelled` event (applied, refused or unknown), as a write
-  cancelled while it runs does; its model instance remembers the write, as before
-  ([#52](https://github.com/kalaspuff/bsonic/issues/52)).
-- A cancelled batch, or a cancelled `insert_many()` of more documents than one command takes
-  (100,000, or about 48 MB), finishes the commands it sent in the background and never sends the
-  others, rather than being dropped where it was. Its `operation.cancelled` event counts what its
-  writes did (`applied`, `refused`, `unknown`, `unsent`), and the instances of a batch remember the
-  writes that may have been sent, so that their next write settles them
-  ([#38](https://github.com/kalaspuff/bsonic/issues/38)).
-- bsonic splits bulk writes and large `insert_many()` calls into commands itself, at or under the
-  limits the driver splits at, so that it knows which commands were sent. It sends them one after
-  another, as the driver did: the commands of an unordered `insert_many()` too.
-- Batches settle an instance's earlier write whose outcome is unknown before they send its new one,
-  as the instance's next write of its own does: one read of each such instance, made together. The
-  batch's write that an earlier attempt applied is not sent again, and counts in the result by its
-  kind and in the new `BatchWriteResult.found_applied`; a write whose earlier one a read cannot tell
-  (an `update()` of a model without a version) is not sent, and fails in `BatchWriteError.failed`
-  with `WriteOutcomeUnknownError`, so that it cannot apply twice
-  ([#38](https://github.com/kalaspuff/bsonic/issues/38); [ADR 0027](docs/adr/0027-batches-settle-unknown-writes.md)).
-- `BatchWriter.update()` no longer raises `WriteOutcomeUnknownError` as it queues an update of an
-  instance whose earlier update is unknown: the batch settles it as it is sent, and reports what it
-  cannot tell in `BatchWriteError.failed`.
-- `WriteOutcomeUnknownError.document` is the document as stored when bsonic settled the write and a
-  read could not tell whether it was applied (an instance of the model), and `None` when nothing was
-  read.
-- The read that settles a cancelled write (an instance's next write, a batch's settling) and
-  `refresh()` wait until bsonic has finished that write in the background. Before, a read could
-  come before a write the server had not answered yet and find it not applied: a batch sent the
-  write again and failed with `DocumentAlreadyExistsError` or a version conflict, its `after_*`
-  hooks did not run, and `refresh()` forgot a write that was still to land
-  ([#101](https://github.com/kalaspuff/bsonic/issues/101)).
+- **Model classes are freed**: a model class (or embedded document class) that nothing refers to
+  any more, such as one a function or a factory defines, is freed by Python's garbage collector,
+  with its schema. bsonic's native description of its fields referred to the class in a cycle the
+  collector could not see, so every such class stayed alive for the life of the process
+  ([#98](https://github.com/kalaspuff/bsonic/issues/98)). A client keeps the models it was used with
+  for as long as it lives, and a polymorphic model keeps its subclasses' entities.
+
+## [0.2.0] - 2026-12-06
+
+bsonic 0.2.0 models more of what applications store, and reads less of it: references between
+models, partial and raw reads, stored properties, epoch-millisecond datetimes, any field as a
+model's id, `distinct()` and `ids()`, a default client for model calls, and a pytest plugin for the
+in-memory MongoDB. Writes whose outcome the caller never saw are settled correctly, a forked child
+no longer hangs, and `update()` of an instance now respects a model's rules.
+
+**Upgrading from 0.1.0.** Nothing in the API was removed or renamed. Check these (details below,
+under "Changes in behaviour"): an `update()` of an instance's fields that breaks a
+`@bsonic.validator` (or a pydantic model validator) now raises `ValidationError` instead of being
+applied; `@bsonic.validator` or `@bsonic.upgrade` stacked with another decorator raises `TypeError`
+as the class is created; a `MemoryStore` made before `fork()` refuses in the child
+(`ShutdownError`) and must be created there; a suite that turns warnings into errors may see
+`IndexWarning`s from `ensure_indexes()`; and code that caught `WriteOutcomeUnknownError` from
+`BatchWriter.update()` as it queued an update now finds the failure in `BatchWriteError.failed`.
 
 ### Features
 
-- **A pytest plugin** (`pytest_plugins = ["bsonic.testing.pytest"]`, opt-in: no entry point, and
-  pytest is no dependency of the package). `bsonic_client` is a new in-memory MongoDB client for
-  each test, closed after it; `bsonic_use` runs the test inside `bsonic.use(client)`
-  (`bsonic_use = true` does it for every test); `bsonic_store` and `bsonic_client_options` shape
-  it; `bsonic_index_modules` ensures the indexes of the models of some modules before each test;
-  `--bsonic-uri` or `BSONIC_TEST_URI` runs the same tests on a server, each in a database of its
-  own that is dropped after it, and `@pytest.mark.bsonic_server("reason")` skips what needs one
-  otherwise. It works with pytest-asyncio (auto and strict), anyio and pytest-xdist.
-- **A registry of declared models**: `bsonic.declared_models()` lists the concrete models defined
-  so far (`module=` limits it; models defined inside functions are left out), and
-  `client.ensure_indexes()` and `client.plan_indexes()` take them when given no models, or those
-  of `module=`. `bsonic.testing` is a package now (`bsonic.testing.memory_client` and the rest are
-  where they were).
-- **An index lint**: `client.plan_indexes()` and `client.ensure_indexes()` warn
-  (`bsonic.IndexWarning`, and `report.warnings` with the new `bsonic.IndexLint`) about a declared
-  index that starts with the id (the id is unique already) and about one that another index starts
-  with (same partial filter and collation; unique, TTL and hidden indexes are never redundant).
-  The indexes are created all the same; `bsonic.Index(..., allow="id_prefix")` or
-  `allow="redundant"` silences one, and `warnings.filterwarnings` all of them.
-- **References between models** ([ADR 0034](docs/adr/0034-references-between-models.md)).
+- **References between models** ([ADR 0034](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0034-references-between-models.md)).
   `customer: Attr[bsonic.Ref[Customer]]` (`customer: bsonic.Ref[Customer]` in a `PydanticModel`)
   stores the id of a `Customer` document, in the exact type of its id, and holds a `bsonic.Ref`:
   `order.customer.id`, `await order.customer.fetch()` (`Customer | None`, through the client passed,
@@ -77,30 +49,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the id, and their JSON schemas describe it. Decoding a reference costs what decoding its id costs.
   Nothing is loaded, saved or deleted implicitly (`bsonic.RefNotFetchedError` for a value nothing
   fetched).
-- **Discriminators inferred from `Literal` tags** ([ADR 0031](docs/adr/0031-inferred-discriminators-and-typed-ids.md)).
-  A union of embedded documents without `discriminator=` (`Attr[Card | Transfer]`, or a pydantic
-  `Card | Transfer`), which raised `TypeError` when the class was created, takes the field that each
-  member declares as a `Literal` of one value of its own, under the same name, as `discriminator=`
-  would name it: reads, writes and conditions are the same. A union whose members have several such
-  fields must name one; one whose members have none is refused as before.
-- **`Query.ids(path)`** takes the path of the model's id for its static type
-  (`ids(Account.internal_id)` is a `list[ObjectId]`), and refuses another path with `TypeError`.
-  `ids()` without one is typed `list[Any]`: it was typed by the field named `id`, which is an
-  ordinary field on a model whose id has another name (#90). Only the static type changes.
-- **Datetimes stored as epoch milliseconds** ([ADR 0032](docs/adr/0032-datetimes-as-epoch-milliseconds.md)).
-  `bsonic.EpochMillisCodec()` stores a `datetime` field as a 64-bit integer of milliseconds since
-  1970-01-01 in UTC, as other programs store `Date.now()`: `field(codec=bsonic.EpochMillisCodec())`,
-  or `bsonic.UseCodec(bsonic.EpochMillisCodec())` on a pydantic field. It is exact: naive datetimes
-  and microseconds that are not whole milliseconds are refused, and reads take integers and whole
-  doubles. Conditions and sorts compare the stored milliseconds. `bsonic.created_at()` and
-  `bsonic.updated_at()` take `codec=` (`CreatedAt()`/`UpdatedAt()` a `UseCodec`), and every write of
-  their time follows it; a TTL index on such a field (`TTL()`, `Index(expire_after=...)`) is refused
-  when the class is created, since MongoDB expires documents only by BSON dates.
-  `bsonic.EpochMillisCodec.now()` is the time now in UTC truncated to whole milliseconds, for
-  defaults (`default_factory=bsonic.EpochMillisCodec.now`) and the bounds of conditions, which
-  `datetime.now(UTC)` would fail with its microseconds
-  ([#113](https://github.com/kalaspuff/bsonic/issues/113)).
-- **Stored properties** ([ADR 0033](docs/adr/0033-stored-properties-and-change-tracking.md)). A
+- **Partial and shaped reads** ([ADR 0029](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0029-partial-and-shaped-reads.md)).
+  `Query.only(*fields)` and `Query.exclude(*fields)` read partial instances, which always read the
+  id, the version, the shard key and the type attribute: a field not read raises
+  `FieldNotLoadedError`, `save()` writes only the changes to the fields read, and `put()`,
+  `create()` and `copy()` refuse them. `Query.read_only()` reads instances that keep no copy of
+  their bytes, which `save()` and `update()` refuse. `Query.project(Class)` reads only the fields of
+  a smaller `bsonic.Document` or pydantic `BaseModel` into its instances, and `Query.raw()` reads
+  `bsonic.RawDocument`s, now read-only mappings decoded on access (`RawBatch.raw_documents()`
+  builds them). Reading 10,000 documents takes 0.18-0.65 of the client CPU of a whole read
+  ([performance](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/performance.md#reading-less)).
+- **Stored properties** ([ADR 0033](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0033-stored-properties-and-change-tracking.md)). A
   method marked `@bsonic.stored` (options `unique=`, `index=`, `stored_name=`) is a property whose
   value every write computes and stores under its name, so that conditions, sorts and indexes
   reach it (`Article.slug == "hello"`, typed `Attr[str]`); on a pydantic model it goes under
@@ -115,7 +74,43 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   In `before_save` hooks it is what the save will send, in `after_save` hooks what it sent.
 - `bsonic.attr()` of a path that type checkers already see as one (a stored property) keeps it
   `Attr[T]`.
-- **The id under any name** ([ADR 0030](docs/adr/0030-the-id-under-any-name.md),
+- **A default client for model calls** ([ADR 0026](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0026-a-default-client-for-model-calls.md)).
+  `Model.create`, `Model.get`, `Model.find`, `Model.aggregate` and `instance.create()` take the
+  client (or a session) as an optional first argument: without one, they use the innermost
+  `with bsonic.use(client):` block of the current context, else the process-wide
+  `bsonic.set_default_client(client)` (`None` clears it), and raise `TypeError` before any I/O
+  when there is neither. A client passed explicitly always wins, and instances stay bound to the
+  client that read or wrote them. The methods of instances no repository read or wrote (`save()`,
+  `delete()`, `refresh()`, ...) use the current client too, where they raised `RuntimeError`.
+  `bsonic.current_client()` returns that client, for transactions, batch writers and the
+  collections of dicts. Type checkers infer the same results in both forms. dynamoxy has the same
+  API.
+- **Datetimes stored as epoch milliseconds** ([ADR 0032](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0032-datetimes-as-epoch-milliseconds.md)).
+  `bsonic.EpochMillisCodec()` stores a `datetime` field as a 64-bit integer of milliseconds since
+  1970-01-01 in UTC, as other programs store `Date.now()`: `field(codec=bsonic.EpochMillisCodec())`,
+  or `bsonic.UseCodec(bsonic.EpochMillisCodec())` on a pydantic field. It is exact: naive datetimes
+  and microseconds that are not whole milliseconds are refused, and reads take integers and whole
+  doubles. Conditions and sorts compare the stored milliseconds. `bsonic.created_at()` and
+  `bsonic.updated_at()` take `codec=` (`CreatedAt()`/`UpdatedAt()` a `UseCodec`), and every write of
+  their time follows it; a TTL index on such a field (`TTL()`, `Index(expire_after=...)`) is refused
+  when the class is created, since MongoDB expires documents only by BSON dates.
+  `bsonic.EpochMillisCodec.now()` is the time now in UTC truncated to whole milliseconds, for
+  defaults (`default_factory=bsonic.EpochMillisCodec.now`) and the bounds of conditions, which
+  `datetime.now(UTC)` would fail with its microseconds
+  ([#113](https://github.com/kalaspuff/bsonic/issues/113)).
+- **Distinct values, ids and empty queries** ([ADR 0028](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0028-distinct-values-ids-and-empty-queries.md)).
+  `Query.distinct(path)` reads the distinct values of a field among the documents a query matches
+  (MongoDB's `distinct`), typed by the path and decoded with the field's type: a `list[str]` field
+  gives its elements, a stored null is `None`, and the values come in MongoDB's order. It reads
+  with the query's session, read preference, read concern, timeout, comment and (from MongoDB 7.1)
+  hint, and refuses `skip()` and `limit()`, which `distinct` cannot apply. `Query.ids()` reads the
+  ids alone, typed as the model's id. `limit(0)` is no documents rather than a `ValueError`: reads
+  return `[]`, `None`, 0 or `False` and send nothing. `Collection.distinct(key, filter)` is the
+  form for dicts, and the in-memory MongoDB runs `distinct` (and the `distinct` command), with
+  differential cases against MongoDB 7.0 and 8.0. `ids(path)` takes the path of the model's id for its static type
+  (`ids(Account.internal_id)` is a `list[ObjectId]`) and refuses another path with `TypeError`;
+  without a path it is typed `list[Any]`.
+- **The id under any name** ([ADR 0030](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0030-the-id-under-any-name.md),
   [#84](https://github.com/kalaspuff/bsonic/issues/84)). Any one field of a model may be its id,
   stored as `_id`: `slug: Attr[str] = bsonic.id_field()`, `field(stored_name="_id")`, or
   `Annotated[..., bsonic.Id()]` and `bsonic.StoredName("_id")` on a pydantic model, where they
@@ -128,37 +123,32 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   field named `id` stays the id when no other field is declared one. Two ids, and an id with
   `unique=True`/`index=True` (`Unique()`, `Indexed()`), raise `TypeError` when the class is
   created; an embedded document's `id_field()` too.
-- **Partial and shaped reads** ([ADR 0029](docs/adr/0029-partial-and-shaped-reads.md)).
-  `Query.only(*fields)` and `Query.exclude(*fields)` read partial instances, which always read the
-  id, the version, the shard key and the type attribute: a field not read raises
-  `FieldNotLoadedError`, `save()` writes only the changes to the fields read, and `put()`,
-  `create()` and `copy()` refuse them. `Query.read_only()` reads instances that keep no copy of
-  their bytes, which `save()` and `update()` refuse. `Query.project(Class)` reads only the fields of
-  a smaller `bsonic.Document` or pydantic `BaseModel` into its instances, and `Query.raw()` reads
-  `bsonic.RawDocument`s, now read-only mappings decoded on access (`RawBatch.raw_documents()`
-  builds them). Reading 10,000 documents takes 0.18-0.65 of the client CPU of a whole read
-  ([performance](docs/guides/performance.md#reading-less)).
-- **Distinct values, ids and empty queries** ([ADR 0028](docs/adr/0028-distinct-values-ids-and-empty-queries.md)).
-  `Query.distinct(path)` reads the distinct values of a field among the documents a query matches
-  (MongoDB's `distinct`), typed by the path and decoded with the field's type: a `list[str]` field
-  gives its elements, a stored null is `None`, and the values come in MongoDB's order. It reads
-  with the query's session, read preference, read concern, timeout, comment and (from MongoDB 7.1)
-  hint, and refuses `skip()` and `limit()`, which `distinct` cannot apply. `Query.ids()` reads the
-  ids alone, typed as the model's id. `limit(0)` is no documents rather than a `ValueError`: reads
-  return `[]`, `None`, 0 or `False` and send nothing. `Collection.distinct(key, filter)` is the
-  form for dicts, and the in-memory MongoDB runs `distinct` (and the `distinct` command), with
-  differential cases against MongoDB 7.0 and 8.0.
-- **A default client for model calls** ([ADR 0026](docs/adr/0026-a-default-client-for-model-calls.md)).
-  `Model.create`, `Model.get`, `Model.find`, `Model.aggregate` and `instance.create()` take the
-  client (or a session) as an optional first argument: without one, they use the innermost
-  `with bsonic.use(client):` block of the current context, else the process-wide
-  `bsonic.set_default_client(client)` (`None` clears it), and raise `TypeError` before any I/O
-  when there is neither. A client passed explicitly always wins, and instances stay bound to the
-  client that read or wrote them. The methods of instances no repository read or wrote (`save()`,
-  `delete()`, `refresh()`, ...) use the current client too, where they raised `RuntimeError`.
-  `bsonic.current_client()` returns that client, for transactions, batch writers and the
-  collections of dicts. Type checkers infer the same results in both forms. dynamoxy has the same
-  API.
+- **Discriminators inferred from `Literal` tags** ([ADR 0031](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0031-inferred-discriminators-and-typed-ids.md)).
+  A union of embedded documents without `discriminator=` (`Attr[Card | Transfer]`, or a pydantic
+  `Card | Transfer`), which raised `TypeError` when the class was created, takes the field that each
+  member declares as a `Literal` of one value of its own, under the same name, as `discriminator=`
+  would name it: reads, writes and conditions are the same. A union whose members have several such
+  fields must name one; one whose members have none is refused as before.
+- **A pytest plugin** (`pytest_plugins = ["bsonic.testing.pytest"]`, opt-in: no entry point, and
+  pytest is no dependency of the package). `bsonic_client` is a new in-memory MongoDB client for
+  each test, closed after it; `bsonic_use` runs the test inside `bsonic.use(client)`
+  (`bsonic_use = true` does it for every test); `bsonic_store` and `bsonic_client_options` shape
+  it; `bsonic_index_modules` ensures the indexes of the models of some modules before each test;
+  `--bsonic-uri` or `BSONIC_TEST_URI` runs the same tests on a server, each in a database of its
+  own that is dropped after it, and `@pytest.mark.bsonic_server("reason")` skips what needs one
+  otherwise. It works with pytest-asyncio (auto and strict), anyio and pytest-xdist. A name in `bsonic_index_modules` that cannot be imported, or a module that defines no models,
+  fails the test's setup instead of ensuring nothing.
+- **A registry of declared models**: `bsonic.declared_models()` lists the concrete models defined
+  so far (`module=` limits it; models defined inside functions are left out), and
+  `client.ensure_indexes()` and `client.plan_indexes()` take them when given no models, or those
+  of `module=`. `bsonic.testing` is a package now (`bsonic.testing.memory_client` and the rest are
+  where they were).
+- **An index lint**: `client.plan_indexes()` and `client.ensure_indexes()` warn
+  (`bsonic.IndexWarning`, and `report.warnings` with the new `bsonic.IndexLint`) about a declared
+  index that starts with the id (the id is unique already) and about one that another index starts
+  with (same partial filter and collation; unique, TTL and hidden indexes are never redundant).
+  The indexes are created all the same; `bsonic.Index(..., allow="id_prefix")` or
+  `allow="redundant"` silences one, and `warnings.filterwarnings` all of them.
 - **In-memory MongoDB**: the `let` variables of `aggregate()` (and of a model aggregation's
   `let()`) run as on a server: each is evaluated once, in order, before any document is read, and
   every stage reads it as `$$name`, with MongoDB's errors for undefined variables, invalid names
@@ -169,70 +159,94 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   refuses before any request, except `limit()`, which is the number of documents in all and cuts
   the last page; leaving the loop closes the cursor ([#128](https://github.com/kalaspuff/bsonic/issues/128)).
 
+### Changes in behaviour
+
+- **`update()` of an instance runs the rules across fields.** An `update()` of an instance whose
+  actions all set or remove fields (`set()`, `remove()`, paths into embedded documents) now runs the
+  model's `@bsonic.validator` methods, or a `PydanticModel`'s model validators, on the instance with
+  those values applied, before anything is sent, as assigning the fields and calling `save()` would.
+  A rule that refuses raises `ValidationError` and sends nothing, in a `BatchWriter` and a
+  transaction too. Such an update that broke a rule was applied in 0.1.0 (and on a pydantic model
+  the document it returned then failed to read). Other updates (increments and the other actions,
+  pipelines, updates by id, `update_many()`, `find_one_and_update()`) cannot run the rules, since
+  only the server knows their result: when the document one of them returns does not fit the model,
+  its `DocumentDecodeError` now says that the update was applied, so that it is not sent again
+  ([#109](https://github.com/kalaspuff/bsonic/issues/109);
+  [ADR 0037](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0037-rules-across-fields-before-updates-of-instances.md)).
+- **A `bsonic.testing.MemoryStore` made before `fork()` refuses in the child**, with `ShutdownError`
+  as clients do, rather than wait for a lock that a command of the parent held: create a new store
+  in the child. A forked child never waits for a lock or cache that the parent's threads held at
+  the moment of `fork()` (see the fixes below).
+- **Stacked decorators.** A method marked with several of `@bsonic.before_*`, `after_*` and
+  `after_load` runs for each of those events, where only the outermost decorator counted in 0.1.0,
+  silently. `@bsonic.validator` and `@bsonic.upgrade` stacked with another decorator, and
+  `@bsonic.after_load` on an `async def`, raise `TypeError` when the class is created
+  ([#83](https://github.com/kalaspuff/bsonic/issues/83)).
+- **Batches settle unknown writes.** A batch settles an instance's earlier write whose outcome is
+  unknown before it sends the instance's new one; `BatchWriter.update()` no longer raises
+  `WriteOutcomeUnknownError` when it queues such an update, and a write whose earlier attempt a read
+  cannot tell is reported in `BatchWriteError.failed` instead. `BatchWriteResult.found_applied` counts
+  the writes that an earlier attempt applied. bsonic splits bulk writes and large `insert_many()`
+  calls into commands itself, at or under the limits the driver splits at, and sends them one after
+  another (the commands of an unordered `insert_many()` too).
+  `WriteOutcomeUnknownError.document` is the document as stored when bsonic settled the write and a
+  read could not tell, and `None` when nothing was read
+  ([#38](https://github.com/kalaspuff/bsonic/issues/38);
+  [ADR 0027](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0027-batches-settle-unknown-writes.md)).
+- **`limit(0)` is no documents**, where it raised `ValueError`: reads return `[]`, `None`, 0 or
+  `False` and send nothing.
+- **Model methods use the current client.** The methods of instances that no repository read or wrote
+  (`save()`, `delete()`, `refresh()`, ...) use the client of `bsonic.use()` or
+  `bsonic.set_default_client()`, where they raised `RuntimeError`; with no default client set, every
+  call behaves as before.
+- **Index warnings.** `client.plan_indexes()` and `client.ensure_indexes()` emit
+  `bsonic.IndexWarning` for a declared index that starts with the id or that another index starts
+  with (the index lint above): a test suite that turns warnings into errors needs the index
+  removed, or `allow=` on it.
+- **`bsonic.testing` is a package.** `bsonic.testing.memory_client` and the rest are where they were.
+- **`bsonic.RawDocument`** is a read-only mapping decoded on access (code that tests for `Mapping`
+  must check for it first); `decode()` and `bytes()` work as before.
+
 ### Bug fixes
 
-- **fork()**: a child process forked while bsonic's runtime threads were ending cancelled writes
-  could hang as it started, inside `os.fork()`: its after-fork hook locked the trackers of
-  cancelled calls and detached writes, which one of the parent's threads could have held at that
-  moment (and initialized lazily, or locked through Tokio's `Notify`). A child now gets trackers of
-  its own and locks nothing the parent's threads use; the runtime's threads no longer take the
-  runtime's lock either. A child forked while another thread of the parent made bsonic's first call
-  (or first used one of its cached Python objects) could hang on its own first call too, waiting
-  for the cache that thread was filling: bsonic's caches never wait for another thread now. A
-  `bsonic.testing.MemoryStore` created before a fork now raises
-  `ShutdownError` in the child, as clients do, rather than wait for a lock that a command of the
-  parent held: create a new store in the child.
-- **Rules across fields and `update()`** ([ADR 0037](docs/adr/0037-rules-across-fields-before-updates-of-instances.md)):
-  an `update()` of an instance whose actions all set or remove fields (`set()`, `remove()`, paths
-  into embedded documents) runs the model's `@bsonic.validator` methods, or a `PydanticModel`'s
-  model validators, on the instance with those values applied, before anything is sent, as
-  assigning the fields and calling `save()` would; a rule that refuses raises `ValidationError` and
-  sends nothing, in a `BatchWriter` and a transaction too. Such an update that broke a rule was
-  applied before, and on a pydantic model then failed to read its result. Other updates
-  (increments and the other actions, pipelines, updates by id, `update_many()`,
-  `find_one_and_update()`) cannot run the rules, since only the server knows their result: when
-  the document one of them returns does not fit the model, its `DocumentDecodeError` now says that
-  the update was applied, so that it is not sent again
-  ([#109](https://github.com/kalaspuff/bsonic/issues/109)).
-- **pytest plugin**: `bsonic_index_modules` imports the modules it names, so that models first
-  imported after the fixture ran get their indexes (a test of a unique constraint passed its
-  duplicate write without them), and a name that cannot be imported, or a module that defines no
-  models, fails the test's setup instead of ensuring nothing: a suite that named such a module
-  now errors, and needs the name corrected ([#107](https://github.com/kalaspuff/bsonic/issues/107)).
-- **Free-threaded Python**: a thread that registered its event loop with bsonic's bridge closed
-  the wake-up sockets of every closed loop, and released their pending calls. A loop says it is
-  closed as its `close()` starts (uvloop before it stops polling), so another thread could close a
-  socket that a closing loop still polled, which could crash uvloop's `close()`. A loop's sockets
-  now close when the loop lets go of its reader (as it closes, on its own thread, or when it is
-  freed), and a closed loop's pending calls are released by the thread that ran it, or once that
-  thread exited ([#65](https://github.com/kalaspuff/bsonic/issues/65)).
-- Hook decorators stack: a method marked `@bsonic.after_save` and `@bsonic.after_update` (or any
-  other set of `before_*`, `after_*` and `after_load`) runs for each of those events, where only
-  the outermost decorator counted before, silently. `@bsonic.validator` and `@bsonic.upgrade`
-  stacked with another decorator, and `@bsonic.after_load` on an `async def`, raise `TypeError`
-  when the class is created ([#83](https://github.com/kalaspuff/bsonic/issues/83)).
-- **In-memory MongoDB**: `$$NOW` is a constant of the command that the optimizer folds, as a
-  server's is: an expression of it that fails fails the command before any document is read.
-- **In-memory MongoDB**: it refuses what a server refuses
-  ([#66](https://github.com/kalaspuff/bsonic/issues/66)): collection names that start with `.`
-  (`InvalidNamespace`, 73); writes to `system.*` collections, to those a server keeps for itself
-  (`system.profile`, `system.views`, ...) to names with a `.system.` part and to namespaces (`database.collection`) longer than 255
-  bytes, and, from 8.0 on,
-  the creation of a `system.buckets.*` collection by a write; `system.profile`, `system.views`
-  and writes to `system.*` collections in a transaction (263, 50791; 7.0's codes for
-  `system.views`); and the read concerns `linearizable` and `snapshot` on a standalone topology
-  (`NotAReplicaSet`, 123), with the error classes a server's refusals have.
-- **In-memory MongoDB**: an aggregation whose results nest deeper than a server can return (200
-  levels, where stages build them) fails with code 15, and errors of running a pipeline come in
-  the batch a server reports them in: the `aggregate` command's, or the `getMore` that would read
-  past the documents before them. The stages after the query layer read its documents ahead as a
-  server does, so an error of the query layer comes where a server's comes.
+- **Cancelled writes.** A write whose task is cancelled just after the write finished, before the
+  task took its outcome, reports it as an `operation.cancelled` event (applied, refused or
+  unknown), as a write cancelled while it runs does ([#52](https://github.com/kalaspuff/bsonic/issues/52)).
+  A cancelled batch, or a cancelled `insert_many()` of more documents than one command takes
+  (100,000, or about 48 MB), finishes the commands it sent in the background and never sends the
+  others, rather than being dropped where it was; its `operation.cancelled` event counts what its
+  writes did (`applied`, `refused`, `unknown`, `unsent`), and the instances of a batch remember the
+  writes that may have been sent. The read that settles a cancelled write (an instance's next write,
+  a batch's settling) and `refresh()` wait until bsonic has finished that write in the background:
+  before, a read could come before a write the server had not answered yet and find it not applied,
+  so that a batch sent the write again and failed with `DocumentAlreadyExistsError` or a version
+  conflict, and `refresh()` forgot a write that was still to land
+  ([#38](https://github.com/kalaspuff/bsonic/issues/38),
+  [#101](https://github.com/kalaspuff/bsonic/issues/101)).
+- **`fork()`**: a child process forked while bsonic's runtime threads were ending cancelled writes
+  could hang as it started, inside `os.fork()`, and one forked while another thread made bsonic's
+  first call could hang on its own first call. A child now gets what it needs of its own and waits
+  for nothing the parent's threads use, and bsonic's caches never wait for another thread.
+- **Free-threaded Python**: a thread that registered its event loop with bsonic's bridge closed the
+  wake-up sockets of every closed loop, which could crash uvloop's `close()`. A loop's sockets now
+  close when the loop lets go of its reader, and a closed loop's pending calls are released by the
+  thread that ran it, or once that thread exited ([#65](https://github.com/kalaspuff/bsonic/issues/65)).
+- **In-memory MongoDB**: it refuses what a server refuses ([#66](https://github.com/kalaspuff/bsonic/issues/66)):
+  collection names that start with `.`, writes to `system.*` collections and namespaces longer than
+  255 bytes, `system.profile` and `system.views` in a transaction, and the read concerns
+  `linearizable` and `snapshot` on a standalone topology; `$$NOW` is a constant of the command, and
+  an aggregation whose results nest deeper than a server can return fails as it does, with errors of
+  running a pipeline in the batch where a server reports them.
+- `project()` refuses a plain `datetime` where the model stores epoch milliseconds, and the error of
+  sorting by a name says to use a path, or `bsonic.path()` for a request's name.
 
 ### Known limitations
 
 - The in-memory MongoDB keeps refusing collations other than the simple one: a server compares
   strings with ICU 57.1, whose orderings it would have to reproduce for about 100 locales
   ([ADR 0025](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0025-in-memory-collations.md)).
+- The limitations of 0.1.0 about batches, cancelled writes and the `let` variables of the in-memory
+  MongoDB are gone.
 
 ## [0.1.0] - 2026-12-04
 

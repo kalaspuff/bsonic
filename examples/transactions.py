@@ -1,8 +1,8 @@
 """Transactions: transfers between accounts, applied together or not at all, and retried.
 
 Transactions need a replica set or a sharded cluster; on a standalone server this example shows
-the error that says so. Run it against a replica set:
-``python scripts/mongodb.py run --topology replset -- uv run python examples/transactions.py``.
+the error that says so. Run it: uv run python examples/transactions.py (the in-memory MongoDB it
+uses is a replica set, so it needs no server).
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import os
 from collections.abc import Awaitable, Callable
 
 import bsonic
-from bsonic import Attr, field
+from bsonic import Attr, field, testing
 
 
 class Account(bsonic.Model, collection="accounts"):
@@ -35,12 +35,14 @@ class InsufficientFundsError(Exception):
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> dict[str, int] | None:
-    """Runs on ``BSONIC_TEST_URI`` (else a local server) unless a client is given.
+    """Runs on the in-memory MongoDB unless a client is given or ``BSONIC_TEST_URI`` names a server.
 
     Returns the balances after the transfers, or ``None`` on a standalone server.
     """
-    uri = os.environ.get("BSONIC_TEST_URI", "mongodb://localhost:27017")
-    async with client or bsonic.Client(uri, default_database=database) as app:
+    uri = os.environ.get("BSONIC_TEST_URI")
+    async with client or (
+        bsonic.Client(uri, default_database=database) if uri else testing.memory_client(default_database=database)
+    ) as app:
         accounts = app.model(Account)
         # Collections are created before transactions write to them (a sharded cluster wants it).
         await app.ensure_indexes(Account, Transfer)

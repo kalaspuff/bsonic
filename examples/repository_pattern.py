@@ -3,8 +3,9 @@
 A `Repository` subclass collects the queries of one model under domain names, so that the
 conditions are written once. A service takes the repositories and a client, and makes a
 business operation (an order that takes stock) one transaction, which needs a replica set or a
-sharded cluster; on a standalone server this example stops there. Run it against a replica set:
-``python scripts/mongodb.py run --topology replset -- uv run python examples/repository_pattern.py``.
+sharded cluster; on a standalone server this example stops there. Run it:
+uv run python examples/repository_pattern.py (the in-memory MongoDB it uses is a replica set, so
+it needs no server).
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import os
 from datetime import datetime
 
 import bsonic
-from bsonic import Attr, field
+from bsonic import Attr, field, testing
 
 
 class Product(bsonic.Model, collection="products"):
@@ -78,12 +79,14 @@ class ShopService:
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> dict[str, object] | None:
-    """Runs on ``BSONIC_TEST_URI`` (else a local server) unless a client is given.
+    """Runs on the in-memory MongoDB unless a client is given or ``BSONIC_TEST_URI`` names a server.
 
     Returns what the service did, or ``None`` on a standalone server.
     """
-    uri = os.environ.get("BSONIC_TEST_URI", "mongodb://localhost:27017")
-    async with client or bsonic.Client(uri, default_database=database) as app:
+    uri = os.environ.get("BSONIC_TEST_URI")
+    async with client or (
+        bsonic.Client(uri, default_database=database) if uri else testing.memory_client(default_database=database)
+    ) as app:
         await app.ensure_indexes(Product, Order)  # collections exist before a transaction writes to them
         shop = ShopService(app)
         await shop.products.create(Product(id="tea", name="Tea", price=5, stock=3))
