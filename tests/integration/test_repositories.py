@@ -1785,3 +1785,32 @@ async def test_epoch_millis_are_stored_as_milliseconds_by_every_write(models: bs
     everything = await readings.find().sort(Reading.at.desc(), Reading.created, Reading.id).all()
     assert seen == [reading.sensor for reading in everything]
     assert len(seen) == len(everything) > 2
+
+
+class Visit(bsonic.Model, collection="visits"):
+    seen: Attr[datetime]
+    tags: Attr[list[str]] = field(default_factory=list)
+    nick: Attr[str] = field(default="")
+
+
+async def test_add_to_set_set_now_and_rename_through_update_of_ids_and_instances(models: bsonic.Client) -> None:
+    visits = models.model(Visit)
+    id = ObjectId()
+    await visits.update(id, Visit.seen.set_now(), Visit.tags.add_to_set("a"), upsert=True)  # inserts the document
+    await visits.update(id, Visit.tags.add_to_set("a", "b"))
+    stored = await models.collection("visits").find_one({"_id": id})
+    assert stored is not None
+    assert stored["tags"] == ["a", "b"]
+    assert stored["seen"].microsecond % 1000 == 0
+    await models.collection("visits").update_one({"_id": id}, {"$set": {"old_nick": "ada"}})
+    await visits.update(id, Visit.nick.rename_from("old_nick"))
+    visit = await Visit.get(models, id)
+    assert visit is not None
+    assert visit.nick == "ada"
+    assert "old_nick" not in (await models.collection("visits").find_one({"_id": id}) or {})
+    before = visit.seen
+    await visit.update(Visit.seen.set_now())  # the instance holds what the server stored
+    assert visit.seen >= before
+    stored = await models.collection("visits").find_one({"_id": id})
+    assert stored is not None
+    assert stored["seen"].replace(tzinfo=UTC) == visit.seen

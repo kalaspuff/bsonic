@@ -700,3 +700,16 @@ async def test_add_to_a_set_of_references_and_instances_written_since_the_action
     action = House.owner.set(Ref(other))  # type: ignore[arg-type]
     await client.model(Customer).create(other)
     await client.model(House).find_one_and_update(House.note == "", action)
+
+
+class Crowd(bsonic.Model, collection="crowds"):
+    members: Attr[list[Ref[Customer]]] = field(default_factory=list)
+
+
+async def test_add_to_set_of_references_refuses_instances_never_written(client: bsonic.Client) -> None:
+    crowd = await Crowd.create(client)
+    ada = await Customer.create(client, name="Ada")
+    await client.model(Crowd).update(crowd.id, Crowd.members.add_to_set(Ref(ada), Ref(ada)))
+    assert (await Crowd.get(client, crowd.id)).members == [Ref(ada)]  # type: ignore[union-attr]
+    with pytest.raises(ValidationError, match=NEVER):
+        await client.model(Crowd).update(crowd.id, Crowd.members.add_to_set(Ref(Customer(name="x"))))

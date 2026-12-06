@@ -35,6 +35,7 @@ class Item(bsonic.Model, collection="items"):
     lines: Attr[list[Line]] = field(default_factory=list, max_length=3)
     labels: Attr[dict[str, int]] = field(default_factory=dict)
     grid: Attr[list[list[int] | None]] = field(default_factory=list)
+    seen: Attr[datetime | None] = field(default=None)
 
 
 async def store(collection: bsonic.Collection, *items: Item | dict[str, Any]) -> None:
@@ -356,3 +357,41 @@ async def test_guards_hold_bounds_on_the_server(collection: bsonic.Collection) -
     compiled = compile_update([Item.lines.append([Line(sku="t")])], Item)
     guarded = compile_filter((Item.name == "full") & compiled.guards[0][0], Item)
     assert (await collection.update_one(guarded, compiled.update)).matched_count == 0
+
+
+async def test_add_to_set_adds_each_value_a_list_lacks(collection: bsonic.Collection) -> None:
+    await store(collection, raw("a", tags=["x"], lines=[]))
+    document = await apply(collection, "a", Item.tags.add_to_set("x", "y", "y"))
+    assert document["tags"] == ["x", "y"]
+    document = await apply(collection, "a", Item.tags.add_to_set("z"), Item.lines.add_to_set(Line(sku="s")))
+    assert document["tags"] == ["x", "y", "z"]
+    assert [line["sku"] for line in document["lines"]] == ["s"]
+    # A value that looks like an operator is stored as a value.
+    document = await apply(collection, "a", Item.tags.add_to_set("$where"))
+    assert document["tags"][-1] == "$where"
+
+
+async def test_set_now_stores_the_servers_time_in_milliseconds(collection: bsonic.Collection) -> None:
+    await store(collection, raw("a"))
+    before = datetime.now(UTC) - timedelta(minutes=5)
+    document = await apply(collection, "a", Item.seen.set_now())
+    seen = document["seen"]
+    assert isinstance(seen, datetime)
+    assert before < seen.replace(tzinfo=seen.tzinfo or UTC) < before + timedelta(minutes=10)
+    assert seen.microsecond % 1000 == 0
+
+
+async def test_rename_moves_a_value_between_stored_keys(collection: bsonic.Collection) -> None:
+    await store(collection, raw("a", legacy=7, age=1), raw("b", age=2))
+    document = await apply(collection, "a", Item.age.rename_from("legacy"))
+    assert document["age"] == 7
+    assert "legacy" not in document
+    document = await apply(collection, "a", Item.age.rename_to("years"))
+    assert document["years"] == 7
+    assert "age" not in document
+    # A document without the key is left alone.
+    compiled = compile_update([Item.age.rename_from("legacy")], Item)
+    result = await collection.update_one({"name": "b"}, compiled.update)
+    assert result.matched_count == 1
+    assert result.modified_count == 0
+    assert (await collection.find_one({"name": "b"}))["age"] == 2  # type: ignore[index]

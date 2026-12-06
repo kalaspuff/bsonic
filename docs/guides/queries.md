@@ -180,11 +180,14 @@ when the action is built, before any I/O:
 | `User.tags.prepend(["a"])` | `$push` with `$each` and `$position: 0` |
 | `User.tags.push("a", "b", slice=-100, sort=1)` | `$push` with `$each`, `$slice` and `$sort` |
 | `User.roles.add({"admin"})` on set fields | `$addToSet` with `$each` |
+| `User.tags.add_to_set("a", "b")` on list fields | `$addToSet` with `$each`: the values the list lacks |
 | `User.roles.discard({"admin"})` on set fields | `$pull` with `$in` |
 | `User.tags.pull("x")` | `{"$pull": {"tags": {"$eq": "x"}}}`: the elements equal to it |
 | `User.lines.pull(Line.qty == 0)` | `{"$pull": {"lines": {"qty": {"$eq": 0}}}}`: the elements that match |
 | `User.tags.pop_first()`, `.pop_last()` | `$pop` |
 | `User.email.set_on_insert("ada@example.com")` | `$setOnInsert`: when an upsert inserts the document |
+| `User.seen.set_now()` on `datetime` fields | `$currentDate` of type `date`: the server's time, in the millisecond a datetime stores |
+| `User.nick.rename_from("old_nick")`, `User.nick.rename_to("legacy_nick")` | `$rename`: moves the value of a stored key that no field declares into the field (or out of it), next to it |
 | `User.lines[0].qty.set(3)` | `$set` of `lines.0.qty` |
 | `User.lines.each().qty.increment()` | `$inc` of `lines.$[].qty` |
 | `User.lines.where(Line.sku == "x").qty.set(0)` | `$set` of `lines.$[l0].qty`, with `arrayFilters: [{"l0.sku": {"$eq": "x"}}]` |
@@ -193,6 +196,21 @@ when the action is built, before any I/O:
   and `version` (which bsonic sets), a required field's `remove()`, an array element's
   `remove()` (MongoDB would leave a null: use `pull()`), and paths through an array
   (`User.lines.qty.set(0)`: name one element, `each()` or `where()`).
+* **`add_to_set()`, `set_now()` and the renames are checked as the others are.** `add_to_set()`
+  checks each value by the element's type (set fields take `add()`) and, with `max_length=`, needs
+  room for its values. `set_now()` takes the server's time, which no bound or validator of the
+  field can check, so it is refused for a field that declares any, and for fields not stored as a
+  date (epoch milliseconds, `date`, text). The renames take a stored key, which is checked as every
+  key is (not empty, no `$` first, no `.`, no NUL: a name never becomes an operator or a path),
+  next to the field's own key (so `User.address.city.rename_from("town")` renames
+  `address.town`); they refuse the id, a key that another field declares (its data would be
+  overwritten or taken: also inside an embedded document), `rename_to()` of a required field
+  (documents without it could not be read), a field of an array element (`lines[0].qty`,
+  `each()`, `where()`: MongoDB cannot rename those), and `upsert=True` (an upsert may insert a
+  document, which has nothing to rename and gets the field's default). `rename_from()` does not check the moved value against the field: a read that finds the
+  wrong type raises `DocumentDecodeError`. A field that only needs to read an old key declares
+  `read_names=`, which rewrites nothing. None of the three runs a model's rules across fields
+  before an `update()` of an instance, as an increment does not.
 * **Actions whose paths overlap are refused**, since MongoDB refuses such an update.
 * **`pull()` of a value removes the elements equal to it** (`$eq`), also for a document, which
   MongoDB would otherwise read as a query of its fields. `pull()` of a condition removes the
