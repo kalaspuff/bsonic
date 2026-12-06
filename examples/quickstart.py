@@ -1,7 +1,6 @@
 """Quickstart: connect, index, insert, query, update and delete documents.
 
-Run against a local server: uv run python examples/quickstart.py
-(``python scripts/mongodb.py run -- uv run python examples/quickstart.py`` starts one for it).
+Run it: uv run python examples/quickstart.py (it needs no server).
 """
 
 from __future__ import annotations
@@ -11,11 +10,13 @@ import os
 from datetime import UTC, datetime
 
 import bsonic
+from bsonic import testing
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> list[str]:
-    """Runs on ``BSONIC_TEST_URI`` (else a local server) unless a client is given."""
-    async with client or bsonic.Client(os.environ.get("BSONIC_TEST_URI", "mongodb://localhost:27017")) as db:
+    """Runs on the in-memory MongoDB unless a client is given or ``BSONIC_TEST_URI`` names a server."""
+    uri = os.environ.get("BSONIC_TEST_URI")
+    async with client or (bsonic.Client(uri) if uri else testing.memory_client()) as db:
         users = db[database]["users"]
         await users.create_index("email", unique=True)
 

@@ -1,6 +1,6 @@
 """Observability: event hooks, logging, usage records, middleware, OpenTelemetry spans and metrics.
 
-Run against a local server: uv run python examples/observability.py
+Run it: uv run python examples/observability.py (it needs no server).
 (OpenTelemetry needs ``pip install 'bsonic[otel]' opentelemetry-sdk``.)
 """
 
@@ -18,6 +18,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import bsonic
+from bsonic import testing
 
 audit = logging.getLogger("app.audit")
 
@@ -34,7 +35,7 @@ async def guard(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.R
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> dict[str, Any]:
-    """Runs on ``BSONIC_TEST_URI`` (else a local server) unless a client is given.
+    """Runs on the in-memory MongoDB unless a client is given or ``BSONIC_TEST_URI`` names a server.
 
     Spans and metrics are kept in memory here to print them. An application configures its
     OpenTelemetry SDK once (``trace.set_tracer_provider(...)``, exporting to a collector) and
@@ -45,14 +46,14 @@ async def main(client: bsonic.Client | None = None, database: str = "bsonic_exam
     tracer_provider.add_span_processor(SimpleSpanProcessor(spans))
     readings = InMemoryMetricReader()
     meter_provider = MeterProvider(metric_readers=[readings])
-    uri = os.environ.get("BSONIC_TEST_URI", "mongodb://localhost:27017")
-    db = client or bsonic.Client(
-        uri,
-        app_name="observability-example",
-        slow_operation_threshold=0.5,  # operations slower than this emit operation.slow
-        logging=bsonic.LoggingConfig(levels={"server.*": "debug"}),  # server changes at DEBUG
-        telemetry=bsonic.Telemetry(tracer_provider=tracer_provider, meter_provider=meter_provider),
-    )
+    uri = os.environ.get("BSONIC_TEST_URI")
+    options: dict[str, Any] = {
+        "app_name": "observability-example",
+        "slow_operation_threshold": 0.5,  # operations slower than this emit operation.slow
+        "logging": bsonic.LoggingConfig(levels={"server.*": "debug"}),  # server changes at DEBUG
+        "telemetry": bsonic.Telemetry(tracer_provider=tracer_provider, meter_provider=meter_provider),
+    }
+    db = client or (bsonic.Client(uri, **options) if uri else testing.memory_client(**options))
     slow: list[bsonic.Event] = []
 
     @db.on("operation.slow")
