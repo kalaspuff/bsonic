@@ -37,7 +37,6 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Self
 
-from bsonic.attributes import MISSING
 from bsonic.concerns import NONE, Concerns
 from bsonic.errors import (
     BatchWrite,
@@ -50,7 +49,7 @@ from bsonic.errors import (
     WriteConcernError,
     WriteOutcomeUnknownError,
 )
-from bsonic.models import _get, _Persistence
+from bsonic.models import _fill, _get, _Persistence, _unresolved
 from bsonic.repository import _UNCHECKED, Repository, _compiled, _forget, _remember, _run_hooks, _Settling
 from bsonic.results import BatchWriteResult
 from bsonic.telemetry import _DELETED, _FAILED, _INSERTED, _NOT_SENT, _UPDATED
@@ -191,8 +190,8 @@ async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled | None:
         try:
             if get(entry.target, "_bsonic_unresolved") is not None:
                 break
-        except AttributeError:  # an instance read from a document, or the id of a delete
-            continue
+        except AttributeError:  # an instance pydantic built, or read from a document, or the id of a delete
+            _fill(entry.target, "_bsonic_unresolved")  # read at no cost from now on (an id is left as it is)
     else:
         return None
     settling: list[tuple[int, Queued, _Settling]] = []
@@ -200,8 +199,7 @@ async def settle(queued: Sequence[Queued], *, ordered: bool) -> Settled | None:
         instance = entry.target
         if not isinstance(instance, _Persistence):  # a delete by id
             continue
-        unresolved = _get(instance, "_bsonic_unresolved")
-        if unresolved is MISSING or unresolved is None:
+        if _unresolved(instance) is None:
             continue
         needed = entry.repository._settling(instance, entry.kind)
         if needed is not None:
