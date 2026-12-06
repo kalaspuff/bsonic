@@ -20,10 +20,10 @@ no longer hangs, and `update()` of an instance now respects a model's rules.
 under "Changes in behaviour"): an `update()` of an instance's fields that breaks a
 `@bsonic.validator` (or a pydantic model validator) now raises `ValidationError` instead of being
 applied; `@bsonic.validator` or `@bsonic.upgrade` stacked with another decorator raises `TypeError`
-as the class is created; a `MemoryStore` made before `fork()` is created again in the child; a
-suite that turns warnings into errors may see `IndexWarning`s from `ensure_indexes()`; and code that
-caught `WriteOutcomeUnknownError` from `BatchWriter.update()` as it queued an update now finds the
-failure in `BatchWriteError.failed`.
+as the class is created; a `MemoryStore` made before `fork()` refuses in the child
+(`ShutdownError`) and must be created there; a suite that turns warnings into errors may see
+`IndexWarning`s from `ensure_indexes()`; and code that caught `WriteOutcomeUnknownError` from
+`BatchWriter.update()` as it queued an update now finds the failure in `BatchWriteError.failed`.
 
 ### Features
 
