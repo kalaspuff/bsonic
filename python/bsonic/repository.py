@@ -1933,7 +1933,8 @@ class Repository[M: _Persistence]:
             if not isinstance(action, RawPipeline) and action._unwritten:
                 held.extend(action._unwritten)
         if unwritten is None:
-            refuse_unwritten(cls, held)
+            # An instance may have been written since the action was built.
+            refuse_unwritten(cls, [(path, found) for path, found in held if not is_bound(found)])
         stamps: dict[str, Any] = {}
         now = _now()
         if kind.updated_at is not None:

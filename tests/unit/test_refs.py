@@ -672,3 +672,31 @@ async def test_a_document_read_or_built_from_a_stored_document_is_written(client
     ada = await Customer.create(client, name="Ada")
     stored = Customer.from_document({"_id": ada.id, "name": "Ada"})
     await House.create(client, owner=Ref(stored))
+
+
+class Party(bsonic.Model, collection="parties"):
+    guests: Attr[set[Ref[Customer]]] = field(default_factory=set)
+
+
+async def test_add_to_a_set_of_references_and_instances_written_since_the_action_was_built(
+    client: bsonic.Client,
+) -> None:
+    party = await Party.create(client)
+    fresh = Customer(name="x")
+    with pytest.raises(ValidationError, match=NEVER):
+        await client.model(Party).update(party.id, Party.guests.add([Ref(fresh)]))
+    # An instance written after the action was built, but before it is sent, is written.
+    house = await House.create(client, owner=Ref(await Customer.create(client, name="Ada")))
+    later = Customer(name="later")
+    action = House.owner.set(Ref(later))  # type: ignore[arg-type]
+    await Customer.create(client, name="later")  # another instance: later is still unwritten
+    with pytest.raises(ValidationError, match=NEVER):
+        await client.model(House).update_many(House.note == "", action)
+    await client.model(Customer).create(later)
+    assert (await client.model(House).update_many(House.note == "", action)).matched_count == 1
+    assert (await House.get(client, house.id)).owner.id == later.id  # type: ignore[union-attr]
+    await client.model(House).find_one_and_update(House.note == "", House.owner.set(Ref(later)))  # type: ignore[arg-type]
+    other = Customer(name="other")
+    action = House.owner.set(Ref(other))  # type: ignore[arg-type]
+    await client.model(Customer).create(other)
+    await client.model(House).find_one_and_update(House.note == "", action)

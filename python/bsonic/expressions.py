@@ -921,9 +921,14 @@ class Path[T]:
         base = _unwrap(self._type())
         if base is not None and base.form in _SETS:
             self._writable("add")
-            items = self._new_elements(values, "add")
+            given = _values(self, values, "add")
+            items = self._new_elements(given, "add")
             return UpdateAction(
-                "$addToSet", self, {"$each": items}, self._grow_guard(len(items), "add") or self._parent_guard()
+                "$addToSet",
+                self,
+                {"$each": items},
+                self._grow_guard(len(items), "add") or self._parent_guard(),
+                self._unwritten_in(given, True),
             )
         return self._increment(values, negate=False, what="add")
 
