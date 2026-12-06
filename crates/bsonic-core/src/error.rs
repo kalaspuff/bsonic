@@ -243,7 +243,7 @@ impl Error {
     /// sends, the driver's ("insert document must be within 16777216 bytes", which it makes once
     /// it has a connection), or the server's for a write (`BSONObjectTooLarge`, 10334: a
     /// document, or a command, over the limit; 17419 and 17420: the document an update or an
-    /// upsert would store). `BSONObjectTooLarge` of a read is something else (a result document
+    /// upsert would store). `BSONObjectTooLarge` of a read or a raw command is something else (a result document
     /// that does not fit), and is not one.
     pub fn is_document_too_large(&self) -> bool {
         match &self.kind {
@@ -252,18 +252,19 @@ impl Error {
             }
             ErrorKind::Write { .. } | ErrorKind::Command => match self.code {
                 Some(17419 | 17420) => true,
-                Some(crate::mql::error::codes::BSON_OBJECT_TOO_LARGE) => !matches!(
+                // Of a write (or of a write of a batch, whose operation is not known): not of a
+                // read, or of a raw command, whose result document may be the one that is too large.
+                Some(crate::mql::error::codes::BSON_OBJECT_TOO_LARGE) => matches!(
                     self.operation,
-                    Some(
-                        "find"
-                            | "find_one"
-                            | "get_more"
-                            | "aggregate"
-                            | "count_documents"
-                            | "distinct"
-                            | "list_indexes"
-                            | "watch"
-                            | "watch_get_more"
+                    None | Some(
+                        "insert_one"
+                            | "insert_many"
+                            | "update_one"
+                            | "update_many"
+                            | "replace_one"
+                            | "bulk_write"
+                            | "find_one_and_update"
+                            | "find_one_and_replace"
                     )
                 ),
                 _ => false,
@@ -512,8 +513,10 @@ mod tests {
             assert!(command.is_document_too_large(), "{code}");
         }
         // BSONObjectTooLarge of a read is a result that does not fit: not a document to store.
-        let read = Error::new(ErrorKind::Command, "too large").with_code(10334, None).with_operation("aggregate");
-        assert!(!read.is_document_too_large());
+        for read in ["aggregate", "find", "get_more", "command", "find_one_and_delete"] {
+            let error = Error::new(ErrorKind::Command, "too large").with_code(10334, None).with_operation(read);
+            assert!(!error.is_document_too_large(), "{read}");
+        }
         assert!(!Error::new(ErrorKind::Write { index: None }, "x").with_code(11000, None).is_document_too_large());
         // The limit counts the stored document, with its `_id`: 16 MiB fits, one byte more does not.
         let mut document = bson::RawDocumentBuf::new();

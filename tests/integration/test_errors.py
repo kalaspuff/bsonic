@@ -133,6 +133,7 @@ async def test_a_document_too_large_for_the_server_is_refused_before_it_is_sent(
     assert caught.value.__cause__ is None
     assert isinstance(caught.value, bsonic.ValidationError)
     assert caught.value.operation == "insert_one"
+    assert caught.value._event_kind == "invalid_argument"  # type: ignore[attr-defined]
     assert "maxBsonObjectSize" in str(caught.value)
     assert "keep a reference" in str(caught.value)
     # {"_id": 1, "blob": b"..."}: 4 bytes of length, 9 of the id, 11 of the blob's header and a NUL.
@@ -208,6 +209,7 @@ async def test_updates_whose_document_would_be_too_large_are_refused_by_the_serv
         await collection.update_one({"_id": {"$eq": 1}}, {"$set": {"blob": b"x" * MAX_DOCUMENT}})
     assert isinstance(updated.value, bsonic.ValidationError)
     assert not isinstance(updated.value, bsonic.WriteError)
+    assert updated.value._event_kind == "write"  # type: ignore[attr-defined]  # what telemetry names it
     assert updated.value.code == code
     assert str(updated.value) == f"update_one: {prefix}Resulting document after update is larger than 16777216"
     with pytest.raises(bsonic.DocumentTooLargeError) as upserted:

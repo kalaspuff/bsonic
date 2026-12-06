@@ -158,6 +158,7 @@ pub fn error_in(py: Python<'_>, error: Error) -> PyErr {
 fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
     let retryable = error.is_retryable();
     let too_large = error.is_document_too_large();
+    let kind_name = error.kind.name();
     let err = match error.kind {
         _ if too_large => DocumentTooLargeError::new_err(error.to_string()),
         ErrorKind::Unsupported => PyErr::from_type(unsupported_feature_error(py)?.clone(), error.to_string()),
@@ -165,6 +166,11 @@ fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
     };
     let value = err.value(py);
     value.setattr(intern!(py, "retryable"), retryable)?;
+    if too_large {
+        // What the core's events call the error (`write`, `command`, `invalid_argument`): its class
+        // is a ValidationError whichever way it came, and telemetry names the way.
+        value.setattr(intern!(py, "_event_kind"), kind_name)?;
+    }
     let info = error.into_info();
     value.setattr(intern!(py, "message"), &info.message)?;
     value.setattr(intern!(py, "operation"), info.operation)?;
