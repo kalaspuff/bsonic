@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import pytest
 from pydantic import BaseModel
@@ -584,3 +584,19 @@ async def test_a_batch_write_leaves_the_containers_as_stored(models: bsonic.Clie
     edit_in_place(series, moment)
     await repository.batch_create([series])
     assert_stored_form(series, moment)
+
+
+class Point(NamedTuple):
+    at: datetime
+    label: str = ""
+
+
+async def test_a_named_tuple_in_an_any_value_is_left_as_it_is(models: bsonic.Client) -> None:
+    moment = datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=UTC)
+    loose = Loose(anything=(moment, "x"), either=[moment])
+    await models.model(Loose).create(loose)
+    assert loose.either[0].microsecond == 123000  # type: ignore[index]
+    assert loose.anything == (moment.replace(microsecond=123000), "x")
+    point = Loose(anything=Point(moment, "y"))
+    await models.model(Loose).create(point)  # (stored as an array; the instance keeps its own class)
+    assert isinstance(point.anything, Point)

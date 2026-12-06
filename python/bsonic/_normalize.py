@@ -18,6 +18,7 @@ from bsonic.attributes import MISSING
 
 #: The kinds whose values a read returns differently from how a program may hold them.
 _UTC = _dt.UTC
+_PLAIN = frozenset({tuple, set, frozenset})
 _LEAVES = frozenset({"datetime", "timedelta", "float", "decimal", "any"})
 _SEQUENCES = frozenset({"list", "tuple", "set", "frozenset"})
 
@@ -116,7 +117,7 @@ def _fix(kind: Any, value: Any) -> Any:
                     value[key] = fixed
         return value
     if form in ("set", "frozenset", "tuple"):
-        if isinstance(value, (set, frozenset, tuple)):
+        if type(value) in _PLAIN:  # (a NamedTuple or another subclass is not rebuilt from a list)
             items = [_fix(kind[1], item) for item in value]
             if any(new is not old for new, old in zip(items, value, strict=True)):
                 if type(value) is set:
@@ -207,7 +208,7 @@ def _fix_any(value: Any) -> Any:
             fixed = _fix_any(item)
             if fixed is not item:
                 value[key] = fixed
-    elif isinstance(value, (tuple, set, frozenset)):
+    elif type(value) in _PLAIN:
         items = [_fix_any(item) for item in value]
         if any(new is not old for new, old in zip(items, value, strict=True)):
             return type(value)(items)
