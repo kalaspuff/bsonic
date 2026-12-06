@@ -44,13 +44,13 @@ from typing import TYPE_CHECKING, Any
 
 import benchmark
 import bsonic
-from benchmark import BATCH, Call, Timing, compare, installed, rounded, values
+from benchmark import BATCH, Call, Timing, compare, installed, values
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-# What a round of the update and delete rows works on: instances that were read, and documents that
-# are inserted again before each round. Each library has documents of its own.
+# What a round of the update and delete rows works on, at most: instances that were read, and documents
+# that are inserted again before each round. Each library has documents of its own.
 WORK = 2_000
 LIBRARIES = (
     "bsonic models",
@@ -526,7 +526,8 @@ class Fixture:
     database: str
     emails: list[str]
     ids: list[bsonic.ObjectId]  # for the reads
-    work: list[bsonic.ObjectId]  # for the updates: WORK for each library
+    work: list[bsonic.ObjectId]  # for the updates: ``size`` for each library
+    size: int  # the instances of a round of the update and delete rows: WORK, fewer in a small collection
 
 
 async def fixture(arguments: argparse.Namespace, client: bsonic.Client) -> Fixture:
@@ -555,7 +556,10 @@ async def fixture(arguments: argparse.Namespace, client: bsonic.Client) -> Fixtu
         libraries.append(Odmantic(arguments.uri, arguments.database))
     libraries.append(PyMongoDicts(database))
     users = database["users"]
-    first = await users.find({}, projection=["_id"], limit=len(libraries) * WORK).to_list()
+    size = min(WORK, arguments.documents // len(libraries))
+    if size < 1:
+        raise SystemExit(f"--documents {arguments.documents} is too few: the update row needs one for each library")
+    first = await users.find({}, projection=["_id"], limit=len(libraries) * size).to_list()
     work = [bsonic.ObjectId(str(document["_id"])) for document in first]
     # The emails of the documents that the reads read.
     by_id = {
@@ -565,14 +569,14 @@ async def fixture(arguments: argparse.Namespace, client: bsonic.Client) -> Fixtu
         ).to_list()
     }
     emails = [by_id[object_id(each)] for each in ids]
-    return Fixture(libraries, pymongo, arguments.database, emails, ids, work)
+    return Fixture(libraries, pymongo, arguments.database, emails, ids, work, size)
 
 
 def assign(fixture: Fixture) -> None:
     for number, library in enumerate(fixture.libraries):
         library.ids = Turns([library.convert(each) for each in fixture.ids])
         library.emails = Turns(fixture.emails)
-        mine = fixture.work[number * WORK : (number + 1) * WORK]
+        mine = fixture.work[number * fixture.size : (number + 1) * fixture.size]
         library.work = Turns([library.convert(each) for each in mine])
 
 
@@ -623,13 +627,15 @@ async def run_rows(arguments: argparse.Namespace, fixture: Fixture) -> dict[str,
             await each.load()
 
     updaters: dict[str, Call] = {each.name: each.update for each in libraries}
-    results["change a field, save"] = await compare("change a field, save", updaters, rounds, seconds, reload, WORK)
+    results["change a field, save"] = await compare(
+        "change a field, save", updaters, rounds, seconds, reload, fixture.size
+    )
 
     results["count with a filter"] = await compare(
         "count with a filter", {each.name: each.count for each in libraries}, rounds, seconds
     )
 
-    doomed = [[object_id() for _ in range(WORK)] for _ in libraries]
+    doomed = [[object_id() for _ in range(fixture.size)] for _ in libraries]
     document = {**benchmark.plain(first)}
 
     async def refill() -> None:
@@ -640,7 +646,7 @@ async def run_rows(arguments: argparse.Namespace, fixture: Fixture) -> dict[str,
 
     try:
         results["delete one by id"] = await compare(
-            "delete one by id", {each.name: each.delete for each in libraries}, rounds, seconds, refill, WORK
+            "delete one by id", {each.name: each.delete for each in libraries}, rounds, seconds, refill, fixture.size
         )
     finally:
         await writes.drop()
@@ -665,20 +671,11 @@ def versions(server: bsonic.ServerVersion) -> list[str]:
     return lines
 
 
-def table(results: dict[str, dict[str, Timing]], columns: tuple[str, ...], clock: str) -> list[str]:
-    present = [column for column in columns if any(column in row for row in results.values())]
-    lines = ["| | " + " | ".join(present) + " |", "| --- |" + " ---: |" * len(present)]
-    for name, row in results.items():
-        cells = [rounded(getattr(row[column], clock)) if column in row else "" for column in present]
-        lines.append(f"| {name} | " + " | ".join(cells) + " |")
-    return lines
-
-
 def summary(results: dict[str, dict[str, Timing]]) -> str:
     every = (*LIBRARIES, "Beanie, set()")
-    lines = ["", "Client CPU per call:", "", *table(results, SUMMARY, "cpu")]
-    lines += ["", "Every variant, CPU per call:", "", *table(results, every, "cpu")]
-    lines += ["", "Every variant, time per call (round trips included):", "", *table(results, every, "wall")]
+    lines = ["", "Client CPU per call:", "", *benchmark.table(results, SUMMARY, "cpu")]
+    lines += ["", "Every variant, CPU per call:", "", *benchmark.table(results, every, "cpu")]
+    lines += ["", "Every variant, time per call (round trips included):", "", *benchmark.table(results, every, "wall")]
     return "\n".join(lines)
 
 
