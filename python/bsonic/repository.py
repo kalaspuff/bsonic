@@ -27,7 +27,7 @@ import inspect
 import secrets
 import types
 import typing
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload, override
 
@@ -83,6 +83,7 @@ from bsonic.models import (
     _unresolved,
 )
 from bsonic.query import DecodeErrorPolicy, Query
+from bsonic.refs import check_written, is_bound, refuse_unwritten
 from bsonic.session import Session
 
 if TYPE_CHECKING:
@@ -172,6 +173,25 @@ class _Kind:
     timed: bool
 
 
+class _WrittenIds:
+    """The ids of the instances that a batch or a transaction writes, made when a reference asks.
+
+    A reference to one of them is to an instance that is written: models without references never
+    ask.
+    """
+
+    __slots__ = ("_ids", "_targets")
+
+    def __init__(self, targets: Callable[[], Iterable[object]]) -> None:
+        self._targets = targets
+        self._ids: set[int] | None = None
+
+    def __contains__(self, key: object) -> bool:
+        if self._ids is None:
+            self._ids = {id(target) for target in self._targets()}
+        return key in self._ids
+
+
 @dataclass(slots=True)
 class _Prepared:
     """A write of one document, checked and encoded: its request, and what its answer means.
@@ -204,6 +224,9 @@ class _Prepared:
     conditions: Sequence[dict[str, Any]] = ()
     guards: Sequence[tuple[Condition, FieldError]] = ()
     shard: dict[str, Any] | None = None
+    #: References that the actions of an update hold to instances never written, as ``(path, instance)``
+    #: (checked again when the write is prepared: a batch or a transaction may write them by then).
+    unwritten: list[tuple[str, Any]] = dataclasses.field(default_factory=list)
 
     def request(self, database: str, name: str) -> BulkWriteSpec:
         """The write as ``CoreClient.bulk_write`` takes it, to the collection ``name`` of ``database``.
@@ -1120,7 +1143,7 @@ class Repository[M: _Persistence]:
                 return instance
             return await self._create(await self._prepare_create(instance, "create"), "create")
 
-    async def _prepare_create(self, instance: Any, method: str) -> _Prepared:
+    async def _prepare_create(self, instance: Any, method: str, queued: Container[int] | None = None) -> _Prepared:
         cls = self._own(instance, method)
         if _read_as(instance) & _PARTIAL:
             raise _partial_refused(instance, method)
@@ -1130,6 +1153,7 @@ class Repository[M: _Persistence]:
             await _run_hooks(instance, schema, "before_save")
         if schema.validators:
             _run_validators(instance, schema)
+        check_written(instance, schema, queued)
         now = _now() if kind.timed else None
         stamps = _stamps(kind, now, created=now)
         # What the encoding takes besides the slots: a model without stored properties needs no call.
@@ -1183,7 +1207,7 @@ class Repository[M: _Persistence]:
             await _run_hooks(instance, write.info.schema, "after_save", write)
             return instance
 
-    async def _prepare_put(self, instance: Any, method: str) -> _Prepared:
+    async def _prepare_put(self, instance: Any, method: str, queued: Container[int] | None = None) -> _Prepared:
         cls = self._own(instance, method)
         if _read_as(instance) & _PARTIAL:
             raise _partial_refused(instance, method)
@@ -1192,6 +1216,7 @@ class Repository[M: _Persistence]:
             await _run_hooks(instance, kind.schema, "before_save")
         if kind.schema.validators:
             _run_validators(instance, kind.schema)
+        check_written(instance, kind.schema, queued)
         raw = _get(instance, "_bsonic_raw")
         if kind.immutable and (raw is MISSING or raw is None) and _read_as(instance) & _READ_ONLY:
             fields = ", ".join(f"{cls.__name__}.{name}" for name in kind.immutable.values())
@@ -1270,19 +1295,22 @@ class Repository[M: _Persistence]:
                 "creates it, and condition= is for documents that exist"
             )
 
-    async def _prepare_save(self, instance: Any, condition: Condition | bool | None, method: str) -> _Prepared | None:
+    async def _prepare_save(
+        self, instance: Any, condition: Condition | bool | None, method: str, queued: Container[int] | None = None
+    ) -> _Prepared | None:
         """The write of what changed, the creation of a new instance, or ``None`` when nothing changed."""
         cls = self._own(instance, method)
         raw = _get(instance, "_bsonic_raw")
         if raw is MISSING or raw is None:
             _refuse_read_only(instance, method)
             self._check_save(instance, condition, method)
-            return await self._prepare_create(instance, method)
+            return await self._prepare_create(instance, method, queued)
         kind = self._kind(cls)
         schema = kind.schema
         await _run_hooks(instance, schema, "before_save")
         if schema.validators:
             _run_validators(instance, schema)
+        check_written(instance, schema, queued)
         loaded, as_read, baseline, old_keys = self._baseline(instance, kind, raw)
         computed = stored_values(schema, instance)
         current = _encode_values(schema, instance, computed, raw)
@@ -1735,7 +1763,8 @@ class Repository[M: _Persistence]:
         kind = self._kind(cls)
         if instance is None:
             _refuse_stored(kind, cls, f"{method}() by id")
-        update, array_filters, guards = self._compile_update(actions, cls, kind)
+        unwritten: list[tuple[str, Any]] = []
+        update, array_filters, guards = self._compile_update(actions, cls, kind, unwritten)
         write = _Prepared(
             "update",
             self,
@@ -1747,13 +1776,14 @@ class Repository[M: _Persistence]:
             upsert=upsert,
             conditions=_compiled(condition, model),
             guards=guards,
+            unwritten=unwritten,
         )
         if instance is None:
             write.id_value = target
             write.shard = self._shard_given(shard_key, method)
         return write
 
-    async def _prepare_update(self, write: _Prepared) -> _Prepared:
+    async def _prepare_update(self, write: _Prepared, queued: Container[int] | None = None) -> _Prepared:
         """Completes a planned update: runs the instance's ``before_update`` hooks and rules, and builds the filter.
 
         The model's rules across fields run when every action sets or removes a field
@@ -1761,6 +1791,13 @@ class Repository[M: _Persistence]:
         """
         instance = write.instance
         kind = write.info
+        if write.unwritten:
+            held = [
+                (path, found)
+                for path, found in write.unwritten
+                if not is_bound(found) and id(found) not in (queued or ())
+            ]
+            refuse_unwritten(write.cls, held)
         if instance is not None:
             _refuse_read_only(instance, "update")
             await _run_hooks(instance, kind.schema, "before_update")
@@ -1880,9 +1917,24 @@ class Repository[M: _Persistence]:
                     inserts.setdefault(spec.stored, spec.type.encode(values[spec.name], f"{name}.{spec.name}"))
 
     def _compile_update(
-        self, actions: Sequence[UpdateAction | RawPipeline], cls: type, kind: _Kind
+        self,
+        actions: Sequence[UpdateAction | RawPipeline],
+        cls: type,
+        kind: _Kind,
+        unwritten: list[tuple[str, Any]] | None = None,
     ) -> tuple[Any, list[dict[str, Any]], list[tuple[Condition, FieldError]]]:
-        """The update document (or pipeline), with ``updated_at`` and a new version, its array filters and guards."""
+        """The update document (or pipeline), with ``updated_at`` and a new version, its array filters and guards.
+
+        Actions that hold a reference to an instance never written are refused, or (with
+        ``unwritten``, a list) handed back in it for the caller to refuse when it sends the write.
+        """
+        held = unwritten if unwritten is not None else []
+        for action in actions:
+            if not isinstance(action, RawPipeline) and action._unwritten:
+                held.extend(action._unwritten)
+        if unwritten is None:
+            # An instance may have been written since the action was built.
+            refuse_unwritten(cls, [(path, found) for path, found in held if not is_bound(found)])
         stamps: dict[str, Any] = {}
         now = _now()
         if kind.updated_at is not None:

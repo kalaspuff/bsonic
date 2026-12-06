@@ -193,6 +193,85 @@ def _id_annotation(target: Any) -> Any:
     return _unwrap_attr(_own_hints(declared.owner, (name,))[name])
 
 
+# ---- references to instances that were never written ---------------------------------------
+
+
+def is_bound(instance: Any) -> bool:
+    """Whether a repository read or wrote the instance (it has a stored document)."""
+    from bsonic.attributes import MISSING
+    from bsonic.models import _get
+
+    for slot in ("_bsonic_repo", "_bsonic_raw"):
+        held = _get(instance, slot)
+        if held is not MISSING and held is not None:
+            return True
+    return False
+
+
+def find_unwritten(value: Any, path: str, queued: Any, found: list[tuple[str, Any]]) -> None:
+    """Adds to ``found`` the references in ``value`` that hold an instance never written, as ``(path, instance)``.
+
+    References, in lists, sets, tuples, dicts and the embedded documents that have some, are
+    looked at; a reference built from an id holds no instance and is never checked. An instance
+    in ``queued`` (ids of the instances a batch or transaction writes) counts as written.
+    """
+    from bsonic.models import _Persistence
+
+    kind = type(value)
+    if kind is Ref:
+        if value.fetched:
+            held = value.value
+            if isinstance(held, _Persistence) and not is_bound(held) and (queued is None or id(held) not in queued):
+                found.append((path, held))
+    elif kind in (list, tuple, set, frozenset):
+        for position, item in enumerate(value):
+            find_unwritten(item, f"{path}[{position}]", queued, found)
+    elif kind is dict:
+        for key, item in value.items():
+            find_unwritten(item, f"{path}[{key!r}]", queued, found)
+    elif not isinstance(value, _Persistence):
+        schema = type.__getattribute__(kind, "__dict__").get("__bsonic_schema__")
+        if schema is not None:
+            for name in schema.refs:
+                find_unwritten(getattr(value, name, None), f"{path}.{name}", queued, found)
+
+
+def refuse_unwritten(model: type, found: list[tuple[str, Any]]) -> None:
+    """Raises the :class:`~bsonic.ValidationError` for the references that ``find_unwritten`` found (none: returns)."""
+    if not found:
+        return
+    from bsonic._schema import raise_invalid
+    from bsonic.errors import FieldError
+
+    raise_invalid(
+        model,
+        [
+            FieldError(
+                path,
+                f"refers to an instance of {type(held).__name__} that was never written: create() it first (in a "
+                "batch or a transaction, write it in the same one)",
+            )
+            for path, held in found
+        ],
+    )
+
+
+def check_written(instance: Any, schema: Any, queued: Any = None) -> None:
+    """Refuses the instance of a model that holds a reference to an instance that was never written.
+
+    Raises:
+        ValidationError: A reference holds an instance that no repository read or wrote, and
+            that ``queued`` does not name.
+    """
+    refs = schema.refs
+    if not refs:
+        return
+    found: list[tuple[str, Any]] = []
+    for name in refs:
+        find_unwritten(getattr(instance, name, None), name, queued, found)
+    refuse_unwritten(type(instance), found)
+
+
 # ---- fetching many ----------------------------------------------------------------------------
 
 
