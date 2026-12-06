@@ -1176,7 +1176,9 @@ impl Client {
         document: RawDocumentBuf,
         session: Option<&Session>,
     ) -> Result<RawBson> {
-        let (document, id) = with_id(document).map_err(|error| error.with_operation("insert_one"))?;
+        let (document, id) = with_id(document)
+            .and_then(|(document, id)| validate::document_size(&document, "insert").map(|()| (document, id)))
+            .map_err(|error| error.with_operation("insert_one"))?;
         metrics::sent(document.as_bytes().len());
         let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
         self.write(self.single(Operation::InsertOne, namespace), namespace, session, move |session| {
@@ -1206,6 +1208,10 @@ impl Client {
             .into_iter()
             .map(with_id)
             .collect::<Result<Vec<_>>>()
+            .and_then(|stored| {
+                stored.iter().try_for_each(|(document, _)| validate::document_size(document, "insert"))?;
+                Ok(stored)
+            })
             .map_err(|error| error.with_operation("insert_many"))?
             .into_iter()
             .unzip();
@@ -1463,7 +1469,9 @@ impl Client {
         request: ReplaceRequest,
         session: Option<&Session>,
     ) -> Result<UpdateOutput> {
-        validate::replacement(&request.replacement).map_err(|error| error.with_operation("replace_one"))?;
+        validate::replacement(&request.replacement)
+            .and_then(|()| validate::document_size(&request.replacement, "replacement"))
+            .map_err(|error| error.with_operation("replace_one"))?;
         metrics::sent(request.replacement.as_bytes().len());
         let (backend, target) = (Arc::clone(&self.backend), namespace.clone());
         self.write(self.single(Operation::ReplaceOne, namespace), namespace, session, move |session| {
@@ -1491,7 +1499,9 @@ impl Client {
             Modification::Update { update: Update::Pipeline(stages), .. } => {
                 validate::pipeline(stages.iter().map(AsRef::as_ref))
             }
-            Modification::Replace(replacement) => validate::replacement(replacement),
+            Modification::Replace(replacement) => {
+                validate::replacement(replacement).and_then(|()| validate::document_size(replacement, "replacement"))
+            }
             Modification::Delete => Ok(()),
         }
         .map_err(|error| error.with_operation(operation.as_str()))?;

@@ -29,6 +29,7 @@ BsonicError
 │   └── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
 ├── ValidationError             an invalid request or value, refused before it is sent  .errors
 │   ├── InvalidDocumentError    a value that cannot be stored as BSON
+│   ├── DocumentTooLargeError   a document or update over the 16 MiB a server stores  .index
 │   └── DocumentDecodeError     a stored document that does not fit its model     .model .id .errors
 │       └── ChangeDecodeError   a change of a model's change stream that does not decode  .resume_token
 ├── FieldNotLoadedError         a field without a value (also an AttributeError)
@@ -72,6 +73,7 @@ BsonicError
 | `FieldNotLoadedError` | A field without a value was read: a projection left it out, or bsonic sets it on the first write (`created_at`). It is an `AttributeError`, so `getattr(user, "email", None)` and `hasattr()` work | Read the document with the field, or write it first |
 | `RefNotFetchedError` | `ref.value` of a reference (`bsonic.Ref`) that nothing fetched: reading the value never reads the database. A `LookupError`, not an `AttributeError` | `await ref.fetch()` first, or `await bsonic.fetch_refs(instances, Model.field)` for many; `ref.fetched` tells whether it holds its value |
 | `InvalidDocumentError` | A value BSON cannot store (a naive datetime, a set, an int over 64 bits, a key with NUL), named by its path (`document.tags[1]`) | Convert the value as the message says |
+| `DocumentTooLargeError` | A document over MongoDB's `maxBsonObjectSize` (16 MiB): the insert or replacement of one document (`insert_one`, `insert_many`, `replace_one`, `find_one_and_replace`) that bsonic refuses once it is encoded, before anything is sent (the driver's own check is the same; the writes of a batch go to the driver or the server), an update, `save()` or batch write that the server refuses (`BSONObjectTooLarge`, code 10334, or 17419 and 17420 for the document an update or upsert would store; `.code` and `.index`, the position in a batch, are set for those). A `ValidationError`, so handlers of that still catch it, and not a `WriteError`; in a transaction it comes in `TransactionCanceledError.errors` and `CancellationReason.error`, in a batch in `FailedWrite.error`. The message names the sizes, never the values | Answer 413, or store the large value elsewhere (GridFS, object storage) and keep a reference in the document |
 | `ServerError` | Base class of the server's refusals | Check `.code` and `.code_name` |
 | `CommandError` | A command failed (an unknown index name in a hint, a conflicting index, a bad operator, `shard_collection()` off a sharded cluster) | Fix the command; `.code` says why |
 | `WriteError` | A write was refused (document validation, say); `.index` is the position in an `insert_many` | Check `.code` and `.details` |

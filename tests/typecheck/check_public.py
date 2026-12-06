@@ -58,7 +58,12 @@ def errors(
         bsonic.TransactionConflictError("x"),
         refused,
     ]
-    validation_errors: list[bsonic.ValidationError] = [bsonic.InvalidDocumentError("x"), decode, change]
+    validation_errors: list[bsonic.ValidationError] = [
+        bsonic.InvalidDocumentError("x"),
+        bsonic.DocumentTooLargeError("x"),
+        decode,
+        change,
+    ]
     configuration_errors: list[bsonic.ConfigurationError] = [bsonic.UnsupportedTopologyError("x")]
     network_errors: list[bsonic.NetworkError] = [bsonic.ServerSelectionError("x")]
     not_implemented: NotImplementedError = bsonic.UnsupportedFeatureError("x")

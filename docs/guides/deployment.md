@@ -187,10 +187,12 @@ members, reads come from the primary at read concern `local`. What to decide
 ## Limits to design for
 
 - **A document is at most 16 MiB**, nested at most 100 levels deep: bsonic and the server refuse
-  more. Do not let one document grow without a bound: an array of every event of a user, every
-  comment of a thread, will reach it. Keep unbounded things in documents of their own, with a
-  reference (`user_id`), and bound what must stay embedded (`field(max_length=...)`, which is
-  checked on assignment and in update actions).
+  more with a `DocumentTooLargeError` (a `ValidationError`): an application that takes user
+  content catches it and answers 413, or moves the value to object storage and keeps a reference.
+  Do not let one document grow without a bound: an array of every event of a user, every comment
+  of a thread, will reach it. Keep unbounded things in documents of their own, with a reference
+  (`user_id`), and bound what must stay embedded (`field(max_length=...)`, which is checked on
+  assignment and in update actions).
 - **A collection has at most 64 indexes**, checked when a model's class is created; every index
   costs every write: declare what queries use ([Modeling](modeling.md#indexes)).
 - **Results are read in batches**: `all()` reads every document into memory, so use it for

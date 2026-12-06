@@ -2,7 +2,7 @@
 
 This file is for AI agents (and humans) changing bsonic itself.
 
-bsonic is a typed, async MongoDB ORM for Python with a Rust core, modelled on
+bsonic is a typed, async MongoDB ODM for Python with a Rust core, modelled on
 [dynamoxy](https://github.com/kalaspuff/dynamoxy): a Rust core (`crates/bsonic-core`), a thin
 PyO3 binding (`crates/bsonic-py` → `bsonic._core`) and the Python API (`python/bsonic`). Read
 [docs/architecture.md](docs/architecture.md) before any non-trivial change. It defines the

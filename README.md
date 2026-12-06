@@ -6,7 +6,7 @@
   bsonic
 </h1>
 
-**A typed, async MongoDB ORM for Python, with a Rust core.** Declare models with type hints (or
+**A typed, async MongoDB ODM (object-document mapper) for Python, with a Rust core.** Declare models with type hints (or
 pydantic) and get validated, atomic MongoDB access on the official driver, plus an in-memory
 MongoDB for your tests.
 

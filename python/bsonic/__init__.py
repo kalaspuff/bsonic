@@ -1,4 +1,4 @@
-"""bsonic: a typed, async MongoDB ORM for Python, powered by a Rust core.
+"""bsonic: a typed, async MongoDB ODM for Python, powered by a Rust core.
 
 Quick start::
 
@@ -127,6 +127,7 @@ from bsonic.errors import (
     DocumentAlreadyExistsError,
     DocumentDecodeError,
     DocumentNotFoundError,
+    DocumentTooLargeError,
     DuplicateKeyError,
     FailedWrite,
     FieldError,
@@ -248,6 +249,7 @@ __all__ = [
     "DocumentDecodeError",
     "DocumentDict",
     "DocumentNotFoundError",
+    "DocumentTooLargeError",
     "DuplicateKeyError",
     "EpochMillisCodec",
     "Event",

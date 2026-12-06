@@ -1,6 +1,6 @@
 # bsonic usage guide
 
-bsonic is a typed, async MongoDB ORM for Python with a Rust core. This guide is the compact
+bsonic is a typed, async MongoDB ODM for Python with a Rust core. This guide is the compact
 reference for writing applications with it, for developers and AI agents alike. It ships inside
 the package, so it always matches the installed version:
 
@@ -779,6 +779,7 @@ server errors add `.code`, `.code_name`, `.labels`, `.details`. Messages never q
 | Error | Raised when | What to do |
 | --- | --- | --- |
 | `ValidationError` | A value or request is invalid, before it is sent (`.errors`) | Fix the input |
+| `DocumentTooLargeError` | A `ValidationError`: a document or update over MongoDB's 16 MiB limit (before it is sent, or the server's `BSONObjectTooLarge`) | 413, or store the large value elsewhere and keep a reference |
 | `DocumentNotFoundError` | `get_or_raise()`, `one()`, `refresh()`, a write of a missing document (`.id`) | 404, or create it |
 | `DocumentAlreadyExistsError` | `create()` of a taken id | Another id, or `put()` |
 | `UniqueConstraintError` | A unique index refused a value (`.field`, `.fields`, `.index`, `.value`) | Ask for another value |

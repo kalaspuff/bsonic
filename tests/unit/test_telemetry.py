@@ -481,3 +481,22 @@ def test_without_opentelemetry_nothing_is_recorded() -> None:
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=False)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+async def test_a_cancelled_write_the_server_refused_as_too_large_is_reported_as_refused() -> None:
+    from bsonic.telemetry import handed_over
+
+    def answered(error: BaseException) -> asyncio.Future[Any]:
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        future.set_exception(error)
+        return future
+
+    refused = bsonic.DocumentTooLargeError("update_one: too large")
+    refused.code, refused._event_kind = 17419, "write"  # type: ignore[attr-defined]  # as the core's conversion sets them
+    event = handed_over("update_one", "db", "items", answered(refused))
+    assert event is not None
+    message, fields = event
+    assert "(refused)" in message
+    assert (fields["error"], fields["code"]) == ("write", "17419")
+    # Refused by bsonic before it was sent (no code): nothing was sent, so there is nothing to report.
+    assert handed_over("insert_one", "db", "items", answered(bsonic.DocumentTooLargeError("too large"))) is None

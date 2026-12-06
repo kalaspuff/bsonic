@@ -1,6 +1,6 @@
 # Getting started
 
-bsonic is a typed, async MongoDB ORM for Python with a Rust core. This release has the client,
+bsonic is a typed, async MongoDB ODM for Python with a Rust core. This release has the client,
 databases, collections and cursors; typed models, native or pydantic, that repositories read and
 write; typed aggregations, sessions and transactions, change streams, read preferences and
 concerns; and an in-memory MongoDB for tests.

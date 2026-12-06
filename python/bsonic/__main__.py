@@ -29,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         The exit status.
     """
-    parser = argparse.ArgumentParser(prog="bsonic", description="bsonic: a typed, async MongoDB ORM for Python.")
+    parser = argparse.ArgumentParser(prog="bsonic", description="bsonic: a typed, async MongoDB ODM for Python.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("guide", help="print the usage guide of this version (for developers and AI agents)")
     commands.add_parser("version", help="print the versions of bsonic, Python and the platform")

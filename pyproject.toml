@@ -4,13 +4,13 @@ build-backend = "maturin"
 
 [project]
 name = "bsonic"
-description = "A typed, async MongoDB ORM for Python with a Rust core."
+description = "A typed, async MongoDB ODM for Python with a Rust core."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Carl Oscar Aaro", email = "hello@carloscar.com" }]
-keywords = ["mongodb", "bson", "orm", "asyncio", "pydantic", "rust", "opentelemetry"]
+keywords = ["mongodb", "bson", "odm", "orm", "asyncio", "pydantic", "rust", "opentelemetry"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Framework :: AsyncIO",

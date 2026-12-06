@@ -5,7 +5,7 @@ Status: Accepted (amends the [API design](../design/api.md)'s sections 3.6 and 1
 ## Context
 
 Applications keep relations between documents: an order's customer, a post's tags, a category's
-parent. A backend studied for a move to bsonic had 17 reference fields across 10 models. Its ORM
+parent. A backend studied for a move to bsonic had 17 reference fields across 10 models. Its ODM
 loaded them eagerly on every read (a `$lookup` each time) and saved them in cascade; its code carried
 28 `cast()`s around those fields, and its GraphQL resolvers read them one at a time in loops (N+1
 reads). bsonic's design keeps loading explicit (section 16: no references that load themselves), and

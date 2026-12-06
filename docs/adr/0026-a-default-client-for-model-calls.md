@@ -15,7 +15,7 @@ whose context never reaches request handlers. The client stayed positional-only 
 version could make it optional without changing any call.
 
 Most applications have one client per process and pass it to every model call. Code ported from
-ORMs with one global connection has hundreds of model calls and no client at hand. The maintainer
+ODMs with one global connection has hundreds of model calls and no client at hand. The maintainer
 decided (2026-12-05) to offer both a scoped default and a process-wide one, while a client
 passed explicitly still wins. dynamoxy gets the same feature with the same names and rules
 ([dynamoxy#264](https://github.com/kalaspuff/dynamoxy/pull/264), its ADR 0029), so that the two
