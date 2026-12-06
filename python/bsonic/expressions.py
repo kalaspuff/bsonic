@@ -1086,7 +1086,7 @@ class Path[T]:
         path = _path(self)
         other = path._renamed("rename_to", key)
         field = path._field_spec()
-        if field is not None and len(path._stored) == 1 and field.missing[0] == "required":
+        if field is not None and field.missing[0] == "required":
             raise _refuse(path, "the field is required: documents without it could not be read")
         return UpdateAction("$rename", path, _Rename(True, other), path._parent_guard())
 
@@ -1112,15 +1112,27 @@ class Path[T]:
         problem = check_key(key)
         if problem is not None:
             raise ValueError(f"{self!r}.{what}({key!r}): {problem}")
-        if key == self._stored[-1]:
+        stored = self._stored
+        if key == stored[-1]:
             raise ValueError(f"{self!r}.{what}({key!r}): that is the field's own key")
-        if len(self._stored) == 1 and self._model is not None and self._root == _ABSOLUTE:
-            declared = schema_of(self._model).by_stored.get(key)
-            if declared is not None or key == "_id":
-                owner = "the id" if key == "_id" else f"the stored name of {self._model.__name__}.{declared.name}"  # type: ignore[union-attr]
-                raise ValueError(
-                    f"{self!r}.{what}({key!r}): {key!r} is {owner}; rename to or from a key no field declares"
-                )
+        if self._positional():
+            raise TypeError(f"{self!r}.{what}(): MongoDB cannot rename a field of an array element")
+        for depth in range(1, len(stored)):
+            holder = _unwrap(_walk(self, stored[:depth])[1])
+            if holder is not None and holder.form in _ARRAYS:
+                raise TypeError(f"{self!r}.{what}(): MongoDB cannot rename a field of an array element")
+        if self._model is not None and self._root == _ABSOLUTE:
+            if len(stored) == 1:
+                classes: tuple[type, ...] = (self._model,)
+            else:
+                classes = _documents_of(_walk(self, stored[:-1])[1])
+            for cls in classes:
+                declared = schema_of(cls).by_stored.get(key)
+                if declared is not None or (len(stored) == 1 and key == "_id"):
+                    owner = "the id" if declared is None else f"the stored name of {cls.__name__}.{declared.name}"
+                    raise ValueError(
+                        f"{self!r}.{what}({key!r}): {key!r} is {owner}; rename to or from a key no field declares"
+                    )
         return key
 
     def _writable(self, what: str) -> None:

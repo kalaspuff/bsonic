@@ -932,7 +932,7 @@ def test_rename_refuses_keys_that_are_operators_paths_or_other_fields() -> None:
         User.age.rename_to("score")
     with pytest.raises(ValueError, match=r"stored name of User\.name"):
         User.age.rename_from("n")
-    with pytest.raises(ValueError, match="is the id"):
+    with pytest.raises(ValueError, match=r"stored name of User\.id"):
         User.age.rename_from("_id")
     with pytest.raises(TypeError, match="the id cannot change"):
         User.id.rename_to("x")
@@ -943,3 +943,44 @@ def test_rename_refuses_keys_that_are_operators_paths_or_other_fields() -> None:
     with pytest.raises(TypeError, match="through an array"):
         User.lines.parts.rename_to("x")  # type: ignore[attr-defined]
     assert updated(User.email.rename_from("mail")) == {"$rename": {"mail": "email"}}
+
+
+class Town(bsonic.Document):
+    city: Attr[str]
+    town: Attr[str] = field(default="")
+    note: Attr[str] = field(default="")
+
+
+class Resident(bsonic.Model, collection="residents"):
+    nick: Attr[str] = field(default="")
+    home: Attr[Town | None] = field(default=None)
+    homes: Attr[list[Town]] = field(default_factory=list)
+
+
+def test_renames_look_inside_embedded_documents_and_refuse_array_elements() -> None:
+    with pytest.raises(ValueError, match=r"the stored name of Town\.town"):
+        Resident.home.city.rename_from("town")
+    with pytest.raises(ValueError, match=r"the stored name of Town\.city"):
+        Resident.home.note.rename_to("city")
+    with pytest.raises(ValidationError, match="the field is required"):
+        Resident.home.city.rename_to("x")
+    assert compile_update([Resident.home.note.rename_to("remark")], Resident).update == {
+        "$rename": {"home.note": "home.remark"}
+    }
+    for path in (Resident.homes[0].note, Resident.homes.each().note, Resident.homes.where(Town.city == "x").note):
+        with pytest.raises(TypeError, match="cannot rename a field of an array element"):
+            path.rename_to("remark")
+        with pytest.raises(TypeError, match="cannot rename a field of an array element"):
+            path.rename_from("remark")
+
+
+async def test_rename_is_refused_in_an_upsert() -> None:
+    from bsonic.testing import memory_client
+
+    async with memory_client() as client:
+        with pytest.raises(ValueError, match=r"\$rename moves keys of a document that exists"):
+            await client.model(Resident).update(ObjectId(), Resident.nick.rename_from("old"), upsert=True)
+        with pytest.raises(ValueError, match=r"\$rename moves keys of a document that exists"):
+            await client.model(Resident).find_one_and_update(
+                Resident.nick == "x", Resident.nick.rename_from("old"), upsert=True
+            )
