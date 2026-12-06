@@ -15,37 +15,37 @@ dict, and `model_dump()` to write):
 
 | | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | bsonic dicts | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| get one by id | 99 µs | 99 µs | 100 µs | 94 µs | 137 µs | 139 µs | 141 µs |
-| find 100 | 282 µs | 311 µs | 413 µs | 263 µs | 336 µs | 459 µs | 520 µs |
-| find 10,000 | 20.5 ms | 30.4 ms | 40.0 ms | 19.7 ms | 26.2 ms | 41.7 ms | 60.3 ms |
-| find 100,000 | 238 ms | 372 ms | 475 ms | 231 ms | 357 ms | 510 ms | 1,049 ms |
-| insert one | 102 µs | 105 µs | | 88 µs | 129 µs | 145 µs | 137 µs |
-| insert 1,000 in one call | 6.1 ms | 7.5 ms | | 1.4 ms | 3.8 ms | 11.9 ms | 7.5 ms |
+| get one by id | 101 µs | 102 µs | 104 µs | 97 µs | 138 µs | 140 µs | 143 µs |
+| find 100 | 287 µs | 316 µs | 418 µs | 264 µs | 335 µs | 458 µs | 519 µs |
+| find 10,000 | 20.6 ms | 29.3 ms | 38.9 ms | 20.2 ms | 25.7 ms | 41.1 ms | 60.5 ms |
+| find 100,000 | 238 ms | 361 ms | 462 ms | 239 ms | 335 ms | 499 ms | 1,004 ms |
+| insert one | 107 µs | 112 µs | | 95 µs | 126 µs | 144 µs | 137 µs |
+| insert 1,000 in one call | 6.5 ms | 8.6 ms | | 1.4 ms | 3.8 ms | 11.9 ms | 7.5 ms |
 
-**Reads.** bsonic builds 100,000 models with 238 ms of the client's CPU: a third less than PyMongo
-spends on dicts of the same documents (357 ms), less than half of what dataclasses built from them
-take (510 ms), and under a quarter of what pydantic's `model_validate()` takes (1,049 ms). A model
-costs bsonic about what a dict does (231 ms): what is left per document is allocating the objects
+**Reads.** bsonic builds 100,000 models with 238 ms of the client's CPU: almost a third less than
+PyMongo spends on dicts of the same documents (335 ms), less than half of what dataclasses built from them
+take (499 ms), and under a quarter of what pydantic's `model_validate()` takes (1,004 ms). A model
+costs bsonic about what a dict does (239 ms): what is left per document is allocating the objects
 Python needs anyway. A read decodes exactly, refusing what does not fit the model, rather than
 validating the values again: they were checked when they were written.
 
-**Pydantic models.** bsonic builds 100,000 `bsonic.PydanticModel`s with 372 ms, about as much as
-PyMongo's dicts take and 35% of what `model_validate()` of them takes: the model's plan decodes
+**Pydantic models.** bsonic builds 100,000 `bsonic.PydanticModel`s with 361 ms, a little more than
+PyMongo's dicts take and 36% of what `model_validate()` of them takes: the model's plan decodes
 each value exactly and sets the instance's state as `model_construct()` does, so pydantic
-validates nothing again. They cost 1.3 µs per document more than native models, for the
+validates nothing again. They cost 1.2 µs per document more than native models, for the
 `__dict__` and the set of fields that each pydantic instance has. A model that pydantic validates
 on reads (one with validators, or `validate_reads=True`: [pydantic models](pydantic.md#reads-exact-or-validated))
-takes 475 ms: Rust decodes the values as for the others, and pydantic's validation of them adds
+takes 462 ms: Rust decodes the values as for the others, and pydantic's validation of them adds
 1.0 µs per document. The writes column for those is empty: they write as the others do.
 
 **Writes** build their objects first, as an application does: bsonic's models and pydantic's
 check every value as they are made, and a dataclass becomes a dict with `asdict()`. Of the
-6.1 ms that 1,000 bsonic models took, building and checking the instances took about 2.1 ms and
-`batch_create()` 3.5 ms (measured apart, with the same documents): it runs each instance's hooks
+6.5 ms that 1,000 bsonic models took, building and checking the instances took about 2.2 ms and
+`batch_create()` 3.8 ms (measured apart, with the same documents): it runs each instance's hooks
 and model validators, sets its automatic fields, encodes it, and binds it to the document it
 stored, which an `insert_many()` of dicts (1.4 ms) does not. A model's constructor is written out
 for its fields as its first instance is built, and sets a value that its check would keep as it is
-(a `str` for a `str` field, say) without running the check. Pydantic models write in 7.5 ms,
+(a `str` for a `str` field, say) without running the check. Pydantic models write in 8.6 ms,
 pydantic validating them as they are built.
 
 The documents have 10 fields, one of them an embedded document of four (about 310 bytes of BSON
@@ -57,14 +57,14 @@ per call, round trips to a server on the same machine included, follows the same
 
 | | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | bsonic dicts | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| get one by id | 155 µs | 154 µs | 155 µs | 153 µs | 185 µs | 187 µs | 189 µs |
-| find 100 | 361 µs | 390 µs | 493 µs | 357 µs | 405 µs | 528 µs | 587 µs |
-| find 10,000 | 22.3 ms | 32.4 ms | 42.1 ms | 21.3 ms | 28.0 ms | 43.6 ms | 62.2 ms |
-| find 100,000 | 257 ms | 390 ms | 494 ms | 249 ms | 376 ms | 529 ms | 1,067 ms |
-| insert one | 161 µs | 162 µs | | 151 µs | 178 µs | 194 µs | 185 µs |
-| insert 1,000 in one call | 7.8 ms | 9.3 ms | | 3.0 ms | 5.4 ms | 13.4 ms | 9.1 ms |
+| get one by id | 153 µs | 153 µs | 155 µs | 149 µs | 186 µs | 187 µs | 190 µs |
+| find 100 | 366 µs | 396 µs | 498 µs | 356 µs | 403 µs | 525 µs | 587 µs |
+| find 10,000 | 22.5 ms | 31.2 ms | 40.9 ms | 22.0 ms | 27.6 ms | 43.0 ms | 62.4 ms |
+| find 100,000 | 257 ms | 379 ms | 481 ms | 258 ms | 354 ms | 518 ms | 1,022 ms |
+| insert one | 165 µs | 170 µs | | 155 µs | 175 µs | 194 µs | 186 µs |
+| insert 1,000 in one call | 8.3 ms | 10.4 ms | | 3.0 ms | 5.4 ms | 13.4 ms | 9.1 ms |
 
-Measured in December 2026 with bsonic 0.1.0, PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15.0, against a
+Measured in December 2026 with bsonic 0.2.0, PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15.0, against a
 standalone MongoDB 9.0.8 on the same machine, a VM on Apple silicon with 4 CPUs, with bsonic built
 as it is published (`--profile dist`). Numbers on other machines differ; the ratios are what to
 compare.
