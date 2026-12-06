@@ -563,7 +563,10 @@ class Query[M: _Persistence]:
     def _load_one(self, data: bytes) -> Any:
         """One document as what the query reads (``DocumentDecodeError`` when it does not fit)."""
         if self._into is None and not self._read():
-            return self._repository._load(data)
+            try:
+                return self._repository._load(data)
+            except DocumentDecodeError as error:
+                raise self._repository._located(error) from None
         return self._load_batch(_core.RawBatch.from_documents([data]), "raise")[0]
 
     def _filter(self, conditions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
