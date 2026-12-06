@@ -162,10 +162,50 @@ Assigning checks the assigned field only; `validate()` checks every field again 
 to after validation, say) and the model validators. An assignment that breaks a rule across fields
 (`booking.ends = booking.starts`) is refused when the instance is next written.
 
-These rules guard the writes that hold the whole document (`create()`, `save()`, `put()`): update
-actions (`update()`, `update_many()`, writes by id) are applied by the server without them, so put a
-rule they must keep in `condition=` ([Conditions as business
-rules](constraints-and-concurrency.md#conditions-as-business-rules)).
+These rules guard the writes that hold the whole document (`create()`, `save()`, `put()`), and an
+`update()` of an instance whose actions all set or remove fields (`Booking.ends.set(...)`,
+`.remove()`, paths into embedded documents): it runs them on the instance with those values
+applied, as assigning the fields and calling `save()` would, and a rule that refuses raises
+`ValidationError` and sends nothing. They see the instance's view of the document, as before
+`save()`. Other updates are applied by the server without them, since only the server knows what
+they store: increments and other actions (`increment()`, `append()`, ..., or one of them next to a
+`set()`), pipelines, updates by id, `update_many()` and `find_one_and_update()`. Put a rule those
+must keep in `condition=`, which the server checks in the same write ([Conditions as business
+rules](constraints-and-concurrency.md#conditions-as-business-rules)), or change the instance and
+`save()` it.
+
+<!-- check: script -->
+```python
+import asyncio
+
+import bsonic
+from bsonic import Attr
+
+
+class Slot(bsonic.Model, collection="slots"):
+    starts: Attr[int]
+    ends: Attr[int]
+
+    @bsonic.validator
+    def ends_after_start(self) -> None:
+        if self.ends <= self.starts:
+            raise ValueError("ends must be after starts")
+
+
+async def main() -> None:
+    async with bsonic.testing.memory_client() as client:
+        slot = await Slot.create(client, starts=9, ends=10)
+        try:
+            await slot.update(Slot.ends.set(8))  # a set: the rules run, and nothing is sent
+        except bsonic.ValidationError as error:
+            print(error)  # Slot is invalid: ends must be after starts
+        await slot.update(Slot.starts.increment(5))  # only the server knows the result: applied
+        assert (slot.starts, slot.ends) == (14, 10)
+        await slot.update(Slot.ends.set(20), condition=Slot.starts < 20)  # the server checks it
+
+
+asyncio.run(main())
+```
 
 Reads do not validate again: what bsonic wrote was validated, and decoding checks every type
 exactly ([Changing shapes](#changing-shapes)), so a read keeps values as they were stored. For a

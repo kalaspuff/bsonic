@@ -54,6 +54,7 @@ from bsonic.errors import (
     BsonicError,
     CancellationReason,
     ConditionalCheckFailedError,
+    DocumentDecodeError,
     DocumentNotFoundError,
     DuplicateKeyError,
     InvalidResponseError,
@@ -66,6 +67,7 @@ from bsonic.repository import (
     _UNCHECKED,
     Repository,
     _after_load,
+    _applied_unread,
     _compiled,
     _forget,
     _remember,
@@ -652,7 +654,10 @@ async def _settle(planned: Sequence[_Planned], written: _Written) -> None:
             object.__setattr__(instance, "_bsonic_raw", None)
         elif write.kind == "update":
             if data is not None:
-                repository._refill(instance, data)
+                try:
+                    repository._refill(instance, data)
+                except DocumentDecodeError as error:
+                    raise _applied_unread(error, "update() in a transaction") from error
                 if repository._loads:
                     _after_load(instance)
         else:

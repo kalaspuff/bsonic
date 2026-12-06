@@ -174,6 +174,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   runtime's lock either. A `bsonic.testing.MemoryStore` created before a fork now raises
   `ShutdownError` in the child, as clients do, rather than wait for a lock that a command of the
   parent held: create a new store in the child.
+- **Rules across fields and `update()`** ([ADR 0037](docs/adr/0037-rules-across-fields-before-updates-of-instances.md)):
+  an `update()` of an instance whose actions all set or remove fields (`set()`, `remove()`, paths
+  into embedded documents) runs the model's `@bsonic.validator` methods, or a `PydanticModel`'s
+  model validators, on the instance with those values applied, before anything is sent, as
+  assigning the fields and calling `save()` would; a rule that refuses raises `ValidationError` and
+  sends nothing, in a `BatchWriter` and a transaction too. Such an update that broke a rule was
+  applied before, and on a pydantic model then failed to read its result. Other updates
+  (increments and the other actions, pipelines, updates by id, `update_many()`,
+  `find_one_and_update()`) cannot run the rules, since only the server knows their result: when
+  the document one of them returns does not fit the model, its `DocumentDecodeError` now says that
+  the update was applied, so that it is not sent again
+  ([#109](https://github.com/kalaspuff/bsonic/issues/109)).
 - **pytest plugin**: `bsonic_index_modules` imports the modules it names, so that models first
   imported after the fixture ran get their indexes (a test of a unique constraint passed its
   duplicate write without them), and a name that cannot be imported, or a module that defines no
