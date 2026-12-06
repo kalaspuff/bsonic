@@ -7,6 +7,13 @@
 //! would wait for threads that are gone). Clients created before a fork refuse to work in
 //! the child (see `PyCoreClient::client`).
 //!
+//! A child must never wait for a lock that a thread of the parent may have held at `fork()`: that
+//! thread is not in the child, and the lock stays held for good ([`bsonic_core::fork`]). The
+//! runtime's threads therefore never take [`RUNTIME`]'s lock (they use [`Handle::try_current`]),
+//! which only threads attached to Python take, and fork() runs while the thread that forks holds
+//! the GIL, or, without one, once every other thread has stopped at a safe point, so after
+//! releasing it. What the runtime's threads lock, a child replaces instead ([`reset_after_fork`]).
+//!
 //! The runtime is shut down by an `atexit` hook ([`shutdown`]), before the interpreter
 //! starts finalizing; afterwards every awaitable raises `ShutdownError`.
 //!
@@ -42,23 +49,26 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::once::Cache;
 use parking_lot::Mutex;
+use pyo3::IntoPyObjectExt;
 #[cfg(unix)]
 use pyo3::exceptions::PyNotImplementedError;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyWeakrefReference};
-use pyo3::{IntoPyObjectExt, intern};
-use std::sync::LazyLock;
+
+use crate::once::intern;
 use tokio::runtime::{Builder, Handle, Runtime};
 
+use bsonic_core::fork::PerProcess;
 use bsonic_core::tracker::{self, Tracker};
 use tokio::task::JoinHandle;
 
 use crate::errors::{BsonicError, ShutdownError};
 
-/// The runtime and the process that created it.
+/// The runtime and the process that created it. Locked only by threads attached to Python (see
+/// the module's documentation on fork()).
 static RUNTIME: Mutex<Option<(u32, Runtime)>> = Mutex::new(None);
 /// After [`shutdown`]: the handle of the stopped runtime (spawning on it cancels the task).
 static STOPPED: Mutex<Option<Handle>> = Mutex::new(None);
@@ -144,18 +154,20 @@ pub fn drop_elsewhere<T: Send + 'static>(value: T) {
     drop(handle().spawn_blocking(move || drop(value)));
 }
 
-/// Forgets the runtime inherited from a parent process (called after `fork()`), and the cancelled
-/// calls and detached writes in progress there, which never end in the child.
+/// The runtime's handle for a caller that may be one of its threads: theirs without taking
+/// [`RUNTIME`]'s lock, which a fork() child could find held for good if they took it.
+fn handle_here() -> Handle {
+    Handle::try_current().unwrap_or_else(|_| handle())
+}
+
+/// Gives a child process forked with `fork()` its own trackers of cancelled calls and detached
+/// writes: those of the parent never end in the child, and a thread of the parent may have held
+/// their locks at the moment of fork(), which would then stay held for good. Called in the child
+/// (an `os.register_at_fork` hook), it locks nothing; the first call made there forgets the
+/// inherited runtime ([`handle_for`]).
 pub fn reset_after_fork() {
-    ABORTED.reset();
-    tracker::detached_writes().reset();
-    let pid = std::process::id();
-    let mut guard = RUNTIME.lock();
-    if guard.as_ref().is_some_and(|(owner, _)| *owner != pid)
-        && let Some((_, inherited)) = guard.take()
-    {
-        std::mem::forget(inherited);
-    }
+    ABORTED.after_fork();
+    tracker::reset_after_fork();
 }
 
 // ---- results --------------------------------------------------------------------------------
@@ -287,7 +299,7 @@ impl Shared {
                     // No byte is pending (ENOBUFS, ENOMEM, ...): the calls finishing later would
                     // not write one either, so write it again until it is.
                     let shared = Arc::clone(self);
-                    handle().spawn(async move {
+                    handle_here().spawn(async move {
                         let mut delay = std::time::Duration::from_millis(1);
                         loop {
                             tokio::time::sleep(delay).await;
@@ -304,7 +316,7 @@ impl Shared {
             }
             Some(Wake::Threadsafe { .. }) => {
                 let shared = Arc::clone(self);
-                handle().spawn_blocking(move || {
+                handle_here().spawn_blocking(move || {
                     // Nothing may touch Python once the interpreter is exiting.
                     if is_shut_down() {
                         return;
@@ -499,8 +511,9 @@ fn write_wakeup(writer: &mut impl Write) -> bool {
 
 /// Rust tasks of cancelled calls that have not stopped yet: an aborted task stops at its next
 /// await point, on a thread of the runtime, and a write that was sent goes on detached from there
-/// ([`tracker::detached_writes`]). [`writes_ended`] waits for both.
-static ABORTED: LazyLock<Arc<Tracker>> = LazyLock::new(Arc::default);
+/// ([`tracker::detached_writes`]). [`writes_ended`] waits for both. One per process
+/// ([`reset_after_fork`]).
+static ABORTED: PerProcess<Tracker> = PerProcess::new(Tracker::new());
 
 /// Done callback of a call's future: aborts the Rust task when the future is cancelled.
 #[pyclass(frozen, module = "bsonic._core")]
@@ -521,7 +534,7 @@ impl Canceller {
                 task.abort();
                 // Tracked until it stopped (a forked child never sees its parent's tasks stop).
                 if !task.is_finished() && self.pid == std::process::id() && !is_shut_down() {
-                    let ticket = ABORTED.begin();
+                    let ticket = ABORTED.get().begin();
                     handle_for(self.pid).spawn(async move {
                         let _ = task.await;
                         drop(ticket);
@@ -544,9 +557,9 @@ thread_local! {
     static THREAD: Arc<()> = Arc::new(());
 }
 
-static GET_RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static GET_RUNNING_LOOP: Cache<Py<PyAny>> = Cache::new();
 /// Ports by event loop (a `weakref.WeakKeyDictionary`), for threads switching between loops.
-static PORTS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static PORTS: Cache<Py<PyAny>> = Cache::new();
 
 fn ports(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     PORTS
@@ -576,7 +589,7 @@ fn port_for<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<'py
             port
         }
         _ => {
-            release_closed(registry)?;
+            release_closed(registry, pid)?;
             let port = create_port(event_loop, pid)?;
             registry.set_item(event_loop, &port)?;
             port
@@ -603,7 +616,11 @@ fn port_for<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<'py
 /// It goes over a copy of the registry's dict (weak references to loops, and their ports), taken
 /// in one step: before Python 3.15 `WeakKeyDictionary.items()` iterates the dict itself in Python
 /// code, so another thread that registers its loop in between makes it raise `RuntimeError`.
-fn release_closed(registry: &Bound<'_, PyAny>) -> PyResult<()> {
+///
+/// A process forked with `fork()` leaves the ports of its parent (`pid` is not theirs) as they
+/// are: their calls never finish in the child, and the runtime's threads of the parent may have
+/// held their locks at the moment of fork() (as a call finished), which would stay held for good.
+fn release_closed(registry: &Bound<'_, PyAny>, pid: u32) -> PyResult<()> {
     let py = registry.py();
     let entries = registry.getattr(intern!(py, "data"))?.cast_into::<PyDict>()?.copy()?;
     let mut closed = Vec::new();
@@ -612,6 +629,7 @@ fn release_closed(registry: &Bound<'_, PyAny>) -> PyResult<()> {
         let event_loop = reference.call0()?;
         if !event_loop.is_none()
             && let Ok(port) = port.cast_into::<Port>()
+            && port.get().pid == pid
             && releasable(port.get(), &this)
             && event_loop.call_method0(intern!(py, "is_closed"))?.is_truthy()?
         {
@@ -729,9 +747,10 @@ where
 pub fn writes_ended(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     // Marked now: a call cancelled before this ran its canceller first (asyncio runs a future's
     // callbacks in order, and the canceller is its first), so it is begun by now.
-    let aborted = ABORTED.mark();
+    let aborted = ABORTED.get();
+    let mark = aborted.mark();
     future_into_py(py, async move {
-        ABORTED.ended_before(aborted).await;
+        aborted.ended_before(mark).await;
         // Marked once those stopped: a write that was sent began to finish detached as it stopped.
         let detached = tracker::detached_writes();
         detached.ended_before(detached.mark()).await;

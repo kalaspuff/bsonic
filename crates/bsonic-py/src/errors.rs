@@ -26,12 +26,12 @@
 //! The native classes name `bsonic.errors` as their module: it re-exports them, so tracebacks
 //! show the public name and `pickle` finds them there.
 
+use crate::once::Cache;
+use crate::once::intern;
 use bsonic_core::{Error, ErrorKind};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyNotImplementedError};
-use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyTuple, PyType};
 
 use crate::codec::decode_document;
@@ -103,7 +103,7 @@ create_exception!(bsonic.errors, ShutdownError, BsonicError, "The client is clos
 
 /// `UnsupportedFeatureError`, a `BsonicError` and a `NotImplementedError` (which a native
 /// exception class cannot derive from both): made once, as a Python class.
-static UNSUPPORTED_FEATURE_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static UNSUPPORTED_FEATURE_ERROR: Cache<Py<PyType>> = Cache::new();
 
 /// The class of errors of what the backend does not implement (`ErrorKind::Unsupported`).
 fn unsupported_feature_error(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {

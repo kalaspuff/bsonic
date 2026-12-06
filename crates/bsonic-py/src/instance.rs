@@ -18,14 +18,14 @@
 //! class's `tp_alloc`, slot writes and reads at offsets) was declined: a bug there would crash the
 //! process rather than raise (docs/adr/0018-no-unsafe-code.md).
 
+use crate::once::Cache;
+use crate::once::intern;
 use pyo3::exceptions::PyAttributeError;
-use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyString, PyType};
 
 /// `object.__new__`, `__setattr__`, `__delattr__` and `__getattribute__`, looked up once.
-static OBJECT: PyOnceLock<[Py<PyAny>; 4]> = PyOnceLock::new();
+static OBJECT: Cache<[Py<PyAny>; 4]> = Cache::new();
 
 fn object_methods(py: Python<'_>) -> PyResult<&'static [Py<PyAny>; 4]> {
     OBJECT.get_or_try_init(py, || {

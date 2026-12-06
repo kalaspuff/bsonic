@@ -92,7 +92,7 @@ BsonicError
 | `OperationTimeoutError` | The client's `timeout` or the server's `max_time` (code 50) ran out; a write whose time ran out after it was sent raises `WriteOutcomeUnknownError` instead | Retry, or give it more time (a write was not applied) |
 | `AuthenticationError` | The server refused the credentials (code 18) | Check the user, password and `auth_source` |
 | `InvalidResponseError` | A reply bsonic cannot read (a datetime outside years 1-9999, a DBPointer) | Convert the stored value, or report a bug |
-| `ShutdownError` | The client is closed, was created before `fork()`, or the interpreter is exiting | Create a new `Client` |
+| `ShutdownError` | The client is closed, it (or the `bsonic.testing.MemoryStore` it uses) was created before `fork()`, or the interpreter is exiting | Create a new `Client` (and store) |
 | `UnsupportedFeatureError` | The in-memory MongoDB of `bsonic.testing` does not implement what the call asks for (a query operator, a pipeline stage, an expression operator, an option such as a collation, change streams); the message names it. It is a `NotImplementedError` too | Run the test against a MongoDB server (see [Testing](../guides/testing.md)) |
 
 Validation errors of models list their problems in `.errors`, one `FieldError` each:

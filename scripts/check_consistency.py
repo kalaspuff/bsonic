@@ -425,6 +425,21 @@ def no_mongodb_binaries_in_the_repository() -> Iterator[str]:
                 yield f"{path.relative_to(ROOT)}: MongoDB binaries must not be in the repository"
 
 
+@check
+def the_binding_caches_survive_fork() -> Iterator[str]:
+    # PyO3's PyOnceLock (and its intern!) mark a cell as being filled while they wait for the GIL: a
+    # fork() in between leaves the child waiting for it forever (crates/bsonic-py/src/once.rs).
+    for path in sorted((ROOT / "crates" / "bsonic-py" / "src").glob("*.rs")):
+        if path.name == "once.rs":
+            continue
+        text = path.read_text(encoding="utf-8")
+        # Whole `use pyo3::...;` statements, which rustfmt wraps over lines and may nest groups in.
+        imports = [found for found in re.finditer(r"\buse\s+pyo3::[^;]*;", text) if re.search(r"\bintern\b", found[0])]
+        for found in [*imports, *re.finditer(r"\bPyOnceLock\b|\bpyo3::intern\b", text)]:
+            where = f"{path.relative_to(ROOT)}:{text.count(chr(10), 0, found.start()) + 1}"
+            yield f"{where}: use crate::once::{{Cache, intern}}, not PyO3's PyOnceLock or intern! (fork safety)"
+
+
 def main() -> int:
     problems = [problem for function in CHECKS for problem in function()]
     for problem in problems:

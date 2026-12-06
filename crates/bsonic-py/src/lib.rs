@@ -12,6 +12,7 @@ mod encoder;
 mod errors;
 mod instance;
 mod memory;
+mod once;
 mod plan;
 mod raw;
 mod reader;
@@ -72,8 +73,10 @@ fn decode<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyDict>> {
     codec::decode_document(py, document)
 }
 
-/// Forgets the runtime inherited from a parent process and draws new ObjectId values
-/// (registered with `os.register_at_fork` where there is `fork()`).
+/// Gives a child process forked with `fork()` state of its own: trackers of cancelled calls and
+/// detached writes, and new ObjectId values (registered with `os.register_at_fork` where there is
+/// `fork()`). It locks nothing a thread of the parent may have held at the moment of fork()
+/// (`bsonic_core::fork`): the child would wait for it forever.
 #[pyfunction]
 fn _reset_after_fork() {
     runtime::reset_after_fork();

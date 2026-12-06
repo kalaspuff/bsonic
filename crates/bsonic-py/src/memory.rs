@@ -8,12 +8,27 @@ use bsonic_core::config::duration;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::errors::{ConfigurationError, ValidationError, error_in};
+use crate::errors::{ConfigurationError, ShutdownError, ValidationError, error_in};
 
 /// An in-memory MongoDB deployment, which clients share.
 #[pyclass(name = "MemoryStore", module = "bsonic._core", frozen)]
 pub struct PyMemoryStore {
-    pub store: MemoryStore,
+    store: MemoryStore,
+    /// The process that created the store: a fork() child must create its own, since a thread of
+    /// the parent may have been running a command (holding the store's locks) at that moment.
+    pid: u32,
+}
+
+impl PyMemoryStore {
+    /// The deployment, refused in a child process forked after the store was created.
+    pub fn store(&self) -> PyResult<&MemoryStore> {
+        if std::process::id() != self.pid {
+            return Err(ShutdownError::new_err(
+                "this MemoryStore was created before fork(); create a new MemoryStore in the child process",
+            ));
+        }
+        Ok(&self.store)
+    }
 }
 
 /// The name of a topology, as `MemoryStore` takes it.
@@ -49,7 +64,7 @@ impl PyMemoryStore {
             transaction_lifetime: duration(transaction_lifetime),
         };
         let store = MemoryStore::new(options).map_err(|error| error_in(py, error))?;
-        Ok(PyMemoryStore { store })
+        Ok(PyMemoryStore { store, pid: std::process::id() })
     }
 
     /// The release the deployment follows (`"8.0.0"`).
@@ -143,7 +158,7 @@ impl PyMemoryStore {
                 "a fault needs an error, close_connection, lose_response, a write_concern_error or a latency",
             ));
         }
-        self.store.inject_fault(Fault {
+        self.store()?.inject_fault(Fault {
             commands,
             database,
             collection,
@@ -162,14 +177,15 @@ impl PyMemoryStore {
     }
 
     /// Removes the injected faults and the `failCommand` fail point.
-    fn clear_faults(&self) {
-        self.store.clear_faults();
+    fn clear_faults(&self) -> PyResult<()> {
+        self.store()?.clear_faults();
+        Ok(())
     }
 
     /// How many injected faults (and fail points) are left.
     #[getter]
-    fn pending_faults(&self) -> usize {
-        self.store.faults().len()
+    fn pending_faults(&self) -> PyResult<usize> {
+        Ok(self.store()?.faults().len())
     }
 
     /// Deletes the documents TTL indexes say expired at `at` (seconds since the epoch; now when
@@ -181,12 +197,13 @@ impl PyMemoryStore {
             Some(seconds) if seconds.is_finite() => DateTime::from_millis((seconds * 1000.0).round() as i64),
             Some(_) => return Err(ValidationError::new_err("at must be a finite number of seconds since the epoch")),
         };
-        Ok(self.store.purge_expired(now))
+        Ok(self.store()?.purge_expired(now))
     }
 
     /// Drops every database (the faults stay).
-    fn reset(&self) {
-        self.store.reset();
+    fn reset(&self) -> PyResult<()> {
+        self.store()?.reset();
+        Ok(())
     }
 
     /// The code of a MongoDB code name (`"NotWritablePrimary"` is 10107), for the codes faults

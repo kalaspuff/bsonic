@@ -166,6 +166,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **fork()**: a child process forked while bsonic's runtime threads were ending cancelled writes
+  could hang as it started, inside `os.fork()`: its after-fork hook locked the trackers of
+  cancelled calls and detached writes, which one of the parent's threads could have held at that
+  moment (and initialized lazily, or locked through Tokio's `Notify`). A child now gets trackers of
+  its own and locks nothing the parent's threads use; the runtime's threads no longer take the
+  runtime's lock either. A child forked while another thread of the parent made bsonic's first call
+  (or first used one of its cached Python objects) could hang on its own first call too, waiting
+  for the cache that thread was filling: bsonic's caches never wait for another thread now. A
+  `bsonic.testing.MemoryStore` created before a fork now raises
+  `ShutdownError` in the child, as clients do, rather than wait for a lock that a command of the
+  parent held: create a new store in the child.
 - **Rules across fields and `update()`** ([ADR 0037](docs/adr/0037-rules-across-fields-before-updates-of-instances.md)):
   an `update()` of an instance whose actions all set or remove fields (`set()`, `remove()`, paths
   into embedded documents) runs the model's `@bsonic.validator` methods, or a `PydanticModel`'s

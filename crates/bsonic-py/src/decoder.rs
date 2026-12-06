@@ -13,11 +13,11 @@
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 
+use crate::once::Cache;
+use crate::once::intern;
 use bsonic_core::bson::Decimal128;
 use pyo3::exceptions::PyValueError;
-use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyBytes, PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString,
     PyTuple, PyTzInfo,
@@ -166,7 +166,7 @@ fn problem_text(path: &str, message: &str) -> String {
 }
 
 /// `bsonic.errors.DocumentDecodeError` and `bsonic.errors.FieldError`.
-static ERRORS: PyOnceLock<(Py<PyAny>, Py<PyAny>)> = PyOnceLock::new();
+static ERRORS: Cache<(Py<PyAny>, Py<PyAny>)> = Cache::new();
 
 fn error_classes(py: Python<'_>) -> PyResult<&'static (Py<PyAny>, Py<PyAny>)> {
     ERRORS.get_or_try_init(py, || {
