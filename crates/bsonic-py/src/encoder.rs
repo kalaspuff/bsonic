@@ -280,7 +280,9 @@ impl<'py> Encoder<'py> {
             if text.as_bytes().contains(&0) {
                 return Err(refuse("keys must not contain NUL characters"));
             }
-            check_key(text)?;
+            if encoder.strict {
+                check_key(text)?;
+            }
             let tag_at = encoder.buffer.len();
             encoder.buffer.push(0);
             encoder.buffer.extend_from_slice(text.as_bytes());
@@ -879,17 +881,22 @@ impl PyEncodedValue {
 /// Encodes `instance` as a document of `plan` (its class's): fields in declaration order, the id
 /// first; `overrides` gives values written in place of some fields' (by attribute name).
 ///
+/// With `strict=False` the keys of dicts and of `Any` values are not checked for the characters
+/// MongoDB reads as operators or paths: for the document as another writer stored it, which a
+/// write compares with and whose keys it does not send again.
+///
 /// Raises `InvalidDocumentError` (a `ValidationError`) naming the field whose value is not of its
 /// type or cannot be stored.
 #[pyfunction]
-#[pyo3(signature = (plan, instance, overrides = None))]
+#[pyo3(signature = (plan, instance, overrides = None, strict = true))]
 pub fn encode_model(
     plan: &Bound<'_, DocumentPlan>,
     instance: &Bound<'_, PyAny>,
     overrides: Option<&Bound<'_, PyDict>>,
+    strict: bool,
 ) -> PyResult<PyRawDocument> {
     let py = plan.py();
-    let mut encoder = Encoder::new(py, true)?;
+    let mut encoder = Encoder::new(py, strict)?;
     encoder.instance(plan, instance, 1, overrides).map_err(|error| error.into_py(py, &plan.get().name))?;
     Ok(PyRawDocument::of(encoder.buffer))
 }

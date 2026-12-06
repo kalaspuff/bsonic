@@ -412,7 +412,8 @@ These are relied upon across layers; tests cover each of them.
    Filters, updates and pipelines are MongoDB's syntax, sent as given: values from user input
    go in `{"$eq": value}` (filters) or `{"$literal": value}` (expressions), as the guides and
    examples show. Models refuse keys that start with `$` or contain `.` in every value they
-   write, and typed paths build their filters and updates themselves, with every value checked
+   write (except the keys of a document another writer stored, which a write of the instance
+   that read it leaves as they are), and typed paths build their filters and updates themselves, with every value checked
    by its field. The keyset cursors of pages, which API clients hand back, supply operands only.
 2. **Fail fast before I/O.** Arguments (types, ranges, names of databases and collections),
    documents (BSON types, NUL characters, nesting, 64-bit integers) and settings are checked
