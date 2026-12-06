@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import math
 import sys
 import warnings
@@ -28,19 +29,50 @@ __all__ = [
 
 def deprecated_backport(
     message: str, /, *, category: type[Warning] = DeprecationWarning, stacklevel: int = 1
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """``warnings.deprecated`` (PEP 702, Python 3.13) for functions, for Python 3.12.
+) -> Callable[[Any], Any]:
+    """``warnings.deprecated`` (PEP 702, Python 3.13) for Python 3.12: classes and functions.
 
-    The decorated function warns with ``message`` on every call, pointing at the caller.
+    A decorated function (``async def`` ones stay coroutine functions) warns with ``message`` on
+    every call, and a class when it is instantiated or subclassed, pointing at the caller.
     """
 
-    def decorator(function: Callable[..., Any]) -> Callable[..., Any]:
-        @functools.wraps(function)
+    def decorator(target: Any) -> Any:
+        if isinstance(target, type):
+            original_new = target.__new__
+
+            @functools.wraps(original_new)
+            def new(cls: type, /, *args: Any, **kwargs: Any) -> Any:
+                if cls is target:
+                    warnings.warn(message, category, stacklevel=stacklevel + 1)
+                if original_new is not object.__new__:
+                    return original_new(cls, *args, **kwargs)
+                if cls.__init__ is object.__init__ and (args or kwargs):
+                    raise TypeError(f"{cls.__name__}() takes no arguments")
+                return original_new(cls)
+
+            original_init_subclass = target.__init_subclass__
+
+            @classmethod  # type: ignore[misc]
+            @functools.wraps(original_init_subclass)
+            def init_subclass(cls: type, *args: Any, **kwargs: Any) -> Any:
+                warnings.warn(message, category, stacklevel=stacklevel + 1)
+                return original_init_subclass(*args, **kwargs)
+
+            target.__new__ = staticmethod(new)  # type: ignore[method-assign]
+            target.__init_subclass__ = init_subclass
+            target.__deprecated__ = message  # type: ignore[attr-defined]
+            return target
+        if not callable(target):
+            raise TypeError(f"@deprecated takes a class or a function, got {type(target).__name__}")
+
+        @functools.wraps(target)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             warnings.warn(message, category, stacklevel=stacklevel + 1)
-            return function(*args, **kwargs)
+            return target(*args, **kwargs)
 
-        function.__deprecated__ = wrapper.__deprecated__ = message  # type: ignore[attr-defined]
+        if inspect.iscoroutinefunction(target):
+            inspect.markcoroutinefunction(wrapper)
+        target.__deprecated__ = wrapper.__deprecated__ = message  # type: ignore[attr-defined]
         return wrapper
 
     return decorator

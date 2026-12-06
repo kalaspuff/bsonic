@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import subprocess
 import sys
 import sysconfig
@@ -83,3 +84,46 @@ def test_the_deprecated_backport_matches_python_3_13() -> None:
     assert getattr(old, "__deprecated__", None) == "old() is deprecated: use new()"
     # Python 3.13 and later use their own.
     assert _utils.deprecated is getattr(warnings, "deprecated", _utils.deprecated_backport)
+
+
+def test_the_deprecated_backport_keeps_coroutine_functions_and_classes() -> None:
+    @_utils.deprecated_backport("old() is deprecated")
+    async def old() -> int:
+        return 1
+
+    assert inspect.iscoroutinefunction(old)
+
+    @_utils.deprecated_backport("Old is deprecated: use New")
+    class Old:
+        def __init__(self, value: int = 0) -> None:
+            self.value = value
+
+    assert isinstance(Old, type)
+    with pytest.warns(DeprecationWarning, match=r"^Old is deprecated: use New$") as caught:
+        instance = Old(3)
+    assert caught[0].filename == __file__
+    assert isinstance(instance, Old)
+    assert instance.value == 3
+    with pytest.warns(DeprecationWarning, match="Old is deprecated"):
+
+        class Sub(Old):
+            pass
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        Sub()  # only the deprecated class warns when it is instantiated, not its subclasses
+    assert getattr(Old, "__deprecated__", None) == "Old is deprecated: use New"
+    with pytest.raises(TypeError, match="takes a class or a function"):
+        _utils.deprecated_backport("x")(42)  # type: ignore[arg-type]
+
+
+def test_the_deprecated_backport_of_a_class_without_init_takes_no_arguments() -> None:
+    @_utils.deprecated_backport("Old is deprecated")
+    class Old:
+        pass
+
+    with (
+        pytest.warns(DeprecationWarning, match="Old is deprecated"),
+        pytest.raises(TypeError, match="Old\\(\\) takes no arguments"),
+    ):
+        Old(1)  # type: ignore[call-arg]
