@@ -846,7 +846,7 @@ The conversion is exact, as bsonic's others are: a datetime without a time zone,
 that are not whole milliseconds, is refused (`ValidationError`) rather than rounded, where it is
 assigned and in the values of conditions and update actions alike, which `datetime.now(UTC)` nearly
 always has: truncate such values first
-(`now.replace(microsecond=now.microsecond // 1000 * 1000)`), as a `datetime` field would; and a stored value that is not a whole number of milliseconds in the years 1 to 9999 fails
+(`value.replace(microsecond=value.microsecond // 1000 * 1000)`); and a stored value that is not a whole number of milliseconds in the years 1 to 9999 fails
 to read with `DocumentDecodeError`. Reads take 32- and 64-bit integers, and doubles of whole numbers
 (JavaScript's drivers store large numbers as doubles); writes store 64-bit integers. Conditions and
 sorts on the field compare the stored milliseconds, so a condition reaches the documents of other
@@ -854,33 +854,31 @@ writers too. A TTL index needs BSON dates, since MongoDB expires a document only
 index on such a field (`bsonic.TTL()`, `Index(..., expire_after=...)`) is refused when the class is
 created.
 
-That makes "now" a value of its own: a default, or the bound of a condition, comes from a helper
-that truncates it, and `bsonic.created_at()` and `updated_at()` need none:
+That makes "now" a value of its own: `bsonic.EpochMillisCodec.now()` is the time now in UTC,
+truncated to whole milliseconds, for a default (`default_factory=bsonic.EpochMillisCodec.now`) and
+the bound of a condition. `bsonic.created_at()` and `updated_at()` need nothing: bsonic takes their
+time to the millisecond.
 
 <!-- check: script -->
 ```python
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 import bsonic
 from bsonic import Attr, field
 
 
-def now_ms() -> datetime:
-    """The time now, to the millisecond: what a field of epoch milliseconds takes."""
-    now = datetime.now(UTC)
-    return now.replace(microsecond=now.microsecond // 1000 * 1000)
-
-
 class Visit(bsonic.Model, collection="visits"):
     path: Attr[str]
-    at: Attr[datetime] = field(default_factory=now_ms, codec=bsonic.EpochMillisCodec())
+    at: Attr[datetime] = field(default_factory=bsonic.EpochMillisCodec.now, codec=bsonic.EpochMillisCodec())
+    updated: Attr[datetime] = bsonic.updated_at(codec=bsonic.EpochMillisCodec())
 
 
 async def main() -> None:
     async with bsonic.testing.memory_client() as client:
         await Visit.create(client, path="/")
-        recent = await Visit.find(client, Visit.at >= now_ms() - timedelta(hours=1)).count()  # not datetime.now(UTC)
+        since = bsonic.EpochMillisCodec.now() - timedelta(hours=1)  # not datetime.now(UTC)
+        recent = await Visit.find(client, Visit.at >= since).count()
         assert recent == 1
 
 

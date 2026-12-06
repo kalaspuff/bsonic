@@ -497,6 +497,45 @@ def test_conditions_and_sorts_on_epoch_millis_compare_milliseconds() -> None:
     assert schema_of(Reading).fields["until"].type.bson == {"int", "long", "double", "null"}  # pages sort on it
 
 
+class Visit(bsonic.Model, collection="visits"):
+    path: Attr[str]
+    at: Attr[datetime] = field(default_factory=bsonic.EpochMillisCodec.now, codec=MILLIS)
+    created: Attr[datetime] = bsonic.created_at(codec=MILLIS)
+    updated: Attr[datetime] = bsonic.updated_at(codec=MILLIS)
+
+
+def test_epoch_millis_now_is_the_time_in_utc_to_the_millisecond() -> None:
+    for _ in range(200):  # datetime.now(UTC) has microseconds nearly always: one of these would show them
+        before = datetime.now(UTC)
+        now = bsonic.EpochMillisCodec.now()
+        after = datetime.now(UTC)
+        assert now.tzinfo is UTC
+        assert now.microsecond % 1000 == 0
+        assert before - timedelta(milliseconds=1) < now <= after
+        assert MILLIS.validate(now) == now  # what the codec takes as it is
+    assert MILLIS.now().tzinfo is UTC  # an instance's too
+    since = bsonic.EpochMillisCodec.now() - timedelta(hours=1)
+    assert _core.decode(_core.encode(compile_filter(Reading.at >= since, Reading))) == {
+        "at": {"$gte": MILLIS.encode(since)}
+    }
+    assert Visit(path="/").at.microsecond % 1000 == 0  # a default
+
+
+async def test_epoch_millis_defaults_and_automatic_datetimes_are_whole_milliseconds() -> None:
+    async with bsonic.testing.memory_client() as client:
+        for number in range(50):  # each write takes the time anew: one would show microseconds
+            visit = await Visit.create(client, path=f"/{number}")
+            visit.path = f"/{number}/again"
+            await visit.save()
+            await visit.update(Visit.path.set(f"/{number}/updated"))
+            await client.model(Visit).update(visit.id, Visit.at.set(bsonic.EpochMillisCodec.now()))
+        collection = client.model(Visit).collection
+        for key in ("at", "created", "updated"):
+            assert await collection.count_documents({key: {"$type": "long"}}) == 50, key
+        since = bsonic.EpochMillisCodec.now() - timedelta(minutes=1)
+        assert await Visit.find(client, Visit.at >= since, Visit.updated >= since).count() == 50
+
+
 # ---- nested documents and discriminated unions -----------------------------------------------
 
 
