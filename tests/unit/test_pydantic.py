@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import dataclasses
 import enum
@@ -195,6 +196,59 @@ def test_the_constructor_is_pydantics_and_starts_the_state_writes_read() -> None
     assert _get(bob, "_bsonic_read") is MISSING  # its first write puts None there (models._fill)
     with pytest.warns(UserWarning, match="A custom validator is returning a value other than `self`"):
         Replaced(name="mine")
+
+
+# pydantic's `BaseModel.__init__` as `PydanticModel.__init__` copies it (2.11 to 2.14), less its
+# docstring and its warning's message (only the link in it differs between releases).
+PYDANTIC_INIT = """
+def __init__(self, /, **data: Any) -> None:
+    __tracebackhide__ = True
+    validated_self = self.__pydantic_validator__.validate_python(data, self_instance=self)
+    if self is not validated_self:
+        warnings.warn("...", stacklevel=2)
+"""
+
+
+def constructor(source: str, *, without: tuple[str, ...] = ()) -> str:
+    """The AST of a constructor's source, less its docstring, the statements that set the slots
+    ``without``, and the message of the warning it gives."""
+    function = ast.parse(textwrap.dedent(source)).body[0]
+    assert isinstance(function, ast.FunctionDef)
+    body = function.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]  # the docstring
+    kept = []
+    for statement in body:
+        call = statement.value if isinstance(statement, ast.Expr) else None
+        if (
+            isinstance(call, ast.Call)
+            and ast.unparse(call.func) == "object.__setattr__"
+            and isinstance(call.args[1], ast.Constant)
+            and call.args[1].value in without
+        ):
+            continue
+        kept.append(statement)
+    function.body = kept
+    for node in ast.walk(function):
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "warnings.warn" and node.args:
+            node.args[0] = ast.Constant("...")
+    return ast.dump(function)
+
+
+def test_the_constructor_is_still_a_copy_of_pydantics() -> None:
+    # PydanticModel.__init__ copies pydantic's (#120), to start the slots of a write's state: a
+    # pydantic release that changes it must not go unnoticed.
+    update = (
+        "pydantic's BaseModel.__init__ is no longer what bsonic.PydanticModel.__init__ copies: update "
+        "PydanticModel.__init__ (python/bsonic/_pydantic.py) to do what it does now, then PYDANTIC_INIT here"
+    )
+    assert constructor(inspect.getsource(BaseModel.__init__)) == constructor(PYDANTIC_INIT), update
+    assert getattr(BaseModel.__init__, "__pydantic_base_init__", False), update
+    copied = constructor(
+        inspect.getsource(bsonic.PydanticModel.__init__), without=("_bsonic_unresolved", "_bsonic_read")
+    )
+    assert copied == constructor(PYDANTIC_INIT), "PydanticModel.__init__ does more than pydantic's and its slots"
+    assert getattr(bsonic.PydanticModel.__init__, "__pydantic_base_init__", False)
 
 
 def test_the_model_api_and_misplaced_markers_are_refused() -> None:
