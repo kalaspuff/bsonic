@@ -92,6 +92,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   document is cut in the middle (`S.d.a.a.a.a.a…(88 more levels)…a.a`); and the constraints guide
   says that an unversioned `save()` replaces a list whole, so two writers that append lose one
   append (use `bsonic.version()` or `update(...append(...))`).
+- **A write leaves the containers of a native model as stored**: a datetime, timedelta, `float` or
+  `Decimal` put into a list, dict or set in place (`item.times.append(moment)`, `item.weights.append(3)`),
+  or into an embedded document's container, stayed as the program made it on the instance after
+  `create()`, `put()`, `save()` or a batch (a microsecond datetime stayed at 123456 µs while the
+  document held 123000, and the instance differed from a re-read). The instance now holds what a read
+  returns, as `PydanticModel` instances already did; only models that have such fields look
+  ([#161](https://github.com/kalaspuff/bsonic/issues/161)).
 - **A document with a string that is not valid UTF-8 fails only its own read**: a document written
   by another writer whose driver stored invalid UTF-8 broke every read of it with
   `InvalidResponseError: invalid BSON: a string is not valid UTF-8`, and `on_decode_error("skip")`

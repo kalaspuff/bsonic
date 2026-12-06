@@ -106,7 +106,9 @@ A field's annotation decides how its values are stored:
 | `Any`, `bsonic.JsonValue` | any BSON value, as the client decodes it | |
 
 Datetimes must be aware (`datetime.now(UTC)`), and like timedeltas they keep milliseconds, as
-BSON does: an instance holds what a read returns. Integers fit in 64 bits; larger ones go in a
+BSON does: an instance holds what a read returns (assigning a field normalizes it, and a write does
+the same for a list or dict edited in place, such as `item.times.append(moment)`, or an `int` in a
+`list[float]`; a `save()` that finds nothing to send writes nothing and leaves the instance as it is). Integers fit in 64 bits; larger ones go in a
 `Decimal` or a `str`. Keys of dicts cannot be empty, start with `$` or contain `.`, since MongoDB
 would read them as operators or paths, and neither can the keys of `Any` values: writing such a
 value raises `InvalidDocumentError`. Another writer may have stored such a key (MongoDB 5.0 and
