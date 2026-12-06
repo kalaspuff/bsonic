@@ -1213,6 +1213,11 @@ class Document(metaclass=ModelMeta, abstract=True):
                     _NoField(schema.id.name).__get__(self, cls)
                 raise AttributeError(f"{cls.__name__!r} object has no attribute {name!r}")
             if spec.role in _AUTOMATIC:
+                if _get(self, "_bsonic_raw") not in (MISSING, None):  # read from a document that lacks the field
+                    raise FieldNotLoadedError(
+                        f"{cls.__name__}.{name}: the stored document has no {name} (it was written before the field "
+                        "existed); the next save() of the document sets it"
+                    )
                 raise FieldNotLoadedError(
                     f"{cls.__name__}.{name} is set when the document is written; this instance was not written yet"
                 )

@@ -47,6 +47,7 @@ from bsonic.errors import (
     DuplicateKeyError,
     FieldError,
     FieldNotLoadedError,
+    InvalidDocumentError,
     NetworkError,
     OperationTimeoutError,
     ShutdownError,
@@ -1201,7 +1202,7 @@ class Repository[M: _Persistence]:
             )
         if kind.immutable and raw is not MISSING and raw is not None:
             _, as_read, _, _ = self._baseline(instance, kind, raw)
-            _refuse_immutable(cls, kind, *_core.diff_documents(_encode(kind.schema, instance), as_read))
+            _refuse_immutable(cls, kind, *_core.diff_documents(_encode(kind.schema, instance, stored=raw), as_read))
         now = _now() if kind.timed else None
         created = MISSING
         if kind.created_at is not None:
@@ -1209,7 +1210,8 @@ class Repository[M: _Persistence]:
         stamps = _stamps(kind, now, created=now if created is MISSING or created is None else created)
         schema = kind.schema
         values = stored_values(schema, instance, stamps or None) if schema.computed else stamps or None
-        document = _core.encode_model(schema.plan, instance, values)
+        stored = raw if isinstance(raw, bytes) else None
+        document = _encode_values(schema, instance, values, stored)
         id_value = _get(instance, self._id_name)
         filter = self._id_filter(id_value)
         if self._shard:
@@ -1283,7 +1285,7 @@ class Repository[M: _Persistence]:
             _run_validators(instance, schema)
         loaded, as_read, baseline, old_keys = self._baseline(instance, kind, raw)
         computed = stored_values(schema, instance)
-        current = _core.encode_model(schema.plan, instance, computed)
+        current = _encode_values(schema, instance, computed, raw)
         changes, removals = _core.diff_documents(current, baseline)
         if changes is None and removals is None and not old_keys:
             return None
@@ -1292,7 +1294,7 @@ class Repository[M: _Persistence]:
             _refuse_immutable(cls, kind, *_core.diff_documents(current, as_read))
         stamps = _stamps(kind, _now(), created=None)
         if stamps:
-            current = _core.encode_model(schema.plan, instance, {**computed, **stamps} if computed else stamps)
+            current = _encode_values(schema, instance, {**computed, **stamps} if computed else stamps, raw)
             changes, removals = _core.diff_documents(current, baseline)
         update: dict[str, Any] = {}
         if changes is not None:
@@ -1348,8 +1350,8 @@ class Repository[M: _Persistence]:
                 upgraded = self._upgraded(raw, error)
             except DocumentDecodeError:
                 return None, raw, raw, []
-            return upgraded, bytes(_encode(kind.schema, upgraded, lenient=lenient)), raw, []
-        as_read = bytes(_encode(kind.schema, loaded, lenient=lenient))
+            return upgraded, bytes(_encode(kind.schema, upgraded, lenient=lenient, strict=False)), raw, []
+        as_read = bytes(_encode(kind.schema, loaded, lenient=lenient, strict=False))
         if not kind.renamed:
             return loaded, as_read, as_read, []
         old_keys: list[str] = []
@@ -1368,7 +1370,7 @@ class Repository[M: _Persistence]:
             return loaded, as_read, as_read, old_keys
         # The stored properties as read: the copy lacks the field read under an old key.
         computed = stored_values(kind.schema, loaded, lenient=lenient)
-        return loaded, as_read, bytes(_core.encode_model(plan, moved, computed)), old_keys
+        return loaded, as_read, bytes(_encode_values(kind.schema, moved, computed, None, False)), old_keys
 
     def _write_filter(
         self,
@@ -1525,7 +1527,7 @@ class Repository[M: _Persistence]:
         plan = info.schema.plan
         fields = info.schema.fields
         _, as_read, _, _ = self._baseline(instance, info, raw)
-        current = _encode(info.schema, instance, lenient=True)
+        current = _encode(info.schema, instance, lenient=True, stored=raw)
         edited = [name for name in _changed_fields(current, as_read, info) if name in fields]
         if not edited:
             return {}
@@ -1534,7 +1536,7 @@ class Repository[M: _Persistence]:
         except DocumentDecodeError as error:
             stored = self._upgraded(data, error)
         if type(stored) is type(instance):  # otherwise filling the instance refuses the document
-            changed = _changed_fields(_encode(info.schema, stored), as_read, info)
+            changed = _changed_fields(_encode(info.schema, stored, stored=data), as_read, info)
             both = [name for name in edited if name in changed]
             if both:
                 raise ValueError(
@@ -2721,7 +2723,7 @@ def changed(instance: object, /) -> frozenset[str]:
         raise ValueError(f"changed(): this {cls.__name__} holds a document but no repository; refresh() it")
     kind = repository._kind(cls)
     _, _, baseline, old_keys = repository._baseline(instance, kind, raw)
-    names = set(_changed_fields(_encode(schema, instance, lenient=True), baseline, kind))
+    names = set(_changed_fields(_encode(schema, instance, lenient=True, stored=raw), baseline, kind))
     for key in old_keys:  # read under an old name: written under its stored name
         spec = kind.schema.by_stored.get(key) or next(
             (spec for spec in kind.schema.fields.values() if key in spec.info.read_names), None
@@ -3008,14 +3010,53 @@ def _reads(instance: Any, schema: Schema) -> set[str] | None:
     return reading._bsonic_read_names
 
 
-def _encode(schema: Schema, instance: Any, *, lenient: bool = False) -> RawDocument:
+def _encode(
+    schema: Schema, instance: Any, *, lenient: bool = False, stored: bytes | None = None, strict: bool = True
+) -> RawDocument:
     """The instance's document as a write would store it, with its stored properties computed (no stamps).
 
     ``lenient``: a stored property that reads a field a partial instance lacks is left out.
+    ``stored``: the document the instance was read from. Keys that MongoDB reads as operators or
+    paths (``"a.b"``, ``"$x"``, ``""``) are refused in what a write sends, but another writer may
+    have stored them: those the stored document holds are let through, so that the fields of such
+    a document can still be changed. ``strict=False`` lets every key through, for the encoding of
+    a stored document that writes compare with.
     """
-    if schema.computed:
-        return _core.encode_model(schema.plan, instance, stored_values(schema, instance, lenient=lenient))
-    return _core.encode_model(schema.plan, instance)
+    values = stored_values(schema, instance, lenient=lenient) if schema.computed else None
+    return _encode_values(schema, instance, values, stored, strict)
+
+
+def _encode_values(
+    schema: Schema, instance: Any, values: dict[str, Any] | None, stored: bytes | None, strict: bool = True
+) -> RawDocument:
+    """:func:`_encode` with the values to write in place of some fields' (the stored properties, the stamps)."""
+    if not strict:
+        return _core.encode_model(schema.plan, instance, values, False)
+    try:
+        return _core.encode_model(schema.plan, instance, values)
+    except InvalidDocumentError:
+        if stored is None:
+            raise
+        document = _core.encode_model(schema.plan, instance, values, False)
+        if _odd_keys(document.decode()) - _odd_keys(_core.decode(stored)):
+            raise  # a key that the stored document does not hold: a write may not add it
+        return document
+
+
+def _odd_keys(value: Any) -> set[str]:
+    """The keys of ``value``, a decoded document, that MongoDB reads as operators or paths."""
+    found: set[str] = set()
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, Mapping):
+            for key, inner in item.items():
+                if not key or key.startswith("$") or "." in key:
+                    found.add(key)
+                stack.append(inner)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return found
 
 
 def _changed_fields(document: RawDocument, as_read: bytes, kind: _Kind) -> list[str]:
@@ -3068,7 +3109,7 @@ def _partial_refused(instance: Any, method: str) -> ValueError:
 def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:
     """Refuses an update of an instance whose fields changed since it was read: its refresh would lose them."""
     _, as_read, _, _ = repository._baseline(instance, kind, raw)  # a key read under an old name is no change
-    names = _changed_fields(_encode(kind.schema, instance, lenient=True), as_read, kind)
+    names = _changed_fields(_encode(kind.schema, instance, lenient=True, stored=raw), as_read, kind)
     if not names:
         return
     cls = type(instance)

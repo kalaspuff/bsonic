@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import enum
 import uuid
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
 
 import pytest
+from pydantic import BaseModel
 
 import bsonic
 from bsonic import Attr, _core, field
@@ -132,3 +134,225 @@ async def test_an_inferred_discriminator_reads_and_queries_as_a_named_one(models
     for repository in (sketches, drawings):
         with pytest.raises(bsonic.DocumentDecodeError, match=r"a discriminator value that Circle \| Square does not"):
             await repository.get(made.id)
+
+
+class Host(bsonic.Model, collection="hosts"):
+    name: Attr[str] = field(default="")
+    labels: Attr[dict[str, str]] = field(default_factory=dict)
+    extra: Attr[dict[str, object]] = field(default_factory=dict)
+
+
+class PHost(bsonic.PydanticModel, collection="hosts"):
+    name: str = ""
+    labels: dict[str, str] = {}  # noqa: RUF012 - pydantic copies it
+
+
+HOSTILE = {"example.com": "a", "$set": "b", "": "c"}  # keys that another writer may store (MongoDB 5.0+)
+
+
+@pytest.mark.parametrize("model", [Host, PHost])
+async def test_a_document_with_keys_of_other_writers_saves_the_fields_it_changes(
+    models: bsonic.Client, model: type[Host | PHost]
+) -> None:
+    repository = models.model(model)
+    inserted = await repository.collection.insert_one({"name": "a", "labels": dict(HOSTILE)})
+    host = await repository.get_or_raise(inserted.inserted_id)
+    assert host.labels == HOSTILE
+    host.name = "b"
+    await host.save()  # only name is sent: the keys stay as they are, as other writers wrote them
+    assert (await host.update(model.name.set("c"))).name == "c"  # type: ignore[attr-defined]
+    stored = await repository.collection.find_one({"_id": inserted.inserted_id})
+    assert stored is not None
+    assert stored["name"] == "c"
+    assert stored["labels"] == HOSTILE
+
+
+@pytest.mark.parametrize("model", [Host, PHost])
+async def test_the_keys_of_other_writers_can_be_removed_or_left_when_the_field_changes(
+    models: bsonic.Client, model: type[Host | PHost]
+) -> None:
+    repository = models.model(model)
+    inserted = await repository.collection.insert_one({"name": "a", "labels": dict(HOSTILE)})
+    host = await repository.get_or_raise(inserted.inserted_id)
+    del host.labels["$set"]
+    await host.save()
+    stored = await repository.collection.find_one({"_id": inserted.inserted_id})
+    assert stored is not None
+    assert stored["labels"] == {"example.com": "a", "": "c"}
+    host.labels = {"ok": "1"}
+    await host.save()
+    stored = await repository.collection.find_one({"_id": inserted.inserted_id})
+    assert stored is not None
+    assert stored["labels"] == {"ok": "1"}
+
+
+@pytest.mark.parametrize("model", [Host, PHost])
+async def test_a_new_key_that_mongodb_reads_as_an_operator_or_a_path_is_still_refused(
+    models: bsonic.Client, model: type[Host | PHost]
+) -> None:
+    repository = models.model(model)
+    inserted = await repository.collection.insert_one({"name": "a", "labels": {"example.com": "a"}})
+    host = await repository.get_or_raise(inserted.inserted_id)
+    for key in ("new.dotted", "$new", ""):  # "example.com" itself is stored: only new keys are refused
+        host.labels[key] = "x"
+        with pytest.raises(bsonic.InvalidDocumentError, match="keys must not"):
+            await host.save()
+        del host.labels[key]
+    host.labels["new"] = "fine"
+    await host.save()
+    assert (await repository.get_or_raise(inserted.inserted_id)).labels == {"example.com": "a", "new": "fine"}
+
+
+async def test_put_writes_back_the_keys_that_another_writer_stored(models: bsonic.Client) -> None:
+    repository = models.model(Host)
+    inserted = await repository.collection.insert_one({"name": "a", "labels": dict(HOSTILE)})
+    host = await repository.get_or_raise(inserted.inserted_id)
+    host.name = "b"
+    await repository.put(host)
+    stored = await repository.collection.find_one({"_id": inserted.inserted_id})
+    assert stored is not None
+    assert stored["name"] == "b"
+    assert stored["labels"] == HOSTILE
+
+
+class Stamped(bsonic.Model, collection="stamped"):
+    n: Attr[int] = field(default=0)
+    token: Attr[str] = bsonic.version()
+    made: Attr[datetime] = bsonic.created_at()
+
+
+async def test_a_document_stored_before_an_automatic_field_existed_says_so_and_saves(models: bsonic.Client) -> None:
+    repository = models.model(Stamped)
+    inserted = await repository.collection.insert_one({"n": 1})  # written before token and made were declared
+    old = await repository.get_or_raise(inserted.inserted_id)
+    with pytest.raises(bsonic.FieldNotLoadedError, match=r"Stamped\.token: the stored document has no token"):
+        old.token  # noqa: B018
+    assert getattr(old, "made", None) is None  # an AttributeError: getattr() with a default works
+    fresh = repository.model_class(n=1)  # an instance that was not written yet keeps the older message
+    with pytest.raises(bsonic.FieldNotLoadedError, match=r"Stamped\.token is set when the document is written"):
+        fresh.token  # noqa: B018
+    old.n = 2
+    await old.save()  # the first save of the document sets the version
+    assert old.token
+    assert (await repository.get_or_raise(inserted.inserted_id)).token == old.token
+
+
+class Line(bsonic.Document):
+    sku: Attr[str]
+    qty: Attr[int] = field(default=1)
+
+
+class Basket(bsonic.Model, collection="baskets"):
+    tags: Attr[list[str]] = field(default_factory=list)
+    counts: Attr[dict[str, int]] = field(default_factory=dict)
+    nested: Attr[dict[str, list[int]]] = field(default_factory=dict)
+    flags: Attr[set[str]] = field(default_factory=set)
+    lines: Attr[list[Line]] = field(default_factory=list)
+    address: Attr[Line | None] = field(default=None)
+    owner: Attr[str] = field(default="")
+
+
+class PLine(BaseModel):
+    sku: str
+    qty: int = 1
+
+
+class PBasket(bsonic.PydanticModel, collection="baskets"):
+    tags: list[str] = []  # noqa: RUF012 - pydantic copies defaults
+    counts: dict[str, int] = {}  # noqa: RUF012
+    nested: dict[str, list[int]] = {}  # noqa: RUF012
+    flags: set[str] = set()  # noqa: RUF012
+    lines: list[PLine] = []  # noqa: RUF012
+    owner: str = ""
+
+
+def _append(basket: Basket | PBasket) -> None:
+    basket.tags.append("new")
+
+
+def _extend(basket: Basket | PBasket) -> None:
+    basket.tags.extend(["x", "y"])
+
+
+def _sort(basket: Basket | PBasket) -> None:
+    basket.tags.sort(reverse=True)
+
+
+def _delete(basket: Basket | PBasket) -> None:
+    del basket.tags[0]
+
+
+def _item(basket: Basket | PBasket) -> None:
+    basket.counts["b"] = 9
+
+
+def _nested(basket: Basket | PBasket) -> None:
+    basket.nested["k"].append(4)
+
+
+def _discard(basket: Basket | PBasket) -> None:
+    basket.flags.discard("p")
+
+
+def _add(basket: Basket | PBasket) -> None:
+    basket.flags.add("q")
+
+
+def _line(basket: Basket | PBasket) -> None:
+    basket.lines[0].qty = 7
+
+
+def _append_line(basket: Basket | PBasket) -> None:
+    basket.lines.append(type(basket.lines[0])(sku="b"))
+
+
+@pytest.mark.parametrize("model", [Basket, PBasket])
+@pytest.mark.parametrize(
+    "edit", [_append, _extend, _sort, _delete, _item, _nested, _discard, _add, _line, _append_line]
+)
+async def test_an_in_place_edit_of_a_container_is_saved_and_the_instance_matches_what_was_stored(
+    models: bsonic.Client, model: type[Basket | PBasket], edit: Callable[[Basket | PBasket], None]
+) -> None:
+    repository = models.model(model)
+    line: Line | PLine = Line(sku="a") if model is Basket else PLine(sku="a")
+    made = await repository.create(
+        model(tags=["a", "b"], counts={"a": 1}, nested={"k": [1]}, flags={"p"}, lines=[line])  # type: ignore[list-item,arg-type]
+    )
+    basket = await repository.get_or_raise(made.id)
+    edit(basket)
+    assert "tags" in bsonic.changed(basket) or bool(bsonic.changed(basket))
+    await basket.save()
+    assert bsonic.changed(basket) == frozenset()
+    assert await repository.get_or_raise(made.id) == basket  # what was stored is what the instance holds
+
+
+@pytest.mark.parametrize("model", [Basket, PBasket])
+async def test_a_default_container_is_not_shared_between_instances(
+    models: bsonic.Client, model: type[Basket | PBasket]
+) -> None:
+    first, second = model(), model()
+    first.tags.append("only-first")
+    first.counts["a"] = 1
+    first.flags.add("f")
+    assert second.tags == []
+    assert second.counts == {}
+    assert second.flags == set()
+    stored = await models.model(model).create(first)
+    assert (await models.model(model).create(model())).tags == []
+    assert stored.tags == ["only-first"]
+
+
+class Token(bsonic.Model, collection="tokens"):
+    value: Attr[uuid.UUID]
+    amount: Attr[Decimal] = field(default=Decimal(0))
+
+
+async def test_a_uuid_is_found_by_its_text_and_decimals_sort_by_value(models: bsonic.Client) -> None:
+    repository = models.model(Token)
+    ids = [uuid.uuid4() for _ in range(3)]
+    for value, amount in zip(ids, ("10", "9.5", "-1"), strict=True):
+        await repository.create(Token(value=value, amount=Decimal(amount)))
+    found = await repository.find(Token.value == str(ids[1])).one()  # the text form of a UUID is a UUID
+    assert found.value == ids[1]
+    ordered = await repository.find().sort(Token.amount).all()
+    assert [token.amount for token in ordered] == [Decimal(-1), Decimal("9.5"), Decimal(10)]  # not "10" < "9.5"
