@@ -225,8 +225,12 @@ async def test_a_document_stored_before_an_automatic_field_existed_says_so_and_s
     repository = models.model(Stamped)
     inserted = await repository.collection.insert_one({"n": 1})  # written before token and made were declared
     old = await repository.get_or_raise(inserted.inserted_id)
-    with pytest.raises(bsonic.FieldNotLoadedError, match=r"Stamped\.token: the stored document has no token"):
+    with pytest.raises(
+        bsonic.FieldNotLoadedError, match=r"Stamped\.token: the stored document has no token.*next write"
+    ):
         old.token  # noqa: B018
+    with pytest.raises(bsonic.FieldNotLoadedError, match=r"Stamped\.made: .*put\(\) sets it"):
+        old.made  # noqa: B018
     assert getattr(old, "made", None) is None  # an AttributeError: getattr() with a default works
     fresh = repository.model_class(n=1)  # an instance that was not written yet keeps the older message
     with pytest.raises(bsonic.FieldNotLoadedError, match=r"Stamped\.token is set when the document is written"):
@@ -357,3 +361,60 @@ async def test_a_uuid_is_found_by_its_text_and_decimals_sort_by_value(models: bs
     assert found.value == ids[1]
     ordered = await repository.find().sort(Token.amount).all()
     assert [token.amount for token in ordered] == [Decimal(-1), Decimal("9.5"), Decimal(10)]  # not "10" < "9.5"
+
+
+class Nested(bsonic.Model, collection="nested_hosts"):
+    name: Attr[str] = field(default="")
+    extra: Attr[dict[str, object]] = field(default_factory=dict)
+    other: Attr[dict[str, object]] = field(default_factory=dict)
+
+
+async def test_odd_keys_in_any_values_nested_and_in_lists_are_kept_and_new_ones_refused_by_place(
+    models: bsonic.Client,
+) -> None:
+    repository = models.model(Nested)
+    document = {"name": "a", "extra": {"example.com": {"$meta": [{"a.b": 1}]}}, "other": {}}
+    inserted = await repository.collection.insert_one(document)
+    host = await repository.get_or_raise(inserted.inserted_id)
+    host.name = "b"
+    await host.save()  # the stored odd keys, nested and in a list of documents, are written back as they are
+    host.other["example.com"] = 1  # the name is stored, but under extra: another place
+    with pytest.raises(bsonic.InvalidDocumentError, match="keys must not contain"):
+        await host.save()
+    del host.other["example.com"]
+    host.extra["new.key"] = 1
+    with pytest.raises(bsonic.InvalidDocumentError, match="keys must not contain"):
+        await host.save()
+    del host.extra["new.key"]
+    host.extra["example.com"] = {"$meta": [{"a.b": 2}]}  # replaced at the same places: save() cannot name the path
+    with pytest.raises(ValueError, match="use put"):
+        await host.save()
+    await repository.put(host)
+    stored = await repository.collection.find_one({"_id": inserted.inserted_id})
+    assert stored is not None
+    assert stored["extra"] == {"example.com": {"$meta": [{"a.b": 2}]}}
+
+
+class Pinned(bsonic.Model, collection="pinned_hosts"):
+    code: Attr[str] = field(immutable=True)
+    labels: Attr[dict[str, str]] = field(default_factory=dict)
+
+
+async def test_an_immutable_field_is_checked_on_a_document_with_odd_keys(models: bsonic.Client) -> None:
+    repository = models.model(Pinned)
+    inserted = await repository.collection.insert_one({"code": "x", "labels": {"example.com": "a"}})
+    pinned = await repository.get_or_raise(inserted.inserted_id)
+    pinned.labels["new"] = "b"
+    await repository.put(pinned)  # puts the document with its stored key, and the immutable code unchanged
+    assert (await repository.get_or_raise(inserted.inserted_id)).labels == {"example.com": "a", "new": "b"}
+    pinned.code = "y"
+    with pytest.raises(ValueError, match="immutable"):
+        await repository.put(pinned)
+
+
+async def test_a_projection_that_leaves_out_an_automatic_field_says_it_was_not_read(models: bsonic.Client) -> None:
+    repository = models.model(Stamped)
+    made = await repository.create(Stamped(n=1))
+    partial = await repository.find(Stamped.id == made.id).only(Stamped.n).one()
+    with pytest.raises(bsonic.FieldNotLoadedError, match="a projection left it out"):
+        partial.made  # noqa: B018

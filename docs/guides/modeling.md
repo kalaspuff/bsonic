@@ -109,7 +109,10 @@ Datetimes must be aware (`datetime.now(UTC)`), and like timedeltas they keep mil
 BSON does: an instance holds what a read returns. Integers fit in 64 bits; larger ones go in a
 `Decimal` or a `str`. Keys of dicts cannot be empty, start with `$` or contain `.`, since MongoDB
 would read them as operators or paths, and neither can the keys of `Any` values: writing such a
-value raises `InvalidDocumentError`.
+value raises `InvalidDocumentError`. Another writer may have stored such a key (MongoDB 5.0 and
+later allow them: hostnames and URLs as keys): the document reads, and `save()`, `update()` and
+`put()` of the instance write it back with the keys it holds, in the places it holds them, so that
+its other fields can still change; a new key like those is refused.
 
 A stored document is checked as it is read: a value of another type makes the read raise
 `DocumentDecodeError`, which names the field and the stored BSON type. A read takes what other

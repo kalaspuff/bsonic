@@ -1213,14 +1213,22 @@ class Document(metaclass=ModelMeta, abstract=True):
                     _NoField(schema.id.name).__get__(self, cls)
                 raise AttributeError(f"{cls.__name__!r} object has no attribute {name!r}")
             if spec.role in _AUTOMATIC:
-                if _get(self, "_bsonic_raw") not in (MISSING, None):  # read from a document that lacks the field
+                raw = _get(self, "_bsonic_raw")
+                if raw is not MISSING and raw is not None and not _read_as(self) & _PARTIAL:
+                    # Read whole from a document that lacks the field (a projection says so below).
+                    sets = (
+                        "put() sets it"
+                        if spec.role == "created_at"
+                        else "the next write of the document that changes something sets it"
+                    )
                     raise FieldNotLoadedError(
                         f"{cls.__name__}.{name}: the stored document has no {name} (it was written before the field "
-                        "existed); the next save() of the document sets it"
+                        f"existed); {sets}"
                     )
-                raise FieldNotLoadedError(
-                    f"{cls.__name__}.{name} is set when the document is written; this instance was not written yet"
-                )
+                if raw is MISSING or raw is None:
+                    raise FieldNotLoadedError(
+                        f"{cls.__name__}.{name} is set when the document is written; this instance was not written yet"
+                    )
             raise FieldNotLoadedError(
                 f"{cls.__name__}.{name} was not read: a projection left it out (read the document with the field, "
                 "or refresh() the instance)"

@@ -3043,19 +3043,22 @@ def _encode_values(
         return document
 
 
-def _odd_keys(value: Any) -> set[str]:
-    """The keys of ``value``, a decoded document, that MongoDB reads as operators or paths."""
-    found: set[str] = set()
-    stack = [value]
+def _odd_keys(value: Any) -> set[tuple[tuple[str, ...], str]]:
+    """The keys of ``value``, a decoded document, that MongoDB reads as operators or paths, with where they are.
+
+    A place is the keys leading to the dict that holds the key (array positions leave no trace).
+    """
+    found: set[tuple[tuple[str, ...], str]] = set()
+    stack: list[tuple[tuple[str, ...], Any]] = [((), value)]
     while stack:
-        item = stack.pop()
+        path, item = stack.pop()
         if isinstance(item, Mapping):
             for key, inner in item.items():
                 if not key or key.startswith("$") or "." in key:
-                    found.add(key)
-                stack.append(inner)
+                    found.add((path, key))
+                stack.append(((*path, key), inner))
         elif isinstance(item, list):
-            stack.extend(item)
+            stack.extend((path, inner) for inner in item)
     return found
 
 
