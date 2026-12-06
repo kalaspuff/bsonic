@@ -51,9 +51,11 @@ from bsonic.errors import (
     InvalidDocumentError,
     NetworkError,
     OperationTimeoutError,
+    ServerError,
     ShutdownError,
     UniqueConstraintError,
     VersionConflictError,
+    WriteError,
     WriteOutcomeUnknownError,
     problem_text,
     validation_error,
@@ -415,7 +417,7 @@ def _overflow(error: ServerError, model: type, update: Any, method: str) -> Serv
     MongoDB answers ``BadValue`` (2) "Failed to apply $inc operations to current value ..." when the
     sum of an int64 and the amount overflows it. ``None`` for any other error.
     """
-    if error.code != 2 or _INC_FAILED not in error.message or not isinstance(update, Mapping):
+    if error.code != 2 or _INC_FAILED not in (error.message or "") or not isinstance(update, Mapping):
         return None
     increments = update.get("$inc")
     if not isinstance(increments, Mapping) or not increments:

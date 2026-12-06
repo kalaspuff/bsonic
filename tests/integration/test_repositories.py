@@ -2069,3 +2069,24 @@ async def test_a_read_preference_of_a_query_chooses_the_members_by_their_tags(
         anywhere = bsonic.ReadPreference.secondary(tags=[{"region": "nowhere"}, {}])
         await query.read_preference(anywhere).count()
         assert len(await query.all()) == 1  # the repository's own preference is the primary
+
+
+class Counter(bsonic.Model, collection="counters"):
+    hits: Attr[int] = field(default=0)
+    misses: Attr[int] = field(default=0)
+
+
+async def test_an_increment_that_overflows_an_int64_names_the_model_and_the_field(models: bsonic.Client) -> None:
+    counters = models.model(Counter)
+    full = await counters.create(Counter(hits=2**63 - 1))
+    with pytest.raises(bsonic.CommandError, match=r"update\(\) of Counter: adding to hits overflows a 64-bit") as one:
+        await counters.update(full, Counter.hits.increment())
+    assert one.value.code == 2  # the server's code stays
+    assert "Failed to apply $inc" in str(one.value)  # and its message
+    with pytest.raises(bsonic.CommandError, match=r"find_one_and_update\(\) of Counter: adding to hits, misses"):
+        await counters.find_one_and_update(Counter.id == full.id, Counter.hits.increment(), Counter.misses.increment())
+    with pytest.raises(bsonic.WriteError, match=r"update_many\(\) of Counter: adding to hits overflows"):
+        await counters.update_many(Counter.id == full.id, Counter.hits.increment(2))
+    with pytest.raises(bsonic.WriteError, match=r"update_many\(\) of Counter: adding to hits overflows"):
+        await counters.find(Counter.id == full.id).update(Counter.hits.increment(2))
+    assert (await counters.get_or_raise(full.id)).hits == 2**63 - 1

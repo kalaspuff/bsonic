@@ -447,8 +447,33 @@ def test_datetimes_are_stored_in_utc_milliseconds() -> None:
     back = Event.from_document(stored(event))
     assert back.at == datetime(2026, 1, 1, 10, 0, 0, 123000, tzinfo=UTC)
     assert back.took == timedelta(milliseconds=1)
-    with pytest.raises(InvalidDocumentError, match=r"Event\.at: .*naive"):
-        stored(Event(at=datetime(2026, 1, 1)))
+    with pytest.raises(pydantic.ValidationError, match="timezone info"):  # as native models refuse it
+        Event(at=datetime(2026, 1, 1))
+    with pytest.raises(pydantic.ValidationError, match="timezone info"):
+        event.at = datetime(2026, 1, 1)
+    assert event.at.tzinfo is not None
+
+
+def test_naive_datetimes_are_refused_where_they_come_in_for_plain_datetime_fields() -> None:
+    class Slot(bsonic.PydanticModel, collection="slots"):
+        starts: datetime
+        ends: datetime | None = None
+        marks: list[datetime] = Field(default_factory=list)
+        by_name: dict[str, datetime] = Field(default_factory=dict)
+        free: Annotated[datetime, Field(description="its own constraints are left as declared")]
+
+    naive = datetime(2026, 1, 1)
+    aware = datetime(2026, 1, 1, tzinfo=UTC)
+    given: dict[str, Any]
+    for given in (
+        {"starts": naive, "free": aware},
+        {"starts": aware, "free": aware, "ends": naive},
+        {"starts": aware, "free": aware, "marks": [aware, naive]},
+        {"starts": aware, "free": aware, "by_name": {"a": naive}},
+    ):
+        with pytest.raises(pydantic.ValidationError, match="timezone info"):
+            Slot(**given)
+    assert Slot(starts=aware, free=aware).ends is None
 
 
 def test_discriminated_unions_read_each_document_as_its_class() -> None:

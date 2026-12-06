@@ -143,7 +143,12 @@ await change(second, pack)
 
 - **`save()` sends only what changed**, so two writers that changed different fields would not
   overwrite each other without a version, but the version is what tells that a write was based on
-  data that has changed (a status moved on, a total that must follow its lines).
+  data that has changed (a status moved on, a total that must follow its lines). A list, dict or
+  set is one field, though: an unversioned `save()` replaces it whole, so two writers that each
+  append to the same list lose one of the appends (the later write brings its own copy of the
+  list). Declare `bsonic.version()` to have the second `save()` refused with `VersionConflictError`,
+  or add with an atomic update (`update(order, Order.lines.append([line]))`), which sends the
+  append alone.
 - **The version goes to clients too**: an API returns `order.version` as the `ETag`, takes it back
   in `If-Match`, and compares it with the stored one before it writes: a different one is a 412,
   and a version that changes between the check and the `save()` raises `VersionConflictError`.

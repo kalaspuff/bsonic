@@ -40,7 +40,9 @@ import copy as _copy
 import datetime as _dt
 import enum
 import functools
+import operator
 import sys
+import types
 import typing
 import warnings
 from contextvars import ContextVar
@@ -771,7 +773,7 @@ class _Fallback:
         if base is NaiveDatetime:
             raise TypeError(
                 f"{where}: bsonic stores datetimes in UTC and reads them back aware, so a NaiveDatetime would not read "
-                "back as it was: declare AwareDatetime (or datetime, with aware values)"
+                "back as it was: declare AwareDatetime (or a plain datetime, which bsonic takes aware)"
             )
         if base is SecretStr or base is SecretBytes:
             self.secret = True
@@ -1089,6 +1091,44 @@ def _document_holds_times(cls: type, seen: set[type]) -> bool:
     return any(_holds_times(spec.type.kind, seen) for spec in schema_of(cls).fields.values())
 
 
+def _aware(annotation: Any) -> Any:
+    """``annotation`` with its plain ``datetime`` made ``AwareDatetime``, in unions, lists, sets, tuples and dicts."""
+    if annotation is _dt.datetime:
+        return AwareDatetime
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if not arguments:
+        return annotation
+    changed = tuple(_aware(argument) for argument in arguments)
+    if all(new is old for new, old in zip(changed, arguments, strict=True)):
+        return annotation
+    if origin is typing.Union or origin is types.UnionType:
+        return functools.reduce(operator.or_, changed)
+    if origin in (list, set, frozenset, dict, tuple):
+        return cast("Any", origin)[changed]
+    return annotation
+
+
+def _require_aware_datetimes(cls: type[BaseModel]) -> None:
+    """Has a model's plain ``datetime`` fields refuse naive values when the instance is made or assigned.
+
+    BSON stores UTC and reads datetimes back aware, so a write refuses a naive one anyway:
+    declaring the field ``AwareDatetime`` has pydantic refuse it where it comes in (a
+    ``ValidationError`` naming the field, as native models raise). Fields that say more
+    (``Annotated`` metadata: constraints, a codec) are left as declared.
+    """
+    changed = False
+    for field in cls.__pydantic_fields__.values():
+        if field.metadata:
+            continue
+        annotation = _aware(field.annotation)
+        if annotation is not field.annotation:
+            field.annotation = annotation
+            changed = True
+    if changed:
+        cls.model_rebuild(force=True)
+
+
 def build_schema(cls: type) -> Schema:
     """The schema of a pydantic model: a ``PydanticModel``, or a plain one that a model embeds.
 
@@ -1103,6 +1143,8 @@ def build_schema(cls: type) -> Schema:
         # The markers of an annotation that did not resolve when the class was created.
         _drop_default_id(cls)  # pyrefly: ignore[bad-argument-type]
     name = cls.__name__
+    if issubclass(cls, PydanticModel):
+        _require_aware_datetimes(cls)
     fields: dict[str, PydanticFieldInfo] = cls.__pydantic_fields__  # pyrefly: ignore[missing-attribute]
     infos = _infos(cls, is_model=is_model)
     stored_properties = _stored_properties(cls) if is_model else {}

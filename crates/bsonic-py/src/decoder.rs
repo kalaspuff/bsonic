@@ -10,7 +10,6 @@
 //! A document that does not fit its plan raises `bsonic.DocumentDecodeError`, which lists every
 //! field that failed (`.errors`), and names fields and BSON types, never values.
 
-use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 
 use crate::once::Cache;
@@ -59,29 +58,30 @@ pub struct FieldProblem {
 }
 
 impl FieldProblem {
-    /// The path, outermost first, with each key of a dict as `key` writes it (masked in
-    /// messages: keys may be data).
-    pub fn render(&self, key: impl Fn(&str) -> String) -> String {
-        let mut text = String::new();
+    /// The segments of the path, outermost first, each with its separator (`.name`, `[key]`,
+    /// `[2]`), with each key of a dict as `key` writes it.
+    fn parts(&self, key: impl Fn(&str) -> String) -> Vec<String> {
+        let mut parts: Vec<String> = Vec::with_capacity(self.path.len());
         for segment in self.path.iter().rev() {
-            match segment {
-                Segment::Field(name) => {
-                    if !text.is_empty() {
-                        text.push('.');
-                    }
-                    text.push_str(name);
-                }
-                Segment::Key(name) => {
-                    text.push('[');
-                    text.push_str(&key(name));
-                    text.push(']');
-                }
-                Segment::Index(index) => {
-                    let _ = write!(text, "[{index}]");
-                }
-            }
+            parts.push(match segment {
+                Segment::Field(name) if parts.is_empty() => name.clone(),
+                Segment::Field(name) => format!(".{name}"),
+                Segment::Key(name) => format!("[{}]", key(name)),
+                Segment::Index(index) => format!("[{index}]"),
+            });
         }
-        text
+        parts
+    }
+
+    /// The path, outermost first, with each key of a dict as `key` writes it.
+    pub fn render(&self, key: impl Fn(&str) -> String) -> String {
+        self.parts(key).concat()
+    }
+
+    /// The path as messages show it: keys masked (they may be data), and a long path (a deeply
+    /// nested document) cut in the middle.
+    pub fn render_short(&self) -> String {
+        crate::codec::elide_path(self.parts(|_| "…".to_owned()))
     }
 }
 
@@ -187,7 +187,7 @@ pub fn decode_error(py: Python<'_>, plan: &DocumentPlan, doc: &[u8], problems: V
             |key: &str| PyString::new(py, key).repr().map_or_else(|_| format!("{key:?}"), |text| text.to_string());
         for problem in &problems {
             let path = problem.render(repr);
-            summary.push(problem_text(&problem.render(|_| "…".to_owned()), &problem.message));
+            summary.push(problem_text(&problem.render_short(), &problem.message));
             errors.append(field_error.bind(py).call1((path, problem.message.as_str()))?)?;
         }
         let id = match reader::find(doc, b"_id") {
