@@ -1,7 +1,7 @@
 # Moving from another ODM
 
-For teams that have an application on PyMongo or Motor, or on a pydantic-based ODM, and want to
-move it to bsonic. The guide describes the patterns such applications share and what each becomes
+For teams that have an application on PyMongo or Motor, on a pydantic-based ODM, on
+[MongoEngine](#from-mongoengine) or on [Beanie](#from-beanie), and want to move it to bsonic. The guide describes the patterns such applications share and what each becomes
 in bsonic, with a mapping table to scan and a plan to follow, step by step, that an engineer or an
 agent can carry out one change at a time. bsonic is alpha (0.x): [what bsonic does not do
 yet](../index.md#what-bsonic-does-not-do-yet) lists the limits to check against your application first.
@@ -561,6 +561,274 @@ from changing the hash. Compare the hash of a document written by the old code w
 computed here before relying on it: the old hash covered the old JSON (field order, spacing,
 how datetimes and ids were written), so hashes that must stay the same as stored ones need the same
 serialization, or a one-time recompute of the stored hashes (a [rewrite](patterns.md#evolving-data)).
+
+## From MongoEngine
+
+MongoEngine is synchronous, declares fields as classes (`StringField()`), reads references on access
+and queries with keyword lookups (`age__gte=18`). The plan above applies with these differences.
+
+| MongoEngine | bsonic |
+| --- | --- |
+| `connect(host=..., alias=...)`, `meta = {"db_alias": ...}` | One `bsonic.Client` per deployment; a model names its database with `database=` and takes the client in the call: `User.find(client, ...)`. `bsonic.set_default_client(client)` or `with bsonic.use(client):` keeps the global style |
+| `class User(Document)`, `StringField(required=True)` | `class User(bsonic.Model, collection="users")` with `name: Attr[str]`, or a `bsonic.PydanticModel` with plain annotations. No default means required; `X \| None` allows null |
+| `EmbeddedDocument`, `EmbeddedDocumentField`, `EmbeddedDocumentListField` | `bsonic.Document` (or a pydantic `BaseModel`), as `Attr[Address]` and `Attr[list[Address]]` |
+| `meta = {"abstract": True}` | `class Base(bsonic.Model, abstract=True)` |
+| `allow_inheritance`, `_cls`, `Animal.objects` finding the subclasses | `type_attribute="_cls"` on the base and `entity="Animal.Dog"` on each subclass ([below](#inheritance-and-_cls)) |
+| `DynamicDocument` | A `PydanticModel` with `model_config = ConfigDict(extra="allow")`; on a native model, undeclared keys are kept and written back as they were (`bsonic.undeclared(instance)`) |
+| `StringField(regex=, max_length=)`, `IntField(min_value=)`, `ListField(max_length=)` | `field(pattern=, max_length=, ge=, le=)`; the same keywords check list lengths. `EmailField` and `URLField` are pydantic's `EmailStr` and `HttpUrl` |
+| `DecimalField`, `DateTimeField`, `UUIDField` | `Decimal` (stored as Decimal128, **not** as a string or a double), `datetime` (always timezone-aware, stored in UTC to the millisecond), `UUID` (binary subtype 4): [what to check in stored data](#what-differs-in-stored-data-from-mongoengine) |
+| `ReferenceField(User)`, `LazyReferenceField` | `Attr[bsonic.Ref[User]]`, stored as the id; read with `await post.author.fetch()` or `bsonic.fetch_refs()` ([below](#references-and-reverse_delete_rule)) |
+| `GenericReferenceField` | None. Store the kind next to the id in an embedded document |
+| `unique=True`, `unique_with=`, `sparse=True`, `indexes` in `meta` | `field(unique=True)`, `bsonic.Index("a", "b", unique=True)`, `field(index=True)`; an optional unique field takes any number of nulls |
+| `meta = {"auto_create_index": True}` (the default) | Nothing creates indexes by itself: `await client.ensure_indexes(User)` in a deployment step |
+| `User.objects(age__gte=18, name__startswith="A")` | `User.find(client, User.age >= 18, User.name.starts_with("A"))`: conditions given together are and-ed |
+| `Q(a=1) \| Q(b=2)`, `~Q(a=1)` | `(User.a == 1) \| (User.b == 2)`, `~(User.a == 1)`, `bsonic.or_(...)` |
+| `.order_by("-created", "name")`, `qs[10:20]` | `.sort(User.created.desc(), User.name)`, `.skip(10).limit(10)`; for long lists `.page_size(20).page()` and `.after(page.cursor)` |
+| `.only("a")`, `.exclude("b")`, `.as_pymongo()`, `.scalar()` | `.only(User.a)`, `.exclude(User.b)`, `.raw()`, `.project(Smaller)`, `.ids()`, `.distinct(User.a)` |
+| `.get()`, `.first()`, `.count()`, `DoesNotExist` | `.one()`, `.first()`, `.count()`, `DocumentNotFoundError` (`get_or_raise(id)`); `.one()` of several raises `ValueError` |
+| `.update(set__a=1, inc__n=1)`, `modify()` | `repo.update_many(cond, User.a.set(1), User.n.increment())`, `await user.update(...)`, `find_one_and_update(...)` |
+| `push__tags=`, `pull__tags=`, `add_to_set__tags=`, positional `set__items__S__qty=` | `User.tags.append(x)`, `.pull(x)`, `.add({x})` on a `set[str]` field, `Order.items.where(Item.sku == "a").qty.set(5)` |
+| `pre_save`, `post_save`, `pre_delete`, `post_delete`, `clean()` | `@bsonic.before_save`, `after_save`, `before_delete`, `after_delete` on the model; `@bsonic.validator` for `clean()`. No `pre_init` and `post_init` |
+| `save()` after changing a list in place | The same: bsonic tracks in-place changes of lists, dicts and embedded documents, and `save()` sends them |
+| `queryset_manager`, `queryset_class` | A subclass of `bsonic.Repository` used where the application needs it ([Repositories](repositories.md)); it is not what `Model.find()` uses |
+| `switch_collection()`, `switch_db()` | A second client (`collection_prefix=`, `collection_names=` on the client name collections per environment) |
+| `run_in_transaction()` | `client.transaction()` or `client.run_transaction(fn)` ([Transactions](transactions-and-sessions.md)) |
+| `query_counter()` | `with client.collect() as seen:` |
+| `FileField`, `ImageField` (GridFS) | Not supported ([what bsonic does not do yet](../index.md#what-bsonic-does-not-do-yet)); keep files in object storage, or use PyMongo's GridFS next to bsonic |
+| `PointField`, `near`, `within_polygon`, `search_text` | Geo and text indexes are created with `Collection.create_indexes()`, and the queries are raw filters (`bsonic.raw_filter({"$text": {"$search": "coffee"}})`); the in-memory MongoDB refuses them |
+| `map_reduce`, `exec_js` | Not supported; use an aggregation |
+
+### Inheritance and `_cls`
+
+A document that MongoEngine stored with `_cls: "Animal.Dog"` reads when the models name the same
+type attribute and entities:
+
+<!-- check: alone -->
+```python
+import bsonic
+from bsonic import Attr, field
+
+
+class Animal(bsonic.Model, collection="animals", type_attribute="_cls"):
+    name: Attr[str]
+
+
+class Dog(Animal, entity="Animal.Dog"):
+    breed: Attr[str | None] = field(default=None)
+
+
+class Cat(Animal, entity="Animal.Cat"):
+    indoor: Attr[bool] = field(default=True)
+
+
+await Dog.create(client, name="Rex", breed="collie")
+await Cat.create(client, name="Tom")
+animals = await Animal.find(client).sort(Animal.name).all()  # a Dog and a Cat, as stored
+assert [type(animal) for animal in animals] == [Dog, Cat]
+assert [dog.name for dog in await Dog.find(client).all()] == ["Rex"]  # a subclass sees its own entities
+stored = await client.collection("animals").find_one({"name": "Rex"})
+assert stored is not None and stored["_cls"] == "Animal.Dog"  # the key and the value MongoEngine wrote
+```
+
+### References and `reverse_delete_rule`
+
+A MongoEngine `ReferenceField` stores the referenced `_id` (or a DBRef, with `dbref=True`, which
+`@bsonic.upgrade` reads as [above](#references-that-loaded-themselves)), and loads it when the code
+reads the attribute. In bsonic the field is a `Ref`, and nothing is loaded until the code asks.
+`reverse_delete_rule` has no counterpart on the field: the rule is written where the delete is,
+which makes it visible to a reader and puts it in one transaction:
+
+<!-- check: alone -->
+```python
+import bsonic
+from bsonic import Attr, field
+
+
+class Author(bsonic.Model, collection="authors"):
+    name: Attr[str]
+
+
+class Book(bsonic.Model, collection="books"):
+    title: Attr[str]
+    author: Attr[bsonic.Ref[Author] | None] = field(default=None)
+
+
+class Review(bsonic.Model, collection="reviews"):
+    book: Attr[bsonic.Ref[Book]]
+    stars: Attr[int]
+
+
+async def delete_author(client: bsonic.Client, author: Author) -> None:
+    """CASCADE: the author's books and their reviews go with the author, in one transaction."""
+
+    async def run(session: bsonic.Session) -> None:
+        books = session.model(Book)
+        for book in await books.find(Book.author == author).all():
+            await session.model(Review).delete_many(Review.book == book)  # CASCADE (two levels)
+        await books.delete_many(Book.author == author)  # CASCADE
+        await author.delete()
+
+    await client.run_transaction(run)
+
+
+async def delete_author_denied(client: bsonic.Client, author: Author) -> None:
+    """DENY: refuse while a book refers to the author."""
+    if await Book.find(client, Book.author == author).exists():
+        raise ValueError("the author still has books")
+    await author.delete()  # (a book created between the check and the delete needs a transaction)
+
+
+async def release_books(client: bsonic.Client, author: Author) -> None:
+    """NULLIFY: the books stay, without an author."""
+    await client.model(Book).update_many(Book.author == author, Book.author.set(None))
+
+
+tolstoy = await Author.create(client, name="Tolstoy")
+war = await Book.create(client, title="War and Peace", author=bsonic.Ref(tolstoy))
+await Review.create(client, book=bsonic.Ref(war), stars=5)
+await release_books(client, tolstoy)
+assert (await client.model(Book).get_or_raise(war.id)).author is None
+await client.model(Book).update(war.id, Book.author.set(bsonic.Ref(tolstoy)))  # attached again
+await delete_author(client, tolstoy)
+assert await Book.find(client).count() == 0 and await Review.find(client).count() == 0
+```
+
+Reading a book whose author was deleted gives a `Ref` whose `fetch()` returns `None`; MongoEngine
+raised `DoesNotExist` on access. Decide for each reference whether a dangling id is a state of the
+data (the usual answer for soft ties) or a bug that the delete above prevents.
+
+### What differs in stored data from MongoEngine
+
+Compare a document of the old code with one of bsonic before the cut-over (step 10 of the plan). MongoEngine's
+defaults differ from bsonic's in these places:
+
+- `DecimalField` stores a **double** by default (a **string** with `force_string=True`); bsonic stores
+  `Decimal` as Decimal128, so a field read from old data needs an `@bsonic.upgrade` that converts it
+  once, or a codec of your own that reads the old form.
+- `DateTimeField` stores what it is given (a naive datetime is read by PyMongo as UTC); bsonic refuses
+  naive datetimes. Pass `datetime.now(UTC)`.
+- `ComplexDateTimeField` stores a string (`"2026,12,06,10,30,00,000000"`): a codec reads it.
+- `UUIDField` stores binary by default, in the legacy representation of its connection (subtype 3) unless
+  the connection says otherwise, and a string with `binary=False`: `field(codec=bsonic.UUIDCodec(legacy="python"))`
+  reads subtype 3, and writes it, so that existing queries by value keep matching.
+- Fields with `db_field="x"` are `field(stored_name="x")`; the `_id` of a `primary_key=True` field
+  is `bsonic.id_field()`.
+
+## From Beanie
+
+Beanie is pydantic-based and async, so its models carry over closely: a Beanie `Document` becomes a
+`bsonic.PydanticModel`, and its field annotations, validators and `Field(...)` constraints stay as they are.
+
+| Beanie | bsonic |
+| --- | --- |
+| `init_beanie(database=db, document_models=[...])` | `client = bsonic.Client(uri)` and `await client.ensure_indexes(User, Post)`; the client goes to the call (`User.find(client, ...)`), or `bsonic.set_default_client(client)` |
+| `class Settings: name = "users"` | `class User(bsonic.PydanticModel, collection="users")` |
+| `Indexed(str, unique=True)`, `Settings.indexes = [IndexModel(...)]` | `Annotated[str, bsonic.Unique()]`, `Annotated[str, bsonic.Indexed()]`, `bsonic.Index("a", bsonic.desc("b"))` class attributes (partial, TTL, collation options too); `allow_index_dropping` has no counterpart: `plan_indexes().undeclared` lists strays and `Collection.drop_index()` drops them |
+| `await User.get(id)`, `find_one(User.email == x)`, `find(...).to_list()` | `await User.get(client, id)`, `User.find(client, cond).first()`, `.all()` |
+| `User.find(User.age > 3)` | `User.find(client, bsonic.attr(User.age) > 3)` (type checkers need `bsonic.attr()` on a pydantic model's field; native models do not) |
+| `.sort("-age")`, `.skip().limit()`, `.project(Smaller)` | `.sort(bsonic.attr(User.age).desc())`, `.skip().limit()`, `.project(Smaller)`; keyset paging with `.page_size(20).page()` |
+| `await user.insert()`, `insert_many([...])` | `await User.create(client, ...)`, `repo.batch_create([...])` (counts, not documents) |
+| `await user.save()` (upsert), `replace()` | `await repo.put(user)` for the same upsert; `await user.save()` of a read instance sends what changed |
+| `use_state_management`, `is_changed`, `get_changes()`, `save_changes()` | Always on: `bsonic.changed(user)` names the changed fields, `await user.save()` is `save_changes()`. `rollback()` is `await user.refresh()`; `previous_changes` has no counterpart |
+| `use_revision`, `revision_id`, `ReplaceError` | `bsonic.version()` field, `VersionConflictError` from `save()`, `delete()` and `update()` of a stale instance; `put()` does not check it (as `ignore_revision=True`) |
+| `Link[T]`, `fetch_links=True`, `nesting_depth`, `WriteRules`, `DeleteRules`, `BackLink` | `Ref[T]` stored as the id: `await ref.fetch()`, `bsonic.fetch_refs()`, `lookup()`; cascades are explicit ([below](#links-fetch_links-and-cascades)) |
+| `update(Set({User.age: 3}))`, `Inc`, `Push`, `AddToSet`, `Pull`, `Unset`, `CurrentDate`, `Rename` | `await user.update(User.age.set(3), User.n.increment())`: `set`, `remove`, `increment`, `append`, `prepend`, `pull`, `add` (on `set[...]` fields), `min`, `max`, `mul`. `$rename`, `$currentDate` and `$addToSet` on a list are `bsonic.raw_update({...})` |
+| `find(...).update_many(...)`, `.delete()` | `client.model(User).update_many(cond, ...)`, `.delete_many(cond)` |
+| `before_event(Insert)`, `after_event(Save, Update)`, `skip_actions` | `@bsonic.before_save` (create, put, save: `self.is_loaded` is False on insert), `before_update`, `before_delete`, `after_*`, `after_load`. Writes by id or filter run no instance hooks; there is no `skip_actions` |
+| `Settings.is_root`, `class_id`, `UnionDoc` | `type_attribute="_class_id"` and `entity="Vehicle.Car"` ([below](#inheritance-and-_class_id)); a union of unrelated models is a base with entities |
+| `bulk_writer`, `BulkWriter()` | `client.batch_writer()` |
+| `async with await session.start_transaction()` and `session=` on each call | `async with client.transaction() as tx:` registers writes (`tx.create`, `tx.update`, `tx.delete`), or `client.run_transaction(fn)` and `Model.get(session, id)` |
+| `keep_nulls=False` | Not available: `None` is stored as null |
+| `Settings.use_cache` | No query cache by design; [Patterns](patterns.md) caches by id |
+| `Settings.timeseries`, `is_view`, `DocumentWithSoftDelete` | Create time series collections and views with `client.database(...).command({"create": ...})` and read them with a model; soft deletes are a repository method ([Patterns](patterns.md)) |
+| `beanie migrate` | `@bsonic.upgrade`, `read_names=` and `after_load` change shapes on read; a one-time rewrite is a loop of `save()` ([Patterns](patterns.md#evolving-data)) |
+| `PydanticObjectId` | `bsonic.ObjectId`, which validates from a 24-digit string and dumps as one |
+
+### Inheritance and `_class_id`
+
+Beanie stores the dotted class name in `_class_id` for the documents of a root class
+(`Settings.is_root`), such as `"Vehicle.Car"`. Name the same key and entities, and the documents
+that Beanie wrote read as the subclass they name, and new ones are written alike:
+
+<!-- check: alone -->
+```python
+import bsonic
+from bsonic import Attr
+
+
+class Vehicle(bsonic.Model, collection="vehicles", type_attribute="_class_id"):
+    wheels: Attr[int]
+
+
+class Car(Vehicle, entity="Vehicle.Car"):
+    doors: Attr[int]
+
+
+class Bike(Vehicle, entity="Vehicle.Bike"):
+    pass
+
+
+await client.collection("vehicles").insert_one({"_class_id": "Vehicle.Car", "wheels": 4, "doors": 5})  # as stored
+await Bike.create(client, wheels=2)
+cars = await Car.find(client).all()
+assert [(car.wheels, car.doors) for car in cars] == [(4, 5)]
+assert len(await Vehicle.find(client).all()) == 2
+```
+
+### Links, `fetch_links` and cascades
+
+Beanie stores a `Link` as a DBRef (`{"$ref": "owners", "$id": ...}`) and `fetch_links=True` joins it
+with a `$lookup` on every query. In bsonic a field of `Ref[Owner]` is stored as the plain id:
+the [DBRef upgrade](#references-that-loaded-themselves) reads documents that hold DBRefs, and the next
+`save()` of each stores the id. A condition on the linked document (`House.owner.name == "Ann"`)
+becomes an aggregation with a `lookup()` and a `match()`; `bsonic.fetch_refs(houses, House.owner)`
+loads the owners of a list in one query. `WriteRules.WRITE` and `DeleteRules.DELETE_LINKS` are
+the transactions of [From MongoEngine](#references-and-reverse_delete_rule): save or delete each
+document by name. A `Ref` built from an instance that was never saved stores an id that points at
+nothing, so create the target first.
+
+### State management and revisions
+
+`use_state_management = True` and `save_changes()` are what `save()` does for a read instance,
+without a setting; `bsonic.version()` replaces `use_revision`:
+
+<!-- check: alone -->
+```python
+import bsonic
+from bsonic import Attr, field
+
+
+class Account(bsonic.Model, collection="accounts"):
+    owner: Attr[str]
+    tags: Attr[list[str]] = field(default_factory=list)
+    revision: Attr[str] = bsonic.version()  # was Settings.use_revision = True
+
+
+account = await Account.create(client, owner="Ada")
+account.tags.append("vip")  # changed in place: tracked
+assert bsonic.changed(account) == {"tags"}  # was account.get_changes()
+await account.save()  # was save_changes(): sends {"$set": {"tags": [...]}} only
+assert not bsonic.changed(account)
+
+stale = await client.model(Account).get_or_raise(account.id)
+account.owner = "Ada L."
+await account.save()
+stale.owner = "Someone else"
+try:
+    await stale.save()
+except bsonic.VersionConflictError:  # was ReplaceError / RevisionIdWasChanged
+    await stale.refresh()  # drops the local edit: was rollback()
+assert stale.owner == "Ada L."
+```
+
+### What differs in stored data from Beanie
+
+- Beanie stores `_class_id` as a string (`"Vehicle.Car"` above): the entity names read it as it is.
+- Its `revision_id` is a UUID that `use_revision` checks. bsonic's `version()` is a string field of
+  its own: a document without it reads fine and gets one with its first `save()`, and the old
+  `revision_id` stays in the document as an undeclared key (`bsonic.undeclared(instance)`).
+- Beanie's `Decimal`s are Decimal128 too, and its UUIDs binary subtype 4: both read as they are.
+- Beanie writes `null` for `None` (`keep_nulls=True`, the default), which is what bsonic writes.
 
 ## From PyMongo and Motor
 
