@@ -207,7 +207,7 @@ when the action is built, before any I/O:
   overwritten or taken: also inside an embedded document), `rename_to()` of a required field
   (documents without it could not be read), a field of an array element (`lines[0].qty`,
   `each()`, `where()`: MongoDB cannot rename those), and `upsert=True` (an upsert may insert a
-  document, which has nothing to rename). `rename_from()` does not check the moved value against the field: a read that finds the
+  document, which has nothing to rename and gets the field's default). `rename_from()` does not check the moved value against the field: a read that finds the
   wrong type raises `DocumentDecodeError`. A field that only needs to read an old key declares
   `read_names=`, which rewrites nothing. None of the three runs a model's rules across fields
   before an `update()` of an instance, as an increment does not.

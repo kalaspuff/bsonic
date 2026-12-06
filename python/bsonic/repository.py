@@ -1983,11 +1983,14 @@ class Repository[M: _Persistence]:
         """
         if isinstance(update, list):
             raise TypeError("update(upsert=True) takes update actions, not a raw_pipeline()")
-        if "$rename" in update:
-            raise ValueError(
-                f"update(upsert=True) of {cls.__name__}: $rename moves keys of a document that exists, and an upsert "
-                "may insert one: rename in an update without upsert"
-            )
+        for source, target in update.get("$rename", {}).items():
+            for key in (source, target):
+                if key.partition(".")[0] in kind.schema.by_stored:
+                    raise ValueError(
+                        f"upsert of {cls.__name__}: $rename of {source} to {target} moves the value of a declared "
+                        "field of a document that exists, and an upsert may insert one (with the field's default): "
+                        "rename in an update without upsert"
+                    )
         touched: set[str] = set(given)
         set_whole: set[str] = set()
         schema = kind.schema

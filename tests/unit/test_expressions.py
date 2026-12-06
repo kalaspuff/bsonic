@@ -978,9 +978,13 @@ async def test_rename_is_refused_in_an_upsert() -> None:
     from bsonic.testing import memory_client
 
     async with memory_client() as client:
-        with pytest.raises(ValueError, match=r"\$rename moves keys of a document that exists"):
+        with pytest.raises(ValueError, match=r"\$rename of old to nick moves the value of a declared field"):
             await client.model(Resident).update(ObjectId(), Resident.nick.rename_from("old"), upsert=True)
-        with pytest.raises(ValueError, match=r"\$rename moves keys of a document that exists"):
+        with pytest.raises(ValueError, match=r"\$rename of nick to legacy moves the value of a declared field"):
             await client.model(Resident).find_one_and_update(
-                Resident.nick == "x", Resident.nick.rename_from("old"), upsert=True
+                Resident.nick == "x", Resident.nick.rename_to("legacy"), upsert=True
             )
+        # Keys that no field declares conflict with nothing (raw updates did this before).
+        id = ObjectId()
+        await client.model(Resident).update(id, bsonic.raw_update({"$rename": {"old": "legacy"}}), upsert=True)
+        assert await client.model(Resident).get(id) is not None
