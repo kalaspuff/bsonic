@@ -39,7 +39,7 @@ from bsonic._schema import Invalid, check_key, field_errors, is_pydantic, mask_k
 from bsonic._utils import count as _count
 from bsonic._utils import seconds
 from bsonic.concerns import read_concern_argument, read_preference_argument
-from bsonic.errors import DocumentDecodeError, DocumentNotFoundError
+from bsonic.errors import DocumentDecodeError, DocumentNotFoundError, InvalidResponseError
 from bsonic.events import EventKind
 from bsonic.expressions import (
     _ABSOLUTE,
@@ -1481,14 +1481,14 @@ def _upgraded(cls: type, schema: Schema, data: bytes) -> Any:
     """The document upgraded by the class's ``@bsonic.upgrade`` methods and decoded, or ``None``."""
     if not schema.upgrades:
         return None
-    document = _core.decode(data)
     try:
+        document = _core.decode(data)
         for step in schema.upgrades:
             document = step(document)
         upgraded = _core.encode(document)
         return _core.decode_model(plan_of(cls), upgraded, keep_raw=False)
-    except (ValueError, TypeError, KeyError, DocumentDecodeError):
-        return None
+    except (ValueError, TypeError, KeyError, DocumentDecodeError, InvalidResponseError):
+        return None  # (a string that is not valid UTF-8 is a document that does not fit, as for a model's read)
 
 
 def _skipped(repository: Repository[Any], cls: type, error: DocumentDecodeError) -> None:

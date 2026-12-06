@@ -2186,3 +2186,28 @@ async def test_a_string_that_is_not_valid_utf8_in_an_undeclared_key_keeps_the_ot
     with pytest.raises(bsonic.DocumentDecodeError) as caught:
         await counted.get(bad)
     assert sorted(error.path for error in caught.value.errors) == ["['extra']", "count"]
+
+
+class Heading(bsonic.Document):
+    title: Attr[str]
+
+    @bsonic.upgrade
+    @classmethod
+    def fill(cls, document: dict[str, Any]) -> dict[str, Any]:
+        return document
+
+
+async def test_results_of_a_class_with_upgrades_skip_a_string_that_is_not_valid_utf8(models: bsonic.Client) -> None:
+    # (The in-memory MongoDB drops such a field from a projection, so the batch is built by hand.)
+    from bsonic.aggregation import _decode_batch
+
+    notes = models.model(Note)
+    document = bsonic._core.encode({"_id": ObjectId(), "title": "MARKER"})
+    bad = document.replace(b"MARKER", b"ab\xff\xfe!!")
+    good = bsonic._core.encode({"_id": ObjectId(), "title": "good"})
+    batch = bsonic._core.RawBatch.from_documents([bad, good])
+    assert [heading.title for heading in _decode_batch(notes, Heading, batch, "skip", result=False)] == ["good"]
+    replaced = _decode_batch(notes, Heading, batch, lambda error: Heading(title="replaced"), result=False)
+    assert [heading.title for heading in replaced] == ["replaced", "good"]
+    with pytest.raises(bsonic.DocumentDecodeError, match="UTF-8"):
+        _decode_batch(notes, Heading, batch, "raise", result=False)
