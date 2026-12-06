@@ -216,7 +216,7 @@ class Booking(bsonic.Model, collection="bookings"):
 - `on_decode_error="skip"` (class keyword, or `query.on_decode_error(...)`) leaves out documents
   that do not fit, with a `document.skipped` event; `"raise"` (default) raises
   `DocumentDecodeError`; a function returns a replacement or `None`. It applies to the reads of
-  queries and aggregations (`first()`, `one()`, `all()`, iteration, `page()`) and `batch_get()`;
+  queries and aggregations (`first()`, `one()`, `all()`, iteration, `page()`, `pages()`) and `batch_get()`;
   `get()`, `refresh()` and writes that return a document always raise (writes after they were
   applied).
 
