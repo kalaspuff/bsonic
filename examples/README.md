@@ -1,17 +1,30 @@
 # Examples
 
-Every example is a runnable script with an `async def main(client=None, database=...)`. It
-connects to `BSONIC_TEST_URI`, else to a server on this machine; `scripts/mongodb.py` starts one
-for it:
+Every example is a runnable script with an `async def main(client=None, database=...)`. It uses
+bsonic's in-memory MongoDB by default, so `uv run python examples/quickstart.py` works on a fresh
+checkout with no server. To run one against a server, set `BSONIC_TEST_URI` (`scripts/mongodb.py`
+starts a deployment and sets it for the command it runs), or pass a client of your own:
 
 ```sh
-python scripts/mongodb.py run -- uv run python examples/quickstart.py
+python scripts/mongodb.py run --topology replset -- uv run python examples/quickstart.py
 ```
 
+```python
+import asyncio
+
+import bsonic
+from examples import quickstart
+
+asyncio.run(quickstart.main(bsonic.Client("mongodb://localhost:27017")))
+```
+
+`change_streams.py` is the exception: the in-memory MongoDB has no change streams, so the example
+needs `BSONIC_TEST_URI` (or a client) and stops at once with a message that says so without one.
+`testing.py` makes an in-memory MongoDB of its own, whatever it is given.
+
 The test suite runs each one against every topology, and on the in-memory MongoDB
-(`tests/integration/test_examples.py`), which skips two there: `change_streams.py` (the in-memory
-MongoDB has no change streams) and `observability.py` (it makes a client of its own from the
-connection string). `testing.py` makes an in-memory MongoDB of its own and needs no server.
+(`tests/integration/test_examples.py`; it skips `change_streams.py` there), and runs each as a
+script on a machine without a server.
 
 | Example | Shows |
 | --- | --- |
@@ -25,4 +38,4 @@ connection string). `testing.py` makes an in-memory MongoDB of its own and needs
 | [read_preference_and_concerns.py](read_preference_and_concerns.py) | Settings on a database, a collection and a call; reading your own writes from secondaries in a causally consistent session |
 | [change_streams.py](change_streams.py) | A model's changes as they happen (`client.model(Order).watch()`): typed changes with the order before and after (`change_stream_images=True`), an update's fields, a resume token stored as text and resumed from; a collection's change events with `update_lookup` |
 | [transactions.py](transactions.py) | Transfers between accounts: writes registered in `client.transaction()` with a check, a cancelled transaction, and a function of a session in `run_transaction` that reads models and aborts by exception |
-| [testing.py](testing.py) | The in-memory MongoDB of `bsonic.testing` (no server): a unique index's refusal, faults the client retries, a lost answer, expired documents purged, `collect()` |
+| [testing.py](testing.py) | The in-memory MongoDB of `bsonic.testing`: a unique index's refusal, faults the client retries, a lost answer, expired documents purged, `collect()` |
