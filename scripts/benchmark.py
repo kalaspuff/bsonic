@@ -292,10 +292,21 @@ async def one_round(call: Call, calls: int) -> Timing:
 
 
 async def compare(
-    name: str, variants: dict[str, Call], rounds: int, seconds: float, before_round: Call | None = None
+    name: str,
+    variants: dict[str, Call],
+    rounds: int,
+    seconds: float,
+    before_round: Call | None = None,
+    max_calls: int | None = None,
 ) -> dict[str, Timing]:
-    """The median CPU and time per call of each variant, over ``rounds`` rounds that take turns."""
-    counts = {label: await calls_in(seconds, call) for label, call in variants.items()}
+    """The median CPU and time per call of each variant, over ``rounds`` rounds that take turns.
+
+    ``before_round`` runs, outside the measuring, before each round and before the calls that count
+    how many a round makes; ``max_calls`` caps that count (for calls that use up what they work on).
+    """
+    if before_round is not None:
+        await before_round()
+    counts = {label: min(await calls_in(seconds, call), max_calls or 1 << 62) for label, call in variants.items()}
     timings: dict[str, list[Timing]] = {label: [] for label in variants}
     for _ in range(rounds):
         if before_round is not None:
