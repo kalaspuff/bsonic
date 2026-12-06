@@ -80,7 +80,11 @@ class Booking(bsonic.Model, collection="bookings"):
     seats: Attr[int] = field(default=0)
 
 
-MODELS = (Account, Transfer, Log, Wallet, Booking)
+class Blob(bsonic.Model, collection="tx_blobs"):
+    content: Attr[bytes] = field(default=b"")
+
+
+MODELS = (Account, Transfer, Log, Wallet, Booking, Blob)
 
 
 @pytest.fixture
@@ -207,6 +211,29 @@ async def test_a_failed_condition_cancels_the_transaction(ready: bsonic.Client) 
     assert (source.balance, source.version, source.events) == (10, version, ["before_update"])
     assert target.events == ["before_update"]
     await source.update(Account.balance.decrement(5))  # the version read still holds
+
+
+async def test_a_document_too_large_cancels_the_transaction_with_its_error(ready: bsonic.Client) -> None:
+    blobs = ready.model(Blob)
+    blob = await blobs.create(Blob(content=b"small"))
+    large = b"x" * (16 * 1024 * 1024)
+    tx = ready.transaction()
+    tx.update(blob, Blob.content.set(large))
+    with pytest.raises(bsonic.TransactionCanceledError) as caught:
+        await tx.commit()
+    (error,) = caught.value.errors
+    assert isinstance(error, bsonic.DocumentTooLargeError)
+    assert caught.value.__cause__ is error
+    # A document that bsonic or the driver refuses before sending raises it directly (nothing was sent).
+    tx = ready.transaction()
+    tx.create(Blob(content=large))
+    with pytest.raises((bsonic.DocumentTooLargeError, bsonic.TransactionCanceledError)) as refused:
+        await tx.commit()
+    assert isinstance(refused.value, bsonic.DocumentTooLargeError) or isinstance(
+        refused.value.errors[0], bsonic.DocumentTooLargeError
+    )
+    assert (await blobs.get_or_raise(blob.id)).content == b"small"
+    assert await blobs.find().count() == 1
 
 
 async def test_versions_ids_and_unique_indexes_cancel_the_transaction(ready: bsonic.Client) -> None:

@@ -333,6 +333,11 @@ _ERROR_KINDS: Final[dict[type[BaseException], str]] = {
 
 
 def _error_kind(error: BaseException) -> str:
+    # A DocumentTooLargeError says which way the core saw it (a server's write or command error, or
+    # its own refusal before sending).
+    named = getattr(error, "_event_kind", None)
+    if isinstance(named, str):
+        return named
     return next((_ERROR_KINDS[cls] for cls in type(error).__mro__ if cls in _ERROR_KINDS), "other")
 
 
@@ -364,8 +369,10 @@ def handed_over(
         outcome, cause = "applied", error
     elif isinstance(error, _core.WriteOutcomeUnknownError):
         outcome, cause = "unknown", error.__cause__ or error
-    elif isinstance(error, _core.ServerError) or (
-        isinstance(error, _core.OperationTimeoutError) and error.code is not None  # the server's time limit
+    elif (
+        isinstance(error, _core.ServerError)
+        or (isinstance(error, _core.OperationTimeoutError) and error.code is not None)  # the server's time limit
+        or (isinstance(error, _core.DocumentTooLargeError) and error.code is not None)  # the server's refusal
     ):
         outcome, cause = "refused", error
     else:

@@ -9,6 +9,18 @@ use bson::{RawBsonRef, RawDocument};
 
 use crate::error::{Error, Result};
 
+/// The largest document a server stores (`maxBsonObjectSize`): 16 MiB, which MongoDB has kept
+/// since 1.8 and every server of the supported series reports.
+pub const MAX_BSON_OBJECT_SIZE: usize = 16 * 1024 * 1024;
+
+/// Checks that `document` (as it is stored: with its `_id`) is no larger than a server stores, so
+/// that a document of more than 16 MiB is refused before it is sent (or even connected to), as
+/// [`Error::document_too_large`] (`what` is `"insert"` or `"replacement"`).
+pub fn document_size(document: &RawDocument, what: &str) -> Result<()> {
+    let size = document.as_bytes().len();
+    if size > MAX_BSON_OBJECT_SIZE { Err(Error::document_too_large(what, size)) } else { Ok(()) }
+}
+
 /// The longest key quoted in a message (keys are field names, never values, but may be long).
 const QUOTED_KEY_LENGTH: usize = 64;
 

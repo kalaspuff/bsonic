@@ -17,6 +17,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     │   └── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
     ├── ValidationError             an invalid request or value, refused before it is sent (.errors)
     │   ├── InvalidDocumentError    a value that cannot be stored as BSON
+    │   ├── DocumentTooLargeError   a document or update over the 16 MiB a server stores
     │   └── DocumentDecodeError     a stored document that does not fit its model (.model, .id)
     │       └── ChangeDecodeError   a change of a model's change stream that does not decode (.resume_token)
     ├── DocumentNotFoundError       no document of the model has the id (.model, .id)
@@ -68,6 +69,7 @@ from bsonic._core import (
     BulkWriteError,
     CommandError,
     ConfigurationError,
+    DocumentTooLargeError,
     DuplicateKeyError,
     InvalidDocumentError,
     InvalidResponseError,
@@ -104,6 +106,7 @@ __all__ = [
     "DocumentAlreadyExistsError",
     "DocumentDecodeError",
     "DocumentNotFoundError",
+    "DocumentTooLargeError",
     "DuplicateKeyError",
     "FailedWrite",
     "FieldError",

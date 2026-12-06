@@ -398,10 +398,12 @@ answers with a guess.
   allows there). bsonic checks the filters of indexes declared on models before it sends them.
 - **Connections**: no authentication, TLS or pool; the connection string and its settings are
   not used.
-- **Documents over 16 MiB** are refused as a server and the driver refuse them, except in a
-  command too large for a server to read (an update or replacement document over 16 MiB and
-  16 KiB): a server refuses the whole command (`CommandError`, code 10334), where the in-memory
-  MongoDB refuses the update as one whose document would be too large (`WriteError`, 17419).
+- **Documents over 16 MiB** are refused as a server and the driver refuse them
+  (`DocumentTooLargeError` either way): the insert or replacement of one document by bsonic before
+  it is sent (no `.code`; the writes of a batch go to the deployment), the rest, except in a command too large for a server to read (an update document
+  over 16 MiB and 16 KiB), by the deployment: a server refuses the whole command (code 10334),
+  where the in-memory MongoDB refuses the update as one whose document would be too large (code
+  17419). Both raise `DocumentTooLargeError`; only its `.code` differs.
 
 A test suite that runs against both catches what these differences hide: bsonic's own
 integration tests run on a server and on the in-memory MongoDB (`BSONIC_TEST_BACKEND=memory`),

@@ -16,6 +16,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   refuses before any request, except `limit()`, which is the number of documents in all and cuts
   the last page; leaving the loop closes the cursor ([#128](https://github.com/kalaspuff/bsonic/issues/128)).
 
+### Changes in behaviour
+
+- **`DocumentTooLargeError`**, a `ValidationError`, for a document or update over the 16 MiB a
+  server stores. Before, such a document raised a plain `ValidationError` (from the driver's check
+  or the in-memory MongoDB's), or a `WriteError` or `CommandError` with code 10334, 17419 or 17420
+  that only its message told from other refusals. bsonic now refuses `insert_one()`,
+  `insert_many()`, `replace_one()` and `find_one_and_replace()` of a document over the limit as
+  soon as it is encoded, before it connects (the writes of a batch or a transaction are refused by
+  the driver or the server, as before), and the server's `BSONObjectTooLarge` of a write becomes
+  it too: a handler of `WriteError` or `CommandError` no longer catches those, a handler of
+  `ValidationError` does. Its message names the sizes, never the values; it is in the error tree,
+  the errors reference, the usage guide and the limits of the deployment guide
+  ([#129](https://github.com/kalaspuff/bsonic/issues/129)).
+
 ### Bug fixes
 
 - **Model classes are freed**: a model class (or embedded document class) that nothing refers to
