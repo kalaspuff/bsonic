@@ -432,10 +432,11 @@ def the_binding_caches_survive_fork() -> Iterator[str]:
     for path in sorted((ROOT / "crates" / "bsonic-py" / "src").glob("*.rs")):
         if path.name == "once.rs":
             continue
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if "PyOnceLock" in line or re.search(r"pyo3::(\{[^}]*\bintern\b|intern\b)", line):
-                where = f"{path.relative_to(ROOT)}:{number}"
-                yield f"{where}: use crate::once::{{Cache, intern}}, not PyO3's PyOnceLock or intern! (fork safety)"
+        text = path.read_text(encoding="utf-8")
+        # The whole text: rustfmt wraps a long `use pyo3::{...}` over several lines.
+        for found in re.finditer(r"\bPyOnceLock\b|pyo3::(\{[^}]*\bintern\b|intern\b)", text):
+            where = f"{path.relative_to(ROOT)}:{text.count(chr(10), 0, found.start()) + 1}"
+            yield f"{where}: use crate::once::{{Cache, intern}}, not PyO3's PyOnceLock or intern! (fork safety)"
 
 
 def main() -> int:
