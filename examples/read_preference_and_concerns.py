@@ -2,7 +2,8 @@
 
 Orders are written with write concern "majority", and reports read them from secondaries; a
 causally consistent session reads its own writes there too. On a standalone server the same code
-runs (it serves every read preference).
+runs (it serves every read preference). Run it: uv run python examples/read_preference_and_concerns.py
+(it needs no server).
 """
 
 from __future__ import annotations
@@ -11,14 +12,16 @@ import asyncio
 import os
 
 import bsonic
+from bsonic import testing
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> dict[str, object]:
-    """Runs on ``BSONIC_TEST_URI`` (else a local server) unless a client is given.
+    """Runs on the in-memory MongoDB unless a client is given or ``BSONIC_TEST_URI`` names a server.
 
     Returns what was read, and the settings that applied.
     """
-    async with client or bsonic.Client(os.environ.get("BSONIC_TEST_URI", "mongodb://localhost:27017")) as db:
+    uri = os.environ.get("BSONIC_TEST_URI")
+    async with client or (bsonic.Client(uri) if uri else testing.memory_client()) as db:
         # The database's settings, which its collections take: durable writes, durable reads.
         app = db.database(database, read_concern="majority", write_concern=bsonic.WriteConcern.majority(timeout=5))
         orders = app["orders"]

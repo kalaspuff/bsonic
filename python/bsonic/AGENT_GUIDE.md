@@ -928,12 +928,12 @@ async def client():
   updates and projections, and stages, accumulators and expression operators it does not
   implement yet. Time does not pass, and TTL deletes only at `purge_expired()`.
 
-## 18. Limits of this release (0.1.0)
+## 18. Limits of this release
 
 - Alpha: the API may change in minor versions (0.x); breaking changes are listed in the changelog.
 - MongoDB 7.0 and later; CPython 3.12 to 3.15. Free-threaded 3.14t and 3.15t are supported and
   tested, as Python's free-threaded build is: treat them as beta. uvloop's event loop crashed
-  once on 3.15t as it closed (issue #65).
+  once on 3.15t as it closed (issue #65, fixed in 0.2.0).
 - Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
   Kubernetes (`ENVIRONMENT:k8s`). The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and
   Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client certificate keys
