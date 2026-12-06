@@ -1604,9 +1604,11 @@ class Repository[M: _Persistence]:
 
         The model's rules across fields (``@bsonic.validator``, pydantic's model validators) run
         before an update of an instance whose actions all set or remove fields, on the instance
-        with those values applied, as before ``save()``. Of other updates (increments and the other
-        actions, a pipeline, an update by id) only the server knows the result: they run no rules,
-        and a rule they must keep belongs in ``condition=``.
+        with those values applied, as before ``save()``. With ``upsert``, the ``set_on_insert()``
+        values are checked too, as the insert would store them, since bsonic cannot tell whether
+        the server will insert or update. Of other updates (increments and the other actions, a
+        pipeline, an update by id) only the server knows the result: they run no rules, and a rule
+        they must keep belongs in ``condition=``.
 
         Example::
 

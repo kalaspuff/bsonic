@@ -207,8 +207,9 @@ typed conditions: see [Queries and updates](queries.md#values-from-user-input).
 **Rules across fields** (`@bsonic.validator`, a pydantic `@model_validator`) are checked before
 `create()`, `save()` and `put()`, which hold the whole document, and before an `update()` of an
 instance whose actions all set or remove fields: bsonic runs them on the instance with those values
-applied, as `save()` would, and a refusal raises `ValidationError` and sends nothing (in a batch or
-a transaction too). They see the instance's view of the document; another writer's change since it
+applied, as `save()` would (and, for an upsert, with its `set_on_insert()` values as the insert
+would store them), and a refusal raises `ValidationError` and sends nothing (in a batch or a
+transaction too). They see the instance's view of the document; another writer's change since it
 was read is the version check's and `condition=`'s to catch. **The other updates are applied
 without them**, since the server computes what they store: increments, appends and the other
 actions (alone or next to a `set()`), pipelines, and the writes by id or filter (`update(id, ...)`,

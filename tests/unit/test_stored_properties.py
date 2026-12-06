@@ -303,3 +303,23 @@ def test_a_stored_property_of_a_field_under_an_old_key_is_computed_from_the_docu
     renamed = loaded(Renamed, {"_id": bsonic.ObjectId(), "title": "Old Key", "slug": "old-key"})
     assert renamed.slug == "old-key"
     assert bsonic.changed(renamed) == {"headline"}  # written under its stored name
+
+
+class Ledger(bsonic.Model, collection="ledgers"):
+    totals: Attr[dict[str, int]] = field(default_factory=dict)
+    entries: Attr[list[int]] = field(default_factory=list)
+
+    @bsonic.stored
+    def total(self) -> int:
+        return sum(self.totals.values()) + sum(self.entries)
+
+
+async def test_an_update_of_a_dict_key_of_digits_computes_the_stored_properties() -> None:
+    async with bsonic.testing.memory_client() as client:
+        ledger = await Ledger.create(client, totals={"2023": 1}, entries=[10])
+        await ledger.update(Ledger.totals["2024"].set(5))  # a key, not an element: computed
+        stored = await client.model(Ledger).collection.find_one({"_id": ledger.id})
+        assert stored is not None
+        assert (stored["totals"], stored["total"]) == ({"2023": 1, "2024": 5}, 16)
+        with pytest.raises(ValueError, match=r"bsonic cannot compute what entries\.0 stores"):
+            await ledger.update(Ledger.entries[0].set(20))  # an element of an array: refused

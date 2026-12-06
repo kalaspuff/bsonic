@@ -371,7 +371,9 @@ await users.update(user, bsonic.raw_pipeline([{"$set": {"name": {"$toUpper": "$n
 - An update of an instance whose actions all set or remove fields runs the model's rules across
   fields (`@bsonic.validator`, pydantic's model validators) first, on the instance with those
   values applied, as `save()` would: a rule that refuses raises `ValidationError`, and nothing is
-  sent. Other updates (increments and the other actions, pipelines, updates by id) cannot run them,
+  sent. With `upsert=True`, the `set_on_insert()` values are checked too, as the insert would store
+  them (even when the document exists and the server would ignore them), since bsonic cannot tell
+  which it will do. Other updates (increments and the other actions, pipelines, updates by id) cannot run them,
   since only the server knows what they store ([Rules across
   fields](constraints-and-concurrency.md#conditions-as-business-rules)). When the document such an
   update returns does not fit the model, its `DocumentDecodeError` says that the update was

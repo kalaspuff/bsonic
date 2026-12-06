@@ -527,7 +527,8 @@ bsonic.set_default_client(None)  # clears it
   `delete_many(condition)` (`bsonic.raw_filter({})` for every document). They run no hooks.
 - Rules across fields (`@bsonic.validator`, `@model_validator`) run before `create()`, `save()`,
   `put()`, and an `update()` of an instance whose actions all `set()`/`remove()` fields (on the
-  instance with those values applied; a refusal raises `ValidationError`, nothing sent). They
+  instance with those values applied, and with an upsert's `set_on_insert()` values as an insert
+  would store them; a refusal raises `ValidationError`, nothing sent). They
   cannot run for other updates (increments, appends, pipelines, a mix with them) or writes by id or
   filter (`update(id, ...)`, `update_many()`, `find_one_and_update()`): put a rule those must keep
   in `condition=`, or read, change and `save()`. Such an update that breaks one is applied; on a
