@@ -133,11 +133,16 @@ async def ids_of_other_names(client: bsonic.Client, item: Item, member: Member) 
 class Measurement(bsonic.PydanticModel, collection="measurements"):
     at: Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())]
     created: Annotated[datetime | None, bsonic.CreatedAt(), bsonic.UseCodec(bsonic.EpochMillisCodec())] = None
+    seen: Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())] = Field(
+        default_factory=bsonic.EpochMillisCodec.now
+    )
 
 
 async def epoch_millis(client: bsonic.Client, measurement: Measurement, since: datetime) -> None:
     assert_type(measurement.at, datetime)
     assert_type(measurement.created, datetime | None)
+    assert_type(measurement.seen, datetime)
+    assert_type(Measurement(at=bsonic.EpochMillisCodec.now()), Measurement)
     assert_type(await Measurement.find(client, bsonic.attr(Measurement.at) >= since).all(), list[Measurement])
     _ = bsonic.attr(Measurement.at) >= 1714559415123  # type: ignore[operator]
 

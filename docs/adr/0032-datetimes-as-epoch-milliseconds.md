@@ -49,7 +49,8 @@ application would have to get exactly right.
 * Values that are not whole milliseconds raise where a `datetime` field would truncate them: code
   that assigns `datetime.now(UTC)` to such a field, or compares the field with it
   (`Event.at >= datetime.now(UTC) - timedelta(days=1)`), truncates first
-  (`now.replace(microsecond=now.microsecond // 1000 * 1000)`). The automatic fields need nothing.
+  (`now.replace(microsecond=now.microsecond // 1000 * 1000)`), or takes it from
+  `bsonic.EpochMillisCodec.now()`, which does (added by #113). The automatic fields need nothing.
 * A codec's values are stored as any BSON type, so pages refused to sort on codec fields; this one
   declares the numbers it is stored and read as (int, long, double), which sort as one, so pages
   sort on it, and a unique index on an optional one leaves out the documents without a value.

@@ -158,8 +158,8 @@ class EpochMillisCodec(Codec[_dt.datetime]):
 
     The conversion is exact: a datetime with microseconds that are not whole milliseconds, or
     without a time zone, is refused rather than rounded (where it is assigned, and in the values of
-    conditions and update actions, which the field checks the same way: truncate
-    ``datetime.now(UTC)`` first), and so is a stored number that is not a whole count of
+    conditions and update actions, which the field checks the same way: take "now" from
+    :meth:`now`, rather than ``datetime.now(UTC)``), and so is a stored number that is not a whole count of
     milliseconds within the years 1 to 9999. A read takes 32- and 64-bit integers,
     and doubles that hold a whole number exactly (as JavaScript's drivers store large numbers);
     a write stores a 64-bit integer. ``bsonic.created_at()`` and ``bsonic.updated_at()`` take it
@@ -168,9 +168,24 @@ class EpochMillisCodec(Codec[_dt.datetime]):
     Example::
 
         class Event(bsonic.Model, collection="events"):
-            at: Attr[datetime] = field(codec=bsonic.EpochMillisCodec())
+            at: Attr[datetime] = field(default_factory=bsonic.EpochMillisCodec.now, codec=bsonic.EpochMillisCodec())
             updated: Attr[datetime] = bsonic.updated_at(codec=bsonic.EpochMillisCodec())
+
+
+        recent = Event.find(client, Event.at >= bsonic.EpochMillisCodec.now() - timedelta(hours=1))
     """
+
+    @staticmethod
+    def now() -> _dt.datetime:
+        """The time now in UTC, truncated to whole milliseconds: what a field of epoch milliseconds takes.
+
+        ``datetime.now(UTC)`` nearly always has microseconds, which the codec refuses rather than
+        rounds. This is the default of such a field (``default_factory=bsonic.EpochMillisCodec.now``)
+        and the bound of a condition on it (``Event.at >= bsonic.EpochMillisCodec.now() - timedelta(hours=1)``).
+        ``bsonic.created_at()`` and ``bsonic.updated_at()`` take their time to the millisecond already.
+        """
+        now = _dt.datetime.now(_dt.UTC)
+        return now.replace(microsecond=now.microsecond - now.microsecond % 1000)
 
     @override
     def validate(self, value: Any) -> _dt.datetime:
