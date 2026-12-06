@@ -162,6 +162,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **pytest plugin**: `bsonic_index_modules` imports the modules it names, so that models first
+  imported after the fixture ran get their indexes (a test of a unique constraint passed its
+  duplicate write without them), and a name that cannot be imported, or a module that defines no
+  models, fails the test's setup instead of ensuring nothing: a suite that named such a module
+  now errors, and needs the name corrected ([#107](https://github.com/kalaspuff/bsonic/issues/107)).
 - **Free-threaded Python**: a thread that registered its event loop with bsonic's bridge closed
   the wake-up sockets of every closed loop, and released their pending calls. A loop says it is
   closed as its `close()` starts (uvloop before it stops polling), so another thread could close a

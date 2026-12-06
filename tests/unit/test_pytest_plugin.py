@@ -16,7 +16,15 @@ def no_server(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BSONIC_TEST_URI", raising=False)
 
 
-def project(pytester: pytest.Pytester, tests: str, *, ini: str = "", models: str = "", modules: bool = True) -> None:
+def project(
+    pytester: pytest.Pytester,
+    tests: str,
+    *,
+    ini: str = "",
+    models: str = "",
+    modules: bool = True,
+    import_models: bool = True,
+) -> None:
     """A test project: the plugin enabled, models in ``app_models``, ``tests`` as its test module.
 
     The names of the modules and collections are this test's own: the classes of one project may
@@ -27,7 +35,7 @@ def project(pytester: pytest.Pytester, tests: str, *, ini: str = "", models: str
     header = "import pytest\nimport bsonic\nfrom bsonic import Attr\n"
     if models:
         pytester.makepyfile(**{f"app_models_{name}": header + textwrap.dedent(models).replace("NAME", name)})
-    imports = f"from app_models_{name} import *\n" if models else ""
+    imports = f"from app_models_{name} import *\n" if models and import_models else ""
     pytester.makepyfile(test_app=header + imports + textwrap.dedent(tests).replace("NAME", name))
     pytester.makeini(
         "[pytest]\nasyncio_mode = auto\nasyncio_default_fixture_loop_scope = function\n"
@@ -119,6 +127,69 @@ def test_indexes_of_the_configured_modules_are_ensured(pytester: pytest.Pytester
         models=USER,
     )
     pytester.runpytest().assert_outcomes(passed=1)
+
+
+def test_the_configured_modules_are_imported_before_their_indexes_are_ensured(pytester: pytest.Pytester) -> None:
+    project(
+        pytester,
+        """
+        async def test_unique_index(bsonic_client):
+            from app_models_NAME import User  # first imported here, after the fixture ran
+
+            await User.create(bsonic_client, email="ada@example.com")
+            with pytest.raises(bsonic.UniqueConstraintError):
+                await User.create(bsonic_client, email="ada@example.com")
+        """,
+        models=USER,
+        import_models=False,
+    )
+    pytester.runpytest().assert_outcomes(passed=1)
+
+
+def test_a_configured_module_that_cannot_be_imported_is_refused(pytester: pytest.Pytester) -> None:
+    project(
+        pytester,
+        """
+        async def test_never_runs(bsonic_client): ...
+        """,
+        models=USER,
+        modules=False,
+        ini="bsonic_index_modules =\n    app_models_typo\n",
+    )
+    result = pytester.runpytest()
+    result.assert_outcomes(errors=1)
+    result.stdout.fnmatch_lines(["*bsonic_index_modules names 'app_models_typo', which cannot be imported*"])
+
+
+def test_a_configured_module_that_defines_no_models_is_refused(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(empty_module="VALUE = 1\n")
+    project(
+        pytester,
+        """
+        async def test_never_runs(bsonic_client): ...
+        """,
+        models=USER,
+        modules=False,
+        ini="bsonic_index_modules =\n    empty_module\n",
+    )
+    result = pytester.runpytest()
+    result.assert_outcomes(errors=1)
+    result.stdout.fnmatch_lines(["*bsonic_index_modules names 'empty_module', which defines no models*"])
+
+
+def test_modules_on_one_line_are_refused_with_the_name_that_was_read(pytester: pytest.Pytester) -> None:
+    project(
+        pytester,
+        """
+        async def test_never_runs(bsonic_client): ...
+        """,
+        models=USER,
+        modules=False,
+        ini="bsonic_index_modules = app_models_a app_models_b\n",
+    )
+    result = pytester.runpytest()
+    result.assert_outcomes(errors=1)
+    result.stdout.fnmatch_lines(["*bsonic_index_modules names 'app_models_a app_models_b'*one module on each line*"])
 
 
 def test_no_indexes_are_ensured_unless_asked_for(pytester: pytest.Pytester) -> None:

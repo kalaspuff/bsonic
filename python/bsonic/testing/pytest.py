@@ -20,8 +20,9 @@ installed. What it provides:
 * ``bsonic_store``: the in-memory MongoDB of the test, to share between clients.
 * ``bsonic_client_options``: the options of the client, which a test module or ``conftest.py``
   overrides.
-* ``bsonic_index_modules`` (configuration): the modules whose declared models get their indexes
-  ensured for each test's client (``*`` for every declared model).
+* ``bsonic_index_modules`` (configuration, one module on each line): the modules whose declared
+  models get their indexes ensured for each test's client (``*`` for every declared model). The
+  fixture imports them, and refuses one that cannot be imported or defines no models.
 * ``@pytest.mark.bsonic_server("reason")``: the test needs a real server, and is skipped when the
   tests run in memory.
 
@@ -34,6 +35,7 @@ all, and with pytest-xdist (each worker has its own tests, clients and databases
 from __future__ import annotations
 
 import asyncio
+import importlib
 import os
 import re
 import threading
@@ -211,10 +213,34 @@ def bsonic_client(request: pytest.FixtureRequest, bsonic_client_options: Mapping
         modules: list[str] = request.config.getini("bsonic_index_modules")
         if modules:
             everything = "*" in modules
+            if not everything:
+                _import_index_modules(modules)
             _run(lambda: client.ensure_indexes(module=None if everything else modules))
         yield client
     finally:
         _run(lambda: _close(client, drop=generated if uri is not None else None))
+
+
+def _import_index_modules(modules: list[str]) -> None:
+    """Imports the modules of ``bsonic_index_modules``, so that their models are declared, and checks each defines some.
+
+    A model is registered when its class is created: a module nothing imported yet (the models of
+    an application the test file imports in a function, say) would otherwise ensure no indexes,
+    and a test of a unique constraint would pass its writes. A name that cannot be imported, or
+    a module with no models, fails the test's setup with what to change.
+    """
+    for name in modules:
+        hint = " (one module on each line)" if len(name.split()) > 1 else ""
+        try:
+            importlib.import_module(name)
+        except ImportError as error:
+            pytest.fail(f"bsonic_index_modules names {name!r}, which cannot be imported{hint}: {error}", pytrace=False)
+        if not bsonic.declared_models(module=name):
+            pytest.fail(
+                f"bsonic_index_modules names {name!r}, which defines no models: name the modules that define them "
+                "(their submodules count; models defined inside functions do not)",
+                pytrace=False,
+            )
 
 
 async def _close(client: bsonic.Client, *, drop: str | None) -> None:

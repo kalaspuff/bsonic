@@ -52,7 +52,7 @@ a dependency of the package (the plugin imports it, so enable it where pytest is
 | Option | Where | What it does |
 | --- | --- | --- |
 | `bsonic_use` | configuration, or `--bsonic-use` | Run every test inside `bsonic.use(client)` |
-| `bsonic_index_modules` | configuration | Ensure the indexes of the models these modules (and their submodules) define for each test's client; `*` takes every declared model. Without it no indexes are created |
+| `bsonic_index_modules` | configuration | Ensure the indexes of the models these modules (and their submodules) define for each test's client, one module on each line in a `pytest.ini`: the plugin imports them, and refuses a name that cannot be imported or a module that defines no models; `*` takes every declared model. Without it no indexes are created |
 | `bsonic_server_version` | configuration, or `--bsonic-server-version` | The MongoDB release the in-memory MongoDB answers as: `7.0` or `8.0` (the default) |
 | `bsonic_topology` | configuration, or `--bsonic-topology` | `replica_set` (the default) or `standalone` |
 | `--bsonic-uri` | command line, or the `BSONIC_TEST_URI` environment variable | Run against this MongoDB server instead of in memory |
@@ -83,7 +83,9 @@ of its own anyway.
 A model's indexes (`field(unique=True)`, `bsonic.Index(...)`) exist only once
 `client.ensure_indexes()` created them, and tests of unique constraints need them.
 `bsonic_index_modules` makes the fixture do that before the test starts, for the models of the
-modules you name: bsonic keeps a registry of the concrete models that have been defined
+modules you name (the fixture imports them, and a name that cannot be imported, or a module that
+defines no models, fails the test's setup rather than ensuring nothing; in a `pytest.ini` give one
+module on each line, since `bsonic_index_modules = a b` is one module named `a b`): bsonic keeps a registry of the concrete models that have been defined
 (`bsonic.declared_models()`), which `client.ensure_indexes()` takes when you give it no models
 (`module=` limits it). Your application needs no calls "to make sure the collection exists", and
 a collection's indexes are never created lazily, one model at a time. In a test that defines its
