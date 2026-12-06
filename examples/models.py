@@ -1,7 +1,6 @@
 """Models: indexes, create, read, query, page, save with a version check, update atomically, batches.
 
-Run against a local server: uv run python examples/models.py
-(``python scripts/mongodb.py run -- uv run python examples/models.py`` starts one for it).
+Run it: uv run python examples/models.py (it needs no server).
 """
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ from datetime import datetime
 from typing import Any
 
 import bsonic
-from bsonic import Attr, field
+from bsonic import Attr, field, testing
 
 
 class Address(bsonic.Document):
@@ -35,13 +34,15 @@ class User(bsonic.Model, collection="users"):
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> dict[str, Any]:
-    """Runs on ``BSONIC_TEST_URI`` (else a local server) unless a client is given.
+    """Runs on the in-memory MongoDB unless a client is given or ``BSONIC_TEST_URI`` names a server.
 
     Models are stored in the client's default database: ``Client(default_database=...)``, else
     the connection string's (``mongodb://host/app``).
     """
-    uri = os.environ.get("BSONIC_TEST_URI", "mongodb://localhost:27017")
-    async with client or bsonic.Client(uri, default_database=database) as app:
+    uri = os.environ.get("BSONIC_TEST_URI")
+    async with client or (
+        bsonic.Client(uri, default_database=database) if uri else testing.memory_client(default_database=database)
+    ) as app:
         users = app.model(User)  # the repository of User on this client: the same one on every call
         # A deployment step in an application: creates the indexes the models declare and lack.
         report = await app.ensure_indexes(User)

@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import math
+import sys
+import types
+import warnings
 import weakref
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, overload
@@ -11,7 +16,80 @@ from typing import TYPE_CHECKING, Any, overload
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
-__all__ = ["MAX_COUNT", "FetchLostError", "InFlight", "LoopLocal", "count", "seconds"]
+__all__ = [
+    "MAX_COUNT",
+    "FetchLostError",
+    "InFlight",
+    "LoopLocal",
+    "count",
+    "deprecated",
+    "deprecated_backport",
+    "seconds",
+]
+
+
+def deprecated_backport(
+    message: str, /, *, category: type[Warning] = DeprecationWarning, stacklevel: int = 1
+) -> Callable[[Any], Any]:
+    """``warnings.deprecated`` (PEP 702, Python 3.13) for Python 3.12: classes and functions.
+
+    A decorated function (``async def`` ones stay coroutine functions) warns with ``message`` on
+    every call, and a class when it is instantiated or subclassed, pointing at the caller.
+    """
+
+    def decorator(target: Any) -> Any:
+        if isinstance(target, type):
+            original_new = target.__new__
+
+            @functools.wraps(original_new)
+            def new(cls: type, /, *args: Any, **kwargs: Any) -> Any:
+                if cls is target:
+                    warnings.warn(message, category, stacklevel=stacklevel + 1)
+                if original_new is not object.__new__:
+                    return original_new(cls, *args, **kwargs)
+                if cls.__init__ is object.__init__ and (args or kwargs):
+                    raise TypeError(f"{cls.__name__}() takes no arguments")
+                return original_new(cls)
+
+            original_init_subclass = target.__init_subclass__
+            # A hook the class defines is bound to it: its function takes the new subclass.
+            hook = original_init_subclass.__func__ if isinstance(original_init_subclass, types.MethodType) else None
+
+            @classmethod  # type: ignore[misc]
+            @functools.wraps(original_init_subclass)
+            def init_subclass(cls: type, *args: Any, **kwargs: Any) -> Any:
+                warnings.warn(message, category, stacklevel=stacklevel + 1)
+                if hook is not None:
+                    return hook(cls, *args, **kwargs)
+                return original_init_subclass(*args, **kwargs)
+
+            target.__new__ = staticmethod(new)  # type: ignore[method-assign]
+            target.__init_subclass__ = init_subclass
+            target.__deprecated__ = message  # type: ignore[attr-defined]
+            return target
+        if not callable(target):
+            raise TypeError(f"@deprecated takes a class or a function, got {type(target).__name__}")
+
+        @functools.wraps(target)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            warnings.warn(message, category, stacklevel=stacklevel + 1)
+            return target(*args, **kwargs)
+
+        if inspect.iscoroutinefunction(target):
+            inspect.markcoroutinefunction(wrapper)
+        target.__deprecated__ = wrapper.__deprecated__ = message  # type: ignore[attr-defined]
+        return wrapper
+
+    return decorator
+
+
+if TYPE_CHECKING:
+    # Type checkers ship typing_extensions, whatever is installed: they flag every use.
+    from typing_extensions import deprecated
+elif sys.version_info >= (3, 13):
+    from warnings import deprecated
+else:
+    deprecated = deprecated_backport
 
 
 class LoopLocal[T]:

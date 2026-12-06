@@ -81,13 +81,14 @@ def declared_models(
     ``client.ensure_indexes()`` takes them when given no models. Every class that derives from
     :class:`~bsonic.Model` or :class:`~bsonic.PydanticModel` counts once it is created, except
     abstract ones, so that an application's models are registered by importing them. The
-    registry is Python's own list of a class's subclasses: it holds classes weakly, but bsonic's
-    native description of a model's fields refers to its class in a cycle that the garbage
-    collector cannot see, so a model stays alive, and listed, for as long as the process runs.
+    registry is Python's own list of a class's subclasses, which holds classes weakly: a model
+    leaves it once nothing refers to its class and the garbage collector has freed it, which may
+    be well after the function that defined it returned.
 
     That is why models defined inside a function (a test's own, the models of a factory) are left
-    out unless ``local=True``: a test that defines one would otherwise have every later
-    ``ensure_indexes()`` take it, whatever its indexes. Ensure those by naming them.
+    out unless ``local=True``: a test that defines one would otherwise have later
+    ``ensure_indexes()`` calls take it, whatever its indexes, until it is collected. Ensure those
+    by naming them.
 
     Example::
 

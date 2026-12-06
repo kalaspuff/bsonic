@@ -1,8 +1,7 @@
 """Pydantic models stored by bsonic: markers, an existing model, validation, typed paths, JSON for an API.
 
-Needs pydantic (``uv add 'bsonic[pydantic]'``). Run against a local server:
-uv run python examples/pydantic_models.py
-(``python scripts/mongodb.py run -- uv run python examples/pydantic_models.py`` starts one for it).
+Needs pydantic (``uv add 'bsonic[pydantic]'``). Run it: uv run python examples/pydantic_models.py
+(it needs no server).
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 
 import bsonic
+from bsonic import testing
 
 
 class Address(BaseModel):  # a plain pydantic model: stored as an embedded document
@@ -67,9 +67,11 @@ class CustomerIn(BaseModel):  # a request body: clients choose neither ids nor v
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> dict[str, Any]:
-    """Runs on ``BSONIC_TEST_URI`` (else a local server) unless a client is given."""
-    uri = os.environ.get("BSONIC_TEST_URI", "mongodb://localhost:27017")
-    async with client or bsonic.Client(uri, default_database=database) as app:
+    """Runs on the in-memory MongoDB unless a client is given or ``BSONIC_TEST_URI`` names a server."""
+    uri = os.environ.get("BSONIC_TEST_URI")
+    async with client or (
+        bsonic.Client(uri, default_database=database) if uri else testing.memory_client(default_database=database)
+    ) as app:
         report = await app.ensure_indexes(Customer, StoredEvent)
 
         body = CustomerIn.model_validate_json('{"email": "Ada@Example.com", "name": "Ada"}')

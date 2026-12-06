@@ -57,8 +57,9 @@ testing · limits of this release.
    `UniqueConstraintError`, `VersionConflictError`, `ConditionalCheckFailedError`,
    `TransactionCanceledError`, `ValidationError` (`.errors`), and `WriteOutcomeUnknownError` for a
    write that may have been applied: never repeat an increment blindly after it.
-8. **Paginate with keyset cursors** (`query.page_size(50).page()`, then `.after(page.cursor)`),
-   not `skip()`. `all()` reads every document: use it for bounded results only.
+8. **Paginate with keyset cursors** (`query.page_size(50).page()`, then `.after(page.cursor)`;
+   `query.pages()` loops over the pages), not `skip()`. `all()` reads every document: use it for
+   bounded results only.
 9. **Never log document contents.** bsonic's events, spans, metrics and error messages carry no
    document values, filter values or server messages; errors hold values in attributes
    (`UniqueConstraintError.value`, `FieldError.value`) for code that needs them.
@@ -215,7 +216,7 @@ class Booking(bsonic.Model, collection="bookings"):
 - `on_decode_error="skip"` (class keyword, or `query.on_decode_error(...)`) leaves out documents
   that do not fit, with a `document.skipped` event; `"raise"` (default) raises
   `DocumentDecodeError`; a function returns a replacement or `None`. It applies to the reads of
-  queries and aggregations (`first()`, `one()`, `all()`, iteration, `page()`) and `batch_get()`;
+  queries and aggregations (`first()`, `one()`, `all()`, iteration, `page()`, `pages()`) and `batch_get()`;
   `get()`, `refresh()` and writes that return a document always raise (writes after they were
   applied).
 
@@ -457,8 +458,9 @@ returns unbound instances; it and `raw()` return a `ProjectedQuery` that only re
 them last. Use `read_only()`, `project()` or `raw()` for bulk reads that never save.
 
 Cursors are opaque text that cannot change the filter, but are not signed: never use them for
-authorization. `page()` refuses `skip()`/`limit()`, sorts on secret fields (or documents that
-hold one) and on fields whose values MongoDB sorts across types (`str | int`, `Any`, arrays).
+authorization. `page()` refuses `skip()`/`limit()` (`pages()` only `skip()`), sorts on secret
+fields (or documents that hold one) and on fields whose values MongoDB sorts across types
+(`str | int`, `Any`, arrays).
 
 ### A default client
 
@@ -929,12 +931,12 @@ async def client():
   updates and projections, and stages, accumulators and expression operators it does not
   implement yet. Time does not pass, and TTL deletes only at `purge_expired()`.
 
-## 18. Limits of this release (0.1.0)
+## 18. Limits of this release
 
 - Alpha: the API may change in minor versions (0.x); breaking changes are listed in the changelog.
 - MongoDB 7.0 and later; CPython 3.12 to 3.15. Free-threaded 3.14t and 3.15t are supported and
   tested, as Python's free-threaded build is: treat them as beta. uvloop's event loop crashed
-  once on 3.15t as it closed (issue #65).
+  once on 3.15t as it closed (issue #65, fixed in 0.2.0).
 - Authentication is SCRAM-SHA-256 and SCRAM-SHA-1, MONGODB-X509, PLAIN (LDAP) or MONGODB-OIDC on
   Kubernetes (`ENVIRONMENT:k8s`). The driver is built without MONGODB-AWS, GSSAPI (Kerberos) and
   Azure or GCP OIDC authentication, SOCKS5 proxies, password-protected client certificate keys

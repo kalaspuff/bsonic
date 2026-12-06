@@ -1,7 +1,6 @@
 """Aggregations of models: typed stages and accumulators, lookups, results decoded into models.
 
-Run against a local server: uv run python examples/model_aggregation.py
-(``python scripts/mongodb.py run -- uv run python examples/model_aggregation.py`` starts one for it).
+Run it: uv run python examples/model_aggregation.py (it needs no server).
 """
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ from decimal import Decimal
 from typing import Any
 
 import bsonic
-from bsonic import Attr, F, field
+from bsonic import Attr, F, field, testing
 
 
 class Customer(bsonic.Model, collection="customers"):
@@ -51,9 +50,11 @@ class Card(bsonic.Document):
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> dict[str, Any]:
-    """Runs on ``BSONIC_TEST_URI`` (else a local server) unless a client is given."""
-    uri = os.environ.get("BSONIC_TEST_URI", "mongodb://localhost:27017")
-    async with client or bsonic.Client(uri, default_database=database) as app:
+    """Runs on the in-memory MongoDB unless a client is given or ``BSONIC_TEST_URI`` names a server."""
+    uri = os.environ.get("BSONIC_TEST_URI")
+    async with client or (
+        bsonic.Client(uri, default_database=database) if uri else testing.memory_client(default_database=database)
+    ) as app:
         customers = app.model(Customer)
         ada = await customers.create(Customer(name="Ada", country="SE"))
         grace = await customers.create(Customer(name="Grace", country="NO"))
