@@ -690,3 +690,53 @@ def test_duplicates_of_an_instance_keep_its_unresolved_write_and_copies_do_not(c
         assert kept == remembered
         assert _applied(kept, info, changed) is None  # still unchecked: a read cannot tell
     assert not hasattr(user.copy(), "_bsonic_unresolved")  # a new instance
+
+
+# ---- rules across fields before updates of instances (ADR 0037) -----------------------------------
+
+
+class Window(bsonic.Model, collection="windows"):
+    limit: Attr[int]
+    slots: Attr[list[int]] = field(default_factory=list)
+    caps: Attr[dict[str, int]] = field(default_factory=dict)
+
+    @bsonic.validator
+    def within(self) -> None:
+        if len(self.slots) > self.limit or any(cap > self.limit for cap in self.caps.values()):
+            raise ValueError("more than the limit")
+
+
+async def test_rules_run_on_sets_they_can_follow_and_not_on_what_only_the_server_computes() -> None:
+    async with bsonic.testing.memory_client() as client:
+        window = await Window.create(client, limit=2, slots=[1])
+        for action in (Window.slots.set([1, 2, 3]), Window.caps["a"].set(3), Window.limit.set(0)):
+            with bsonic.collect() as usage, pytest.raises(bsonic.ValidationError, match="more than the limit"):
+                await window.update(action)
+            assert usage.records == []
+        # Element paths, appends and increments: only the server knows what they leave.
+        await window.update(Window.slots.append([2, 3]))
+        await window.update(Window.slots[0].set(9))
+        await window.update(Window.limit.increment(-2))
+        assert (window.limit, window.slots) == (0, [9, 2, 3])
+        # An upsert of an instance never stored: the rules see the instance with the values set.
+        new = Window(limit=1)
+        with bsonic.collect() as usage, pytest.raises(bsonic.ValidationError, match="more than the limit"):
+            await client.model(Window).update(new, Window.slots.set([1, 2]), upsert=True)
+        assert usage.records == []
+        await client.model(Window).update(new, Window.slots.set([1]), Window.caps.set_on_insert({"a": 1}), upsert=True)
+        assert (await client.model(Window).get_or_raise(new.id)).slots == [1]
+
+
+class Tally(bsonic.Model, collection="tallies"):
+    name: Attr[str]
+
+
+async def test_updates_of_models_without_rules_do_not_simulate_the_document(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked: list[str] = []
+    monkeypatch.setattr(bsonic.repository, "_check_rules", lambda write: checked.append(write.cls.__name__))
+    async with bsonic.testing.memory_client() as client:
+        tally = await Tally.create(client, name="a")
+        await tally.update(Tally.name.set("b"))
+        window = await Window.create(client, limit=2)
+        await window.update(Window.limit.set(3))
+    assert checked == ["Window"]
