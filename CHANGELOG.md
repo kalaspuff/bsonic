@@ -32,6 +32,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **`PydanticModel.model_validate({"_id": ...})` no longer gives the instance a new id**: the
+  stored key of the id is not an input key, and `model_validate()`, `model_validate_json()`, the
+  constructor and nested models now raise a pydantic `ValidationError` for it (before, the key was
+  ignored and a fresh id generated, so a following `put()` created a second document). The message
+  says to use the id field's name or `from_document()` for a stored document; a field that declares
+  the alias `_id` takes it ([#151](https://github.com/kalaspuff/bsonic/issues/151)).
 - **Model classes are freed**: a model class (or embedded document class) that nothing refers to
   any more, such as one a function or a factory defines, is freed by Python's garbage collector,
   with its schema. bsonic's native description of its fields referred to the class in a cycle the
