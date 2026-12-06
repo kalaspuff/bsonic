@@ -21,6 +21,7 @@ use bsonic_core::config::WriteConcernConfig;
 use bsonic_core::events::{EventBus, EventKind};
 use bsonic_core::metrics::{CallStats, LATENCY_BUCKETS_MS};
 use bsonic_core::{Client, ClientConfig, Concerns, Namespace, Session, Undelivered, delivering};
+use futures_util::future::Either;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -159,16 +160,17 @@ impl PyCallStats {
 }
 
 /// `future`, recording its statistics in `stats` when there are some to record.
+///
+/// Without stats it is `future` itself: the future of a call is several KiB, and an `async`
+/// block that chose between the two would hold it twice (as what it captured, and as what it
+/// awaits), which the bridge then copies.
 fn observed<F: Future<Output = Deferred> + Send + 'static>(
     stats: Option<PyRef<'_, PyCallStats>>,
     future: F,
 ) -> impl Future<Output = Deferred> + Send + 'static {
-    let stats = stats.map(|stats| Arc::clone(&stats.inner));
-    async move {
-        match stats {
-            Some(stats) => stats.observe(future).await,
-            None => future.await,
-        }
+    match stats {
+        Some(stats) => Either::Left(Arc::clone(&stats.inner).observe(future)),
+        None => Either::Right(future),
     }
 }
 

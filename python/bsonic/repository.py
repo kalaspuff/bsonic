@@ -71,7 +71,16 @@ from bsonic.expressions import (
     raw_filter,
 )
 from bsonic.indexes import index_named, model_indexes, shard_key_fields
-from bsonic.models import _PARTIAL, _READ_ONLY, _get, _Persistence, _read_as, _run_validators, _schema
+from bsonic.models import (
+    _PARTIAL,
+    _READ_ONLY,
+    _get,
+    _Persistence,
+    _read_as,
+    _run_validators,
+    _schema,
+    _unresolved,
+)
 from bsonic.query import DecodeErrorPolicy, Query
 from bsonic.session import Session
 
@@ -342,8 +351,7 @@ def _forget(instance: Any) -> None:
     too: reading a slot that holds nothing raises (and catches) an ``AttributeError``, which took
     a tenth of the time of a create in a batch.
     """
-    unresolved = _get(instance, "_bsonic_unresolved")
-    if unresolved is not None and unresolved is not MISSING:
+    if _unresolved(instance) is not None:
         object.__setattr__(instance, "_bsonic_unresolved", None)
 
 
@@ -930,8 +938,8 @@ class Repository[M: _Persistence]:
         filter = self._id_filter(id_value)
         if self._shard:
             filter.update(self._shard_of(instance))
-        unresolved = _get(instance, "_bsonic_unresolved")
-        if unresolved is not MISSING and unresolved is not None and unresolved.cancelled:
+        unresolved = _unresolved(instance)
+        if unresolved is not None and unresolved.cancelled:
             await _core.cancelled_writes_ended()
         data = await self.collection._find_one_raw(filter, read_preference=self._primary())
         if data is None:
@@ -1113,7 +1121,8 @@ class Repository[M: _Persistence]:
 
     async def _prepare_create(self, instance: Any, method: str) -> _Prepared:
         cls = self._own(instance, method)
-        _refuse_partial(instance, method)
+        if _read_as(instance) & _PARTIAL:
+            raise _partial_refused(instance, method)
         kind = self._kind(cls)
         schema = kind.schema
         if "before_save" in schema.hooks:
@@ -1122,7 +1131,9 @@ class Repository[M: _Persistence]:
             _run_validators(instance, schema)
         now = _now() if kind.timed else None
         stamps = _stamps(kind, now, created=now)
-        document = _core.encode_model(kind.schema.plan, instance, stored_values(kind.schema, instance, stamps or None))
+        # What the encoding takes besides the slots: a model without stored properties needs no call.
+        values = stored_values(schema, instance, stamps or None) if schema.computed else stamps or None
+        document = _core.encode_model(schema.plan, instance, values)
         return _Prepared(
             "create", self, cls, kind, instance, _get(instance, self._id_name), document=document, stamps=stamps
         )
@@ -1173,7 +1184,8 @@ class Repository[M: _Persistence]:
 
     async def _prepare_put(self, instance: Any, method: str) -> _Prepared:
         cls = self._own(instance, method)
-        _refuse_partial(instance, method)
+        if _read_as(instance) & _PARTIAL:
+            raise _partial_refused(instance, method)
         kind = self._kind(cls)
         if "before_save" in kind.schema.hooks:
             await _run_hooks(instance, kind.schema, "before_save")
@@ -1195,7 +1207,9 @@ class Repository[M: _Persistence]:
         if kind.created_at is not None:
             created = _get(instance, kind.created_at.name)
         stamps = _stamps(kind, now, created=now if created is MISSING or created is None else created)
-        document = _core.encode_model(kind.schema.plan, instance, stored_values(kind.schema, instance, stamps or None))
+        schema = kind.schema
+        values = stored_values(schema, instance, stamps or None) if schema.computed else stamps or None
+        document = _core.encode_model(schema.plan, instance, values)
         id_value = _get(instance, self._id_name)
         filter = self._id_filter(id_value)
         if self._shard:
@@ -1426,8 +1440,8 @@ class Repository[M: _Persistence]:
         Writes that are the same when sent again (``put()``, and ``save()`` without a condition, of a
         model without a version) are forgotten without a read.
         """
-        unresolved = _get(instance, "_bsonic_unresolved")
-        if unresolved is MISSING or unresolved is None:
+        unresolved = _unresolved(instance)
+        if unresolved is None:
             return None
         info = self._kind(self._own(instance, method))
         kind = unresolved.kind
@@ -3038,14 +3052,17 @@ def _refuse_read_only(instance: Any, method: str) -> None:
         )
 
 
-def _refuse_partial(instance: Any, method: str) -> None:
-    """Refuses ``put()`` and ``create()`` of a partial instance, which would store it without the fields not read."""
-    if _read_as(instance) & _PARTIAL:
-        raise ValueError(
-            f"{type(instance).__name__}.{method}(): this instance holds only the fields only() or exclude() read, and "
-            f"{method}() writes the document whole, without the others: save() writes its changes, or refresh() it "
-            "first"
-        )
+def _partial_refused(instance: Any, method: str) -> ValueError:
+    """The refusal of ``put()`` and ``create()`` of a partial instance: they would store it without the fields not read.
+
+    The writes test ``_read_as(instance) & _PARTIAL`` themselves: it is on the path of every write
+    of a whole document, batches' too.
+    """
+    return ValueError(
+        f"{type(instance).__name__}.{method}(): this instance holds only the fields only() or exclude() read, and "
+        f"{method}() writes the document whole, without the others: save() writes its changes, or refresh() it "
+        "first"
+    )
 
 
 def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Repository[Any]) -> None:

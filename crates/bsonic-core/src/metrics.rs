@@ -147,8 +147,11 @@ pub struct CallStats {
 
 impl CallStats {
     /// Runs `future` (an operation of the client), recording what it does here.
-    pub async fn observe<F: Future>(self: Arc<Self>, future: F) -> F::Output {
-        CALL.scope(self, future).await
+    ///
+    /// The future it returns holds `future` once (an `async fn` would hold it twice: as its
+    /// argument, and as what it awaits).
+    pub fn observe<F: Future>(self: Arc<Self>, future: F) -> impl Future<Output = F::Output> {
+        CALL.scope(self, future)
     }
 
     /// How long the operation took (the time the client's metrics record).

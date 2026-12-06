@@ -9,6 +9,7 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 
 use bson::{RawArrayBuf, RawBson, RawDocument, RawDocumentBuf, cstr};
@@ -610,13 +611,14 @@ impl std::fmt::Debug for Undelivered {
 /// Runs `future`, the call of a [`Client`]'s write, and returns its output with the write's
 /// [`Undelivered`] outcome: `None` when nothing was sent, or when nothing listens for
 /// [`EventKind::OperationCancelled`] events.
-pub async fn delivering<F: Future>(future: F) -> (F::Output, Option<Undelivered>) {
+///
+/// It holds `future` once, in place (a combinator, not an `async` block, which would hold it
+/// twice: as what it captured, and as what it awaits): a write's future is several KiB, and the
+/// bridge moves the future of every call a few times before the runtime runs it (an `async fn`
+/// here tripled it, and made every write about 5 µs slower).
+pub fn delivering<F: Future>(future: F) -> impl Future<Output = (F::Output, Option<Undelivered>)> {
     UNDELIVERED
-        .scope(std::cell::Cell::new(None), async move {
-            let output = future.await;
-            (output, UNDELIVERED.with(std::cell::Cell::take))
-        })
-        .await
+        .scope(std::cell::Cell::new(None), future.map(|output| (output, UNDELIVERED.with(std::cell::Cell::take))))
 }
 
 /// Leaves the [`Undelivered`] outcome of a write that ended with `result` after checking out
@@ -2568,6 +2570,20 @@ mod tests {
         let insert = Write::new(Namespace::new("db", "a"), WriteModel::Insert(rawdoc! { "_id": 1 }));
         let error = client.bulk_write(vec![insert], false, None).await.unwrap_err();
         assert_eq!((&error.kind, error.operation), (&ErrorKind::Timeout, Some("bulk_write")));
+    }
+
+    #[test]
+    fn the_wrappers_of_a_call_hold_it_once() {
+        // The bridge moves the future of every call a few times before the runtime runs it: a
+        // wrapper that held the write twice (an `async fn`) made every write about 5 µs slower.
+        let backend = Scripted::with([]);
+        let client = scripted(&backend, None);
+        let size = std::mem::size_of_val(&insert(&client));
+        // The write, and the slot of its outcome.
+        let delivering = std::mem::size_of_val(&delivering(insert(&client)));
+        assert!(delivering < size * 3 / 2, "delivering() takes {delivering} bytes for a write of {size}");
+        let observed = std::mem::size_of_val(&Arc::new(metrics::CallStats::default()).observe(insert(&client)));
+        assert!(observed < size * 3 / 2, "CallStats::observe() takes {observed} bytes for a write of {size}");
     }
 
     #[tokio::test(start_paused = true)]
