@@ -20,13 +20,15 @@ applied ([ADR 0033](0033-stored-properties-and-change-tracking.md)).
 
 * `update()` of an instance (`instance.update(...)`, `Repository.update(instance, ...)`, and an
   instance's update in a `BatchWriter` or a transaction) whose actions are all `set()` and
-  `remove()` of fields, or of paths into embedded documents (with `set_on_insert()`, which a
-  document that exists ignores), runs the model's rules across fields
-  before anything is sent. They run on the instance's document with those values applied, read as
+  `remove()` of fields, or of paths into embedded documents and dict keys (`set_on_insert()` may
+  join them), runs the model's rules across fields before anything is sent. They run on the instance's document with those values applied, read as
   an instance of its class, as they run on the instance before `save()`: the rules see the
   instance's view of the document, not what other writers stored since it was read (`condition=`
   and the version check guard that). A rule that refuses raises the `ValidationError` that `save()`
   raises for it, and nothing is sent; a batch or a transaction that holds the write sends nothing.
+  An upsert whose `set_on_insert()` values an insert would store is checked both ways: as an
+  update of the document leaves it, and as the insert would store it, since bsonic cannot tell
+  which the server will do.
   The check is made where writes of one document build their request (`_prepare_update`), so that
   batches and transactions refuse the same way.
 * Of any other update (`increment()`, `append()`, `pull()`, `min()`/`max()`, a `raw_pipeline()`, an

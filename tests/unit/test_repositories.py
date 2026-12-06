@@ -709,7 +709,12 @@ class Window(bsonic.Model, collection="windows"):
 async def test_rules_run_on_sets_they_can_follow_and_not_on_what_only_the_server_computes() -> None:
     async with bsonic.testing.memory_client() as client:
         window = await Window.create(client, limit=2, slots=[1])
-        for action in (Window.slots.set([1, 2, 3]), Window.caps["a"].set(3), Window.limit.set(0)):
+        for action in (
+            Window.slots.set([1, 2, 3]),
+            Window.caps["a"].set(3),
+            Window.caps["2024"].set(3),
+            Window.limit.set(0),
+        ):
             with bsonic.collect() as usage, pytest.raises(bsonic.ValidationError, match="more than the limit"):
                 await window.update(action)
             assert usage.records == []
@@ -723,6 +728,13 @@ async def test_rules_run_on_sets_they_can_follow_and_not_on_what_only_the_server
         with bsonic.collect() as usage, pytest.raises(bsonic.ValidationError, match="more than the limit"):
             await client.model(Window).update(new, Window.slots.set([1, 2]), upsert=True)
         assert usage.records == []
+        # What an insert would store: the set_on_insert() values too, which take the instance's place.
+        breaking = Window.caps.set_on_insert({"a": 5})
+        with bsonic.collect() as usage, pytest.raises(bsonic.ValidationError, match="more than the limit"):
+            await client.model(Window).update(new, Window.slots.set([1]), breaking, upsert=True)
+        assert usage.records == []
+        with pytest.raises(bsonic.DocumentNotFoundError):  # no insert: ignored, as MongoDB ignores it
+            await client.model(Window).update(new, Window.slots.set([1]), breaking)
         await client.model(Window).update(new, Window.slots.set([1]), Window.caps.set_on_insert({"a": 1}), upsert=True)
         assert (await client.model(Window).get_or_raise(new.id)).slots == [1]
 

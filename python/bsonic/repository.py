@@ -2854,7 +2854,7 @@ def _apply(document: dict[str, Any], key: str, value: Any, operator: str) -> boo
         target = target.get(segment) if isinstance(target, dict) else None
         if not isinstance(target, dict):
             return False
-    if not isinstance(target, dict) or last.isdigit() or last.startswith("$"):
+    if not isinstance(target, dict) or last.startswith("$"):  # a document's key, digits too: never an element
         return False
     if operator == "$unset":
         target.pop(last, None)
@@ -2867,13 +2867,14 @@ def _check_rules(write: _Prepared) -> None:
     """Runs the model's rules across fields on the instance as an update of it would leave it, before it is sent.
 
     When every action of the update sets or removes a field (``$set``, ``$unset``: whole fields
-    or paths into embedded documents), the instance's document with those values applied is read
-    as an instance of its class, and the model validators (``@bsonic.validator``, and pydantic's
-    model validators) run on it, as they run on an instance before ``save()``: a rule that refuses
-    raises the ``ValidationError`` that ``save()`` would raise for it, and nothing is sent. The
-    rules see the instance's view of the document, as before ``save()``. Of any other update
-    (an increment, an element appended, a pipeline, an array element chosen by a filter) only
-    the server knows the result: its rules cannot run.
+    or paths into embedded documents and dicts), the instance's document with those values applied
+    is read as an instance of its class, and the model validators (``@bsonic.validator``, and
+    pydantic's model validators) run on it, as they run on an instance before ``save()``: a rule
+    that refuses raises the ``ValidationError`` that ``save()`` would raise for it, and nothing is
+    sent. The rules see the instance's view of the document, as before ``save()``. An upsert with
+    ``set_on_insert()`` values may insert the document instead: the rules check it as the insert
+    would store it too. Of any other update (an increment, an element appended, a pipeline, an
+    array element by position or filter) only the server knows the result: its rules cannot run.
 
     Raises:
         ValidationError: A rule refused the instance as the update would leave it.
@@ -2883,16 +2884,34 @@ def _check_rules(write: _Prepared) -> None:
         operator not in _SIMULATED and operator != "$setOnInsert" for operator in update
     ):
         return
-    instance = write.instance
     kind = write.info
-    schema = kind.schema
     stamps = {spec.stored for spec in (kind.updated_at, kind.version) if spec is not None}
+    changes = [
+        (operator, key, value)
+        for operator in _SIMULATED
+        for key, value in update.get(operator, {}).items()
+        if key.partition(".")[0] not in stamps
+    ]
+    outcomes = [changes]
+    inserts = update.get("$setOnInsert") if write.upsert else None
+    if inserts:  # an insert stores them too (an update of a document that exists ignores them)
+        outcomes.append([*changes, *(("$set", key, value) for key, value in inserts.items())])
+    for outcome in outcomes:
+        _check_outcome(write, outcome)
+
+
+def _check_outcome(write: _Prepared, changes: Sequence[tuple[str, str, Any]]) -> None:
+    """Runs the rules on the instance's document with ``changes`` (``$set``/``$unset``, key, value) applied.
+
+    Nothing runs when a change has a path that the document cannot follow (an array element).
+    """
+    instance = write.instance
+    schema = write.info.schema
     partial = bool(_read_as(instance) & _PARTIAL)  # the fields it lacks are not in the document
     document = _encode(schema, instance, lenient=partial).decode()
-    for operator in _SIMULATED:
-        for key, value in update.get(operator, {}).items():
-            if key.partition(".")[0] not in stamps and not _apply(document, key, value, operator):
-                return
+    for operator, key, value in changes:
+        if not _apply(document, key, value, operator):
+            return
     bind = (("_bsonic_read", _PARTIAL),) if partial else None
     try:
         result = _core.decode_model(schema.plan, _core.encode(document), keep_raw=False, partial=partial, bind=bind)
