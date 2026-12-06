@@ -1,4 +1,4 @@
-"""bsonic: a typed, async MongoDB ORM for Python, powered by a Rust core.
+"""bsonic: a typed, async MongoDB ODM for Python, powered by a Rust core.
 
 Quick start::
 
