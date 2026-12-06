@@ -466,6 +466,36 @@ def test_unique_constraint_error_keeps_its_fields() -> None:
     assert issubclass(bsonic.IndexConflictError, bsonic.ServerError)
 
 
+def test_missing_index_error_is_a_configuration_error_that_lists_the_indexes() -> None:
+    import pickle
+
+    entry = bsonic.IndexEntry("app.users", "email_1", {"email": 1})
+    error = bsonic.MissingIndexError("User.email: the unique index email_1 does not exist", missing=[entry])
+    assert isinstance(error, bsonic.ConfigurationError)
+    assert (error.collection, error.index, error.missing) == ("app.users", "email_1", (entry,))
+    assert str(error) == "User.email: the unique index email_1 does not exist"
+    restored = pickle.loads(pickle.dumps(error))
+    assert (type(restored), restored.missing, restored.index) == (bsonic.MissingIndexError, (entry,), "email_1")
+    assert bsonic.MissingIndexError("none").index is None
+
+
+async def test_verify_indexes_names_the_models_of_a_memory_client() -> None:
+    from bsonic.testing import memory_client
+
+    class Account(bsonic.Model, collection="verify_accounts"):
+        email: Attr[str] = field(unique=True)
+        nick: Attr[str] = field(default="", index=True)
+
+    async with memory_client() as client:
+        with pytest.raises(bsonic.MissingIndexError, match=r"Account\.email: the unique index email_1") as raised:
+            await client.verify_indexes(Account)
+        assert "nick" not in str(raised.value)
+        with pytest.raises(bsonic.MissingIndexError, match=r"Account\.nick"):
+            await client.verify_indexes(Account, strict=True)
+        await client.ensure_indexes(Account)
+        assert (await client.verify_indexes(Account, strict=True)).created == ()
+
+
 # ---- the registry of declared models ------------------------------------------------------------
 
 

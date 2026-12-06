@@ -14,7 +14,8 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
 
     BsonicError
     ├── ConfigurationError          invalid client configuration or connection string
-    │   └── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
+    │   ├── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
+    │   └── MissingIndexError       indexes a model declares are missing from its collection (.missing)
     ├── ValidationError             an invalid request or value, refused before it is sent (.errors)
     │   ├── InvalidDocumentError    a value that cannot be stored as BSON
     │   ├── DocumentTooLargeError   a document or update over the 16 MiB a server stores
@@ -91,6 +92,8 @@ from bsonic.results import BatchWriteResult
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from bsonic.indexes import IndexEntry
+
 __all__ = [
     "AuthenticationError",
     "BatchWrite",
@@ -114,6 +117,7 @@ __all__ = [
     "IndexConflictError",
     "InvalidDocumentError",
     "InvalidResponseError",
+    "MissingIndexError",
     "NetworkError",
     "OperationTimeoutError",
     "RefNotFetchedError",
@@ -401,6 +405,27 @@ class IndexConflictError(ServerError):
         self.message = message
         self.collection = collection
         self.index = index
+
+
+class MissingIndexError(ConfigurationError):
+    """Indexes that models declare are missing from their collections (``client.verify_indexes()``).
+
+    A unique or TTL index that was never built leaves ``unique=True`` unenforced or documents
+    never expiring, without any other sign: ``verify_indexes()`` raises this at start-up instead,
+    naming each model and index. ``ensure_indexes()`` builds them (a deployment step).
+
+    Attributes:
+        missing: The indexes, as :class:`~bsonic.IndexEntry` (collection, name and keys).
+        collection: The collection of the first one (``"app.users"``).
+        index: The name of the first one.
+    """
+
+    def __init__(self, message: str, *, missing: Sequence[IndexEntry] = ()) -> None:
+        super().__init__(message)
+        self.message = message
+        self.missing = tuple(missing)
+        self.collection = self.missing[0].collection if self.missing else None
+        self.index = self.missing[0].name if self.missing else None
 
 
 @dataclass(frozen=True, slots=True)

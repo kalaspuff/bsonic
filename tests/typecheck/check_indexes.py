@@ -59,6 +59,8 @@ async def deployment(client: bsonic.Client) -> None:
     assert_type(entry.keys, Mapping[str, int | str])
     assert_type(await client.ensure_indexes(Member, modify=True), IndexReport)
     assert_type(await client.plan_indexes(Member), IndexReport)
+    assert_type(await client.verify_indexes(Member), IndexReport)
+    assert_type(await client.verify_indexes(module="myapp.models", strict=True), IndexReport)
     assert_type(await client.shard_collection(Order), None)
     lint = report.warnings[0]
     assert_type(report.warnings, tuple[bsonic.IndexLint, ...])
@@ -76,6 +78,7 @@ async def deployment(client: bsonic.Client) -> None:
 
     bsonic.Index("a", allow="duplicate")  # type: ignore[arg-type]
     await client.ensure_indexes(3)  # type: ignore[arg-type]
+    await client.verify_indexes(Member, strict="yes")  # type: ignore[arg-type]
     await client.ensure_indexes(module=3)  # type: ignore[arg-type]
     await client.ensure_indexes(Member, modify="yes")  # type: ignore[arg-type]
 

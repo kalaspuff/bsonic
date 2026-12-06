@@ -16,6 +16,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   refuses before any request, except `limit()`, which is the number of documents in all and cuts
   the last page; leaving the loop closes the cursor ([#128](https://github.com/kalaspuff/bsonic/issues/128)).
 
+- **`client.verify_indexes(*models, module=None, strict=False)`** and **`MissingIndexError`** (a
+  `ConfigurationError`): a start-up or readiness check that the indexes models declare exist.
+  Nothing creates indexes as a side effect, so a forgotten `ensure_indexes()` step left
+  `field(unique=True)` silently unenforced; `verify_indexes()` does what `plan_indexes()` does,
+  changes nothing, returns the same report, and raises the error naming each model and index when a
+  unique or TTL index is missing (a TTL that differs counts as missing; with `strict=True` every
+  declared index must exist, an index adopted under another name counts as present). It is in the
+  deployment guide's checklist and the moving guide's checks ([#144](https://github.com/kalaspuff/bsonic/issues/144)).
+
 ### Changes in behaviour
 
 - **`DocumentTooLargeError`**, a `ValidationError`, for a document or update over the 16 MiB a

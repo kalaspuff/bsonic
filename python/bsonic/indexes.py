@@ -996,6 +996,59 @@ async def plan_indexes(
         return _report(plans)
 
 
+async def verify_indexes(
+    client: Client, models: Sequence[type], *, module: str | Sequence[str] | None = None, strict: bool = False
+) -> IndexReport:
+    """What :func:`plan_indexes` reports, after refusing the indexes that are missing (nothing is changed).
+
+    Raises:
+        MissingIndexError: A unique or TTL index is missing, or a TTL differs from the declared one
+            (``strict=True``: any declared index is missing, or differs).
+        IndexConflictError: An index exists with other keys or options than declared.
+    """
+    from bsonic.errors import MissingIndexError
+
+    models = _models_of(models, module)
+    with client._model_span(models[0] if len(models) == 1 else None, "verify_indexes"):
+        plans = await _plans(client, models, modify=True)
+        problems: list[tuple[IndexEntry, str]] = []
+        for plan in plans:
+            for index in plan.create:
+                if strict or index.unique or index.expire_after is not None:
+                    kind = (
+                        "unique index" if index.unique else "TTL index" if index.expire_after is not None else "index"
+                    )
+                    where = f"{index.name} of {plan.collection.full_name}"
+                    problems.append(
+                        (
+                            _entry(plan.collection, index.name, index.keys),
+                            f"{index.declared_by}: the {kind} {where} does not exist",
+                        )
+                    )
+            for index, differ in plan.modify:
+                if strict or "expireAfterSeconds" in differ:
+                    what = " and ".join(
+                        {"expireAfterSeconds": "expire_after", "hidden": "hidden"}.get(name, name) for name in differ
+                    )
+                    problems.append(
+                        (
+                            _entry(plan.collection, index.name, index.keys),
+                            f"{index.declared_by}: the index {index.name} of {plan.collection.full_name} exists with "
+                            f"another {what}",
+                        )
+                    )
+        if problems:
+            count = len(problems)
+            raise MissingIndexError(
+                f"{count} declared {'index is' if count == 1 else 'indexes are'} missing: "
+                + "; ".join(text for _, text in problems)
+                + ". Run `await client.ensure_indexes()` (a deployment step; `modify=True` changes a TTL or hidden "
+                "in place) to build them",
+                missing=[entry for entry, _ in problems],
+            )
+        return _report(plans)
+
+
 async def ensure_indexes(
     client: Client, models: Sequence[type], *, modify: bool = False, module: str | Sequence[str] | None = None
 ) -> IndexReport:

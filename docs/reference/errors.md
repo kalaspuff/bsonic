@@ -26,7 +26,8 @@ Events, logs and telemetry carry the class and the code of an error, never its m
 ```text
 BsonicError
 ├── ConfigurationError          invalid settings or connection string
-│   └── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
+│   ├── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
+│   └── MissingIndexError       indexes a model declares are missing from its collection  .missing .collection .index
 ├── ValidationError             an invalid request or value, refused before it is sent  .errors
 │   ├── InvalidDocumentError    a value that cannot be stored as BSON
 │   ├── DocumentTooLargeError   a document or update over the 16 MiB a server stores  .index
@@ -65,6 +66,7 @@ BsonicError
 | `BsonicError` | Base class | Catch it to handle every bsonic failure |
 | `ConfigurationError` | `Client(...)` with invalid settings; or, at first use (`connect()` or the first operation), a connection string that does not parse or credentials that do not hold together (`auth_source` without a username); the password is hidden in the message | Fix the setting the message names |
 | `UnsupportedTopologyError` | A transaction (code 20, `IllegalOperation`), a snapshot read (code 123, `NotAReplicaSet`) or a change stream (code 40573) on a standalone server: refused when the client knows it is connected to one, else as the server refuses | Run a replica set (a single-node one will do for development) or a sharded cluster |
+| `MissingIndexError` | `client.verify_indexes()` found a declared unique or TTL index missing (or a TTL that differs from the declared one), or with `strict=True` any declared index; `.missing` lists them as `IndexEntry`, the message names each model and index. A `ConfigurationError`: the deployment is not set up as the code expects | Run the deployment step `await client.ensure_indexes()` (`modify=True` changes a TTL or `hidden` in place); an application that must start anyway catches it and logs |
 | `ValidationError` | A value that a model's field refuses (`.errors` lists each problem), an update without update operators, a replacement with them, a pipeline stage that is not one `$stage` key, an empty `insert_many`; a session in use by another operation, ended, or a snapshot session given a write; read concern `"available"` or `"linearizable"` in a causally consistent session; a commit or abort without a transaction; an update whose guard refuses it, since a field would leave its bounds (`.errors` names the field) | Fix the value or the request; to replace a document use `replace_one`, to change fields `update_one`; give each task a session of its own |
 | `DocumentNotFoundError` | `get_or_raise()`, `refresh()` or `query.one()` found no document, or a write of one (`save()`, `update()`) found none with the id: deleted, never stored, or, in the repository of a polymorphic subclass, of another entity | `.id` is the id looked for: create the document, or treat it as gone |
 | `DocumentDecodeError` | A stored document does not fit its model: a value of another type, a required field missing, a key that an `undeclared="forbid"` model does not declare. The message names the model, the fields and the stored BSON types, never the values | `.errors` lists the fields, `.id` is the document's `_id`: fix the document, or read it with an `@bsonic.upgrade` method |
