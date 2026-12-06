@@ -418,3 +418,37 @@ async def test_a_projection_that_leaves_out_an_automatic_field_says_it_was_not_r
     partial = await repository.find(Stamped.id == made.id).only(Stamped.n).one()
     with pytest.raises(bsonic.FieldNotLoadedError, match="a projection left it out"):
         partial.made  # noqa: B018
+
+
+class Checked(bsonic.Model, collection="checked_hosts"):
+    name: Attr[str] = field(default="")
+    labels: Attr[dict[str, str]] = field(default_factory=dict)
+
+    @bsonic.validator
+    def not_empty(self) -> None:
+        if not self.name and self.labels:
+            raise ValueError("a host with labels has a name")
+
+
+class Computed(bsonic.Model, collection="computed_hosts"):
+    name: Attr[str] = field(default="")
+    labels: Attr[dict[str, str]] = field(default_factory=dict)
+
+    @bsonic.stored
+    def shout(self) -> str:
+        return self.name.upper()
+
+
+@pytest.mark.parametrize("model", [Checked, Computed])
+async def test_update_of_an_instance_with_rules_or_stored_properties_writes_a_document_with_odd_keys(
+    models: bsonic.Client, model: type[Checked | Computed]
+) -> None:
+    repository = models.model(model)
+    inserted = await repository.collection.insert_one({"name": "a", "labels": {"example.com": "x"}})
+    host = await repository.get_or_raise(inserted.inserted_id)
+    updated = await host.update(model.name.set("b"))
+    assert updated.name == "b"
+    stored = await repository.collection.find_one({"_id": inserted.inserted_id})
+    assert stored is not None
+    assert stored["name"] == "b"
+    assert stored["labels"] == {"example.com": "x"}

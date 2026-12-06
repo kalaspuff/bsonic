@@ -1839,7 +1839,7 @@ class Repository[M: _Persistence]:
                     f"stored properties ({_names(schema.computed)}) read {', '.join(affected)}: set the whole field "
                     f"({name}.{affected[0]}.set(...)), or change it on the instance and save() it"
                 )
-            document = _encode(schema, instance).decode()
+            document = _encode(schema, instance, stored=_stored_bytes(instance)).decode()
             for operator, keys in update.items():
                 if operator not in _SIMULATED:
                     continue
@@ -2926,7 +2926,7 @@ def _check_outcome(write: _Prepared, changes: Sequence[tuple[str, str, Any]]) ->
     instance = write.instance
     schema = write.info.schema
     partial = bool(_read_as(instance) & _PARTIAL)  # the fields it lacks are not in the document
-    document = _encode(schema, instance, lenient=partial).decode()
+    document = _encode(schema, instance, lenient=partial, stored=_stored_bytes(instance)).decode()
     for operator, key, value in changes:
         if not _apply(document, key, value, operator):
             return
@@ -3041,6 +3041,12 @@ def _encode_values(
         if _odd_keys(document.decode()) - _odd_keys(_core.decode(stored)):
             raise  # a key that the stored document does not hold: a write may not add it
         return document
+
+
+def _stored_bytes(instance: Any) -> bytes | None:
+    """The document an instance was read from (what its odd keys are let through against), or ``None``."""
+    raw = _get(instance, "_bsonic_raw")
+    return raw if isinstance(raw, bytes) else None
 
 
 def _odd_keys(value: Any) -> set[tuple[tuple[str, ...], str]]:
