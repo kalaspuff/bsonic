@@ -534,6 +534,15 @@ impl<'py> Decoder<'py> {
             Kind::Uuid => match tag {
                 reader::BINARY => match reader::binary_value(value)? {
                     (4, data) if data.len() == 16 => self.uuid(data),
+                    (4, data) => problem(format!(
+                        "expected a UUID of 16 bytes (binary subtype 4), got {} bytes of binary subtype 4",
+                        data.len()
+                    )),
+                    (3, _) => problem(
+                        "expected UUID (binary subtype 4), got binary subtype 3, the legacy representation of older \
+                         drivers: declare the field with codec=bsonic.UUIDCodec(legacy=\"python\", \"java\" or \
+                         \"csharp\") to read it",
+                    ),
                     (subtype, _) => problem(format!("expected UUID (binary subtype 4), got binary subtype {subtype}")),
                 },
                 _ => mismatch(kind, tag),

@@ -276,6 +276,16 @@ def test_uuids_and_bytes_check_their_binary_subtypes() -> None:
         decode(Everything, {"data": uuid.uuid4()})
 
 
+def test_a_uuid_of_the_wrong_length_or_the_legacy_subtype_says_what_is_wrong_and_what_reads_it() -> None:
+    with pytest.raises(DocumentDecodeError, match="a UUID of 16 bytes .* got 15 bytes of binary subtype 4"):
+        decode(Everything, {"key": Binary(b"\x00" * 15, 4)})
+    with pytest.raises(DocumentDecodeError, match=r"legacy representation .* codec=bsonic\.UUIDCodec\(legacy="):
+        decode(Everything, {"key": Binary(b"\x00" * 16, 3)})
+    with pytest.raises(DocumentDecodeError, match=r"got binary subtype 5") as other:
+        decode(Everything, {"key": Binary(b"\x00" * 16, 5)})
+    assert "UUIDCodec" not in str(other.value)
+
+
 def element(tag: int, payload: bytes, key: bytes) -> bytes:
     """The bytes of a document with one element, for values Python cannot write."""
     body = bytes([tag]) + key + b"\x00" + payload

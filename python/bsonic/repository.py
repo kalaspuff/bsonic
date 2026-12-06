@@ -40,6 +40,7 @@ from bsonic.changes import watch as _watch
 from bsonic.codecs import EpochMillisCodec
 from bsonic.errors import (
     BsonicError,
+    CommandError,
     ConditionalCheckFailedError,
     DocumentAlreadyExistsError,
     DocumentDecodeError,
@@ -399,6 +400,35 @@ def _sending(write: _Prepared, method: str) -> Generator[None]:
         if not write.repository._in_transaction():  # a transaction cancelled is aborted: nothing applied
             _remember(write, cancelled=True)
         raise
+    except (CommandError, WriteError) as error:
+        if write.kind == "update" and (named := _overflow(error, write.cls, write.update, method)) is not None:
+            raise named from error
+        raise
+
+
+_INC_FAILED: Final = "Failed to apply $inc operations"
+
+
+def _overflow(error: ServerError, model: type, update: Any, method: str) -> ServerError | None:
+    """The server's refusal of an ``$inc`` that does not fit, with the model and the fields named.
+
+    MongoDB answers ``BadValue`` (2) "Failed to apply $inc operations to current value ..." when the
+    sum of an int64 and the amount overflows it. ``None`` for any other error.
+    """
+    if error.code != 2 or _INC_FAILED not in error.message or not isinstance(update, Mapping):
+        return None
+    increments = update.get("$inc")
+    if not isinstance(increments, Mapping) or not increments:
+        return None
+    fields = ", ".join(increments)
+    named = type(error)(
+        f"{method}() of {model.__name__}: adding to {fields} overflows a 64-bit integer (the stored value plus "
+        f"the amount does not fit in 64 bits: keep such a counter in a float or a Decimal field, or reset it); "
+        f"MongoDB said: {error.message}"
+    )
+    named.__dict__.update(error.__dict__)
+    named.message = str(named)
+    return named
 
 
 def _unknown_outcome(write: _Prepared, method: str, error: WriteOutcomeUnknownError) -> WriteOutcomeUnknownError:
@@ -2385,6 +2415,10 @@ class Repository[M: _Persistence]:
                 )
             except DuplicateKeyError as error:
                 raise await self._duplicate(model, MISSING, error) from error
+            except (CommandError, WriteError) as error:
+                if (named := _overflow(error, model, update, "find_one_and_update")) is not None:
+                    raise named from error
+                raise
             if data is None:
                 return None
             try:
@@ -2504,6 +2538,10 @@ class Repository[M: _Persistence]:
             )
         except DuplicateKeyError as error:
             raise await self._duplicate(write.cls, MISSING, error) from error
+        except (CommandError, WriteError) as error:
+            if (named := _overflow(error, write.cls, write.update, "update_many")) is not None:
+                raise named from error
+            raise
 
     async def delete_many(self, filter: Condition | bool, /) -> int:
         """Deletes every document that meets ``filter`` (no instance hooks) and returns how many.
