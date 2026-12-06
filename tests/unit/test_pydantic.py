@@ -476,6 +476,41 @@ def test_naive_datetimes_are_refused_where_they_come_in_for_plain_datetime_field
     assert Slot(starts=aware, free=aware).ends is None
 
 
+def test_datetime_fields_that_say_more_are_left_as_declared() -> None:
+    class Loose(bsonic.PydanticModel, collection="loose_slots"):
+        after: Annotated[datetime, Field(gt=datetime(2000, 1, 1))] = datetime(2001, 1, 1, tzinfo=UTC)
+        millis: Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())] = datetime(2001, 1, 1, tzinfo=UTC)
+        fixed: datetime = datetime(2001, 1, 1, tzinfo=UTC)
+        kept: datetime = Field(default=datetime(2001, 1, 1, tzinfo=UTC), validate_default=True)
+
+        @pydantic.field_validator("fixed", mode="after")
+        @classmethod
+        def aware(cls, value: datetime) -> datetime:
+            return value.replace(tzinfo=UTC)
+
+    naive = datetime(2026, 1, 1)
+    assert Loose(fixed=naive).fixed == naive.replace(tzinfo=UTC)  # the validator makes it aware
+    with pytest.raises(pydantic.ValidationError, match="greater than"):
+        Loose(after=datetime(1999, 1, 1))
+    assert Loose(after=naive).after == naive  # a constraint is all it says; a write still refuses a naive one
+    assert Loose(kept=naive).kept == naive
+
+
+def test_a_model_whose_annotations_name_later_classes_refuses_naive_datetimes_from_its_first_instance() -> None:
+    class Early(bsonic.PydanticModel, collection="early"):
+        at: datetime
+        where: LaterPlace | None = None
+
+    class LaterPlace(bsonic.PydanticModel, collection="later_places"):
+        name: str = ""
+
+    with pytest.raises(pydantic.ValidationError, match="timezone info"):
+        Early(at=datetime(2026, 1, 1))
+    Early.model_rebuild()
+    with pytest.raises(pydantic.ValidationError, match="timezone info"):
+        Early(at=datetime(2026, 1, 1))
+
+
 def test_discriminated_unions_read_each_document_as_its_class() -> None:
     order = Order(payment=Card(last4="4242"), history=[Invoice(number=7), Card(last4="1")])
     document = stored(order)

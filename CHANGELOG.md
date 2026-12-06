@@ -65,8 +65,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   pydantic, so `Model(at=datetime(2026, 1, 1))` and `model.at = naive` raise pydantic's
   `ValidationError` ("Input should have timezone info"), as native models refuse a naive datetime at
   assignment. Before, the model took it and the write refused it (`InvalidDocumentError`), so the
-  mistake showed up late. A field with `Annotated` metadata (constraints, a codec) is left as
-  declared; a model that needs naive values in a plain `datetime` field never could be written.
+  mistake showed up late. A field with `Annotated` metadata (constraints, a codec), a
+  `@field_validator` or `validate_default` is left as declared (a validator may make a naive value
+  aware); a model that needs naive values in a plain `datetime` field never could be written.
   `Model.model_fields["at"].annotation` is now `AwareDatetime` for such fields
   ([#162](https://github.com/kalaspuff/bsonic/issues/162)).
 - **`DocumentTooLargeError`**, a `ValidationError`, for a document or update over the 16 MiB a

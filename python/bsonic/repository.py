@@ -423,10 +423,16 @@ def _overflow(error: ServerError, model: type, update: Any, method: str) -> Serv
     increments = update.get("$inc")
     if not isinstance(increments, Mapping) or not increments:
         return None
-    fields = ", ".join(increments)
+    by_stored = schema_of(model).by_stored
+    fields = []
+    for path in increments:  # stored paths, as the model's fields name them
+        top, dot, rest = str(path).partition(".")
+        spec = by_stored.get(top)
+        fields.append(f"{spec.name if spec is not None else top}{dot}{rest}")
+    where = f"adding to {fields[0]}" if len(fields) == 1 else f"one of the increments to {', '.join(fields)}"
     named = type(error)(
-        f"{method}() of {model.__name__}: adding to {fields} overflows a 64-bit integer (the stored value plus "
-        f"the amount does not fit in 64 bits: keep such a counter in a float or a Decimal field, or reset it); "
+        f"{method}() of {model.__name__}: {where} overflows a 64-bit integer (the stored value plus the amount "
+        f"does not fit in 64 bits: keep such a counter in a float or a Decimal field, or reset it); "
         f"MongoDB said: {error.message}"
     )
     named.__dict__.update(error.__dict__)

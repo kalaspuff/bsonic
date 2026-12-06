@@ -2149,7 +2149,7 @@ async def test_a_read_preference_of_a_query_chooses_the_members_by_their_tags(
 
 class Counter(bsonic.Model, collection="counters"):
     hits: Attr[int] = field(default=0)
-    misses: Attr[int] = field(default=0)
+    misses: Attr[int] = field(default=0, stored_name="m")
 
 
 async def test_an_increment_that_overflows_an_int64_names_the_model_and_the_field(models: bsonic.Client) -> None:
@@ -2159,7 +2159,9 @@ async def test_an_increment_that_overflows_an_int64_names_the_model_and_the_fiel
         await counters.update(full, Counter.hits.increment())
     assert one.value.code == 2  # the server's code stays
     assert "Failed to apply $inc" in str(one.value)  # and its message
-    with pytest.raises(bsonic.CommandError, match=r"find_one_and_update\(\) of Counter: adding to hits, misses"):
+    with pytest.raises(
+        bsonic.CommandError, match=r"find_one_and_update\(\) of Counter: one of the increments to hits, misses overflow"
+    ):
         await counters.find_one_and_update(Counter.id == full.id, Counter.hits.increment(), Counter.misses.increment())
     with pytest.raises(bsonic.WriteError, match=r"update_many\(\) of Counter: adding to hits overflows"):
         await counters.update_many(Counter.id == full.id, Counter.hits.increment(2))

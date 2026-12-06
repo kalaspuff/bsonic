@@ -483,6 +483,8 @@ def _install(cls: type[PydanticModel]) -> None:
                 top = key.split(".", 1)[0]
                 if top not in infos:
                     raise TypeError(f"{name}: the shard key names {key!r}, which is not a field")
+    if not cls.__pydantic_complete__:
+        _require_aware_datetimes(cls, rebuild=False)  # (pydantic builds its validator from the fields later)
     if cls.__pydantic_complete__:
         # An annotation that names a class defined later: the schema is built on first use.
         with contextlib.suppress(NameError):
@@ -1109,23 +1111,30 @@ def _aware(annotation: Any) -> Any:
     return annotation
 
 
-def _require_aware_datetimes(cls: type[BaseModel]) -> None:
+def _require_aware_datetimes(cls: type[BaseModel], *, rebuild: bool = True) -> None:
     """Has a model's plain ``datetime`` fields refuse naive values when the instance is made or assigned.
 
     BSON stores UTC and reads datetimes back aware, so a write refuses a naive one anyway:
     declaring the field ``AwareDatetime`` has pydantic refuse it where it comes in (a
-    ``ValidationError`` naming the field, as native models raise). Fields that say more
-    (``Annotated`` metadata: constraints, a codec) are left as declared.
+    ``ValidationError`` naming the field, as native models raise). Fields that say more are left
+    as declared: ``Annotated`` metadata (constraints, a codec), and fields with a
+    ``@field_validator`` or ``validate_default`` (a validator may make a naive value aware, which
+    pydantic's type check would refuse before it runs). ``rebuild=False`` (a class whose
+    annotations name classes defined later) changes the annotations only: pydantic builds the
+    validator from them when the class is complete.
     """
+    validated: set[str] = set()
+    for decorator in cls.__pydantic_decorators__.field_validators.values():  # pyrefly: ignore[missing-attribute]
+        validated.update(decorator.info.fields)
     changed = False
-    for field in cls.__pydantic_fields__.values():
-        if field.metadata:
+    for name, field in cls.__pydantic_fields__.items():  # pyrefly: ignore[missing-attribute]
+        if field.metadata or field.validate_default or name in validated or "*" in validated:
             continue
         annotation = _aware(field.annotation)
         if annotation is not field.annotation:
             field.annotation = annotation
             changed = True
-    if changed:
+    if changed and rebuild:
         cls.model_rebuild(force=True)
 
 
