@@ -173,6 +173,13 @@ Aliases are pydantic's: the keys that validation takes (`Customer(displayName="A
 pydantic each value under the key it reads it from, so a validation alias that is a path
 (`AliasPath`) is refused there.
 
+The id's stored key `_id` is not an input key: `Customer.model_validate({"_id": ...})`,
+`model_validate_json()` and `Customer(**{"_id": ...})` raise a pydantic `ValidationError` that says
+to use the id field's name (`{"id": ...}`), or `Customer.from_document(document)` for a document as
+stored (a webhook, an export, a fixture), instead of ignoring the key and giving the instance a new
+id. A field that declares the alias `_id` takes it. Request bodies validated into a model gain no
+second way to set the id this way.
+
 ## Reads: exact or validated
 
 A read of an *exact* model builds the instance in Rust, as `model_construct()` does: each value is

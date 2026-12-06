@@ -34,6 +34,7 @@ models in Rust, as ``model_construct()`` builds them, and have pydantic validate
 
 from __future__ import annotations
 
+import collections.abc
 import contextlib
 import copy as _copy
 import datetime as _dt
@@ -64,6 +65,7 @@ from pydantic import (
     SecretStr,
     StringConstraints,
     TypeAdapter,
+    model_validator,
 )
 from pydantic import ValidationError as PydanticValidationError
 from pydantic._internal._model_construction import ModelMetaclass, build_lenient_weakvaluedict
@@ -72,7 +74,7 @@ from pydantic.fields import FieldInfo as PydanticFieldInfo
 from pydantic.functional_serializers import PlainSerializer, WrapSerializer
 from pydantic.json_schema import Examples, SkipJsonSchema, WithJsonSchema
 from pydantic.types import AllowInfNan, Discriminator, FailFast, Strict, Tag
-from pydantic_core import PydanticUndefined, SchemaValidator
+from pydantic_core import PydanticCustomError, PydanticUndefined, SchemaValidator
 
 from bsonic import _core
 from bsonic._schema import (
@@ -609,6 +611,25 @@ def _inner_problems(annotation: Any, where: str) -> list[str]:
     return problems
 
 
+_STORED_ID_CHECK: Final = "_refuse_stored_id"
+
+
+def _takes_input_key(model: type[BaseModel], key: str) -> bool:
+    """Whether a field of the model is given by the input key ``key`` (as its alias, or its name)."""
+    for name, info in model.__pydantic_fields__.items():
+        alias = info.validation_alias if info.validation_alias is not None else info.alias
+        if name == key or alias == key:
+            return True
+        if isinstance(alias, AliasChoices) and key in alias.choices:
+            return True
+    return False
+
+
+def _own_validators(decorators: Any) -> list[str]:
+    """The model validators of an application: those of the class, less the check of the id's stored key."""
+    return [name for name in decorators.model_validators if name != _STORED_ID_CHECK]
+
+
 def _inexact(cls: type[BaseModel], options: ModelOptions) -> list[str]:
     """Why reads of the model must have pydantic validate its documents (empty: it is exact).
 
@@ -621,7 +642,7 @@ def _inexact(cls: type[BaseModel], options: ModelOptions) -> list[str]:
     if options.validate_reads:
         problems.append("validate_reads=True")
     decorators = cls.__pydantic_decorators__
-    if decorators.model_validators or decorators.root_validators:
+    if _own_validators(decorators) or decorators.root_validators:
         problems.append("model validators")
     if decorators.field_validators or decorators.validators:
         problems.append("field validators")
@@ -1165,7 +1186,7 @@ def build_schema(cls: type) -> Schema:
             f"{name}: the type attribute {entity_key!r} is also the stored name of {stored_names[entity_key]}"
         )
     decorators = cls.__pydantic_decorators__  # pyrefly: ignore[missing-attribute]
-    revalidates = bool(decorators.model_validators or decorators.root_validators)
+    revalidates = bool(_own_validators(decorators) or decorators.root_validators)
     inputs = _input_keys(cls) if not exact or revalidates else {attr: attr for attr in infos}  # pyrefly: ignore
     extra_allow = cls.model_config.get("extra") == "allow"  # pyrefly: ignore[missing-attribute]
     names = {key: attr for attr, key in inputs.items()}
@@ -1378,6 +1399,32 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
 
         # pydantic's mark of its own `__init__`: `model_validate()` and nested models skip it.
         __init__.__pydantic_base_init__ = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_stored_id(cls, data: Any) -> Any:
+        # Input of `model_validate()`, `model_validate_json()`, the constructor and nested models: a
+        # stored document has `from_document()`. Reads of bsonic come with the fields' names (or
+        # aliases), never `_id`, so they pass.
+        if type(data) is dict:
+            if "_id" not in data:
+                return data
+        elif not isinstance(data, collections.abc.Mapping) or "_id" not in data:
+            return data
+        if not _takes_input_key(cls, "_id"):
+            try:
+                # The key that validation reads the id from: its alias, unless the model takes names too.
+                field = next(iter(_infos(cls, is_model=True)))
+                name = _input_keys(cls).get(field, field)
+            except Exception:  # noqa: BLE001 - a model that is being refused anyway
+                name = "id"
+            raise PydanticCustomError(
+                "stored_id",
+                "the key '_id' is the stored name of the id, not an input key: use `{field}` (the field's "
+                "name), or `{model}.from_document()` for a stored document",
+                {"field": name, "model": cls.__name__},
+            )
+        return data
 
     def __init_subclass__(
         cls,
