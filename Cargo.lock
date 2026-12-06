@@ -167,6 +167,7 @@ name = "bsonic-py"
 version = "0.1.0"
 dependencies = [
  "bsonic-core",
+ "futures-util",
  "parking_lot 0.13.0",
  "pyo3",
  "pythonize",
