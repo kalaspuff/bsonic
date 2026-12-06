@@ -1,6 +1,6 @@
 """Cursors and aggregation: read large results in batches, group and count on the server.
 
-Run against a local server: uv run python examples/aggregation.py
+Run it: uv run python examples/aggregation.py (it needs no server).
 """
 
 from __future__ import annotations
@@ -10,11 +10,13 @@ import os
 from typing import Any
 
 import bsonic
+from bsonic import testing
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> list[dict[str, Any]]:
-    """Runs on ``BSONIC_TEST_URI`` (else a local server) unless a client is given."""
-    async with client or bsonic.Client(os.environ.get("BSONIC_TEST_URI", "mongodb://localhost:27017")) as db:
+    """Runs on the in-memory MongoDB unless a client is given or ``BSONIC_TEST_URI`` names a server."""
+    uri = os.environ.get("BSONIC_TEST_URI")
+    async with client or (bsonic.Client(uri) if uri else testing.memory_client()) as db:
         orders = db[database]["orders"]
         countries = ["SE", "NO", "DK", "FI"]
         await orders.insert_many(

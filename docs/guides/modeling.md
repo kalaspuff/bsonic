@@ -722,9 +722,10 @@ async def deploy(client: bsonic.Client) -> None:
 The registry holds the concrete models, native and pydantic, in the order their classes were
 defined: importing a module registers its models, abstract classes and embedded documents are
 left out, and so are models defined inside a function (a test's own, a factory's), which
-`declared_models(local=True)` would add. It holds them for the life of the process: bsonic's
-description of a model's fields refers to its class in a cycle the garbage collector cannot see.
-Ensure a model defined in a function by naming it: `client.ensure_indexes(Local)`. The [pytest
+`declared_models(local=True)` would add. It is Python's own list of each class's subclasses, which
+holds them weakly: a model defined in a function leaves it once nothing refers to its class and the
+garbage collector has freed it, which may be well after the function returned. Ensure a model
+defined in a function by naming it: `client.ensure_indexes(Local)`. The [pytest
 plugin](testing.md#the-pytest-plugin) ensures the indexes of the models it is configured for before
 each test.
 

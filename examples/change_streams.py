@@ -4,8 +4,10 @@ First a model's changes, typed (``client.model(Order).watch()``): the documents 
 each change as ``Order`` instances, and an update's changed fields. Then a collection's change
 events as dicts (``collection.watch()``).
 
-Change streams need a replica set or a sharded cluster; on a standalone server this example
-shows the error that says so. Run it against a replica set:
+This example needs a server: the in-memory MongoDB has no change streams, so without a client
+or ``BSONIC_TEST_URI`` it stops with a message that says so. Change streams need a replica set
+or a sharded cluster; on a standalone server this example shows the error that says so. Run it
+against a replica set:
 ``python scripts/mongodb.py run --topology replset -- uv run python examples/change_streams.py``.
 """
 
@@ -26,13 +28,20 @@ class Order(bsonic.Model, collection="orders", change_stream_images=True):
 
 
 async def main(client: bsonic.Client | None = None, database: str = "bsonic_examples") -> list[str] | None:
-    """Runs on ``BSONIC_TEST_URI`` (else a local server) unless a client is given.
+    """Runs on the server of ``BSONIC_TEST_URI`` unless a client is given (there is no in-memory default).
 
     Models are stored in the client's default database: ``Client(default_database=...)``.
     Returns what the streams reported, or ``None`` on a standalone server.
     """
-    uri = os.environ.get("BSONIC_TEST_URI", "mongodb://localhost:27017")
-    async with client or bsonic.Client(uri, default_database=database) as app:
+    uri = os.environ.get("BSONIC_TEST_URI")
+    if client is None:
+        if not uri:
+            raise RuntimeError(
+                "this example needs a server (the in-memory MongoDB has no change streams): set BSONIC_TEST_URI, "
+                "or run python scripts/mongodb.py run --topology replset -- uv run python examples/change_streams.py"
+            )
+        client = bsonic.Client(uri, default_database=database)
+    async with client as app:
         reported: list[str] = []
         await app.ensure_indexes(Order)  # creates the collection, keeping images as Order declares
         orders = app.model(Order)
