@@ -439,7 +439,13 @@ async with users.find(User.age >= 18).cursor() as cursor:  # closes the server c
 
 Builders return new queries: `filter()`, `sort()`, `limit()`, `skip()`, `batch_size()`,
 `prefetch(n)` (batches read ahead, default 1), `hint(User.by_email)`, `comment()`,
-`timeout(seconds)`, `on_decode_error(policy)`, `page_size()`, `after(cursor)`.
+`timeout(seconds)`, `on_decode_error(policy)`, `page_size()`, `after(cursor)`, and, for what the
+server does with the read, `collation({"locale": "en", "strength": 2})` (the mapping of
+`bsonic.Index(..., collation=...)`: the query then uses a collation index), `allow_disk_use()`
+(large sorts) and `read_preference("secondaryPreferred")`. `await query.explain()` returns the
+server's plan (`plan["queryPlanner"]["winningPlan"]` shows `IXSCAN` or `COLLSCAN`;
+`explain("executionStats")` runs the query and adds `executionStats`). The in-memory MongoDB refuses
+a collation other than the simple one and `explain`, by name.
 
 <!-- check -->
 ```python

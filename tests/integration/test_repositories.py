@@ -1910,3 +1910,162 @@ async def test_a_session_repository_writes_by_query_in_its_transaction(models: b
     with pytest.raises(RuntimeError, match="abort"):
         await models.run_transaction(work)
     assert await users.find().count() == 1  # the delete was part of the aborted transaction
+
+
+# ---- collation, allow_disk_use, read_preference and explain on queries ---------------------------
+
+FOLDED = {"locale": "en", "strength": 2}
+
+
+class ContactName(bsonic.Document):
+    name: Attr[str]
+
+
+class Contact(bsonic.Model, collection="contacts"):
+    name: Attr[str]
+    city: Attr[str] = field(default="")
+
+    by_name_folded = bsonic.Index("name", collation=FOLDED, name="name_folded")
+
+
+def scanned(plan: Any) -> set[str]:
+    """The indexes that the plans of an explain scan."""
+    found: set[str] = set()
+    if isinstance(plan, dict):
+        if plan.get("stage") == "IXSCAN":
+            found.add(plan["indexName"])
+        for value in plan.values():
+            found |= scanned(value)
+    elif isinstance(plan, list):
+        for value in plan:
+            found |= scanned(value)
+    return found
+
+
+async def contacts_of(models: bsonic.Client, *names: str) -> bsonic.Repository[Contact]:
+    contacts = models.model(Contact)
+    await contacts.collection.database.command({"create": contacts.collection.name})
+    await models.ensure_indexes(Contact)
+    await contacts.batch_create([Contact(name=name) for name in names])
+    return contacts
+
+
+@pytest.mark.server("the in-memory MongoDB refuses collations other than the simple one (ADR 0025)")
+async def test_a_collation_compares_strings_by_language_in_every_read(models: bsonic.Client) -> None:
+    contacts = await contacts_of(models, "Ada", "ada", "ADA", "Bo", "bo", "Åke")
+    ada = Contact.name == "ada"
+    assert [contact.name for contact in await contacts.find(ada).all()] == ["ada"]  # simple: bytes
+    folded = contacts.find(ada).collation(FOLDED)
+    assert sorted(contact.name for contact in await folded.all()) == ["ADA", "Ada", "ada"]
+    assert await folded.count() == 3
+    assert await folded.exists()
+    assert await contacts.find(ada).exists() is True
+    assert await contacts.find(Contact.name == "aDa").exists() is False
+    assert await contacts.find(Contact.name == "aDa").collation(FOLDED).exists()
+    first = await folded.sort(Contact.name).first()
+    assert first is not None
+    assert first.name.lower() == "ada"
+    assert len(await folded.ids()) == 3
+    assert len(await folded.raw().all()) == 3
+    assert len(await folded.project(ContactName).all()) == 3
+    # Distinct values that the collation compares as equal count once.
+    assert len(await contacts.find().distinct(Contact.name)) == 6
+    assert len(await contacts.find().collation(FOLDED).distinct(Contact.name)) == 3  # ada, åke, bo
+    # The order is the language's (a, å, b), rather than every capital first.
+    ordered = [contact.name.lower() for contact in await contacts.find().sort(Contact.name).collation(FOLDED).all()]
+    assert ordered == ["ada", "ada", "ada", "åke", "bo", "bo"]
+    plain = [contact.name for contact in await contacts.find().sort(Contact.name).all()]
+    assert plain[:3] == ["ADA", "Ada", "Bo"]  # bytes: capitals first
+
+
+async def test_pages_follow_the_collations_order(models: bsonic.Client, backend: str) -> None:
+    if backend == "memory":
+        pytest.skip("the in-memory MongoDB refuses collations other than the simple one (ADR 0025)")
+    contacts = await contacts_of(models, "b", "A", "a", "B", "c", "C")
+    query = contacts.find().sort(Contact.name).collation(FOLDED).page_size(2)
+    expected = [contact.name for contact in await contacts.find().sort(Contact.name).collation(FOLDED).all()]
+    assert [name.lower() for name in expected] == ["a", "a", "b", "b", "c", "c"]
+    seen: list[str] = []
+    page = await query.page()
+    seen.extend(contact.name for contact in page)
+    while page.cursor is not None:
+        page = await query.after(page.cursor).page()
+        seen.extend(contact.name for contact in page)
+    assert seen == expected
+    assert [contact.name async for page in query.pages() for contact in page] == expected
+    first = await query.page()
+    with pytest.raises(ValueError, match="another order"):
+        contacts.find().sort(Contact.name).page_size(2).after(first.cursor)  # no collation: another order
+
+
+@pytest.mark.server("the in-memory MongoDB has no query planner to explain, and refuses collations (ADR 0025)")
+async def test_explain_shows_the_index_a_collated_query_uses(models: bsonic.Client) -> None:
+    contacts = await contacts_of(models, "Ada", "ada", "Bo")
+    folded = contacts.find(Contact.name == "ADA").collation(FOLDED)
+    plan = await folded.explain()
+    assert scanned(plan["queryPlanner"]) == {"name_folded"}
+    assert "executionStats" not in plan  # queryPlanner does not run the query
+    # Without the collation, the index is of no use to the filter.
+    assert scanned((await contacts.find(Contact.name == "ADA").explain())["queryPlanner"]) == set()
+    stats = await folded.explain("executionStats")
+    assert stats["executionStats"]["nReturned"] == 2
+    assert stats["executionStats"]["totalDocsExamined"] == 2
+    assert scanned((await folded.hint(Contact.by_name_folded).explain("allPlansExecution"))["queryPlanner"]) == {
+        "name_folded"
+    }
+    # The order, skip and limit are part of what is explained.
+    ordered_plan = await folded.sort(Contact.name).skip(1).limit(5).explain()
+    assert scanned(ordered_plan["queryPlanner"]) == {"name_folded"}
+    assert scanned((await folded.raw().explain())["queryPlanner"]) == {"name_folded"}  # a projected read, too
+    unindexed = await folded.allow_disk_use().sort(Contact.city).explain()
+    assert "SORT" in str(unindexed["queryPlanner"]["winningPlan"])  # no index orders by city
+
+
+async def test_what_the_in_memory_mongodb_does_not_do_is_refused_by_name(models: bsonic.Client, backend: str) -> None:
+    if backend != "memory":
+        pytest.skip("the real servers do both")
+    contacts = models.model(Contact)
+    await contacts.create(Contact(name="Ada"))
+    simple = {"locale": "simple"}
+    assert len(await contacts.find().collation(simple).all()) == 1
+    with pytest.raises(bsonic.UnsupportedFeatureError, match="collations other than the simple one"):
+        await contacts.find().collation(FOLDED).all()
+    with pytest.raises(bsonic.UnsupportedFeatureError, match="collations other than the simple one"):
+        await contacts.find().collation(FOLDED).count()
+    with pytest.raises(bsonic.UnsupportedFeatureError, match="explain"):
+        await contacts.find().explain()
+
+
+async def test_a_disk_use_and_a_read_preference_apply_to_the_reads(models: bsonic.Client) -> None:
+    contacts = models.model(Contact)
+    await contacts.batch_create([Contact(name=f"n{index}", city=f"c{index % 3}") for index in range(30)])
+    ordered = await contacts.find().sort(Contact.city, Contact.name).allow_disk_use().all()
+    assert [contact.name for contact in ordered][:2] == ["n0", "n12"]
+    assert len(await contacts.find().allow_disk_use(False).all()) == 30
+    assert len(await contacts.find().read_preference("primary").all()) == 30
+    assert await contacts.find().read_preference(bsonic.ReadPreference.primary_preferred()).count() == 30
+    assert await contacts.find().read_preference("primaryPreferred").exists()
+    assert await contacts.find().read_preference("primaryPreferred").first() is not None
+    assert len(await contacts.find().read_preference("primaryPreferred").distinct(Contact.city)) == 3
+    assert len(await contacts.find().read_preference("primaryPreferred").ids()) == 30
+
+
+async def test_a_read_preference_of_a_query_chooses_the_members_by_their_tags(
+    mongodb_uri: str, database: bsonic.Database, topology: str
+) -> None:
+    if topology != "replset":
+        pytest.skip("a replica set's members are chosen by their tags")
+    async with bsonic.Client(mongodb_uri, default_database=database.name, server_selection_timeout=0.5) as client:
+        contacts = client.model(Contact)
+        await contacts.create(Contact(name="Ada"))
+        query = contacts.find()
+        nowhere = bsonic.ReadPreference.secondary(tags=[{"region": "nowhere"}])
+        for read in (query.all, query.first, query.count, query.exists, query.ids):
+            with pytest.raises(bsonic.ServerSelectionError, match="suits the operation"):
+                await getattr(query.read_preference(nowhere), read.__name__)()
+        with pytest.raises(bsonic.ServerSelectionError, match="suits the operation"):
+            await query.read_preference(nowhere).distinct(Contact.name)
+        # The empty tag set matches every secondary, as a last resort: the query is served.
+        anywhere = bsonic.ReadPreference.secondary(tags=[{"region": "nowhere"}, {}])
+        await query.read_preference(anywhere).count()
+        assert len(await query.all()) == 1  # the repository's own preference is the primary

@@ -13,12 +13,14 @@ import base64
 import binascii
 import hashlib
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, overload, override
 
 from bsonic import _core
 from bsonic._schema import epoch_millis, is_pydantic, schema_of, subclasses
 from bsonic._utils import count, seconds
+from bsonic.concerns import read_preference_argument
 from bsonic.errors import BsonicError, DocumentDecodeError, DocumentNotFoundError, FieldError
 from bsonic.expressions import (
     _ABSOLUTE,
@@ -41,16 +43,17 @@ from bsonic.indexes import Index, declared_index
 from bsonic.models import _PARTIAL, _READ_ONLY, Document, _Persistence
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
     from datetime import timedelta
     from types import TracebackType
 
     from bsonic._core import RawBatch, RawDocument, ValueKind
     from bsonic._schema import TypeSpec
+    from bsonic.concerns import ReadPreference, ReadPreferenceMode
     from bsonic.cursor import RawBatchCursor
     from bsonic.expressions import UpdateAction
     from bsonic.repository import Repository
-    from bsonic.results import UpdateResult
+    from bsonic.results import ExecutionPlan, ExplainVerbosity, QueryPlan, UpdateResult
 
 __all__ = ["DecodeErrorPolicy", "Page", "ProjectedQuery", "Query", "QueryCursor"]
 
@@ -118,7 +121,9 @@ class Query[M: _Persistence]:
 
     __slots__ = (
         "_after",
+        "_allow_disk_use",
         "_batch_size",
+        "_collation",
         "_comment",
         "_conditions",
         "_fields",
@@ -131,6 +136,7 @@ class Query[M: _Persistence]:
         "_page_size",
         "_prefetch",
         "_read_only",
+        "_read_preference",
         "_repository",
         "_skip",
         "_sort",
@@ -147,6 +153,9 @@ class Query[M: _Persistence]:
         self._batch_size: int | None = None
         self._prefetch = 1
         self._hint: str | dict[str, Any] | None = None
+        self._collation: dict[str, Any] | None = None
+        self._allow_disk_use: bool | None = None
+        self._read_preference: ReadPreference | None = None
         self._comment: str | None = None
         self._max_time: float | None = None
         self._on_decode_error: DecodeErrorPolicy | None = None
@@ -250,6 +259,71 @@ class Query[M: _Persistence]:
             raise TypeError(f"comment() takes a str, got {type(comment).__name__}")
         return self._replace(_comment=comment)
 
+    def collation(self, collation: Mapping[str, Any]) -> Self:
+        """Language-aware string comparison for the filter and the sort (as ``Index(..., collation=...)`` declares it).
+
+        Example::
+
+            class User(bsonic.Model, collection="users"):
+                name: Attr[str]
+
+                by_name_folded = bsonic.Index("name", collation={"locale": "en", "strength": 2})
+
+
+            folded = {"locale": "en", "strength": 2}  # case-insensitive
+            ada = await User.find(client, User.name == "ADA").collation(folded).first()
+
+        A query uses an index whose collation is the query's: ``hint()`` it (or let the server choose)
+        to read through the index declared above, and ``explain()`` shows whether it did. The
+        in-memory MongoDB refuses a collation other than ``{"locale": "simple"}``
+        (``UnsupportedFeatureError``). It applies to every read of the query, to the order of
+        ``page()``/``pages()``, and to ``update()`` and ``delete()``; a page's cursor is of the
+        collation its query had.
+
+        Raises:
+            TypeError: ``collation`` is not a mapping with a ``locale``.
+        """
+        if not isinstance(collation, Mapping):
+            raise TypeError(
+                f"collation() takes a mapping ({{'locale': 'en', 'strength': 2}}), got {type(collation).__name__}"
+            )
+        locale = collation.get("locale")
+        if not isinstance(locale, str) or not locale:
+            raise TypeError(
+                f"collation() needs the locale of the comparison ({{'locale': 'en'}}), got {dict(collation)!r}"
+            )
+        return self._replace(_collation=dict(collation))
+
+    def allow_disk_use(self, allow: bool = True) -> Self:
+        """Lets the server's sort write temporary files when it needs more than its memory limit (``find``).
+
+        It applies to the query's reads of documents (iteration, ``all()``, ``ids()``, pages, and
+        ``explain()``); reads that cannot sort more than one document (``first()``, ``exists()``),
+        counts and distinct values do not need it, and ``update()`` and ``delete()`` refuse it.
+
+        Raises:
+            TypeError: ``allow`` is not a bool.
+        """
+        if not isinstance(allow, bool):
+            raise TypeError(f"allow_disk_use() takes a bool, got {type(allow).__name__}")
+        return self._replace(_allow_disk_use=allow)
+
+    def read_preference(self, preference: ReadPreference | ReadPreferenceMode) -> Self:
+        """Which members of a replica set serve this query (``repo.with_options(read_preference=...)`` for one query).
+
+        Example::
+
+            report = await Order.find(client, Order.month == month).read_preference("secondaryPreferred").all()
+
+        It applies to every read of the query (``explain()`` runs on the primary, as a command does),
+        not in a transaction, which reads from the primary, and ``update()`` and ``delete()`` refuse it.
+
+        Raises:
+            TypeError: ``preference`` is not a :class:`~bsonic.ReadPreference` or a mode's name.
+            ValueError: An unknown mode.
+        """
+        return self._replace(_read_preference=read_preference_argument(preference))
+
     def timeout(self, timeout: float | timedelta) -> Self:
         """The server's time limit for each of the query's requests (seconds or ``timedelta``)."""
         return self._replace(_max_time=seconds(timeout, "timeout"))
@@ -282,11 +356,11 @@ class Query[M: _Persistence]:
         if not isinstance(cursor, str):
             raise TypeError(f"after() takes the cursor of a page (a str), got {type(cursor).__name__}")
         keys = self._keyset()
-        values = _decode_cursor(cursor, _fingerprint(keys), len(keys))
+        values = _decode_cursor(cursor, _fingerprint(keys, self._collation), len(keys))
         id_path = self._repository._id_path
         for (_, _, path), value in zip(keys, values, strict=True):
             _check_cursor_value(path if path is not None else id_path, value)
-        return self._replace(_after=(_fingerprint(keys), values))
+        return self._replace(_after=(_fingerprint(keys, self._collation), values))
 
     def only(self, *paths: Path[Any]) -> Self:
         """The query reading only these fields, as partial instances (replacing ``only()`` or ``exclude()``).
@@ -497,8 +571,10 @@ class Query[M: _Persistence]:
         if self._after is not None:
             fingerprint, values = self._after
             keys = self._keyset()
-            if _fingerprint(keys) != fingerprint:
-                raise ValueError("after(): the cursor is of a page in another order; call sort() before after()")
+            if _fingerprint(keys, self._collation) != fingerprint:
+                raise ValueError(
+                    "after(): the cursor is of a page in another order; call sort() and collation() before after()"
+                )
             parts.append(_after_filter(keys, values))
         if not parts:
             document: dict[str, Any] = {}
@@ -554,7 +630,10 @@ class Query[M: _Persistence]:
             batch_size=batch_size if batch_size is not None else self._batch_size,
             hint=self._hint,
             max_time=self._max_time,
+            allow_disk_use=self._allow_disk_use,
+            collation=self._collation,
             comment=self._comment,
+            read_preference=self._read_preference,
         )
 
     # ---- reading ----------------------------------------------------------------------------
@@ -595,7 +674,9 @@ class Query[M: _Persistence]:
             skip=self._skip,
             hint=self._hint,
             max_time=self._max_time,
+            collation=self._collation,
             comment=self._comment,
+            read_preference=self._read_preference,
         )
         if data is None:
             return None
@@ -668,7 +749,9 @@ class Query[M: _Persistence]:
             limit=self._limit,
             hint=self._hint,
             max_time=self._max_time,
+            collation=self._collation,
             comment=self._comment,
+            read_preference=self._read_preference,
         )
 
     # ---- writing ----------------------------------------------------------------------------
@@ -691,6 +774,8 @@ class Query[M: _Persistence]:
                 ("timeout()", self._max_time is not None),
                 ("page_size()", self._page_size is not None),
                 ("after()", self._after is not None),
+                ("allow_disk_use()", self._allow_disk_use is not None),
+                ("read_preference()", self._read_preference is not None),
                 ("only() or exclude()", self._fields is not None),
                 ("read_only()", self._read_only),
                 ("on_decode_error()", self._on_decode_error is not None),
@@ -720,7 +805,7 @@ class Query[M: _Persistence]:
         """Applies update actions to every document the query finds, as :meth:`Repository.update_many` does.
 
         It runs no instance hooks or model validators. A polymorphic subclass's query writes its
-        own entities only; ``hint()`` and ``comment()`` go with the write.
+        own entities only; ``hint()``, ``collation()`` and ``comment()`` go with the write.
 
         Example::
 
@@ -738,13 +823,15 @@ class Query[M: _Persistence]:
         self._check_write("update")
         repository = self._repository
         write = repository._plan_update_many(self._write_filter(), actions, False, "update")
-        return await repository._send_update_many(write, hint=self._hint, comment=self._comment)
+        return await repository._send_update_many(
+            write, hint=self._hint, collation=self._collation, comment=self._comment
+        )
 
     async def delete(self) -> int:
         """Deletes every document the query finds, as :meth:`Repository.delete_many` does, and returns how many.
 
         It runs no instance hooks. A polymorphic subclass's query deletes its own entities only;
-        ``hint()`` and ``comment()`` go with the write.
+        ``hint()``, ``collation()`` and ``comment()`` go with the write.
 
         Example::
 
@@ -758,7 +845,9 @@ class Query[M: _Persistence]:
         self._check_write("delete")
         repository = self._repository
         write = repository._plan_delete_many(self._write_filter())
-        return await repository._send_delete_many(write, hint=self._hint, comment=self._comment)
+        return await repository._send_delete_many(
+            write, hint=self._hint, collation=self._collation, comment=self._comment
+        )
 
     # A field of an array (or set) gives its elements, and null when it is optional.
     @overload
@@ -822,7 +911,13 @@ class Query[M: _Persistence]:
         if hint is not None and await repository.client.server_version() < (7, 1):
             hint = None  # MongoDB 7.0's distinct takes no hint: the plan is the server's
         data = await repository.collection._distinct_raw(
-            key, self._filter(), max_time=self._max_time, hint=hint, comment=self._comment
+            key,
+            self._filter(),
+            max_time=self._max_time,
+            hint=hint,
+            collation=self._collation,
+            comment=self._comment,
+            read_preference=self._read_preference,
         )
         kind = _distinct_kind(typed._type())
         errors: list[tuple[str, str]] = []
@@ -885,9 +980,65 @@ class Query[M: _Persistence]:
         if self._empty():
             return False
         data = await self._repository.collection._find_one_raw(
-            self._filter(), projection={"_id": 1}, hint=self._hint, max_time=self._max_time, comment=self._comment
+            self._filter(),
+            projection={"_id": 1},
+            hint=self._hint,
+            max_time=self._max_time,
+            collation=self._collation,
+            comment=self._comment,
+            read_preference=self._read_preference,
         )
         return data is not None
+
+    @overload
+    async def explain(self, verbosity: Literal["queryPlanner"] = "queryPlanner") -> QueryPlan: ...
+    @overload
+    async def explain(self, verbosity: Literal["executionStats", "allPlansExecution"]) -> ExecutionPlan: ...
+    @overload
+    async def explain(self, verbosity: ExplainVerbosity) -> QueryPlan: ...
+    async def explain(self, verbosity: ExplainVerbosity = "queryPlanner") -> QueryPlan | ExecutionPlan:
+        """The server's plan of the query: which index it scans, and with a verbosity, what the plan did.
+
+        Example::
+
+            plan = await User.find(client, User.name == "ADA").collation(folded).hint(User.by_name_folded).explain()
+            plan["queryPlanner"]["winningPlan"]  # {"stage": "FETCH", "inputStage": {"stage": "IXSCAN", ...}}
+            stats = await users.find(User.age >= 18).explain("executionStats")
+            stats["executionStats"]["totalDocsExamined"]
+
+        The explain of everything the query sends: its filter, order, ``skip()``, ``limit()``,
+        projection, ``hint()``, ``collation()``, ``allow_disk_use()``, ``timeout()`` and
+        ``comment()``. ``"executionStats"`` and ``"allPlansExecution"`` run the query. It is
+        MongoDB's ``explain`` command, which runs on the primary whatever ``read_preference()`` says
+        and which the in-memory MongoDB refuses (``UnsupportedFeatureError``).
+
+        Args:
+            verbosity: ``"queryPlanner"`` (the default: the plan, the query does not run),
+                ``"executionStats"`` or ``"allPlansExecution"``.
+
+        Returns:
+            The server's reply: a :class:`~bsonic.QueryPlan`, and an :class:`~bsonic.ExecutionPlan`
+            (with ``executionStats``) for the verbosities that run the query.
+
+        Raises:
+            ValueError: An unknown ``verbosity``, or a query with ``limit(0)``, which reads nothing
+                (before any request).
+        """
+        if self._empty():
+            raise ValueError("explain() of a query with limit(0): it reads nothing, so there is no plan to show")
+        return await self._repository.collection.explain(
+            self._filter(),
+            projection=self._projection(),
+            sort=self._sort_document(),
+            skip=self._skip,
+            limit=self._limit,
+            hint=self._hint,
+            max_time=self._max_time,
+            allow_disk_use=self._allow_disk_use,
+            collation=self._collation,
+            comment=self._comment,
+            verbosity=verbosity,
+        )
 
     async def page(self) -> Page[M]:
         """One page of the query, in its order with ``_id`` last, and the cursor of the next.
@@ -916,7 +1067,7 @@ class Query[M: _Persistence]:
         more = len(documents) > size
         documents = documents[:size]
         items = self._load_batch(_core.RawBatch.from_documents(documents), self._policy()) if documents else []
-        cursor = _encode_cursor(keys, documents[-1]) if more else None
+        cursor = _encode_cursor(keys, documents[-1], self._collation) if more else None
         return Page(items, cursor)
 
     def _check_pages(self) -> list[tuple[str, int, Path[Any] | None]]:
@@ -989,7 +1140,7 @@ class Query[M: _Persistence]:
                 documents = [waiting.popleft() for _ in range(min(count, len(waiting)))]
                 more = bool(waiting)  # a document follows (beyond the limit too)
                 items = self._load_batch(_core.RawBatch.from_documents(documents), self._policy()) if documents else []
-                yield Page(items, _encode_cursor(keys, documents[-1]) if more else None)
+                yield Page(items, _encode_cursor(keys, documents[-1], self._collation) if more else None)
                 if remaining is not None:
                     remaining -= len(documents)
                 if not more or remaining == 0:
@@ -1003,8 +1154,9 @@ class Query[M: _Persistence]:
 class ProjectedQuery[R]:
     """A query that reads its documents as ``R``: a smaller class (:meth:`Query.project`) or raw (:meth:`Query.raw`).
 
-    It reads as the query it came from does, with its filter, order, skip, limit, hint, timeout,
-    comment and decode policy; build the query first, since this one builds no further.
+    It reads as the query it came from does, with its filter, order, skip, limit, hint, collation,
+    allow_disk_use, read preference, timeout, comment and decode policy; build the query first,
+    since this one builds no further.
     """
 
     __slots__ = ("_query",)
@@ -1059,6 +1211,16 @@ class ProjectedQuery[R]:
             ValueError: As :meth:`Query.pages`.
         """
         return self._query.pages()
+
+    @overload
+    async def explain(self, verbosity: Literal["queryPlanner"] = "queryPlanner") -> QueryPlan: ...
+    @overload
+    async def explain(self, verbosity: Literal["executionStats", "allPlansExecution"]) -> ExecutionPlan: ...
+    @overload
+    async def explain(self, verbosity: ExplainVerbosity) -> QueryPlan: ...
+    async def explain(self, verbosity: ExplainVerbosity = "queryPlanner") -> QueryPlan | ExecutionPlan:
+        """The server's plan of the query, with its projection (as :meth:`Query.explain`)."""
+        return await self._query.explain(verbosity)
 
 
 class QueryCursor[M]:
@@ -1351,9 +1513,11 @@ def _check_page_path(path: Path[Any], model: str) -> None:
         )
 
 
-def _fingerprint(keys: Sequence[tuple[str, int, Path[Any] | None]]) -> str:
-    """What a cursor's order is, so that a cursor of another order is refused."""
+def _fingerprint(keys: Sequence[tuple[str, int, Path[Any] | None]], collation: Mapping[str, Any] | None = None) -> str:
+    """What a cursor's order is (the sort keys and the collation), so that a cursor of another order is refused."""
     text = ",".join(f"{name}:{direction}" for name, direction, _ in keys)
+    if collation:
+        text += f"|{sorted(collation.items())!r}"
     return hashlib.blake2b(text.encode(), digest_size=6).hexdigest()
 
 
@@ -1377,11 +1541,13 @@ def _check_id_path(model: type, id_name: str, path: object) -> None:
     raise TypeError(f"ids() takes the path of the id of {model.__name__} ({model.__name__}.{id_name}), got {shown}")
 
 
-def _encode_cursor(keys: Sequence[tuple[str, int, Path[Any] | None]], last: bytes) -> str:
+def _encode_cursor(
+    keys: Sequence[tuple[str, int, Path[Any] | None]], last: bytes, collation: Mapping[str, Any] | None = None
+) -> str:
     """The cursor after the document ``last``: its stored sort values (null for a missing key)."""
     document = _core.decode(last)
     values = [_stored_value(document, name) for name, _, _ in keys]
-    data = _core.encode({"f": _fingerprint(keys), "v": values})
+    data = _core.encode({"f": _fingerprint(keys, collation), "v": values})
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
 
 
@@ -1397,7 +1563,10 @@ def _decode_cursor(cursor: str, fingerprint: str, size: int) -> list[Any]:
     if not isinstance(values, list) or len(values) != size or not isinstance(payload.get("f"), str):
         raise ValueError("after(): this is not a page cursor bsonic wrote")
     if payload["f"] != fingerprint:
-        raise ValueError("after(): the cursor is of a page in another order; sort the query as that page's was")
+        raise ValueError(
+            "after(): the cursor is of a page in another order; sort the query, and give it the collation, "
+            "as that page's was"
+        )
     return cast("list[Any]", values)
 
 

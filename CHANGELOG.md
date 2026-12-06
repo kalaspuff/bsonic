@@ -10,6 +10,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **`Query.collation()`, `allow_disk_use()`, `read_preference()` and `await Query.explain()`**
+  (and `Collection.explain()`): a model query can use its own collation index
+  (`Contact.find(client, Contact.name == "ada").collation({"locale": "en", "strength": 2})` is a
+  case-insensitive lookup and sort through `bsonic.Index("name", collation=...)`), let a large sort
+  use the disk, and be served by other members of a replica set, as `Collection.find()` and
+  `Aggregation` already allowed. The options go with every read of the query (iteration, `first()`,
+  `count()`, `exists()`, `distinct()`, `ids()`, `page()`, `pages()`, and the projected and raw
+  reads), and the collation also with `update()` and `delete()`; a page cursor is of the collation
+  of its query. `explain(verbosity="queryPlanner")` returns the server's plan as a `QueryPlan`
+  (an `ExecutionPlan`, with `executionStats`, for `"executionStats"` and `"allPlansExecution"`),
+  so that a hinted or collated query can be checked to read through its index. The in-memory
+  MongoDB keeps refusing non-simple collations, and `explain`, by name
+  ([#145](https://github.com/kalaspuff/bsonic/issues/145)).
+
 - **Writes by filter where applications expect them**: `tx.update_many(filter, *actions,
   upsert=False, model=None)` and `tx.delete_many(filter, model=None)` register them in
   `client.transaction()` (the model comes from the paths of the filter and the actions, or

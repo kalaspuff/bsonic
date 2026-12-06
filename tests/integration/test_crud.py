@@ -328,6 +328,22 @@ async def test_collations(collection: bsonic.Collection) -> None:
     assert await collection.count_documents({"name": "ADA"}, collation=collation) == 2
 
 
+@pytest.mark.server("the in-memory MongoDB has no query planner to explain")
+async def test_explain_shows_the_plan_of_a_find(collection: bsonic.Collection) -> None:
+    await collection.create_index("name")
+    await collection.insert_many([{"name": "ada"}, {"name": "Ada"}, {"name": "grace"}])
+    plan = await collection.explain({"name": "ada"}, hint="name_1", sort={"name": 1}, limit=5, comment="tests")
+    assert plan["queryPlanner"]["winningPlan"]  # the plan, without running the query
+    assert "executionStats" not in plan
+    stats = await collection.explain({"name": "ada"}, hint="name_1", verbosity="executionStats")
+    assert stats["executionStats"]["nReturned"] == 1
+    assert stats["executionStats"]["totalKeysExamined"] == 1
+    with pytest.raises(bsonic.CommandError):
+        await collection.explain({}, hint="missing_1")
+    with pytest.raises(ValueError, match="verbosity"):
+        await collection.explain({}, verbosity="nothing")  # type: ignore[arg-type]
+
+
 async def test_hints_and_comments(collection: bsonic.Collection) -> None:
     await collection.create_index("name")
     await collection.insert_many([{"name": "ada"}, {"name": "Ada"}, {"name": "grace"}])

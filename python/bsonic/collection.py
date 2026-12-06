@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Sized
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal, override
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload, override
 
 from bsonic._utils import count, seconds
 from bsonic.change_stream import (
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
     from bsonic.client import BulkWriteAnswer, Client
     from bsonic.concerns import Concerns, ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
     from bsonic.database import Database
+    from bsonic.results import ExecutionPlan, ExplainVerbosity, QueryPlan
     from bsonic.types import Timestamp
 
 __all__ = ["Collection", "Document", "Filter", "Index", "IndexKeys", "Projection", "Sort"]
@@ -186,6 +188,9 @@ def _update(update: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> Mapping[
 
 #: The kinds of index keys: ``1`` ascending, ``-1`` descending, and the special indexes.
 _INDEX_KINDS: Final = (1, -1, "hashed", "text", "2dsphere", "2d")
+
+#: The verbosities of an explain.
+_VERBOSITIES: Final = ("queryPlanner", "executionStats", "allPlansExecution")
 
 #: One key of an index: a field (ascending), or a field and its kind (``bsonic.desc("rating")``).
 type IndexKey = str | tuple[str, int | str]
@@ -835,6 +840,7 @@ class Collection:
         skip: int | None = None,
         hint: Hint | None = None,
         max_time: float | None = None,
+        collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
         session: Session | None = None,
         read_preference: ReadPreference | ReadPreferenceMode | None = None,
@@ -859,6 +865,7 @@ class Collection:
                 skip=skip,
                 hint=_hint(hint),
                 max_time=max_time,
+                collation=collation,
                 comment=comment,
                 raw=True,
                 session=native,
@@ -1287,6 +1294,130 @@ class Collection:
 
         return RawBatchCursor(client, start, target=self, session=checked)
 
+    @overload
+    async def explain(
+        self,
+        filter: Filter | None = None,
+        *,
+        projection: Projection | None = None,
+        sort: Sort | None = None,
+        skip: int | None = None,
+        limit: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | timedelta | None = None,
+        allow_disk_use: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        verbosity: Literal["queryPlanner"] = "queryPlanner",
+        session: Session | None = None,
+    ) -> QueryPlan: ...
+    @overload
+    async def explain(
+        self,
+        filter: Filter | None = None,
+        *,
+        projection: Projection | None = None,
+        sort: Sort | None = None,
+        skip: int | None = None,
+        limit: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | timedelta | None = None,
+        allow_disk_use: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        verbosity: Literal["executionStats", "allPlansExecution"],
+        session: Session | None = None,
+    ) -> ExecutionPlan: ...
+    @overload
+    async def explain(
+        self,
+        filter: Filter | None = None,
+        *,
+        projection: Projection | None = None,
+        sort: Sort | None = None,
+        skip: int | None = None,
+        limit: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | timedelta | None = None,
+        allow_disk_use: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        verbosity: ExplainVerbosity,
+        session: Session | None = None,
+    ) -> QueryPlan: ...
+    async def explain(
+        self,
+        filter: Filter | None = None,
+        *,
+        projection: Projection | None = None,
+        sort: Sort | None = None,
+        skip: int | None = None,
+        limit: int | None = None,
+        hint: Hint | None = None,
+        max_time: float | timedelta | None = None,
+        allow_disk_use: bool | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
+        verbosity: ExplainVerbosity = "queryPlanner",
+        session: Session | None = None,
+    ) -> QueryPlan | ExecutionPlan:
+        """The server's plan of a :meth:`find` with these arguments: which index it scans and, if asked, what it did.
+
+        Example::
+
+            plan = await users.explain({"email": {"$eq": "ada@example.com"}}, hint="email_1")
+            plan["queryPlanner"]["winningPlan"]["stage"]  # "FETCH" over an "IXSCAN"
+
+        It is MongoDB's ``explain`` command, which runs on the primary (as :meth:`Database.command`
+        does) whatever the read preference, and which the in-memory MongoDB refuses by name.
+
+        Args:
+            filter: Which documents (default: all).
+            projection: Which fields to return.
+            sort: The order.
+            skip: Documents to skip first.
+            limit: The most documents (``0`` or ``None``: no limit).
+            hint: The index to use (its name or keys).
+            max_time: The server's time limit for the query.
+            allow_disk_use: Let a large sort use temporary files on the server.
+            collation: Language-aware string comparison for the filter and the sort.
+            comment: Shown with the query in the server's logs and profiler.
+            verbosity: ``"queryPlanner"`` (the default: the plan, the query does not run),
+                ``"executionStats"`` (runs it: documents and keys examined, time) or
+                ``"allPlansExecution"``.
+            session: Run it in this session (MongoDB refuses ``explain`` in a transaction).
+
+        Raises:
+            TypeError: An argument of the wrong type.
+            ValueError: A negative ``skip`` or ``limit``, an unknown ``verbosity``, or another
+                value out of range.
+            UnsupportedFeatureError: The in-memory MongoDB.
+        """
+        if verbosity not in _VERBOSITIES:
+            raise ValueError(f"verbosity is one of {', '.join(map(repr, _VERBOSITIES))}, got {verbosity!r}")
+        arguments = _find_arguments(
+            projection, sort, skip, limit, None, hint, max_time, allow_disk_use, collation, comment
+        )
+        find: dict[str, Any] = {"find": self._name, "filter": {} if filter is None else filter}
+        for key, option in (
+            ("projection", "projection"),
+            ("sort", "sort"),
+            ("skip", "skip"),
+            ("hint", "hint"),
+            ("allowDiskUse", "allow_disk_use"),
+            ("collation", "collation"),
+            ("comment", "comment"),
+        ):
+            if arguments[option] is not None:
+                find[key] = arguments[option]
+        if arguments["limit"]:  # a limit of 0 is no limit to MongoDB
+            find["limit"] = arguments["limit"]
+        if arguments["max_time"] is not None:
+            find["maxTimeMS"] = math.ceil(arguments["max_time"] * 1000)
+        session = self._session if session is None else session
+        reply = await self._database.command({"explain": find, "verbosity": verbosity}, session=session)
+        return cast("QueryPlan", reply)
+
     async def count_documents(
         self,
         filter: Filter | None = None,
@@ -1405,10 +1536,21 @@ class Collection:
         *,
         max_time: float | None = None,
         hint: Hint | None = None,
+        collation: Mapping[str, Any] | None = None,
         comment: str | None = None,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
     ) -> bytes:
         """The values of :meth:`distinct` as the BSON array's bytes (for the model layer; arguments checked)."""
-        return await self._distinct(key, filter, max_time=max_time, hint=hint, comment=comment, raw=True)
+        return await self._distinct(
+            key,
+            filter,
+            max_time=max_time,
+            hint=hint,
+            collation=collation,
+            comment=comment,
+            read_preference=read_preference,
+            raw=True,
+        )
 
     async def _distinct(
         self,

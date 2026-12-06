@@ -92,6 +92,24 @@ async def queries(client: bsonic.Client) -> None:
     assert_type(query, Query[User])
     built = query.filter(User.name == "a").sort(User.name, User.age.desc()).limit(5).skip(1).batch_size(10)
     assert_type(built.prefetch(2).hint("age_1").comment("why").timeout(2.5).page_size(20).after(None), Query[User])
+    assert_type(built.collation({"locale": "en", "strength": 2}).allow_disk_use().allow_disk_use(False), Query[User])
+    assert_type(built.read_preference("secondaryPreferred"), Query[User])
+    assert_type(built.read_preference(bsonic.ReadPreference.nearest(tags=[{"region": "eu"}])), Query[User])
+    assert_type(await built.explain(), bsonic.QueryPlan)
+    assert_type(await built.explain("executionStats"), bsonic.ExecutionPlan)
+    assert_type((await built.explain("allPlansExecution"))["executionStats"], dict[str, Any])
+    assert_type((await built.explain())["queryPlanner"], dict[str, Any])
+    assert_type(await built.raw().explain("allPlansExecution"), bsonic.ExecutionPlan)
+    assert_type(await built.raw().explain(), bsonic.QueryPlan)
+    built.collation("en")  # type: ignore[arg-type]
+    built.allow_disk_use("yes")  # type: ignore[arg-type]
+    built.read_preference("nowhere")  # type: ignore[arg-type]
+    await built.explain("everything")  # type: ignore[call-overload]
+    verbosity: bsonic.ExplainVerbosity = "queryPlanner"
+    assert_type(await client.model(User).collection.explain({"age": 1}, verbosity=verbosity), bsonic.QueryPlan)
+    assert_type(await built.explain(verbosity), bsonic.QueryPlan)
+    collection = client.model(User).collection
+    assert_type(await collection.explain({"age": 1}, verbosity="executionStats"), bsonic.ExecutionPlan)
     assert_type(built.on_decode_error("skip").on_decode_error(lambda error: None), Query[User])
     assert_type(await query.first(), User | None)
     assert_type(await query.one(), User)

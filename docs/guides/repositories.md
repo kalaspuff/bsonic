@@ -121,6 +121,7 @@ awaited. Queries are immutable, so they can be kept and extended; each builder r
 | `batch_size(n)` | Documents per batch from the server |
 | `prefetch(n)` | Batches read ahead while iterating (default 1; `0` reads each when it is needed). A session's repository reads no batch ahead: a session runs one operation at a time |
 | `hint(index)`, `comment(text)`, `timeout(seconds)` | MongoDB's `hint` (an index declared on the model, `hint(User.by_email)`, its name or its keys), `comment` and `maxTimeMS` |
+| `collation(mapping)`, `allow_disk_use()`, `read_preference(preference)` | Language-aware string comparison (as `bsonic.Index(..., collation=...)`), temporary files for a large sort, and which members serve the query ([below](#collations-disk-use-read-preferences-and-plans)) |
 | `on_decode_error(policy)` | What to do with a document that does not fit the model ([below](#documents-that-do-not-fit)) |
 | `page_size(n)`, `after(cursor)` | [Pages](#pages) |
 | `only(*fields)`, `exclude(*fields)` | Partial instances: only these fields, or all but these ([below](#partial-and-shaped-reads)) |
@@ -137,6 +138,7 @@ awaited. Queries are immutable, so they can be kept and extended; each builder r
 | `await query.exists()` | Whether any document matches |
 | `await query.distinct(User.city)` | The distinct values of a field among the documents that match ([below](#distinct-values-and-ids)) |
 | `await query.ids()` | The ids of the documents the query finds, in its order ([below](#distinct-values-and-ids)) |
+| `await query.explain(verbosity)` | The server's plan of the query, a `bsonic.QueryPlan` or `bsonic.ExecutionPlan` ([below](#collations-disk-use-read-preferences-and-plans)) |
 | `await query.page()` | A `Page` ([below](#pages)) |
 | `async for page in query.pages()` | Each `Page` in order, from one cursor ([below](#pages)) |
 | `await users.estimated_count()` | The collection's document count from its metadata: fast, not exact |
@@ -192,6 +194,67 @@ model) is typed by the id's field, and refuses a path that is not the id with `T
 `[]`, `first()` returns `None`, `count()` returns 0, `exists()` returns `False`, `one()` raises
 `DocumentNotFoundError`, and nothing is sent. MongoDB reads a limit of 0 as no limit, so bsonic
 never sends one.
+
+### Collations, disk use, read preferences and plans
+
+A model can declare an index with a collation (`bsonic.Index("name", collation={...})`), and a
+query uses it when it has the same one: `collation()` gives the query the language-aware string
+comparison of MongoDB's `collation` option, for its filter and its order. `allow_disk_use()` lets
+a large sort write temporary files, `read_preference()` chooses the members that serve this
+query (`repo.with_options(read_preference=...)` does it for every query of a repository), and
+`explain()` shows the plan the server chooses, so that a hinted or collated query can be checked
+to read through its index.
+
+<!-- check: alone, types -->
+```python
+import bsonic
+from bsonic import Attr
+
+
+class Contact(bsonic.Model, collection="contacts"):
+    name: Attr[str]
+
+    by_name_folded = bsonic.Index("name", collation={"locale": "en", "strength": 2}, name="name_folded")
+
+
+FOLDED = {"locale": "en", "strength": 2}  # case-insensitive, accent-sensitive: the index's collation
+folded = Contact.find(client, Contact.name == "ada").collation(FOLDED)
+matches = await folded.all()  # Ada, ADA and ada
+ordered = await Contact.find(client).sort(Contact.name).collation(FOLDED).page_size(20).page()
+report = await Contact.find(client).sort(Contact.name).allow_disk_use().read_preference("secondaryPreferred").all()
+
+plan = await folded.explain()  # QueryPlan: a typed dict of the server's reply
+plan["queryPlanner"]["winningPlan"]  # {"stage": "FETCH", "inputStage": {"stage": "IXSCAN", "indexName": "name_folded", ...}}
+stats = await folded.explain("executionStats")  # runs the query: nReturned, totalDocsExamined, ...
+stats["executionStats"]["totalDocsExamined"]
+```
+
+The collation is `bsonic.Index`'s: a mapping with a `locale`. It applies to every read of the
+query (iteration, `first()`, `count()`, `exists()`, `distinct()`, `ids()`, `page()` and
+`pages()`, and the projected and raw reads) and goes with `update()` and `delete()`; the cursor of
+a page is of the collation its query had, and `after()` refuses one of another. The server uses
+an index for a filter or a sort only when the query's collation is the index's (the default one,
+the simple collation, for an index without a collation), whatever `hint()` says about which
+index to try. The in-memory MongoDB compares strings byte by byte only: it refuses a collation
+other than `{"locale": "simple"}` by name (`UnsupportedFeatureError`, [ADR
+0025](../adr/0025-in-memory-collations.md)).
+
+`allow_disk_use()` applies where a read sorts documents: iteration, `all()`, `ids()`, pages and
+`explain()`. `first()` and `exists()` sort at most one document, and counts and distinct values
+sort none; `update()` and `delete()` refuse it, and `read_preference()` too (writes go to the
+primary). `read_preference()` applies to every read, except in a transaction, which reads from
+the primary.
+
+`explain(verbosity="queryPlanner")` explains what the query sends (its filter, order, skip,
+limit, projection, hint, collation and disk use) with MongoDB's `explain` command: the default
+verbosity plans without running the query, `"executionStats"` and `"allPlansExecution"` run it and
+report what it did. It returns the server's reply as a `bsonic.QueryPlan` (a `TypedDict`; a
+`bsonic.ExecutionPlan`, which has `executionStats` for certain, for the verbosities that run the
+query): its `queryPlanner`, `executionStats`, `serverInfo` and `command` are dicts whose stages are
+the server's own and change with its release. It runs on the primary whatever the read preference, as
+`Database.command()` does, and the in-memory MongoDB refuses it by name; a `limit(0)` query
+refuses it, since it reads nothing. `Collection.explain()` does the same for a dict-level
+`find()`.
 
 ### Partial and shaped reads
 
