@@ -74,6 +74,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A document with a string that is not valid UTF-8 fails only its own read**: a document written
+  by another writer whose driver stored invalid UTF-8 broke every read of it with
+  `InvalidResponseError: invalid BSON: a string is not valid UTF-8`, and `on_decode_error("skip")`
+  could not skip it. It is now a `DocumentDecodeError` like any document that does not fit its
+  model (it names the field, as `tags[1]`, never the bytes), so `"skip"` and a function cover it, and
+  the error a read raises names the `_id`, the collection and how to read on
+  ([#158](https://github.com/kalaspuff/bsonic/issues/158)).
 - **A write of a model that holds a `Ref` to an instance that was never written is refused**:
   `create()`, `put()`, `save()`, `update()` (a `set()` or an append of the reference), batches and
   transactions raise `ValidationError` naming the field and saying to create the referenced

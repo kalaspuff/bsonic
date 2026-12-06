@@ -48,6 +48,7 @@ from bsonic.errors import (
     FieldError,
     FieldNotLoadedError,
     InvalidDocumentError,
+    InvalidResponseError,
     NetworkError,
     OperationTimeoutError,
     ShutdownError,
@@ -761,6 +762,22 @@ class Repository[M: _Persistence]:
             _after_load(instance)
         return instance
 
+    def _located(self, error: DocumentDecodeError, *, policy: bool = True) -> DocumentDecodeError:
+        """``error`` with the document's ``_id`` and collection, and how to go on, in its message.
+
+        The ``_id`` is a value of the document, so it is in the message of the error a read raises
+        (which the application handles) and never in the event of a skipped document. ``policy``:
+        the read has an ``on_decode_error`` to say (queries; not ``get()``, which always raises).
+        """
+        where = f"document {error.id!r} of {self.collection.full_name}" if error.id is not None else "a document"
+        how = 'read past such documents with .on_decode_error("skip"), or repair them' if policy else "repair it"
+        return DocumentDecodeError(
+            f"{error.message} ({where}; {how})",
+            model=error.model,
+            id=error.id,
+            errors=error.errors,
+        )
+
     def _deleted(self, data: bytes) -> M:
         """A document a delete returned, as an unbound instance that is not loaded (upgraded if it must be)."""
         try:
@@ -786,12 +803,13 @@ class Repository[M: _Persistence]:
         upgrades = schema_of(cls).upgrades
         if not upgrades:
             raise error
-        document = _core.decode(data)
         try:
+            document = _core.decode(data)
             for step in upgrades:
                 document = step(document)
             upgraded = _core.encode(document)
-        except (ValueError, TypeError, KeyError) as problem:  # the upgrade cannot read the document either
+        except (ValueError, TypeError, KeyError, InvalidResponseError) as problem:
+            # the upgrade cannot read the document either (or it holds a string that is not valid UTF-8)
             raise error from problem
         try:
             if read:
@@ -821,7 +839,10 @@ class Repository[M: _Persistence]:
         else:
             options = {"bind": self._binding}
         if policy == "raise" and not self._upgrades:
-            instances: list[M] = _core.decode_models(self._plan, batch, **options)
+            try:
+                instances: list[M] = _core.decode_models(self._plan, batch, **options)
+            except DocumentDecodeError as error:
+                raise self._located(error) from None
         else:
             failures: list[tuple[int, BaseException]] = []
             instances = _core.decode_models(self._plan, batch, errors=failures, **options)
@@ -855,7 +876,7 @@ class Repository[M: _Persistence]:
             except DocumentDecodeError:
                 pass
             if policy == "raise":
-                raise failure
+                raise self._located(failure)
             replacement = None if policy == "skip" else policy(failure)
             if replacement is None:
                 self._skipped(failure)
@@ -927,7 +948,12 @@ class Repository[M: _Persistence]:
         if shard_key:
             filter.update(self._shard_given(shard_key, "get"))
         data = await self.collection._find_one_raw(self._scoped(filter))
-        return None if data is None else self._load(data)
+        if data is None:
+            return None
+        try:
+            return self._load(data)
+        except DocumentDecodeError as error:
+            raise self._located(error, policy=False) from None
 
     async def get_or_raise(self, id: Any, /, **shard_key: Any) -> M:
         """The document with this id (``shard_key`` as in :meth:`get`).
