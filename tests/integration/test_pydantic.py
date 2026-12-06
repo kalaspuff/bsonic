@@ -197,6 +197,78 @@ async def test_model_validators_run_before_writes(models: bsonic.Client) -> None
     assert (await stored(models, Team, team.id))["members"] == ["a", "b", "c"]
 
 
+class Bill(bsonic.PydanticModel, collection="bills"):
+    status: Literal["draft", "paid"] = "draft"
+    paid_with: str | None = None
+    reminders: int = 0
+
+    @model_validator(mode="after")
+    def paid_needs_payment(self) -> Bill:
+        if self.status == "paid" and self.paid_with is None:
+            raise ValueError("a paid bill names its payment")
+        if self.status == "paid" and self.reminders:
+            raise ValueError("a paid bill gets no reminders")
+        return self
+
+
+async def test_model_validators_run_before_updates_of_sets(models: bsonic.Client, topology: str) -> None:
+    bills = models.model(Bill)
+    bill = await Bill.create(models)
+    status = bsonic.attr(Bill.status)
+    message = "Bill is invalid: Value error, a paid bill names its payment"
+    for update in (bill.update, lambda *actions: bills.update(bill, *actions)):
+        with bsonic.collect() as usage, pytest.raises(bsonic.ValidationError) as caught:
+            await update(status.set("paid"))
+        assert type(caught.value) is bsonic.ValidationError  # as save() raises it: nothing was sent
+        assert str(caught.value) == message
+        assert usage.records == []
+    async with models.batch_writer() as batch:
+        batch.update(bill, status.set("paid"))
+        with pytest.raises(bsonic.ValidationError, match="a paid bill names its payment"):
+            await batch.flush()
+    if topology != "standalone":
+        with pytest.raises(bsonic.ValidationError, match="a paid bill names its payment"):
+            async with models.transaction() as transaction:
+                transaction.update(bill, status.set("paid"))
+    assert (await stored(models, Bill, bill.id))["status"] == "draft"
+    assert (await bills.get_or_raise(bill.id)).status == "draft"
+    await bill.update(status.set("paid"), bsonic.attr(Bill.paid_with).set("card"))
+    assert (bill.status, bill.paid_with) == ("paid", "card")
+
+
+async def test_an_applied_update_whose_document_does_not_fit_says_it_was_applied(
+    models: bsonic.Client, topology: str
+) -> None:
+    """Updates by id or filter run no rules: when the document they return fails to read, the error says so."""
+    bills = models.model(Bill)
+    bill = await Bill.create(models, status="paid", paid_with="card")
+    with pytest.raises(bsonic.DocumentDecodeError) as caught:
+        await bills.update(bill.id, bsonic.attr(Bill.paid_with).set(None))
+    text = str(caught.value)
+    assert text.startswith("Bill: update() was applied (do not retry it), and the document it returned does not fit")
+    assert "a paid bill names its payment" in text
+    assert caught.value.model is Bill
+    assert caught.value.id == bill.id
+    assert [error.message for error in caught.value.errors] == ["Value error, a paid bill names its payment"]
+    assert (await stored(models, Bill, bill.id))["paid_with"] is None
+    with pytest.raises(bsonic.DocumentDecodeError) as caught:
+        await bills.find_one_and_update(bsonic.attr(Bill.id) == bill.id, bsonic.attr(Bill.paid_with).set(None))
+    assert str(caught.value).startswith("Bill: find_one_and_update() was applied (do not retry it)")
+    # An increment of an instance runs no rules either: only the server knows what it stores.
+    other = await Bill.create(models, status="paid", paid_with="card")
+    with pytest.raises(bsonic.DocumentDecodeError, match=r"^Bill: update\(\) was applied \(do not retry it\)"):
+        await other.update(bsonic.attr(Bill.reminders).increment())
+    assert (await stored(models, Bill, other.id))["reminders"] == 1
+    if topology != "standalone":
+        third = await Bill.create(models, status="paid", paid_with="card")
+        with pytest.raises(
+            bsonic.DocumentDecodeError, match=r"^Bill: update\(\) in a transaction was applied \(do not retry it\)"
+        ):
+            async with models.transaction() as transaction:
+                transaction.update(third, bsonic.attr(Bill.reminders).increment())
+        assert (await stored(models, Bill, third.id))["reminders"] == 1
+
+
 async def test_delete_and_batches(models: bsonic.Client) -> None:
     ada = await Customer.create(models, email="ada@example.com", name="Ada")
     bob = await Customer.create(models, email="bob@example.com", name="Bob")

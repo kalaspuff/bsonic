@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload, override
 
 from bsonic import _core
-from bsonic._schema import epoch_millis, mask_keys, schema_of, stored_values, subclasses
+from bsonic._schema import epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
 from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
@@ -1603,6 +1603,12 @@ class Repository[M: _Persistence]:
         nothing first. Values were checked when the actions were built, and bounds that depend on
         the stored value join the filter as guards. ``updated_at`` and ``version`` are set too.
 
+        The model's rules across fields (``@bsonic.validator``, pydantic's model validators) run
+        before an update of an instance whose actions all set or remove fields, on the instance
+        with those values applied, as before ``save()``. Of other updates (increments and the other
+        actions, a pipeline, an update by id) only the server knows the result: they run no rules,
+        and a rule they must keep belongs in ``condition=``.
+
         Example::
 
             await users.update(user, User.visits.increment(), User.tags.append(["vip"]))
@@ -1626,7 +1632,10 @@ class Repository[M: _Persistence]:
             VersionConflictError: Another writer changed the instance's document since it was read.
             ConditionalCheckFailedError: ``condition`` does not hold.
             UniqueConstraintError: Another document has the new value of a unique field.
-            ValidationError: A guard failed: the change would take a field out of its bounds.
+            ValidationError: A guard failed: the change would take a field out of its bounds; or a
+                rule across fields refused the instance as the update would leave it (nothing sent).
+            DocumentDecodeError: The update was applied, and the document it returned does not
+                fit the model (it ran no rules); the message says so: do not send it again.
             ValueError: The instance has unsaved changes (``save()`` or ``refresh()`` it first), an
                 upsert would leave a required field without a value, there is no action, or
                 MongoDB 7.0 would refuse the write without the shard key.
@@ -1675,9 +1684,12 @@ class Repository[M: _Persistence]:
                 if instance is not None:
                     await _run_hooks(instance, write.info.schema, "after_update")
                 return None
-            if instance is None:
-                return self._load(data)
-            self._refill(instance, data)
+            try:
+                if instance is None:
+                    return self._load(data)
+                self._refill(instance, data)
+            except DocumentDecodeError as error:
+                raise _applied_unread(error, "update()") from error
             if self._loads:
                 _after_load(instance)
             await _run_hooks(instance, write.info.schema, "after_update")
@@ -1725,7 +1737,11 @@ class Repository[M: _Persistence]:
         return write
 
     async def _prepare_update(self, write: _Prepared) -> _Prepared:
-        """Completes a planned update: runs the instance's ``before_update`` hooks, and builds the filter."""
+        """Completes a planned update: runs the instance's ``before_update`` hooks and rules, and builds the filter.
+
+        The model's rules across fields run when every action sets or removes a field
+        (:func:`_check_rules`).
+        """
         instance = write.instance
         kind = write.info
         if instance is not None:
@@ -1738,6 +1754,8 @@ class Repository[M: _Persistence]:
             write.id_value = _get(instance, self._id_name)
             write.expected = _version_of(instance, kind) if loaded else _UNCHECKED
             write.shard = self._shard_of(instance)
+            if kind.schema.validators:
+                _check_rules(write)
         if kind.schema.computed:
             self._stored_update(write, "update")
         model = self.model_class
@@ -2253,6 +2271,8 @@ class Repository[M: _Persistence]:
 
         Raises:
             UniqueConstraintError: Another document has the new value of a unique field.
+            DocumentDecodeError: The update was applied, and the document returned does not fit
+                the model (it runs no rules across fields); the message says so.
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
                 equality on the whole shard key.
         """
@@ -2281,7 +2301,12 @@ class Repository[M: _Persistence]:
                 )
             except DuplicateKeyError as error:
                 raise await self._duplicate(model, MISSING, error) from error
-            return None if data is None else self._load(data)
+            if data is None:
+                return None
+            try:
+                return self._load(data)
+            except DocumentDecodeError as error:
+                raise _applied_unread(error, "find_one_and_update()") from error
 
     async def find_one_and_delete(
         self, filter: Condition | bool, /, *, sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None = None
@@ -2837,6 +2862,68 @@ def _apply(document: dict[str, Any], key: str, value: Any, operator: str) -> boo
     else:
         target[last] = value
     return True
+
+
+def _check_rules(write: _Prepared) -> None:
+    """Runs the model's rules across fields on the instance as an update of it would leave it, before it is sent.
+
+    When every action of the update sets or removes a field (``$set``, ``$unset``: whole fields
+    or paths into embedded documents), the instance's document with those values applied is read
+    as an instance of its class, and the model validators (``@bsonic.validator``, and pydantic's
+    model validators) run on it, as they run on an instance before ``save()``: a rule that refuses
+    raises the ``ValidationError`` that ``save()`` would raise for it, and nothing is sent. The
+    rules see the instance's view of the document, as before ``save()``. Of any other update
+    (an increment, an element appended, a pipeline, an array element chosen by a filter) only
+    the server knows the result: its rules cannot run.
+
+    Raises:
+        ValidationError: A rule refused the instance as the update would leave it.
+    """
+    update = write.update
+    if isinstance(update, list) or any(
+        operator not in _SIMULATED and operator != "$setOnInsert" for operator in update
+    ):
+        return
+    instance = write.instance
+    kind = write.info
+    schema = kind.schema
+    stamps = {spec.stored for spec in (kind.updated_at, kind.version) if spec is not None}
+    partial = bool(_read_as(instance) & _PARTIAL)  # the fields it lacks are not in the document
+    document = _encode(schema, instance, lenient=partial).decode()
+    for operator in _SIMULATED:
+        for key, value in update.get(operator, {}).items():
+            if key.partition(".")[0] not in stamps and not _apply(document, key, value, operator):
+                return
+    bind = (("_bsonic_read", _PARTIAL),) if partial else None
+    try:
+        result = _core.decode_model(schema.plan, _core.encode(document), keep_raw=False, partial=partial, bind=bind)
+    except DocumentDecodeError as error:
+        # A model whose reads validate (a pydantic model with model validators) ran its rules here.
+        raise_invalid(write.cls, error.errors)
+    checks = schema.validators
+    if schema.pydantic is not None and not schema.pydantic.exact:
+        from bsonic._pydantic import _Revalidate  # pydantic models only: pydantic is installed
+
+        # Pydantic validated the document as it read it: what revalidating the instance does.
+        checks = tuple(check for check in checks if not isinstance(check, _Revalidate))
+    _run_validators(result, schema, checks)
+
+
+def _applied_unread(error: DocumentDecodeError, method: str) -> DocumentDecodeError:
+    """The error of the document an applied update returned, which does not fit the model: it says that it was applied.
+
+    The update ran no rules across fields (only the server knew its result), so the document now
+    breaks one, or the model changed since the document was written. Sending it again would apply
+    it again; reads of the document fail the same way until it is fixed.
+    """
+    model = error.model if isinstance(error.model, type) else None
+    name = model.__name__ if model is not None else "the model"
+    message = (
+        f"{name}: {method} was applied (do not retry it), and the document it returned does not fit the model, "
+        "so reads of it fail too until it is fixed: write it so that it fits (save(), an update by id), or read it "
+        f"with an @bsonic.upgrade; {error.message}"
+    )
+    return DocumentDecodeError(message, model=error.model, id=error.id, errors=error.errors)
 
 
 class _Reading:

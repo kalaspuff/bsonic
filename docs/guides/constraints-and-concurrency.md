@@ -205,13 +205,18 @@ one operation (the transition above). A request that carries a condition of its 
 typed conditions: see [Queries and updates](queries.md#values-from-user-input).
 
 **Rules across fields** (`@bsonic.validator`, a pydantic `@model_validator`) are checked before
-`create()`, `save()` and `put()`, which hold the whole document, and **not before `update()`**
-and the writes by id or filter, whose actions the server applies to a document bsonic does not
-hold: an `update()` that breaks such a rule is applied, and on a pydantic model its result then
-fails to read (`DocumentDecodeError`: the write *was* applied). For a rule that those writes must
-keep, put it in `condition=` as the transition above does (a state that needs a field set is a
-condition on that field), or change the instance and `save()` it, which runs the
-validators.
+`create()`, `save()` and `put()`, which hold the whole document, and before an `update()` of an
+instance whose actions all set or remove fields: bsonic runs them on the instance with those values
+applied, as `save()` would, and a refusal raises `ValidationError` and sends nothing (in a batch or
+a transaction too). They see the instance's view of the document; another writer's change since it
+was read is the version check's and `condition=`'s to catch. **The other updates are applied
+without them**, since the server computes what they store: increments, appends and the other
+actions (alone or next to a `set()`), pipelines, and the writes by id or filter (`update(id, ...)`,
+`update_many()`, `find_one_and_update()`). Such an update that breaks a rule is applied, and on a
+pydantic model the document it returned then fails to read: the `DocumentDecodeError` says that the
+update *was* applied, so do not send it again. For a rule that those writes must keep, put it in
+`condition=` as the transition above does (a state that needs a field set is a condition on that
+field), or change the instance and `save()` it, which runs the validators.
 
 Windows of the counter above stay behind: add a TTL field (`bsonic.ttl()`) so that MongoDB removes
 them ([Modeling](modeling.md#indexes)).

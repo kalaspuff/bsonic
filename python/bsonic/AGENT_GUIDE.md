@@ -525,10 +525,14 @@ bsonic.set_default_client(None)  # clears it
 - Writes by filter: `find_one_and_update(condition, *actions, sort=...)`,
   `find_one_and_delete(condition, sort=...)`, `update_many(condition, *actions)`,
   `delete_many(condition)` (`bsonic.raw_filter({})` for every document). They run no hooks.
-- Rules across fields (`@bsonic.validator`, `@model_validator`) run before `create()`, `save()` and
-  `put()`, not before `update()` actions or writes by id or filter: put a rule those must keep in
-  `condition=` (an `update()` that breaks one is applied; on a pydantic model its result then
-  fails to read).
+- Rules across fields (`@bsonic.validator`, `@model_validator`) run before `create()`, `save()`,
+  `put()`, and an `update()` of an instance whose actions all `set()`/`remove()` fields (on the
+  instance with those values applied; a refusal raises `ValidationError`, nothing sent). They
+  cannot run for other updates (increments, appends, pipelines, a mix with them) or writes by id or
+  filter (`update(id, ...)`, `update_many()`, `find_one_and_update()`): put a rule those must keep
+  in `condition=`, or read, change and `save()`. Such an update that breaks one is applied; on a
+  pydantic model its result then fails to read, with a `DocumentDecodeError` that says the update
+  was applied (do not retry it).
 - Hooks run around writes of instances (`before_save` on create/put/save, `before_update` on
   update and the increment family, `before_delete`); writes by id or filter run none.
 

@@ -203,16 +203,21 @@ or replace them, when `on_decode_error=` says so ([repositories](repositories.md
 
 - **Assignments are validated** by pydantic (`validate_assignment=True`): a wrong value raises
   `pydantic.ValidationError`, as on any pydantic model.
-- **Model validators run again before each write** (`create()`, `save()`, `put()`, batches,
-  transactions), on the values the write stores, since pydantic does not see a list changed in
-  place. One that fails raises `bsonic.ValidationError`, and nothing is sent.
+- **Model validators run again before each write** (`create()`, `save()`, `put()`, an `update()`
+  of an instance that sets or removes fields, batches, transactions), on the values the write
+  stores, since pydantic does not see a list changed in place. One that fails raises
+  `bsonic.ValidationError`, and nothing is sent.
 - **Update actions** (`bsonic.attr(Customer.name).set("Ada")`) check their values as the field
   validates them: its type, constraints and field validators (but those that take a
   `ValidationInfo`, which may read other fields). A wrong value raises `bsonic.ValidationError`
   when the action is built.
-  Rules across fields (`@model_validator`) do not run for update actions: the server applies them
-  to a document bsonic does not hold, so an `update()` can store what the model then refuses to
-  read. Keep such a rule in the write's `condition=`, or `save()` the changed instance
+  Rules across fields (`@model_validator`) run before an `update()` of an instance whose actions all
+  set or remove fields, on the instance with those values applied, as before `save()`: a refusal
+  raises `bsonic.ValidationError`, and nothing is sent. They cannot run for other updates
+  (increments, appends, pipelines, updates by id, `update_many()`, `find_one_and_update()`), whose
+  result only the server knows: such an update can store what the model then refuses to read, and
+  the `DocumentDecodeError` it raises says that the update was applied. Keep a rule those must keep
+  in the write's `condition=`, or `save()` the changed instance
   ([constraints](constraints-and-concurrency.md#conditions-as-business-rules)).
 - `save()` sends what changed since the document was read, and `put()` replaces it, keeping the
   keys that the model does not declare. `bsonic.changed(instance)` lists those fields, as on

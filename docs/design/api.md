@@ -403,7 +403,10 @@ These are dynamoxy's, unchanged:
   assigned and when an update action sets the field. `ValidationError.errors` lists every
   `FieldError`.
 - `@bsonic.validator` methods check rules across fields. They run on construction and before
-  every write.
+  every write of an instance that holds the whole document (`create()`, `save()`, `put()`), and
+  before an `update()` of an instance whose actions all set or remove fields, on the instance with
+  those values applied ([ADR 0037](../adr/0037-rules-across-fields-before-updates-of-instances.md));
+  other updates, whose result only the server knows, cannot run them.
 - The lifecycle hooks are `@bsonic.before_save`, `after_save`, `before_update`, `after_update`,
   `before_delete`, `after_delete` and `after_load` (sync), as model methods or as client hooks
   (`client.hook("after_save", User)`).
