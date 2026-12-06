@@ -1073,6 +1073,78 @@ async def test_decode_errors_raise_skip_or_call_a_function(models: bsonic.Client
     assert titles == ["good", "replaced"]
 
 
+async def insert_invalid_utf8(notes: bsonic.Repository[Note], field_name: str = "title") -> ObjectId:
+    """Inserts a document whose string is not valid UTF-8, as another writer's driver may (a raw document)."""
+    id = ObjectId()
+    marker = "MARKER"
+    document = bsonic._core.encode({"_id": id, field_name: marker})
+    assert marker.encode() in document
+    await notes.collection.insert_one(bsonic.RawDocument(document.replace(marker.encode(), b"ab\xff\xfe!!")))
+    return id
+
+
+async def test_a_string_that_is_not_valid_utf8_fails_only_its_document(models: bsonic.Client) -> None:
+    notes = models.model(Note)
+    good = await notes.create(Note(title="good"))
+    bad = await insert_invalid_utf8(notes)
+
+    # Without a policy the read fails for that document, and the error says which and how to go on.
+    reads = (
+        lambda: notes.find().all(),
+        lambda: notes.get(bad),
+        lambda: notes.find().page_size(1).sort(Note.id).all(),
+    )
+    for read in reads:
+        with pytest.raises(bsonic.DocumentDecodeError, match=r"UTF-8") as caught:
+            await read()
+        assert caught.value.id == bad
+        assert [error.path for error in caught.value.errors] == ["title"]
+        assert 'on_decode_error("skip")' in str(caught.value)
+        assert str(bad) in str(caught.value)
+        assert notes.collection.full_name in str(caught.value)
+        assert "\ufffd" not in str(caught.value)
+
+    # A policy covers it like any other document that does not fit.
+    skipped: list[bsonic.Event] = []
+    models.on("document.skipped", skipped.append)
+    assert [note.id for note in await notes.find().on_decode_error("skip").all()] == [good.id]
+    assert len(skipped) == 1
+    assert skipped[0].fields["fields"] == ["title"]
+    assert [note.id async for page in notes.find().on_decode_error("skip").page_size(1).pages() for note in page] == [
+        good.id
+    ]
+
+    seen: list[bsonic.DocumentDecodeError] = []
+
+    def replace(error: bsonic.DocumentDecodeError) -> Note | None:
+        seen.append(error)
+        return Note(id=error.id, title="replaced")
+
+    titles = sorted(note.title for note in await notes.find().on_decode_error(replace).all())
+    assert titles == ["good", "replaced"]
+    assert [error.id for error in seen] == [bad]
+
+    # The document is still there for the reads that do not decode it.
+    assert await notes.find().count() == 2
+    assert len(await notes.find().raw().all()) == 2
+
+
+async def test_a_string_that_is_not_valid_utf8_in_a_nested_value_names_its_path(models: bsonic.Client) -> None:
+    class Tagged(bsonic.Model, collection="tagged_notes"):
+        tags: Attr[list[str]] = field(default_factory=list)
+        labels: Attr[dict[str, str]] = field(default_factory=dict)
+
+    tagged = models.model(Tagged)
+    id = ObjectId()
+    marker = b"MARKER"
+    document = bsonic._core.encode({"_id": id, "tags": ["a", "MARKER"], "labels": {"k": "MARKER"}})
+    await tagged.collection.insert_one(bsonic.RawDocument(document.replace(marker, b"ab\xff\xfe!!")))
+    with pytest.raises(bsonic.DocumentDecodeError) as caught:
+        await tagged.get(id)
+    assert sorted(error.path for error in caught.value.errors) == ["labels['k']", "tags[1]"]
+    assert await tagged.find().on_decode_error("skip").all() == []
+
+
 async def test_first_and_one_follow_the_decode_error_policy(models: bsonic.Client) -> None:
     notes = models.model(Note)
     await notes.collection.insert_one({"_id": ObjectId(), "title": 1})  # the first in id order: does not fit

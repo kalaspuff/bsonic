@@ -756,10 +756,27 @@ class Repository[M: _Persistence]:
         try:
             instance = _core.decode_model(self._plan, data, bind=self._binding)
         except DocumentDecodeError as error:
-            instance = self._upgraded(data, error)
+            try:
+                instance = self._upgraded(data, error)
+            except DocumentDecodeError:
+                raise self._located(error) from None
         if self._loads:
             _after_load(instance)
         return instance
+
+    def _located(self, error: DocumentDecodeError) -> DocumentDecodeError:
+        """``error`` with the document's ``_id`` and collection, and how to read on, in its message.
+
+        The ``_id`` is a value of the document, so it is in the message of the error a read raises
+        (which the application handles) and never in the event of a skipped document.
+        """
+        where = f"document {error.id!r} of {self.collection.full_name}" if error.id is not None else "a document"
+        return DocumentDecodeError(
+            f'{error.message} ({where}; read past such documents with .on_decode_error("skip"), or repair them)',
+            model=error.model,
+            id=error.id,
+            errors=error.errors,
+        )
 
     def _deleted(self, data: bytes) -> M:
         """A document a delete returned, as an unbound instance that is not loaded (upgraded if it must be)."""
@@ -821,7 +838,10 @@ class Repository[M: _Persistence]:
         else:
             options = {"bind": self._binding}
         if policy == "raise" and not self._upgrades:
-            instances: list[M] = _core.decode_models(self._plan, batch, **options)
+            try:
+                instances: list[M] = _core.decode_models(self._plan, batch, **options)
+            except DocumentDecodeError as error:
+                raise self._located(error) from None
         else:
             failures: list[tuple[int, BaseException]] = []
             instances = _core.decode_models(self._plan, batch, errors=failures, **options)
@@ -855,7 +875,7 @@ class Repository[M: _Persistence]:
             except DocumentDecodeError:
                 pass
             if policy == "raise":
-                raise failure
+                raise self._located(failure)
             replacement = None if policy == "skip" else policy(failure)
             if replacement is None:
                 self._skipped(failure)
