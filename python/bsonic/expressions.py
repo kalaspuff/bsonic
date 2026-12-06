@@ -922,6 +922,32 @@ class Path[T]:
             )
         return self._increment(values, negate=False, what="add")
 
+    def add_to_set[E](self: _Sequence[E], *values: E) -> UpdateAction:
+        """``$addToSet`` with ``$each``: adds each value that the list lacks (those it has stay as they are).
+
+        ``User.tags.add_to_set("a", "b")``: a list that stays free of duplicates without a read.
+        Each value is checked by the element's type, as ``push()`` checks it. Set fields take
+        ``add()``.
+        """
+        path = _path(self)
+        if not values:
+            raise TypeError(f"{path!r}.add_to_set() takes at least one value")
+        path._writable("add_to_set")
+        base = _unwrap(path._type())
+        if base is not None and base.form in _SETS:
+            raise TypeError(f"{path!r} is {base.name}: use add() and discard() on sets")
+        if base is not None and base.form not in ("list", "tuple", "any"):
+            raise TypeError(f"{path!r} is {base.name}: add_to_set() is for lists")
+        given = list(values)
+        items = path._new_elements(given, "add_to_set")
+        return UpdateAction(
+            "$addToSet",
+            path,
+            {"$each": items},
+            path._grow_guard(len(items), "add_to_set") or path._parent_guard(),
+            path._unwritten_in(given, True),
+        )
+
     def discard[E](self: _Set[E], values: Iterable[E], /) -> UpdateAction:
         """``$pull`` with ``$in``: removes ``values`` from a set field (those it has)."""
         path = _path(self)
@@ -1017,7 +1043,75 @@ class Path[T]:
         """``$pop`` of ``1``: removes the last element."""
         return _path(self)._pop(1, "pop_last")
 
+    def set_now(self: _Value[datetime]) -> UpdateAction:
+        """``$currentDate`` of type ``date``: sets the field to the server's time, in the millisecond a datetime stores.
+
+        For a ``datetime`` field (a stored date). It is refused for fields whose values the
+        action could not check against what the field declares (bounds such as ``ge=``, or
+        validators), and for those stored as something else, such as epoch milliseconds.
+        """
+        path = _path(self)
+        path._writable("set_now")
+        base = _unwrap(path._type())
+        if base is not None and base.form != "any" and base.name != "datetime":
+            raise TypeError(
+                f"{path!r} is {base.name}: set_now() is for datetime fields, which store a date (a codec such as "
+                "EpochMillisCodec stores another type: set() a datetime there)"
+            )
+        field = path._field_spec()
+        if field is not None:
+            info = field.info
+            if info.validators or any(bound is not None for bound in (info.ge, info.gt, info.le, info.lt)):
+                raise _refuse(path, "set_now() cannot check the server's time against the field's bounds or validators")
+        return UpdateAction("$currentDate", path, {"$type": "date"}, path._parent_guard())
+
+    def rename_to(self, key: str, /) -> UpdateAction:
+        """``$rename``: moves the value of this field to the stored key ``key``, next to it (a migration step).
+
+        The new key is a stored name that no field declares (``User.nick.rename_to("legacy_nick")``);
+        documents without this field are left alone. It is refused for a required field (documents
+        without it could not be read), and for the key of another field. See :meth:`rename_from`
+        for the other direction.
+        """
+        path = _path(self)
+        other = path._renamed("rename_to", key)
+        field = path._field_spec()
+        if field is not None and len(path._stored) == 1 and field.missing[0] == "required":
+            raise _refuse(path, "the field is required: documents without it could not be read")
+        return UpdateAction("$rename", path, _Rename(True, other), path._parent_guard())
+
+    def rename_from(self, key: str, /) -> UpdateAction:
+        """``$rename``: moves the value of the stored key ``key``, next to this field, to this field.
+
+        The old key is a stored name that no field declares (``User.nick.rename_from("old_nick")``):
+        the way to move data written under an old name into a declared field. Documents without
+        the key are left alone; one that has both gets the old key's value, and bsonic does not
+        check that value against the field (a read that finds one of another type raises
+        ``DocumentDecodeError``). Prefer ``read_names=`` on the field to read old keys without
+        rewriting them.
+        """
+        path = _path(self)
+        other = path._renamed("rename_from", key)
+        return UpdateAction("$rename", path, _Rename(False, other), path._parent_guard())
+
     # ---- helpers of the update actions ------------------------------------------------------
+
+    def _renamed(self, what: str, key: Any) -> str:
+        """The stored key ``what`` renames from or to (checked), next to this path's own."""
+        self._writable(what)
+        problem = check_key(key)
+        if problem is not None:
+            raise ValueError(f"{self!r}.{what}({key!r}): {problem}")
+        if key == self._stored[-1]:
+            raise ValueError(f"{self!r}.{what}({key!r}): that is the field's own key")
+        if len(self._stored) == 1 and self._model is not None and self._root == _ABSOLUTE:
+            declared = schema_of(self._model).by_stored.get(key)
+            if declared is not None or key == "_id":
+                owner = "the id" if key == "_id" else f"the stored name of {self._model.__name__}.{declared.name}"  # type: ignore[union-attr]
+                raise ValueError(
+                    f"{self!r}.{what}({key!r}): {key!r} is {owner}; rename to or from a key no field declares"
+                )
+        return key
 
     def _writable(self, what: str) -> None:
         """Refuses updates that MongoDB or bsonic cannot apply to this path."""
@@ -2107,6 +2201,16 @@ class UpdateAction:
             return f"<UpdateAction {self.operator} {self.path!r}: {error}>"
 
 
+class _Rename:
+    """The other key of a ``$rename`` (next to its path's own): where it moves to, or where it comes from."""
+
+    __slots__ = ("key", "to")
+
+    def __init__(self, to: bool, key: str) -> None:
+        self.to = to
+        self.key = key
+
+
 class _RawUpdate(UpdateAction):
     __slots__ = ()
 
@@ -2222,6 +2326,13 @@ def compile_update(
         key = context.key(path)
         claim(key, action.operator, path)
         value = action._value
+        if isinstance(value, _Rename):
+            parent = key.rpartition(".")[0]
+            other = f"{parent}.{value.key}" if parent else value.key
+            claim(other, action.operator, other)
+            source, target = (key, other) if value.to else (other, key)
+            update.setdefault("$rename", {})[source] = target
+            continue
         if lenient and _hides(path):
             value = _SECRET
         elif isinstance(value, _Pull):

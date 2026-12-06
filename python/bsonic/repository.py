@@ -1818,7 +1818,7 @@ class Repository[M: _Persistence]:
         for operator, keys in update.items():
             if operator == "$setOnInsert":
                 continue
-            for key in keys:
+            for key in [*keys, *keys.values()] if operator == "$rename" else keys:
                 top = key.partition(".")[0]
                 if top in stamps:
                     continue
