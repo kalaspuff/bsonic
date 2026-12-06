@@ -72,11 +72,12 @@ from bsonic.repository import (
     _forget,
     _remember,
     _run_hooks,
+    _WrittenIds,
 )
 from bsonic.session import _TRANSACTION_READ_CONCERNS, _TRANSIENT, DEFAULT_TRANSACTION_TIMEOUT
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Sequence
+    from collections.abc import Awaitable, Container, Sequence
     from datetime import timedelta
     from types import TracebackType
 
@@ -112,18 +113,22 @@ class _Step:
     def operation(self) -> str:
         return f"{self.kind} {self.model.__name__}"
 
-    async def prepared(self) -> _Prepared | None:
-        """The write, prepared as its repository prepares it (``None``: a save of an unchanged instance)."""
+    async def prepared(self, queued: Container[int] | None = None) -> _Prepared | None:
+        """The write, prepared as its repository prepares it (``None``: a save of an unchanged instance).
+
+        ``queued`` holds the ids of the instances the transaction writes: a reference to one of
+        them is to an instance that is written.
+        """
         repository = self.repository
         if self.kind == "create":
-            return await repository._prepare_create(self.target, "create")
+            return await repository._prepare_create(self.target, "create", queued)
         if self.kind == "put":
-            return await repository._prepare_put(self.target, "put")
+            return await repository._prepare_put(self.target, "put", queued)
         if self.kind == "save":
-            return await repository._prepare_save(self.target, self.condition, "save")
+            return await repository._prepare_save(self.target, self.condition, "save", queued)
         assert self.plan is not None
         if self.kind == "update":
-            return await repository._prepare_update(self.plan)
+            return await repository._prepare_update(self.plan, queued)
         if self.kind == "delete":
             return await repository._prepare_delete(self.plan)
         return self.plan  # a check runs no hooks
@@ -446,9 +451,10 @@ async def _prepare(steps: Sequence[_Step]) -> list[_Planned]:
         Exception: What the first write that cannot be prepared raised, with a note of its place.
     """
     planned: list[_Planned] = []
+    queued = _WrittenIds(lambda: (step.target for step in steps if step.kind != "check"))
     for position, step in enumerate(steps):
         try:
-            write = await step.prepared()
+            write = await step.prepared(queued)
         except Exception as error:
             error.add_note(f"(write {position} of the transaction: {step.kind}() of a {step.model.__name__})")
             raise
