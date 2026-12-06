@@ -49,9 +49,6 @@ class OrderRepository(bsonic.Repository[Order]):
         """The orders of a customer, newest first."""
         return self.find(Order.customer == customer).sort(Order.placed_at.desc())
 
-    async def cancel(self, order: Order) -> Order:
-        return await self.update(order, Order.status.set("cancelled"))
-
 
 class ShopService:
     """Business operations: each one is atomic, whatever the repositories it uses."""
