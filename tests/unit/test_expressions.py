@@ -13,7 +13,7 @@ import pytest
 
 import bsonic
 from bsonic import Attr, F, InvalidDocumentError, ObjectId, ValidationError, field
-from bsonic.expressions import compile_filter, compile_sort, compile_update
+from bsonic.expressions import SortKey, compile_filter, compile_sort, compile_update
 
 
 class Color(enum.StrEnum):
@@ -670,6 +670,10 @@ def test_sort_keys() -> None:
         compile_sort([Line.qty])
     with pytest.raises(TypeError, match="for updates"):
         compile_sort([User.lines.each().qty])
+    with pytest.raises(
+        TypeError, match=r"sorting takes paths of the model .* got str: .*bsonic\.path\(User, name, allow="
+    ):
+        SortKey("age", 1)  # type: ignore[arg-type]
 
 
 # ---- updates ---------------------------------------------------------------------------------

@@ -1998,7 +1998,10 @@ class SortKey:
 
     def __init__(self, path: Path[Any], direction: Literal[1, -1]) -> None:
         if not isinstance(path, Path):
-            raise TypeError(f"SortKey() takes a path, got {type(path).__name__}")
+            raise TypeError(
+                f"sorting takes paths of the model (User.name, User.age.desc()), got {type(path).__name__}: "
+                "for a field name from a request, choose the path with bsonic.path(User, name, allow=(...))"
+            )
         if direction not in (1, -1) or isinstance(direction, bool):
             raise ValueError(f"the direction of a sort is 1 or -1, got {direction!r}")
         self.path = path
