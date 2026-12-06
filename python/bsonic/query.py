@@ -41,7 +41,7 @@ from bsonic.indexes import Index, declared_index
 from bsonic.models import _PARTIAL, _READ_ONLY, Document, _Persistence
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
     from datetime import timedelta
     from types import TracebackType
 
@@ -816,10 +816,8 @@ class Query[M: _Persistence]:
                 "page() reads page_size() documents after the cursor of the page before, so skip() and limit() "
                 "would apply to every page: remove them (page_size() sets how many documents a page has)"
             )
-        if self._into is not None and self._into is not _RAW:
-            _check_page_class(self._into, self._projection(keyset=True) or {})
+        keys = self._check_pages()
         size = self._page_size or DEFAULT_PAGE_SIZE
-        keys = self._keyset()
         documents: list[bytes] = []
         async with self._raw_cursor(limit=size + 1, batch_size=size + 1, keyset=True) as raw:
             async for batch in raw:
@@ -829,6 +827,79 @@ class Query[M: _Persistence]:
         items = self._load_batch(_core.RawBatch.from_documents(documents), self._policy()) if documents else []
         cursor = _encode_cursor(keys, documents[-1]) if more else None
         return Page(items, cursor)
+
+    def _check_pages(self) -> list[tuple[str, int, Path[Any] | None]]:
+        """The order of pages, after the checks that :meth:`page` and :meth:`pages` make before any request."""
+        if self._into is not None and self._into is not _RAW:
+            _check_page_class(self._into, self._projection(keyset=True) or {})
+        return self._keyset()
+
+    def pages(self) -> AsyncGenerator[Page[M]]:
+        """Every page of the query in order, as :meth:`page` and :meth:`after` return them, from one cursor.
+
+        Example::
+
+            query = users.find(User.active == True).sort(User.created_at.desc()).page_size(50)
+            async for page in query.pages():
+                await process(page.items)
+                await checkpoint(page.cursor)  # None on the last page; resume with query.after(cursor).pages()
+
+        The pages and their cursors are those of the loop ``page()``, ``after(page.cursor).page()``
+        until the cursor is ``None``, but they are read from one server cursor, in batches of a page
+        (and the next batch read ahead, as iteration does: :meth:`prefetch`; a session's queries
+        read none). A query that finds nothing has one empty page. :meth:`limit` is the number of
+        documents in all, and cuts the last page; its cursor continues after the page's last
+        item, and is ``None`` when no document follows.
+
+        The server cursor is closed when the generator ends. After a ``break`` Python finishes
+        the generator in the next iteration of the event loop; wrap it in
+        ``contextlib.aclosing(query.pages())`` to close the cursor at once.
+
+        Raises:
+            TypeError: As :meth:`page`, when ``pages()`` is called, before any request.
+            ValueError: The query has a ``skip()``, which would apply to every page.
+        """
+        if self._skip is not None:
+            raise ValueError(
+                "pages() reads page_size() documents after the cursor of the page before, so skip() would apply "
+                "to every page: remove it (limit() is the number of documents in all)"
+            )
+        keys = self._check_pages()
+        return self._pages(keys)
+
+    async def _pages(self, keys: list[tuple[str, int, Path[Any] | None]]) -> AsyncGenerator[Page[M]]:
+        limit = self._limit
+        if limit == 0:  # no documents, and nothing to send
+            return
+        size = self._page_size or DEFAULT_PAGE_SIZE
+        # One document more than the pages hold (a page's cursor says whether one follows).
+        raw = self._raw_cursor(limit=None if limit is None else limit + 1, batch_size=size + 1, keyset=True)
+        depth = self._prefetch if self._repository.session is None else 0  # as QueryCursor
+        ahead = _ReadAhead(raw, depth) if depth else None
+        waiting: deque[bytes] = deque()
+        exhausted = False
+        remaining = limit
+        try:
+            while True:
+                while len(waiting) <= size and not exhausted:
+                    batch = await (ahead.next() if ahead is not None else anext(raw, None))
+                    if batch is None:
+                        exhausted = True
+                    else:
+                        waiting.extend(batch.documents())
+                count = size if remaining is None else min(size, remaining)
+                documents = [waiting.popleft() for _ in range(min(count, len(waiting)))]
+                more = bool(waiting)  # a document follows (beyond the limit too)
+                items = self._load_batch(_core.RawBatch.from_documents(documents), self._policy()) if documents else []
+                yield Page(items, _encode_cursor(keys, documents[-1]) if more else None)
+                if remaining is not None:
+                    remaining -= len(documents)
+                if not more or remaining == 0:
+                    return
+        finally:
+            if ahead is not None:
+                ahead.cancel()
+            await raw.close()
 
 
 class ProjectedQuery[R]:
@@ -881,6 +952,15 @@ class ProjectedQuery[R]:
             ValueError: As :meth:`Query.page`.
         """
         return await self._query.page()
+
+    def pages(self) -> AsyncGenerator[Page[R]]:
+        """Every page of the query in order, from one cursor (as :meth:`Query.pages`).
+
+        Raises:
+            TypeError: As :meth:`Query.pages`, when ``pages()`` is called.
+            ValueError: As :meth:`Query.pages`.
+        """
+        return self._query.pages()
 
 
 class QueryCursor[M]:

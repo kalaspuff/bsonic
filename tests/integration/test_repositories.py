@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -915,6 +916,133 @@ async def test_pages_of_the_default_order_and_the_last_page(models: bsonic.Clien
     assert first.cursor is not None
     rest = await users.find().page_size(10).after(first.cursor).page()
     assert [user.id for user in rest] == sorted(user.id for user in made)[2:]
+
+
+@pytest.mark.parametrize("prefetch", [0, 1, 3])
+@pytest.mark.parametrize("direction", [1, -1])
+async def test_pages_are_the_pages_and_cursors_of_the_page_loop(
+    models: bsonic.Client, direction: int, prefetch: int
+) -> None:
+    made = await make_users(models, 23)
+    users = models.model(User)
+    key = User.age.asc() if direction == 1 else User.age.desc()
+    query = users.find().sort(key).page_size(4)
+    by_hand: list[tuple[list[ObjectId], str | None]] = []
+    page = await query.page()
+    while True:
+        by_hand.append(([user.id for user in page], page.cursor))
+        if page.cursor is None:
+            break
+        page = await query.after(page.cursor).page()
+    pages = [page async for page in query.prefetch(prefetch).pages()]
+    assert [([user.id for user in page], page.cursor) for page in pages] == by_hand
+    assert len(pages) == 6
+    assert pages[-1].cursor is None
+    assert all(page.cursor is not None for page in pages[:-1])
+    everyone = await users.find().sort(key, User.id.asc() if direction == 1 else User.id.desc()).all()
+    assert [user for page in pages for user in page] == everyone
+    assert len(everyone) == len(made)
+    # From a cursor: the pages after it.
+    resumed = [page async for page in query.after(pages[1].cursor).pages()]
+    assert [(list(page), page.cursor) for page in resumed] == [(list(page), page.cursor) for page in pages[2:]]
+
+
+async def test_pages_of_a_query_without_documents_is_one_empty_page(models: bsonic.Client) -> None:
+    pages = [page async for page in models.model(User).find(User.age > 100).pages()]
+    assert [(page.items, page.cursor) for page in pages] == [([], None)]
+
+
+async def test_pages_with_a_limit_cut_the_last_page(models: bsonic.Client) -> None:
+    await make_users(models, 11)
+    users = models.model(User)
+    query = users.find().sort(User.email).page_size(4)
+    everyone = await query.all()
+    pages = [page async for page in query.limit(10).pages()]
+    assert [len(page) for page in pages] == [4, 4, 2]
+    assert [user for page in pages for user in page] == everyone[:10]
+    # The cursor of the page that the limit cut continues after its last item.
+    assert pages[-1].cursor is not None
+    assert await query.after(pages[-1].cursor).all() == everyone[10:]
+    # A limit that ends the result at a page's edge, or beyond it, leaves no cursor.
+    for limit, sizes in ((11, [4, 4, 3]), (12, [4, 4, 3]), (8, [4, 4]), (3, [3]), (1, [1])):
+        pages = [page async for page in query.limit(limit).pages()]
+        assert [len(page) for page in pages] == sizes, limit
+        assert (pages[-1].cursor is None) == (limit >= 11), limit
+    assert [page async for page in query.limit(0).pages()] == []
+    started = [page async for page in query.after(pages[0].cursor).limit(2).pages()]
+    assert [user for page in started for user in page] == everyone[1:3]
+
+
+async def test_pages_of_projected_and_partial_queries(models: bsonic.Client) -> None:
+    made = await make_users(models, 9)
+    users = models.model(User)
+    query = users.find().sort(User.email).page_size(4)
+    cards = await query.project(Card).all()
+    pages = [page async for page in query.project(Card).pages()]
+    assert [page.items for page in pages] == [cards[:4], cards[4:8], cards[8:]]
+    assert pages[-1].cursor is None
+    by_hand = [await query.project(Card).page()]
+    by_hand.append(await query.after(by_hand[0].cursor).project(Card).page())
+    by_hand.append(await query.after(by_hand[1].cursor).project(Card).page())
+    assert [(page.items, page.cursor) for page in pages] == [(page.items, page.cursor) for page in by_hand]
+    raw = [page async for page in query.raw().pages()]
+    assert [len(page) for page in raw] == [4, 4, 1]
+    assert [page.cursor for page in raw] == [page.cursor for page in pages]
+    partial = [page async for page in query.only(User.name).pages()]
+    assert [user.id for page in partial for user in page] == [user.id for user in made]
+    assert all(user.name for page in partial for user in page)
+    cut = [page async for page in query.limit(6).project(Card).pages()]
+    assert [page.items for page in cut] == [cards[:4], cards[4:6]]
+
+
+async def test_pages_follow_the_decode_policy_of_the_query(models: bsonic.Client) -> None:
+    notes = models.model(Note)
+    ids = [ObjectId() for _ in range(5)]
+    await notes.collection.insert_many([{"_id": id, "title": "ok" if n != 1 else 5} for n, id in enumerate(ids)])
+    query = notes.find().sort(Note.id).page_size(2)
+    with pytest.raises(bsonic.DocumentDecodeError):
+        _ = [page async for page in query.pages()]
+    pages = [page async for page in query.on_decode_error("skip").pages()]
+    assert [[note.id for note in page] for page in pages] == [[ids[0]], [ids[2], ids[3]], [ids[4]]]
+    assert [page.cursor is None for page in pages] == [False, False, True]
+
+
+async def test_leaving_the_pages_early_closes_the_cursor(
+    models: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await make_users(models, 9)
+    users = models.model(User)
+    opened: list[Any] = []
+    find_raw_batches = bsonic.Collection.find_raw_batches
+
+    def spy(self: bsonic.Collection, *args: Any, **kwargs: Any) -> Any:
+        opened.append(find_raw_batches(self, *args, **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr(bsonic.Collection, "find_raw_batches", spy)
+    for prefetch in (0, 1):
+        opened.clear()
+        query = users.find().sort(User.email).page_size(2).prefetch(prefetch)
+        async for page in query.pages():
+            assert len(page) == 2
+            break  # the generator is finalized by the loop, in the next iteration of the event loop
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert len(opened) == 1
+        assert not opened[0].alive
+        opened.clear()
+        async with contextlib.aclosing(query.pages()) as pages:
+            assert len(await anext(pages)) == 2
+        assert not opened[0].alive  # aclosing closes it at once
+    assert len(await models.model(User).find().all()) == 9
+
+
+async def test_pages_read_in_a_session(models: bsonic.Client) -> None:
+    made = await make_users(models, 7)
+    async with models.start_session() as session:
+        pages = [page async for page in session.model(User).find().sort(User.email).page_size(3).pages()]
+    assert [len(page) for page in pages] == [3, 3, 1]
+    assert [user.id for page in pages for user in page] == [user.id for user in made]
 
 
 # ---- documents that do not fit -------------------------------------------------------------------

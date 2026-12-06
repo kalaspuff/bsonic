@@ -163,6 +163,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `let()`) run as on a server: each is evaluated once, in order, before any document is read, and
   every stage reads it as `$$name`, with MongoDB's errors for undefined variables, invalid names
   and variables that read a field ([#44](https://github.com/kalaspuff/bsonic/issues/44)).
+- **`Query.pages()`** (and `ProjectedQuery.pages()`): an async generator of the pages of a query,
+  with the pages and cursors that the loop of `page()` and `after(page.cursor).page()` gives, read
+  from one server cursor with the next batch read ahead (`prefetch()`). It refuses what `page()`
+  refuses before any request, except `limit()`, which is the number of documents in all and cuts
+  the last page; leaving the loop closes the cursor ([#128](https://github.com/kalaspuff/bsonic/issues/128)).
 
 ### Bug fixes
 
