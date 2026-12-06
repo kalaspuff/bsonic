@@ -3,7 +3,7 @@
 bsonic reads documents into models in Rust: the driver hands over each batch as raw BSON, and a
 plan made once per model class builds the instances from it, with no dict in between. Writes run
 the other way, from the instance's fields straight to BSON. This page says what that costs the
-client, measured against PyMongo, and how to measure it again.
+client, measured against PyMongo and against the other Python ODMs, and how to measure it again.
 
 ## What a call costs the client
 
@@ -15,37 +15,37 @@ dict, and `model_dump()` to write):
 
 | | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | bsonic dicts | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| get one by id | 100 µs | 101 µs | 103 µs | 95 µs | 136 µs | 138 µs | 141 µs |
-| find 100 | 284 µs | 316 µs | 421 µs | 262 µs | 334 µs | 456 µs | 521 µs |
-| find 10,000 | 20.5 ms | 29.1 ms | 39.7 ms | 20.0 ms | 25.5 ms | 40.8 ms | 59.1 ms |
-| find 100,000 | 235 ms | 358 ms | 466 ms | 233 ms | 329 ms | 493 ms | 1,000 ms |
-| insert one | 102 µs | 105 µs | | 89 µs | 125 µs | 143 µs | 135 µs |
-| insert 1,000 in one call | 6.4 ms | 7.8 ms | | 1.4 ms | 3.8 ms | 11.9 ms | 7.5 ms |
+| get one by id | 84 µs | 85 µs | 87 µs | 78 µs | 135 µs | 137 µs | 140 µs |
+| find 100 | 264 µs | 293 µs | 392 µs | 245 µs | 334 µs | 455 µs | 516 µs |
+| find 10,000 | 20.5 ms | 29.2 ms | 39.3 ms | 19.6 ms | 25.6 ms | 41.2 ms | 60.1 ms |
+| find 100,000 | 240 ms | 367 ms | 468 ms | 234 ms | 338 ms | 500 ms | 1,014 ms |
+| insert one | 84 µs | 88 µs |  | 74 µs | 125 µs | 142 µs | 134 µs |
+| insert 1,000 in one call | 6.3 ms | 7.5 ms |  | 1.3 ms | 3.8 ms | 11.8 ms | 7.4 ms |
 
-**Reads.** bsonic builds 100,000 models with 235 ms of the client's CPU: almost a third less than
-PyMongo spends on dicts of the same documents (329 ms), less than half of what dataclasses built from them
-take (493 ms), and under a quarter of what pydantic's `model_validate()` takes (1,000 ms). A model
-costs bsonic about what a dict does (233 ms): what is left per document is allocating the objects
+**Reads.** bsonic builds 100,000 models with 240 ms of the client's CPU: almost a third less than
+PyMongo spends on dicts of the same documents (338 ms), less than half of what dataclasses built from them
+take (500 ms), and under a quarter of what pydantic's `model_validate()` takes (1,014 ms). A model
+costs bsonic about what a dict does (234 ms): what is left per document is allocating the objects
 Python needs anyway. A read decodes exactly, refusing what does not fit the model, rather than
 validating the values again: they were checked when they were written.
 
-**Pydantic models.** bsonic builds 100,000 `bsonic.PydanticModel`s with 358 ms, a little more than
+**Pydantic models.** bsonic builds 100,000 `bsonic.PydanticModel`s with 367 ms, a little more than
 PyMongo's dicts take and 36% of what `model_validate()` of them takes: the model's plan decodes
 each value exactly and sets the instance's state as `model_construct()` does, so pydantic
-validates nothing again. They cost 1.2 µs per document more than native models, for the
+validates nothing again. They cost 1.3 µs per document more than native models, for the
 `__dict__` and the set of fields that each pydantic instance has. A model that pydantic validates
 on reads (one with validators, or `validate_reads=True`: [pydantic models](pydantic.md#reads-exact-or-validated))
-takes 466 ms: Rust decodes the values as for the others, and pydantic's validation of them adds
-1.1 µs per document. The writes column for those is empty: they write as the others do.
+takes 468 ms: Rust decodes the values as for the others, and pydantic's validation of them adds
+1.0 µs per document. The writes column for those is empty: they write as the others do.
 
 **Writes** build their objects first, as an application does: bsonic's models and pydantic's
 check every value as they are made, and a dataclass becomes a dict with `asdict()`. Of the
-6.4 ms that 1,000 bsonic models took, building and checking the instances took about 2.2 ms and
+6.3 ms that 1,000 bsonic models took, building and checking the instances took about 2.2 ms and
 `batch_create()` 3.7 ms (measured apart, with the same documents): it runs each instance's hooks
 and model validators, sets its automatic fields, encodes it, and binds it to the document it
-stored, which an `insert_many()` of dicts (1.4 ms) does not. A model's constructor is written out
+stored, which an `insert_many()` of dicts (1.3 ms) does not. A model's constructor is written out
 for its fields as its first instance is built, and sets a value that its check would keep as it is
-(a `str` for a `str` field, say) without running the check. Pydantic models write in 7.8 ms,
+(a `str` for a `str` field, say) without running the check. Pydantic models write in 7.5 ms,
 pydantic validating them as they are built.
 
 The documents have 10 fields, one of them an embedded document of four (about 310 bytes of BSON
@@ -57,17 +57,101 @@ per call, round trips to a server on the same machine included, follows the same
 
 | | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | bsonic dicts | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| get one by id | 153 µs | 153 µs | 155 µs | 148 µs | 184 µs | 185 µs | 188 µs |
-| find 100 | 362 µs | 394 µs | 500 µs | 354 µs | 402 µs | 523 µs | 588 µs |
-| find 10,000 | 22.4 ms | 31.0 ms | 41.6 ms | 21.8 ms | 27.4 ms | 42.7 ms | 61.0 ms |
-| find 100,000 | 254 ms | 377 ms | 485 ms | 252 ms | 347 ms | 511 ms | 1,018 ms |
-| insert one | 160 µs | 161 µs | | 148 µs | 175 µs | 193 µs | 184 µs |
-| insert 1,000 in one call | 8.1 ms | 9.4 ms | | 3.0 ms | 5.4 ms | 13.4 ms | 9.1 ms |
+| get one by id | 125 µs | 125 µs | 127 µs | 117 µs | 184 µs | 186 µs | 189 µs |
+| find 100 | 327 µs | 357 µs | 456 µs | 295 µs | 402 µs | 523 µs | 583 µs |
+| find 10,000 | 22.4 ms | 31.1 ms | 41.3 ms | 21.5 ms | 27.5 ms | 43.1 ms | 62.1 ms |
+| find 100,000 | 260 ms | 386 ms | 488 ms | 254 ms | 357 ms | 519 ms | 1,033 ms |
+| insert one | 128 µs | 131 µs |  | 117 µs | 175 µs | 192 µs | 184 µs |
+| insert 1,000 in one call | 8.1 ms | 9.3 ms |  | 3.1 ms | 5.4 ms | 13.4 ms | 8.9 ms |
 
 Measured in December 2026 with bsonic 0.2.0, PyMongo 4.20.2 and pydantic 2.14.4 on Python 3.15.0, against a
-standalone MongoDB 9.0.8 on the same machine, a VM on Apple silicon with 4 CPUs, with bsonic built
-as it is published (`--profile dist`). Numbers on other machines differ; the ratios are what to
-compare.
+standalone MongoDB 9.0.8 on the same machine, a VM on Apple silicon with 4 CPUs (the process pinned
+to two of them with `taskset -c 2,3`), with bsonic built as it is published (`--profile dist`).
+Each cell is the median of three full runs; the runs agreed within 9%, most within 2%. Numbers on
+other machines differ; the ratios are what to compare.
+
+## Against other ODMs
+
+The same workload against the Python MongoDB ODMs that applications use today: MongoEngine
+(synchronous), Beanie (async, on PyMongo's async client) and odmantic (async, on Motor), with
+PyMongo's dicts as the floor that has no model at all. Each ODM is used the way its documentation
+recommends, with no PyMongo behind its back: `Document.get()`, `find().to_list()`,
+`insert_many()` and `save_changes()` (state management on) in Beanie; `AIOEngine.find()`,
+`save_all()` and `remove()` in odmantic; `objects.with_id()`, `objects.no_cache()`,
+`objects.insert(load_bulk=False)` and `save()` of a changed document in MongoEngine; `get()`,
+`find()`, `batch_create()` and `save()` in bsonic. MongoEngine is synchronous: its calls block
+the event loop while they run, and are timed as they are. Beanie and odmantic validate every
+document they read with pydantic, so "bsonic + pydantic, validated" is the column to compare them
+with.
+
+Client CPU per call (`time.process_time()`, every thread):
+
+| | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | MongoEngine | Beanie | odmantic | PyMongo dicts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| get one by id | 84 µs | 84 µs | 87 µs | 181 µs | 224 µs | 203 µs | 137 µs |
+| find one by an indexed field | 90 µs | 91 µs | 93 µs | 172 µs | 176 µs | 203 µs | 138 µs |
+| find 100 | 265 µs | 297 µs | 397 µs | 2.9 ms | 1.0 ms | 1.5 ms | 335 µs |
+| find 10,000 | 20.3 ms | 29.0 ms | 38.6 ms | 285 ms | 119 ms | 152 ms | 26.2 ms |
+| find 100,000 | 232 ms | 360 ms | 461 ms | 3,348 ms | 1,655 ms | 2,065 ms | 336 ms |
+| insert one | 85 µs | 89 µs | 89 µs | 154 µs | 231 µs | 231 µs | 126 µs |
+| insert 1,000 in one call | 6.3 ms | 7.7 ms | 7.4 ms | 36.3 ms | 26.7 ms | 163 ms | 3.8 ms |
+| change a field, save | 101 µs | 104 µs | 107 µs | 145 µs | 311 µs | 218 µs | 124 µs |
+| count with a filter | 282 µs | 285 µs | 281 µs | 319 µs | 414 µs | 425 µs | 349 µs |
+| delete one by id | 87 µs | 87 µs | 87 µs | 93 µs | 138 µs | 147 µs | 121 µs |
+
+And the time per call, round trips and the server's work included:
+
+| | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | MongoEngine | Beanie | odmantic | PyMongo dicts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| get one by id | 125 µs | 125 µs | 127 µs | 229 µs | 277 µs | 279 µs | 185 µs |
+| find one by an indexed field | 135 µs | 135 µs | 139 µs | 225 µs | 237 µs | 282 µs | 190 µs |
+| find 100 | 328 µs | 360 µs | 461 µs | 3.0 ms | 1.1 ms | 1.6 ms | 404 µs |
+| find 10,000 | 22.1 ms | 30.9 ms | 40.6 ms | 287 ms | 123 ms | 155 ms | 28.1 ms |
+| find 100,000 | 252 ms | 378 ms | 481 ms | 3,365 ms | 1,692 ms | 2,083 ms | 355 ms |
+| insert one | 128 µs | 132 µs | 132 µs | 206 µs | 280 µs | 321 µs | 176 µs |
+| insert 1,000 in one call | 8.2 ms | 9.4 ms | 9.2 ms | 38.2 ms | 28.3 ms | 251 ms | 5.5 ms |
+| change a field, save | 153 µs | 155 µs | 158 µs | 204 µs | 365 µs | 304 µs | 180 µs |
+| count with a filter | 15.2 ms | 15.2 ms | 15.2 ms | 15.2 ms | 15.3 ms | 15.5 ms | 15.3 ms |
+| delete one by id | 137 µs | 136 µs | 137 µs | 148 µs | 194 µs | 217 µs | 176 µs |
+
+**Where bsonic is not the fastest.** Against the ODMs, bsonic uses the least client CPU in every
+row. Against PyMongo's dicts, which are not an ODM, it is slower where it does work that dicts do
+not: inserting 1,000 documents (6.3 ms against 3.8 ms: building and checking the instances, and
+binding each to its stored document, [#139](https://github.com/kalaspuff/bsonic/issues/139)), and reading 10,000 and more `bsonic.PydanticModel`s (29.0 ms
+and 360 ms against 26.2 ms and 336 ms: the instances pydantic needs, [#140](https://github.com/kalaspuff/bsonic/issues/140)). Time per call follows CPU,
+except in `count`, which is the server's scan of 100,000 documents (15 ms) for every library: what
+differs there is the client's overhead of 280 to 425 µs.
+
+**Why the others cost more** (profiled with `cProfile`, 5,000 documents). MongoEngine builds each
+document in Python, field by field: 34 `__setattr__` calls through its field descriptors per
+document read. Beanie and odmantic validate each document with pydantic and build it through
+their own Python as well (odmantic's `_parse_doc_to_obj` makes dozens of `isinstance()` calls
+per document), and Beanie writes through an encoder in Python. odmantic's `save_all()` sends one
+`update_one(..., upsert=True)` per document, each through Motor's thread pool, where the others send one
+`insert_many`; that is its 163 ms for 1,000 documents. bsonic decodes and encodes in Rust, and
+validates a value once, when it is set.
+
+**Where it wins by less.** `delete` by id is 87 µs of CPU in bsonic and 93 µs in MongoEngine, and
+a changed field takes 101 µs against MongoEngine's 145 µs, since both are one command and every command costs the client about 70 µs of CPU
+whatever it does ([#138](https://github.com/kalaspuff/bsonic/issues/138)); `delete()` also asks the
+server for the deleted document ([#141](https://github.com/kalaspuff/bsonic/issues/141)). The gaps are largest where the other ODMs build or
+check many objects: 100,000 documents take bsonic 232 ms, Beanie 1,655 ms and MongoEngine 3,348 ms.
+
+Measured in December 2026 with bsonic 0.2.0 (built with `--profile dist`), PyMongo 4.20.2,
+MongoEngine 0.29.3, Beanie 2.2.0, odmantic 1.1.0 (on Motor 3.7.1) and pydantic 2.14.4 on
+Python 3.15.0, against a standalone MongoDB 9.0.8 on the same machine (a VM with 4 CPUs on Apple
+silicon, aarch64; the process pinned to two of them with `taskset -c 2,3`). The figure of each
+cell is the median over three full runs of the median over 7 rounds, which take turns between the
+libraries; the three runs agreed within 2% in all but the count row (up to 9%). The documents and the
+method are those of the tables above. The update row changes the age of an instance that was
+read, and saves it (reading is not timed; Beanie's `set()` takes 252 µs of CPU, 306 µs per call,
+against 311 µs and 365 µs of `save_changes()`); the delete row deletes documents that were
+inserted before the round. Your machine will differ: the ratios are what to compare.
+
+```sh
+python scripts/mongodb.py run -- uv run --with pymongo --with pydantic --with mongoengine \
+    --with beanie --with odmantic python scripts/benchmark_odms.py
+```
 
 ## Why
 
@@ -115,8 +199,10 @@ saves decoding them, and the server sends less too.
 
 ## Measuring again
 
-`scripts/benchmark.py` measures all of the above. It needs a deployment (`scripts/mongodb.py`
-starts one), and measures PyMongo and pydantic when they are installed:
+`scripts/benchmark.py` measures the tables of the first section, and `scripts/benchmark_odms.py` the
+second (it takes the same options and installs the same way, with `mongoengine`, `beanie` and
+`odmantic` added to the packages; it takes about six minutes). They need a deployment (`scripts/mongodb.py`
+starts one), and measure what is installed:
 
 ```sh
 python scripts/mongodb.py run -- uv run --with pymongo --with pydantic python scripts/benchmark.py
@@ -130,8 +216,10 @@ goes into (wheels are made for one Python version each), and measure on an other
 rm -rf target/benchmark
 uv venv -p 3.15 target/benchmark/venv
 uv run maturin build --locked --profile dist --out target/benchmark -i target/benchmark/venv/bin/python
-uv pip install --python target/benchmark/venv target/benchmark/bsonic-*.whl pymongo pydantic
+uv pip install --python target/benchmark/venv target/benchmark/bsonic-*.whl pymongo pydantic \
+    mongoengine beanie odmantic
 python scripts/mongodb.py run -- target/benchmark/venv/bin/python scripts/benchmark.py
+taskset -c 2,3 python scripts/mongodb.py run -- target/benchmark/venv/bin/python scripts/benchmark_odms.py
 ```
 
 It prints each measurement as it goes, then the tables above. `--documents`, `--sizes`,
