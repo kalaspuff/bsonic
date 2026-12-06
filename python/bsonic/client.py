@@ -932,8 +932,9 @@ class Client:
 
             await client.verify_indexes(module="myapp.models")  # at start-up: raises when the step was forgotten
 
-        With no model to check (``module=`` names modules that define none: not imported yet, or
-        misspelled) it raises instead of passing, since a check that found nothing proves nothing.
+        With no model to check, or a module of ``module=`` that defines none (not imported yet, or
+        misspelled: also one among several), it raises instead of passing, since a check that found
+        nothing proves nothing.
 
         Raises:
             ConfigurationError: There are no models to check.

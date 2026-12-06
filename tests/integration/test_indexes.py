@@ -624,3 +624,11 @@ async def test_verify_indexes_refuses_to_check_no_models(models: bsonic.Client) 
         await models.verify_indexes(module="myapp.nowhere")
     with pytest.raises(bsonic.ConfigurationError, match="no models found"):
         await models.verify_indexes(module=["myapp.nowhere", "myapp.nothing"], strict=True)
+
+
+async def test_verify_indexes_refuses_one_misspelled_module_among_several(models: bsonic.Client) -> None:
+    await models.ensure_indexes(module=__name__)
+    await models.verify_indexes(module=[__name__])
+    with pytest.raises(bsonic.ConfigurationError, match=r"no models found in module 'tests\.nowhere'") as raised:
+        await models.verify_indexes(module=[__name__, "tests.nowhere"])
+    assert __name__ not in str(raised.value)

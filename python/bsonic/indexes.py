@@ -1002,7 +1002,7 @@ async def verify_indexes(
     """What :func:`plan_indexes` reports, after refusing the indexes that are missing (nothing is changed).
 
     Raises:
-        ConfigurationError: There are no models to check (``module=`` names modules that define none).
+        ConfigurationError: There are no models to check, or a module of ``module=`` defines none.
         MissingIndexError: A unique or TTL index is missing, or a TTL differs from the declared one
             (``strict=True``: any declared index is missing, or differs).
         IndexConflictError: An index exists with other keys or options than declared.
@@ -1010,9 +1010,15 @@ async def verify_indexes(
     from bsonic.errors import ConfigurationError, MissingIndexError
 
     models = _models_of(models, module)
-    if not models:
-        # A check that found nothing to check must not pass: the module is not imported, or misspelled.
-        where = f" in module {module!r}" if module is not None else " (no model class has been defined)"
+    # A check that found nothing to check must not pass: a module that is not imported, or misspelled,
+    # each of the modules given (one misspelled among several as well).
+    empty = (
+        [name for name in ((module,) if isinstance(module, str) else module) if not declared_models(module=name)]
+        if module is not None
+        else []
+    )
+    if not models or empty:
+        where = f" in module {', '.join(map(repr, empty))}" if empty else " (no model class has been defined)"
         raise ConfigurationError(
             f"verify_indexes(): no models found{where}: import the modules that define the models before the "
             "check, or name the models"
