@@ -127,3 +127,20 @@ def test_the_deprecated_backport_of_a_class_without_init_takes_no_arguments() ->
         pytest.raises(TypeError, match="Old\\(\\) takes no arguments"),
     ):
         Old(1)  # type: ignore[call-arg]
+
+
+def test_the_deprecated_backport_passes_the_subclass_to_the_init_subclass_of_the_class() -> None:
+    registered: list[type] = []
+
+    @_utils.deprecated_backport("Old is deprecated")
+    class Old:
+        def __init_subclass__(cls, **options: object) -> None:
+            super().__init_subclass__()
+            registered.append(cls)
+
+    with pytest.warns(DeprecationWarning, match="Old is deprecated"):
+
+        class Sub(Old):
+            pass
+
+    assert registered == [Sub]

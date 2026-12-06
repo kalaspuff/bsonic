@@ -7,6 +7,7 @@ import functools
 import inspect
 import math
 import sys
+import types
 import warnings
 import weakref
 from datetime import timedelta
@@ -51,11 +52,15 @@ def deprecated_backport(
                 return original_new(cls)
 
             original_init_subclass = target.__init_subclass__
+            # A hook the class defines is bound to it: its function takes the new subclass.
+            hook = original_init_subclass.__func__ if isinstance(original_init_subclass, types.MethodType) else None
 
             @classmethod  # type: ignore[misc]
             @functools.wraps(original_init_subclass)
             def init_subclass(cls: type, *args: Any, **kwargs: Any) -> Any:
                 warnings.warn(message, category, stacklevel=stacklevel + 1)
+                if hook is not None:
+                    return hook(cls, *args, **kwargs)
                 return original_init_subclass(*args, **kwargs)
 
             target.__new__ = staticmethod(new)  # type: ignore[method-assign]
