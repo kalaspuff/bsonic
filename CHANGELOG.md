@@ -25,6 +25,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   path; they are in the tables of the queries guide and the design notes, and the moving guide no
   longer sends them to `raw_update()` ([#157](https://github.com/kalaspuff/bsonic/issues/157)).
 
+- **`client.verify_indexes(*models, module=None, strict=False)`** and **`MissingIndexError`** (a
+  `ConfigurationError`): a start-up or readiness check that the indexes models declare exist.
+  Nothing creates indexes as a side effect, so a forgotten `ensure_indexes()` step left
+  `field(unique=True)` silently unenforced; `verify_indexes()` does what `plan_indexes()` does,
+  changes nothing, returns the same report, and raises the error naming each model and index when a
+  unique or TTL index is missing (a TTL that differs counts as missing; with `strict=True` every
+  declared index must exist, an index adopted under another name counts as present). It is in the
+  deployment guide's checklist and the moving guide's checks ([#144](https://github.com/kalaspuff/bsonic/issues/144)).
+
 ### Changes in behaviour
 
 - **`DocumentTooLargeError`**, a `ValidationError`, for a document or update over the 16 MiB a
@@ -41,6 +50,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A write of a model that holds a `Ref` to an instance that was never written is refused**:
+  `create()`, `put()`, `save()`, `update()` (a `set()` or an append of the reference), batches and
+  transactions raise `ValidationError` naming the field and saying to create the referenced
+  instance first, before any I/O, instead of storing an id nobody wrote (the dangling reference
+  showed up much later as `None` from `fetch()`). An instance a repository read or wrote, or that
+  the same batch or transaction writes, counts as written; references built from an id are never
+  checked, and models without references are not slowed ([#148](https://github.com/kalaspuff/bsonic/issues/148)).
 - **`PydanticModel.model_validate({"_id": ...})` no longer gives the instance a new id**: the
   stored key of the id is not an input key, and `model_validate()`, `model_validate_json()`, the
   constructor and nested models now raise a pydantic `ValidationError` for it (before, the key was

@@ -204,7 +204,9 @@ made keep pre- and post-images for change streams, as models declared with
 tuple of `IndexLint` (`.collection`, `.index`, `.code`, `.message`, `.other`): what the
 [index lint](../guides/modeling.md#the-index-lint) found, also given as `bsonic.IndexWarning`
 warnings. `client.plan_indexes(*models, module=None)` returns the report of what it would do, and changes
-nothing.
+nothing. `client.verify_indexes(*models, module=None, strict=False)` returns the same report, after raising
+`MissingIndexError` for each declared unique or TTL index that is missing (any declared index with
+`strict=True`); it is meant for a start-up or readiness check.
 
 ## `bsonic.declared_models(...)`
 

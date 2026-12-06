@@ -861,5 +861,7 @@ and **unacknowledged writes** (`w=0`) do not exist, so every write reports its o
 - Uniqueness the application checked by reading is a unique index.
 - Every transaction opened around one write is gone, or has a reason in the table of
   [Constraints and concurrency](constraints-and-concurrency.md#when-a-transaction-is-needed).
-- Indexes exist (`plan_indexes()` reports nothing to do), and the [production
+- Indexes exist (`await client.verify_indexes(module=...)` passes, and `plan_indexes()` reports
+  nothing to do): bsonic creates none by itself, so an unenforced `unique=True` shows up only
+  there. The [production
   checklist](deployment.md#production-checklist) is done.

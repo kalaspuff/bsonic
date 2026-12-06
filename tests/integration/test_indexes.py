@@ -549,3 +549,86 @@ async def test_an_index_on_the_id_alone_is_warned_about_before_the_server_refuse
         contextlib.suppress(bsonic.IndexConflictError),
     ):
         await models.ensure_indexes(Widget)
+
+
+# ---- verify_indexes ---------------------------------------------------------------------------
+
+
+async def test_verify_indexes_refuses_missing_unique_and_ttl_indexes_naming_them(models: bsonic.Client) -> None:
+    with pytest.raises(bsonic.MissingIndexError) as raised:
+        await models.verify_indexes(Member)
+    message = str(raised.value)
+    assert isinstance(raised.value, bsonic.ConfigurationError)
+    for declared in ("Member.email", "Member.handle", "Member.expires", "Member.number_per_org"):
+        assert declared in message
+    assert "Member.name" not in message  # a plain index is no correctness matter
+    assert "ensure_indexes()" in message
+    assert {"email_1", "expires_1", "org_id_1_number_1"} <= {entry.name for entry in raised.value.missing}
+    assert raised.value.collection == models.model(Member).collection.full_name
+    assert raised.value.index in {entry.name for entry in raised.value.missing}
+    assert await models.model(Member).collection.list_indexes() == []  # nothing was created, not even the collection
+
+
+async def test_verify_indexes_strict_names_every_missing_index(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Member)
+    await models.model(Member).collection.drop_index("name_1")
+    await models.verify_indexes(Member)  # a plain index is not checked
+    with pytest.raises(bsonic.MissingIndexError, match=r"Member\.name: the index name_1 .* does not exist") as raised:
+        await models.verify_indexes(Member, strict=True)
+    assert [entry.name for entry in raised.value.missing] == ["name_1"]
+
+
+async def test_verify_indexes_passes_when_the_indexes_exist_and_returns_the_report(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Member)
+    report = await models.verify_indexes(Member, strict=True)
+    assert report.created == ()
+    assert len(report.unchanged) == 8
+    await models.ensure_indexes(module=__name__)
+    assert (await models.verify_indexes(module=__name__, strict=True)).created == ()
+
+
+async def test_verify_indexes_accepts_an_index_adopted_under_another_name(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Member)
+    collection = models.model(Member).collection
+    await collection.drop_index("email_1")
+    await collection.create_indexes([bsonic.Index("email", name="by_email", unique=True)])
+    report = await models.verify_indexes(Member, strict=True)
+    assert {entry.name for entry in report.adopted} == {"by_email"}
+
+
+async def test_verify_indexes_refuses_a_ttl_that_differs_and_a_hidden_one_when_strict(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Member)
+    collection = models.model(Member).collection
+    await collection.database.command(
+        {"collMod": collection.name, "index": {"name": "expires_1", "expireAfterSeconds": 60}}
+    )
+    with pytest.raises(bsonic.MissingIndexError, match=r"Member\.expires: the index expires_1 .* another expire_after"):
+        await models.verify_indexes(Member)
+    await models.ensure_indexes(Member, modify=True)
+    await models.verify_indexes(Member, strict=True)
+    await collection.database.command({"collMod": collection.name, "index": {"name": "name_1", "hidden": True}})
+    await models.verify_indexes(Member)  # a hidden plain index still serves as the declaration of the model
+    with pytest.raises(bsonic.MissingIndexError, match=r"Member\.name: .* another hidden"):
+        await models.verify_indexes(Member, strict=True)
+
+
+async def test_verify_indexes_leaves_an_index_conflict_to_raise(models: bsonic.Client) -> None:
+    await models.model(Member).collection.create_indexes([bsonic.Index("email")])  # not unique
+    with pytest.raises(bsonic.IndexConflictError):
+        await models.verify_indexes(Member)
+
+
+async def test_verify_indexes_refuses_to_check_no_models(models: bsonic.Client) -> None:
+    # A module that is not imported, or misspelled, would pass a start-up check without checking anything.
+    with pytest.raises(bsonic.ConfigurationError, match=r"no models found .*\bmyapp\.nowhere\b"):
+        await models.verify_indexes(module="myapp.nowhere")
+    with pytest.raises(bsonic.ConfigurationError, match="no models found"):
+        await models.verify_indexes(module=["myapp.nowhere", "myapp.nothing"], strict=True)
+
+
+async def test_verify_indexes_refuses_one_misspelled_module_among_several(models: bsonic.Client) -> None:
+    await models.ensure_indexes(module=__name__)
+    await models.verify_indexes(module=[__name__])
+    with pytest.raises(bsonic.ConfigurationError, match=r"no models found in module 'tests\.nowhere'") as raised:
+        await models.verify_indexes(module=[__name__, "tests.nowhere"])
+    assert __name__ not in str(raised.value)

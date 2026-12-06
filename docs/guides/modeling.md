@@ -478,6 +478,15 @@ A reference has:
   nothing fetched raises `bsonic.RefNotFetchedError` (a `LookupError`); `ref.fetched` tells
   which. A reference built from an instance holds that instance.
 
+**Written first.** A reference may be built from an instance that was never written, but a write
+of a model that holds one (`create()`, `put()`, `save()`, `update()` with a `set()` or an append of
+it, `batch_writer()`, `transaction()`) raises `ValidationError` before any I/O, naming the field
+(`customer: refers to an instance of Customer that was never written: create() it first`), so that
+no document stores an id nobody wrote. An instance counts as written when a repository read or
+wrote it, or when the same batch or transaction writes it (queued before or after the write that
+refers to it). References built from an id are never checked: they cost no I/O, and a document
+stored by someone else may be what they point to.
+
 The value is a snapshot: nothing refreshes it. `fetch()` always reads again, and a reference read
 with its document, built from an id, unpickled or deep-copied starts without one. A field
 assigned a reference holds a reference of its own with the same id and value (as a shallow copy
@@ -700,7 +709,10 @@ collection takes a while. It compares by name, keys and options:
 | An index no model declares | Leaves it alone (`report.undeclared`) |
 
 `client.plan_indexes(*models)` reports what `ensure_indexes()` would do, without changing
-anything. The classes of a polymorphic model share a collection, so any of them stands for all.
+anything, and `client.verify_indexes(*models, strict=False)` is the start-up assertion that the
+step ran: it raises `MissingIndexError` naming each model and index when a unique or TTL index is
+missing (every declared index with `strict=True`), since an unbuilt `unique=True` is silently not
+enforced. The classes of a polymorphic model share a collection, so any of them stands for all.
 
 Given no models, both take every model that has been defined (`bsonic.declared_models()`), or
 those of a module and its submodules with `module=`, so that a deployment step needs no list to

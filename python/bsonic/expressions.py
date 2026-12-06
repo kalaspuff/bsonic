@@ -39,6 +39,7 @@ from typing import (
 from bsonic._core import EncodedValue, Ref, ValueKind
 from bsonic._schema import Invalid, check_key, field_errors, mask_keys, schema_of
 from bsonic.errors import FieldError, validation_error
+from bsonic.refs import find_unwritten
 from bsonic.types import ObjectId, Regex
 
 if TYPE_CHECKING:
@@ -844,7 +845,9 @@ class Path[T]:
     def set(self, value: T, /) -> UpdateAction: ...
     def set(self, value: Any, /) -> UpdateAction:
         """``$set``: the value, validated by the field's type, constraints and validators."""
-        return UpdateAction("$set", self, self._validated(value, "set"), self._parent_guard())
+        return UpdateAction(
+            "$set", self, self._validated(value, "set"), self._parent_guard(), self._unwritten_in([value], False)
+        )
 
     @overload
     def set_on_insert(self: _Value[Decimal], value: Decimal | int, /) -> UpdateAction: ...
@@ -852,7 +855,9 @@ class Path[T]:
     def set_on_insert(self, value: T, /) -> UpdateAction: ...
     def set_on_insert(self, value: Any, /) -> UpdateAction:
         """``$setOnInsert``: the value, when an upsert inserts the document."""
-        return UpdateAction("$setOnInsert", self, self._validated(value, "set_on_insert"))
+        return UpdateAction(
+            "$setOnInsert", self, self._validated(value, "set_on_insert"), None, self._unwritten_in([value], False)
+        )
 
     def remove(self) -> UpdateAction:
         """``$unset``: removes the field; reads give its default (or ``None``) then.
@@ -916,9 +921,14 @@ class Path[T]:
         base = _unwrap(self._type())
         if base is not None and base.form in _SETS:
             self._writable("add")
-            items = self._new_elements(values, "add")
+            given = _values(self, values, "add")
+            items = self._new_elements(given, "add")
             return UpdateAction(
-                "$addToSet", self, {"$each": items}, self._grow_guard(len(items), "add") or self._parent_guard()
+                "$addToSet",
+                self,
+                {"$each": items},
+                self._grow_guard(len(items), "add") or self._parent_guard(),
+                self._unwritten_in(given, True),
             )
         return self._increment(values, negate=False, what="add")
 
@@ -945,6 +955,7 @@ class Path[T]:
             path,
             {"$each": items},
             path._grow_guard(len(items), "add_to_set") or path._parent_guard(),
+            path._unwritten_in(given, True),
         )
 
     def discard[E](self: _Set[E], values: Iterable[E], /) -> UpdateAction:
@@ -1138,6 +1149,20 @@ class Path[T]:
                         "it when an upsert creates the document"
                     )
 
+    def _unwritten_in(self, values: list[Any], element: bool) -> list[tuple[str, Any]] | None:
+        """The references among ``values`` (checked by the path's type, or its element's) to instances never written."""
+        spec = self._element()._type() if element else self._type()
+        if spec is None or not spec.holds_refs():
+            return None
+        found: list[tuple[str, Any]] = []
+        for value in values:
+            try:
+                checked = spec.check(value)
+            except (ValueError, Invalid):  # refused already, when the value was encoded
+                continue
+            find_unwritten(checked, self._python, None, found)
+        return found or None
+
     def _validated(self, value: Any, what: str) -> EncodedValue:
         """``value`` validated by the field (type, constraints, validators) and encoded."""
         self._writable(what)
@@ -1297,7 +1322,7 @@ class Path[T]:
             guard = None if most is None or abs(slice) <= most else self._grow_guard(len(items), what)
         else:
             guard = self._grow_guard(len(items), what)
-        return UpdateAction("$push", self, modifiers, guard or self._parent_guard())
+        return UpdateAction("$push", self, modifiers, guard or self._parent_guard(), self._unwritten_in(values, True))
 
     def _pop(self, side: int, what: str) -> UpdateAction:
         self._writable(what)
@@ -2183,13 +2208,23 @@ class UpdateAction:
         path: The path it changes (``None`` for :func:`raw_update`).
     """
 
-    __slots__ = ("_guard", "_value", "operator", "path")
+    __slots__ = ("_guard", "_unwritten", "_value", "operator", "path")
 
-    def __init__(self, operator: str, path: Path[Any] | None, value: Any, guard: _Guard | None = None) -> None:
+    def __init__(
+        self,
+        operator: str,
+        path: Path[Any] | None,
+        value: Any,
+        guard: _Guard | None = None,
+        unwritten: list[tuple[str, Any]] | None = None,
+    ) -> None:
         self.operator = operator
         self.path = path
         self._value = value
         self._guard = guard
+        #: The references the value holds to instances that were never written, as ``(path, instance)``:
+        #: what the encoding leaves of them is their ids, so a write learns of them here.
+        self._unwritten = unwritten
 
     @override
     def __repr__(self) -> str:
