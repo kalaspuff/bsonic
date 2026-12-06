@@ -116,14 +116,24 @@ And the time per call, round trips and the server's work included:
 **Where bsonic is not the fastest.** Against the ODMs, bsonic uses the least client CPU in every
 row. Against PyMongo's dicts, which are not an ODM, it is slower where it does work that dicts do
 not: inserting 1,000 documents (6.3 ms against 3.8 ms: building and checking the instances, and
-binding each to its stored document), and reading 10,000 and more `bsonic.PydanticModel`s (29.0 ms
-and 360 ms against 26.2 ms and 336 ms: the instances pydantic needs). Time per call follows CPU,
+binding each to its stored document, [#139](https://github.com/kalaspuff/bsonic/issues/139)), and reading 10,000 and more `bsonic.PydanticModel`s (29.0 ms
+and 360 ms against 26.2 ms and 336 ms: the instances pydantic needs, [#140](https://github.com/kalaspuff/bsonic/issues/140)). Time per call follows CPU,
 except in `count`, which is the server's scan of 100,000 documents (15 ms) for every library: what
 differs there is the client's overhead of 280 to 425 µs.
 
+**Why the others cost more** (profiled with `cProfile`, 5,000 documents). MongoEngine builds each
+document in Python, field by field: 34 `__setattr__` calls through its field descriptors per
+document read. Beanie and odmantic validate each document with pydantic and build it through
+their own Python as well (odmantic's `_parse_doc_to_obj` calls `isinstance()` 34 times per
+document), and Beanie writes through an encoder in Python. odmantic's `save_all()` sends one
+`replace_one` per document, each through Motor's thread pool, where the others send one
+`insert_many`; that is its 163 ms for 1,000 documents. bsonic decodes and encodes in Rust, and
+validates a value once, when it is set.
+
 **Where it wins by less.** `delete` by id is 87 µs of CPU in bsonic and 93 µs in MongoEngine, and
-a changed field takes 101 µs against MongoEngine's 145 µs, since both are one command and the
-client's work is a small part of the call. The gaps are largest where the other ODMs build or
+a changed field takes 101 µs against MongoEngine's 145 µs, since both are one command and every command costs the client about 70 µs of CPU
+whatever it does ([#138](https://github.com/kalaspuff/bsonic/issues/138)); `delete()` also asks the
+server for the deleted document ([#141](https://github.com/kalaspuff/bsonic/issues/141)). The gaps are largest where the other ODMs build or
 check many objects: 100,000 documents take bsonic 232 ms, Beanie 1,655 ms and MongoEngine 3,348 ms.
 
 Measured in December 2026 with bsonic 0.2.0 (built with `--profile dist`), PyMongo 4.20.2,
