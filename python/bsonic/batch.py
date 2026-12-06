@@ -50,12 +50,21 @@ from bsonic.errors import (
     WriteOutcomeUnknownError,
 )
 from bsonic.models import _fill, _get, _Persistence, _unresolved
-from bsonic.repository import _UNCHECKED, Repository, _compiled, _forget, _remember, _run_hooks, _Settling
+from bsonic.repository import (
+    _UNCHECKED,
+    Repository,
+    _compiled,
+    _forget,
+    _remember,
+    _run_hooks,
+    _Settling,
+    _WrittenIds,
+)
 from bsonic.results import BatchWriteResult
 from bsonic.telemetry import _DELETED, _FAILED, _INSERTED, _NOT_SENT, _UPDATED
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Container, Sequence
     from types import TracebackType
 
     from bsonic._core import BulkWriteOutcome, BulkWriteSpec
@@ -113,21 +122,23 @@ class Queued:
     def described(self) -> BatchWrite:
         return BatchWrite(self.kind, self.target, self.model)
 
-    def prepared(self) -> Awaitable[_Prepared | None]:
+    def prepared(self, queued: Container[int] | None = None) -> Awaitable[_Prepared | None]:
         """The write, prepared as its repository prepares it (``None``: a save of an unchanged instance).
 
         It is the repository's coroutine itself, which saves a coroutine of its own for each write.
+        ``queued`` holds the ids of the instances the batch writes: a reference to one of them is
+        to an instance that is written.
         """
         repository = self.repository
         if self.kind == "create":
-            return repository._prepare_create(self.target, "create")
+            return repository._prepare_create(self.target, "create", queued)
         if self.kind == "put":
-            return repository._prepare_put(self.target, "put")
+            return repository._prepare_put(self.target, "put", queued)
         if self.kind == "save":
-            return repository._prepare_save(self.target, self.condition, "save")
+            return repository._prepare_save(self.target, self.condition, "save", queued)
         assert self.plan is not None
         if self.kind == "update":
-            return repository._prepare_update(self.plan)
+            return repository._prepare_update(self.plan, queued)
         return repository._prepare_delete(self.plan)
 
 
@@ -261,9 +272,10 @@ async def prepare(queued: Sequence[Queued], positions: Sequence[int] | None = No
             in the batch (nothing is sent).
     """
     prepared: list[tuple[Queued, _Prepared]] = []
+    written = _WrittenIds(lambda: (entry.target for entry in queued))
     for position, entry in zip(positions if positions is not None else range(len(queued)), queued, strict=True):
         try:
-            write = await entry.prepared()
+            write = await entry.prepared(written)
         except Exception as error:
             note(error, position, entry)
             raise
@@ -857,9 +869,10 @@ class BatchWriter:
             self._unsent(pending, found, but=position)
             raise error
         prepared: list[tuple[Queued, _Prepared]] = []
+        written = _WrittenIds(lambda: (entry.target for entry in pending))
         for position, entry in enumerate(pending) if found is None else found.sending:
             try:
-                write = await entry.prepared()
+                write = await entry.prepared(written)
             except Exception as error:
                 # Nothing was sent: the writes stay queued, but the one that raised and those done.
                 note(error, position, entry)

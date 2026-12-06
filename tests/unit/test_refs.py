@@ -531,3 +531,172 @@ async def test_pydantic_references_read_and_fetch(client: bsonic.Client) -> None
     assert type(read.person) is Ref
     assert await read.person.fetch() == ada
     assert await client.model(Loan).find(Loan.person == ada).count() == 1
+
+
+# ---- a write refuses a reference to an instance that was never written ------------------------------
+
+NEVER = r"refers to an instance of Customer that was never written: create\(\) it first"
+
+
+class Wrapped(bsonic.Document):
+    owner: Attr[Ref[Customer]]
+
+
+class House(bsonic.Model, collection="houses"):
+    owner: Attr[Ref[Customer]]
+    previous: Attr[Ref[Customer] | None] = field(default=None)
+    guests: Attr[list[Ref[Customer]]] = field(default_factory=list)
+    wrapped: Attr[Wrapped | None] = field(default=None)
+    note: Attr[str] = field(default="")
+
+
+class PHouse(bsonic.PydanticModel, collection="phouses"):
+    owner: Ref[Customer]
+
+
+async def test_create_refuses_a_reference_to_an_instance_that_was_never_written(client: bsonic.Client) -> None:
+    repository = client.model(House)
+    with pytest.raises(ValidationError, match=NEVER) as caught:
+        await repository.create(House(owner=Customer(name="new")))  # type: ignore[arg-type]
+    assert [error.path for error in caught.value.errors] == ["owner"]
+    assert await House.find(client).count() == 0
+    # Nested in an optional, a list, an embedded document: the message says where.
+    with pytest.raises(ValidationError, match=NEVER) as caught:
+        await House.create(client, owner=Ref(Customer, ObjectId()), previous=Customer(name="x"))  # type: ignore[arg-type]
+    assert [error.path for error in caught.value.errors] == ["previous"]
+    with pytest.raises(ValidationError, match=NEVER) as caught:
+        await House.create(client, owner=Ref(Customer, ObjectId()), guests=[Customer(name="x")])  # type: ignore[list-item]
+    assert [error.path for error in caught.value.errors] == ["guests[0]"]
+    with pytest.raises(ValidationError, match=NEVER) as caught:
+        await House.create(client, owner=Ref(Customer, ObjectId()), wrapped=Wrapped(owner=Customer(name="x")))  # type: ignore[arg-type]
+    assert [error.path for error in caught.value.errors] == ["wrapped.owner"]
+    assert await House.find(client).count() == 0
+
+
+async def test_put_save_and_update_refuse_it_too(client: bsonic.Client) -> None:
+    repository = client.model(House)
+    fresh = Customer(name="new")
+    with pytest.raises(ValidationError, match=NEVER):
+        await repository.put(House(owner=fresh))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match=NEVER):
+        await repository.save(House(owner=fresh))  # type: ignore[arg-type]
+    house = await House.create(client, owner=Ref(await Customer.create(client, name="Ada")))
+    house.owner = Ref(fresh)  # type: ignore[assignment]
+    with pytest.raises(ValidationError, match=NEVER):
+        await house.save()
+    with pytest.raises(ValidationError, match=NEVER):
+        await repository.update(house.id, House.owner.set(Ref(fresh)))
+    with pytest.raises(ValidationError, match=NEVER):
+        await repository.update(house.id, House.guests.append([Ref(fresh)]))
+    with pytest.raises(ValidationError, match=NEVER):
+        await repository.update(house.id, House.guests.push(fresh))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match=NEVER):
+        await repository.update_many(House.note == "", House.owner.set(Ref(fresh)))
+    assert await House.find(client).count() == 1
+    assert (await House.get(client, house.id)).owner.model is Customer  # type: ignore[union-attr]
+
+
+async def test_references_that_were_written_or_are_ids_are_not_refused(client: bsonic.Client) -> None:
+    ada = await Customer.create(client, name="Ada")
+    house = await House.create(client, owner=Ref(ada), guests=[Ref(Customer, ObjectId())])
+    read = await House.get(client, house.id)
+    assert read is not None
+    assert read.owner == Ref(ada)
+    read.note = "changed"
+    await read.save()
+    read_customer = await Customer.get(client, ada.id)
+    assert read_customer is not None
+    await House.create(client, owner=Ref(read_customer))
+    # Fetched through an id, and a reference that points at an instance that a read built.
+    ref = Ref(Customer, ada.id)
+    assert await ref.fetch(client) is not None
+    await House.create(client, owner=ref)
+    await client.model(House).put(House(owner=Ref(ada)))  # type: ignore[arg-type]
+
+
+async def test_a_reference_to_an_instance_written_in_a_batch_or_a_transaction_is_not_refused(
+    client: bsonic.Client,
+) -> None:
+    for first in (True, False):  # the referenced instance queued before or after the one that refers to it
+        ada = Customer(name="Ada")
+        house = House(owner=Ref(ada))  # type: ignore[arg-type]
+        async with client.batch_writer() as batch:
+            if first:
+                batch.create(ada)
+            batch.create(house)
+            if not first:
+                batch.create(ada)
+        assert await Customer.get(client, ada.id) is not None
+        assert (await House.get(client, house.id)) is not None
+    # Not when it is not in the batch.
+    batch = client.batch_writer()
+    batch.create(House(owner=Ref(Customer(name="never"))))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match=NEVER):
+        await batch.flush()
+    assert len(batch) == 0  # the write that could not be prepared is dropped, as for any
+    async with client.transaction() as tx:
+        grace = Customer(name="Grace")
+        tx.create(grace).create(House(owner=Ref(grace)))  # type: ignore[arg-type]
+    assert await House.find(client, House.owner == grace.id).count() == 1  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match=NEVER):
+        async with client.transaction() as tx:
+            tx.create(House(owner=Ref(Customer(name="never"))))  # type: ignore[arg-type]
+
+
+async def test_pydantic_models_refuse_it_too(client: bsonic.Client) -> None:
+    with pytest.raises(ValidationError, match=NEVER):
+        await PHouse.create(client, owner=Customer(name="new"))
+    ada = await Customer.create(client, name="Ada")
+    assert (await PHouse.create(client, owner=ada)).owner.id == ada.id
+
+
+async def test_updates_of_a_batch_or_a_transaction_see_the_instances_it_writes(client: bsonic.Client) -> None:
+    house = await House.create(client, owner=Ref(await Customer.create(client, name="Ada")))
+    ada = Customer(name="new")
+    async with client.batch_writer() as batch:
+        batch.update(house, House.owner.set(Ref(ada)))  # type: ignore[arg-type]
+        batch.create(ada)
+    assert (await House.get(client, house.id)).owner.id == ada.id  # type: ignore[union-attr]
+    batch = client.batch_writer()
+    batch.update(house, House.owner.set(Ref(Customer(name="never"))))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match=NEVER):
+        await batch.flush()
+    grace = Customer(name="Grace")
+    async with client.transaction() as tx:
+        tx.create(grace).update(house, House.guests.append([Ref(grace)]))
+    with pytest.raises(ValidationError, match=NEVER):
+        await client.transaction().update(house, House.guests.append([Ref(Customer(name="x"))])).commit()
+
+
+async def test_a_document_read_or_built_from_a_stored_document_is_written(client: bsonic.Client) -> None:
+    ada = await Customer.create(client, name="Ada")
+    stored = Customer.from_document({"_id": ada.id, "name": "Ada"})
+    await House.create(client, owner=Ref(stored))
+
+
+class Party(bsonic.Model, collection="parties"):
+    guests: Attr[set[Ref[Customer]]] = field(default_factory=set)
+
+
+async def test_add_to_a_set_of_references_and_instances_written_since_the_action_was_built(
+    client: bsonic.Client,
+) -> None:
+    party = await Party.create(client)
+    fresh = Customer(name="x")
+    with pytest.raises(ValidationError, match=NEVER):
+        await client.model(Party).update(party.id, Party.guests.add([Ref(fresh)]))
+    # An instance written after the action was built, but before it is sent, is written.
+    house = await House.create(client, owner=Ref(await Customer.create(client, name="Ada")))
+    later = Customer(name="later")
+    action = House.owner.set(Ref(later))  # type: ignore[arg-type]
+    await Customer.create(client, name="later")  # another instance: later is still unwritten
+    with pytest.raises(ValidationError, match=NEVER):
+        await client.model(House).update_many(House.note == "", action)
+    await client.model(Customer).create(later)
+    assert (await client.model(House).update_many(House.note == "", action)).matched_count == 1
+    assert (await House.get(client, house.id)).owner.id == later.id  # type: ignore[union-attr]
+    await client.model(House).find_one_and_update(House.note == "", House.owner.set(Ref(later)))  # type: ignore[arg-type]
+    other = Customer(name="other")
+    action = House.owner.set(Ref(other))  # type: ignore[arg-type]
+    await client.model(Customer).create(other)
+    await client.model(House).find_one_and_update(House.note == "", action)

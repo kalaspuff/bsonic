@@ -139,6 +139,7 @@ class TypeSpec:
     """
 
     __slots__ = (
+        "_refs",
         "accepts",
         "bson",
         "check",
@@ -182,6 +183,14 @@ class TypeSpec:
         self.element = element
         self.inner = inner
         self.value_kind: ValueKind | None = None
+        self._refs: bool | None = None
+
+    def holds_refs(self) -> bool:
+        """Whether values of the type can hold a :class:`bsonic.Ref` (of a ``Ref`` type, or in an embedded document)."""
+        found = self._refs
+        if found is None:
+            found = self._refs = _may_hold_refs(self, set())
+        return found
 
     def encode(self, value: Any, what: object) -> EncodedValue:
         """``value`` (checked already) encoded as this type stores it, for a filter or an update.
@@ -1453,6 +1462,7 @@ class Schema:
     """
 
     __slots__ = (
+        "_refs",
         "abstract",
         "auto",
         "by_stored",
@@ -1497,9 +1507,43 @@ class Schema:
         self.hooks = hooks
         #: What bsonic knows of a pydantic model (``bsonic._pydantic.PydanticSchema``), or ``None``.
         self.pydantic: Any = None
+        self._refs: tuple[str, ...] | None = None
+
+    @property
+    def refs(self) -> tuple[str, ...]:
+        """The fields that may hold a :class:`bsonic.Ref`: of a ``Ref`` type, or embedding documents that have some.
+
+        Empty for most models, so that a write looks no further. Computed on first use: the
+        schemas of embedded documents are built by then.
+        """
+        found = self._refs
+        if found is None:
+            found = self._refs = tuple(
+                name for name, spec in self.fields.items() if _may_hold_refs(spec.type, {self.cls})
+            )
+        return found
 
     def __repr__(self) -> str:
         return f"<Schema of {self.cls.__name__}: {', '.join(self.fields)}>"
+
+
+def _kind_holds_ref(kind: Any) -> bool:
+    if not isinstance(kind, tuple):
+        return False
+    return kind[:1] == ("ref",) or any(_kind_holds_ref(part) for part in kind)
+
+
+def _may_hold_refs(spec: TypeSpec, seen: set[type]) -> bool:
+    """Whether values of the type can hold a reference: by its kind, or through an embedded document."""
+    if _kind_holds_ref(spec.kind):
+        return True
+    for document in spec.documents:
+        if document in seen:
+            continue
+        seen = {*seen, document}
+        if any(_may_hold_refs(field.type, seen) for field in schema_of(document).fields.values()):
+            return True
+    return False
 
 
 #: Classes whose schema is being built (a document that holds itself, directly or not).
