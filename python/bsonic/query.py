@@ -855,6 +855,13 @@ class Query[M: _Persistence]:
         the generator in the next iteration of the event loop; wrap it in
         ``contextlib.aclosing(query.pages())`` to close the cursor at once.
 
+        Unlike the cursor of ``async for`` over the query, a read that is cancelled (a timeout
+        around ``anext(pages)``) or fails (``CommandError`` with code 43, CursorNotFound, when a page took longer to
+        process than the server keeps an idle cursor, 10 minutes by default) ends the generator:
+        its next step raises ``StopAsyncIteration``, which is not the end of the result. A job that
+        must survive that stores each page's cursor and starts again from the last one with
+        ``query.after(cursor).pages()``.
+
         Raises:
             TypeError: As :meth:`page`, when ``pages()`` is called, before any request.
             ValueError: The query has a ``skip()``, which would apply to every page.

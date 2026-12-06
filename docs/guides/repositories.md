@@ -287,6 +287,12 @@ async for page in recent.pages():
   its last item (`None` when no document follows). A query that finds nothing has one empty page.
   Leaving the loop early closes the server cursor when Python finishes the generator (the next
   iteration of the event loop after a `break`); `contextlib.aclosing(recent.pages())` closes it at once.
+- Unlike iteration, `pages()` does not survive a failed read: one that is cancelled (a timeout
+  around `anext(pages)`) or fails, such as a `CommandError` with code 43 (CursorNotFound) after a page took longer to process
+  than the server keeps an idle cursor (10 minutes by default), ends the generator, and its next step
+  raises `StopAsyncIteration`, which is not the end of the result. A job that must survive that keeps
+  the cursor of each page it finished and starts again with `recent.after(cursor).pages()`; the loop
+  of `after(cursor).page()` holds no cursor between pages.
 - bsonic adds `_id` to the sort, in the direction of the last key, so the order is total.
 - The cursor holds the sort values of the page's last document, as BSON, and a fingerprint of the
   order. `after()` refuses a cursor of another order, one that bsonic did not write, or one whose
