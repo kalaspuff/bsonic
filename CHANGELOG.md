@@ -74,6 +74,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A write leaves the containers of a native model as stored**: a datetime, timedelta, `float` or
+  `Decimal` put into a list, dict or set in place (`item.times.append(moment)`, `item.weights.append(3)`),
+  or into an embedded document's container, stayed as the program made it on the instance after
+  `create()`, `put()`, `save()` or a batch (a microsecond datetime stayed at 123456 µs while the
+  document held 123000, and the instance differed from a re-read). The instance now holds what a read
+  returns, as `PydanticModel` instances already did; only models that have such fields look
+  ([#161](https://github.com/kalaspuff/bsonic/issues/161)).
 - **A write of a model that holds a `Ref` to an instance that was never written is refused**:
   `create()`, `put()`, `save()`, `update()` (a `set()` or an append of the reference), batches and
   transactions raise `ValidationError` naming the field and saying to create the referenced

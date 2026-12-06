@@ -575,3 +575,12 @@ def test_only_models_that_can_hold_what_a_write_fixes_look_for_it() -> None:
     assert [name for name, _ in bsonic._schema.schema_of(Tree).forms] == ["root"]
     assert bsonic._schema.schema_of(Account).forms  # shapes: documents that hold floats
     assert not bsonic._schema.schema_of(Address).forms
+
+
+async def test_a_batch_write_leaves_the_containers_as_stored(models: bsonic.Client) -> None:
+    repository = models.model(Series)
+    moment = datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=UTC)
+    series = Series()
+    edit_in_place(series, moment)
+    await repository.batch_create([series])
+    assert_stored_form(series, moment)

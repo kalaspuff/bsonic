@@ -17,6 +17,7 @@ from bsonic._schema import Schema, _check_decimal, _check_float, schema_of
 from bsonic.attributes import MISSING
 
 #: The kinds whose values a read returns differently from how a program may hold them.
+_UTC = _dt.UTC
 _LEAVES = frozenset({"datetime", "timedelta", "float", "decimal", "any"})
 _SEQUENCES = frozenset({"list", "tuple", "set", "frozenset"})
 
@@ -92,10 +93,19 @@ def _fix(kind: Any, value: Any) -> Any:
     if form == "list":
         if type(value) is list:
             inner = kind[1]
-            for position, item in enumerate(value):
-                fixed = _fix(inner, item)
-                if fixed is not item:
-                    value[position] = fixed
+            if inner == "datetime":  # the common case, looked at without a call per item
+                for position, item in enumerate(value):
+                    if item.__class__ is not _dt.datetime or item.tzinfo is not _UTC or item.microsecond % 1000:
+                        value[position] = _fix_leaf("datetime", item)
+            elif inner == "float":
+                for position, item in enumerate(value):
+                    if item.__class__ is not float:
+                        value[position] = _fix_leaf("float", item)
+            else:
+                for position, item in enumerate(value):
+                    fixed = _fix(inner, item)
+                    if fixed is not item:
+                        value[position] = fixed
         return value
     if form == "dict":
         if type(value) is dict:
