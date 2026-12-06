@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::RwLock;
 
+use pyo3::PyTraverseError;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::gc::PyVisit;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyString, PyTuple, PyType};
 
@@ -490,6 +492,86 @@ pub struct Pydantic {
     pub problems: Py<PyAny>,
 }
 
+// ---- the garbage collector ------------------------------------------------------------------
+
+// A plan refers to its class, and the class to its plan (through its schema): the collector frees
+// a class nothing else refers to only if it sees that cycle, through `DocumentPlan::__traverse__`,
+// which visits every Python object a plan holds. A plan's references never change once defined,
+// so it has no `__clear__`: the collector breaks the cycle by clearing the class's dictionary.
+
+impl Kind {
+    fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        match self {
+            Self::Any
+            | Self::Str
+            | Self::Int
+            | Self::Float
+            | Self::Bool
+            | Self::Bytes
+            | Self::DateTime
+            | Self::Date
+            | Self::TimeDelta
+            | Self::Uuid
+            | Self::ObjectId
+            | Self::Decimal => Ok(()),
+            Self::Enum(choices) | Self::Literal(choices) => {
+                visit.call(&choices.class)?;
+                choices.by_tag.values().try_for_each(|value| visit.call(value))
+            }
+            Self::List(inner)
+            | Self::Tuple(inner)
+            | Self::Set(inner)
+            | Self::FrozenSet(inner)
+            | Self::Dict(inner)
+            | Self::Optional(inner) => inner.traverse(visit),
+            Self::Document(plan) => visit.call(plan),
+            Self::Union(union) => union.members.iter().try_for_each(|member| member.traverse(visit)),
+            Self::Tagged(tagged) => tagged.plans.values().try_for_each(|plan| visit.call(plan)),
+            Self::Codec(codec) => {
+                visit.call(&codec.codec)?;
+                codec.inner.traverse(visit)
+            }
+            Self::Ref(reference) => {
+                visit.call(&reference.model)?;
+                reference.inner.traverse(visit)
+            }
+        }
+    }
+}
+
+impl Body {
+    fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for field in &self.fields {
+            visit.call(&field.name)?;
+            visit.call(&field.key_str)?;
+            field.kind.traverse(visit)?;
+            if let Missing::Value(value) | Missing::Factory(value) = &field.missing {
+                visit.call(value)?;
+            }
+        }
+        visit.call(&self.extra_slot)?;
+        visit.call(&self.raw_slot)?;
+        if let Some(entities) = &self.entities {
+            // Never waits: a thread that registers an entity may hold the lock (and what it
+            // replaces may be freed there). The plans it holds then go unvisited this time, and
+            // the collector frees their cycle on a later pass.
+            if let Some(plans) = entities.plans.try_read() {
+                plans.values().try_for_each(|plan| visit.call(plan))?;
+            }
+        }
+        if let Some((_, value)) = &self.entity {
+            visit.call(value)?;
+        }
+        if let Some(pydantic) = &self.pydantic {
+            visit.call(&pydantic.validate)?;
+            pydantic.inputs.iter().try_for_each(|input| visit.call(input))?;
+            visit.call(&pydantic.error)?;
+            visit.call(&pydantic.problems)?;
+        }
+        visit.call(&self.check)
+    }
+}
+
 /// How the documents of one class are read and written.
 #[pyclass(frozen, module = "bsonic._core", name = "DocumentPlan")]
 pub struct DocumentPlan {
@@ -679,5 +761,14 @@ impl DocumentPlan {
 
     fn __repr__(&self) -> String {
         format!("<bsonic.DocumentPlan of {}>", self.name)
+    }
+
+    /// The Python objects the plan holds, for the garbage collector (see [`Body::traverse`]).
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.cls)?;
+        match self.body.get() {
+            Some(body) => body.traverse(&visit),
+            None => Ok(()),
+        }
     }
 }

@@ -321,6 +321,10 @@ defaults, and the plans of the documents it embeds ([ADR 0010](adr/0010-models-i
   decoded, one document at a time. Their values live in `__dict__`, and bsonic's own state in
   slots of `PydanticModel`. Types that bsonic does not store itself are codecs that store
   pydantic's JSON form of the value.
+* **Lifetime**: a plan holds its class, and the class holds its plan through its schema. Plans
+  show Python's garbage collector every object they hold (`__traverse__`), so a model class that
+  nothing else refers to (one defined in a function, say) is freed with its plan. They hold only
+  references set once, so the collector breaks such a cycle by clearing the class.
 
 ### Queries and updates
 

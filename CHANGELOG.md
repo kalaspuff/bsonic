@@ -166,6 +166,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **Model classes are freed**: a model class (or embedded document class) that nothing refers to
+  any more, such as one a function or a factory defines, is freed by Python's garbage collector,
+  with its schema. bsonic's native description of its fields referred to the class in a cycle the
+  collector could not see, so every such class stayed alive for the life of the process
+  ([#98](https://github.com/kalaspuff/bsonic/issues/98)). A client keeps the models it was used with
+  for as long as it lives, and a polymorphic model keeps its subclasses' entities.
 - **fork()**: a child process forked while bsonic's runtime threads were ending cancelled writes
   could hang as it started, inside `os.fork()`: its after-fork hook locked the trackers of
   cancelled calls and detached writes, which one of the parent's threads could have held at that
