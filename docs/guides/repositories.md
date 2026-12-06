@@ -561,7 +561,35 @@ order = await orders.find_one_and_update(
 gone = await orders.find_one_and_delete(Order.status == "cancelled", sort=Order.placed_at)
 updated = await users.update_many(User.age < 18, User.visits.set(0))  # .matched_count, .modified_count
 removed = await users.delete_many(User.visits == 0)  # how many
+visit = await users.update_many(
+    User.email == "ada@example.com", User.name.set_on_insert("Ada"), User.visits.increment(), upsert=True
+)  # inserts one document when none matches: visit.upserted_id
 ```
+
+A query writes the documents it finds too: `Query.update(*actions)` and `Query.delete()` are
+`update_many()` and `delete_many()` with the query's filter, and return what they return.
+
+<!-- check -->
+```python
+archived = await users.find(User.visits == 0).update(User.age.set(None))  # an UpdateResult
+removed = await users.find(User.visits == 0, User.age == None).delete()  # how many
+```
+
+A query that has a `sort()`, `skip()`, `limit()`, a projection (`only()`, `exclude()`) or another
+setting of a read is refused with `ValueError`, before anything is sent: an `updateMany` or
+`deleteMany` follows none of them, and bsonic does not ignore them silently (read the ids with
+`ids()` to write some of the documents, and write by id). A query without a condition is refused
+too, since it would write every document: say so with the repository's
+`update_many(bsonic.raw_filter({}), ...)`, or `find(bsonic.raw_filter({})).delete()`. `hint()` and
+`comment()` go with the write, and the query of a polymorphic subclass writes its own entities
+only ([below](#polymorphic-models)).
+
+With `upsert=True`, `update_many()` inserts one document when none matches, as `update(id, ...,
+upsert=True)` does: the filter's equalities, the actions and the defaults of the other fields
+(`$setOnInsert`) make it, and a required field that nothing gives is refused, as are a filter or
+an action that would make only part of a field (`ValueError`). `upserted_id` of the result holds
+its id. A transaction registers the same writes by filter
+([Transactions](transactions-and-sessions.md)).
 
 They run no instance hooks. `find_one_and_update()` returns the document after the update unless
 `return_document="before"`, while a collection's `find_one_and_update()` returns it before by

@@ -214,6 +214,8 @@ class _Prepared:
     update: Any = None
     array_filters: list[dict[str, Any]] | None = None
     upsert: bool = False
+    #: An update or a delete of every document its filter matches (``update_many``, ``delete_many``).
+    multi: bool = False
     #: The document as the write leaves it (create, put, save), which the instance is bound to.
     document: RawDocument | None = None
     #: The automatic fields the write sets on the instance, by attribute name.
@@ -241,8 +243,8 @@ class _Prepared:
             assert self.document is not None
             return ("replace", database, name, filter, self.document, True)
         if self.kind == "delete":
-            return ("delete", database, name, filter, False)
-        return ("update", database, name, filter, self.update, self.upsert, self.array_filters, False)
+            return ("delete", database, name, filter, self.multi)
+        return ("update", database, name, filter, self.update, self.upsert, self.array_filters, self.multi)
 
     @property
     def conditional(self) -> bool:
@@ -262,7 +264,7 @@ class _Prepared:
 
     async def duplicate(self, error: DuplicateKeyError, what: str) -> BsonicError:
         """The error of the write, which a unique index refused (read outside its transaction, which that aborted)."""
-        if self.upsert and self.kind == "update" and error.index_name == "_id_":
+        if self.upsert and self.kind == "update" and not self.multi and error.index_name == "_id_":
             # The document exists, and the filter's other conditions do not hold.
             return await self.refusal(what, refused=True)
         sent = self.document if self.kind in ("create", "put", "save") else None
@@ -1792,12 +1794,7 @@ class Repository[M: _Persistence]:
         instance = write.instance
         kind = write.info
         if write.unwritten:
-            held = [
-                (path, found)
-                for path, found in write.unwritten
-                if not is_bound(found) and id(found) not in (queued or ())
-            ]
-            refuse_unwritten(write.cls, held)
+            self._check_unwritten(write, queued)
         if instance is not None:
             _refuse_read_only(instance, "update")
             await _run_hooks(instance, kind.schema, "before_update")
@@ -1826,6 +1823,16 @@ class Repository[M: _Persistence]:
                 partial.update(parts)
             self._complete(write.update, write.cls, kind, instance, frozenset(given), partial)
         return write
+
+    def _check_unwritten(self, write: _Prepared, queued: Container[int] | None) -> None:
+        """Refuses an update whose actions hold a reference to an instance never written (not a ``queued`` one)."""
+        if write.unwritten:
+            held = [
+                (path, found)
+                for path, found in write.unwritten
+                if not is_bound(found) and id(found) not in (queued or ())
+            ]
+            refuse_unwritten(write.cls, held)
 
     def _stored_update(self, write: _Prepared, method: str) -> None:
         """Adds the new values of the stored properties that an update of an instance changes, or refuses it.
@@ -2402,30 +2409,95 @@ class Repository[M: _Persistence]:
             data = await self.collection._find_and_modify_raw(query, sort=_sort(sort, model))
             return None if data is None else self._deleted(data)
 
-    async def update_many(self, filter: Condition | bool, /, *actions: UpdateAction) -> UpdateResult:
+    async def update_many(
+        self, filter: Condition | bool, /, *actions: UpdateAction, upsert: bool = False
+    ) -> UpdateResult:
         """Applies update actions to every document that meets ``filter`` (no instance hooks).
 
         Guards of the actions join the filter: documents whose field an action would take out of
         its bounds are left alone. It is not a retryable write.
 
+        With ``upsert``, a filter that matches nothing inserts one document, as ``update(id,
+        ..., upsert=True)`` does: from the filter's equalities, the actions, and the defaults of
+        the other fields (``$setOnInsert``); a field without a default that nothing gives is
+        refused.
+
+        Example::
+
+            result = await stats.update_many(Stat.day == day, Stat.views.increment(), upsert=True)
+            result.upserted_id  # the id of the document it inserted, or None
+
+        Args:
+            filter: Which documents.
+            actions: Update actions.
+            upsert: Insert a document when none matches.
+
         Returns:
-            How many documents matched and how many changed.
+            How many documents matched and how many changed, and the id of an inserted document.
 
         Raises:
             UniqueConstraintError: A unique index refused a document's new value (the documents
                 updated before it keep their change).
+            ValueError: An upsert would leave a field without a value, or an action or the filter
+                changes part of a field that an insert would create with that part only.
+            TypeError: An upsert takes a ``raw_pipeline()``.
+        """
+        write = self._plan_update_many(filter, actions, upsert, "update_many")
+        return await self._send_update_many(write)
+
+    def _plan_update_many(
+        self,
+        filter: Condition | bool,
+        actions: Sequence[UpdateAction | RawPipeline],
+        upsert: bool,
+        method: str,
+        unwritten: list[tuple[str, Any]] | None = None,
+    ) -> _Prepared:
+        """The update of every document that meets ``filter``, checked and completed (it runs no hooks).
+
+        ``unwritten`` (a list) takes the references that the actions hold to instances never
+        written, for the caller to refuse when it sends the write; without it they are refused.
         """
         model = self.model_class
         kind = self._kind(model)
-        _refuse_stored(kind, model, "update_many()")
-        update, array_filters, guards = self._compile_update(actions, model, kind)
+        _refuse_stored(kind, model, f"{method}()")
+        update, array_filters, guards = self._compile_update(actions, model, kind, unwritten)
         document = compile_filter(_condition(filter), model)
         guard_filters = [compile_filter(guard, model) for guard, _ in guards]
         query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
+        if upsert:
+            given, partial = _equalities(document, kind)
+            self._complete(update, model, kind, None, given, partial)
+        return _Prepared(
+            "update",
+            self,
+            model,
+            kind,
+            None,
+            id_value=MISSING,
+            filter=query,
+            update=update,
+            array_filters=array_filters or None,
+            upsert=upsert,
+            multi=True,
+            unwritten=unwritten if unwritten is not None else [],
+        )
+
+    async def _send_update_many(
+        self, write: _Prepared, *, hint: str | dict[str, Any] | None = None, comment: str | None = None
+    ) -> UpdateResult:
+        assert write.filter is not None
         try:
-            return await self.collection.update_many(query, update, array_filters=array_filters or None)
+            return await self.collection.update_many(
+                write.filter,
+                write.update,
+                upsert=write.upsert,
+                array_filters=write.array_filters,
+                hint=hint,
+                comment=comment,
+            )
         except DuplicateKeyError as error:
-            raise await self._duplicate(model, MISSING, error) from error
+            raise await self._duplicate(write.cls, MISSING, error) from error
 
     async def delete_many(self, filter: Condition | bool, /) -> int:
         """Deletes every document that meets ``filter`` (no instance hooks) and returns how many.
@@ -2433,8 +2505,19 @@ class Repository[M: _Persistence]:
         To delete every document of the model, pass ``bsonic.raw_filter({})``. It is not a
         retryable write.
         """
-        query = self._scoped(compile_filter(_condition(filter), self.model_class))
-        result = await self.collection.delete_many(query)
+        return await self._send_delete_many(self._plan_delete_many(filter))
+
+    def _plan_delete_many(self, filter: Condition | bool) -> _Prepared:
+        """The delete of every document that meets ``filter``, checked (it runs no hooks)."""
+        model = self.model_class
+        query = self._scoped(compile_filter(_condition(filter), model))
+        return _Prepared("delete", self, model, self._kind(model), None, id_value=MISSING, filter=query, multi=True)
+
+    async def _send_delete_many(
+        self, write: _Prepared, *, hint: str | dict[str, Any] | None = None, comment: str | None = None
+    ) -> int:
+        assert write.filter is not None
+        result = await self.collection.delete_many(write.filter, hint=hint, comment=comment)
         return result.deleted_count
 
     # ---- batches ---------------------------------------------------------------------------------

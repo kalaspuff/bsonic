@@ -1315,6 +1315,13 @@ removed = await users.delete_many(User.active == False)  # a count
 - `find_one_and_update(..., upsert=True)` completes the document as `update()` does, with the
   filter's equalities, and an id from the id field's default.
 - `delete_many()` takes a condition: `bsonic.raw_filter({})` deletes every document.
+- `update_many(..., upsert=True)` completes the inserted document as `find_one_and_update(..., upsert=True)`
+  does. `Query.update(*actions)` and `Query.delete()` are `update_many()` and `delete_many()` with the
+  query's filter (and its `hint()` and `comment()`): a query with `sort()`, `skip()`, `limit()`, a
+  projection or another setting that an `updateMany` or `deleteMany` would ignore, or without a
+  condition, is refused before any request. `tx.update_many()` and `tx.delete_many()` register the
+  same writes in a transaction ([section 7](#7-transactions-and-sessions)), taking the model from the
+  paths of the filter and actions, or from `model=`.
 - On a sharded model and a 7.0 server, `find_one_and_update()` and `find_one_and_delete()` need
   the full shard key in the filter ([section 3.12](#312-shard-keys)).
 - `update_many()` and `delete_many()` are not retryable writes ([retryable writes][retryable-writes]).

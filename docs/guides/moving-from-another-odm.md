@@ -477,7 +477,7 @@ What the old ODM did implicitly becomes one explicit call:
   become a DataLoader over `fetch_refs()` ([Web applications](web-applications.md#with-references)).
 - **Saving in cascade** becomes a `save()` of each changed instance, in `client.transaction()` when
   they must change together.
-- **Deleting in cascade** becomes a delete of what refers to it: `delete_many(bsonic.attr(Invoice.customer) == ada)`.
+- **Deleting in cascade** becomes a delete of what refers to it: `delete_many(bsonic.attr(Invoice.customer) == ada)`, and `tx.delete_many(...)` next to `tx.delete(ada)` in `client.transaction()` when it must go together with the rest.
 
 A reference stored as the plain id (what most ODMs and drivers store) reads as it is. A DBRef
 (`{"$ref": ..., "$id": ...}`) does not: an upgrade keeps its id, as above, and the next `save()`
@@ -586,7 +586,7 @@ and queries with keyword lookups (`age__gte=18`). The plan above applies with th
 | `.order_by("-created", "name")`, `qs[10:20]` | `.sort(User.created.desc(), User.name)`, `.skip(10).limit(10)`; for long lists `.page_size(20).page()` and `.after(page.cursor)` |
 | `.only("a")`, `.exclude("b")`, `.as_pymongo()`, `.scalar()` | `.only(User.a)`, `.exclude(User.b)`, `.raw()`, `.project(Smaller)`, `.ids()`, `.distinct(User.a)` |
 | `.get()`, `.first()`, `.count()`, `DoesNotExist` | `.one()`, `.first()`, `.count()`, `DocumentNotFoundError` (`get_or_raise(id)`); `.one()` of several raises `ValueError` |
-| `.update(set__a=1, inc__n=1)`, `modify()` | `repo.update_many(cond, User.a.set(1), User.n.increment())`, `await user.update(...)`, `find_one_and_update(...)` |
+| `.update(set__a=1, inc__n=1)`, `modify()` | `Model.find(client, cond).update(User.a.set(1), User.n.increment())`, `repo.update_many(cond, ..., upsert=True)`, `await user.update(...)`, `find_one_and_update(...)` |
 | `push__tags=`, `pull__tags=`, `add_to_set__tags=`, positional `set__items__S__qty=` | `User.tags.push(x)`, `.pull(x)`, `.add({x})` on a `set[str]` field, `Order.items.where(Item.sku == "a").qty.set(5)` |
 | `pre_save`, `post_save`, `pre_delete`, `post_delete`, `clean()` | `@bsonic.before_save`, `after_save`, `before_delete`, `after_delete` on the model; `@bsonic.validator` for `clean()`. No `pre_init` and `post_init` |
 | `save()` after changing a list in place | The same: bsonic tracks in-place changes of lists, dicts and embedded documents, and `save()` sends them |
@@ -661,14 +661,11 @@ class Review(bsonic.Model, collection="reviews"):
 async def delete_author(client: bsonic.Client, author: Author) -> None:
     """CASCADE: the author's books and their reviews go with the author, in one transaction."""
 
-    async def run(session: bsonic.Session) -> None:
-        books = session.model(Book)
-        for book in await books.find(Book.author == author).all():
-            await session.model(Review).delete_many(Review.book == book)  # CASCADE (two levels)
-        await books.delete_many(Book.author == author)  # CASCADE
-        await session.model(Author).delete(author)  # through the session: author.delete() would use the client's
-
-    await client.run_transaction(run)
+    books = await Book.find(client, Book.author == author).all()
+    async with client.transaction() as tx:
+        tx.delete_many(Review.book.is_in(books))  # CASCADE (two levels)
+        tx.delete_many(Book.author == author)  # CASCADE
+        tx.delete(author)
 
 
 async def delete_author_denied(client: bsonic.Client, author: Author) -> None:
@@ -733,11 +730,11 @@ Beanie is pydantic-based and async, so its models carry over closely: a Beanie `
 | `use_revision`, `revision_id`, `ReplaceError` | `bsonic.version()` field, `VersionConflictError` from `save()`, `delete()` and `update()` of a stale instance; `put()` does not check it (as `ignore_revision=True`) |
 | `Link[T]`, `fetch_links=True`, `nesting_depth`, `WriteRules`, `DeleteRules`, `BackLink` | `Ref[T]` stored as the id: `await ref.fetch()`, `bsonic.fetch_refs()`, `lookup()`; cascades are explicit ([below](#links-fetch_links-and-cascades)) |
 | `update(Set({User.age: 3}))`, `Inc`, `Push`, `AddToSet`, `Pull`, `Unset`, `CurrentDate`, `Rename` | `await user.update(User.age.set(3), User.n.increment())`: `set`, `remove`, `increment`, `append`, `prepend`, `pull`, `add` (on `set[...]` fields), `add_to_set` (on lists), `set_now` (`$currentDate`), `rename_from` and `rename_to` (`$rename`), `min`, `max`, `mul`. `$bit` and the other operators stay `bsonic.raw_update({...})` |
-| `find(...).update_many(...)`, `.delete()` | `client.model(User).update_many(cond, ...)`, `.delete_many(cond)` |
+| `find(...).update_many(...)`, `.delete()` | `User.find(client, cond).update(...)`, `.delete()` (or `client.model(User).update_many(cond, ...)`, `.delete_many(cond)`); `tx.update_many(cond, ...)` and `tx.delete_many(cond)` in `client.transaction()` |
 | `before_event(Insert)`, `after_event(Save, Update)`, `skip_actions` | `@bsonic.before_save` (create, put, save: `self.is_loaded` is False on insert), `before_update`, `before_delete`, `after_*`, `after_load`. Writes by id or filter run no instance hooks; there is no `skip_actions` |
 | `Settings.is_root`, `class_id`, `UnionDoc` | `type_attribute="_class_id"` and `entity="Vehicle.Car"` ([below](#inheritance-and-_class_id)); a union of unrelated models is a base with entities |
 | `bulk_writer`, `BulkWriter()` | `client.batch_writer()` |
-| `async with await session.start_transaction()` and `session=` on each call | `async with client.transaction() as tx:` registers writes (`tx.create`, `tx.update`, `tx.delete`), or `client.run_transaction(fn)` and `Model.get(session, id)` |
+| `async with await session.start_transaction()` and `session=` on each call | `async with client.transaction() as tx:` registers writes (`tx.create`, `tx.update`, `tx.delete`, `tx.delete_many`), or `client.run_transaction(fn)` and `Model.get(session, id)` |
 | `keep_nulls=False` | Not available: `None` is stored as null |
 | `Settings.use_cache` | No query cache by design; [Patterns](patterns.md) caches by id |
 | `Settings.timeseries`, `is_view`, `DocumentWithSoftDelete` | Create time series collections and views with `client.database(...).command({"create": ...})` and read them with a model; soft deletes are a repository method ([Patterns](patterns.md)) |

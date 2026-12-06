@@ -1814,3 +1814,99 @@ async def test_add_to_set_set_now_and_rename_through_update_of_ids_and_instances
     stored = await models.collection("visits").find_one({"_id": id})
     assert stored is not None
     assert stored["seen"].replace(tzinfo=UTC) == visit.seen
+
+
+# ---- writes by filter: Query.update(), Query.delete(), update_many(upsert=True) -----------------
+
+
+async def test_update_many_upserts_with_the_defaults_of_an_insert(models: bsonic.Client) -> None:
+    users = models.model(User)
+    result = await users.update_many(
+        User.email == "ada@example.com", User.name.set("Ada"), User.visits.increment(), upsert=True
+    )
+    assert (result.matched_count, result.modified_count) == (0, 0)
+    assert result.upserted_id is not None
+    ada = await users.get_or_raise(result.upserted_id)
+    assert (ada.email, ada.name, ada.visits, ada.country, ada.tags) == ("ada@example.com", "Ada", 1, "SE", [])
+    assert abs(ada.created_at - ada.updated_at).total_seconds() < 5  # both stamped by the upsert
+    assert len(ada.version) == 16
+    # The next call finds it, and updates it: created_at stays.
+    result = await users.update_many(
+        User.email == "ada@example.com", User.name.set("Ada L"), User.visits.increment(), upsert=True
+    )
+    assert (result.matched_count, result.modified_count, result.upserted_id) == (1, 1, None)
+    again = await users.get_or_raise(ada.id)
+    assert (again.name, again.visits, again.created_at) == ("Ada L", 2, ada.created_at)
+    assert await users.find().count() == 1
+    # Without upsert, nothing is inserted.
+    result = await users.update_many(User.email == "none@example.com", User.name.set("X"))
+    assert (result.matched_count, result.upserted_id) == (0, None)
+    assert await users.find().count() == 1
+
+
+async def test_update_many_upserts_of_a_subclass_make_documents_of_its_entity(models: bsonic.Client) -> None:
+    dogs = models.model(Dog)
+    result = await dogs.update_many(Dog.name == "Rex", Dog.tricks.increment(2), upsert=True)
+    assert result.upserted_id is not None
+    document = await stored(models, Dog, result.upserted_id)
+    assert (document["name"], document["tricks"], document["_type"]) == ("Rex", 2, "dog")
+
+
+async def test_queries_update_and_delete_the_documents_they_find(models: bsonic.Client) -> None:
+    users = models.model(User)
+    for index in range(4):
+        await users.create(User(email=f"u{index}@example.com", name=f"U{index}", age=index % 2))
+    result = await users.find(User.age == 0).update(User.visits.increment(3))
+    assert (result.matched_count, result.modified_count) == (2, 2)
+    assert sorted(user.visits for user in await users.find().all()) == [0, 0, 3, 3]
+    # Conditions given in several calls all hold; the actions' guards join them.
+    result = await users.find(User.age == 0).filter(User.email == "u0@example.com").update(User.visits.increment(8))
+    assert result.matched_count == 0  # 3 + 8 is beyond le=10: its guard leaves it alone
+    assert await users.find(User.age == 0).filter(User.email == "u0@example.com").delete() == 1
+    assert await users.find(User.age == 1).delete() == 2
+    assert [user.email for user in await users.find().all()] == ["u2@example.com"]
+    # An explicit filter for every document.
+    assert await users.find(bsonic.raw_filter({})).delete() == 1
+    assert await users.find().count() == 0
+
+
+async def test_queries_of_a_subclass_write_its_entities_only(models: bsonic.Client) -> None:
+    await models.model(Dog).create(Dog(name="Rex"))
+    await models.model(Puppy).create(Puppy(name="Pip"))
+    await models.model(Cat).create(Cat(name="Tom"))
+    animals = models.model(Animal)
+    result = await models.model(Dog).find(Dog.name != "x").update(Dog.tricks.increment())
+    assert result.matched_count == 2  # the dog and the puppy
+    assert (await models.model(Cat).find(Cat.name == "Tom").update(Cat.lives.decrement())).matched_count == 1
+    assert await models.model(Dog).find(Dog.name == "Tom").delete() == 0  # Tom is a cat
+    assert await models.model(Dog).find(Dog.name != "x").delete() == 2
+    assert [animal.name for animal in await animals.find().all()] == ["Tom"]
+
+
+async def test_queries_send_their_hint_and_comment_with_the_write(models: bsonic.Client) -> None:
+    users = models.model(User)
+    await users.create(User(email="a@example.com", name="A"))
+    await users.collection.create_index({"name": 1}, name="by_name")
+    assert (
+        await users.find(User.name == "A").hint("by_name").comment("cleanup").update(User.visits.increment())
+        is not None
+    )
+    assert await users.find(User.name == "A").hint({"name": 1}).comment("cleanup").delete() == 1
+    with pytest.raises(bsonic.BsonicError):
+        await users.find(User.name == "A").hint("no_such_index").delete()
+
+
+async def test_a_session_repository_writes_by_query_in_its_transaction(models: bsonic.Client, topology: str) -> None:
+    if topology == "standalone":
+        pytest.skip("transactions need a replica set or a sharded cluster")
+    users = models.model(User)
+    await users.collection.database.command({"create": users.collection.name})
+    await users.create(User(email="a@example.com", name="A"))
+
+    async def work(session: bsonic.Session) -> None:
+        assert await session.model(User).find(User.name == "A").delete() == 1
+        raise RuntimeError("abort")
+
+    with pytest.raises(RuntimeError, match="abort"):
+        await models.run_transaction(work)
+    assert await users.find().count() == 1  # the delete was part of the aborted transaction

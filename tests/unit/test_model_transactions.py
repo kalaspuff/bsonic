@@ -183,3 +183,71 @@ def test_cancellation_errors_pickle_and_copy_with_their_reasons() -> None:
         assert twin.cancellation_reasons[0].target == "a1"
         assert isinstance(twin.errors[0], bsonic.VersionConflictError)
         assert twin.errors[0].expected_version == "v1"
+
+
+def test_writes_by_filter_take_their_model_from_the_paths_and_send_nothing(client: bsonic.Client) -> None:
+    tx = client.transaction()
+    tx.update_many(Account.owner == "ada", Account.balance.increment(1))
+    tx.delete_many(Log.text == "old")
+    tx.update_many(bsonic.raw_filter({"owner": "x"}), Account.balance.set(0))  # the actions' paths tell the model
+    tx.delete_many(bsonic.raw_filter({}), model=Log)
+    assert len(tx) == 4
+    assert [step.kind for step in tx._steps] == ["update_many", "delete_many", "update_many", "delete_many"]
+    assert [step.model for step in tx._steps] == [Account, Log, Account, Log]
+    assert [step.operation for step in tx._steps][:2] == ["update_many Account", "delete_many Log"]
+    update, delete = (step.plan for step in tx._steps[:2])
+    assert update is not None
+    assert delete is not None
+    assert update.multi
+    request: tuple[Any, ...] = update.request("app", "accounts")
+    assert (request[0], request[7]) == ("update", True)  # many
+    deletion: tuple[Any, ...] = delete.request("app", "logs")
+    assert (deletion[0], deletion[4]) == ("delete", True)
+
+
+def test_writes_by_filter_refuse_what_they_cannot_place_or_send(client: bsonic.Client) -> None:
+    tx = client.transaction()
+    with pytest.raises(TypeError, match=r"tx\.delete_many\(\) cannot tell the model of a filter that has no path"):
+        tx.delete_many(bsonic.raw_filter({}))
+    with pytest.raises(TypeError, match=r"tx\.update_many\(\) cannot tell the model"):
+        tx.update_many(bsonic.raw_filter({}), bsonic.raw_update({"$set": {"a": 1}}))
+    with pytest.raises(TypeError, match="paths of its filter and actions are of Account, Log models"):
+        tx.update_many(Account.owner == "ada", Log.text.set("x"))
+    with pytest.raises(TypeError, match="paths of its filter and actions are of Account, Log models"):
+        tx.delete_many((Account.owner == "ada") | (Log.text == "x"))
+    with pytest.raises(TypeError, match="a path of Account, not of Log"):
+        tx.delete_many(Account.owner == "ada", model=Log)
+    with pytest.raises(TypeError, match="a path of Log, not of Account"):
+        tx.update_many(Account.owner == "ada", Log.text.set("x"), model=Account)
+    with pytest.raises(TypeError, match="model= takes a model class"):
+        tx.delete_many(Account.owner == "ada", model=dict)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="not a boolean"):
+        tx.delete_many(Account.owner == "ada" and Account.balance > 1)
+    with pytest.raises(ValueError, match="needs an action"):
+        tx.update_many(Log.text == "x")
+    with pytest.raises(ValueError, match="without owner, which has no default"):
+        tx.update_many(Account.balance == 1, Account.balance.set(2), upsert=True)
+    with pytest.raises(TypeError, match="not a raw_pipeline"):
+        tx.update_many(Account.owner == "a", bsonic.raw_pipeline([{"$set": {"a": 1}}]), upsert=True)
+    assert len(tx) == 0
+
+
+async def test_writes_by_filter_refuse_a_committed_transaction(client: bsonic.Client) -> None:
+    tx = client.transaction()
+    await tx.commit()  # nothing registered: nothing sent
+    with pytest.raises(RuntimeError, match=r"tx\.update_many\(\): this transaction was committed already"):
+        tx.update_many(Log.text == "x", Log.text.set("y"))
+    with pytest.raises(RuntimeError, match=r"tx\.delete_many\(\): this transaction was committed already"):
+        tx.delete_many(Log.text == "x")
+
+
+def test_an_upsert_by_filter_in_a_transaction_holds_the_defaults_an_insert_needs(client: bsonic.Client) -> None:
+    tx = client.transaction()
+    tx.update_many(Account.owner == "ada", Account.balance.increment(5), upsert=True)
+    plan = tx._steps[0].plan
+    assert plan is not None
+    assert plan.upsert
+    inserts = plan.update["$setOnInsert"]
+    assert "owner" not in inserts  # the filter's equality gives it
+    assert "balance" not in inserts  # the update gives it
+    assert set(inserts) == {"_id"}
