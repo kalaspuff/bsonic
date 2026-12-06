@@ -37,6 +37,7 @@ EXPECTED: dict[str, Callable[[Any], bool]] = {
         and "db.client.connection.count" in result["metrics"]
     ),
     "transactions": lambda balances: balances == {"ada": 80, "bank": 0, "grace": 40},
+    "repository_pattern": lambda result: result == {"in_stock": ["Tea"], "tea": 3, "orders": [(2, "cancelled")]},
     "model_aggregation": lambda result: (
         result
         == {
@@ -100,6 +101,7 @@ SERVER_ONLY = {"change_streams": "change streams"}
 #: What an example returns on a standalone server, where it differs (no transactions).
 STANDALONE: dict[str, Callable[[Any], bool]] = {
     "transactions": lambda balances: balances is None,
+    "repository_pattern": lambda result: result is None,
     "change_streams": lambda reported: reported is None,
 }
 
