@@ -25,6 +25,8 @@ def test_every_error_derives_from_the_base_class() -> None:
 def test_the_hierarchy_groups_errors_by_what_to_do() -> None:
     assert issubclass(errors.InvalidDocumentError, errors.ValidationError)
     assert issubclass(errors.DocumentDecodeError, errors.ValidationError)
+    assert issubclass(errors.DocumentTooLargeError, errors.ValidationError)
+    assert not issubclass(errors.DocumentTooLargeError, errors.ServerError)
     assert issubclass(errors.FieldNotLoadedError, AttributeError)
     assert issubclass(errors.DuplicateKeyError, errors.WriteError)
     assert issubclass(errors.BulkWriteError, errors.WriteError)
@@ -52,6 +54,7 @@ def test_attributes_have_defaults() -> None:
     assert bulk.write_errors == ()
     assert bulk.inserted == ()
     assert bulk.write_concern_error is None
+    assert errors.DocumentTooLargeError("large").index is None
 
 
 def make_duplicate() -> errors.DuplicateKeyError:

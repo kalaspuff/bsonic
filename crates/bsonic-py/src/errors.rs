@@ -5,7 +5,8 @@
 //! ├── ConfigurationError          invalid client configuration or connection string
 //! │   └── UnsupportedTopologyError transactions, snapshot reads or change streams on a standalone server
 //! ├── ValidationError             an invalid request, refused before it is sent
-//! │   └── InvalidDocumentError    a value that cannot be stored as BSON
+//! │   ├── InvalidDocumentError    a value that cannot be stored as BSON
+//! │   └── DocumentTooLargeError   a document over the 16 MiB a server stores
 //! ├── ServerError                 MongoDB refused the operation
 //! │   ├── CommandError            a command failed
 //! │   ├── WriteError              .index: a write was refused
@@ -50,6 +51,12 @@ create_exception!(
     InvalidDocumentError,
     ValidationError,
     "A value that cannot be stored as BSON (a type BSON has no equivalent for, a key with a NUL character, an integer over 64 bits, ...)."
+);
+create_exception!(
+    bsonic.errors,
+    DocumentTooLargeError,
+    ValidationError,
+    "A document or update over the 16 MiB (`maxBsonObjectSize`) a MongoDB server stores: refused by bsonic or the driver before it was sent, or by the server (`BSONObjectTooLarge`, 10334)."
 );
 create_exception!(bsonic.errors, ServerError, BsonicError, "MongoDB refused the operation (see `.code`).");
 create_exception!(bsonic.errors, CommandError, ServerError, "A command failed on the server.");
@@ -150,12 +157,20 @@ pub fn error_in(py: Python<'_>, error: Error) -> PyErr {
 
 fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
     let retryable = error.is_retryable();
+    let too_large = error.is_document_too_large();
+    let kind_name = error.kind.name();
     let err = match error.kind {
+        _ if too_large => DocumentTooLargeError::new_err(error.to_string()),
         ErrorKind::Unsupported => PyErr::from_type(unsupported_feature_error(py)?.clone(), error.to_string()),
         ref kind => class(kind)(error.to_string()),
     };
     let value = err.value(py);
     value.setattr(intern!(py, "retryable"), retryable)?;
+    if too_large {
+        // What the core's events call the error (`write`, `command`, `invalid_argument`): its class
+        // is a ValidationError whichever way it came, and telemetry names the way.
+        value.setattr(intern!(py, "_event_kind"), kind_name)?;
+    }
     let info = error.into_info();
     value.setattr(intern!(py, "message"), &info.message)?;
     value.setattr(intern!(py, "operation"), info.operation)?;
@@ -204,6 +219,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("UnsupportedTopologyError", py.get_type::<UnsupportedTopologyError>()),
         ("ValidationError", py.get_type::<ValidationError>()),
         ("InvalidDocumentError", py.get_type::<InvalidDocumentError>()),
+        ("DocumentTooLargeError", py.get_type::<DocumentTooLargeError>()),
         ("ServerError", py.get_type::<ServerError>()),
         ("CommandError", py.get_type::<CommandError>()),
         ("WriteError", py.get_type::<WriteError>()),
@@ -231,6 +247,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     base.setattr("labels", PyTuple::empty(py))?;
     py.get_type::<WriteError>().setattr("index", py.None())?;
+    // The position of the document in an insert_many or a batch, when the server refused it there.
+    py.get_type::<DocumentTooLargeError>().setattr("index", py.None())?;
     let duplicate = py.get_type::<DuplicateKeyError>();
     for attribute in ["index_name", "key_pattern", "key_value"] {
         duplicate.setattr(attribute, py.None())?;

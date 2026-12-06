@@ -42,6 +42,10 @@ class ValidationError(BsonicError):
     errors: tuple[FieldError, ...]
 
 class InvalidDocumentError(ValidationError): ...
+
+class DocumentTooLargeError(ValidationError):
+    index: int | None
+
 class ServerError(BsonicError): ...
 class CommandError(ServerError): ...
 
