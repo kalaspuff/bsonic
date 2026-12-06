@@ -64,7 +64,11 @@ def errors(
         decode,
         change,
     ]
-    configuration_errors: list[bsonic.ConfigurationError] = [bsonic.UnsupportedTopologyError("x")]
+    configuration_errors: list[bsonic.ConfigurationError] = [
+        bsonic.UnsupportedTopologyError("x"),
+        bsonic.MissingIndexError("x", missing=[bsonic.IndexEntry("app.users", "email_1", {"email": 1})]),
+    ]
+    assert_type(bsonic.MissingIndexError("x").missing, tuple[bsonic.IndexEntry, ...])
     network_errors: list[bsonic.NetworkError] = [bsonic.ServerSelectionError("x")]
     not_implemented: NotImplementedError = bsonic.UnsupportedFeatureError("x")
     attribute_error: AttributeError = bsonic.FieldNotLoadedError("x")

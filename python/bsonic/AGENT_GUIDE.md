@@ -318,7 +318,9 @@ class Member(bsonic.Model, collection="members"):
 - `await client.ensure_indexes(Member, ...)` creates missing indexes, adopts equal ones under
   other names, never drops, and raises `IndexConflictError` before changing anything when an
   index of the same name differs (`modify=True` changes a TTL or `hidden` in place). Run it as a
-  deployment step. `client.plan_indexes(...)` reports what it would do. With no models both take
+  deployment step. `client.plan_indexes(...)` reports what it would do, and
+  `client.verify_indexes(...)` (start-up check) raises `MissingIndexError` for a missing unique or
+  TTL index (any index with `strict=True`). With no models both take
   every model defined so far (`module="myapp.models"` limits it). They warn (`bsonic.IndexWarning`,
   `report.warnings`) about indexes that start with the id or that another index starts with;
   remove them, or `Index(..., allow="redundant")` / `allow="id_prefix"` keeps one.

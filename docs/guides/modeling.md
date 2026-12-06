@@ -709,7 +709,10 @@ collection takes a while. It compares by name, keys and options:
 | An index no model declares | Leaves it alone (`report.undeclared`) |
 
 `client.plan_indexes(*models)` reports what `ensure_indexes()` would do, without changing
-anything. The classes of a polymorphic model share a collection, so any of them stands for all.
+anything, and `client.verify_indexes(*models, strict=False)` is the start-up assertion that the
+step ran: it raises `MissingIndexError` naming each model and index when a unique or TTL index is
+missing (every declared index with `strict=True`), since an unbuilt `unique=True` is silently not
+enforced. The classes of a polymorphic model share a collection, so any of them stands for all.
 
 Given no models, both take every model that has been defined (`bsonic.declared_models()`), or
 those of a module and its submodules with `module=`, so that a deployment step needs no list to

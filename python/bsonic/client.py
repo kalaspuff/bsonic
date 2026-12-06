@@ -911,6 +911,40 @@ class Client:
 
         return await plan_indexes(self, models, module=module)
 
+    async def verify_indexes(
+        self, *models: type[_Persistence], module: str | Sequence[str] | None = None, strict: bool = False
+    ) -> IndexReport:
+        """Checks that the indexes ``models`` declare exist, as a start-up or readiness check; it changes nothing.
+
+        It does what :meth:`plan_indexes` does (given no models, every model defined so far, or
+        those of ``module``) and returns its report, but raises :class:`~bsonic.errors.MissingIndexError`
+        naming each model and index that is missing: always for unique and TTL indexes (an
+        unbuilt ``unique=True`` is silently not enforced, and an unbuilt TTL never expires
+        anything), and for every other declared index with ``strict=True``. An index that exists
+        under another name with the declared keys and options counts as present; a TTL that
+        differs from the declared one counts as missing (and, with ``strict=True``, so does a
+        ``hidden`` that differs).
+
+        Nothing creates indexes as a side effect (:meth:`ensure_indexes` is a deployment step):
+        this is the assertion that the step ran, against this database.
+
+        Example::
+
+            await client.verify_indexes(module="myapp.models")  # at start-up: raises when the step was forgotten
+
+        With no model to check, or a module of ``module=`` that defines none (not imported yet, or
+        misspelled: also one among several), it raises instead of passing, since a check that found
+        nothing proves nothing.
+
+        Raises:
+            ConfigurationError: There are no models to check.
+            MissingIndexError: A unique or TTL index (``strict=True``: any index) does not exist.
+            IndexConflictError: An index exists with other keys or options than declared.
+        """
+        from bsonic.indexes import verify_indexes
+
+        return await verify_indexes(self, models, module=module, strict=strict)
+
     async def shard_collection(self, model: type[_Persistence]) -> None:
         """Shards the collection of ``model`` on its :class:`~bsonic.ShardKey`, on a sharded cluster.
 

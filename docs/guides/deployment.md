@@ -224,6 +224,23 @@ async def migrate(client: bsonic.Client) -> None:  # a command of the release, r
 await migrate(client)
 ```
 
+Nothing creates indexes as a side effect, so a forgotten step leaves `field(unique=True)` silently
+unenforced. Make the application's start-up (or its readiness check) assert that the step ran:
+`await client.verify_indexes(module="myapp.models")` does what `plan_indexes()` does and raises
+`MissingIndexError`, naming each model and index, when a unique or TTL index is missing (or a TTL
+differs); `strict=True` demands every declared index. It changes nothing and returns the report, and it raises
+`ConfigurationError` when it finds no model to check (a module that is not imported, or misspelled), so that
+it cannot pass without checking anything.
+
+<!-- check -->
+```python
+async def ready(client: bsonic.Client) -> None:  # a start-up or readiness check
+    await client.verify_indexes(Account)  # raises bsonic.MissingIndexError if the deploy step was skipped
+
+
+await ready(client)
+```
+
 A process that creates indexes at startup from every worker works (creating the same index
 twice is harmless), and builds a big collection's index while the application serves traffic: for
 large collections build the index in the deployment step, and deploy the code that needs it after.
@@ -274,7 +291,8 @@ pools = {pool.address: (pool.connections, pool.in_use, pool.pending) for pool in
 - [ ] TLS on (`mongodb+srv://`, or `tls=true`), credentials from a secret store as keywords,
       a database user with only the roles the application needs.
 - [ ] Indexes created by a deployment step (`ensure_indexes()`), unique fields included, before the
-      code that relies on them serves.
+      code that relies on them serves; `verify_indexes()` at start-up or in the readiness check, so
+      that a skipped step, or a deployment against another database, fails loudly.
 - [ ] Write concern `majority` (the default) for data that must not be lost; reads from the primary
       unless data may be stale.
 - [ ] Handlers map `UniqueConstraintError`, `VersionConflictError`, `ValidationError`,
