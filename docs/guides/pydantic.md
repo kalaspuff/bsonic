@@ -152,7 +152,9 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   `Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())]` stores one as epoch
   milliseconds, a 64-bit integer, as other programs often do ([Datetimes as epoch
   milliseconds](modeling.md#datetimes-as-epoch-milliseconds)); a value pydantic takes with
-  microseconds that are not whole milliseconds is refused when written (`InvalidDocumentError`).
+  microseconds that are not whole milliseconds is refused when written (`InvalidDocumentError`):
+  take "now" from `bsonic.EpochMillisCodec.now()` (`Field(default_factory=bsonic.EpochMillisCodec.now)`),
+  which truncates it to the millisecond.
 - **Secrets:** `SecretStr` and `SecretBytes` are stored as their values (their JSON form masks
   them), and a field of them is secret as `field(secret=True)` makes a native one: pages refuse
   to sort by it (or by a document that holds it), since their cursors would show its values, and

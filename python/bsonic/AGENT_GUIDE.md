@@ -144,7 +144,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `bsonic.Ref[Customer]` (lists, `\| None`) | the referenced document's id, in the type of its id (see References) |
 | `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
-| `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values; conditions compare milliseconds; no TTL index) |
+| `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values, so take "now" from `bsonic.EpochMillisCodec.now()`; conditions compare milliseconds; no TTL index) |
 | other types | a `codec=` (`bsonic.Codec` subclass) |
 
 | `field()` option | Meaning |

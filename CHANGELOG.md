@@ -96,6 +96,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `bsonic.updated_at()` take `codec=` (`CreatedAt()`/`UpdatedAt()` a `UseCodec`), and every write of
   their time follows it; a TTL index on such a field (`TTL()`, `Index(expire_after=...)`) is refused
   when the class is created, since MongoDB expires documents only by BSON dates.
+  `bsonic.EpochMillisCodec.now()` is the time now in UTC truncated to whole milliseconds, for
+  defaults (`default_factory=bsonic.EpochMillisCodec.now`) and the bounds of conditions, which
+  `datetime.now(UTC)` would fail with its microseconds
+  ([#113](https://github.com/kalaspuff/bsonic/issues/113)).
 - **Stored properties** ([ADR 0033](docs/adr/0033-stored-properties-and-change-tracking.md)). A
   method marked `@bsonic.stored` (options `unique=`, `index=`, `stored_name=`) is a property whose
   value every write computes and stores under its name, so that conditions, sorts and indexes

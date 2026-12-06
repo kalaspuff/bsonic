@@ -29,7 +29,6 @@ import types
 import typing
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload, override
 
 from bsonic import _core
@@ -38,6 +37,7 @@ from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
 from bsonic.changes import OPERATIONS, ModelChangeStream, OperationType
 from bsonic.changes import watch as _watch
+from bsonic.codecs import EpochMillisCodec
 from bsonic.errors import (
     BsonicError,
     ConditionalCheckFailedError,
@@ -77,7 +77,7 @@ from bsonic.session import Session
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
-    from datetime import timedelta
+    from datetime import datetime, timedelta
 
     from bsonic._core import BulkWriteSpec, RawBatch, RawDocument
     from bsonic._schema import FieldSpec, Schema
@@ -96,10 +96,9 @@ _BATCH_GET_CHUNK: Final = 1000
 _UNCHECKED: Final[Any] = object()
 
 
-def _now() -> datetime:
-    """The client's time, truncated to the millisecond (what BSON stores, so reads return it)."""
-    now = datetime.now(UTC)
-    return now.replace(microsecond=now.microsecond - now.microsecond % 1000)
+#: The client's time, truncated to the millisecond: what BSON dates store, so reads return it, and
+#: what fields stored as epoch milliseconds take.
+_now: Final = EpochMillisCodec.now
 
 
 def _stamp(spec: FieldSpec, now: datetime) -> Any:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import enum
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, assert_type
 
@@ -219,6 +219,7 @@ async def ids_of_other_names(client: bsonic.Client, product: Product, account: A
 class Reading(bsonic.Model, collection="readings"):
     at: Attr[datetime] = field(codec=bsonic.EpochMillisCodec())
     until: Attr[datetime | None] = field(default=None, codec=bsonic.EpochMillisCodec())
+    seen: Attr[datetime] = field(default_factory=bsonic.EpochMillisCodec.now, codec=bsonic.EpochMillisCodec())
     created: Attr[datetime] = bsonic.created_at(codec=bsonic.EpochMillisCodec())
     updated: Attr[datetime] = bsonic.updated_at(codec=bsonic.EpochMillisCodec())
 
@@ -229,6 +230,13 @@ async def epoch_millis(client: bsonic.Client, reading: Reading, since: datetime)
     assert_type(reading.created, datetime)
     assert_type(bsonic.EpochMillisCodec().encode(since), bsonic.Int64)
     assert_type(bsonic.EpochMillisCodec().decode(1714559415123), datetime)
+    assert_type(bsonic.EpochMillisCodec.now(), datetime)
+    assert_type(bsonic.EpochMillisCodec().now(), datetime)
+    assert_type(reading.seen, datetime)
+    assert_type(
+        await Reading.find(client, Reading.at >= bsonic.EpochMillisCodec.now() - timedelta(hours=1)).all(),
+        list[Reading],
+    )
     assert_type(await Reading.find(client, Reading.at >= since).sort(Reading.created).all(), list[Reading])
     assert_type(await Reading.find(client, Reading.until == None).count(), int)  # noqa: E711
     _ = Reading.at >= 1714559415123  # type: ignore[operator]

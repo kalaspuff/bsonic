@@ -1009,6 +1009,22 @@ async def test_epoch_millis_store_a_pydantic_models_datetimes_as_milliseconds() 
             await made.save()
 
 
+class Visit(bsonic.PydanticModel, collection="visits"):
+    at: Annotated[datetime, MILLIS] = Field(default_factory=bsonic.EpochMillisCodec.now)
+    updated: Annotated[datetime | None, bsonic.UpdatedAt(), MILLIS] = None
+
+
+async def test_epoch_millis_now_is_a_default_a_pydantic_model_writes() -> None:
+    async with memory_client() as client:
+        for _ in range(50):  # pydantic does not know the codec: only the write would refuse microseconds
+            visit = await Visit.create(client)
+            assert visit.at.tzinfo is UTC
+            visit.at = bsonic.EpochMillisCodec.now()
+            await visit.save()
+        since = bsonic.EpochMillisCodec.now() - timedelta(minutes=1)
+        assert await Visit.find(client, bsonic.attr(Visit.at) >= since).count() == 50
+
+
 def test_markers_of_automatic_datetimes_take_epoch_millis_only() -> None:
     with pytest.raises(TypeError, match=r"Bad\.stamp: bsonic\.UpdatedAt\(\) declares a datetime that bsonic sets"):
 
