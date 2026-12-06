@@ -36,7 +36,7 @@ validates nothing again. They cost 1.3 µs per document more than native models,
 `__dict__` and the set of fields that each pydantic instance has. A model that pydantic validates
 on reads (one with validators, or `validate_reads=True`: [pydantic models](pydantic.md#reads-exact-or-validated))
 takes 468 ms: Rust decodes the values as for the others, and pydantic's validation of them adds
-1.0 µs per document. The writes column for those is empty: they write as the others do.
+1.1 µs per document (the check that refuses an `_id` key of input costs about 0.1 µs of it). The writes column for those is empty: they write as the others do.
 
 **Writes** build their objects first, as an application does: bsonic's models and pydantic's
 check every value as they are made, and a dataclass becomes a dict with `asdict()`. Of the

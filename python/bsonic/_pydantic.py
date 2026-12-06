@@ -1406,7 +1406,12 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         # Input of `model_validate()`, `model_validate_json()`, the constructor and nested models: a
         # stored document has `from_document()`. Reads of bsonic come with the fields' names (or
         # aliases), never `_id`, so they pass.
-        if isinstance(data, collections.abc.Mapping) and "_id" in data and not _takes_input_key(cls, "_id"):
+        if type(data) is dict:
+            if "_id" not in data:
+                return data
+        elif not isinstance(data, collections.abc.Mapping) or "_id" not in data:
+            return data
+        if not _takes_input_key(cls, "_id"):
             try:
                 name = next(iter(_infos(cls, is_model=True)))
             except Exception:  # noqa: BLE001 - a model that is being refused anyway
