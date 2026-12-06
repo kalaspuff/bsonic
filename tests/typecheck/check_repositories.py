@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, assert_type
@@ -98,6 +99,9 @@ async def queries(client: bsonic.Client) -> None:
     assert_type(page, Page[User])
     assert_type(page.items, list[User])
     assert_type(page.cursor, str | None)
+    async for each in query.pages():
+        assert_type(each, Page[User])
+    assert_type(query.pages(), AsyncGenerator[Page[User]])
     async for user in query:
         assert_type(user, User)
     async with query.cursor() as cursor:
@@ -128,6 +132,8 @@ async def queries(client: bsonic.Client) -> None:
     assert_type(await projected.first(), Card | None)
     assert_type(await projected.one(), Card)
     assert_type(await projected.page(), Page[Card])
+    async for card_page in projected.pages():
+        assert_type(card_page, Page[Card])
     async for card in projected:
         assert_type(card, Card)
     async with projected.cursor() as cards:

@@ -549,6 +549,30 @@ async def test_page_refuses_skip_and_limit_before_any_request(client: bsonic.Cli
             await query.page()
 
 
+async def test_pages_refuses_what_page_refuses_before_any_request(client: bsonic.Client) -> None:
+    # Nothing listens at URI: the refusals come when pages() is called, before any request.
+    users = client.model(User)
+    with pytest.raises(ValueError, match="skip\\(\\) would apply to every page"):
+        users.find().skip(10).pages()
+    with pytest.raises(TypeError, match="cannot sort"):
+        users.find().sort(User.tags).pages()
+
+    class Card(bsonic.Document):
+        name: Attr[str]
+
+    with pytest.raises(TypeError, match="cannot sort"):
+        users.find().sort(User.tags).project(Card).pages()
+
+    class Strict(bsonic.Document, undeclared="forbid"):
+        name: Attr[str]
+
+    with pytest.raises(TypeError, match=r"project\(Strict\): a page reads the sort fields and _id"):
+        users.find().sort(User.name).project(Strict).pages()
+    # A limit is the number of documents in all: allowed, and a limit of 0 reads and sends nothing.
+    assert [page async for page in users.find().sort(User.name).limit(0).pages()] == []
+    assert users.find().limit(5).pages() is not None
+
+
 def test_only_after_and_page_sort_in_the_order_of_pages(client: bsonic.Client) -> None:
     users = client.model(User)
     query = users.find().sort(User.tags).page_size(20)  # pages cannot follow tags, but reads can sort on it

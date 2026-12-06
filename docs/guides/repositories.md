@@ -138,6 +138,7 @@ awaited. Queries are immutable, so they can be kept and extended; each builder r
 | `await query.distinct(User.city)` | The distinct values of a field among the documents that match ([below](#distinct-values-and-ids)) |
 | `await query.ids()` | The ids of the documents the query finds, in its order ([below](#distinct-values-and-ids)) |
 | `await query.page()` | A `Page` ([below](#pages)) |
+| `async for page in query.pages()` | Each `Page` in order, from one cursor ([below](#pages)) |
 | `await users.estimated_count()` | The collection's document count from its metadata: fast, not exact |
 
 Iteration keeps the next batch in flight while the application works through the current one, so
@@ -155,7 +156,7 @@ async with users.find(User.age >= 18).cursor() as cursor:
 
 A read that is cancelled (`task.cancel()`, `asyncio.timeout()`) loses nothing: the cursor stays
 open, the batch on its way goes to the next read, and the next operation in the query's session
-waits for it. `first()`, `one()`, `all()` and `page()` close their cursors.
+waits for it. `first()`, `one()`, `all()` and `page()` close their cursors, and so does `pages()` when its loop ends.
 
 ### Distinct values and ids
 
@@ -240,7 +241,7 @@ async for document in users.find().only(User.email).raw():  # bsonic.RawDocument
   `Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())]`): `project()` refuses a plain
   `datetime` there with `TypeError`, since the stored number would fail to read.
   Documents decode as instances of the model do, with `on_decode_error()`. It returns a
-  `ProjectedQuery` with `first()`, `one()`, `all()`, `page()` and iteration, so build the
+  `ProjectedQuery` with `first()`, `one()`, `all()`, `page()`, `pages()` and iteration, so build the
   query first.
 - **`raw()`** returns `bsonic.RawDocument`s: read-only mappings over the BSON bytes, decoded one
   value at a time on access, as stored (stored names, undeclared keys). `document.decode()` is a
@@ -267,6 +268,31 @@ page.cursor  # opaque text for the next page; None on the last page
 next_page = await recent.after(page.cursor).page()
 ```
 
+A job that works through a result page by page, and keeps each page's cursor to resume from after a
+restart, reads them with `pages()` instead of the loop of `after(cursor).page()`:
+
+<!-- check -->
+```python
+async for page in recent.pages():
+    for user in page:
+        ...
+    page.cursor  # None on the last page; query.after(cursor).pages() starts from a stored one
+```
+
+- `pages()` gives the pages and cursors of that loop, but reads them from one server cursor, in
+  batches of a page with the next batch read ahead as iteration does (`prefetch()`; a session's
+  repository reads none). It refuses what `page()` refuses, `skip()` and the sort fields pages
+  cannot follow, when it is called (before any request), and does not refuse `limit()`: that is
+  the number of documents in all, it cuts the last page, and that page's cursor continues after
+  its last item (`None` when no document follows). A query that finds nothing has one empty page.
+  Leaving the loop early closes the server cursor when Python finishes the generator (the next
+  iteration of the event loop after a `break`); `contextlib.aclosing(recent.pages())` closes it at once.
+- Unlike iteration, `pages()` does not survive a failed read: one that is cancelled (a timeout
+  around `anext(pages)`) or fails, such as a `CommandError` with code 43 (CursorNotFound) after a page took longer to process
+  than the server keeps an idle cursor (10 minutes by default), ends the generator, and its next step
+  raises `StopAsyncIteration`, which is not the end of the result. A job that must survive that keeps
+  the cursor of each page it finished and starts again with `recent.after(cursor).pages()`; the loop
+  of `after(cursor).page()` holds no cursor between pages.
 - bsonic adds `_id` to the sort, in the direction of the last key, so the order is total.
 - The cursor holds the sort values of the page's last document, as BSON, and a fingerprint of the
   order. `after()` refuses a cursor of another order, one that bsonic did not write, or one whose
@@ -299,7 +325,7 @@ does with the documents they cannot fix is its `on_decode_error`, or the model's
 | `"skip"` | Leaves it out and emits `document.skipped`, which names the model, the collection and the fields (never the id or the values) |
 | a function | Receives the error and returns an instance in its place, or `None` to leave it out |
 
-The reads of a query follow the policy, and so does `batch_get()`: iteration, `all()`, `page()`,
+The reads of a query follow the policy, and so does `batch_get()`: iteration, `all()`, `page()`, `pages()`,
 `first()`, which returns the first instance that `all()` would (with `"skip"`, the first document
 that fits), and `one()`, which counts the instances the policy keeps. The calls that read one
 document by its id or by a write ignore it and always raise: `get()` and `refresh()`, deletes
