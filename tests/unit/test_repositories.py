@@ -490,6 +490,39 @@ def test_project_refuses_classes_it_cannot_read_into(client: bsonic.Client) -> N
         pets.find().only(Pet.name).project(PetCard)
 
 
+def test_project_refuses_a_datetime_where_the_model_stores_epoch_milliseconds(client: bsonic.Client) -> None:
+    class Event(bsonic.Model, collection="project_millis_events"):
+        name: Attr[str]
+        at: Attr[datetime] = field(codec=bsonic.EpochMillisCodec())
+        seen: Attr[datetime | None] = field(default=None, codec=bsonic.EpochMillisCodec())
+        made: Attr[datetime] = bsonic.created_at()
+
+    class Plain(bsonic.Document):
+        at: Attr[datetime]
+
+    class PlainOptional(bsonic.Document):
+        seen: Attr[datetime | None] = field(default=None)
+
+    class Same(bsonic.Document):
+        at: Attr[datetime] = field(codec=bsonic.EpochMillisCodec())
+        seen: Attr[datetime | None] = field(default=None, codec=bsonic.EpochMillisCodec())
+        made: Attr[datetime]  # a BSON date in the model: no codec
+
+    class Raw(bsonic.Document):
+        at: Attr[int]  # the stored number itself
+
+    events = client.model(Event)
+    events.find().project(Same)  # the same codec, or the stored number: nothing to refuse
+    events.find().project(Raw)
+    for refused, name in ((Plain, "at"), (PlainOptional, "seen")):
+        with pytest.raises(
+            TypeError, match=rf"{refused.__name__}\.{name} is a datetime, and Event stores '{name}' as epoch"
+        ):
+            events.find().project(refused)
+    with pytest.raises(TypeError, match=r"give the field the same codec \(field\(codec=bsonic\.EpochMillisCodec\(\)\)"):
+        events.find().project(Plain)
+
+
 async def test_page_refuses_a_projected_class_that_forbids_the_keys_a_page_reads(client: bsonic.Client) -> None:
     class Strict(bsonic.Document, undeclared="forbid"):
         name: Attr[str]

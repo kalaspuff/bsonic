@@ -235,6 +235,10 @@ async for document in users.find().only(User.email).raw():  # bsonic.RawDocument
   `BaseModel` and returns its instances, unbound: the typed way to shape API responses. Its
   fields take the names the model stores (`field(stored_name="_id")` for the id, or
   `bsonic.StoredName("_id")` on a pydantic field), and a required field the model does not store is refused with `TypeError`.
+  A field is decoded by the type of the class that reads it, so a `datetime` that the model stores
+  as epoch milliseconds takes the same codec in the smaller class (`field(codec=bsonic.EpochMillisCodec())`,
+  `Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())]`): `project()` refuses a plain
+  `datetime` there with `TypeError`, since the stored number would fail to read.
   Documents decode as instances of the model do, with `on_decode_error()`. It returns a
   `ProjectedQuery` with `first()`, `one()`, `all()`, `page()` and iteration, so build the
   query first.
