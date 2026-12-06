@@ -16,6 +16,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   refuses before any request, except `limit()`, which is the number of documents in all and cuts
   the last page; leaving the loop closes the cursor ([#128](https://github.com/kalaspuff/bsonic/issues/128)).
 
+- **`add_to_set()`, `set_now()`, `rename_to()` and `rename_from()`** update actions: `$addToSet` on
+  list fields (`User.tags.add_to_set("a", "b")`; sets keep `add()`), `$currentDate` of type `date`
+  for `datetime` fields (`User.seen.set_now()`: the server's time, in the millisecond datetimes
+  store), and `$rename` between a field and a stored key that no field declares
+  (`User.nick.rename_from("old_nick")`, for migrations). Values are checked when the action is
+  built, and a key name is checked as every stored key is, so it never becomes an operator or a
+  path; they are in the tables of the queries guide and the design notes, and the moving guide no
+  longer sends them to `raw_update()` ([#157](https://github.com/kalaspuff/bsonic/issues/157)).
+
 ### Changes in behaviour
 
 - **`DocumentTooLargeError`**, a `ValidationError`, for a document or update over the 16 MiB a

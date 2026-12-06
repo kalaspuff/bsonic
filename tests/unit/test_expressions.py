@@ -68,6 +68,11 @@ class User(bsonic.Model, collection="users"):
     revision: Attr[str | None] = bsonic.version()
 
 
+class Place(bsonic.Model, collection="places"):
+    opened: Attr[datetime | None] = field(default=None)
+    closes: Attr[datetime | None] = field(default=None, ge=datetime(2000, 1, 1, tzinfo=UTC))
+
+
 class Post(bsonic.Model, collection="posts"):
     title: Attr[str]
 
@@ -844,3 +849,97 @@ def test_raw_updates_and_pipelines() -> None:
         bsonic.raw_pipeline([{"$match": {}, "$limit": 1}])
     with pytest.raises(ValueError, match="is not a stage"):
         bsonic.raw_pipeline([{"match": {}}])
+
+
+# ---- add_to_set, set_now, rename_to and rename_from -----------------------------------------------
+
+
+def test_add_to_set_adds_the_values_a_list_lacks() -> None:
+    assert updated(User.tags.add_to_set("a")) == {"$addToSet": {"tags": {"$each": ["a"]}}}
+    assert updated(User.tags.add_to_set("a", "b")) == {"$addToSet": {"tags": {"$each": ["a", "b"]}}}
+    assert updated(User.lines.add_to_set(Line(sku="x"))) == {
+        "$addToSet": {"lines": {"$each": [{"sku": "x", "qty": 1, "parts": []}]}}
+    }
+    assert updated(User.lines[0].parts.add_to_set(3)) == {"$addToSet": {"lines.0.parts": {"$each": [3]}}}
+    # The value is encoded as a value, whatever it holds.
+    with pytest.raises(InvalidDocumentError):
+        User.meta.add_to_set({"$where": "1"})
+    assert updated(User.meta.add_to_set("$where")) == {"$addToSet": {"meta": {"$each": ["$where"]}}}
+
+
+def test_add_to_set_refuses_what_is_not_a_list_or_a_value_of_its_elements() -> None:
+    with pytest.raises(TypeError, match="takes at least one value"):
+        User.tags.add_to_set()
+    with pytest.raises(TypeError, match=r"use add\(\) and discard\(\) on sets"):
+        User.roles.add_to_set("x")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="add_to_set\\(\\) is for lists"):
+        User.name.add_to_set("x")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="tags"):
+        User.tags.add_to_set(3)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="through an array"):
+        User.lines.parts.add_to_set(1)  # type: ignore[attr-defined]
+    with pytest.raises(TypeError, match="bsonic sets"):
+        User.updated.add_to_set(1)  # type: ignore[arg-type]
+    compiled = compile_update([User.tags.add_to_set("a", "b")], User)
+    assert [error.message for _, error in compiled.guards] == ["would have more elements than max_length=5"]
+    with pytest.raises(ValidationError, match="exceeds max_length=5"):
+        User.tags.add_to_set(*"abcdef")
+
+
+def test_set_now_sets_the_servers_time() -> None:
+    assert updated(User.seen.set_now()) == {"$currentDate": {"seen": {"$type": "date"}}}
+    assert updated(User.created.set_now()) == {"$currentDate": {"created": {"$type": "date"}}}
+    assert compile_update([Place.opened.set_now()], Place).update == {"$currentDate": {"opened": {"$type": "date"}}}
+    with pytest.raises(TypeError, match="is str: set_now\\(\\) is for datetime fields"):
+        User.name.set_now()  # type: ignore[misc]
+    with pytest.raises(TypeError, match="is date: set_now\\(\\) is for datetime fields"):
+        User.born.set_now()  # type: ignore[misc]
+    with pytest.raises(TypeError, match="bsonic sets updated_at on every update"):
+        User.updated.set_now()
+    with pytest.raises(ValidationError, match="cannot check the server's time against the field's bounds"):
+        Place.closes.set_now()
+    with pytest.raises(ValueError, match="change the same field"):
+        compile_update([User.seen.set_now(), User.seen.set(datetime(2020, 1, 1, tzinfo=UTC))], User)
+
+
+def test_rename_to_and_rename_from_move_a_value_between_stored_keys() -> None:
+    assert updated(User.age.rename_to("years")) == {"$rename": {"age": "years"}}
+    assert updated(User.age.rename_from("years")) == {"$rename": {"years": "age"}}
+    assert updated(User.name.rename_from("full_name")) == {"$rename": {"full_name": "n"}}  # stored names
+    assert updated(User.address.city.rename_from("town")) == {"$rename": {"address.town": "address.city"}}
+    assert updated(User.address.city.rename_to("town"), User.age.set(3)) == {
+        "$rename": {"address.city": "address.town"},
+        "$set": {"age": 3},
+    }
+    assert updated(User.age.rename_from("years"), User.name.rename_from("full_name")) == {
+        "$rename": {"years": "age", "full_name": "n"}
+    }
+    with pytest.raises(ValueError, match="change the same field"):
+        compile_update([User.age.rename_from("years"), User.score.rename_from("years")], User)
+    with pytest.raises(ValueError, match="change the same field"):
+        compile_update([User.age.rename_from("years"), User.age.set(1)], User)
+
+
+def test_rename_refuses_keys_that_are_operators_paths_or_other_fields() -> None:
+    for bad in ("$where", "a.b", "", "a\0b"):
+        with pytest.raises(ValueError, match=r"keys must|key"):
+            User.age.rename_to(bad)
+        with pytest.raises(ValueError, match=r"keys must|key"):
+            User.age.rename_from(bad)
+    with pytest.raises(ValueError, match=r"that is the field.s own key"):
+        User.age.rename_to("age")
+    with pytest.raises(ValueError, match=r"stored name of User\.score"):
+        User.age.rename_to("score")
+    with pytest.raises(ValueError, match=r"stored name of User\.name"):
+        User.age.rename_from("n")
+    with pytest.raises(ValueError, match="is the id"):
+        User.age.rename_from("_id")
+    with pytest.raises(TypeError, match="the id cannot change"):
+        User.id.rename_to("x")
+    with pytest.raises(TypeError, match="bsonic sets updated_at"):
+        User.updated.rename_to("x")
+    with pytest.raises(ValidationError, match="the field is required"):
+        User.email.rename_to("mail")
+    with pytest.raises(TypeError, match="through an array"):
+        User.lines.parts.rename_to("x")  # type: ignore[attr-defined]
+    assert updated(User.email.rename_from("mail")) == {"$rename": {"mail": "email"}}

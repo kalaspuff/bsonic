@@ -1211,10 +1211,13 @@ constraints, before any I/O:
 | `User.tags.prepend(["a"])` | `$push` with `$each` and `$position: 0` |
 | `User.tags.push("new", slice=-100, sort=None)` | `$push` with `$each`, `$slice`, `$sort` |
 | `User.roles.add({"admin"})` on set fields | `$addToSet` with `$each` |
+| `User.tags.add_to_set("a", "b")` on list fields | `$addToSet` with `$each` |
 | `User.roles.discard({"admin"})` on set fields | `$pull` with `$in` |
 | `User.tags.pull("x")`, `Order.lines.pull(Line.qty == 0)` | `$pull` of the elements equal to a value (`{"$eq": value}`, also for a document, which `$pull` would otherwise read as a query of its fields), or of the elements matching a condition |
 | `User.tags.pop_first()`, `.pop_last()` | `$pop` |
 | `User.name.set_on_insert("Ada")` | `$setOnInsert` |
+| `User.seen.set_now()` on `datetime` fields | `$currentDate` (type `date`: the server's clock) |
+| `User.nick.rename_from("old_nick")`, `.rename_to("new_key")` | `$rename` of a stored key that no field declares |
 | `Order.lines[0].qty.set(3)` | `$set` of `lines.0.qty` |
 | `Order.lines.each().qty.increment()` | `$inc` of `lines.$[].qty` |
 | `Order.lines.where(Line.sku == "x").qty.set(0)` | `$set` of `lines.$[l0].qty`, with `arrayFilters: [{"l0.sku": {"$eq": "x"}}]` |

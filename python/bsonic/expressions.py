@@ -945,7 +945,6 @@ class Path[T]:
             path,
             {"$each": items},
             path._grow_guard(len(items), "add_to_set") or path._parent_guard(),
-            path._unwritten_in(given, True),
         )
 
     def discard[E](self: _Set[E], values: Iterable[E], /) -> UpdateAction:
