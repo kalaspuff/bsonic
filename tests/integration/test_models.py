@@ -452,3 +452,126 @@ async def test_update_of_an_instance_with_rules_or_stored_properties_writes_a_do
     assert stored is not None
     assert stored["name"] == "b"
     assert stored["labels"] == {"example.com": "x"}
+
+
+class Reading(bsonic.Document):
+    at: Attr[datetime]
+    samples: Attr[list[float]] = field(default_factory=list)
+
+
+class Series(bsonic.Model, collection="series"):
+    times: Attr[list[datetime]] = field(default_factory=list)
+    by_name: Attr[dict[str, datetime]] = field(default_factory=dict)
+    spans: Attr[list[timedelta]] = field(default_factory=list)
+    floats: Attr[list[float]] = field(default_factory=list)
+    amounts: Attr[list[Decimal]] = field(default_factory=list)
+    grid: Attr[list[list[datetime]]] = field(default_factory=list)
+    readings: Attr[list[Reading]] = field(default_factory=list)
+    latest: Attr[Reading | None] = field(default=None)
+    seen: Attr[set[datetime]] = field(default_factory=set)
+    note: Attr[str] = field(default="")
+
+
+def edit_in_place(series: Series, moment: datetime) -> None:
+    series.times.append(moment)
+    series.by_name["k"] = moment
+    series.spans.append(timedelta(microseconds=1500))
+    series.floats.append(3)  # type: ignore[arg-type]  # an int in a list[float]: stored as 3.0
+    series.amounts.append(Decimal("1.50"))
+    series.grid.append([moment])
+    series.readings.append(Reading(at=datetime(2020, 1, 1, tzinfo=UTC)))
+    series.readings[0].samples.append(5)  # type: ignore[arg-type]
+    series.latest = Reading(at=datetime(2020, 1, 1, tzinfo=UTC))
+    assert series.latest is not None
+    series.latest.samples.append(7)  # type: ignore[arg-type]
+    series.seen.add(moment)
+
+
+def assert_stored_form(series: Series, moment: datetime) -> None:
+    stored = moment.replace(microsecond=123000)
+    assert series.times == [stored]
+    assert series.times[0].microsecond == 123000
+    assert series.by_name["k"].microsecond == 123000
+    assert series.spans[0].microseconds % 1000 == 0
+    assert [type(value) for value in series.floats] == [float]
+    assert series.amounts == [Decimal("1.50")]
+    assert series.grid[0][0].microsecond == 123000
+    assert [type(value) for value in series.readings[0].samples] == [float]
+    assert series.latest is not None
+    assert [type(value) for value in series.latest.samples] == [float]
+    assert {value.microsecond for value in series.seen} == {123000}
+
+
+@pytest.mark.parametrize("how", ["save", "put", "create"])
+async def test_a_write_leaves_the_containers_of_an_instance_as_stored(models: bsonic.Client, how: str) -> None:
+    repository = models.model(Series)
+    moment = datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=UTC)
+    if how == "save":
+        series = await repository.create(Series())
+        edit_in_place(series, moment)
+        await repository.save(series)
+    else:
+        series = Series()
+        edit_in_place(series, moment)
+        await (repository.put if how == "put" else repository.create)(series)
+    assert_stored_form(series, moment)
+    read = await repository.get_or_raise(series.id)
+    assert_stored_form(read, moment)
+    assert read == series
+
+
+async def test_a_save_that_changes_nothing_else_still_normalizes_a_container_edited_in_place(
+    models: bsonic.Client,
+) -> None:
+    repository = models.model(Series)
+    series = await repository.create(Series(times=[datetime(2024, 1, 1, tzinfo=UTC)]))
+    moment = datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=UTC)
+    series.times.append(moment)
+    await repository.save(series)
+    assert series.times[1].microsecond == 123000
+    assert series == await repository.get_or_raise(series.id)
+    # Other fields are untouched objects.
+    other = series.times
+    series.note = "x"
+    await repository.save(series)
+    assert series.times is other
+
+
+class Loose(bsonic.Model, collection="loose"):
+    anything: Attr[Any] = field(default=None)
+    either: Attr[list[datetime] | str] = field(default_factory=list)
+
+
+class Branch(bsonic.Document):
+    stamps: Attr[list[datetime]] = field(default_factory=list)
+    children: Attr[list[Branch]] = field(default_factory=list)
+
+
+class Tree(bsonic.Model, collection="trees"):
+    root: Attr[Branch | None] = field(default=None)
+
+
+async def test_any_values_and_documents_that_hold_themselves_are_left_as_stored(models: bsonic.Client) -> None:
+    moment = datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=UTC)
+    loose = await models.model(Loose).create(Loose(anything={"at": [moment]}, either=[moment]))
+    assert loose.anything["at"][0].microsecond == 123000
+    assert loose.either[0].microsecond == 123000  # type: ignore[index]
+    assert loose == await models.model(Loose).get_or_raise(loose.id)
+
+    tree = await models.model(Tree).create(Tree(root=Branch(children=[Branch(children=[Branch()])])))
+    assert tree.root is not None
+    tree.root.children[0].children.append(Branch())  # a document of a document, edited in place
+    tree.root.children[0].children[0].children.append(Branch())
+    leaf = tree.root.children[0].children[0].children[0]
+    leaf.stamps.append(moment)
+    await models.model(Tree).save(tree)
+    assert leaf.stamps[0].microsecond == 123000
+    assert tree == await models.model(Tree).get_or_raise(tree.id)
+
+
+def test_only_models_that_can_hold_what_a_write_fixes_look_for_it() -> None:
+    assert bsonic._schema.schema_of(Series).forms
+    assert bsonic._schema.schema_of(Loose).forms
+    assert [name for name, _ in bsonic._schema.schema_of(Tree).forms] == ["root"]
+    assert bsonic._schema.schema_of(Account).forms  # shapes: documents that hold floats
+    assert not bsonic._schema.schema_of(Address).forms

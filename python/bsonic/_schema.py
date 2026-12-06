@@ -1462,6 +1462,7 @@ class Schema:
     """
 
     __slots__ = (
+        "_forms",
         "_refs",
         "abstract",
         "auto",
@@ -1508,6 +1509,22 @@ class Schema:
         #: What bsonic knows of a pydantic model (``bsonic._pydantic.PydanticSchema``), or ``None``.
         self.pydantic: Any = None
         self._refs: tuple[str, ...] | None = None
+        self._forms: tuple[tuple[str, Any], ...] | None = None
+
+    @property
+    def forms(self) -> tuple[tuple[str, Any], ...]:
+        """The fields a write fixes to what a read returns, as ``(name, kind)``: containers of datetimes and the like.
+
+        Assigning a field normalizes its value, but a list or dict edited in place is not seen
+        until it is written (``bsonic._normalize``). Empty for most models, so that a write looks
+        no further. Computed on first use: the schemas of embedded documents are built by then.
+        """
+        found = self._forms
+        if found is None:
+            from bsonic._normalize import forms_of
+
+            found = self._forms = forms_of(self)
+        return found
 
     @property
     def refs(self) -> tuple[str, ...]:
