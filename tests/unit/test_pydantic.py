@@ -1268,3 +1268,27 @@ def test_the_refusal_costs_no_pydantic_validator_to_exact_models() -> None:
     # The refusal is not a model validator of the class: reads of Plain stay exact.
     assert schema_of(Plain).pydantic is not None
     assert schema_of(Plain).pydantic.exact is True
+
+
+class UserKeyed(bsonic.PydanticModel, collection="user_keyed_ids"):
+    id: Annotated[ObjectId, bsonic.Id()] = Field(default_factory=ObjectId, alias="userId")
+    name: str = "x"
+
+
+def test_the_refusal_names_the_key_that_validation_reads_the_id_from() -> None:
+    oid = ObjectId()
+    with pytest.raises(pydantic.ValidationError, match="`userId`"):
+        UserKeyed.model_validate({"_id": str(oid)})
+    assert UserKeyed.model_validate({"userId": str(oid)}).id == oid
+
+
+def test_a_mapping_that_is_not_a_dict_is_checked_too() -> None:
+    from collections import OrderedDict
+    from types import MappingProxyType
+
+    oid = str(ObjectId())
+    for data in (OrderedDict(email="a", _id=oid), MappingProxyType({"email": "a", "_id": oid})):
+        with pytest.raises(pydantic.ValidationError, match=r"from_document\(\)"):
+            Plain.model_validate(data)
+    assert Plain.model_validate(OrderedDict(email="a", id=oid)).id == ObjectId(oid)
+    assert Plain.model_validate(MappingProxyType({"email": "a"})).email == "a"

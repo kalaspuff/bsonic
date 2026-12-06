@@ -1413,7 +1413,9 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
             return data
         if not _takes_input_key(cls, "_id"):
             try:
-                name = next(iter(_infos(cls, is_model=True)))
+                # The key that validation reads the id from: its alias, unless the model takes names too.
+                field = next(iter(_infos(cls, is_model=True)))
+                name = _input_keys(cls).get(field, field)
             except Exception:  # noqa: BLE001 - a model that is being refused anyway
                 name = "id"
             raise PydanticCustomError(
