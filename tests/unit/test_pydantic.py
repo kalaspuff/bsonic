@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import enum
+import inspect
 import ipaddress
 import pickle
 import subprocess
@@ -33,6 +34,7 @@ from pydantic import (
 import bsonic
 from bsonic import DocumentDecodeError, InvalidDocumentError, ObjectId
 from bsonic._schema import schema_of
+from bsonic.attributes import MISSING
 from bsonic.expressions import Path, compile_filter
 from bsonic.indexes import model_indexes
 from bsonic.models import _get
@@ -167,6 +169,32 @@ def test_assignments_are_validated_by_pydantic() -> None:
         ada.visits = -1
     ada.website = "https://example.com"  # pyright: ignore[reportAttributeAccessIssue]
     assert ada.website == HttpUrl("https://example.com/")
+
+
+class Replaced(bsonic.PydanticModel, collection="replaced"):
+    name: str = ""
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _replace(cls, data: Any, handler: pydantic.ValidatorFunctionWrapHandler) -> Any:
+        handler(data)
+        return cls.model_construct(name="other")
+
+
+def test_the_constructor_is_pydantics_and_starts_the_state_writes_read() -> None:
+    # As bsonic.Model's: no write whose outcome is unknown, not read (an empty slot costs each read).
+    ada = Customer(email="ada@example.com", name="Ada")
+    assert (_get(ada, "_bsonic_unresolved"), _get(ada, "_bsonic_read")) == (None, None)
+    # Otherwise pydantic's: the signature of the fields, validation, and model_validate() and nested
+    # models that do not call it (pydantic takes it for its own).
+    assert list(inspect.signature(Customer).parameters)[:3] == ["id", "email", "name"]
+    with pytest.raises(pydantic.ValidationError, match="at least 1 character"):
+        Customer(email="bob@example.com", name="")
+    assert Customer.__pydantic_custom_init__ is False
+    bob = Customer.model_validate({"email": "bob@example.com", "name": "Bob"})
+    assert _get(bob, "_bsonic_read") is MISSING  # its first write puts None there (models._fill)
+    with pytest.warns(UserWarning, match="A custom validator is returning a value other than `self`"):
+        Replaced(name="mine")
 
 
 def test_the_model_api_and_misplaced_markers_are_refused() -> None:
@@ -775,6 +803,19 @@ async def test_pydantic_models_run_on_the_in_memory_mongodb() -> None:
         stale.name = "Mine"
         with pytest.raises(bsonic.VersionConflictError):
             await stale.save()
+
+
+async def test_instances_pydantic_builds_without_the_constructor_write_and_settle_as_others() -> None:
+    async with memory_client() as client:
+        built = [Customer.model_validate({"email": f"{n}@example.com", "name": f"N{n}"}) for n in range(3)]
+        assert all(_get(each, "_bsonic_unresolved") is MISSING for each in built)
+        assert (await client.model(Customer).batch_create(built)).created == 3
+        # Their first write put None in the slots that were empty: later reads find them at no cost.
+        assert all((_get(each, "_bsonic_unresolved"), _get(each, "_bsonic_read")) == (None, None) for each in built)
+        one = Customer.model_validate({"email": "one@example.com", "name": "One"})
+        await client.model(Customer).create(one)
+        assert (_get(one, "_bsonic_unresolved"), _get(one, "_bsonic_read")) == (None, None)
+        assert await Customer.find(client).count() == 4
 
 
 # ---- bsonic without pydantic -----------------------------------------------------------------------

@@ -846,8 +846,34 @@ def _plain(value: Any) -> Any:
 
 def _read_as(instance: object) -> int:
     """How a query read the instance: bits of ``_PARTIAL`` and ``_READ_ONLY`` (0: whole, or not read)."""
-    value = _get(instance, "_bsonic_read")
-    return 0 if value is None or value is MISSING else value
+    try:
+        return object.__getattribute__(instance, "_bsonic_read") or 0
+    except AttributeError:
+        _fill(instance, "_bsonic_read")
+        return 0
+
+
+def _unresolved(instance: object) -> Any:
+    """The instance's write whose outcome is unknown (``repository._Unresolved``), or ``None``."""
+    try:
+        return object.__getattribute__(instance, "_bsonic_unresolved")
+    except AttributeError:
+        _fill(instance, "_bsonic_unresolved")
+        return None
+
+
+def _fill(instance: object, name: str) -> None:
+    """Puts ``None`` in the empty state slot ``name`` of a model instance, as the model's ``__init__`` does.
+
+    An instance read from a document, built by pydantic without the constructor (``model_validate()``,
+    ``model_construct()``) or copied by pydantic (``model_copy()``) starts with these slots empty, and
+    every read of an empty slot raises and catches an ``AttributeError``: about 0.3 µs, a twentieth
+    of a create in a batch, which reads them several times. ``None`` means what the empty slot
+    means (not read; no write whose outcome is unknown), so the instance's next reads of the slot
+    find it at no cost.
+    """
+    if isinstance(instance, _Persistence):
+        object.__setattr__(instance, name, None)
 
 
 def _run_validators(instance: Any, schema: Schema, checks: Sequence[Callable[[Any], Any]] | None = None) -> None:

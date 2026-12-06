@@ -41,6 +41,7 @@ import enum
 import functools
 import sys
 import typing
+import warnings
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast, dataclass_transform, override
 
@@ -1352,6 +1353,31 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         id: Any = Field(default_factory=ObjectId)
     else:
         id: Annotated[ObjectId, Id()] = Field(default_factory=ObjectId)
+
+        # Out of type checkers' sight, which keep the constructor they derive from the fields.
+        def __init__(self, /, **data: Any) -> None:
+            # pydantic's `BaseModel.__init__` (the same in 2.11 to 2.14), which also starts the state
+            # of a write, as `bsonic.Model`'s `__init__` does: no write whose outcome is unknown,
+            # not read. Empty, the slots would raise and catch an `AttributeError` on each read
+            # (about 0.3 µs; a write reads them several times). Instances that pydantic's
+            # validator builds otherwise (`model_validate()`) get them on their first write
+            # (`models._fill`).
+            __tracebackhide__ = True
+            object.__setattr__(self, "_bsonic_unresolved", None)
+            object.__setattr__(self, "_bsonic_read", None)
+            validated_self = self.__pydantic_validator__.validate_python(data, self_instance=self)
+            if self is not validated_self:
+                warnings.warn(
+                    "A custom validator is returning a value other than `self`.\n"
+                    "Returning anything other than `self` from a top level model validator isn't supported when "
+                    "validating via `__init__`.\n"
+                    "See the `model_validator` docs (https://docs.pydantic.dev/latest/concepts/validators/"
+                    "#model-validators) for more details.",
+                    stacklevel=2,
+                )
+
+        # pydantic's mark of its own `__init__`: `model_validate()` and nested models skip it.
+        __init__.__pydantic_base_init__ = True
 
     def __init_subclass__(
         cls,
