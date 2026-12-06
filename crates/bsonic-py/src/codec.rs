@@ -155,18 +155,29 @@ impl<T> At<T> for Encoded<T> {
     }
 }
 
+/// The longest path that messages show whole, in segments.
+const MAX_SHOWN_SEGMENTS: usize = 12;
+/// The segments kept at the start and at the end of a longer path.
+const SHOWN_HEAD: usize = 6;
+const SHOWN_TAIL: usize = 5;
+
+/// A path written out from its segments (each with its separator: `.key`, `[2]`), a long one
+/// (an over-deep or cyclic document) cut in the middle: its first and last segments are kept.
+pub(crate) fn elide_path(mut parts: Vec<String>) -> String {
+    if parts.len() > MAX_SHOWN_SEGMENTS {
+        let hidden = parts.len() - SHOWN_HEAD - SHOWN_TAIL;
+        parts.splice(SHOWN_HEAD..parts.len() - SHOWN_TAIL, [format!("…({hidden} more levels)…")]);
+    }
+    parts.concat()
+}
+
 impl EncodeError {
     pub(crate) fn into_py(self, py: Python<'_>, what: &str) -> PyErr {
-        let mut location = String::from(what);
-        for segment in self.path.iter().rev() {
-            match segment {
-                Segment::Key(key) => {
-                    location.push('.');
-                    location.push_str(key);
-                }
-                Segment::Index(index) => location.push_str(&format!("[{index}]")),
-            }
-        }
+        let parts = self.path.iter().rev().map(|segment| match segment {
+            Segment::Key(key) => format!(".{key}"),
+            Segment::Index(index) => format!("[{index}]"),
+        });
+        let location = format!("{what}{}", elide_path(parts.collect()));
         match self.cause {
             // Errors of bsonic's own checks (a nested ObjectId(...) call, ...) keep their class.
             Some(cause) if cause.is_instance_of::<InvalidDocumentError>(py) => cause,

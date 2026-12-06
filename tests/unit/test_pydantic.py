@@ -447,8 +447,68 @@ def test_datetimes_are_stored_in_utc_milliseconds() -> None:
     back = Event.from_document(stored(event))
     assert back.at == datetime(2026, 1, 1, 10, 0, 0, 123000, tzinfo=UTC)
     assert back.took == timedelta(milliseconds=1)
-    with pytest.raises(InvalidDocumentError, match=r"Event\.at: .*naive"):
-        stored(Event(at=datetime(2026, 1, 1)))
+    with pytest.raises(pydantic.ValidationError, match="timezone info"):  # as native models refuse it
+        Event(at=datetime(2026, 1, 1))
+    with pytest.raises(pydantic.ValidationError, match="timezone info"):
+        event.at = datetime(2026, 1, 1)
+    assert event.at.tzinfo is not None
+
+
+def test_naive_datetimes_are_refused_where_they_come_in_for_plain_datetime_fields() -> None:
+    class Slot(bsonic.PydanticModel, collection="slots"):
+        starts: datetime
+        ends: datetime | None = None
+        marks: list[datetime] = Field(default_factory=list)
+        by_name: dict[str, datetime] = Field(default_factory=dict)
+        free: Annotated[datetime, Field(description="its own constraints are left as declared")]
+
+    naive = datetime(2026, 1, 1)
+    aware = datetime(2026, 1, 1, tzinfo=UTC)
+    given: dict[str, Any]
+    for given in (
+        {"starts": naive, "free": aware},
+        {"starts": aware, "free": aware, "ends": naive},
+        {"starts": aware, "free": aware, "marks": [aware, naive]},
+        {"starts": aware, "free": aware, "by_name": {"a": naive}},
+    ):
+        with pytest.raises(pydantic.ValidationError, match="timezone info"):
+            Slot(**given)
+    assert Slot(starts=aware, free=aware).ends is None
+
+
+def test_datetime_fields_that_say_more_are_left_as_declared() -> None:
+    class Loose(bsonic.PydanticModel, collection="loose_slots"):
+        after: Annotated[datetime, Field(gt=datetime(2000, 1, 1))] = datetime(2001, 1, 1, tzinfo=UTC)
+        millis: Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())] = datetime(2001, 1, 1, tzinfo=UTC)
+        fixed: datetime = datetime(2001, 1, 1, tzinfo=UTC)
+        kept: datetime = Field(default=datetime(2001, 1, 1, tzinfo=UTC), validate_default=True)
+
+        @pydantic.field_validator("fixed", mode="after")
+        @classmethod
+        def aware(cls, value: datetime) -> datetime:
+            return value.replace(tzinfo=UTC)
+
+    naive = datetime(2026, 1, 1)
+    assert Loose(fixed=naive).fixed == naive.replace(tzinfo=UTC)  # the validator makes it aware
+    with pytest.raises(pydantic.ValidationError, match="greater than"):
+        Loose(after=datetime(1999, 1, 1))
+    assert Loose(after=naive).after == naive  # a constraint is all it says; a write still refuses a naive one
+    assert Loose(kept=naive).kept == naive
+
+
+def test_a_model_whose_annotations_name_later_classes_refuses_naive_datetimes_from_its_first_instance() -> None:
+    class Early(bsonic.PydanticModel, collection="early"):
+        at: datetime
+        where: LaterPlace | None = None
+
+    class LaterPlace(bsonic.PydanticModel, collection="later_places"):
+        name: str = ""
+
+    with pytest.raises(pydantic.ValidationError, match="timezone info"):
+        Early(at=datetime(2026, 1, 1))
+    Early.model_rebuild()
+    with pytest.raises(pydantic.ValidationError, match="timezone info"):
+        Early(at=datetime(2026, 1, 1))
 
 
 def test_discriminated_unions_read_each_document_as_its_class() -> None:

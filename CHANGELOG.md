@@ -60,6 +60,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changes in behaviour
 
+- **A `PydanticModel` refuses a naive datetime where it comes in**: its plain `datetime` fields
+  (also `datetime | None`, and in lists, sets, tuples and dicts) are declared `AwareDatetime` for
+  pydantic, so `Model(at=datetime(2026, 1, 1))` and `model.at = naive` raise pydantic's
+  `ValidationError` ("Input should have timezone info"), as native models refuse a naive datetime at
+  assignment. Before, the model took it and the write refused it (`InvalidDocumentError`), so the
+  mistake showed up late. A field with `Annotated` metadata (constraints, a codec), a
+  `@field_validator` or `validate_default` is left as declared (a validator may make a naive value
+  aware); a model that needs naive values in a plain `datetime` field never could be written.
+  `Model.model_fields["at"].annotation` is now `AwareDatetime` for such fields
+  ([#162](https://github.com/kalaspuff/bsonic/issues/162)).
 - **`DocumentTooLargeError`**, a `ValidationError`, for a document or update over the 16 MiB a
   server stores. Before, such a document raised a plain `ValidationError` (from the driver's check
   or the in-memory MongoDB's), or a `WriteError` or `CommandError` with code 10334, 17419 or 17420
@@ -74,6 +84,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **Clearer errors** ([#162](https://github.com/kalaspuff/bsonic/issues/162)): a UUID that is not
+  16 bytes long says so (it said "got binary subtype 4"), and binary subtype 3 from older drivers
+  points to `codec=bsonic.UUIDCodec(legacy=...)`, which reads it; an `$inc` that overflows an int64
+  (`update()`, `find_one_and_update()`, `update_many()` and `Query.update()`) names the model and the
+  fields, with the server's code and message kept; the path of an error in an over-deep or cyclic
+  document is cut in the middle (`S.d.a.a.a.a.a…(88 more levels)…a.a`); and the constraints guide
+  says that an unversioned `save()` replaces a list whole, so two writers that append lose one
+  append (use `bsonic.version()` or `update(...append(...))`).
 - **A write leaves the containers of a native model as stored**: a datetime, timedelta, `float` or
   `Decimal` put into a list, dict or set in place (`item.times.append(moment)`, `item.weights.append(3)`),
   or into an embedded document's container, stayed as the program made it on the instance after

@@ -276,6 +276,16 @@ def test_uuids_and_bytes_check_their_binary_subtypes() -> None:
         decode(Everything, {"data": uuid.uuid4()})
 
 
+def test_a_uuid_of_the_wrong_length_or_the_legacy_subtype_says_what_is_wrong_and_what_reads_it() -> None:
+    with pytest.raises(DocumentDecodeError, match=r"a UUID of 16 bytes .* got 15 bytes of binary subtype 4"):
+        decode(Everything, {"key": Binary(b"\x00" * 15, 4)})
+    with pytest.raises(DocumentDecodeError, match=r"legacy representation .* codec=bsonic\.UUIDCodec\(legacy="):
+        decode(Everything, {"key": Binary(b"\x00" * 16, 3)})
+    with pytest.raises(DocumentDecodeError, match="got binary subtype 5") as other:
+        decode(Everything, {"key": Binary(b"\x00" * 16, 5)})
+    assert "UUIDCodec" not in str(other.value)
+
+
 def element(tag: int, payload: bytes, key: bytes) -> bytes:
     """The bytes of a document with one element, for values Python cannot write."""
     body = bytes([tag]) + key + b"\x00" + payload
@@ -704,3 +714,35 @@ def test_raw_bytes_that_are_not_bson_are_refused() -> None:
     plan = Drawing.__bsonic_plan__
     with pytest.raises(bsonic.InvalidResponseError):
         _core.decode_model(plan, struct.pack("<i", 4))
+
+
+class Deep(bsonic.Document):
+    count: Attr[int] = field(default=0)
+    children: Attr[list[Deep]] = field(default_factory=list)
+
+
+def test_the_path_of_an_error_in_a_deeply_nested_document_is_cut_in_the_middle() -> None:
+    class Holder(bsonic.Model, collection="holders"):
+        data: Attr[dict[str, Any]] = field(default_factory=dict)
+
+    nested: dict[str, Any] = {}
+    cursor = nested
+    for _ in range(101):
+        cursor["a"] = {}
+        cursor = cursor["a"]
+    with pytest.raises(InvalidDocumentError) as refused:
+        Holder(data=nested).to_document()
+    message = str(refused.value)
+    assert message.startswith("Holder.data.a.a.a.a.a")
+    assert "more levels)…" in message
+    assert message.endswith("nest more than 100 levels deep")
+    assert len(message) < 150
+
+    document: dict[str, Any] = {"count": "x"}
+    for _ in range(40):
+        document = {"count": 1, "children": [document]}
+    with pytest.raises(DocumentDecodeError) as unread:
+        decode(Deep, document)
+    assert "more levels)…" in str(unread.value)
+    assert len(str(unread.value)) < 200
+    assert len(unread.value.errors[0].path) > 200  # the attribute keeps the whole path
