@@ -511,9 +511,9 @@ assert none == []
 ```
 
 On a `PydanticModel`, type checkers see the class attribute as the field's value, not as a path:
-`bsonic.attr()` types it (`FILTERS` and `SORTABLE` below hold `bsonic.attr(Post.views)`, and
-`bsonic.path(Post, name, allow=...)` takes them as it takes the paths of a native model's
-fields). A stored computed field (`@bsonic.stored`) is a path already:
+`bsonic.attr()` types it. `FILTERS` and `SORTABLE` of a `PydanticModel` hold `bsonic.attr(Post.views)`
+where the native `Article` above holds `Article.views`, and `bsonic.path(Post, name, allow=...)`
+takes them the same way. A stored computed field (`@bsonic.stored`) is a path already:
 
 <!-- check -->
 ```python
