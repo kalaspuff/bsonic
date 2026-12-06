@@ -32,6 +32,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A write of a model that holds a `Ref` to an instance that was never written is refused**:
+  `create()`, `put()`, `save()`, `update()` (a `set()` or an append of the reference), batches and
+  transactions raise `ValidationError` naming the field and saying to create the referenced
+  instance first, before any I/O, instead of storing an id nobody wrote (the dangling reference
+  showed up much later as `None` from `fetch()`). An instance a repository read or wrote, or that
+  the same batch or transaction writes, counts as written; references built from an id are never
+  checked, and models without references are not slowed ([#148](https://github.com/kalaspuff/bsonic/issues/148)).
 - **Model classes are freed**: a model class (or embedded document class) that nothing refers to
   any more, such as one a function or a factory defines, is freed by Python's garbage collector,
   with its schema. bsonic's native description of its fields referred to the class in a cycle the
