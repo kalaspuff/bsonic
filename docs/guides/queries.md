@@ -140,7 +140,11 @@ check `LiteralString`). It takes `ignore_case`, `multiline`, `dot_all` and `verb
 expression is never a value: `User.email == re.compile("^a")` raises `ValidationError`.
 
 Only a case-sensitive `starts_with()` can use an index efficiently, and `$regex` ignores
-collations, so a case-insensitive index does not help a case-insensitive pattern.
+collations, so a case-insensitive index does not help a case-insensitive pattern. For
+case-insensitive equality and order, declare the index with a collation and give the query the
+same one: `User.find(client, User.email == "ADA@example.com").collation({"locale": "en",
+"strength": 2})`, and `explain()` shows whether the server read through the index
+([Collations, disk use, read preferences and plans](repositories.md#collations-disk-use-read-preferences-and-plans)).
 
 ## Values from user input
 

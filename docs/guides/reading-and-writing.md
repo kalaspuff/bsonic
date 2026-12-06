@@ -87,6 +87,9 @@ priority; `projection` a mapping (`{"_id": 0, "name": 1}`) or the names of the f
 (`_id` comes too, and alone for an empty list).
 `hint`, `collation`, `max_time`, `allow_disk_use` and `comment` are MongoDB's options of the same
 names: see the [configuration reference](../reference/configuration.md#collectionfind).
+`await users.explain(filter, ..., verbosity="queryPlanner")` takes the same options and returns the
+server's plan of that `find` (which index it scans; `"executionStats"` runs it and counts what it
+read); it runs on the primary, and the in-memory MongoDB refuses it by name.
 
 ## Updating, replacing and deleting
 

@@ -2484,7 +2484,12 @@ class Repository[M: _Persistence]:
         )
 
     async def _send_update_many(
-        self, write: _Prepared, *, hint: str | dict[str, Any] | None = None, comment: str | None = None
+        self,
+        write: _Prepared,
+        *,
+        hint: str | dict[str, Any] | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
     ) -> UpdateResult:
         assert write.filter is not None
         try:
@@ -2494,6 +2499,7 @@ class Repository[M: _Persistence]:
                 upsert=write.upsert,
                 array_filters=write.array_filters,
                 hint=hint,
+                collation=collation,
                 comment=comment,
             )
         except DuplicateKeyError as error:
@@ -2514,10 +2520,15 @@ class Repository[M: _Persistence]:
         return _Prepared("delete", self, model, self._kind(model), None, id_value=MISSING, filter=query, multi=True)
 
     async def _send_delete_many(
-        self, write: _Prepared, *, hint: str | dict[str, Any] | None = None, comment: str | None = None
+        self,
+        write: _Prepared,
+        *,
+        hint: str | dict[str, Any] | None = None,
+        collation: Mapping[str, Any] | None = None,
+        comment: str | None = None,
     ) -> int:
         assert write.filter is not None
-        result = await self.collection.delete_many(write.filter, hint=hint, comment=comment)
+        result = await self.collection.delete_many(write.filter, hint=hint, collation=collation, comment=comment)
         return result.deleted_count
 
     # ---- batches ---------------------------------------------------------------------------------

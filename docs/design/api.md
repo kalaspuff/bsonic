@@ -978,15 +978,23 @@ cities = await User.find(client).distinct(User.address.city)  # list[str]
 tags = await User.find(client).distinct(User.tags)  # a list[str] field: its elements, list[str]
 ids = await adults.ids(User.id)  # the ids alone, typed by the id's path (ids() alone: list[Any])
 none = await adults.limit(0).all()  # []: limit(0) is no documents, and sends nothing
-plan = await adults.explain()  # the server's explain output, as a dict
+plan = await adults.explain()  # the server's plan, a QueryPlan (a typed dict); "executionStats" runs the query
 approximate = await users.estimated_count()  # from collection metadata
 ```
 
 Queries are immutable: every method returns a new query, so queries can be shared and extended.
 The builder methods are `filter()`, `sort()`, `limit()`, `skip()`, `batch_size()`,
-`prefetch()`, `page_size()`, `after()`, `hint()`, `collation()`, `timeout()`, `comment()`,
-`read_preference()`, `read_concern()`, `on_decode_error()`, `only()`, `exclude()`, `project()`,
-`read_only()` and `raw()`.
+`prefetch()`, `page_size()`, `after()`, `hint()`, `collation()`, `allow_disk_use()`, `timeout()`,
+`comment()`, `read_preference()`, `read_concern()`, `on_decode_error()`, `only()`, `exclude()`,
+`project()`, `read_only()` and `raw()`.
+
+`collation()` takes the mapping that `bsonic.Index(..., collation=...)` takes, and goes with every
+read, the order of pages (a page cursor is of the collation of its query) and writes by query;
+`read_preference()` and `allow_disk_use()` go with the reads (a write refuses them, since it would
+ignore them). `explain(verbosity="queryPlanner")` is MongoDB's `explain` command of what the query
+sends, run on the primary like any command, and returns a `QueryPlan`, or an `ExecutionPlan` with
+`executionStats` when the verbosity runs the query. The in-memory MongoDB refuses non-simple
+collations and `explain` by name ([ADR 0025](adr/0025-in-memory-collations.md)).
 
 `distinct()` is MongoDB's `distinct` ([ADR 0028](../adr/0028-distinct-values-ids-and-empty-queries.md)):
 an array gives its elements, a document without the field gives nothing, and null is a value; the

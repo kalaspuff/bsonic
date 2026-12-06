@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, override
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NotRequired, TypedDict, override
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -14,15 +14,58 @@ if TYPE_CHECKING:
 __all__ = [
     "BatchWriteResult",
     "DeleteResult",
+    "ExecutionPlan",
+    "ExplainVerbosity",
     "InsertManyResult",
     "InsertOneResult",
     "MetricsSnapshot",
     "OperationMetrics",
     "OperationRecord",
     "PoolMetrics",
+    "QueryPlan",
     "ServerVersion",
     "UpdateResult",
 ]
+
+#: How much an explain reports: ``"queryPlanner"`` (the plan, without running the query),
+#: ``"executionStats"`` (runs the query, and reports what the winning plan did) or
+#: ``"allPlansExecution"`` (also what the plans it rejected did).
+type ExplainVerbosity = Literal["queryPlanner", "executionStats", "allPlansExecution"]
+
+
+class QueryPlan(TypedDict):
+    """The server's plan of a query, from :meth:`Query.explain() <bsonic.Query.explain>`.
+
+    The keys MongoDB documents are typed; the stages inside them are the server's own and change
+    between releases (``queryPlanner["winningPlan"]`` names the stage that reads the documents,
+    ``"IXSCAN"`` with an ``indexName`` for an index, ``"COLLSCAN"`` for none), and a sharded
+    cluster adds its shards' plans. A key a server does not send is absent.
+
+    Attributes:
+        queryPlanner: The plan chosen, and the plans rejected.
+        serverInfo: The server that planned it (``host``, ``port``, ``version``).
+        serverParameters: The server's limits that shaped the plan.
+        command: The command the server explained, which shows what a query sent (the collation,
+            the hint).
+        ok: ``1.0``.
+    """
+
+    queryPlanner: dict[str, Any]
+    serverInfo: NotRequired[dict[str, Any]]
+    serverParameters: NotRequired[dict[str, Any]]
+    command: NotRequired[dict[str, Any]]
+    ok: NotRequired[float]
+
+
+class ExecutionPlan(QueryPlan):
+    """The reply of an explain that ran the query (``"executionStats"`` or ``"allPlansExecution"``).
+
+    Attributes:
+        executionStats: What the winning plan did: ``nReturned``, ``totalKeysExamined``,
+            ``totalDocsExamined``, ``executionTimeMillis`` and its stages' counts.
+    """
+
+    executionStats: dict[str, Any]
 
 
 class ServerVersion(NamedTuple):

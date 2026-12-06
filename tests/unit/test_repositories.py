@@ -830,3 +830,220 @@ async def test_update_many_upserts_refuse_what_update_refuses(client: bsonic.Cli
             User.name.set_on_insert("A"),
             upsert=True,
         )
+
+
+# ---- collation, allow_disk_use, read_preference and explain ---------------------------------------
+
+FOLDED = {"locale": "en", "strength": 2}
+
+
+def test_queries_take_a_collation_a_disk_use_and_a_read_preference(client: bsonic.Client) -> None:
+    query = client.model(User).find(User.name == "Ada")
+    collated = query.collation(FOLDED)
+    assert collated is not query
+    assert query._collation is None
+    assert collated._collation == FOLDED
+    assert collated._collation is not FOLDED  # a copy: the caller's dict may change
+    assert query.allow_disk_use()._allow_disk_use is True
+    assert query.allow_disk_use(False)._allow_disk_use is False
+    secondary = query.read_preference("secondaryPreferred")._read_preference
+    assert secondary == bsonic.ReadPreference.secondary_preferred()
+    nearby = bsonic.ReadPreference.nearest(tags=[{"region": "eu"}])
+    assert query.read_preference(nearby)._read_preference is nearby
+    chained = query.collation(FOLDED).allow_disk_use().read_preference("nearest").sort(User.name)
+    assert (chained._collation, chained._allow_disk_use) == (FOLDED, True)
+    with pytest.raises(TypeError, match=r"collation.*mapping"):
+        query.collation("en")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="needs the locale"):
+        query.collation({"strength": 2})
+    with pytest.raises(TypeError, match="needs the locale"):
+        query.collation({"locale": ""})
+    with pytest.raises(TypeError, match=r"allow_disk_use.*bool"):
+        query.allow_disk_use("yes")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="read_preference"):
+        query.read_preference(1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="mode"):
+        query.read_preference("nowhere")  # type: ignore[arg-type]
+    assert "collation" not in repr(collated)  # the repr shows the filter
+
+
+async def test_every_read_of_a_query_carries_its_options(
+    client: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bsonic import _core
+    from bsonic.collection import Collection
+
+    seen: dict[str, dict[str, Any]] = {}
+
+    def recorder(name: str, result: Any) -> Any:
+        async def record(self: Collection, *args: Any, **options: Any) -> Any:
+            seen[name] = options
+            return result
+
+        return record
+
+    def find_raw_batches(self: Collection, *args: Any, **options: Any) -> Any:
+        seen["find"] = options
+        return "cursor"
+
+    monkeypatch.setattr(Collection, "find_raw_batches", find_raw_batches)
+    monkeypatch.setattr(Collection, "_find_one_raw", recorder("find_one", None))
+    monkeypatch.setattr(Collection, "count_documents", recorder("count", 3))
+    monkeypatch.setattr(Collection, "_distinct_raw", recorder("distinct", bytes(_core.encode({}))))  # no values
+    monkeypatch.setattr(Collection, "explain", recorder("explain", {"queryPlanner": {}}))
+    preference = bsonic.ReadPreference.secondary()
+    query = (
+        client.model(User)
+        .find(User.age >= 1)
+        .sort(User.name)
+        .collation(FOLDED)
+        .allow_disk_use()
+        .read_preference(preference)
+    )
+    assert query._raw_cursor() == "cursor"
+    assert (seen["find"]["collation"], seen["find"]["allow_disk_use"], seen["find"]["read_preference"]) == (
+        FOLDED,
+        True,
+        preference,
+    )
+    assert query.raw()._query._raw_cursor() == "cursor"  # the projected reads are the same query
+    assert seen["find"]["collation"] == FOLDED
+    assert await query.first() is None
+    assert await query.exists() is False
+    assert await query.count() == 3
+    assert await query.distinct(User.tags) == []
+    for name in ("find_one", "count", "distinct"):
+        assert (seen[name]["collation"], seen[name]["read_preference"]) == (FOLDED, preference), name
+    hinted = query.hint("name_1").timeout(5).comment("why")
+    assert await hinted.explain("executionStats") == {"queryPlanner": {}}
+    explained = seen["explain"]
+    assert (explained["collation"], explained["allow_disk_use"], explained["verbosity"]) == (
+        FOLDED,
+        True,
+        "executionStats",
+    )
+    assert (explained["hint"], explained["sort"], explained["max_time"], explained["comment"]) == (
+        "name_1",
+        {"name": 1},
+        5,
+        "why",
+    )
+    assert await query.raw().explain() == {"queryPlanner": {}}
+    assert seen["explain"]["verbosity"] == "queryPlanner"
+    # A query that sets none of them sends none.
+    assert client.model(User).find()._raw_cursor() == "cursor"
+    assert (seen["find"]["collation"], seen["find"]["allow_disk_use"], seen["find"]["read_preference"]) == (
+        None,
+        None,
+        None,
+    )
+
+
+async def test_collation_goes_with_updates_and_deletes_and_disk_use_and_read_preference_are_refused(
+    client: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bsonic.collection import Collection
+    from bsonic.results import DeleteResult, UpdateResult
+
+    seen: dict[str, dict[str, Any]] = {}
+
+    async def update_many(self: Collection, *args: Any, **options: Any) -> UpdateResult:
+        seen["update"] = options
+        return UpdateResult(1, 1)
+
+    async def delete_many(self: Collection, *args: Any, **options: Any) -> DeleteResult:
+        seen["delete"] = options
+        return DeleteResult(1)
+
+    monkeypatch.setattr(Collection, "update_many", update_many)
+    monkeypatch.setattr(Collection, "delete_many", delete_many)
+    query = client.model(User).find(User.name == "ada").collation(FOLDED)
+    await query.update(User.age.set(1))
+    assert await query.delete() == 1
+    assert (seen["update"]["collation"], seen["delete"]["collation"]) == (FOLDED, FOLDED)
+    for refused in (query.allow_disk_use(), query.read_preference("secondary")):
+        with pytest.raises(ValueError, match=r"would ignore (allow_disk_use|read_preference)\(\)"):
+            await refused.update(User.age.set(1))
+        with pytest.raises(ValueError, match=r"would ignore (allow_disk_use|read_preference)\(\)"):
+            await refused.delete()
+
+
+async def test_explain_checks_before_it_sends_anything(client: bsonic.Client) -> None:
+    query = client.model(User).find(User.name == "ada")
+    with pytest.raises(ValueError, match="verbosity is one of 'queryPlanner', 'executionStats', 'allPlansExecution'"):
+        await query.explain("everything")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r"limit\(0\): it reads nothing"):
+        await query.limit(0).explain()
+    with pytest.raises(ValueError, match="verbosity"):
+        await client["app"]["users"].explain(verbosity="slow")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="skip"):
+        await client["app"]["users"].explain({}, skip=-1)
+
+
+async def test_a_collection_explains_a_find_as_the_explain_command(
+    client: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bsonic.database import Database
+
+    sent: list[dict[str, Any]] = []
+
+    async def command(self: Database, document: Any, **options: Any) -> dict[str, Any]:
+        sent.append(dict(document))
+        return {"queryPlanner": {}, "ok": 1.0}
+
+    monkeypatch.setattr(Database, "command", command)
+    users = client["app"]["users"]
+    await users.explain()
+    await users.explain(
+        {"a": {"$eq": 1}},
+        projection=["a"],
+        sort=[("a", -1)],
+        skip=2,
+        limit=3,
+        hint=[("a", 1)],
+        max_time=1.5,
+        allow_disk_use=True,
+        collation=FOLDED,
+        comment="why",
+        verbosity="allPlansExecution",
+    )
+    await users.explain({}, limit=0)  # no limit
+    assert sent == [
+        {"explain": {"find": "users", "filter": {}}, "verbosity": "queryPlanner"},
+        {
+            "explain": {
+                "find": "users",
+                "filter": {"a": {"$eq": 1}},
+                "projection": {"a": 1},
+                "sort": {"a": -1},
+                "skip": 2,
+                "hint": {"a": 1},
+                "allowDiskUse": True,
+                "collation": FOLDED,
+                "comment": "why",
+                "limit": 3,
+                "maxTimeMS": 1500,
+            },
+            "verbosity": "allPlansExecution",
+        },
+        {"explain": {"find": "users", "filter": {}}, "verbosity": "queryPlanner"},
+    ]
+
+
+async def test_a_page_cursor_is_of_the_collation_its_query_had(client: bsonic.Client) -> None:
+    keys = client.model(User).find().sort(User.name)
+    plain = keys._keyset()
+    from bsonic.query import _encode_cursor
+
+    assert _fingerprint(plain) == _fingerprint(plain, None) == _fingerprint(plain, {})
+    assert _fingerprint(plain, FOLDED) != _fingerprint(plain)
+    assert _fingerprint(plain, FOLDED) == _fingerprint(plain, {"strength": 2, "locale": "en"})  # in any key order
+    cursor = _encode_cursor(plain, bytes(encode({"name": "a", "_id": ObjectId()})), FOLDED)
+    keys.collation(FOLDED).after(cursor)
+    for other in (keys, keys.collation({"locale": "sv"})):
+        with pytest.raises(ValueError, match="another order"):
+            other.after(cursor)
+    # A collation set after after() is noticed as the query reads.
+    late = keys.after(_encode_cursor(plain, bytes(encode({"name": "a", "_id": ObjectId()}))))
+    with pytest.raises(ValueError, match=r"call sort\(\) and collation\(\) before after\(\)"):
+        late.collation(FOLDED)._filter()
