@@ -474,3 +474,103 @@ async def test_session_repositories_refuse_batches_in_transactions_and_change_st
     with pytest.raises(ValueError, match="ended"):
         session.model(Log)
     assert [log.text for log in await ready.model(Log).find().all()] == ["outside a transaction"]
+
+
+async def test_writes_by_filter_go_in_the_transaction_with_the_other_writes(ready: bsonic.Client) -> None:
+    accounts = ready.model(Account)
+    logs = ready.model(Log)
+    ada = await accounts.create(Account(owner="ada", balance=5))
+    other = await accounts.create(Account(owner="other", balance=5))
+    for text in ("ada", "ada", "other"):
+        await logs.create(Log(text=text))
+    ada.events = []
+
+    async with ready.transaction() as tx:
+        tx.delete(ada)
+        tx.delete_many(Log.text == "ada")
+        tx.update_many(Account.owner == "other", Account.balance.increment(10))
+        tx.update_many(Account.owner == "nobody", Account.balance.increment(10))  # matches nothing: no error
+        tx.delete_many(Log.text == "nobody")
+        # Nothing is sent before the block ends.
+        assert await logs.find(Log.text == "ada").count() == 2
+
+    assert [log.text for log in await logs.find().all()] == ["other"]
+    assert [(account.owner, account.balance) for account in await accounts.find().all()] == [("other", 15)]
+    assert (await accounts.get_or_raise(other.id)).version != other.version  # bsonic stamps what it updates
+    assert ada.events == ["before_delete", "after_delete"]  # the instance's hooks, none of the filter writes'
+
+
+async def test_writes_by_filter_run_in_the_order_they_were_registered(ready: bsonic.Client) -> None:
+    accounts = ready.model(Account)
+    created = Account(owner="new", balance=1)
+    async with ready.transaction() as tx:
+        tx.create(created)
+        tx.update_many(Account.owner == "new", Account.balance.increment(10))
+        tx.update_many(Account.balance == 11, Account.status.set("seen"))
+        tx.create(Log(text="x"))
+        tx.delete_many(bsonic.raw_filter({}), model=Log)  # every document of Log, the one just created too
+    stored_account = await accounts.get_or_raise(created.id)
+    assert (stored_account.balance, stored_account.status) == (11, "seen")
+    assert await ready.model(Log).find().count() == 0
+
+
+async def test_an_upsert_by_filter_in_a_transaction_inserts_with_the_defaults(ready: bsonic.Client) -> None:
+    accounts = ready.model(Account)
+    for _ in range(2):
+        async with ready.transaction() as tx:
+            tx.update_many(Account.owner == "new", Account.balance.increment(5), upsert=True)
+    (account,) = await accounts.find().all()
+    assert (account.owner, account.balance, account.status) == ("new", 10, "active")
+    assert len(account.version) == 16
+    # The filter's equalities and the defaults are what an insert holds.
+    (document,) = [item async for item in accounts.collection.find({})]
+    assert set(document) == {"_id", "owner", "balance", "status", "updated_at", "version"}
+
+
+async def test_a_refused_write_cancels_the_writes_by_filter_with_the_others(ready: bsonic.Client) -> None:
+    accounts = ready.model(Account)
+    await accounts.create(Account(owner="a", balance=1))
+    logs = ready.model(Log)
+    await logs.create(Log(text="x"))
+    await ready.model(Transfer).create(Transfer(reference="t1"))
+    tx = ready.transaction()
+    tx.update_many(Account.owner == "a", Account.balance.increment(1))
+    tx.delete_many(Log.text == "x")
+    tx.create(Transfer(reference="t1"))  # a unique index refuses it
+    with pytest.raises(bsonic.TransactionCanceledError, match="nothing was applied") as caught:
+        await tx.commit()
+    reasons = caught.value.cancellation_reasons
+    assert [(reason.operation, reason.code) for reason in reasons] == [
+        ("update_many Account", "None"),
+        ("delete_many Log", "None"),
+        ("create Transfer", "DuplicateKey"),
+    ]
+    assert reasons[0].target is None
+    assert [account.balance for account in await accounts.find().all()] == [1]
+    assert await logs.find().count() == 1
+
+
+async def test_a_unique_index_that_refuses_a_write_by_filter_cancels_the_transaction(ready: bsonic.Client) -> None:
+    transfers = ready.model(Transfer)
+    await transfers.create(Transfer(reference="t1"))
+    await transfers.create(Transfer(reference="t2"))
+    tx = ready.transaction()
+    tx.update_many(Transfer.reference == "t2", Transfer.reference.set("t1"))
+    with pytest.raises(bsonic.TransactionCanceledError) as caught:
+        await tx.commit()
+    assert type(caught.value.errors[0]) is bsonic.UniqueConstraintError
+    assert sorted(transfer.reference for transfer in await transfers.find().all()) == ["t1", "t2"]
+
+
+async def test_writes_by_filter_in_a_transaction_that_retries_are_sent_again(
+    ready: bsonic.Client, fail_points: FailPoints
+) -> None:
+    logs = ready.model(Log)
+    await logs.create(Log(text="x"))
+    await ready.model(Account).create(Account(owner="a"))
+    failing = fail_points.fail(["commitTransaction"], errorCode=251, errorLabels=[TRANSIENT])  # NoSuchTransaction
+    async with failing, ready.transaction() as tx:
+        tx.delete_many(Log.text == "x")
+        tx.update_many(Account.owner == "a", Account.balance.increment(2))
+    assert await logs.find().count() == 0
+    assert [account.balance for account in await ready.model(Account).find().all()] == [2]

@@ -488,6 +488,8 @@ type Explained = tuple[BsonicError | None, Exception | None]
 
 def _may_match_nothing(write: _Prepared) -> bool:
     """Whether MongoDB may answer the write by matching nothing, which is no error to it."""
+    if write.multi:
+        return False  # a write by filter that matches nothing is no failure
     if write.kind in ("save", "update"):
         return not write.upsert
     return write.kind == "delete" and write.conditional

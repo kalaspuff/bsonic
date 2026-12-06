@@ -776,3 +776,57 @@ async def test_updates_of_models_without_rules_do_not_simulate_the_document(monk
         window = await Window.create(client, limit=2)
         await window.update(Window.limit.set(3))
     assert checked == ["Window"]
+
+
+async def test_queries_write_only_what_an_update_many_or_delete_many_follows(client: bsonic.Client) -> None:
+    users = client.model(User)
+    query = users.find(User.age == 1)
+    for reads in (
+        query.sort(User.name),
+        query.skip(1),
+        query.limit(5),
+        query.limit(0),
+        query.batch_size(10),
+        query.prefetch(0),
+        query.timeout(5),
+        query.page_size(10),
+        query.only(User.name),
+        query.exclude(User.name),
+        query.read_only(),
+        query.on_decode_error("skip"),
+    ):
+        with pytest.raises(
+            ValueError, match=r"Query\.update\(\) writes every document that meets the filter, and would"
+        ):
+            await reads.update(User.name.set("A"))
+        with pytest.raises(
+            ValueError, match=r"Query\.delete\(\) writes every document that meets the filter, and would"
+        ):
+            await reads.delete()
+    with pytest.raises(ValueError, match=r"would ignore sort\(\), skip\(\), limit\(\)"):
+        await query.sort(User.name).skip(1).limit(2).delete()
+    # No filter: every document, which has to be said with the repository's raw_filter({}).
+    with pytest.raises(ValueError, match=r"without a condition would write every document of User"):
+        await users.find().delete()
+    with pytest.raises(ValueError, match=r"update_many\(bsonic.raw_filter"):
+        await users.find().update(User.name.set("A"))
+    # What the update refuses by itself, as the repository's update_many does.
+    with pytest.raises(ValueError, match="needs an action"):
+        await client.model(Note).find(Note.title == "a").update()
+    with pytest.raises(TypeError, match="a path of Note"):
+        await users.find(User.age == 1).update(Note.title.set("x"))  # type: ignore[arg-type]
+
+
+async def test_update_many_upserts_refuse_what_update_refuses(client: bsonic.Client) -> None:
+    users = client.model(User)
+    with pytest.raises(ValueError, match="without email, which has no default"):
+        await users.update_many(User.age == 1, User.name.set("A"), upsert=True)
+    with pytest.raises(TypeError, match="not a raw_pipeline"):
+        await users.update_many(User.age == 1, bsonic.raw_pipeline([{"$set": {"a": 1}}]), upsert=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="as part of its value"):
+        await users.update_many(
+            User.tags.contains("vip"),
+            User.email.set_on_insert("a@example.com"),
+            User.name.set_on_insert("A"),
+            upsert=True,
+        )

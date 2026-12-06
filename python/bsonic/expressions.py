@@ -1811,7 +1811,7 @@ class _Context:
         filters: The array filters of an update, by the ``where()`` they come from.
     """
 
-    __slots__ = ("documents", "element", "filters", "lenient", "model", "prefix", "update")
+    __slots__ = ("documents", "element", "filters", "lenient", "model", "prefix", "seen", "update")
 
     def __init__(
         self,
@@ -1830,6 +1830,8 @@ class _Context:
         self.update = update
         self.lenient = lenient
         self.filters = filters
+        #: The models whose absolute paths were compiled, when asked for (:func:`models_of`).
+        self.seen: set[type] | None = None
 
     def inside(self, element: TypeSpec | None, prefix: str = "") -> _Context:
         """The context of the conditions on the elements of an array whose elements are of type ``element``."""
@@ -1888,6 +1890,8 @@ class _Context:
                     f"{path!r} is relative to {owner.__name__} documents: use it inside elem_match(), pull() or "
                     f"where() of the array that holds them (Order.lines.elem_match(Line.sku == ...))"
                 )
+            if root == _ABSOLUTE and self.seen is not None:
+                self.seen.add(owner)
             model = self.model
             if model is not None and not (issubclass(owner, model) or issubclass(model, owner)):
                 raise TypeError(f"{path!r} is a path of {owner.__name__}, not of {model.__name__}")
@@ -1905,6 +1909,19 @@ class _Context:
 
 def _compile(condition: Condition, context: _Context) -> dict[str, Any]:
     return condition._compile(context)
+
+
+def models_of(condition: Condition | bool | None, actions: Iterable[Any] = ()) -> set[type]:
+    """The models that the absolute paths of a condition and of update actions are of (none: no paths)."""
+    context = _Context(None)
+    context.seen = set()
+    if condition is not None:
+        _compile(_condition(condition), context)
+    for action in actions:
+        path = action.path if isinstance(action, UpdateAction) else None
+        if path is not None and path._root == _ABSOLUTE and path._model is not None:
+            context.seen.add(path._model)
+    return context.seen
 
 
 def compile_filter(condition: Condition | None, model: type | None = None) -> dict[str, Any]:

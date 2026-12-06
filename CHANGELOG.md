@@ -10,6 +10,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **Writes by filter where applications expect them**: `tx.update_many(filter, *actions,
+  upsert=False, model=None)` and `tx.delete_many(filter, model=None)` register them in
+  `client.transaction()` (the model comes from the paths of the filter and the actions, or
+  `model=`; the cascade of the moving guide is now `tx.delete(ada)` and `tx.delete_many(...)`);
+  `Query.update(*actions)` and `Query.delete()` are `update_many()` and `delete_many()` with the
+  query's filter, and refuse a query that has a `sort()`, `skip()`, `limit()`, a projection or no
+  condition, which they would ignore or apply to every document; and
+  `Repository.update_many(..., upsert=True)` inserts a document with the defaults that
+  `update(id, upsert=True)` gives ([#143](https://github.com/kalaspuff/bsonic/issues/143)).
+
 - **`Query.pages()`** (and `ProjectedQuery.pages()`): an async generator of the pages of a query,
   with the pages and cursors that the loop of `page()` and `after(page.cursor).page()` gives, read
   from one server cursor with the next batch read ahead (`prefetch()`). It refuses what `page()`

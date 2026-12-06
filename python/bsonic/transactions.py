@@ -10,7 +10,8 @@
 
 The block registers writes, and sends nothing: they go in one transaction when it ends without an
 exception (or by :meth:`Transaction.commit`). Each is the write of one document that the
-repository's method of the same name makes, with its hooks, checks, automatic fields and errors:
+repository's method of the same name makes (``update_many`` and ``delete_many``: of every document a
+filter matches, and with no hooks), with its hooks, checks, automatic fields and errors:
 ``before_*`` hooks and model validators run once, in the order of the transaction, as it commits.
 When MongoDB aborts the transaction (``TransientTransactionError``: a write conflict, a failover),
 bsonic sends the same writes again in a new one, and never runs the block's code again; it retries
@@ -61,6 +62,7 @@ from bsonic.errors import (
     TransactionCanceledError,
     WriteOutcomeUnknownError,
 )
+from bsonic.expressions import models_of
 from bsonic.models import _get, _Persistence
 from bsonic.repository import (
     _AFTER_HOOKS,
@@ -91,7 +93,7 @@ if TYPE_CHECKING:
 __all__ = ["Transaction"]
 
 #: What a write of a transaction does: the repository's method of the same name, or a check.
-type StepKind = Literal["create", "put", "save", "update", "delete", "check"]
+type StepKind = Literal["create", "put", "save", "update", "delete", "check", "update_many", "delete_many"]
 
 
 @dataclass(slots=True)
@@ -102,7 +104,7 @@ class _Step:
     repository: Repository[Any]
     target: Any
     condition: Condition | bool | None = None
-    #: An update, a delete or a check, planned when it was registered.
+    #: An update, a delete, a check, or a write by filter, planned when it was registered.
     plan: _Prepared | None = None
 
     @property
@@ -131,7 +133,9 @@ class _Step:
             return await repository._prepare_update(self.plan, queued)
         if self.kind == "delete":
             return await repository._prepare_delete(self.plan)
-        return self.plan  # a check runs no hooks
+        if self.kind == "update_many" and self.plan.unwritten:
+            repository._check_unwritten(self.plan, queued)
+        return self.plan  # a check and a write by filter run no hooks
 
 
 #: A prepared write of a transaction: its position among the writes registered, the write as
@@ -340,6 +344,76 @@ class Transaction:
         plan = repository._plan_delete(target, condition, shard_key, "delete")
         return self._add(_Step("delete", repository, target, condition, plan))
 
+    def _model_of(
+        self, filter: Condition | bool, actions: Sequence[Any], model: type[_Persistence] | None, method: str
+    ) -> Repository[Any]:
+        """The repository of a write by filter: that of ``model``, or of the model its paths are of."""
+        self._open(method)
+        if model is not None:
+            if not isinstance(model, type) or not issubclass(model, _Persistence):
+                raise TypeError(f"model= takes a model class, got {model!r}")
+            return self.client.model(model)
+        owners = models_of(filter, actions)
+        found = next((owner for owner in owners if all(issubclass(owner, other) for other in owners)), None)
+        if found is None:
+            names = ", ".join(sorted(owner.__name__ for owner in owners))
+            raise TypeError(
+                f"tx.{method}(): the paths of its filter and actions are of {names} models, which write several "
+                f"collections: register one write for each, or name the model with model="
+                if owners
+                else f"tx.{method}() cannot tell the model of a filter that has no path of one: "
+                f"tx.{method}(..., model=Post)"
+            )
+        return self.client.model(found)
+
+    def update_many(
+        self,
+        filter: Condition | bool,
+        /,
+        *actions: UpdateAction | RawPipeline,
+        upsert: bool = False,
+        model: type[_Persistence] | None = None,
+    ) -> Self:
+        """Registers update actions of every document that meets ``filter``, as :meth:`Repository.update_many` does.
+
+        The model is the one the paths of the filter and the actions are of (the narrowest, when
+        a subclass and its bases are named), or ``model=`` for a filter that has no path (``bsonic.raw_filter()``).
+        It runs no hooks, and no instance is updated: read what changed after the commit. With
+        ``upsert``, a filter that matches nothing inserts one document, with the defaults of the
+        other fields, as ``update_many(..., upsert=True)`` does.
+
+        Example::
+
+            tx.update_many(Post.author == ada.id, Post.author_name.set("Ada L"))
+
+        Raises:
+            TypeError: A filter or an action is not one or is of another model, the paths name
+                models of several collections, or there is no model to tell.
+            ValueError: There is no action and the model has no automatic field to set, an
+                action sets an automatic field, or an upsert would leave a field without a value.
+        """
+        repository = self._model_of(filter, actions, model, "update_many")
+        plan = repository._plan_update_many(filter, actions, upsert, "update_many", unwritten=[])
+        return self._add(_Step("update_many", repository, None, plan=plan))
+
+    def delete_many(self, filter: Condition | bool, /, *, model: type[_Persistence] | None = None) -> Self:
+        """Registers the delete of every document that meets ``filter``, as :meth:`Repository.delete_many` makes it.
+
+        The model is the one the paths of the filter are of, or ``model=`` for a filter that has
+        no path (``bsonic.raw_filter({})``, every document of the model). It runs no hooks.
+
+        Example::
+
+            tx.delete(ada)
+            tx.delete_many(Post.author == ada.id)
+
+        Raises:
+            TypeError: The filter is not one or is of another model, or there is no model to tell.
+        """
+        repository = self._model_of(filter, (), model, "delete_many")
+        plan = repository._plan_delete_many(filter)
+        return self._add(_Step("delete_many", repository, None, plan=plan))
+
     def check(
         self,
         target: Any,
@@ -451,7 +525,9 @@ async def _prepare(steps: Sequence[_Step]) -> list[_Planned]:
         Exception: What the first write that cannot be prepared raised, with a note of its place.
     """
     planned: list[_Planned] = []
-    queued = _WrittenIds(lambda: (step.target for step in steps if step.kind != "check"))
+    queued = _WrittenIds(
+        lambda: (step.target for step in steps if step.kind not in ("check", "update_many", "delete_many"))
+    )
     for position, step in enumerate(steps):
         try:
             write = await step.prepared(queued)
@@ -530,7 +606,7 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
                     gone.add(index)  # a delete of a document gone already is no error
                 else:
                     errors[index] = ("ConditionalCheckFailed", reason)
-            elif write.kind == "delete" and _matched_nothing(outcomes[index]):
+            elif write.kind == "delete" and not write.multi and _matched_nothing(outcomes[index]):
                 gone.add(index)
     if errors:
         outcomes.extend((_NOT_SENT, None) for _ in range(len(outcomes), len(planned)))

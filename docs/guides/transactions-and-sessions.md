@@ -66,15 +66,29 @@ the same without `async with`. Each method returns the transaction, so calls cha
 | `tx.save(instance, condition=...)` | What changed since it was read, as `Repository.save` does (nothing when nothing changed) |
 | `tx.update(instance, *actions, condition=..., upsert=...)` | Update actions, as `Repository.update` does; `tx.update(id, *actions, model=Account)` by id |
 | `tx.delete(instance, condition=...)` | The delete, as `Repository.delete` does; `tx.delete(id, model=Account)` by id. A document gone already is no error |
+| `tx.update_many(filter, *actions, upsert=...)` | Update actions of every document that meets `filter`, as `Repository.update_many` does (no hooks, no instance); `upsert=True` inserts one document when none matches |
+| `tx.delete_many(filter)` | The delete of every document that meets `filter`, as `Repository.delete_many` does (no hooks); a filter that matches nothing is no error |
 | `tx.check(instance, condition)` | Nothing but a new version: the transaction commits only if the document exists, has the version the instance was read with, and meets `condition` (see [Checks](#checks)); `tx.check(id, condition, model=Account)` by id |
 
-Each write is the write of one document that the repository's method of the same name makes,
+Each write is the write that the repository's method of the same name makes,
 with the same checks, automatic fields (`created_at`, `updated_at`, `version`) and unique
 indexes. Registering checks what can be checked at once (the update actions and conditions
 against the model, a check's model has a version) and raises `TypeError` or `ValueError` before
 anything is sent. A transaction writes each instance once, through the repository that last read
 or wrote it (or `client.model()` of its class). Writes by id take the values of the model's
 shard key as keywords, as the repository's methods do.
+
+The writes by filter take their model from the paths of the filter and the actions (the narrowest
+of a subclass and its bases), and `model=Post` names it for a filter that has none
+(`tx.delete_many(bsonic.raw_filter({}), model=Post)`); paths of several models are refused. They
+are checked as they are registered like the others, and run in order with them:
+
+<!-- check -->
+```python
+async with client.transaction() as tx:
+    tx.update_many(Account.status == "frozen", Account.status.set("active"))
+    tx.delete_many(Transfer.amount == 0)  # transfers of nothing, in the same transaction
+```
 
 As the transaction commits, the `before_*` hooks and model validators of its writes run once, in
 the order the writes were registered. The writes go in as few requests as MongoDB allows, in

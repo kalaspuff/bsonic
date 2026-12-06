@@ -48,7 +48,9 @@ if TYPE_CHECKING:
     from bsonic._core import RawBatch, RawDocument, ValueKind
     from bsonic._schema import TypeSpec
     from bsonic.cursor import RawBatchCursor
+    from bsonic.expressions import UpdateAction
     from bsonic.repository import Repository
+    from bsonic.results import UpdateResult
 
 __all__ = ["DecodeErrorPolicy", "Page", "ProjectedQuery", "Query", "QueryCursor"]
 
@@ -668,6 +670,95 @@ class Query[M: _Persistence]:
             max_time=self._max_time,
             comment=self._comment,
         )
+
+    # ---- writing ----------------------------------------------------------------------------
+
+    def _check_write(self, method: str) -> None:
+        """Refuses a query that an ``updateMany`` or ``deleteMany`` would not follow, or that has no filter.
+
+        Raises:
+            ValueError: The query has an order, a limit, a skip, a projection or another setting of
+                a read, which a write by filter would ignore; or it has no condition.
+        """
+        ignored = [
+            name
+            for name, used in (
+                ("sort()", bool(self._sort)),
+                ("skip()", self._skip is not None),
+                ("limit()", self._limit is not None),
+                ("batch_size()", self._batch_size is not None),
+                ("prefetch()", self._prefetch != 1),
+                ("timeout()", self._max_time is not None),
+                ("page_size()", self._page_size is not None),
+                ("after()", self._after is not None),
+                ("only() or exclude()", self._fields is not None),
+                ("read_only()", self._read_only),
+                ("on_decode_error()", self._on_decode_error is not None),
+            )
+            if used
+        ]
+        if ignored:
+            raise ValueError(
+                f"Query.{method}() writes every document that meets the filter, and would ignore {', '.join(ignored)}: "
+                "remove them (to write some of the documents, read their ids with ids() and write by id)"
+            )
+        if not self._given:
+            what = (
+                "update_many(bsonic.raw_filter({}), ...)"
+                if method == "update"
+                else "delete_many(bsonic.raw_filter({}))"
+            )
+            raise ValueError(
+                f"Query.{method}() of a query without a condition would write every document of "
+                f"{self._repository.model_class.__name__}: add a filter, or say so with {what} of the repository"
+            )
+
+    def _write_filter(self) -> Condition:
+        return and_(*self._given)
+
+    async def update(self, *actions: UpdateAction) -> UpdateResult:
+        """Applies update actions to every document the query finds, as :meth:`Repository.update_many` does.
+
+        It runs no instance hooks or model validators. A polymorphic subclass's query writes its
+        own entities only; ``hint()`` and ``comment()`` go with the write.
+
+        Example::
+
+            result = await Post.find(client, Post.author == ada.id).update(Post.archived.set(True))
+            result.modified_count
+
+        Returns:
+            How many documents matched and how many changed.
+
+        Raises:
+            ValueError: The query has a ``sort()``, ``skip()``, ``limit()``, a projection or any
+                other setting of a read that an update would ignore (nothing is sent), or no
+                condition (use the repository's ``update_many(bsonic.raw_filter({}), ...)``).
+        """
+        self._check_write("update")
+        repository = self._repository
+        write = repository._plan_update_many(self._write_filter(), actions, False, "update")
+        return await repository._send_update_many(write, hint=self._hint, comment=self._comment)
+
+    async def delete(self) -> int:
+        """Deletes every document the query finds, as :meth:`Repository.delete_many` does, and returns how many.
+
+        It runs no instance hooks. A polymorphic subclass's query deletes its own entities only;
+        ``hint()`` and ``comment()`` go with the write.
+
+        Example::
+
+            deleted = await Post.find(client, Post.author == ada.id).delete()
+
+        Raises:
+            ValueError: The query has a ``sort()``, ``skip()``, ``limit()``, a projection or any
+                other setting of a read that a delete would ignore (nothing is sent), or no
+                condition (use the repository's ``delete_many(bsonic.raw_filter({}))``).
+        """
+        self._check_write("delete")
+        repository = self._repository
+        write = repository._plan_delete_many(self._write_filter())
+        return await repository._send_delete_many(write, hint=self._hint, comment=self._comment)
 
     # A field of an array (or set) gives its elements, and null when it is optional.
     @overload
