@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel
@@ -303,7 +303,8 @@ def _line(basket: Basket | PBasket) -> None:
 
 
 def _append_line(basket: Basket | PBasket) -> None:
-    basket.lines.append(type(basket.lines[0])(sku="b"))
+    lines: list[Any] = basket.lines  # Line or PLine, whichever the model holds
+    lines.append(type(lines[0])(sku="b"))
 
 
 @pytest.mark.parametrize("model", [Basket, PBasket])
