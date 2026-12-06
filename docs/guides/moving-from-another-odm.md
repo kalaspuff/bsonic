@@ -3,8 +3,8 @@
 For teams that have an application on PyMongo or Motor, or on a pydantic-based ODM, and want to
 move it to bsonic. The guide describes the patterns such applications share and what each becomes
 in bsonic, with a mapping table to scan and a plan to follow, step by step, that an engineer or an
-agent can carry out one change at a time. bsonic is alpha (0.x): [what 0.1.0 does not
-do](../index.md#what-010-does-not-do) lists the limits to check against your application first.
+agent can carry out one change at a time. bsonic is alpha (0.x): [what bsonic does not do
+yet](../index.md#what-bsonic-does-not-do-yet) lists the limits to check against your application first.
 
 The snippets share one program (the models of the page), and run on the in-memory MongoDB in CI:
 
@@ -77,7 +77,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | `aggregate([...])` with dict stages | `User.aggregate(client).match(...).group(...)`, raw stages as `bsonic.raw_pipeline([...])` |
 | Collection and index settings in a model's `Config` or `model_config` | Class keywords (`collection="users"`) and `bsonic.Index(...)` class attributes; `await client.ensure_indexes(User)` as a deployment step |
 | A primary field with a Python name other than `id` | The same name, declared the id: `bsonic.Id()`, `bsonic.id_field()` or the stored name `_id` ([below](#a-primary-field-with-another-name)) |
-| `Field(alias=...)`, a stored key unlike the attribute | `field(stored_name=...)`, `bsonic.StoredName(...)`, and `read_names=` for the keys before a rename |
+| `Field(alias=...)` that is also the stored key (`fullName`) | `field(stored_name=...)`, `bsonic.StoredName("fullName")`, and `read_names=` for the keys before a rename. bsonic stores a field under its name, **never its alias**: an aliased model that keeps its aliases writes `full_name`, and cannot read documents that hold `fullName` (`full_name: a required field is missing`) ([aliases](pydantic.md#field-names-aliases-and-stored-names)) |
 | pydantic validators, constraints | The same ones on `bsonic.PydanticModel`; `field(min_length=..., validators=...)` on native models |
 | `pre_save`, `post_save`, `pre_delete`... | `@bsonic.before_save`, `after_save`, `before_update`, `after_update`, `before_delete`, `after_delete` |
 | A field kept in step with others by a pre-save hook, to query it | `@computed_field` with `@bsonic.stored` (`@bsonic.stored` on native models): computed and stored by every write ([below](#computed-values-and-what-changed)) |
@@ -388,7 +388,8 @@ assert soon == [ticket]
 
 The codec is exact: a datetime without a time zone or with microseconds that are not whole
 milliseconds is refused rather than rounded, in conditions too (truncate `datetime.now(UTC)` to the
-millisecond before comparing with it), and a stored double that is not a whole number of
+millisecond before comparing with it, or using it as a default: a `now_ms()` helper, as in
+[Modeling](modeling.md#datetimes-as-epoch-milliseconds), does it once), and a stored double that is not a whole number of
 milliseconds fails to read. A TTL index needs BSON dates, so a field that expires documents must
 move to them; so may any other, with an `@bsonic.upgrade` that converts what is still stored as
 numbers ([Datetimes as epoch milliseconds](modeling.md#datetimes-as-epoch-milliseconds) shows it).

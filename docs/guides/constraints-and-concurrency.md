@@ -204,6 +204,15 @@ condition to remember, and bsonic adds it to the write as a guard. Use `conditio
 one operation (the transition above). A request that carries a condition of its own is built from
 typed conditions: see [Queries and updates](queries.md#values-from-user-input).
 
+**Rules across fields** (`@bsonic.validator`, a pydantic `@model_validator`) are checked before
+`create()`, `save()` and `put()`, which hold the whole document, and **not before `update()`**
+and the writes by id or filter, whose actions the server applies to a document bsonic does not
+hold: an `update()` that breaks such a rule is applied, and on a pydantic model its result then
+fails to read (`DocumentDecodeError`: the write *was* applied). For a rule that those writes must
+keep, put it in `condition=` as the transition above does (a state that needs a field set is a
+condition on that field), or change the instance and `save()` it, which runs the
+validators.
+
 Windows of the counter above stay behind: add a TTL field (`bsonic.ttl()`) so that MongoDB removes
 them ([Modeling](modeling.md#indexes)).
 

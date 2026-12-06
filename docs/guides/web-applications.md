@@ -268,6 +268,40 @@ class Query:
 schema = strawberry.Schema(Query)
 ```
 
+Models with more than plain fields need a few more lines, which Strawberry's integration asks
+for (checked with Strawberry 0.345 on a model that has all of them):
+
+- **A stored computed field** is not among the fields `strawberry.auto` reads (pydantic keeps
+  computed fields out of `model_fields`): declare it with its type, `total_cents: int`.
+- **GraphQL has no `Literal`**: declare a `Literal["draft", "sent"]` field as `str` (or as an
+  enum), and the `kind` tag of an embedded model as `str`.
+- **A union of tagged embedded models** is a GraphQL union of their types, each made with
+  `strawberry.experimental.pydantic.type` like the model's own, and a list of embedded models is
+  `strawberry.auto` once its type is declared:
+
+  ```python
+  @strawberry.experimental.pydantic.type(model=Card)  # Card(BaseModel): kind: Literal["card"], last4: str
+  class CardType:
+      kind: str
+      last4: strawberry.auto
+
+
+  @strawberry.experimental.pydantic.type(model=Transfer)
+  class TransferType:
+      kind: str
+      iban: strawberry.auto
+
+
+  PaymentType = Annotated[CardType | TransferType, strawberry.union("Payment")]
+  ```
+
+  and `payment: PaymentType | None` on the type of the model that holds it.
+- **`from __future__ import annotations`** breaks `strawberry.Private[...]` fields of these types
+  ("cannot be both private and a strawberry.field"): leave it out of the module that declares
+  them.
+- **mypy** does not see `from_pydantic()` unless Strawberry's plugin is on
+  (`plugins = ["strawberry.ext.mypy_plugin"]` in the mypy configuration); pyright needs nothing.
+
 The resolvers call models without a client (the default client of the lifespan, or a request's
 `use()` block): Strawberry runs resolvers in the task of the request, so both reach them. To pass
 the client explicitly, put it in the context: `info.context["client"]`.
@@ -474,6 +508,23 @@ for key, text in (("password", "x"), ("views_gte", "ten"), ("views_contains", "1
 
 none = await Article.find(condition("title", '{"$ne": null}')).all()  # a string is a string, not a filter
 assert none == []
+```
+
+On a `PydanticModel`, type checkers see the class attribute as the field's value, not as a path:
+`bsonic.attr()` types it (`FILTERS` and `SORTABLE` below hold `bsonic.attr(Post.views)`, and
+`bsonic.path(Post, name, allow=...)` takes them as it takes the paths of a native model's
+fields). A stored computed field (`@bsonic.stored`) is a path already:
+
+<!-- check -->
+```python
+POST_FILTERS: dict[str, tuple[bsonic.Path[Any], Callable[[str], Any]]] = {
+    "title": (bsonic.attr(Post.title), str),
+    "views": (bsonic.attr(Post.views), int),
+    "author_id": (bsonic.attr(Post.author_id), bsonic.ObjectId),
+}
+
+views = bsonic.path(Post, "views", allow=[path for path, _ in POST_FILTERS.values()])
+assert await Post.find(views >= 10).count() == 0
 ```
 
 ### Sorting by a field the client chooses

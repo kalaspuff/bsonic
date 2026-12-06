@@ -141,11 +141,6 @@ from datetime import datetime
 
 from bsonic import Attr
 -->
-<!-- check-setup
-from datetime import datetime
-
-from bsonic import Attr
--->
 <!-- check: alone -->
 ```python
 class Booking(bsonic.Model, collection="bookings"):
@@ -166,6 +161,11 @@ validator only.
 Assigning checks the assigned field only; `validate()` checks every field again (a list appended
 to after validation, say) and the model validators. An assignment that breaks a rule across fields
 (`booking.ends = booking.starts`) is refused when the instance is next written.
+
+These rules guard the writes that hold the whole document (`create()`, `save()`, `put()`): update
+actions (`update()`, `update_many()`, writes by id) are applied by the server without them, so put a
+rule they must keep in `condition=` ([Conditions as business
+rules](constraints-and-concurrency.md#conditions-as-business-rules)).
 
 Reads do not validate again: what bsonic wrote was validated, and decoding checks every type
 exactly ([Changing shapes](#changing-shapes)), so a read keeps values as they were stored. For a
@@ -853,6 +853,39 @@ sorts on the field compare the stored milliseconds, so a condition reaches the d
 writers too. A TTL index needs BSON dates, since MongoDB expires a document only by a date: a TTL
 index on such a field (`bsonic.TTL()`, `Index(..., expire_after=...)`) is refused when the class is
 created.
+
+That makes "now" a value of its own: a default, or the bound of a condition, comes from a helper
+that truncates it, and `bsonic.created_at()` and `updated_at()` need none:
+
+<!-- check: script -->
+```python
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import bsonic
+from bsonic import Attr, field
+
+
+def now_ms() -> datetime:
+    """The time now, to the millisecond: what a field of epoch milliseconds takes."""
+    now = datetime.now(UTC)
+    return now.replace(microsecond=now.microsecond // 1000 * 1000)
+
+
+class Visit(bsonic.Model, collection="visits"):
+    path: Attr[str]
+    at: Attr[datetime] = field(default_factory=now_ms, codec=bsonic.EpochMillisCodec())
+
+
+async def main() -> None:
+    async with bsonic.testing.memory_client() as client:
+        await Visit.create(client, path="/")
+        recent = await Visit.find(client, Visit.at >= now_ms() - timedelta(hours=1)).count()  # not datetime.now(UTC)
+        assert recent == 1
+
+
+asyncio.run(main())
+```
 
 To move such a field to BSON dates instead, drop the codec and convert the documents that still hold
 numbers in an upgrade, which runs for the documents that fail to read; `save()` and `put()` write
