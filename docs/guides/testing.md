@@ -203,7 +203,8 @@ class names no database go to `"test"` (`default_database=`).
 Each memory client has a deployment of its own unless clients share one: a
 `bsonic.testing.MemoryStore`, given as `store=` (to `memory_client()` or to `bsonic.Client`),
 for example between the application under test and the test's assertions. `store.reset()` drops
-every database.
+every database. A store belongs to the process that created it: a child forked after that raises
+`ShutdownError` when it uses it, and creates its own.
 
 <!-- check-setup
 import pytest

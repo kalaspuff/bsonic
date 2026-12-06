@@ -166,6 +166,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **fork()**: a child process forked while bsonic's runtime threads were ending cancelled writes
+  could hang as it started, inside `os.fork()`: its after-fork hook locked the trackers of
+  cancelled calls and detached writes, which one of the parent's threads could have held at that
+  moment (and initialized lazily, or locked through Tokio's `Notify`). A child now gets trackers of
+  its own and locks nothing the parent's threads use; the runtime's threads no longer take the
+  runtime's lock either. A `bsonic.testing.MemoryStore` created before a fork now raises
+  `ShutdownError` in the child, as clients do, rather than wait for a lock that a command of the
+  parent held: create a new store in the child.
 - **pytest plugin**: `bsonic_index_modules` imports the modules it names, so that models first
   imported after the fixture ran get their indexes (a test of a unique constraint passed its
   duplicate write without them), and a name that cannot be imported, or a module that defines no

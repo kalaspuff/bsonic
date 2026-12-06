@@ -364,18 +364,55 @@ def test_loops_closing_while_other_threads_register(new_loop: Callable[[], async
     assert errors == []
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
-def test_a_forked_child_never_waits_for_the_parents_cancelled_writes() -> None:
-    """A write the parent finishes detached at fork() never ends in the child: the child forgets it."""
+#: The start of the programs that fork: ``wait_for_child(pid)`` waits for a child for 10 s at most.
+#: A child stuck where Python cannot interrupt it (a lock taken in fork()'s own hooks, which run
+#: before ``os.fork()`` returns) prints the Python stack of each of its threads when the wait ends.
+FORKING = """
+import faulthandler, os, signal, sys, time, warnings
+
+warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
+faulthandler.register(signal.SIGUSR1, all_threads=True)  # inherited by the children
+
+
+def wait_for_child(pid, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return os.waitstatus_to_exitcode(status)
+        time.sleep(0.005)
+    os.kill(pid, signal.SIGUSR1)  # the child's stack, on stderr
+    time.sleep(1.0)
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    sys.exit(f"the child {pid} hung for {timeout} s; its stack is above")
+"""
+
+
+def run_forking(source: str) -> list[str]:
+    """Runs a program that forks (after :data:`FORKING`) in a fresh interpreter: its lines of output."""
     import subprocess
     import textwrap
 
+    completed = subprocess.run(
+        [sys.executable, "-c", FORKING + textwrap.dedent(source)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout.split("\n")[:-1]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_a_forked_child_never_waits_for_the_parents_cancelled_writes() -> None:
+    """A write the parent finishes detached at fork() never ends in the child: the child forgets it."""
     source = """
-        import asyncio, os, warnings
+        import asyncio
         from bsonic import _core
         from bsonic.testing import MemoryStore, memory_client
 
-        warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
         store = MemoryStore()
         store.inject_fault(commands=["insert"], latency=5.0)
 
@@ -397,11 +434,98 @@ def test_a_forked_child_never_waits_for_the_parents_cancelled_writes() -> None:
         if pid == 0:
             print("child", asyncio.run(ended()), flush=True)
             os._exit(0)
-        _, status = os.waitpid(pid, 0)
-        print("child exit", os.waitstatus_to_exitcode(status), flush=True)
+        print("child exit", wait_for_child(pid), flush=True)
     """
-    completed = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(source)], capture_output=True, text=True, timeout=60, check=False
-    )
-    assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.split("\n")[:-1] == ["child ended", "child exit 0"], completed.stderr
+    assert run_forking(source) == ["child ended", "child exit 0"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_children_forked_while_cancelled_writes_end_start() -> None:
+    """Children forked while the runtime's threads end cancelled writes all start: none waits for a
+    lock that one of those threads held at fork() (the trackers of cancelled calls and detached
+    writes, which a child that reset them by locking them hung on about once in 100 forks here)."""
+    source = """
+        import asyncio, threading
+        from bsonic import _core
+        from bsonic.testing import MemoryStore, memory_client
+
+        store = MemoryStore()
+        store.inject_fault(commands=["insert"], latency=0.003, times=None)
+        stop = threading.Event()
+
+        async def cancel_writes():
+            items = memory_client(store=store)["db"][f"items{threading.get_ident()}"]
+            sent = 0
+            while not stop.is_set():
+                tasks = [asyncio.ensure_future(items.insert_one({"_id": sent + i})) for i in range(64)]
+                sent += len(tasks)
+                await asyncio.sleep(0.001)  # sent, held: cancelled, they go on detached
+                for task in tasks:
+                    task.cancel()
+                await asyncio.wait(tasks)
+
+        async def ended():
+            async with asyncio.timeout(2):
+                await _core.cancelled_writes_ended()
+
+        threads = [threading.Thread(target=asyncio.run, args=(cancel_writes(),)) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        try:
+            for _ in range(200):
+                pid = os.fork()
+                if pid == 0:
+                    asyncio.run(ended())
+                    os._exit(0)
+                assert wait_for_child(pid) == 0
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+        print("started", flush=True)
+    """
+    assert run_forking(source) == ["started"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_a_memory_store_made_before_fork_refuses_in_the_child() -> None:
+    """A thread of the parent may have been running a command on the store (holding its locks) at
+    fork(): the child refuses the store, which it would otherwise wait for forever, and makes its own."""
+    source = """
+        import asyncio
+        import bsonic
+        from bsonic.testing import MemoryStore, memory_client
+
+        store = MemoryStore()
+        asyncio.run(memory_client(store=store)["db"]["items"].insert_one({"_id": 1}))
+
+        async def refused():
+            try:
+                await memory_client(store=store)["db"]["items"].find_one({})
+            except bsonic.ShutdownError as error:
+                print(error, flush=True)
+            for use in (lambda: store.pending_faults, store.reset, store.clear_faults, store.purge_expired):
+                try:
+                    use()
+                except bsonic.ShutdownError:
+                    print("refused", flush=True)
+            print(repr(store), flush=True)  # what it is: no lock
+            client = memory_client()  # a store of its own
+            await client["db"]["items"].insert_one({"_id": 2})
+            print("own store", await client["db"]["items"].count_documents({}), flush=True)
+
+        pid = os.fork()
+        if pid == 0:
+            asyncio.run(refused())
+            os._exit(0)
+        print("child exit", wait_for_child(pid), flush=True)
+        print("parent", asyncio.run(memory_client(store=store)["db"]["items"].count_documents({})), flush=True)
+    """
+    assert run_forking(source) == [
+        "this MemoryStore was created before fork(); create a new MemoryStore in the child process",
+        *["refused"] * 4,
+        "<bsonic.testing.MemoryStore MongoDB 8.0 replica_set>",
+        "own store 1",
+        "child exit 0",
+        "parent 1",
+    ]

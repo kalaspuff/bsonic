@@ -611,7 +611,7 @@ impl PyCoreClient {
         let kinds = parse_event_kinds(&events)?;
         let bus = Arc::new(EventBus::new(config.event_capacity));
         bus.set_enabled(&kinds);
-        let backend = store.store.backend(&config);
+        let backend = store.store()?.backend(&config);
         let client = Client::with_backend(&config, Arc::new(backend), bus);
         Ok(PyCoreClient { client, pid: std::process::id() })
     }

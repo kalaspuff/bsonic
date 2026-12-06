@@ -22,6 +22,7 @@ pub mod config;
 pub mod datetime;
 pub mod error;
 pub mod events;
+pub mod fork;
 pub mod metrics;
 pub mod mql;
 pub mod oid;

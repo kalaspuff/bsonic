@@ -75,6 +75,8 @@ recorded in [docs/adr](adr/README.md).
 │  metrics.rs    lock-free counters and latency histograms per operation and   │
 │                pool; attempts, documents and bytes of an observed call       │
 │  oid.rs        ObjectId generation (fork-safe)                               │
+│  fork.rs       PerProcess: state a fork() child replaces, never locks        │
+│  tracker.rs    detached writes, which reads that settle them wait for        │
 │  datetime.rs   BSON datetimes as civil dates                                 │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -436,8 +438,14 @@ These are relied upon across layers; tests cover each of them.
    An operation nothing observes gathers no statistics and builds no record or span (`_call`),
    and without an OpenTelemetry SDK bsonic builds nothing for it.
 9. **Fork safety.** One Tokio runtime per process; a forked child gets a fresh runtime and new
-   ObjectId randomness, and clients and cursors created before the fork refuse to work in the
-   child (closing them there closes nothing: the connections are the parent's).
+   ObjectId randomness, and clients, cursors and in-memory stores created before the fork refuse
+   to work in the child (closing them there closes nothing: the connections are the parent's). A
+   child never waits for a lock that a thread of the parent may have held at the moment of fork():
+   that thread is not in the child, and the lock stays held for good. What the runtime's threads
+   lock, the child replaces instead of resetting (`bsonic_core::fork::PerProcess`: the trackers of
+   cancelled calls and detached writes), and the runtime's lock is taken only by threads attached
+   to Python, which fork() leaves with nothing held (`tests/unit/test_runtime.py` forks while
+   cancelled writes end).
 10. **Clean interpreter exit.** An `atexit` hook stops the runtime before finalization; later
     awaitables raise `ShutdownError` (`tests/integration/test_lifecycle.py`).
 11. **Secrets and payloads are never logged.** Events, spans, metrics, usage records and
