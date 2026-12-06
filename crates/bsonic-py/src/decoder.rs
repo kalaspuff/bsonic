@@ -253,7 +253,9 @@ impl<'py> Decoder<'py> {
         if let Some(cached) = self.keys.get(key) {
             return Ok(cached.bind(self.py).clone());
         }
-        let text = PyString::from_bytes(self.py, key).map_err(|_| Invalid("a key is not valid UTF-8"))?;
+        let Ok(text) = PyString::from_bytes(self.py, key) else {
+            return problem("a key is not valid UTF-8");
+        };
         if self.keys.len() < MAX_CACHED_KEYS {
             self.keys.insert(key.into(), text.clone().unbind());
         }
@@ -261,7 +263,12 @@ impl<'py> Decoder<'py> {
     }
 
     fn text(&self, bytes: &[u8]) -> Decoded<Bound<'py, PyAny>> {
-        Ok(PyString::from_bytes(self.py, bytes).map_err(|_| Invalid("a string is not valid UTF-8"))?.into_any())
+        match PyString::from_bytes(self.py, bytes) {
+            Ok(text) => Ok(text.into_any()),
+            // A problem of its document (another writer stored it), not of the response: the
+            // read can go on with the next one.
+            Err(_) => problem("a string is not valid UTF-8"),
+        }
     }
 
     fn int(&self, value: i64) -> Decoded<Bound<'py, PyAny>> {
@@ -728,9 +735,18 @@ impl<'py> Decoder<'py> {
                     }
                     match body.undeclared {
                         Undeclared::Keep => {
-                            let name = self.key(key)?;
-                            let decoded = self.any(tag, value, depth)?;
-                            extras.get_or_insert_with(|| PyDict::new(py)).set_item(name, decoded)?;
+                            let masked = || Segment::Key(String::from_utf8_lossy(key).into_owned());
+                            let decoded = match at(self.key(key), masked) {
+                                Ok(name) => at(self.any(tag, value, depth), masked).map(|decoded| (name, decoded)),
+                                Err(problem) => Err(problem),
+                            };
+                            match decoded {
+                                Ok((name, decoded)) => {
+                                    extras.get_or_insert_with(|| PyDict::new(py)).set_item(name, decoded)?;
+                                }
+                                Err(Problem::Fields(found)) => problems.extend(found),
+                                Err(fatal) => return Err(fatal),
+                            }
                         }
                         Undeclared::Forbid => problems.push(FieldProblem {
                             path: Vec::new(),

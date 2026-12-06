@@ -384,7 +384,7 @@ does with the documents they cannot fix is its `on_decode_error`, or the model's
 
 | Policy | |
 | --- | --- |
-| `"raise"` (the default) | `DocumentDecodeError`, naming the fields; the document's id is in `.id` |
+| `"raise"` (the default) | `DocumentDecodeError`, naming the fields; the document's id is in `.id` (and in the message of the error a read raises, with the collection) |
 | `"skip"` | Leaves it out and emits `document.skipped`, which names the model, the collection and the fields (never the id or the values) |
 | a function | Receives the error and returns an instance in its place, or `None` to leave it out |
 
@@ -395,6 +395,13 @@ document by its id or by a write ignore it and always raise: `get()` and `refres
 (once the document is deleted), and the writes that return a document, `update()`,
 `find_one_and_update()` and `get_or_create()` (once the write is applied). A document read through an upgrade keeps its stored bytes, so `save()` writes what the
 upgrade changed: a job that saves each document migrates a collection.
+
+A string that is not valid UTF-8, which another writer's driver may have stored, is a document that does
+not fit like any other: the read fails for that document only (`DocumentDecodeError`, naming the
+field, as `tags[1]` or `labels['k']`, never the bytes), `"skip"` and a function cover it, and reads
+that do not decode the document (`raw()`, `count()`, updates and deletes by id or filter) work on it.
+Repair it with a write by id that sets the field again (`update()` with `set()`).
+Reads that return dicts (`Collection.find()`) raise `InvalidResponseError` for it.
 
 ## Writes of one document
 
