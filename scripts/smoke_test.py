@@ -9,7 +9,9 @@ an environment created with the wrong interpreter cannot pass for that wheel's t
 Besides importing the native module, it checks what the wheel ships (``py.typed``, the stubs, the
 usage guide and the ``bsonic`` command) and writes, reads, queries and aggregates models on the
 in-memory MongoDB, which exercises the native module's encoding, decoding, query engine and
-asyncio bridge without a server.
+asyncio bridge without a server. A second pass touches each larger feature once: references,
+partial and raw reads, ``distinct()`` and ``ids()``, stored properties, epoch-millisecond
+datetimes, the default client and the rules across fields that ``update()`` runs.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import platform
 import subprocess
 import sys
 import sysconfig
+from datetime import datetime  # noqa: TC003 (models read their annotations at run time)
 from importlib import resources
 from pathlib import Path
 
@@ -37,6 +40,31 @@ class User(bsonic.Model, collection="users"):
     tags: Attr[set[str]] = field(default_factory=set)
     address: Attr[Address | None] = field(default=None)
     version: Attr[str] = bsonic.version()
+
+
+class Customer(bsonic.Model, collection="customers"):
+    name: Attr[str]
+    country: Attr[str] = field(default="SE")
+
+
+class Purchase(bsonic.Model, collection="purchases"):
+    customer: Attr[bsonic.Ref[Customer]]
+    title: Attr[str]
+    seen: Attr[datetime] = field(default_factory=bsonic.EpochMillisCodec.now, codec=bsonic.EpochMillisCodec())
+
+    @bsonic.stored
+    def slug(self) -> str:
+        return self.title.lower().replace(" ", "-")
+
+
+class Booking(bsonic.Model, collection="bookings"):
+    starts: Attr[int]
+    ends: Attr[int]
+
+    @bsonic.validator
+    def ends_after_start(self) -> None:
+        if self.ends <= self.starts:
+            raise ValueError("ends must be after starts")
 
 
 async def models() -> None:
@@ -61,6 +89,56 @@ async def models() -> None:
         assert await users.get(ada.id) == ada
         cities = await User.aggregate(client).group(User.address.city, users=bsonic.count()).all()
         assert sorted((row["_id"], row["users"]) for row in cities) == [("Arlington", 1), ("London", 1)], cities
+
+
+async def features() -> None:
+    """Touches what 0.2.0 adds to 0.1.0: references, partial reads, stored properties and more."""
+    async with bsonic.testing.memory_client() as client:
+        ada = await Customer.create(client, name="Ada")
+        grace = await Customer.create(client, name="Grace", country="US")
+        # References, fetched one at a time and many at once.
+        first = await Purchase.create(client, customer=bsonic.Ref(ada), title="First Edition")
+        await Purchase.create(client, customer=bsonic.Ref(grace), title="Second Edition")
+        bought = await client.model(Purchase).get_or_raise(first.id)
+        assert await bought.customer.fetch() == ada
+        purchases = await Purchase.find(client).sort(Purchase.title).all()
+        customers = await bsonic.fetch_refs(purchases, Purchase.customer)
+        assert [customers[item.customer].name for item in purchases] == ["Ada", "Grace"], customers
+        # A stored property and an epoch-millisecond datetime, with "now" to the millisecond.
+        assert first.slug == "first-edition", first.slug
+        assert (await Purchase.find(client, Purchase.slug == "first-edition").one()).id == first.id
+        assert first.seen.microsecond % 1000 == 0, first.seen
+        assert first.seen.tzinfo is not None, first.seen
+        stored = await Purchase.find(client).raw().first()
+        assert stored is not None
+        assert isinstance(stored["seen"], int), stored
+        assert await Purchase.find(client, Purchase.seen <= bsonic.EpochMillisCodec.now()).count() == 2
+        # distinct(), ids(), partial and raw reads.
+        assert sorted(await Customer.find(client).distinct(Customer.country)) == ["SE", "US"]
+        assert sorted(await Customer.find(client).ids()) == sorted([ada.id, grace.id])
+        (partial,) = await Customer.find(client, Customer.name == "Ada").only(Customer.name).all()
+        assert partial.name == "Ada"
+        assert partial.id == ada.id
+        try:
+            _ = partial.country
+        except bsonic.FieldNotLoadedError:
+            pass
+        else:
+            raise AssertionError("a field that only() left out was readable")
+        # The default client: model calls without passing it.
+        with bsonic.use(client):
+            assert await Customer.find(Customer.name == "Grace").count() == 1
+        # update() of sets runs the rules across fields, and refuses what breaks them.
+        stay = await Booking.create(client, starts=1, ends=5)
+        bookings = client.model(Booking)
+        await bookings.update(stay, Booking.ends.set(9))
+        refused: bsonic.ValidationError | None = None
+        try:
+            await bookings.update(stay, Booking.ends.set(0))
+        except bsonic.ValidationError as error:
+            refused = error
+        assert refused is not None, "an update that broke a rule was sent"
+        assert (await bookings.get_or_raise(stay.id)).ends == 9
 
 
 def main(argv: list[str]) -> None:
@@ -90,6 +168,7 @@ def main(argv: list[str]) -> None:
     ).stdout
     assert guide == package.joinpath("AGENT_GUIDE.md").read_text(encoding="utf-8"), guide[:200]
     asyncio.run(models())
+    asyncio.run(features())
     if free_threaded and sys.version_info >= (3, 13):
         assert not sys._is_gil_enabled(), "using bsonic turned the GIL on"
     python = sys.version.split()[0] + ("t, without the GIL" if free_threaded else "")
