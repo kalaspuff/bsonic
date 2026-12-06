@@ -149,7 +149,10 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
 - **Datetimes:** `AwareDatetime`, `PastDatetime` and `FutureDatetime` are stored as dates, and
   `PastDate` and `FutureDate` as dates without a time. `NaiveDatetime` is refused, since a date
   read back is aware, and so is a naive value in a plain `datetime` field (which bsonic declares
-  `AwareDatetime` for pydantic): the constructor and assignment raise pydantic's `ValidationError`. After a write, the instance holds its datetimes as they were stored.
+  `AwareDatetime` for pydantic): the constructor and assignment raise pydantic's `ValidationError`. A field that says more is left as
+  declared and takes what it declares: one with `Annotated` metadata (constraints, a codec), a
+  `@field_validator` (which may make a naive value aware) or `validate_default=True`; a write
+  still refuses a naive datetime there (`InvalidDocumentError`). After a write, the instance holds its datetimes as they were stored.
   `Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())]` stores one as epoch
   milliseconds, a 64-bit integer, as other programs often do ([Datetimes as epoch
   milliseconds](modeling.md#datetimes-as-epoch-milliseconds)); a value pydantic takes with
