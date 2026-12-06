@@ -1091,18 +1091,22 @@ async def test_a_string_that_is_not_valid_utf8_fails_only_its_document(models: b
     # Without a policy the read fails for that document, and the error says which and how to go on.
     reads = (
         lambda: notes.find().all(),
-        lambda: notes.get(bad),
         lambda: notes.find().page_size(1).sort(Note.id).all(),
+        lambda: notes.find(Note.id == bad).first(),
+        lambda: notes.find(Note.id == bad).one(),
+        lambda: notes.get(bad),
     )
-    for read in reads:
+    for position, read in enumerate(reads):
         with pytest.raises(bsonic.DocumentDecodeError, match=r"UTF-8") as caught:
             await read()
+        message = str(caught.value)
         assert caught.value.id == bad
         assert [error.path for error in caught.value.errors] == ["title"]
-        assert 'on_decode_error("skip")' in str(caught.value)
-        assert str(bad) in str(caught.value)
-        assert notes.collection.full_name in str(caught.value)
-        assert "\ufffd" not in str(caught.value)
+        assert str(bad) in message
+        assert notes.collection.full_name in message
+        assert "\ufffd" not in message
+        # get() has no policy to name; queries do.
+        assert ('on_decode_error("skip")' in message) == (position < 4)
 
     # A policy covers it like any other document that does not fit.
     skipped: list[bsonic.Event] = []
@@ -2141,3 +2145,44 @@ async def test_a_read_preference_of_a_query_chooses_the_members_by_their_tags(
         anywhere = bsonic.ReadPreference.secondary(tags=[{"region": "nowhere"}, {}])
         await query.read_preference(anywhere).count()
         assert len(await query.all()) == 1  # the repository's own preference is the primary
+
+
+class Upgradable(bsonic.Model, collection="upgradable_notes"):
+    title: Attr[str]
+    stars: Attr[int] = field(default=0)
+
+    @bsonic.upgrade
+    @classmethod
+    def rename(cls, document: dict[str, Any]) -> dict[str, Any]:
+        document.setdefault("stars", 0)
+        return document
+
+
+async def test_a_string_that_is_not_valid_utf8_is_skipped_by_models_with_upgrades(models: bsonic.Client) -> None:
+    notes = models.model(Upgradable)
+    good = await notes.create(Upgradable(title="good"))
+    marker = b"MARKER"
+    bad = ObjectId()
+    document = bsonic._core.encode({"_id": bad, "title": "MARKER"})
+    await notes.collection.insert_one(bsonic.RawDocument(document.replace(marker, b"ab\xff\xfe!!")))
+    with pytest.raises(bsonic.DocumentDecodeError, match="UTF-8"):
+        await notes.find().all()
+    with pytest.raises(bsonic.DocumentDecodeError, match="UTF-8"):
+        await notes.get(bad)
+    assert [note.id for note in await notes.find().on_decode_error("skip").all()] == [good.id]
+
+
+async def test_a_string_that_is_not_valid_utf8_in_an_undeclared_key_keeps_the_other_problems(
+    models: bsonic.Client,
+) -> None:
+    class Counted(bsonic.Model, collection="counted_notes", undeclared="keep"):
+        count: Attr[int] = field(default=0)
+
+    counted = models.model(Counted)
+    bad = ObjectId()
+    marker = b"MARKER"
+    document = bsonic._core.encode({"_id": bad, "count": "x", "extra": "MARKER"})
+    await counted.collection.insert_one(bsonic.RawDocument(document.replace(marker, b"ab\xff\xfe!!")))
+    with pytest.raises(bsonic.DocumentDecodeError) as caught:
+        await counted.get(bad)
+    assert sorted(error.path for error in caught.value.errors) == ["['extra']", "count"]

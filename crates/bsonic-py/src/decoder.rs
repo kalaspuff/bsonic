@@ -727,9 +727,17 @@ impl<'py> Decoder<'py> {
                     match body.undeclared {
                         Undeclared::Keep => {
                             let masked = || Segment::Key(String::from_utf8_lossy(key).into_owned());
-                            let name = at(self.key(key), masked)?;
-                            let decoded = at(self.any(tag, value, depth), masked)?;
-                            extras.get_or_insert_with(|| PyDict::new(py)).set_item(name, decoded)?;
+                            let decoded = match at(self.key(key), masked) {
+                                Ok(name) => at(self.any(tag, value, depth), masked).map(|decoded| (name, decoded)),
+                                Err(problem) => Err(problem),
+                            };
+                            match decoded {
+                                Ok((name, decoded)) => {
+                                    extras.get_or_insert_with(|| PyDict::new(py)).set_item(name, decoded)?;
+                                }
+                                Err(Problem::Fields(found)) => problems.extend(found),
+                                Err(fatal) => return Err(fatal),
+                            }
                         }
                         Undeclared::Forbid => problems.push(FieldProblem {
                             path: Vec::new(),
