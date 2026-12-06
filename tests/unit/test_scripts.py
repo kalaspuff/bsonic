@@ -12,6 +12,8 @@ from types import ModuleType
 
 import pytest
 
+import bsonic
+
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 
 
@@ -28,6 +30,27 @@ def load(name: str) -> ModuleType:
 
 def test_code_and_docs_are_consistent(capsys: pytest.CaptureFixture[str]) -> None:
     assert load("check_consistency").main() == 0, capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("version", "due"), [("0.4.0", False), ("0.4.9", False), ("0.5.0", True), ("1.0.0", True)])
+def test_deprecated_apis_fail_the_checks_once_due(monkeypatch: pytest.MonkeyPatch, version: str, due: bool) -> None:
+    check_consistency = load("check_consistency")
+    read = check_consistency.read
+    cargo = f'[workspace.package]\nversion = "{version}"\n'
+    monkeypatch.setattr(check_consistency, "read", lambda path: cargo if path == "Cargo.toml" else read(path))
+    monkeypatch.setattr(
+        check_consistency,
+        "DEPRECATED",
+        {
+            "Client.model": (bsonic.Client, "model", "0.5.0"),
+            "Client.gone": (bsonic.Client, "gone", "0.5.0"),  # already removed: never reported
+        },
+    )
+    problems = list(check_consistency.deprecations_removed_on_schedule())
+    assert len(problems) == int(due)
+    if due:
+        assert "Client.model is deprecated and due for removal in 0.5.0" in problems[0]
+    assert check_consistency.version_tuple("0.5.0-rc.1+build.7") == (0, 5, 0)
 
 
 @pytest.mark.parametrize(

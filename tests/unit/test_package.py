@@ -6,12 +6,13 @@ import subprocess
 import sys
 import sysconfig
 import tomllib
+import warnings
 from pathlib import Path
 
 import pytest
 
 import bsonic
-from bsonic import _core
+from bsonic import _core, _utils
 from bsonic.__main__ import main
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,3 +67,19 @@ def test_free_threaded_python_keeps_the_gil_off() -> None:
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "False"
+
+
+def test_the_deprecated_backport_matches_python_3_13() -> None:
+    # Python 3.12 has no warnings.deprecated; the backport behaves like it for functions.
+    @_utils.deprecated_backport("old() is deprecated: use new()")
+    def old(value: int, *, twice: bool = False) -> int:
+        """Doubles a number."""
+        return value * 2 if twice else value
+
+    with pytest.warns(DeprecationWarning, match=r"^old\(\) is deprecated: use new\(\)$") as caught:
+        assert old(21, twice=True) == 42
+    assert caught[0].filename == __file__, "the warning points at the caller"
+    assert (old.__name__, old.__doc__) == ("old", "Doubles a number.")
+    assert getattr(old, "__deprecated__", None) == "old() is deprecated: use new()"
+    # Python 3.13 and later use their own.
+    assert _utils.deprecated is getattr(warnings, "deprecated", _utils.deprecated_backport)
