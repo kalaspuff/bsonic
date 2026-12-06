@@ -1,11 +1,11 @@
 //! `bsonic.ObjectId`, in Rust: documents hold many of them, and they are created, hashed and
 //! compared often. The other BSON types bsonic owns are plain Python classes (`bsonic.types`).
 
+use crate::once::Cache;
+use crate::once::intern;
 use bsonic_core::bson::oid::ObjectId;
 use pyo3::exceptions::{PyTypeError, PyValueError};
-use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyString, PyTuple, PyType};
 
 /// A MongoDB ObjectId: 12 bytes made of the creation time (seconds), a value random per process and
@@ -17,7 +17,7 @@ pub struct PyObjectId {
     pub bytes: [u8; 12],
 }
 
-static DATETIME: PyOnceLock<(Py<PyType>, Py<PyAny>)> = PyOnceLock::new();
+static DATETIME: Cache<(Py<PyType>, Py<PyAny>)> = Cache::new();
 
 /// `datetime.datetime` and `datetime.timezone.utc`.
 fn datetime_and_utc(py: Python<'_>) -> PyResult<&'static (Py<PyType>, Py<PyAny>)> {

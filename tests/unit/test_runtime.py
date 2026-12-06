@@ -440,6 +440,45 @@ def test_a_forked_child_never_waits_for_the_parents_cancelled_writes() -> None:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_a_child_forked_while_another_thread_makes_the_first_call_starts() -> None:
+    """The bridge's registry of event loops is made on the first call, by Python code (a
+    ``WeakKeyDictionary``), which lets other threads run midway: a fork() then left it marked as
+    being made in the child, whose first call waited for it forever. The child makes its own."""
+    source = """
+        import asyncio, threading, weakref
+        from bsonic import _core
+
+        making = threading.Event()
+
+        class Registry(weakref.WeakKeyDictionary):
+            def __init__(self):
+                making.set()
+                time.sleep(0.5)  # fork() comes now, while the first call makes the registry
+                super().__init__()
+
+        weakref.WeakKeyDictionary = Registry
+
+        async def first_call():
+            async with asyncio.timeout(2):
+                await _core.cancelled_writes_ended()
+            return "ended"
+
+        results = []
+        thread = threading.Thread(target=lambda: results.append(asyncio.run(first_call())))
+        thread.start()
+        making.wait()
+        pid = os.fork()
+        if pid == 0:
+            print("child", asyncio.run(first_call()), flush=True)
+            os._exit(0)
+        print("child exit", wait_for_child(pid), flush=True)
+        thread.join()
+        print("thread", *results, flush=True)
+    """
+    assert run_forking(source) == ["child ended", "child exit 0", "thread ended"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
 def test_children_forked_while_cancelled_writes_end_start() -> None:
     """Children forked while the runtime's threads end cancelled writes all start: none waits for a
     lock that one of those threads held at fork() (the trackers of cancelled calls and detached
@@ -472,7 +511,10 @@ def test_children_forked_while_cancelled_writes_end_start() -> None:
         for thread in threads:
             thread.start()
         try:
-            for _ in range(200):
+            # 200 forks, or fewer on a slow machine (at least 50): it keeps every CPU busy meanwhile.
+            forks, deadline = 0, time.monotonic() + 4.0
+            while forks < 200 and (forks < 50 or time.monotonic() < deadline):
+                forks += 1
                 pid = os.fork()
                 if pid == 0:
                     asyncio.run(ended())

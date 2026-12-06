@@ -243,6 +243,10 @@ what exists, and links to the docs.
 * Threads or Tokio runtimes outside the binding's runtime module; calling into Python (or taking
   the GIL) from Rust threads.
 * Holding a `parking_lot` lock across `.await`.
+* PyO3's `PyOnceLock` and `intern!` in the binding: use `crate::once::{Cache, intern}`, which a
+  `fork()` cannot leave half made (`scripts/check_consistency.py` refuses them). More generally,
+  nothing a forked child does may wait for a lock or a value that another thread of the parent
+  may have been holding or making at the moment of fork() (docs/architecture.md, invariant 9).
 * Long timeouts in tests; `time.sleep` in async code; global mutable state in Python modules. The
   one exception is the process-wide default client of `bsonic.set_default_client()` (`_default` in
   `client.py`, [ADR 0026](docs/adr/0026-a-default-client-for-model-calls.md)); add no other, and

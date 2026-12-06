@@ -21,10 +21,12 @@ use bsonic_core::config::WriteConcernConfig;
 use bsonic_core::events::{EventBus, EventKind};
 use bsonic_core::metrics::{CallStats, LATENCY_BUCKETS_MS};
 use bsonic_core::{Client, ClientConfig, Concerns, Namespace, Session, Undelivered, delivering};
+use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
-use pyo3::{IntoPyObjectExt, intern};
+
+use crate::once::intern;
 use pythonize::depythonize;
 
 use crate::codec::{BatchDecoder, decode_document, decode_value, encode};

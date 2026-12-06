@@ -38,12 +38,12 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::str::FromStr;
 use std::time::Instant;
 
+use crate::once::Cache;
+use crate::once::intern;
 use bsonic_core::Batch;
 use bsonic_core::bson::spec::BinarySubtype;
 use bsonic_core::bson::{Decimal128, RawArray, RawBsonRef, RawDocument, RawDocumentBuf};
-use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyDict, PyFloat, PyFrozenSet,
     PyInt, PyList, PyMemoryView, PySet, PyString, PyTimeAccess, PyTuple, PyType, PyTzInfoAccess,
@@ -80,7 +80,7 @@ pub(crate) struct Types {
     pub(crate) max_key: Py<PyType>,
 }
 
-static TYPES: PyOnceLock<Types> = PyOnceLock::new();
+static TYPES: Cache<Types> = Cache::new();
 
 /// The Python types of the codec, imported on first use.
 pub(crate) fn types(py: Python<'_>) -> PyResult<&'static Types> {

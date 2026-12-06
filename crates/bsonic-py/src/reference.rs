@@ -8,12 +8,12 @@
 //! id against the target's type, fetching the target, pydantic's schema) is Python's:
 //! `python/bsonic/refs.py`, which the methods here call.
 
+use crate::once::Cache;
+use crate::once::intern;
 use parking_lot::Mutex;
 use pyo3::exceptions::PyTypeError;
-use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pyclass::CompareOp;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyTuple, PyType};
 use pyo3::{PyTraverseError, PyVisit};
 
@@ -75,7 +75,7 @@ pub struct PyReference {
 }
 
 /// `bsonic.refs`, imported on first use.
-static REFS: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+static REFS: Cache<Py<PyModule>> = Cache::new();
 
 fn refs(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
     Ok(REFS.get_or_try_init(py, || Ok::<_, PyErr>(py.import("bsonic.refs")?.unbind()))?.bind(py))

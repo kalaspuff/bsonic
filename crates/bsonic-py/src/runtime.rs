@@ -49,14 +49,16 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::once::Cache;
 use parking_lot::Mutex;
+use pyo3::IntoPyObjectExt;
 #[cfg(unix)]
 use pyo3::exceptions::PyNotImplementedError;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyWeakrefReference};
-use pyo3::{IntoPyObjectExt, intern};
+
+use crate::once::intern;
 use tokio::runtime::{Builder, Handle, Runtime};
 
 use bsonic_core::fork::PerProcess;
@@ -555,9 +557,9 @@ thread_local! {
     static THREAD: Arc<()> = Arc::new(());
 }
 
-static GET_RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static GET_RUNNING_LOOP: Cache<Py<PyAny>> = Cache::new();
 /// Ports by event loop (a `weakref.WeakKeyDictionary`), for threads switching between loops.
-static PORTS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static PORTS: Cache<Py<PyAny>> = Cache::new();
 
 fn ports(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     PORTS
@@ -587,7 +589,7 @@ fn port_for<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<'py
             port
         }
         _ => {
-            release_closed(registry)?;
+            release_closed(registry, pid)?;
             let port = create_port(event_loop, pid)?;
             registry.set_item(event_loop, &port)?;
             port
@@ -614,7 +616,11 @@ fn port_for<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<'py
 /// It goes over a copy of the registry's dict (weak references to loops, and their ports), taken
 /// in one step: before Python 3.15 `WeakKeyDictionary.items()` iterates the dict itself in Python
 /// code, so another thread that registers its loop in between makes it raise `RuntimeError`.
-fn release_closed(registry: &Bound<'_, PyAny>) -> PyResult<()> {
+///
+/// A process forked with `fork()` leaves the ports of its parent (`pid` is not theirs) as they
+/// are: their calls never finish in the child, and the runtime's threads of the parent may have
+/// held their locks at the moment of fork() (as a call finished), which would stay held for good.
+fn release_closed(registry: &Bound<'_, PyAny>, pid: u32) -> PyResult<()> {
     let py = registry.py();
     let entries = registry.getattr(intern!(py, "data"))?.cast_into::<PyDict>()?.copy()?;
     let mut closed = Vec::new();
@@ -623,6 +629,7 @@ fn release_closed(registry: &Bound<'_, PyAny>) -> PyResult<()> {
         let event_loop = reference.call0()?;
         if !event_loop.is_none()
             && let Ok(port) = port.cast_into::<Port>()
+            && port.get().pid == pid
             && releasable(port.get(), &this)
             && event_loop.call_method0(intern!(py, "is_closed"))?.is_truthy()?
         {

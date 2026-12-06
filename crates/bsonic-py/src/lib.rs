@@ -12,6 +12,7 @@ mod encoder;
 mod errors;
 mod instance;
 mod memory;
+mod once;
 mod plan;
 mod raw;
 mod reader;

@@ -425,6 +425,19 @@ def no_mongodb_binaries_in_the_repository() -> Iterator[str]:
                 yield f"{path.relative_to(ROOT)}: MongoDB binaries must not be in the repository"
 
 
+@check
+def the_binding_caches_survive_fork() -> Iterator[str]:
+    # PyO3's PyOnceLock (and its intern!) mark a cell as being filled while they wait for the GIL: a
+    # fork() in between leaves the child waiting for it forever (crates/bsonic-py/src/once.rs).
+    for path in sorted((ROOT / "crates" / "bsonic-py" / "src").glob("*.rs")):
+        if path.name == "once.rs":
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if "PyOnceLock" in line or re.search(r"pyo3::(\{[^}]*\bintern\b|intern\b)", line):
+                where = f"{path.relative_to(ROOT)}:{number}"
+                yield f"{where}: use crate::once::{{Cache, intern}}, not PyO3's PyOnceLock or intern! (fork safety)"
+
+
 def main() -> int:
     problems = [problem for function in CHECKS for problem in function()]
     for problem in problems:

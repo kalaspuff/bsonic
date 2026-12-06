@@ -9,10 +9,10 @@
 //! [`diff`] compares a document as encoded now with the document as it was read, and gives the
 //! `$set` and `$unset` that turn one into the other: only what changed is sent.
 
+use crate::once::Cache;
+use crate::once::intern;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
-use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDict, PyFloat, PyFrozenSet, PyInt, PyIterator,
     PyList, PyModule, PySet, PyString, PyTuple,
@@ -40,7 +40,7 @@ pub(crate) fn check_key(key: &str) -> Encoded {
 }
 
 /// The class attribute that holds a model's plan.
-static PLAN_ATTRIBUTE: PyOnceLock<Py<PyString>> = PyOnceLock::new();
+static PLAN_ATTRIBUTE: Cache<Py<PyString>> = Cache::new();
 
 /// The plan of a model instance's class, or `None` for a value that is not a model instance.
 pub(crate) fn plan_of<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, DocumentPlan>>> {
@@ -770,7 +770,7 @@ fn invalid_response(error: bsonic_core::bson::error::Error) -> PyErr {
 
 /// A view of `collections.abc` (`KeysView`, ...) over a raw document.
 fn view<'py>(document: &Bound<'py, PyRawDocument>, name: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyAny>> {
-    static ABC: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+    static ABC: Cache<Py<PyModule>> = Cache::new();
     let py = document.py();
     let module = ABC.get_or_try_init(py, || py.import("collections.abc").map(Bound::unbind))?;
     module.bind(py).getattr(name)?.call1((document,))
