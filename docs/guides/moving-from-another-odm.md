@@ -587,7 +587,7 @@ and queries with keyword lookups (`age__gte=18`). The plan above applies with th
 | `.only("a")`, `.exclude("b")`, `.as_pymongo()`, `.scalar()` | `.only(User.a)`, `.exclude(User.b)`, `.raw()`, `.project(Smaller)`, `.ids()`, `.distinct(User.a)` |
 | `.get()`, `.first()`, `.count()`, `DoesNotExist` | `.one()`, `.first()`, `.count()`, `DocumentNotFoundError` (`get_or_raise(id)`); `.one()` of several raises `ValueError` |
 | `.update(set__a=1, inc__n=1)`, `modify()` | `repo.update_many(cond, User.a.set(1), User.n.increment())`, `await user.update(...)`, `find_one_and_update(...)` |
-| `push__tags=`, `pull__tags=`, `add_to_set__tags=`, positional `set__items__S__qty=` | `User.tags.append(x)`, `.pull(x)`, `.add({x})` on a `set[str]` field, `Order.items.where(Item.sku == "a").qty.set(5)` |
+| `push__tags=`, `pull__tags=`, `add_to_set__tags=`, positional `set__items__S__qty=` | `User.tags.push(x)`, `.pull(x)`, `.add({x})` on a `set[str]` field, `Order.items.where(Item.sku == "a").qty.set(5)` |
 | `pre_save`, `post_save`, `pre_delete`, `post_delete`, `clean()` | `@bsonic.before_save`, `after_save`, `before_delete`, `after_delete` on the model; `@bsonic.validator` for `clean()`. No `pre_init` and `post_init` |
 | `save()` after changing a list in place | The same: bsonic tracks in-place changes of lists, dicts and embedded documents, and `save()` sends them |
 | `queryset_manager`, `queryset_class` | A subclass of `bsonic.Repository` used where the application needs it ([Repositories](repositories.md)); it is not what `Model.find()` uses |
@@ -666,7 +666,7 @@ async def delete_author(client: bsonic.Client, author: Author) -> None:
         for book in await books.find(Book.author == author).all():
             await session.model(Review).delete_many(Review.book == book)  # CASCADE (two levels)
         await books.delete_many(Book.author == author)  # CASCADE
-        await author.delete()
+        await session.model(Author).delete(author)  # through the session: author.delete() would use the client's
 
     await client.run_transaction(run)
 
