@@ -323,8 +323,8 @@ defaults, and the plans of the documents it embeds ([ADR 0010](adr/0010-models-i
   pydantic's JSON form of the value.
 * **Lifetime**: a plan holds its class, and the class holds its plan through its schema. Plans
   show Python's garbage collector every object they hold (`__traverse__`), so a model class that
-  nothing else refers to (one defined in a function, say) is freed with its plan. They hold only
-  references set once, so the collector breaks such a cycle by clearing the class.
+  nothing else refers to (one defined in a function, say) is freed with its plan. The class is
+  in every such cycle, so the collector breaks it by clearing the class: plans need no `__clear__`.
 
 ### Queries and updates
 

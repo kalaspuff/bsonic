@@ -47,6 +47,14 @@ def define_models() -> list[weakref.ref[type]]:
     class Card(Payment, entity="card"):
         last4: Attr[str] = field(default="")
 
+    class Circle(bsonic.Document):
+        shape: Attr[Literal["circle"]] = field(default="circle")
+        radius: Attr[int] = field(default=1)
+
+    class Square(bsonic.Document):
+        shape: Attr[Literal["square"]] = field(default="square")
+        side: Attr[int] = field(default=1)
+
     class Fleeting(bsonic.Model, collection="gc_fleeting", validate_reads=True):
         tree: Attr[Node] = field(default_factory=Node)
         status: Attr[Status] = field(default=Status.ACTIVE)
@@ -54,6 +62,7 @@ def define_models() -> list[weakref.ref[type]]:
         either: Attr[int | str] = field(default=0)
         when: Attr[datetime | None] = field(default=None, codec=bsonic.EpochMillisCodec())
         target: Attr[bsonic.Ref[Target] | None] = field(default=None)
+        figure: Attr[Circle | Square] = field(default_factory=Circle, discriminator="shape")
 
     class Address(pydantic.BaseModel):
         city: str = ""
@@ -62,11 +71,12 @@ def define_models() -> list[weakref.ref[type]]:
         name: str = ""
         address: Address = pydantic.Field(default_factory=Address)
 
-    fleeting = Fleeting(tree=Node(children=[Node(label="leaf")]), target=bsonic.Ref(Target()))
+    fleeting = Fleeting(tree=Node(children=[Node(label="leaf")]), target=bsonic.Ref(Target()), figure=Square())
     assert Fleeting.from_document(fleeting.to_document()) is not None
     assert Card.from_document(Card(last4="4242").to_document()) is not None
     assert Customer.from_document(Customer(name="Ada").to_document()) is not None
-    return [weakref.ref(cls) for cls in (Status, Node, Target, Payment, Card, Fleeting, Address, Customer)]
+    classes = (Status, Node, Circle, Square, Target, Payment, Card, Fleeting, Address, Customer)
+    return [weakref.ref(cls) for cls in classes]
 
 
 def test_model_classes_defined_in_a_function_are_freed() -> None:

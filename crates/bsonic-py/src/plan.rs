@@ -496,8 +496,10 @@ pub struct Pydantic {
 
 // A plan refers to its class, and the class to its plan (through its schema): the collector frees
 // a class nothing else refers to only if it sees that cycle, through `DocumentPlan::__traverse__`,
-// which visits every Python object a plan holds. A plan's references never change once defined,
-// so it has no `__clear__`: the collector breaks the cycle by clearing the class's dictionary.
+// which visits every Python object a plan holds. It needs no `__clear__`: its class is in every
+// such cycle, and the collector breaks it by clearing the class's dictionary. (A polymorphic
+// base's plan gains its subclasses' plans after it is defined, so its entities are read with
+// `try_read()`.)
 
 impl Kind {
     fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
