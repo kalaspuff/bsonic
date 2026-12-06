@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload, override
 
 from bsonic import _core
+from bsonic._normalize import stored_forms
 from bsonic._schema import epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
 from bsonic.aggregation import Aggregation
 from bsonic.attributes import MISSING
@@ -1455,10 +1456,15 @@ class Repository[M: _Persistence]:
         read = _read_as(instance)
         if read & _READ_ONLY:  # it keeps the bytes it wrote now, as an instance read for saving does
             set_slot(instance, "_bsonic_read", read & _PARTIAL or None)
-        extra = _schema(instance).pydantic
+        schema = _schema(instance)
+        extra = schema.pydantic
         if extra is not None:
             # A pydantic model holds its datetimes as validated: now as stored, as a read returns them.
             extra.written(instance, stamps)
+        else:
+            forms = schema.forms
+            if forms:  # containers edited in place hold what the program put in: now as stored
+                stored_forms(instance, forms)
 
     # ---- unresolved writes (section 6.7) ---------------------------------------------------------
 
