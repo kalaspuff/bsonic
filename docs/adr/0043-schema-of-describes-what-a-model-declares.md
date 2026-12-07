@@ -18,7 +18,7 @@ application could rely on ([issue 126](https://github.com/kalaspuff/bsonic/issue
 `Model`, `Document`, `PydanticModel` and the plain pydantic models that models embed. The names are
 what the project commits to:
 
-* **`ModelSchema`**: `cls`, `kind` (`"model"` or `"document"`), `pydantic`, `abstract`, `collection`,
+* **`ModelSchema`**: `model`, `kind` (`"model"` or `"document"`), `pydantic`, `abstract`, `collection`,
   `database`, `id` (the id field's name), `fields` and `properties` (read-only mappings by Python
   name, in declaration order; `properties` are the `@bsonic.stored` ones), `indexes`, `shard_key`,
   `entity`, `type_attribute`, `entities` (name to class), and the class options `undeclared`,
