@@ -730,6 +730,23 @@ async def test_a_read_after_a_cancelled_read_returns_every_byte_left(
         assert await download.read() == content
 
 
+async def test_a_read_ended_by_close_keeps_nothing(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("closed_read")
+    file_id = await bucket.upload("big", data(40 * MIB), chunk_size=MIB)
+    async with client.start_session() as session:
+        download = bucket.download(file_id, session=session)
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
+            reading = asyncio.ensure_future(download.read())
+            await fail_points.entered()
+            await download.close()
+            with pytest.raises(bsonic.ShutdownError):
+                await reading
+        assert not download._buffer  # the batches it had taken are not put back into a closed download
+        assert [piece async for piece in download] == []
+
+
 async def test_a_download_closed_while_it_reads_reads_nothing_more(
     client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
 ) -> None:
