@@ -184,6 +184,14 @@ def test_change_and_field_decoding_raise_a_typed_error(data: bytes, key: str) ->
     _typed(lambda: _core.decode_fields(data, lambda path: kinds[len(path) % len(kinds)], errors))
 
 
+def test_a_codec_decodes_a_flipped_denominator_as_an_error() -> None:
+    cls = next(kind for kind in KINDS if kind.name == "registered_codec").native
+    assert cls is not None
+    data = _core.encode({"_id": bsonic.ObjectId(), "value": ["1", "0"]})  # "1" with one bit flipped
+    with pytest.raises(DocumentDecodeError):
+        _core.decode_model(schema_of(cls).plan, data)
+
+
 @pytest.mark.parametrize("length", LENGTHS)
 def test_lengths_at_the_edges_of_32_bits_are_refused_without_allocating_them(length: int) -> None:
     for tag in (0x02, 0x03, 0x04, 0x05, 0x0C, 0x0D, 0x0F):  # elements with a length of their own

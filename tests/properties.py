@@ -166,7 +166,10 @@ class FractionCodec(bsonic.Codec[Fraction]):
     def decode(self, value: object) -> Fraction:
         if not isinstance(value, list) or len(value) != 2 or not all(isinstance(part, str) for part in value):
             raise ValueError("expected [numerator, denominator]")
-        return Fraction2(int(value[0]), int(value[1]))  # ValueError for text that is not a number
+        numerator, denominator = int(value[0]), int(value[1])  # ValueError for text that is not a number
+        if denominator == 0:
+            raise ValueError("a denominator of 0")
+        return Fraction2(numerator, denominator)
 
 
 class Fraction2(Fraction):
