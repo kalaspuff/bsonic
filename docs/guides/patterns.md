@@ -359,9 +359,10 @@ await Invoice.create(client, number=await next_number(client, "invoice"), custom
 ```
 
 `return_document="after"` is what makes the number the caller's: the document after the update,
-whatever other writers did meanwhile. The first call finds no counter and the upsert inserts it with
-the default `value` of 0, then increments it to 1. To start elsewhere, seed the counter once, when
-the sequence is created: `$setOnInsert` only applies when the upsert inserts, so running it again
+whatever other writers did meanwhile. The first call finds no counter, and the upsert inserts it with
+`$inc` applied to a missing field, which counts from 0, so it returns 1 (the field's `default` is not
+used for a field that the update changes, so changing it does not move the start). To start
+elsewhere, seed the counter once, when the sequence is created: `$setOnInsert` only applies when the upsert inserts, so running it again
 leaves the counter alone (a start value cannot ride in `next_number()` itself: `$inc` and
 `$setOnInsert` of one field conflict).
 
