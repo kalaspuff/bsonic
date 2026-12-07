@@ -163,6 +163,50 @@ python scripts/mongodb.py run -- uv run --with pymongo --with pydantic --with mo
     --with beanie --with odmantic python scripts/benchmark_odms.py
 ```
 
+## Files in GridFS
+
+Uploads and downloads of [GridFS files](gridfs.md) in bsonic and in PyMongo's
+`AsyncGridFSBucket`, with chunks of 255 KiB: the throughput (megabytes per second, round trips to
+the server included) and the client's CPU time per megabyte, the median of 100 rounds of a 1 MB
+file and of 10 rounds of a 100 MB file, the two libraries taking turns. An upload is
+`upload(name, data)` and `upload_from_stream(name, data)` from bytes in memory; a download is read
+whole with `read()` (PyMongo's `GridOut.read()`), or chunk by chunk with `async for` (PyMongo's
+`readchunk()`):
+
+| | bsonic, MB/s | PyMongo, MB/s | bsonic, CPU per MB | PyMongo, CPU per MB |
+| --- | ---: | ---: | ---: | ---: |
+| upload, 1 MB | 534 | 391 | 0.98 ms | 1.60 ms |
+| download whole, 1 MB | 1,276 | 1,379 | 0.50 ms | 0.55 ms |
+| download chunk by chunk, 1 MB | 1,647 | 1,382 | 0.37 ms | 0.58 ms |
+| upload, 100 MB | 952 | 708 | 0.33 ms | 0.77 ms |
+| download whole, 100 MB | 1,384 | 922 | 0.45 ms | 0.68 ms |
+| download chunk by chunk, 100 MB | 2,524 | 2,126 | 0.29 ms | 0.36 ms |
+
+How far the process's peak memory rises over an upload and a download (chunk by chunk) of a 200 MB
+file, each in a process of its own, from a source that hands out the same 1 MiB block:
+
+| | bsonic | PyMongo |
+| --- | ---: | ---: |
+| upload | 33 MiB | 135 MiB |
+| download | 14 MiB | 28 MiB |
+
+Neither moves with the size of the file (the same for files of 1,000 MB, and uploads of 50 MB): bsonic's upload holds a
+batch of about 8 MiB of chunks and the driver's copy of it as it is sent, and its download two
+batches, the one handed out and the one read ahead; PyMongo's upload sends up to 48 MB of chunks per
+`insert_many`. bsonic builds each chunk's document straight into its BSON bytes, and hands out the
+chunks of a download copied once from the batch the server sent, into `bytes`; `read()` copies them
+once, into the bytes it returns, most of whose cost is then making a `bytes` of the file's size. A
+1 MB file read whole takes bsonic a little longer than PyMongo, for less CPU: each of its two
+commands crosses to the runtime's thread and back.
+
+Measured in December 2026 with bsonic 0.2.0 (built with `--profile dist`) and PyMongo 4.20.2 (with
+its C extensions) on Python 3.15.0, against a standalone MongoDB 9.0.8 on the same machine as the
+tables above, the client pinned to two CPUs with `taskset -c 2,3`. Each cell is the median of three
+runs, which agreed within 8% (PyMongo's 1 MB download chunk by chunk within 16%), and within 1 MiB for
+the peaks. The CPU time of a large upload depends on the state of the C library's allocator in the
+process (each chunk is a buffer of 255 KiB): in one run of nine, bsonic's 100 MB upload took 0.63 ms
+per MB (PyMongo's 0.65 ms), and with `MALLOC_MMAP_THRESHOLD_` set it takes about 0.7 ms.
+
 ## Why
 
 - **Instances are built in Rust.** A cursor's batch arrives as raw BSON, and the model's plan
@@ -234,3 +278,10 @@ taskset -c 2,3 python scripts/mongodb.py run -- target/benchmark/venv/bin/python
 
 It prints each measurement as it goes, then the tables above. `--documents`, `--sizes`,
 `--rounds` and `--seconds` change what it measures, and `--uri` points it at another deployment.
+
+`scripts/benchmark_gridfs.py` measures the GridFS tables, with the same wheel and PyMongo, in about
+two minutes; `--small-rounds`, `--large-rounds` and `--peak-size` change what it measures:
+
+```sh
+python scripts/mongodb.py run -- taskset -c 2,3 target/benchmark/venv/bin/python scripts/benchmark_gridfs.py
+```

@@ -100,7 +100,9 @@ upload.id                     # the file's id: known before the first write
 ```
 
 The upload writes the chunks about 8 MiB at a time, then the files document, which makes the file
-visible: whatever the size of the file, it holds about 9 MiB of it.
+visible. Whatever the size of the file, the memory of the process rises by about 30 MiB as it
+uploads (a batch of chunks, and the driver's copy of it as it is sent), and by about 14 MiB as it
+downloads chunk by chunk ([performance](performance.md#files-in-gridfs)).
 
 ## Downloading
 

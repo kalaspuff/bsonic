@@ -35,9 +35,12 @@ A file may be far larger than memory, and an upload may be cancelled (a client t
   into its BSON bytes and writes about 8 MiB of chunks per `insert_many` (ordered); a download
   reads about 8 MiB of chunks per batch (`find` of the chunks it needs, by `files_id` and a range of
   `n`, then `getMore`) and hands out slices of the batch, which the binding copies once into
-  `bytes`. An upload holds about one batch and the piece it takes (1 MiB), a download two batches
-  (it reads the next while the caller handles one, outside a session, which runs one operation at
-  a time), whatever the size of the file. Each chunk is checked against the files document (its
+  `bytes` (`read()` copies them once into the bytes it returns). An upload holds about one batch
+  and the piece it takes (1 MiB), a download two batches (it reads the next while the caller
+  handles one, outside a session, which runs one operation at a time), whatever the size of the
+  file: measured, the process's memory rises by about 33 MiB over an upload (the driver's copy of
+  the batch it sends included) and 14 MiB over a download, against PyMongo's 135 MiB and 28 MiB
+  ([performance](../guides/performance.md#files-in-gridfs)). Each chunk is checked against the files document (its
   `n`, and its size from `length` and `chunkSize`): a missing, repeated or wrongly sized chunk
   raises `GridFSCorruptFileError`, and chunks beyond the length are left alone, as the
   specification allows. Everything goes through the core client's operations, so the in-memory
