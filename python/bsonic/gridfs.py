@@ -15,6 +15,7 @@ deletes the chunks it wrote.
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import uuid
 from collections import deque
@@ -1277,17 +1278,20 @@ class GridFSDownload[I]:
         raise error
 
     def _failed(self, error: BaseException) -> None:
-        """Ends the download with ``error``, which later reads raise again (as a new error, of its message).
+        """Ends the download with ``error``, which later reads raise again (as a copy, without its traceback).
 
-        The download keeps no reference to ``error``, whose traceback holds the frames of the read
-        that failed (and the batches it had read).
+        The download keeps no traceback of the read that failed, which holds its frames (and the
+        batches it had read): a copy of the error has its class, message and attributes (a server
+        error's code and labels, a corrupt file's ``.id`` and ``.n``) and none of them.
         """
-        message = str(error)
-        if isinstance(error, GridFSCorruptFileError):
-            id, n = error.id, error.n
-            self._failure = lambda: GridFSCorruptFileError(message, id=id, n=n)
+        try:
+            template = copy.copy(error)
+        except Exception:  # noqa: BLE001 - an error that cannot be copied: one that names it
+            template = None
+        if template is not None and type(template) is type(error) and str(template) == str(error):
+            self._failure = lambda: copy.copy(template)
         else:
-            what = f"{type(error).__name__}: {message}" if message else type(error).__name__
+            what = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
             self._failure = lambda: _core.ShutdownError(
                 f"a read of this download failed ({what}): open a new download to read the file"
             )

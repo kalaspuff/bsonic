@@ -881,6 +881,23 @@ async def test_a_middleware_that_retries_a_failed_get_more_fails_the_download(
     assert await bucket.read(file_id) == content
 
 
+async def test_a_download_whose_get_more_failed_raises_that_error_again(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("failed")
+    file_id = await bucket.upload("big", data(30 * MIB), chunk_size=MIB)
+    download = bucket.download(file_id)
+    async with fail_points.fail(["getMore"], errorCode=2):
+        with pytest.raises(bsonic.ServerError) as caught:
+            await download.read()
+    for _ in range(2):
+        with pytest.raises(type(caught.value)) as again:
+            await download.read()
+        assert (str(again.value), again.value.code) == (str(caught.value), caught.value.code)
+        assert again.value is not caught.value
+    await download.close()
+
+
 @pytest.fixture
 def replicated(topology: str) -> None:
     if topology == "standalone":

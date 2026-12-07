@@ -130,7 +130,8 @@ the files document: a chunk that is missing, or not the size the file's length a
 it, raises `GridFSCorruptFileError` (with the file's `.id` and the chunk's `.n`), and so does a
 download that ends with fewer bytes than it reads (a middleware that sends a `get_more` again, or
 retries one, loses batches of chunks). A download whose read failed raises that error again at every
-later read, rather than end as if the file had: open a new one to read the file again. Outside a
+later read (a copy: its class, message and code), rather than end as if the file had: open a new one
+to read the file again. Outside a
 session, it reads the next batch while the caller handles one. One task reads a download at a time:
 a read that another task starts while one is in progress raises `RuntimeError`, as an async
 generator's does, rather than share out the chunks; give each task a download of its own. A
