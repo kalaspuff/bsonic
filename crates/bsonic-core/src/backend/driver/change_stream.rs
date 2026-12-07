@@ -3,8 +3,9 @@
 //!
 //! The driver's own change stream hands over one event at a time, so this module follows its
 //! rules for resuming ([change streams specification]) itself: after a resumable error (one that
-//! is not the server's, `CursorNotFound`, or one labelled `ResumableChangeStreamError`), the
-//! stream is opened again once, from the last resume token (`startAfter` while the stream was
+//! is not the server's, `CursorNotFound`, one labelled `ResumableChangeStreamError`, or one with
+//! a code of the specification's list of resumable codes, labelled or not, on every server
+//! version), the stream is opened again once, from the last resume token (`startAfter` while the stream was
 //! started with it and has returned no event, else `resumeAfter`), or from the operation time
 //! it started at. When opening it again fails with such an error too (no server to select
 //! within the timeout), the error is returned and the next call tries again.

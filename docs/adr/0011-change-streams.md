@@ -25,8 +25,14 @@ whether a stream can run in a session, and whether a standalone server is refuse
 * **Raw batches, and bsonic's own resume rules.** The driver backend opens a change stream as an
   `aggregate` with a `$changeStream` stage through the driver's raw batch cursor, and implements
   the specification's rules in `backend/driver/change_stream.rs`: an error is resumable when it is
-  not the server's (a network error, no server to select), when it is `CursorNotFound`, or when
-  the server labels it `ResumableChangeStreamError`. The stream is then opened again once, within
+  not the server's (a network error, no server to select), when it is `CursorNotFound`, when the
+  server labels it `ResumableChangeStreamError`, or when its code is one of the specification's
+  resumable codes (a failover, a shutdown, a stale shard version, a network error), labelled or
+  not. The specification reads that list only for servers before 4.4, which label the errors
+  themselves; bsonic reads it on every server version, since MongoDB 9.0 answers the `getMore` of
+  a stream on a primary that stepped down with `InterruptedDueToReplStateChange` (11602) and no
+  label (#209), and a stream that ended there would end at every failover. The codes all say the
+  server's state changed under the cursor, so resuming after them repeats nothing. The stream is then opened again once, within
   the same read, from the last token (`startAfter` while the stream started with it and has
   returned no change, else `resumeAfter`), or from the cluster time it started at. The token is the
   server's `postBatchResumeToken` of each batch, else the `_id` of its last change. A read
@@ -68,8 +74,10 @@ whether a stream can run in a session, and whether a standalone server is refuse
 * bsonic keeps code that the driver also has: a fix to the drivers' resume rules has to be made
   here too. The unit tests cover where a stream resumes from, and the integration tests a resume
   after a fail point.
-* A stream does not resume after an error that MongoDB does not label as resumable; the caller
-  opens a new one from `resume_token`.
+* A stream does not resume after any other server error (one without the label whose code is not
+  in the list); the caller opens a new one from `resume_token`. A code that a later server sends
+  without the label after a failover has to be added to the list; the failover tests
+  (`tests/integration/test_failover.py`) step a primary down and kill it under a stream.
 * Large events (over 16 MiB) fail as MongoDB fails them, unless the pipeline adds
   `$changeStreamSplitLargeEvent`; joining the fragments is left to the model layer.
 
