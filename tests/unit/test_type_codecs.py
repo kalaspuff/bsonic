@@ -405,6 +405,50 @@ def test_register_codec_after_a_model_class_resolved_the_type_is_refused() -> No
         bsonic.register_codec(Child, LaterCodec())  # type: ignore[arg-type]
 
 
+def test_register_codec_after_an_embedded_document_resolved_the_type_is_refused() -> None:
+    import pydantic
+
+    class Unit:
+        __bsonic_codec__: ClassVar[bsonic.Codec[Any]] = bsonic.Codec()
+
+    class Part(Unit):
+        pass
+
+    class Holds(bsonic.Document):
+        part: Attr[Part]
+
+    class Planned(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+        parts: list[Part]
+
+    schema_of(Holds)
+    schema_of(Planned)  # as a projection plans it, with no model that holds it
+    # Both store Part with the codec of Unit: a codec of Part now would change what they store.
+    with pytest.raises(TypeError, match=r"Holds\.part.*Planned\.parts|Planned\.parts.*Holds\.part"):
+        bsonic.register_codec(Part, bsonic.Codec())
+
+
+class Box[T]:
+    pass
+
+
+def test_a_parameterized_generic_class_takes_the_codec_of_its_type() -> None:
+    class Later[T]:
+        pass
+
+    bsonic.register_codec(Later, bsonic.Codec())
+
+    class Shelf(bsonic.Model, collection="type_codec_shelves"):
+        later: Attr[Later[int]]
+        many: Attr[list[Later[str]] | None] = field(default=None)
+
+    assert schema_of(Shelf).fields["later"].type.form == "codec"
+    with pytest.raises(TypeError, match=r"bsonic does not store 'Box'"):
+
+        class Unknown(bsonic.Model, collection="type_codec_unknown"):
+            box: Attr[Box[int]]
+
+
 # ---- pydantic models ----------------------------------------------------------------------------
 
 
