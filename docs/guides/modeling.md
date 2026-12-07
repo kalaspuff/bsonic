@@ -784,7 +784,7 @@ That a `Draft` is not an `Article` is the point of the pattern: a reference `Ref
 `Article` does not take a `Draft`, and a delete rule on `Ref[Article]` never applies to one.
 Shared behaviour that does not need a collection (a method, a validator, a Protocol) goes on the
 abstract base too. A pydantic model does the same with `bsonic.PydanticModel` and `abstract=True`.
-Polymorphic subclasses of either model (`entity=`) stay in the collection of the model they extend.
+Polymorphic subclasses of either model (`entity=`) stay in the collection of the model they extend. [ADR 0041](../adr/0041-a-subclass-keeps-its-bases-collection.md) has the reasons for not letting a subclass name another collection.
 
 ## Indexes
 
