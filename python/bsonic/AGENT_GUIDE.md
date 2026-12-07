@@ -267,6 +267,14 @@ bsonic.changed(article)  # frozenset of the fields save() would write ("title", 
   skip every `before_*`/`after_*` hook (or those named; for backfills and imports); validators,
   automatic fields, checks and errors still apply, `after_load` still runs. In batches and
   transactions: `with batch.without_hooks():` / `with tx.without_hooks():` around the writes.
+- Hooks of the client, for cross-cutting work (auditing, cache eviction, outbox writes, metrics):
+  `@client.hook("after_save", User)` (a model and its subclasses) or `@client.hook("after_delete")`
+  (every model) on a function `(instance, context: bsonic.HookContext)`, sync or async (`after_load`
+  sync). They run after the model's own hooks, at the same points, in every repository of that
+  client; `context` has `operation` (`"create"`, `"put"`, `"save"`, `"update"`, `"delete"`,
+  `"load"`), `model`, `client` and `session` (write in the same transaction with
+  `(context.session or context.client).model(Event)`). `client.hook(point, User, fn)` returns a
+  function that removes it; `without_hooks("fn")` skips it by its function's name or `name=`.
 
 ### References between models
 
@@ -592,7 +600,8 @@ bsonic.set_default_client(None)  # clears it
   pydantic model its result then fails to read, with a `DocumentDecodeError` that says the update
   was applied (do not retry it).
 - Hooks run around writes of instances (`before_save` on create/put/save, `before_update` on
-  update and the increment family, `before_delete`); writes by id or filter run none.
+  update and the increment family, `before_delete`), the client's (`client.hook()`) after the
+  model's; writes by id or filter run none.
 
 ## 7. Unique values and versions
 

@@ -135,10 +135,15 @@ class _ClientHooks:
         matches = self._matches
         found = matches.get((point, cls))
         if found is None:
+            from bsonic.models import _Persistence
+
+            # Hooks of every model run for models: not for the documents or pydantic classes that
+            # a projection reads into.
+            model = issubclass(cls, _Persistence)
             found = matches[(point, cls)] = tuple(
                 hook
                 for hook in self.hooks
-                if hook.point == point and (hook.model is None or issubclass(cls, hook.model))
+                if hook.point == point and (model if hook.model is None else issubclass(cls, hook.model))
             )
         return found
 

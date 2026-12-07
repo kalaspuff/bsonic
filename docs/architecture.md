@@ -26,6 +26,7 @@ recorded in [docs/adr](adr/README.md).
 │  indexes.py    ShardKey, the indexes a model declares, ensure_indexes()      │
 │  codecs.py     Codec, UUIDCodec, register_codec: types bsonic doesn't store  │
 │  refs.py       Ref's checks, fetch(), fetch_refs(), its pydantic schema      │
+│  hooks.py      HookContext, the client's lifecycle hooks (Client.hook)       │
 │  _delete_rules.py on_delete= of references: checked, found, applied          │
 │  client.py     Client: settings, lazy connection, event pump, metrics; the   │
 │                path of every operation (_call): middleware, spans, records;  │
