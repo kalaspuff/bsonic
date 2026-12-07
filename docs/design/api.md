@@ -802,8 +802,9 @@ async def read_customer(customer_id: bsonic.ObjectId) -> Customer:  # malformed 
   plain pydantic model that a document embeds keeps its undeclared keys in `__dict__`, or among
   its private attributes when it is `extra="allow"`: bsonic never takes its own state from the
   extra values, which a request sets.
-- **Automatic fields** default to `None`, and bsonic sets them on every write, whatever the
-  instance holds. A request body therefore cannot set `created_at` or `version`. It can set
+- **Automatic fields** default to `None`, and bsonic sets them on writes. They are not input:
+  validation (`model_validate()`, the constructor, nested models) refuses a value for one, and
+  code sets them by assignment. A request body therefore cannot set `created_at` or `version`. It can set
   `id`, but `save()` and `create()` of a new instance never overwrite a document: a taken id
   raises `DocumentAlreadyExistsError` ([section 6.1](#61-create-put-save-and-delete)). Take
   request bodies in a model of their own (`CustomerIn` above) anyway, so that clients cannot

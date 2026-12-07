@@ -85,10 +85,14 @@ them on the server too: `increment()` of a field with `le=10` refuses to go past
 Automatic fields default to `None`. Every write replaces `version` and `updated_at`, whatever the
 instance holds, but only `create()` (and `save()` of an instance not yet written) sets
 `created_at`: `put()` keeps the instance's value (it sets one only when the instance has none), and
-`save()` writes a changed one. A request body validated into the model can therefore set
-`created_at`: validate request bodies into a model of their own that has only the fields clients
-choose (`CustomerIn` in [the example](../../examples/pydantic_models.py)), and build or change the
-stored model from its values.
+`save()` writes a changed one. They are not input: `model_validate()`, `model_validate_json()`,
+the constructor and a model nested in another refuse a value for one, by its name or its alias,
+with a pydantic `ValidationError` (`None` is taken), so a request body validated into the model
+cannot set `created_at` or `version`. Code sets them by assignment (an import or a migration:
+`customer.created_at = imported` before its `put()`), and `from_document()` reads a document as
+stored. Still, take request bodies in a model of their own that has only the fields clients choose
+(`CustomerIn` in [the example](../../examples/pydantic_models.py)), and build or change the stored
+model from its values.
 
 Every model has the field `id`: a new `bsonic.ObjectId` for each instance. A model redeclares it
 for another type; pyright wants `= Field()` on a field without a default that overrides one with
