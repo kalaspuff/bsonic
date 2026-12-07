@@ -15,6 +15,7 @@ call it often.
 
 from __future__ import annotations
 
+import copy
 import typing
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -404,11 +405,13 @@ def _index(index: DeclaredIndex) -> IndexSchema:
     )
 
 
-def _frozen(value: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    """A copy of a mapping that nothing can change (nested ones are copied too)."""
-    if value is None:
-        return None
-    return MappingProxyType({key: _frozen(item) if isinstance(item, dict) else item for key, item in value.items()})
+def _frozen(value: Any) -> Any:
+    """A copy of a filter that nothing can change: dicts become read-only mappings, lists tuples."""
+    if isinstance(value, dict):
+        return MappingProxyType({key: _frozen(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_frozen(item) for item in value)
+    return value
 
 
 def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
@@ -417,7 +420,7 @@ def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
     owner = getattr(declared, "owner", None)
     how, payload = spec.step[2], spec.step[3]
     has_default = how in (DEFAULT, COPY, FACTORY)
-    default = payload if how in (DEFAULT, COPY) else None
+    default = (copy.deepcopy(payload) if how == COPY else payload) if how in (DEFAULT, COPY) else None
     factory = payload if how == FACTORY else None
     type_schema = _type(spec.type)
     return FieldSchema(
@@ -503,7 +506,7 @@ def _type(spec: TypeSpec) -> TypeSchema:
         enum = kind_tuple[2]
         values = tuple(kind_tuple[3])
     elif kind == "literal":
-        values = tuple(spec.literal or ())
+        values = tuple(kind_tuple[3])
     elif kind == "codec":
         found = kind_tuple[3] if len(kind_tuple) > 3 else None
         if found is not None and not type(found).__module__.startswith("bsonic._pydantic"):
