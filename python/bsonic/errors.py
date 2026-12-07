@@ -290,6 +290,15 @@ class FieldNotLoadedError(BsonicError, AttributeError):
     """
 
 
+class InvalidCursorError(BsonicError, ValueError):
+    """``after()`` was given something that is not the cursor of a page of the query's order.
+
+    A cursor that a client sends back (a ``?cursor=`` parameter) is input: catch this error and
+    answer 400. It is a ``ValueError``, so code that caught that keeps working. The message never
+    holds the cursor.
+    """
+
+
 class RefNotFetchedError(BsonicError, LookupError):
     """``ref.value`` of a reference that nothing fetched: reading the value never reads the database.
 

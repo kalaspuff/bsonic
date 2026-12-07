@@ -327,10 +327,14 @@ def test_cursors_continue_the_order_they_were_made_for(client: bsonic.Client) ->
         cursor({"f": fingerprint, "v": ["30", ObjectId()]}),
         cursor({"f": fingerprint, "v": [30, "an id"]}),
     ]:
-        with pytest.raises(ValueError, match="not a page cursor"):
+        with pytest.raises(bsonic.InvalidCursorError, match="not a page cursor"):
             query.after(bad)
-    with pytest.raises(ValueError, match="another order"):
+    with pytest.raises(bsonic.InvalidCursorError, match="another order"):
         users.find().sort(User.name).after(good)
+    with pytest.raises(ValueError, match="answer 400") as caught:  # an InvalidCursorError is a ValueError
+        query.after("garbage-value-12345")
+    assert isinstance(caught.value, bsonic.InvalidCursorError)
+    assert "garbage-value-12345" not in str(caught.value)  # the message never holds the cursor
     with pytest.raises(TypeError, match="cursor of a page"):
         query.after(5)  # type: ignore[arg-type]
     for values in ([None, ObjectId()], [30.5, ObjectId()], [bsonic.Int64(30), ObjectId()]):  # numbers sort as one
@@ -1041,7 +1045,7 @@ async def test_a_page_cursor_is_of_the_collation_its_query_had(client: bsonic.Cl
     cursor = _encode_cursor(plain, bytes(encode({"name": "a", "_id": ObjectId()})), FOLDED)
     keys.collation(FOLDED).after(cursor)
     for other in (keys, keys.collation({"locale": "sv"})):
-        with pytest.raises(ValueError, match="another order; sort the query, and give it the collation"):
+        with pytest.raises(bsonic.InvalidCursorError, match="another order; sort the query, and give it the collation"):
             other.after(cursor)
     # A collation set after after() is noticed as the query reads.
     late = keys.after(_encode_cursor(plain, bytes(encode({"name": "a", "_id": ObjectId()}))))

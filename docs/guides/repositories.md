@@ -409,7 +409,7 @@ async for page in recent.pages():
 - bsonic adds `_id` to the sort, in the direction of the last key, so the order is total.
 - The cursor holds the sort values of the page's last document, as BSON, and a fingerprint of the
   order. `after()` refuses a cursor of another order, one that bsonic did not write, or one whose
-  values the sort fields cannot hold (`ValueError`), and uses the values only as operands of
+  values the sort fields cannot hold (`bsonic.InvalidCursorError`, a `ValueError`), and uses the values only as operands of
   `$gt`, `$lt` and `$eq`: a cursor from an API client can move the page, never change the filter.
 - `page()` refuses `skip()` and `limit()` (`ValueError`), which would apply to every page;
   `page_size()` sets how many documents a page has, and other reads of the query ignore it.
