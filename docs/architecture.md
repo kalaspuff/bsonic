@@ -51,6 +51,7 @@ recorded in [docs/adr](adr/README.md).
 │  client.rs     CoreClient, CoreCursor, CoreSession, CoreChangeStream         │
 │  codec.rs      Python ⇄ BSON, straight from and into raw bytes               │
 │  memory.rs     MemoryStore: an in-memory deployment, its faults              │
+│  gridfs.rs     CoreGridFSUpload, CoreGridFSDownload: a file's bytes ⇄ chunks │
 │  raw.rs        RawBatch: a batch of a cursor as the server sent it           │
 │  change.rs     change events split for the model layer                       │
 │  plan.rs       DocumentPlan: how one model class is stored, field by field   │
@@ -78,6 +79,7 @@ recorded in [docs/adr](adr/README.md).
 │  oid.rs        ObjectId generation (fork-safe)                               │
 │  fork.rs       PerProcess: state a fork() child replaces, never locks        │
 │  tracker.rs    detached writes, which reads that settle them wait for        │
+│  gridfs/       Bucket, Upload, Download: GridFS files in batches of chunks   │
 │  datetime.rs   BSON datetimes as civil dates                                 │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -543,6 +545,7 @@ These are relied upon across layers; tests cover each of them.
 | Change streams of models | `python/bsonic/changes.py`, `crates/bsonic-py/src/change.rs` |
 | Indexes and shard keys of models | `python/bsonic/indexes.py` |
 | Delete rules of references | `python/bsonic/_delete_rules.py` |
+| GridFS buckets | `crates/bsonic-py/src/gridfs.rs`, `crates/bsonic-core/src/gridfs/` |
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |
 | The in-memory MongoDB | `crates/bsonic-core/src/backend/memory/`, `crates/bsonic-py/src/memory.rs`, `python/bsonic/testing/` |
