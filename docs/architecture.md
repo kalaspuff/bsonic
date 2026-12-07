@@ -18,7 +18,7 @@ recorded in [docs/adr](adr/README.md).
 │  expressions.py Path, Attr, Condition, UpdateAction: typed paths, filters,   │
 │                sort keys and updates, compiled against the model's schema    │
 │  _schema.py    each field's type and checks, and the class's plan            │
-│  schema.py     schema_of(): a read-only description of a class (ADR 0044)    │
+│  schema.py     schema_of(): a read-only description of a class (ADR 0043)    │
 │  repository.py Repository: a model's reads and writes, conditional by id     │
 │  batch.py      BatchWriter: many writes in one call, an outcome each         │
 │  transactions.py Transaction: writes of models, sent in one transaction      │
