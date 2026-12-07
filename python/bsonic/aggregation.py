@@ -1422,7 +1422,7 @@ def _decode_batch(
     ):
         from bsonic.repository import _after_loads
 
-        _after_loads(instances, repository)
+        _after_loads(instances, repository, cls)
     return instances
 
 

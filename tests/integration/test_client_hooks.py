@@ -68,6 +68,10 @@ class Note(bsonic.PydanticModel, collection="client_hook_notes"):
     text: str
 
 
+class Summary(bsonic.Model, collection="client_hook_summaries"):
+    email: Attr[str]
+
+
 class Outbox(bsonic.Model, collection="client_hook_outbox"):
     event: Attr[str]
     account: Attr[bsonic.ObjectId]
@@ -365,6 +369,12 @@ async def test_after_load_hooks_run_on_reads_of_every_kind(
         ("ada@example.com", False),  # aggregation results are not bound
         ("bob@example.com", False),
     ]
+    # Results read into another model: the context names that model.
+    contexts: list[type] = []
+    models.hook("after_load", Summary, lambda summary, context: contexts.append(context.model), name="summaries")
+    summaries = await accounts.aggregate().into(Summary).all()
+    assert sorted(summary.email for summary in summaries) == ["ada@example.com", "bob@example.com"]
+    assert contexts == [Summary, Summary]
     # A projection into a smaller class reads no model: hooks of models do not run on it.
     loads.clear()
 

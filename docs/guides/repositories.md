@@ -1014,7 +1014,7 @@ assert evicted == [grace.id]
 | `HookContext` | |
 | --- | --- |
 | `operation` | What the write does: `"create"` (also a `save()` of a new instance, which creates it), `"put"`, `"save"`, `"update"` or `"delete"`, the same in a batch or a transaction; `"load"` for `after_load` |
-| `model` | The model of the repository that runs it: `type(instance)` is the instance's own class, a subclass for a [polymorphic model](#polymorphic-models) |
+| `model` | The model of the repository that runs it: `type(instance)` is the instance's own class, a subclass for a [polymorphic model](#polymorphic-models); for `after_load` on an aggregation's results `into()` another model, that model |
 | `client` | The client |
 | `session` | The session of a repository from `session.model(User)`, so that the hook writes in the same session and its transaction; `None` outside one, and for batch writers and `client.transaction()` blocks, whose hooks run before and after their writes are sent |
 

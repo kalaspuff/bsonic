@@ -3209,8 +3209,11 @@ def _after_load(instance: Any, repository: Repository[Any]) -> None:
     _after_loads((instance,), repository)
 
 
-def _after_loads(instances: Iterable[Any], repository: Repository[Any]) -> None:
+def _after_loads(instances: Iterable[Any], repository: Repository[Any], model: type | None = None) -> None:
     """Runs the ``after_load`` hooks of each instance: its model's, then the client's (found once per class).
+
+    ``model``: the class the instances were read as, when it is not the repository's model (an
+    aggregation's results ``into()`` another model), which the context of the client's hooks names.
 
     Raises:
         TypeError: A hook returned an awaitable: ``after_load`` hooks are synchronous.
@@ -3231,7 +3234,10 @@ def _after_loads(instances: Iterable[Any], repository: Repository[Any]) -> None:
                 _loaded(result, instance, hook.__name__)
         if client:
             if context is None:
-                context = repository._hook_context("load")
+                if model is None or issubclass(model, repository.model_class):
+                    context = repository._hook_context("load")
+                else:
+                    context = HookContext("load", model, repository.client, repository.session)
             for entry in client:
                 result = entry.function(instance, context)
                 if result is not None:

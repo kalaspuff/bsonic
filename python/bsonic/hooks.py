@@ -63,7 +63,8 @@ class HookContext:
             creates it), ``"put"``, ``"save"``, ``"update"`` or ``"delete"``, the same in a batch
             or a transaction; ``"load"`` for ``after_load`` hooks.
         model: The model class of the repository that runs the operation (``type(instance)`` is the
-            instance's own class, a subclass of it for a polymorphic model).
+            instance's own class, a subclass of it for a polymorphic model), or for ``after_load``
+            the model an aggregation reads its results into (``into(Stat)``).
         client: The client.
         session: The session the operation runs in: that of a repository from
             ``session.model(User)``, so that a hook can write in the same session (and in its
