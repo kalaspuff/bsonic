@@ -31,7 +31,15 @@ outside the years 1 to 9999 in UTC (which a read could not return), `date`, `set
 `frozenset`, integers beyond 64 bits, decimals that decimal128 would change (more than 34 digits,
 zeros included, an exponent outside -6176 to 6111, or a NaN that is signaling, negative or has a
 payload), `str` keys or patterns with NUL characters, non-`str` keys, documents nested more than
-100 levels, and every other type.
+100 levels, and every other type, unless its class has a codec.
+
+A value of a class that has a codec of its type (`__bsonic_codec__` on the class, or
+`bsonic.register_codec(cls, codec)`; see [Codecs](../guides/modeling.md#codecs-of-types)) is
+stored as the codec's `encode()` returns it, after its `validate()`, in documents without a model
+too (filters, updates, pipelines, `client.collection(...)`'s documents). What the codec returns has
+its keys checked as a model's are: none starts with `$`, holds a `.`, or is empty, so a codec's
+value is never read as an operator. Reads give back what is stored (the codec's form): documents
+without a model never guess a class.
 
 `ObjectId(oid=None)` creates a new id, or parses 24 hexadecimal digits, 12 bytes or another
 ObjectId; it has `.binary`, `.generation_time` (aware, UTC), `ObjectId.from_datetime(dt)` (the

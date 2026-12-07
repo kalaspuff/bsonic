@@ -513,6 +513,18 @@ def test_pydantic_models_build_references_and_dump_the_id() -> None:
     assert Loan.from_document(stored).person == loan.person
 
 
+def test_a_document_in_place_of_an_id_is_refused_and_says_to_take_its_id() -> None:
+    ada = Person(name="Ada")
+    nested = {"_id": ada.id, "name": "Ada"}  # as an old export embedded the referenced document
+    with pytest.raises(pydantic.ValidationError, match=r"never read .*take its id first \(document\['_id'\]\)"):
+        Loan(person=nested)
+    with pytest.raises(pydantic.ValidationError, match="take its id first"):
+        Loan.model_validate({"person": nested})
+    with pytest.raises(pydantic.ValidationError, match="Input should be a valid string"):
+        Loan.model_validate_json(f'{{"person": {{"id": "{ada.id}", "name": "Ada"}}}}')
+    assert Loan.model_validate({"person": nested["_id"]}).person == Ref(ada)
+
+
 def test_the_json_schema_of_a_reference_is_the_target_id() -> None:
     properties = Loan.model_json_schema()["properties"]
     assert properties["person"]["type"] == "string"

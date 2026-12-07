@@ -24,14 +24,14 @@ import threading
 import types
 import typing
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from bsonic._core import DocumentPlan, EncodedValue, ObjectId, Ref, ValueKind
 from bsonic._delete_rules import check_fields
 from bsonic.attributes import MISSING, FieldInfo, Role
-from bsonic.codecs import EpochMillisCodec
+from bsonic.codecs import EpochMillisCodec, type_codec
 from bsonic.errors import FieldError, problem_text, validation_error
 
 if TYPE_CHECKING:
@@ -789,7 +789,12 @@ def _discriminator_of(cls: type, name: str, where: str) -> tuple[str, Any] | Non
     return declared.info.stored_name or name, value
 
 
-def _codec_spec(codec: Codec[Any], where: str) -> TypeSpec:
+def _codec_spec(codec: Codec[Any], where: str, cls: type | None = None) -> TypeSpec:
+    """The spec of values stored by ``codec``: a field's own, or the codec of the class ``cls`` (its type's).
+
+    The plan's kind holds ``cls`` last, which :func:`kind_classes` finds (a registration of a
+    codec for a class that a model holds already is refused).
+    """
     for method in ("validate", "encode", "decode"):
         if not callable(getattr(codec, method, None)):
             raise TypeError(f"{where}: a codec needs validate(), encode() and decode() (see bsonic.Codec)")
@@ -802,7 +807,52 @@ def _codec_spec(codec: Codec[Any], where: str) -> TypeSpec:
     # The numbers that epoch milliseconds are stored and read as: pages sort on them, and an optional
     # unique field's index leaves out the documents without one.
     bson = _EPOCH_MILLIS_BSON if isinstance(codec, EpochMillisCodec) else _ALL_BSON
-    return TypeSpec(name, ("codec", name, "any", codec), check, lambda _: False, bson)
+    accepts: Callable[[Any], bool] = (lambda _: False) if cls is None else (lambda value: isinstance(value, cls))
+    return TypeSpec(name, ("codec", name, "any", codec, cls), check, accepts, bson)
+
+
+def _type_codec_spec(annotation: type, where: str) -> TypeSpec | None:
+    """The spec of a class whose type has a codec (``__bsonic_codec__``, ``bsonic.register_codec()``), else ``None``."""
+    try:
+        codec = type_codec(annotation)
+    except TypeError as error:
+        raise TypeError(f"{where}: {error}") from None
+    return None if codec is None else _codec_spec(codec, where, annotation)
+
+
+def kind_classes(cls: type, seen: set[type]) -> Iterator[tuple[type, str, type]]:
+    """``(class, field, held)`` for each class ``held`` that a field of ``cls`` stores by its type, at any depth.
+
+    That is a class stored with the codec of its type, or (in a pydantic model) as pydantic dumps
+    it; classes stored with a field's own codec are not. Embedded documents are walked once
+    (``seen``); a class whose schema is not built yet holds none.
+    """
+    if cls in seen:
+        return
+    seen.add(cls)
+    schema = type.__getattribute__(cls, "__dict__").get("__bsonic_schema__")
+    if schema is None:
+        return
+    for name, field in schema.fields.items():
+        yield from _classes_of(field.type.kind, seen, cls, name)
+
+
+def _classes_of(kind: Any, seen: set[type], owner: type, name: str) -> Iterator[tuple[type, str, type]]:
+    if isinstance(kind, str):
+        return
+    form = kind[0]
+    if form in ("optional", "list", "tuple", "set", "frozenset", "dict"):
+        yield from _classes_of(kind[1], seen, owner, name)
+    elif form == "union":
+        for member in kind[2]:
+            yield from _classes_of(member, seen, owner, name)
+    elif form == "document":
+        yield from kind_classes(kind[1].cls, seen)
+    elif form == "tagged":
+        for plan in kind[3].values():
+            yield from kind_classes(plan.cls, seen)
+    elif form == "codec" and len(kind) > 4 and isinstance(kind[4], type):
+        yield owner, name, kind[4]
 
 
 def _ref_spec(annotation: Any, where: str) -> TypeSpec:
@@ -855,6 +905,12 @@ def _ref_spec(annotation: Any, where: str) -> TypeSpec:
         try:
             checked = id_check(value)
         except (ValueError, Invalid):
+            if isinstance(value, Mapping) and not id_spec.documents:
+                raise ValueError(
+                    f"expected {name}: a {target.__name__}, or its id ({id_spec.name}), got a document: a reference "
+                    "holds the id alone, and a document in its place is never read (a request body could name any "
+                    "document); take its id first (document['_id'])"
+                ) from None
             raise ValueError(
                 f"expected {name}: a {target.__name__}, or its id ({id_spec.name}), got {_got(value)}"
             ) from None
@@ -1004,6 +1060,8 @@ def resolve_type(
         raise TypeError(f"{where}: a field cannot hold only None")
     if origin is Literal:
         return _literal_spec(typing.get_args(annotation), where)
+    if isinstance(annotation, type) and (typed := _type_codec_spec(annotation, where)) is not None:
+        return typed  # the codec of the class (ADR 0040)
     if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
         if fallback is not None and fallback.enum_values:
             # The field holds the members' values, stored as they are.
@@ -1048,9 +1106,16 @@ def resolve_type(
         return _document_spec(annotation)
     if fallback is not None:
         return fallback(original, where)
+    shown = getattr(annotation, "__name__", None) or repr(annotation)
+    if isinstance(annotation, type) and typing.get_origin(annotation) is None:
+        raise UnsupportedType(
+            f"{where}: bsonic does not store {shown!r}; give the class a codec once (__bsonic_codec__ = ... on the "
+            f"class, or bsonic.register_codec({shown}, ...) before this model class is created), give this field "
+            "one (field(codec=...)), or use a type of the BSON types reference or a bsonic.Document"
+        )
     raise UnsupportedType(
-        f"{where}: bsonic does not store {getattr(annotation, '__name__', annotation)!r}; use a type of the BSON "
-        "types reference, a bsonic.Document, or field(codec=...)"
+        f"{where}: bsonic does not store {shown!r}; use a type of the BSON types reference, a bsonic.Document, or "
+        "field(codec=...)"
     )
 
 

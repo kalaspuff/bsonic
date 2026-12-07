@@ -644,10 +644,13 @@ async def test_reads_join_whole_batches_after_any_chunks_already_read(bucket: bs
     async with bucket.download(file_id, session=None) as download:
         core = download._core
         assert core is not None
+        # Opening started the read ahead of the second batch (8 MiB): wait for it, or it races this read.
+        assert download._ahead is not None
+        await download._ahead
         batch = await core.next_chunks(joined=True)
         assert isinstance(batch, bsonic._core.CoreGridFSChunks)
-        assert batch.nbytes == 8 * MIB
-        assert bsonic._core.CoreGridFSChunks.join([b"<", batch, b">"]) == b"<" + content[8 * MIB : 16 * MIB] + b">"
+        assert batch.nbytes == 4 * MIB + 5
+        assert bsonic._core.CoreGridFSChunks.join([b"<", batch, b">"]) == b"<" + content[16 * MIB :] + b">"
         with pytest.raises(ValueError, match="joined already"):
             bsonic._core.CoreGridFSChunks.join([batch])
         assert batch.to_list() == []

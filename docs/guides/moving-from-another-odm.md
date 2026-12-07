@@ -84,6 +84,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | A field kept in step with others by a pre-save hook, to query it | `@computed_field` with `@bsonic.stored` (`@bsonic.stored` on native models): computed and stored by every write ([below](#computed-values-and-what-changed)) |
 | The ODM's set of modified fields (`is_dirty`, `__fields_set__` compared by hand) | `bsonic.changed(instance)`: the fields `save()` would write, in hooks too ([below](#computed-values-and-what-changed)) |
 | A BSON type of your own (a serializer) | `bsonic.Codec`, `field(codec=...)`, `bsonic.UseCodec(...)` |
+| A driver's type registry (PyMongo's `TypeRegistry` of `TypeEncoder`/`TypeDecoder`s, a codec option of the client), or one value type converted by hand before every dict filter and raw call | A codec of the type, declared once: `__bsonic_codec__` on a class of your own, `bsonic.register_codec(cls, codec)` for one you do not own, before the models that hold it are created. Fields at any depth, conditions, updates, `bsonic.raw_filter()`, `client.collection(...)` calls and pipelines use it; documents without a model read back the stored form, never the class ([codecs of types](modeling.md#codecs-of-types)). A pydantic field of a class with a JSON form of its own and no codec is stored as that text ([the trap](pydantic.md#types-and-how-they-are-stored)) |
 | Timestamps stored as integers of epoch milliseconds | `datetime` fields with `bsonic.EpochMillisCodec()`, for `created_at`/`updated_at` too ([below](#timestamps-stored-as-milliseconds)) |
 | A union of embedded models without a discriminator, each with a `Literal` tag of its own | The same union: the tag field is the discriminator ([below](#unions-of-embedded-models)) |
 | A reference field that loads its document on every read (a `$lookup` each time), saves or deletes in cascade, or a field of ids resolved one at a time | `bsonic.Ref[Customer]` (`Attr[bsonic.Ref[Customer]]` on native models), stored as the id; `await invoice.customer.fetch()` for one, `bsonic.fetch_refs(invoices, ...)` for a list, `lookup(bsonic.attr(Invoice.customer), ...)` in aggregations ([below](#references-that-loaded-themselves)); deletes in cascade are a [delete rule](modeling.md#delete-rules) on the field, `field(on_delete="cascade")` |
@@ -494,6 +495,14 @@ What the old ODM did implicitly becomes one explicit call:
   refers: `field(on_delete="cascade")` (`"nullify"`, `"pull"`, `"deny"`), or
   `bsonic.OnDelete("cascade")` in a pydantic model, which every delete of the referenced model
   applies in one transaction with it.
+
+In GraphQL (Strawberry), a reference is its target's `ID` and the object a resolver:
+`bsonic.strawberry.type(model=Comment)` reads `author: strawberry.auto` of a `Ref[Author]` as an
+`ID` (Strawberry's own decorator fails on it), and `bsonic.strawberry.ref_loader()` is the
+DataLoader that reads the objects of a request with one query per model
+([Web applications](web-applications.md#with-references)). A document of the target in place of
+an id (an export that embedded it) is refused by validation, with a message that says to take its
+`_id` first.
 
 A reference stored as the plain id (what most ODMs and drivers store) reads as it is. A DBRef
 (`{"$ref": ..., "$id": ...}`) does not: an upgrade keeps its id, as above, and the next `save()`

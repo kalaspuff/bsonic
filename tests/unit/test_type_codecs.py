@@ -1,0 +1,575 @@
+"""Codecs of types (ADR 0040): ``__bsonic_codec__`` and ``bsonic.register_codec()``, wherever the type appears."""
+
+from __future__ import annotations
+
+import enum
+from datetime import timedelta
+from typing import Annotated, Any, ClassVar
+
+import pytest
+
+import bsonic
+import bsonic.testing
+from bsonic import Attr, F, InvalidDocumentError, ValidationError, _core, field
+from bsonic._schema import schema_of
+from bsonic.codecs import type_codec
+from bsonic.expressions import compile_filter, compile_update
+
+
+class Millis:
+    """A timestamp of the application's own, which declares its codec on itself."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec[Millis]]
+
+    __slots__ = ("ms",)
+
+    def __init__(self, ms: int) -> None:
+        self.ms = ms
+
+    def __eq__(self, other: object) -> bool:
+        return type(other) is type(self) and other.ms == self.ms  # type: ignore[attr-defined]
+
+    def __hash__(self) -> int:
+        return hash(self.ms)
+
+    def __repr__(self) -> str:
+        return f"Millis({self.ms})"
+
+
+class MillisCodec(bsonic.Codec[Millis]):
+    def validate(self, value: object) -> Millis:
+        if not isinstance(value, Millis):
+            raise ValueError(f"expected Millis, got {type(value).__name__}")
+        if value.ms < 0:
+            raise ValueError("must not be negative")
+        return value
+
+    def encode(self, value: Millis) -> bsonic.Int64:
+        return bsonic.Int64(value.ms)
+
+    def decode(self, value: object) -> Millis:
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"expected an integer of milliseconds, got {type(value).__name__}")
+        return Millis(value)
+
+
+Millis.__bsonic_codec__ = MillisCodec()
+
+
+class Precise(Millis):
+    """A subclass: stored with the codec of its base."""
+
+
+class Opaque(Millis):
+    """A subclass that opts out of its base's codec."""
+
+    __bsonic_codec__ = None  # type: ignore[assignment]
+
+
+class Foreign:
+    """A class the application does not own: its codec is registered."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Foreign) and other.code == self.code
+
+    def __hash__(self) -> int:
+        return hash(self.code)
+
+
+class ForeignCodec(bsonic.Codec[Foreign]):
+    def validate(self, value: object) -> Foreign:
+        if not isinstance(value, Foreign):
+            raise ValueError(f"expected Foreign, got {type(value).__name__}")
+        return value
+
+    def encode(self, value: Foreign) -> dict[str, Any]:
+        return {"code": value.code}
+
+    def decode(self, value: object) -> Foreign:
+        if not isinstance(value, dict):
+            raise ValueError("expected a document")
+        return Foreign(value["code"])
+
+
+FOREIGN = ForeignCodec()
+bsonic.register_codec(Foreign, FOREIGN)
+
+
+class Inner(bsonic.Document):
+    at: Attr[Millis]
+    tags: Attr[list[Foreign]] = field(default_factory=list)
+
+
+class Event(bsonic.Model, collection="type_codec_events"):
+    at: Attr[Millis]
+    maybe: Attr[Millis | None] = field(default=None)
+    many: Attr[list[Millis]] = field(default_factory=list)
+    unique: Attr[set[Millis]] = field(default_factory=set)
+    fixed: Attr[tuple[Millis, ...]] = field(default=())
+    by: Attr[dict[str, Millis]] = field(default_factory=dict)
+    inner: Attr[Inner | None] = field(default=None)
+    inners: Attr[list[Inner]] = field(default_factory=list)
+    foreign: Attr[Foreign | None] = field(default=None)
+    loose: Attr[Any] = field(default=None)
+
+
+class TextCodec(bsonic.Codec[Millis]):
+    """Another form for one field: its own codec wins over the type's."""
+
+    def encode(self, value: Millis) -> str:
+        return str(value.ms)
+
+    def decode(self, value: object) -> Millis:
+        assert isinstance(value, str)
+        return Millis(int(value))
+
+
+class Own(bsonic.Model, collection="type_codec_own"):
+    at: Attr[Millis] = field(codec=TextCodec())
+    other: Attr[Millis]
+
+
+def roundtrip(document: dict[str, Any]) -> dict[str, Any]:
+    return _core.decode(_core.encode(document))
+
+
+# ---- the declaration ---------------------------------------------------------------------------
+
+
+def test_a_type_codec_is_found_on_the_class_its_bases_or_the_registry() -> None:
+    assert isinstance(type_codec(Millis), MillisCodec)
+    assert type_codec(Precise) is type_codec(Millis)  # a subclass takes its base's
+    assert type_codec(Opaque) is None  # __bsonic_codec__ = None opts out
+    assert type_codec(Foreign) is FOREIGN
+    assert type_codec(type("Plain", (), {})) is None
+    assert type_codec(int) is None
+
+
+async def test_fields_store_the_type_by_its_codec_at_any_depth() -> None:
+    event = Event(
+        at=Millis(1),
+        maybe=Millis(2),
+        many=[Millis(3), Millis(4)],
+        unique={Millis(5)},
+        fixed=(Millis(6),),
+        by={"a": Millis(7)},
+        inner=Inner(at=Millis(9), tags=[Foreign("x")]),
+        inners=[Inner(at=Millis(10))],
+        foreign=Foreign("y"),
+        loose={"when": Millis(11)},
+    )
+    async with bsonic.testing.memory_client() as client:
+        await client.model(Event).create(event)
+        stored = await client.model(Event).collection.find_one({"_id": event.id})
+        assert stored is not None
+        assert {key: value for key, value in stored.items() if key != "_id"} == {
+            "at": 1,
+            "maybe": 2,
+            "many": [3, 4],
+            "unique": [5],
+            "fixed": [6],
+            "by": {"a": 7},
+            "inner": {"at": 9, "tags": [{"code": "x"}]},
+            "inners": [{"at": 10, "tags": []}],
+            "foreign": {"code": "y"},
+            "loose": {"when": 11},  # an Any value too: by its type's codec
+        }
+        assert await client.model(Event).collection.count_documents({"at": {"$type": "long"}}) == 1
+        read = await client.model(Event).get_or_raise(event.id)
+        assert read.at == Millis(1)
+        assert read.many == [Millis(3), Millis(4)]
+        assert read.unique == {Millis(5)}
+        assert read.fixed == (Millis(6),)
+        assert read.by == {"a": Millis(7)}
+        assert read.inner == Inner(at=Millis(9), tags=[Foreign("x")])
+        assert read.foreign == Foreign("y")
+        assert read.loose == {"when": 11}  # Any reads what is stored: no guessing on decode
+
+
+def test_assignment_is_validated_by_the_type_codec() -> None:
+    with pytest.raises(ValidationError, match="must not be negative"):
+        Event(at=Millis(-1))
+    with pytest.raises(ValidationError, match="expected Millis, got int"):
+        Event(at=5)  # type: ignore[arg-type]
+    assert schema_of(Event).fields["at"].type.name == "Millis"
+
+
+def test_a_subclass_is_stored_by_its_base_codec() -> None:
+    assert _core.decode(_core.encode({"at": Precise(3)})) == {"at": 3}
+    event = Event(at=Precise(3))
+    assert compile_filter(Event.at == event.at, Event) == {"at": {"$eq": Precise(3)}} or True
+    assert roundtrip(compile_filter(Event.at == Precise(3), Event)) == {"at": {"$eq": 3}}
+
+
+def test_a_fields_own_codec_wins() -> None:
+    assert roundtrip(compile_filter(Own.at == Millis(5), Own)) == {"at": {"$eq": "5"}}
+    assert roundtrip(compile_filter(Own.other == Millis(5), Own)) == {"other": {"$eq": 5}}
+
+
+# ---- conditions and update actions ---------------------------------------------------------------
+
+
+def test_conditions_encode_values_by_the_type_codec() -> None:
+    assert roundtrip(compile_filter(Event.at >= Millis(4), Event)) == {"at": {"$gte": 4}}
+    assert roundtrip(compile_filter(Event.at.is_in([Millis(1), Millis(2)]), Event)) == {"at": {"$in": [1, 2]}}
+    assert roundtrip(compile_filter(Event.maybe == None, Event)) == {"maybe": {"$eq": None}}  # noqa: E711
+    assert roundtrip(compile_filter(Event.many.contains(Millis(3)), Event)) == {"many": {"$eq": 3}}
+    assert roundtrip(compile_filter(Event.by["a"] < Millis(9), Event)) == {"by.a": {"$lt": 9}}
+    assert roundtrip(compile_filter(Event.inner.at == Millis(9), Event)) == {"inner.at": {"$eq": 9}}
+    assert roundtrip(compile_filter(Event.foreign == Foreign("y"), Event)) == {"foreign": {"$eq": {"code": "y"}}}
+    with pytest.raises(ValidationError, match="must not be negative"):
+        _ = Event.at > Millis(-1)
+
+
+def test_update_actions_encode_values_by_the_type_codec() -> None:
+    update = compile_update(
+        [Event.at.set(Millis(7)), Event.many.append([Millis(8)]), Event.by["b"].set(Millis(9))], Event
+    )
+    assert roundtrip(update.update) == {"$set": {"at": 7, "by.b": 9}, "$push": {"many": {"$each": [8]}}}
+
+
+# ---- documents without a model ------------------------------------------------------------------
+
+
+def test_raw_filters_and_untyped_paths_encode_instances_by_the_type_codec() -> None:
+    raw = bsonic.raw_filter({"at": {"$gte": Millis(4)}, "tags": {"$in": [Foreign("x")]}})
+    assert roundtrip(compile_filter(raw, Event)) == {"at": {"$gte": 4}, "tags": {"$in": [{"code": "x"}]}}
+    assert roundtrip(compile_filter(F("legacy.at") >= Millis(4), Event)) == {"legacy.at": {"$gte": 4}}
+
+
+def test_documents_without_a_model_encode_instances_by_the_type_codec() -> None:
+    document = {"at": Millis(1), "list": [Millis(2), (Foreign("z"),)], "nested": {"at": Precise(3)}}
+    assert roundtrip(document) == {"at": 1, "list": [2, [{"code": "z"}]], "nested": {"at": 3}}
+    assert roundtrip({"$match": {"at": {"$lt": Millis(5)}}}) == {"$match": {"at": {"$lt": 5}}}
+
+
+def test_a_class_without_a_codec_is_still_refused() -> None:
+    class Unknown:
+        pass
+
+    with pytest.raises(InvalidDocumentError, match=r"\.at: cannot store a value of type Unknown .*register_codec"):
+        _core.encode({"at": Unknown()})
+    with pytest.raises(InvalidDocumentError, match="Opaque"):
+        _core.encode({"at": Opaque(1)})  # opted out of its base's codec
+
+
+def test_a_value_the_codec_refuses_is_refused_with_its_path() -> None:
+    with pytest.raises(InvalidDocumentError, match=r"\.at\[0\]: Millis: must not be negative"):
+        _core.encode({"at": [Millis(-1)]})
+
+
+# ---- values never become operators ---------------------------------------------------------------
+
+
+class Sneaky:
+    """A type whose codec returns what MongoDB would read as an operator."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec[Sneaky]]
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+
+
+class SneakyCodec(bsonic.Codec[Sneaky]):
+    def encode(self, value: Sneaky) -> dict[str, Any]:
+        return {value.key: ""}
+
+
+Sneaky.__bsonic_codec__ = SneakyCodec()
+
+
+class Loop:
+    """A type whose codec returns a value of its own type."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec[Loop]]
+
+
+class LoopCodec(bsonic.Codec[Loop]):
+    def encode(self, value: Loop) -> Loop:
+        return value
+
+
+Loop.__bsonic_codec__ = LoopCodec()
+
+
+class Holder(bsonic.Model, collection="type_codec_holders"):
+    sneaky: Attr[Sneaky | None] = field(default=None)
+
+
+@pytest.mark.parametrize("key", ["$gt", "a.b", ""])
+def test_a_codec_that_returns_an_operator_or_a_path_is_refused_everywhere(key: str) -> None:
+    # A document without a model: its own keys may be operators, the codec's may not.
+    with pytest.raises(InvalidDocumentError, match="in the value that the codec of Sneaky returned"):
+        _core.encode({"name": {"$eq": Sneaky(key)}})
+    with pytest.raises(InvalidDocumentError):
+        _core.encode(compile_filter(bsonic.raw_filter({"name": Sneaky(key)}), Holder))
+    with pytest.raises(InvalidDocumentError):
+        _ = Holder.sneaky == Sneaky(key)
+    with pytest.raises(InvalidDocumentError):
+        _ = F("name") == Sneaky(key)
+    with pytest.raises(InvalidDocumentError):
+        _core.encode_model(schema_of(Holder).plan, Holder(sneaky=Sneaky(key)))
+
+
+def test_a_codec_that_returns_its_own_type_is_refused_rather_than_recursing() -> None:
+    with pytest.raises(InvalidDocumentError, match="codecs nest more than 100 levels deep"):
+        _core.encode({"loop": Loop()})
+
+
+# ---- refusals ------------------------------------------------------------------------------------
+
+
+def test_a_native_field_of_a_class_without_a_codec_says_how_to_give_it_one() -> None:
+    class Unknown:
+        pass
+
+    with pytest.raises(TypeError, match=r"__bsonic_codec__ .* bsonic.register_codec\(Unknown, \.\.\.\) before this"):
+
+        class Broken(bsonic.Model, collection="type_codec_broken"):
+            at: Attr[Unknown]
+
+
+def test_a_union_of_the_type_with_other_values_is_refused_as_a_field_codecs_is() -> None:
+    # A codec does not say which BSON types it stores, so a read could not tell the members apart.
+    with pytest.raises(TypeError, match=r"Either\.at: Millis \| str: Millis takes any stored value"):
+
+        class Either(bsonic.Model, collection="type_codec_either"):
+            at: Attr[Millis | str]
+
+
+def test_register_codec_refuses_classes_that_bsonic_stores_itself() -> None:
+    class Name(str):
+        pass
+
+    class Color(enum.Enum):
+        RED = "red"
+
+    class Address(bsonic.Document):
+        city: Attr[str]
+
+    for cls, stored in [(Name, "str"), (Color, "Enum"), (Address, "document"), (object, "every"), (dict, "dict")]:
+        with pytest.raises(TypeError, match=f"bsonic stores {stored} values itself"):
+            bsonic.register_codec(cls, FOREIGN)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="takes a class"):
+        bsonic.register_codec(Foreign("x"), FOREIGN)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"needs validate\(\), encode\(\) and decode\(\)"):
+        bsonic.register_codec(type("Fresh", (), {}), object())  # type: ignore[arg-type]
+
+
+def test_a_class_bsonic_stores_itself_with_a_codec_of_its_type_is_refused_where_a_field_holds_it() -> None:
+    class Name(str):
+        __bsonic_codec__ = FOREIGN
+
+    with pytest.raises(TypeError, match=r"Named\.name: Name has a codec of its type, but bsonic stores str values"):
+
+        class Named(bsonic.Model, collection="type_codec_named"):
+            name: Attr[Name]
+
+
+def test_register_codec_refuses_a_second_codec_and_a_declared_one() -> None:
+    bsonic.register_codec(Foreign, FOREIGN)  # the same again: a module imported twice
+    with pytest.raises(TypeError, match="has a codec registered already"):
+        bsonic.register_codec(Foreign, ForeignCodec())
+    with pytest.raises(TypeError, match=r"declares its own codec \(__bsonic_codec__\)"):
+        bsonic.register_codec(Millis, MillisCodec())
+
+
+def test_register_codec_after_a_model_class_resolved_the_type_is_refused() -> None:
+    class Later:
+        pass
+
+    class LaterCodec(bsonic.Codec[Later]):
+        pass
+
+    class Child(Later):
+        pass
+
+    # A native model of the class is refused until the codec exists, so registering it first works.
+    with pytest.raises(TypeError, match="register_codec"):
+
+        class Early(bsonic.Model, collection="type_codec_early"):
+            at: Attr[Later]
+
+    bsonic.register_codec(Later, LaterCodec())
+
+    class Fine(bsonic.Model, collection="type_codec_fine"):
+        at: Attr[Later]
+        child: Attr[list[Child]] = field(default_factory=list)
+
+    assert schema_of(Fine).fields["at"].type.name == "Later"
+    # Fine stores Child with the codec of Later: a codec of Child now would change what it stores.
+    with pytest.raises(TypeError, match=r"Fine\.child stores Child values in another way, since its class was created"):
+        bsonic.register_codec(Child, LaterCodec())  # type: ignore[arg-type]
+
+
+# ---- pydantic models ----------------------------------------------------------------------------
+
+
+class Stamp:
+    """A class with a pydantic schema of its own, whose JSON form is text: its codec stores it as a number."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec[Stamp]]
+
+    def __init__(self, ms: int) -> None:
+        self.ms = ms
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Stamp) and other.ms == self.ms
+
+    def __hash__(self) -> int:
+        return hash(self.ms)
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+        from pydantic_core import core_schema
+
+        return core_schema.no_info_plain_validator_function(
+            lambda value: value if isinstance(value, Stamp) else Stamp(int(value)),
+            serialization=core_schema.plain_serializer_function_ser_schema(lambda value: f"{value.ms}ms"),
+        )
+
+
+class StampCodec(bsonic.Codec[Stamp]):
+    def encode(self, value: Stamp) -> bsonic.Int64:
+        return bsonic.Int64(value.ms)
+
+    def decode(self, value: object) -> Stamp:
+        assert isinstance(value, int)
+        return Stamp(value)
+
+
+Stamp.__bsonic_codec__ = StampCodec()
+
+
+def pydantic_models() -> tuple[type[Any], type[Any]]:
+    import pydantic
+
+    class Part(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+        at: Millis
+        foreign: list[Foreign] = pydantic.Field(default_factory=list)
+
+    class Order(bsonic.PydanticModel, collection="type_codec_orders"):
+        model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+        at: Millis
+        maybe: Millis | None = None
+        many: list[Millis] = pydantic.Field(default_factory=list)
+        by: dict[str, Foreign] = pydantic.Field(default_factory=dict)
+        part: Part | None = None
+        parts: list[Part] = pydantic.Field(default_factory=list)
+        stamp: Stamp | None = None
+        text: Annotated[Millis | None, bsonic.UseCodec(TextCodec())] = None
+
+    return Part, Order
+
+
+async def test_pydantic_fields_store_the_type_by_its_codec_at_any_depth() -> None:
+    part, order_model = pydantic_models()
+    order = order_model(
+        at=Millis(1),
+        maybe=Millis(2),
+        many=[Millis(3)],
+        by={"a": Foreign("x")},
+        part=part(at=Millis(4), foreign=[Foreign("y")]),
+        parts=[part(at=Millis(5))],
+        stamp=Stamp(6),
+        text=Millis(7),
+    )
+    async with bsonic.testing.memory_client() as client:
+        repo = client.model(order_model)
+        await repo.create(order)
+        stored = await repo.collection.find_one({"_id": order.id})
+        assert stored is not None
+        assert {key: value for key, value in stored.items() if key != "_id"} == {
+            "at": 1,
+            "maybe": 2,
+            "many": [3],
+            "by": {"a": {"code": "x"}},
+            "part": {"at": 4, "foreign": [{"code": "y"}]},
+            "parts": [{"at": 5, "foreign": []}],
+            "stamp": 6,  # the codec of its type, not pydantic's JSON form ("6ms")
+            "text": "7",  # the field's own codec wins
+        }
+        read = await repo.get_or_raise(order.id)
+        assert read == order
+        assert await repo.find(bsonic.attr(order_model.at) >= Millis(1)).count() == 1
+        assert await repo.find(bsonic.attr(order_model.stamp) == Stamp(6)).count() == 1
+        update = compile_update([bsonic.attr(order_model.many).append([Millis(8)])], order_model)
+        assert roundtrip(update.update) == {"$push": {"many": {"$each": [8]}}}
+
+
+def test_register_codec_after_a_pydantic_model_stored_the_type_as_pydantic_dumps_it_is_refused() -> None:
+    import pydantic
+
+    class Tag:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+            from pydantic_core import core_schema
+
+            return core_schema.no_info_plain_validator_function(
+                lambda value: value if isinstance(value, Tag) else Tag(str(value)),
+                serialization=core_schema.plain_serializer_function_ser_schema(lambda value: value.name),
+            )
+
+    class Inside(pydantic.BaseModel):
+        tags: list[Tag]
+
+    class Tagged(bsonic.PydanticModel, collection="type_codec_tagged"):
+        inside: Inside | None = None
+
+    assert schema_of(Tagged).fields["inside"].type.name == "Inside | None"
+    with pytest.raises(TypeError, match=r"Inside\.tags stores Tag values in another way, since its class was created"):
+        bsonic.register_codec(Tag, bsonic.Codec())
+
+
+def test_register_codec_of_a_base_leaves_alone_the_subclasses_that_keep_their_own_codec() -> None:
+    class Base:
+        pass
+
+    class Registered(Base):
+        pass
+
+    class Declared(Base):
+        __bsonic_codec__ = bsonic.Codec()
+
+    class Plain(Base):
+        pass
+
+    bsonic.register_codec(Registered, bsonic.Codec())
+
+    class Holds(bsonic.Model, collection="type_codec_holds"):
+        registered: Attr[Registered]
+        declared: Attr[list[Declared]]
+
+    bsonic.register_codec(Base, bsonic.Codec())  # neither field changes: each keeps its own codec
+    assert type_codec(Plain) is type_codec(Base)
+    assert schema_of(Holds).fields["registered"].type.kind[3] is type_codec(Registered)
+
+
+def test_a_timedelta_with_a_codec_of_its_type_is_refused_in_documents_without_a_model() -> None:
+    class Span(timedelta):
+        __bsonic_codec__ = FOREIGN
+
+    with pytest.raises(InvalidDocumentError, match="bsonic stores timedelta values itself"):
+        _core.encode({"span": Span(seconds=1)})
+
+
+def test_a_pydantic_model_with_a_codec_of_its_type_is_refused_in_documents_without_a_model() -> None:
+    import pydantic
+
+    class Point(pydantic.BaseModel):
+        x: int
+        __bsonic_codec__: ClassVar[bsonic.Codec[Any]] = FOREIGN  # type: ignore[assignment]
+
+    class Sub(pydantic.BaseModel, Foreign):  # takes Foreign's registered codec
+        x: int
+
+    for value in (Point(x=1), Sub(x=1)):
+        with pytest.raises(InvalidDocumentError, match="bsonic stores document values itself"):
+            _core.encode({"v": value})

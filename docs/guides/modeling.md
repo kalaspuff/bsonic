@@ -1032,6 +1032,151 @@ class Invoice(bsonic.Model, collection="invoices"):
 `bsonic.UUIDCodec(legacy="java")` reads and writes UUIDs as binary subtype 3, in the byte order
 that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).
 
+### Codecs of types
+
+A type that many fields hold (a timestamp class, a money type, an id wrapper) declares its codec
+once, rather than on each field. A class of the application's own declares it on itself, as
+`__bsonic_codec__`:
+
+<!-- check: script -->
+```python
+import asyncio
+from typing import ClassVar
+
+import bsonic
+from bsonic import Attr, field
+
+
+class Millis:
+    """Milliseconds since 1970, as other programs store timestamps."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec["Millis"]]
+
+    def __init__(self, ms: int) -> None:
+        self.ms = ms
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Millis) and other.ms == self.ms
+
+    def __hash__(self) -> int:
+        return hash(self.ms)
+
+
+class MillisCodec(bsonic.Codec[Millis]):
+    def validate(self, value: object) -> Millis:
+        if not isinstance(value, Millis):
+            raise ValueError(f"expected Millis, got {type(value).__name__}")
+        return value
+
+    def encode(self, value: Millis) -> bsonic.Int64:
+        return bsonic.Int64(value.ms)
+
+    def decode(self, value: object) -> Millis:
+        if not isinstance(value, int):
+            raise ValueError("expected an integer of milliseconds")
+        return Millis(value)
+
+
+Millis.__bsonic_codec__ = MillisCodec()
+
+
+class Session(bsonic.Model, collection="sessions"):
+    started: Attr[Millis]  # no codec= needed
+    pings: Attr[list[Millis]] = field(default_factory=list)
+
+
+async def main() -> None:
+    async with bsonic.testing.memory_client() as client:
+        await Session.create(client, started=Millis(1714566615123), pings=[Millis(1714566616000)])
+        assert await Session.find(client, Session.started >= Millis(1714566615000)).count() == 1
+
+        # Documents without a model use it too: filters, updates, pipelines, raw_filter(), F(...).
+        sessions = client.collection("sessions")
+        assert await sessions.count_documents({"started": {"$gte": Millis(1714566615000)}}) == 1
+        assert await sessions.count_documents({"started": {"$type": "long"}}) == 1
+
+
+asyncio.run(main())
+```
+
+A class the application does not own (a library's, the standard library's) is registered instead,
+with `bsonic.register_codec(cls, codec)`, as the application starts:
+
+<!-- check: script -->
+```python
+import asyncio
+from fractions import Fraction
+
+import bsonic
+from bsonic import Attr
+
+
+class FractionCodec(bsonic.Codec[Fraction]):
+    def validate(self, value: object) -> Fraction:
+        if not isinstance(value, Fraction):
+            raise ValueError(f"expected Fraction, got {type(value).__name__}")
+        return value
+
+    def encode(self, value: Fraction) -> list[int]:
+        return [value.numerator, value.denominator]
+
+    def decode(self, value: object) -> Fraction:
+        if not isinstance(value, list) or len(value) != 2:
+            raise ValueError("expected [numerator, denominator]")
+        return Fraction(value[0], value[1])
+
+
+bsonic.register_codec(Fraction, FractionCodec())  # before the model classes that hold Fraction
+
+
+class Recipe(bsonic.Model, collection="recipes"):
+    portions: Attr[dict[str, Fraction]]
+
+
+async def main() -> None:
+    async with bsonic.testing.memory_client() as client:
+        recipe = await Recipe.create(client, portions={"flour": Fraction(3, 4)})
+        assert (await client.model(Recipe).get_or_raise(recipe.id)).portions == {"flour": Fraction(3, 4)}
+
+
+asyncio.run(main())
+```
+
+Either way:
+
+* Every field of the type uses the codec, at any depth (`list[Millis]`, `dict[str, Millis]`,
+  `Millis | None`, embedded documents, unions of documents), in native models and
+  `PydanticModel`s; conditions and update actions encode their values with it
+  (`Session.started >= Millis(...)` compares the stored integers), as they do a field's codec. A
+  union of the type with other values (`Millis | str`) is refused, as with a field's codec: a
+  codec does not say which BSON types it stores, so a read could not tell the members apart.
+* A field's own codec wins: `field(codec=...)` (or `bsonic.UseCodec(...)`) stores that field
+  another way.
+* Subclasses take their base's codec, unless they declare their own (`__bsonic_codec__ = None`
+  for none).
+* Documents without a model (`client.collection(...)`'s writes, filters and updates,
+  `bsonic.raw_filter()`, `bsonic.raw_update()`, pipeline stages, `bsonic.F(...)`, `Any` fields)
+  store an instance as the codec's `encode()` returns it, after its `validate()`. Reads of them
+  give back what is stored (the integer, above): bsonic never guesses a class from a stored value.
+  A value of a class with no codec is refused, as before (`InvalidDocumentError`), never turned
+  into text.
+* What a codec returns is a value: a key in it that starts with `$`, holds a `.`, or is empty is
+  refused (`InvalidDocumentError`), even inside a filter or pipeline whose own keys are
+  operators.
+* Classes that bsonic stores itself (`str`, `int` and the other types of the table above, their
+  subclasses, enums, documents and models) take no codec of their type, since documents without a
+  model would store them as what they are: `register_codec()` refuses them, and a field of such a
+  class that declares `__bsonic_codec__` is refused when its model class is created. Give the
+  fields that need another form `field(codec=...)`.
+* Register before the model classes that hold the type are created: they resolve how they store
+  each field when they are created. A native model refuses a field of a class with no codec
+  (`TypeError`, naming both ways to give it one); `register_codec()` refuses a class that a
+  pydantic model created before it stores in another way, naming its fields. A second codec for a
+  registered class is refused too (the same one again is fine): documents written already hold
+  the first one's form.
+
+See [ADR 0040](../adr/0040-codecs-declared-once-per-type.md) for why the registry is process-wide.
+
 ### Datetimes as epoch milliseconds
 
 Collections that other programs write often hold timestamps as numbers of milliseconds since

@@ -109,7 +109,7 @@ from bsonic.change_stream import (
 )
 from bsonic.changes import Change, ModelChangeStream, OperationType, UpdateDescription
 from bsonic.client import Client, Compressor, current_client, set_default_client, use
-from bsonic.codecs import Codec, EpochMillisCodec, UUIDCodec
+from bsonic.codecs import Codec, EpochMillisCodec, UUIDCodec, register_codec
 from bsonic.collection import Collection, Filter, Index, IndexKeys, Projection, Sort
 from bsonic.collection import Document as DocumentDict
 from bsonic.concerns import ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
@@ -228,6 +228,7 @@ from bsonic.transactions import Transaction
 from bsonic.types import Binary, Code, Int64, JsonValue, MaxKey, MinKey, ObjectId, Regex, Timestamp
 
 if TYPE_CHECKING:
+    from bsonic import strawberry as strawberry
     from bsonic._pydantic import PydanticModel
 
 __all__ = [
@@ -412,6 +413,7 @@ __all__ = [
     "raw_filter",
     "raw_pipeline",
     "raw_update",
+    "register_codec",
     "set_default_client",
     "stored",
     "ttl",
@@ -440,4 +442,7 @@ if not TYPE_CHECKING:
             except ImportError as error:  # pragma: no cover - depends on the environment
                 raise ImportError("bsonic.PydanticModel needs pydantic: uv add 'bsonic[pydantic]'") from error
             return PydanticModel
+        # bsonic.strawberry imports Strawberry: loaded when used (uv add 'bsonic[strawberry]').
+        if name == "strawberry":
+            return importlib.import_module("bsonic.strawberry")
         raise AttributeError(f"module 'bsonic' has no attribute {name!r}")
