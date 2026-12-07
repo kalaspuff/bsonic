@@ -601,10 +601,11 @@ class Path[T]:
         if base is not None and base.form in _SETS:
             checked = self._check(other)
             elements = [self._element()._encode(item) for item in checked]
-            unique = list(dict.fromkeys(elements))
-            if not unique:
+            if not elements:
                 return _Field(self, (("$size", 0),))
-            return _Field(self, (("$size", len(unique)), ("$all", unique)))
+            # $size counts what the field stores: every element, though several NaNs, which MongoDB
+            # compares equal, are one element of $all.
+            return _Field(self, (("$size", len(elements)), ("$all", list(dict.fromkeys(elements)))))
         typed = self._unique_type()
         if typed is not None and (base is None or base.form not in _ARRAYS):
             # So that the query planner can use the field's partial unique index (of an array, its

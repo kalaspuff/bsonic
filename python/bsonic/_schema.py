@@ -243,9 +243,15 @@ def _check_float(value: Any) -> float:
         return float(value)
     if isinstance(value, int) and not isinstance(value, bool):
         try:
-            return float(value)
+            converted = float(value)
         except OverflowError:
             raise ValueError("the integer is too large for a float") from None
+        if int(converted) != value:  # beyond 2**53, a double holds only some integers: never round one
+            raise ValueError(
+                "the integer cannot be stored exactly as a float (a double holds every integer up to 2**53): "
+                "store it as int or Decimal, or pass a float"
+            )
+        return converted
     raise ValueError(f"expected float, got {_got(value)}")
 
 
@@ -454,10 +460,19 @@ def _enum_spec(cls: type[enum.Enum], where: str) -> TypeSpec:
     def check(value: Any) -> enum.Enum:
         if type(value) is cls or isinstance(value, cls):
             return value
-        try:
-            return cls(value)
-        except (ValueError, TypeError):
-            raise ValueError(f"expected {cls.__name__} (one of {allowed}), got another {_got(value)}") from None
+        # By the type of the members' values, as reads find them: Enum(value) compares with ==,
+        # which would take True for 1, 1 for True and 1.0 for 1.
+        if isinstance(value, bool):
+            member = seen.get((bool, value))
+        elif isinstance(value, int):
+            member = seen.get((int, int.__index__(value)))
+        elif isinstance(value, str):
+            member = seen.get((str, str.__str__(value)))
+        else:
+            member = None
+        if member is None:
+            raise ValueError(f"expected {cls.__name__} (one of {allowed}), got another {_got(value)}")
+        return member
 
     return TypeSpec(
         cls.__name__,

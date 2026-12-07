@@ -61,7 +61,9 @@ test = [
     "pytest-xdist>=3.8",
     # The plugin's tests run it under anyio too (bsonic.testing.pytest).
     "anyio>=4.6",
-    "hypothesis>=6.140",
+    # Property tests of the model layer (tests/properties.py); pinned, since a new release
+    # generates other values and CI should not find old bugs on an unrelated change.
+    "hypothesis==6.170.27",
     # Telemetry (bsonic.Telemetry) against the SDK's in-memory exporters and readers.
     "opentelemetry-api>=1.25",
     "opentelemetry-sdk>=1.25",

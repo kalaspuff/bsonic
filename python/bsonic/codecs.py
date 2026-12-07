@@ -205,16 +205,16 @@ class EpochMillisCodec(Codec[_dt.datetime]):
                 "datetimes must be aware (have a time zone), such as datetime.now(UTC): epoch milliseconds count "
                 "from a time in UTC, and a naive datetime does not say which time it is"
             )
-        if value.microsecond % 1000:
-            raise ValueError(
-                "has microseconds that milliseconds cannot hold: round it to the millisecond first "
-                "(value.replace(microsecond=value.microsecond // 1000 * 1000))"
-            )
         if value.tzinfo is not _dt.UTC:
             try:
                 value = value.astimezone(_dt.UTC)
             except OverflowError:
                 raise ValueError("is outside the years 1 to 9999 in UTC, which Python's datetime holds") from None
+        if value.microsecond % 1000:  # in UTC: a time zone's offset may have microseconds too
+            raise ValueError(
+                "has microseconds that milliseconds cannot hold: round it to the millisecond first "
+                "(value.replace(microsecond=value.microsecond // 1000 * 1000))"
+            )
         return value
 
     @override
