@@ -2375,7 +2375,8 @@ class Repository[M: _Persistence]:
             filter: Equality on the fields of a unique index (``User.email == email``, or
                 ``(Member.org_id == org) & (Member.number == 7)``).
             values: Values of other fields for a new document, by field name, checked as
-                ``set_on_insert()`` checks them.
+                ``set_on_insert()`` checks them. A ``None`` for a field that leaves ``None`` out of
+                documents (``store_none=False``) leaves the key out of the new document.
 
         Returns:
             The instance, bound to this repository, and whether this call created it.

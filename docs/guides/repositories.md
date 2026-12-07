@@ -707,7 +707,8 @@ Callers that race create one document only when a unique index covers exactly th
 the index refuses the second insert, and the losing call reads the winner's document instead.
 So the filter must be equality on the fields of a unique index of the model (or on its id), or
 `get_or_create()` raises `TypeError` before any request. Like other upserts, it runs no hooks and
-no model validators, and the values are checked as `set_on_insert()` checks them.
+no model validators, and the values are checked as `set_on_insert()` checks them (except that a `None` for a field that leaves
+`None` out of documents, `store_none=False`, leaves the key out of the new document).
 
 ## Unknown outcomes and cancelled writes
 
