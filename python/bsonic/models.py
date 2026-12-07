@@ -1911,14 +1911,38 @@ class _Persistence:
             self, condition=condition, rules=rules, atomic=atomic, returning=returning
         )
 
+    @overload
     async def update(
-        self, *actions: UpdateAction | RawPipeline, condition: Condition | bool | None = None, upsert: bool = False
-    ) -> Self:
+        self,
+        *actions: UpdateAction | RawPipeline,
+        condition: Condition | bool | None = None,
+        upsert: bool = False,
+        returning: Literal[True] = True,
+    ) -> Self: ...
+    @overload
+    async def update(
+        self,
+        *actions: UpdateAction | RawPipeline,
+        condition: Condition | bool | None = None,
+        upsert: bool = False,
+        returning: Literal[False],
+    ) -> None: ...
+    async def update(
+        self,
+        *actions: UpdateAction | RawPipeline,
+        condition: Condition | bool | None = None,
+        upsert: bool = False,
+        returning: bool = True,
+    ) -> Self | None:
         """Applies update actions atomically and refreshes the instance with the result (``repository.update``).
+
+        ``returning=False`` sends ``updateOne``, which costs the server less, and returns ``None``:
+        the instance is left as it was then (``refresh()`` it before saving it).
 
         Example::
 
             await user.update(User.visits.increment(), User.tags.append(["vip"]))
+            await user.update(User.visits.increment(), returning=False)  # nothing read back
 
         When every action sets or removes a field, the model's ``@bsonic.validator`` methods run
         first, on the instance with those values applied, as before ``save()``.
@@ -1928,7 +1952,10 @@ class _Persistence:
             ValidationError: A rule across fields refused the instance as the update would leave
                 it (nothing is sent), or a guard failed.
         """
-        return await _repository_of(self, "update").update(self, *actions, condition=condition, upsert=upsert)
+        repository = _repository_of(self, "update")
+        if returning:
+            return await repository.update(self, *actions, condition=condition, upsert=upsert)
+        return await repository.update(self, *actions, condition=condition, upsert=upsert, returning=False)
 
     async def refresh(self) -> Self:
         """Reads the document again, in place, from the primary (``repository.refresh``).
