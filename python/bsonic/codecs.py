@@ -373,7 +373,11 @@ def register_codec[T](cls: type[T], codec: Codec[T]) -> None:
         )
     if "__bsonic_codec__" in type.__getattribute__(cls, "__dict__"):
         raise TypeError(f"register_codec({name}, ...): {name} declares its own codec (__bsonic_codec__)")
-    with _REGISTERING:
+    from bsonic._schema import _BUILD_LOCK
+
+    # No schema is built while the registry changes: a model class built meanwhile would resolve the type
+    # without the codec, and _resolved_elsewhere() would not see it yet.
+    with _REGISTERING, _BUILD_LOCK:
         found = _registered.get(cls)
         if found is not None:
             if found is codec or found == codec:
