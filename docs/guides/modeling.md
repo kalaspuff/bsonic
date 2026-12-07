@@ -61,6 +61,7 @@ Annotate each field `Attr[T]`, and give it options with `field()`:
 | `validators=` | Callables `value -> value` that check, and may normalize, a value; they raise `ValueError`. |
 | `unique=`, `index=` | Indexes on the field (see [Indexes](#indexes)). |
 | `immutable=` | The value cannot change once stored. |
+| `on_delete=` | On a field of references: what a delete of the document it refers to does to the documents that hold it, `"cascade"`, `"nullify"`, `"pull"`, `"deny"` or `"ignore"` (the default; see [Delete rules](#delete-rules)). |
 | `secret=` | Keep the value out of `repr()`, and out of the reprs of conditions, updates, queries and change descriptions (they show `<secret>`), of page cursors and of paths that API clients choose. |
 | `repr=` | Whether `repr()` shows the field (default `True`). |
 | `codec=` | How a type bsonic does not store itself is stored (see [Codecs](#codecs)). |
@@ -532,22 +533,127 @@ assigned to a field of its base becomes one to the base. The target may be in an
 the same client (`database=`); `fetch()` and `fetch_refs()` read it there.
 
 **Left out on purpose** ([design section 16](../design/api.md#16-left-out-on-purpose)). A
-reference never loads itself, and reads and writes never follow references:
+reference never loads itself, and reads and saves never follow references:
 
 * *Implicit loading* (an order read with its customer): read the order, then `fetch()` its
   reference, or `fetch_refs()` the references of many orders, or join them in an aggregation with
   `lookup(Purchase.customer, into="customer")` ([Aggregation](aggregation.md#references)).
 * *Cascading saves* (saving an order saves its customer): save each instance you changed,
   `await customer.save()`, or both in one transaction ([Transactions](transactions-and-sessions.md)).
-* *Cascading deletes* (deleting a customer deletes their orders): delete what refers to it by a
-  condition, `await client.model(Purchase).delete_many(Purchase.customer == ada)`, in the same
-  transaction when both must go together. MongoDB keeps no foreign keys: a document may refer to
-  one that was deleted, and its reference then fetches `None`.
+* *Cascading deletes that nobody declared*: MongoDB keeps no foreign keys, so a document may refer
+  to one that was deleted, and its reference then fetches `None`. A field that says what a delete
+  does to the documents holding it declares a [delete rule](#delete-rules).
 
 Pydantic models declare `customer: bsonic.Ref[Customer]` ([Pydantic models](pydantic.md)):
 `model_dump()` and JSON give the id, in the form the target's id has in JSON (an `ObjectId`'s 24
 hexadecimal digits), and JSON schemas describe it so; validation takes a reference, an instance or
 the id. [ADR 0034](../adr/0034-references-between-models.md) has the reasons.
+
+### Delete rules
+
+A field of references may say what a delete of the document it refers to does to the documents that
+hold it, with `field(on_delete=...)` (in a pydantic model, `Annotated[..., bsonic.OnDelete(...)]`):
+
+| Rule | A delete of the document referred to | The field |
+| --- | --- | --- |
+| `"cascade"` | deletes the documents that refer to it, and applies their own rules | any field of references |
+| `"nullify"` | sets the field to `None` in the documents that refer to it | `Ref[M] \| None` |
+| `"pull"` | removes the reference from the list of the documents that refer to it | a list, tuple or set of references |
+| `"deny"` | is refused (`bsonic.ReferencedError`) while a document refers to it; nothing is deleted | any field of references |
+| `"ignore"` (the default) | leaves the references as they are: they fetch `None` | |
+
+<!-- check -->
+```python
+class Author(bsonic.Model, collection="authors"):
+    name: Attr[str]
+
+
+class Book(bsonic.Model, collection="books"):
+    title: Attr[str]
+    author: Attr[bsonic.Ref[Author]] = field(on_delete="cascade", index=True)
+
+
+class Review(bsonic.Model, collection="reviews"):
+    book: Attr[bsonic.Ref[Book] | None] = field(default=None, on_delete="nullify", index=True)
+
+
+class Reading(bsonic.Model, collection="reading_lists"):
+    books: Attr[list[bsonic.Ref[Book]]] = field(default_factory=list, on_delete="pull", index=True)
+
+
+class Contract(bsonic.Model, collection="contracts"):
+    author: Attr[bsonic.Ref[Author]] = field(on_delete="deny", index=True)
+
+
+grace = await Author.create(client, name="Grace")
+book = await Book.create(client, title="Notes", author=bsonic.Ref(grace))
+review = await Review.create(client, book=bsonic.Ref(book))
+reading = await Reading.create(client, books=[bsonic.Ref(book)])
+
+await grace.delete()  # one transaction: Grace, her books, the reviews' and lists' references to them
+assert await client.model(Book).get(book.id) is None
+assert (await client.model(Review).get_or_raise(review.id)).book is None
+assert (await client.model(Reading).get_or_raise(reading.id)).books == []
+
+bob = await Author.create(client, name="Bob")
+await Contract.create(client, author=bsonic.Ref(bob))
+try:
+    await bob.delete()
+except bsonic.ReferencedError as error:  # nothing was deleted
+    assert (error.model, error.field) == (Contract, "author")
+```
+
+**Every delete applies them.** `delete()` of an instance or by id, `find_one_and_delete()`,
+`delete_many()`, `find(...).delete()`, and `tx.delete()` and `tx.delete_many()` of a
+[transaction](transactions-and-sessions.md) apply the rules of the references to the model they
+delete, its subclasses' and bases' included. A delete by filter reads the ids of what it deletes
+first. Batches cannot apply them (each write of a batch has its own outcome): `batch_delete()` and
+`batch_writer().delete()` of such a model raise `ValueError` before anything is sent. Every one of
+them takes `rules=False`, which deletes without the rules and leaves the references dangling:
+
+<!-- check -->
+```python
+carl = await Author.create(client, name="Carl")
+await client.model(Author).batch_delete([carl], rules=False)  # its books keep a dangling reference
+```
+
+**In one transaction.** The delete and its rules run in one transaction (the session's, when the
+delete runs in one): a `"deny"` that holds, or any step that fails, aborts it, and nothing is
+deleted. Cascades go level by level, and delete each document once, so a cycle of references ends;
+a cascade deeper than 32 levels is refused (`ReferencedError`) rather than followed. `"deny"` is
+checked once the rest was written, in the transaction: a transaction of `client.transaction()` that
+deletes an author and the contract that refers to it commits, and one that leaves a reference
+raises `TransactionCanceledError`, with the `ReferencedError` in its `.errors`. Hooks run for the
+document the call deletes, not for the documents of a cascade (deleted by filter, as
+`delete_many()` deletes). The commands of the rules are seen by `bsonic.collect()`, events and
+OpenTelemetry as the delete's.
+
+**On a standalone server**, which has no transactions, a delete that rules apply to raises
+`UnsupportedTopologyError` before anything runs. `atomic=False` applies them without a
+transaction: the `"deny"` rules are checked first, then the document is deleted, then the other
+rules are written, and a failure part way leaves what was written. Development servers are best run
+as a single-node replica set ([Deployment](deployment.md)), where deletes behave as in production.
+
+**The rules come from the models that exist.** The rule of `Book.author` is known once the class
+`Book` exists, that is once its module was imported: a worker that deletes authors without ever
+importing the module of `Book` would not apply it. Import the modules of the models as the
+application, a worker or a script starts, with `bsonic.import_models("myapp.models")` (a package
+with every module under it; it returns the models), as [Deployment](deployment.md#models-and-their-modules)
+shows. A model that declares a rule and names a class that is not defined makes deletes raise
+`TypeError` until it is, rather than skip its rule.
+
+**What may declare one.** A model's own field of references (`Ref[M]`, `Ref[M] | None`, a list,
+tuple or set of them; an abstract base may declare it for its models). Refused when the class is
+created: a rule on a field that holds no references, or on a field of an embedded document;
+`"nullify"` of a required reference or of a list, `"pull"` of one reference or of a list with
+`min_length`; `"nullify"` and `"pull"` of an immutable field or of a model with [stored
+properties](#stored-properties), which an update by filter cannot compute; and a subclass that
+changes the rule of a field of its base (the base's rule applies to every document of the
+collection). A subclass may add a rule where its base has none, for its own documents.
+
+Each delete looks for the documents that hold a reference by its field, so give each such field an
+index (`index=True`); [the index lint](#the-index-lint) warns about one without.
+[ADR 0038](../adr/0038-delete-rules-of-references.md) has the reasons.
 
 ## Enums and literals
 
@@ -750,12 +856,13 @@ each test.
 
 `plan_indexes()` and `ensure_indexes()` look at the indexes a collection's models declare, and
 warn (`bsonic.IndexWarning`, and `report.warnings`, a tuple of `IndexLint`) about two things that
-only cost writes. The indexes are created all the same: they are warnings, not refusals.
+only cost writes, and one that costs deletes. The indexes are created all the same: they are warnings, not refusals.
 
 | Code | What it finds |
 | --- | --- |
 | `id_prefix` | An index that starts with the id (the field that is the id, [ADR 0030](../adr/0030-the-id-under-any-name.md)): the id is unique and indexed already, so no query needs the index to find a document by it. Hashed ids, and the indexes that start with the shard key (bsonic adds one, or you declare it), are left alone |
 | `redundant` | An index that another index of the collection starts with, with the same partial filter and collation (`Index("a")` beside `Index("a", "b")`): the longer one serves every query the shorter one does. Unique indexes (they enforce something), TTL and hidden ones (a hidden index is being tried out for removal) are never redundant, and neither is an index beside a hidden one. One key is read in either direction; a compound index must match its directions |
+| `delete_rule` | A field with a [delete rule](#delete-rules) that no index of its collection starts with: each delete of what it refers to looks for the documents that hold it by that field. Declare the index (`field(index=True)`, `bsonic.Indexed()`, or a `bsonic.Index` that starts with it); the warning has no `Index` to carry `allow=`, so a warnings filter silences it |
 
 Remove the index, or silence the warning for one index with `allow=`: `bsonic.Index("a",
 allow="redundant")` (or `"id_prefix"`, or both in a list). `warnings.filterwarnings("ignore",

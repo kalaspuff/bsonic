@@ -273,10 +273,17 @@ await bsonic.fetch_refs(orders, Order.tags)  # one read for all their tags
 orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)
 ```
 
-- Nothing loads, saves or deletes through a reference: `fetch()` one, `fetch_refs()` many (list
+- Nothing loads or saves through a reference: `fetch()` one, `fetch_refs()` many (list
   endpoints, GraphQL DataLoaders: never `fetch()` in a loop), `lookup(Order.customer, into=...)` in
-  aggregations, save each instance, and delete what
-  refers to a document with `delete_many(Order.customer == ada)`.
+  aggregations, and save each instance.
+- Deletes follow a reference only by a delete rule on the field that refers:
+  `field(on_delete="cascade")` (`"nullify"` for `Ref[M] | None`, `"pull"` for lists, `"deny"`;
+  `bsonic.OnDelete(...)` in pydantic `Annotated`), with `index=True`. Every delete of the referenced
+  model (`delete()`, `delete_many()`, `find(...).delete()`, `tx.delete()`) applies them in one
+  transaction (a replica set; `atomic=False` on a standalone server); batches refuse them
+  (`rules=False` opts out). `"deny"` raises `bsonic.ReferencedError`. Import the models' modules at
+  start-up (`bsonic.import_models("app.models")`), or a process that never imported a referring
+  model skips its rule.
 - `fetch()` reads through the client passed, else what read the holder, else the default client;
   a dangling reference fetches `None`. `ref.value` without a fetch raises `RefNotFetchedError`.
 - Fields also take the instance or the id at run time (`Order(customer=ada)`), checked against the

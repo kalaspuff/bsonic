@@ -219,6 +219,18 @@ It lists the concrete models, native and pydantic, defined so far in the order o
 definition: what `ensure_indexes()` and `plan_indexes()` take when given no models. Abstract
 models and embedded documents are not in it.
 
+## `bsonic.import_models(...)`
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `modules` | (required) | Positional: module names. A package is imported with every module and package under it |
+
+It imports the modules, so that their models exist, and returns them (`declared_models(module=...)`
+of those modules). The [delete rules](../guides/modeling.md#delete-rules) of references are those of
+the models that exist, and `ensure_indexes()` without models takes those: call it as each process
+starts ([Deployment](../guides/deployment.md#models-and-their-modules)). It raises the module's
+`ImportError`, and `ConfigurationError` when no module is given or one defines no models.
+
 ## `Collection.find(...)`
 
 `find_one` takes the same options but `limit`, `batch_size` and `allow_disk_use`;

@@ -48,7 +48,8 @@ BsonicError
 │   └── ConditionalCheckFailedError a write of one document whose condition did not hold  .document
 │       ├── VersionConflictError    another writer changed it since it was read  .expected_version
 │       ├── DocumentAlreadyExistsError create() of an id another document has    .id
-│       └── UniqueConstraintError   a unique index of the model refused a value   .model .field .fields .index .value
+│       ├── UniqueConstraintError   a unique index of the model refused a value   .model .field .fields .index .value
+│       └── ReferencedError         a delete that a reference's on_delete="deny" refused  .model .field .target
 ├── NetworkError                the connection failed (retryable)
 │   └── ServerSelectionError    no suitable server within server_selection_timeout
 ├── OperationTimeoutError       the server's time limit or the client's timeout (retryable)
@@ -83,6 +84,7 @@ BsonicError
 | `BulkWriteError` | Some documents of an `insert_many` were refused | `.write_errors` says which (`.index`) and why; `.inserted` lists the positions inserted. It is `.retryable` only when nothing was inserted and it has no `.write_concern_error` |
 | `WriteConcernError` | The write was applied but not acknowledged by enough members in time | The write stays applied: check before writing again (it is not `.retryable`, whatever its code and labels say) |
 | `ConditionalCheckFailedError` | `condition=` of `save()`, `update()` or `delete()` did not hold, so nothing was written; its subclasses are the version and the id | `.document` is the document as stored then: decide again from it |
+| `ReferencedError` | A delete of a document that other documents refer to through a field that declares `on_delete="deny"` (directly, or through a document the delete deletes in cascade), or whose `on_delete="cascade"` goes deeper than 32 levels. The rules run in a transaction with the delete (or are checked before it, with `atomic=False`), so nothing was deleted. It names the model and the field, never an id | `.model` and `.field` are the model and the field that refer (`Prize`, `"author"`), `.target` the model they refer to: delete or change those documents first, or delete with `rules=False` to leave the references dangling. In a transaction of `client.transaction()` it comes in `TransactionCanceledError.errors` |
 | `VersionConflictError` | `save()`, `update()` or `delete()` of an instance of a versioned model (`bsonic.version()`) that another writer changed since it was read | `refresh()` the instance, apply the change again and write it; `.document` is the stored one, `.expected_version` the version read |
 | `DocumentAlreadyExistsError` | `create()`, or `save()` of a new instance, of an id that another document has; it keeps the server's code (11000) | Use another id, or `put()` to replace the document |
 | `UniqueConstraintError` | A write of a model (`create()`, `save()`, `put()`, `update()`, `get_or_create()`, writes by filter) would give a unique index of the model's collection a value another document has. The message names the model's fields and the index, not the value; it keeps the server's code (11000) | `.field` (or `.fields` of a compound index) and `.index` say which, `.value` holds the value (a dict by field for a compound index): ask for another value, or read the document that has it |
