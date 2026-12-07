@@ -72,6 +72,14 @@ One event loop per process runs the application's I/O, and the client is used fr
 scale by processes (one per core) rather than by a client per thread. bsonic has no blocking API;
 a synchronous program runs it in an event loop of its own (`asyncio.run()`).
 
+The I/O itself runs on a thread of bsonic's, in Rust (`bsonic-worker`): one per process while the
+GIL is enabled, which is what a command costs the least CPU with, and the number of CPUs (from 2 to
+4) on free-threaded Python, where event loops on several threads run side by side.
+`BSONIC_WORKER_THREADS=2` (or more), set before the first call, gives it more: they help a process
+that keeps dozens of commands in flight on one event loop and does little else with them (a
+hundred `find_one()` calls at a time ran a quarter more per second with two than with one, on two
+CPUs), and every command then costs 4 to 7 µs more of CPU.
+
 ## Pool size and timeouts
 
 Each in-flight operation holds a connection for the time of its round trip. The pool is **per
