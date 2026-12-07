@@ -250,7 +250,7 @@ class ModelSchema:
     """What a model class declares.
 
     Attributes:
-        cls: The class.
+        model: The model or document class.
         kind: ``"model"`` (``bsonic.Model``, ``bsonic.PydanticModel``: documents with an id of
             their own in a collection) or ``"document"`` (embedded in documents).
         pydantic: Whether it is a pydantic model.
@@ -276,7 +276,7 @@ class ModelSchema:
         repository: The :class:`~bsonic.Repository` subclass the model declares (``None``: ``Repository``).
     """
 
-    cls: type
+    model: type
     kind: Literal["model", "document"]
     pydantic: bool
     abstract: bool
@@ -368,7 +368,7 @@ def _describe(cls: type) -> ModelSchema:
             attribute = type.__getattribute__(root, "__bsonic_options__").type_attribute or "_type"
     repository = options.repository if isinstance(options.repository, type) else None
     return ModelSchema(
-        cls=cls,
+        model=cls,
         kind="model" if is_model else "document",
         pydantic=is_pydantic(cls),
         abstract=bool(options.abstract),
@@ -580,7 +580,7 @@ def _field_line(spec: FieldSchema) -> str:
 
 
 def _model_text(schema: ModelSchema) -> str:
-    head = f"ModelSchema {schema.cls.__name__} ({schema.kind}"
+    head = f"ModelSchema {schema.model.__name__} ({schema.kind}"
     if schema.pydantic:
         head += ", pydantic"
     if schema.abstract:

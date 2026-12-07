@@ -229,7 +229,7 @@ class Described(bsonic.Model, collection="described"):
 def descriptions() -> None:
     schema = bsonic.schema_of(Described)
     assert_type(schema, bsonic.ModelSchema)
-    assert_type(schema.cls, type)
+    assert_type(schema.model, type)
     assert_type(schema.collection, str | None)
     assert_type(schema.fields, Mapping[str, bsonic.FieldSchema])
     assert_type(schema.indexes, tuple[bsonic.IndexSchema, ...])
