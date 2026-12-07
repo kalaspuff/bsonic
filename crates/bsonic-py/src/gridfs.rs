@@ -359,6 +359,15 @@ impl PyGridFSDownload {
         future_into_py_in(py, self.pid, observed(stats, reading))
     }
 
+    /// Whether every chunk was handed out (a read in flight: not yet).
+    #[getter]
+    fn exhausted(&self) -> bool {
+        match self.download.try_lock() {
+            Ok(guard) => guard.as_ref().is_none_or(Download::is_exhausted),
+            Err(_) => false,
+        }
+    }
+
     /// Closes the download: its cursor is closed on the server (in the background), and later
     /// reads return `None`.
     fn close(&self) {

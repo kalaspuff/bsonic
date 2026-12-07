@@ -32,7 +32,7 @@ from bsonic.concerns import (
 from bsonic.database import Database
 from bsonic.database import _check_name as _check_database_name
 from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
-from bsonic.gridfs import DEFAULT_CHUNK_SIZE
+from bsonic.gridfs import DEFAULT_CHUNK_SIZE, _check_bucket_name
 from bsonic.middleware import Request, Response
 from bsonic.results import MetricsSnapshot, ServerVersion
 from bsonic.session import DEFAULT_TRANSACTION_TIMEOUT, Session, TransactionReadConcern
@@ -893,7 +893,7 @@ class Client:
         """
         database = self._database_of(None, f"client.gridfs({name!r})")
         return database.gridfs(
-            self._physical_name(name),
+            self._physical_name(_check_bucket_name(name)),
             id_type=id_type,
             chunk_size=chunk_size,
             read_preference=read_preference,

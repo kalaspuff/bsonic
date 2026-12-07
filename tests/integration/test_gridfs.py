@@ -1,0 +1,714 @@
+"""GridFS buckets on every deployment and on the in-memory MongoDB, and files shared with PyMongo's GridFS."""
+
+from __future__ import annotations
+
+import array
+import asyncio
+import io
+import os
+import sysconfig
+import uuid
+from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+import bsonic
+from bsonic.errors import GridFSCorruptFileError, GridFSFileNotFoundError
+from tests.integration.conftest import FailPoints, cancel_once_held
+
+MIB = 1024 * 1024
+CHUNK = 255 * 1024
+
+
+def data(length: int) -> bytes:
+    """``length`` bytes that differ from chunk to chunk (os.urandom is slow for large sizes)."""
+    block = os.urandom(4096)
+    return (block * (length // len(block) + 1))[:length]
+
+
+@pytest.fixture
+def bucket(database: bsonic.Database) -> bsonic.GridFSBucket[bsonic.ObjectId]:
+    return database.gridfs("media")
+
+
+async def counts(bucket: bsonic.GridFSBucket[Any]) -> tuple[int, int]:
+    """The files documents and the chunks the bucket holds."""
+    return await bucket.files.count_documents({}), await bucket.chunks.count_documents({})
+
+
+# ---- files go up and come back --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("length", [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 9 * MIB + 3])
+async def test_files_of_every_size_go_up_and_come_back(
+    bucket: bsonic.GridFSBucket[bsonic.ObjectId], length: int
+) -> None:
+    content = data(length)
+    file_id = await bucket.upload("a.bin", content)
+    assert isinstance(file_id, bsonic.ObjectId)
+    assert await bucket.read(file_id) == content
+    pieces = [piece async for piece in bucket.download(file_id)]
+    assert b"".join(pieces) == content
+    assert all(len(piece) == CHUNK for piece in pieces[:-1])
+    assert await counts(bucket) == (1, -(-length // CHUNK))
+
+
+async def test_files_documents_and_chunks_are_those_of_the_specification(
+    bucket: bsonic.GridFSBucket[bsonic.ObjectId],
+) -> None:
+    before = datetime.now(UTC).replace(microsecond=0)
+    file_id = await bucket.upload(
+        "ada.png", data(CHUNK + 10), metadata={"user": "ada", "tags": ["a"]}, chunk_size=CHUNK
+    )
+    (stored,) = await bucket.files.find({}).to_list()
+    assert list(stored) == ["_id", "length", "chunkSize", "uploadDate", "filename", "metadata"]
+    assert stored["_id"] == file_id
+    assert (stored["length"], stored["chunkSize"], stored["filename"]) == (CHUNK + 10, CHUNK, "ada.png")
+    assert before <= stored["uploadDate"] <= datetime.now(UTC)
+    assert stored["metadata"] == {"user": "ada", "tags": ["a"]}
+    chunks = await bucket.chunks.find({}, sort={"n": 1}).to_list()
+    assert [list(chunk) for chunk in chunks] == [["_id", "files_id", "n", "data"]] * 2
+    assert [(chunk["files_id"], chunk["n"], len(chunk["data"])) for chunk in chunks] == [
+        (file_id, 0, CHUNK),
+        (file_id, 1, 10),
+    ]
+    assert all(isinstance(chunk["_id"], bsonic.ObjectId) for chunk in chunks)
+
+    file = await bucket.get(file_id)
+    assert file == bsonic.GridFSFile(
+        id=file_id,
+        filename="ada.png",
+        length=CHUNK + 10,
+        chunk_size=CHUNK,
+        upload_date=stored["uploadDate"],
+        metadata={"user": "ada", "tags": ["a"]},
+    )
+
+
+async def test_an_empty_file_has_a_files_document_and_no_chunks(bucket: bsonic.GridFSBucket[bsonic.ObjectId]) -> None:
+    file_id = await bucket.upload("empty", b"")
+    assert await bucket.read(file_id) == b""
+    assert [piece async for piece in bucket.download(file_id)] == []
+    assert (await bucket.get(file_id)).length == 0
+    assert await counts(bucket) == (1, 0)
+
+
+class Pieces:
+    """An object with an awaited read(), as aiofiles' files and asyncio's StreamReader have."""
+
+    def __init__(self, content: bytes) -> None:
+        self._stream = io.BytesIO(content)
+        self.reads = 0
+
+    async def read(self, size: int = -1) -> bytes:
+        self.reads += 1
+        await asyncio.sleep(0)
+        return self._stream.read(size)
+
+
+async def test_uploads_read_every_kind_of_source(bucket: bsonic.GridFSBucket[bsonic.ObjectId]) -> None:
+    content = data(3 * MIB + 5)
+
+    async def asynchronous() -> AsyncIterator[bytes]:
+        for start in range(0, len(content), 100_000):
+            yield content[start : start + 100_000]
+
+    def synchronous() -> Iterator[memoryview]:
+        view = memoryview(content)
+        for start in range(0, len(content), 300_000):
+            yield view[start : start + 300_000]
+
+    readable = Pieces(content)
+    sources: list[Any] = [
+        content,
+        bytearray(content),
+        memoryview(content),
+        io.BytesIO(content),
+        readable,
+        asynchronous(),
+        synchronous(),
+        [content[:10], b"", content[10:]],
+    ]
+    for source in sources:
+        file_id = await bucket.upload("source", source)
+        assert await bucket.read(file_id) == content, type(source).__name__
+    assert readable.reads == 5  # pieces of 1 MiB, then the end
+
+    numbers = array.array("i", range(1000))  # a buffer of another format: its bytes
+    file_id = await bucket.upload("numbers", numbers)
+    assert await bucket.read(file_id) == numbers.tobytes()
+
+
+async def test_an_upload_written_in_pieces(bucket: bsonic.GridFSBucket[bsonic.ObjectId]) -> None:
+    async with bucket.open_upload("pieces", chunk_size=10, metadata={"step": 1}) as upload:
+        assert upload.file is None
+        for piece in (b"abc", bytearray(b"defghijkl"), memoryview(b"mnopqrstuvw")):
+            await upload.write(piece)
+        assert upload.length == 23
+    assert upload.file is not None
+    assert (upload.file.id, upload.file.length, upload.file.chunk_size) == (upload.id, 23, 10)
+    assert await upload.close() is upload.file
+    assert await bucket.read(upload.id) == b"abcdefghijklmnopqrstuvw"
+    assert await bucket.chunks.count_documents({}) == 3
+    with pytest.raises(bsonic.ValidationError, match="has all its bytes"):
+        await upload.write(b"more")
+
+
+async def test_ranges_read_the_bytes_asked_for(bucket: bsonic.GridFSBucket[bsonic.ObjectId]) -> None:
+    content = data(1000)
+    file_id = await bucket.upload("range", content, chunk_size=100)
+    for start, end in [(0, 1000), (0, 1), (99, 101), (100, 200), (150, 950), (999, 1000), (500, 500), (0, 0)]:
+        assert await bucket.read(file_id, start=start, end=end) == content[start:end], (start, end)
+    assert await bucket.read(file_id, start=950) == content[950:]
+    assert await bucket.read(file_id, end=50) == content[:50]
+    # Clamped to the file's length, as slices are.
+    assert await bucket.read(file_id, start=900, end=5000) == content[900:]
+    assert await bucket.read(file_id, start=2000) == b""
+    with bsonic.collect() as usage:
+        await bucket.read(file_id, start=250, end=420)
+    find = next(record for record in usage.records if record.collection == "media.chunks")
+    assert find.documents_read == 3  # chunks 2, 3 and 4 only
+
+
+async def test_downloads_give_their_file_first(bucket: bsonic.GridFSBucket[bsonic.ObjectId]) -> None:
+    file_id = await bucket.upload("report.pdf", data(3000), chunk_size=1000)
+    download = bucket.download(file_id)
+    with pytest.raises(RuntimeError, match="not open yet"):
+        download.file  # noqa: B018
+    async with download:
+        assert (download.file.filename, download.file.length) == ("report.pdf", 3000)
+        assert len(await anext(download)) == 1000
+        assert len(await download.read()) == 2000
+    assert repr(download).endswith("closed>")
+    assert [piece async for piece in download] == []
+
+
+async def test_files_of_the_same_name_are_its_revisions(bucket: bsonic.GridFSBucket[bsonic.ObjectId]) -> None:
+    for revision in range(3):
+        await bucket.upload("notes.txt", f"revision {revision}".encode())
+        await asyncio.sleep(0.002)  # distinct upload dates
+    await bucket.upload("other.txt", b"other")
+    expected = {0: 0, 1: 1, 2: 2, -1: 2, -2: 1, -3: 0}
+    for revision, which in expected.items():
+        assert await bucket.read_by_name("notes.txt", revision=revision) == f"revision {which}".encode()
+    async with bucket.download_by_name("notes.txt") as download:
+        assert download.file.filename == "notes.txt"
+        assert await download.read() == b"revision 2"
+    for revision in (3, -4):
+        with pytest.raises(GridFSFileNotFoundError) as caught:
+            await bucket.read_by_name("notes.txt", revision=revision)
+        assert (caught.value.filename, caught.value.revision, caught.value.bucket) == ("notes.txt", revision, "media")
+    with pytest.raises(GridFSFileNotFoundError, match="no revision 0 of a file of this name"):
+        await bucket.read_by_name("missing.txt", revision=0)
+
+
+async def test_find_get_rename_and_delete(bucket: bsonic.GridFSBucket[bsonic.ObjectId]) -> None:
+    ada = await bucket.upload("ada.png", b"a" * 10, metadata={"user": "ada"})
+    bob = await bucket.upload("bob.png", b"b" * 20, metadata={"user": "bob"})
+    old = await bucket.upload("bob.png", b"c" * 5, metadata={"user": "bob"})
+
+    files = await bucket.find({"metadata.user": {"$eq": "bob"}}, sort={"length": 1}).to_list()
+    assert [(file.id, file.length) for file in files] == [(old, 5), (bob, 20)]
+    assert [file.id async for file in bucket.find(filename="ada.png")] == [ada]
+    assert [file.id async for file in bucket.find({"length": {"$gt": 5}}, filename="bob.png")] == [bob]
+    async with bucket.find(sort={"filename": 1}, skip=1, limit=1) as cursor:
+        assert [file.filename async for file in cursor] == ["bob.png"]
+
+    await bucket.rename(ada, "ada-2.png")
+    assert (await bucket.get(ada)).filename == "ada-2.png"
+    assert await bucket.rename_by_name("bob.png", "robert.png") == 2
+    assert {file.filename async for file in bucket.find()} == {"ada-2.png", "robert.png"}
+
+    await bucket.delete(ada)
+    with pytest.raises(GridFSFileNotFoundError) as caught:
+        await bucket.get(ada)
+    assert caught.value.id == ada
+    assert isinstance(caught.value, bsonic.DocumentNotFoundError)
+    for missing in (bucket.delete(ada), bucket.rename(ada, "x"), bucket.read(ada)):
+        with pytest.raises(GridFSFileNotFoundError, match="bucket media has no file with this id"):
+            await missing
+    assert await bucket.delete_by_name("robert.png") == 2
+    assert await counts(bucket) == (0, 0)
+    for missing in (bucket.delete_by_name("robert.png"), bucket.rename_by_name("robert.png", "x")):
+        with pytest.raises(GridFSFileNotFoundError, match="no file of this name"):
+            await missing
+
+
+async def test_deleting_a_file_without_a_files_document_deletes_its_chunks(
+    bucket: bsonic.GridFSBucket[bsonic.ObjectId],
+) -> None:
+    file_id = await bucket.upload("orphan", data(3 * CHUNK))
+    await bucket.files.delete_one({"_id": file_id})
+    with pytest.raises(GridFSFileNotFoundError):
+        await bucket.delete(file_id)
+    assert await counts(bucket) == (0, 0)
+
+
+async def test_drop_drops_both_collections(database: bsonic.Database, bucket: bsonic.GridFSBucket[Any]) -> None:
+    await bucket.upload("a", b"a")
+    await bucket.drop()
+    assert not {"media.files", "media.chunks"} & set(await database.list_collection_names())
+    # The next write checks the indexes again.
+    await bucket.upload("a", b"a")
+    assert len(await bucket.chunks.list_indexes()) == 2
+
+
+# ---- indexes --------------------------------------------------------------------------------
+
+
+async def test_the_first_write_creates_the_indexes_of_an_empty_bucket(bucket: bsonic.GridFSBucket[Any]) -> None:
+    await bucket.upload("a", b"a")
+    files = {index["name"]: index for index in await bucket.files.list_indexes()}
+    chunks = {index["name"]: index for index in await bucket.chunks.list_indexes()}
+    assert files["filename_1_uploadDate_1"]["key"] == {"filename": 1, "uploadDate": 1}
+    assert chunks["files_id_1_n_1"]["key"] == {"files_id": 1, "n": 1}
+    assert chunks["files_id_1_n_1"]["unique"] is True
+    assert await bucket.ensure_indexes() == []
+
+
+async def test_a_bucket_with_files_is_left_as_it_is(database: bsonic.Database, client: bsonic.Client) -> None:
+    bucket = database.gridfs("legacy")
+    await bucket.files.insert_one({"_id": 1, "length": 0, "chunkSize": 10, "uploadDate": datetime.now(UTC)})
+    with bsonic.collect() as usage:
+        await bucket.upload("a", b"a")
+        await bucket.upload("b", b"b")
+    assert [record.operation for record in usage.records] == [
+        "find_one",  # the files collection is not empty: no index is created
+        "insert_many",
+        "insert_one",
+        "insert_many",
+        "insert_one",
+    ]
+    assert [index["name"] for index in await bucket.chunks.list_indexes()] == ["_id_"]
+    # Another bucket object of the same client: checked already.
+    other = client.database(database.name).gridfs("legacy")
+    with bsonic.collect() as usage:
+        await other.upload("c", b"c")
+    assert usage.records[0].operation == "insert_many"
+
+
+@pytest.mark.server("the createIndexes command, sent as the shell sends it")
+async def test_indexes_that_exist_are_compared_by_value(database: bsonic.Database) -> None:
+    bucket = database.gridfs("shell")
+    # As the shell creates them: doubles, and other names.
+    await database.command(
+        {"createIndexes": "shell.files", "indexes": [{"key": {"filename": 1.0, "uploadDate": 1.0}, "name": "by_name"}]}
+    )
+    await database.command(
+        {"createIndexes": "shell.chunks", "indexes": [{"key": {"files_id": 1.0, "n": 1}, "name": "x", "unique": True}]}
+    )
+    assert await bucket.ensure_indexes() == []
+    assert len(await bucket.files.list_indexes()) == 2
+
+
+# ---- ids ------------------------------------------------------------------------------------
+
+
+async def test_buckets_of_other_id_types(database: bsonic.Database) -> None:
+    named = database.gridfs("named", id_type=str)
+    assert await named.upload("a", b"by name", id="report-2026") == "report-2026"
+    assert await named.read("report-2026") == b"by name"
+    numbered = database.gridfs("numbered", id_type=int)
+    await numbered.upload("a", b"by number", id=2**40)
+    assert (await numbered.get(2**40)).id == 2**40
+    keyed = database.gridfs("keyed", id_type=uuid.UUID)
+    key = uuid.uuid4()
+    await keyed.upload("a", b"by uuid", id=key)
+    assert [file.id async for file in keyed.find()] == [key]
+    with pytest.raises(TypeError, match="give the upload one"):
+        await named.upload("a", b"x")
+    with pytest.raises(TypeError, match="have str ids, got int"):
+        await named.read(1)  # type: ignore[arg-type]
+
+    # A bucket read with another id type refuses the files it cannot type; object reads them all.
+    with pytest.raises(bsonic.DocumentDecodeError, match="open the bucket with id_type=str"):
+        await database.gridfs("named").find().to_list()
+    anything = database.gridfs("named", id_type=object)
+    other = await anything.upload("b", b"any")
+    assert isinstance(other, bsonic.ObjectId)
+    assert {file.id async for file in anything.find()} == {"report-2026", other}
+
+
+async def test_ids_and_names_from_user_input_are_matched_as_values(database: bsonic.Database) -> None:
+    bucket = database.gridfs("input", id_type=object)
+    await bucket.upload("$secret", b"secret", id="a")
+    operator: Any = {"$gt": ""}
+    # A document with operators is no id MongoDB stores: refused before anything is sent.
+    for call in (bucket.read, bucket.delete, bucket.get):
+        with pytest.raises(ValueError, match="cannot hold keys that start with"):
+            await call(operator)
+    with pytest.raises(ValueError, match="cannot hold keys that start with"):
+        await bucket.read({"user": [{"$ne": 1}]})
+    # Another document is an id like any other, matched as a value.
+    with pytest.raises(GridFSFileNotFoundError):
+        await bucket.read({"user": 1})
+    with pytest.raises(TypeError, match="have ObjectId ids, got dict"):
+        await database.gridfs("input").read(operator)
+    assert await bucket.read_by_name("$secret") == b"secret"
+    assert [file.id async for file in bucket.find(filename="$secret")] == ["a"]
+    with pytest.raises(TypeError, match="filename must be a str"):
+        bucket.download_by_name(operator)
+    with pytest.raises(TypeError):
+        bucket.find(filename=operator)
+    with pytest.raises(bsonic.InvalidDocumentError, match="keys must not start with"):
+        await bucket.upload("m", b"x", metadata={"owner": {"$ne": None}})
+    with pytest.raises(bsonic.InvalidDocumentError):
+        await bucket.upload("m", b"x", metadata={"a.b": 1})
+    assert await bucket.files.count_documents({}) == 1
+
+
+async def test_an_id_that_is_taken_is_refused(database: bsonic.Database) -> None:
+    bucket = database.gridfs("taken", id_type=str)
+    full = data(3 * CHUNK)
+    await bucket.upload("full", full, id="full")
+    await bucket.upload("empty", b"", id="empty")
+    for file_id, content in (("full", b"again"), ("empty", data(2 * CHUNK)), ("empty", b"")):
+        with pytest.raises(bsonic.DocumentAlreadyExistsError, match="has a file with this id") as caught:
+            await bucket.upload("again", content, id=file_id)
+        assert (caught.value.id, caught.value.code) == (file_id, 11000)
+    assert await bucket.read("full") == full
+    assert await bucket.read("empty") == b""
+
+
+# ---- what a cancelled or failed upload leaves -------------------------------------------------
+
+
+async def wait_for(condition: Any, timeout: float = 30) -> None:
+    async with asyncio.timeout(timeout):
+        while not await condition():  # noqa: ASYNC110 - polls the deployment
+            await asyncio.sleep(0.02)
+
+
+async def test_a_cancelled_upload_deletes_its_chunks(bucket: bsonic.GridFSBucket[Any]) -> None:
+    release = asyncio.Event()
+
+    async def source() -> AsyncIterator[bytes]:
+        yield data(9 * MIB)  # a batch of chunks is written
+        await release.wait()
+        yield b"never"
+
+    task = asyncio.ensure_future(bucket.upload("cancelled", source()))
+    await wait_for(lambda: _has_chunks(bucket))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await counts(bucket) == (0, 0)
+
+
+async def _has_chunks(bucket: bsonic.GridFSBucket[Any]) -> bool:
+    return await bucket.chunks.count_documents({}) > 0
+
+
+async def test_an_upload_cancelled_while_its_write_is_held_deletes_what_the_write_stored(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("held")
+    await bucket.ensure_indexes()
+    async with fail_points.fail(["insert"], blockConnection=True, blockTimeMS=500):
+        await cancel_once_held(bucket.upload("held", data(3 * CHUNK)), fail_points)
+    # The abort waited for the insert the server held, and deleted its chunks.
+    assert await counts(bucket) == (0, 0)
+
+
+async def test_a_second_cancellation_leaves_the_abort_running(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("twice")
+    release = asyncio.Event()
+
+    async def source() -> AsyncIterator[bytes]:
+        yield data(9 * MIB)
+        await release.wait()
+        yield b"never"
+
+    task = asyncio.ensure_future(bucket.upload("twice", source()))
+    await wait_for(lambda: _has_chunks(bucket))
+    async with fail_points.fail(["delete"], blockConnection=True, blockTimeMS=1000):
+        task.cancel()
+        await fail_points.entered()  # the abort's delete is held
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await bucket.chunks.count_documents({}) > 0
+    await wait_for(lambda: _no_chunks(bucket))
+    assert await counts(bucket) == (0, 0)
+
+
+async def _no_chunks(bucket: bsonic.GridFSBucket[Any]) -> bool:
+    return await bucket.chunks.count_documents({}) == 0
+
+
+async def test_an_upload_whose_source_fails_deletes_its_chunks_and_raises_the_error(
+    bucket: bsonic.GridFSBucket[Any],
+) -> None:
+    def source() -> Iterator[bytes]:
+        yield data(9 * MIB)
+        raise ValueError("the source failed")
+
+    with pytest.raises(ValueError, match="the source failed"):
+        await bucket.upload("failed", source())
+    assert await counts(bucket) == (0, 0)
+    with pytest.raises(TypeError, match="takes bytes, got int"):
+        await bucket.upload("bad piece", [data(9 * MIB), 1])  # type: ignore[list-item]
+    assert await counts(bucket) == (0, 0)
+
+
+async def test_an_abort_that_fails_is_noted_on_the_error(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("noted")
+
+    def source() -> Iterator[bytes]:
+        yield data(9 * MIB)
+        raise ValueError("the source failed")
+
+    async with fail_points.fail(["delete"], errorCode=2):
+        with pytest.raises(ValueError, match="the source failed") as caught:
+            await bucket.upload("noted", source())
+    assert "could not delete what the GridFS upload wrote" in caught.value.__notes__[0]
+    assert await bucket.files.count_documents({}) == 0
+
+
+async def test_a_failed_write_raises_its_error_and_leaves_chunks_no_download_finds(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("failed")
+    upload = bucket.open_upload("failed")
+    await upload.write(data(33 * CHUNK))  # one batch: every chunk is written
+    assert await bucket.chunks.count_documents({}) == 33
+    async with fail_points.fail(["insert"], errorCode=2):
+        with pytest.raises(bsonic.ServerError) as caught:
+            await upload.close()
+    assert caught.value.code == 2
+    # As the specification asks, the chunks stay: without a files document, nothing reads them.
+    assert await counts(bucket) == (0, 33)
+    with pytest.raises(bsonic.ValidationError, match="a write of this GridFS upload failed"):
+        await upload.write(b"more")
+    with pytest.raises(GridFSFileNotFoundError):
+        await bucket.read(upload.id)
+    with pytest.raises(GridFSFileNotFoundError):  # it deletes the chunks, then says that no file has the id
+        await bucket.delete(upload.id)
+    assert await counts(bucket) == (0, 0)
+
+
+async def test_an_upload_closed_by_its_block_or_aborted_by_its_error(bucket: bsonic.GridFSBucket[Any]) -> None:
+    upload = bucket.open_upload("aborted")
+    with pytest.raises(KeyError):  # noqa: PT012 - the block's error aborts the upload
+        async with upload:
+            await upload.write(data(9 * MIB))
+            raise KeyError("the block failed")
+    assert await counts(bucket) == (0, 0)
+    with pytest.raises(bsonic.ValidationError, match="aborted"):
+        await upload.write(b"more")
+    async with bucket.open_upload("closed") as upload:
+        await upload.write(b"kept")
+    await upload.abort()  # an abort after the file was stored deletes it
+    assert await counts(bucket) == (0, 0)
+
+
+# ---- downloads ------------------------------------------------------------------------------
+
+
+async def test_a_corrupt_file_fails_its_download(bucket: bsonic.GridFSBucket[Any]) -> None:
+    content = data(1000)
+    file_id = await bucket.upload("corrupt", content, chunk_size=100)
+    await bucket.chunks.delete_one({"files_id": file_id, "n": 4})
+    with pytest.raises(GridFSCorruptFileError, match=r"chunk 4 of 10 is missing") as caught:
+        await bucket.read(file_id)
+    assert (caught.value.id, caught.value.n) == (file_id, 4)
+    assert await bucket.read(file_id, end=400) == content[:400]  # the chunks before it read
+    await bucket.chunks.insert_one({"files_id": file_id, "n": 4, "data": b"short"})
+    with pytest.raises(GridFSCorruptFileError, match="is 5 bytes, and the file's length and chunk size make it 100"):
+        await bucket.read(file_id)
+    await bucket.files.update_one({"_id": file_id}, {"$set": {"length": -1}})
+    with pytest.raises(GridFSCorruptFileError, match="its length is not a whole number of bytes") as caught:
+        await bucket.get(file_id)
+    assert caught.value.n is None
+
+
+async def test_a_cancelled_read_leaves_its_batch_to_the_next(bucket: bsonic.GridFSBucket[Any]) -> None:
+    content = data(20 * MIB)
+    file_id = await bucket.upload("big", content, chunk_size=MIB)
+    pieces: list[bytes] = []
+    async with bucket.download(file_id) as download:
+        for _ in range(8):  # the first batch
+            pieces.append(await anext(download))
+        reading = asyncio.ensure_future(anext(download))
+        await asyncio.sleep(0)
+        reading.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reading
+        pieces.extend([piece async for piece in download])
+    assert b"".join(pieces) == content
+
+
+async def test_a_closed_download_reads_nothing_more(bucket: bsonic.GridFSBucket[Any]) -> None:
+    file_id = await bucket.upload("big", data(20 * MIB), chunk_size=MIB)
+    download = bucket.download(file_id)
+    assert len(await anext(download)) == MIB
+    await download.close()
+    assert [piece async for piece in download] == []
+    unopened = bucket.download(file_id)
+    await unopened.close()
+    with pytest.raises(bsonic.ShutdownError, match="closed"):
+        await unopened.open()
+
+
+# ---- telemetry, sessions and transactions ----------------------------------------------------
+
+
+async def test_every_command_is_an_operation_the_client_records(database: bsonic.Database) -> None:
+    bucket = database.gridfs("observed")
+    content = data(9 * MIB)
+    with bsonic.collect() as usage:
+        file_id = await bucket.upload("observed", content)
+    assert [(record.operation, record.command, record.collection) for record in usage.records] == [
+        ("find_one", "find", "observed.files"),
+        ("list_indexes", "listIndexes", "observed.files"),
+        ("create_indexes", "createIndexes", "observed.files"),
+        ("list_indexes", "listIndexes", "observed.chunks"),
+        ("create_indexes", "createIndexes", "observed.chunks"),
+        ("insert_many", "insert", "observed.chunks"),
+        ("insert_many", "insert", "observed.chunks"),
+        ("insert_one", "insert", "observed.files"),
+    ]
+    inserts = [record for record in usage.records if record.operation == "insert_many"]
+    assert sum(record.documents_written for record in inserts) == 37
+    assert len(content) < sum(record.bytes_written for record in inserts) < len(content) + 37 * 100
+    with bsonic.collect() as usage:
+        assert await bucket.read(file_id) == content
+    assert [(record.operation, record.collection) for record in usage.records] == [
+        ("find_one", "observed.files"),
+        ("find", "observed.chunks"),
+        ("get_more", "observed.chunks"),
+    ]
+    assert [record.documents_read for record in usage.records] == [1, 32, 5]
+    assert sum(record.bytes_read for record in usage.records[1:]) > len(content)
+
+
+@pytest.fixture
+def replicated(topology: str) -> None:
+    if topology == "standalone":
+        pytest.skip("transactions need a replica set or a sharded cluster")
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_uploads_and_downloads_in_a_transaction(client: bsonic.Client, database: bsonic.Database) -> None:
+    bucket = client.database(database.name).gridfs("tx")
+    await bucket.ensure_indexes()  # collections exist before transactions use them
+    content = data(9 * MIB)
+    async with client.start_session() as session:
+        await session.start_transaction()
+        file_id = await bucket.upload("tx", content, session=session)
+        assert await bucket.read(file_id, session=session) == content
+        assert await anext(bucket.download(file_id, session=session)) == content[:CHUNK]
+        await session.abort_transaction()
+    assert await counts(bucket) == (0, 0)
+
+    async def store(session: bsonic.Session) -> bsonic.ObjectId:
+        return await bucket.upload("tx", content, session=session)
+
+    file_id = await client.run_transaction(store)
+    assert await bucket.read(file_id) == content
+
+
+async def test_downloads_in_a_session_read_each_batch_when_it_is_needed(
+    client: bsonic.Client, database: bsonic.Database
+) -> None:
+    bucket = client.database(database.name).gridfs("session")
+    content = data(20 * MIB)
+    file_id = await bucket.upload("session", content, chunk_size=MIB)
+    async with client.start_session() as session, bucket.download(file_id, session=session) as download:
+        first = [await anext(download) for _ in range(8)]
+        # The session is free: no batch is read ahead.
+        assert await bucket.files.count_documents({}, session=session) == 1
+        rest = await download.read()
+    assert b"".join(first) + rest == content
+
+
+async def test_a_sharded_chunks_collection(client: bsonic.Client, database: bsonic.Database, topology: str) -> None:
+    if topology != "sharded":
+        pytest.skip("needs a sharded cluster")
+    bucket = client.database(database.name).gridfs("sharded")
+    await bucket.ensure_indexes()
+    await client["admin"].command(
+        {"shardCollection": f"{database.name}.sharded.chunks", "key": {"files_id": 1, "n": 1}}
+    )
+    contents = [data(length) for length in (0, 100, 9 * MIB)]
+    ids = [await bucket.upload(f"file {number}", content) for number, content in enumerate(contents)]
+    for file_id, content in zip(ids, contents, strict=True):
+        assert await bucket.read(file_id) == content
+    await bucket.delete(ids[2])
+    assert await counts(bucket) == (2, 1)
+
+
+# ---- files shared with PyMongo ----------------------------------------------------------------
+
+
+@pytest.fixture
+def pymongo() -> Any:
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+        pytest.skip("PyMongo's extension modules turn the GIL on")
+    return pytest.importorskip("pymongo")
+
+
+async def test_pymongo_reads_the_files_bsonic_stores(pymongo: Any, mongodb_uri: str, database: bsonic.Database) -> None:
+    from bson import ObjectId
+    from gridfs import AsyncGridFSBucket
+
+    bucket = database.gridfs("shared")
+    contents = {name: data(length) for name, length in (("empty", 0), ("small", 100), ("large", 9 * MIB + 1))}
+    ids = {name: await bucket.upload(name, content, metadata={"name": name}) for name, content in contents.items()}
+    odd_content = data(1000)
+    odd = await bucket.upload("odd", odd_content, chunk_size=7)
+    py = pymongo.AsyncMongoClient(mongodb_uri)
+    try:
+        theirs = AsyncGridFSBucket(py[database.name], bucket_name="shared")
+        for name, content in contents.items():
+            stream = await theirs.open_download_stream(ObjectId(str(ids[name])))
+            assert await stream.read() == content
+            assert (stream.filename, stream.length, stream.chunk_size, stream.metadata) == (
+                name,
+                len(content),
+                CHUNK,
+                {"name": name},
+            )
+        stream = await theirs.open_download_stream_by_name("odd")
+        assert (await stream.read(), stream.chunk_size) == (odd_content, 7)
+        await theirs.delete(ObjectId(str(odd)))
+    finally:
+        await py.close()
+    assert await bucket.chunks.count_documents({"files_id": odd}) == 0
+
+
+async def test_bsonic_reads_the_files_pymongo_stores(pymongo: Any, mongodb_uri: str, database: bsonic.Database) -> None:
+    from gridfs import AsyncGridFSBucket
+
+    content = data(3 * MIB + 7)
+    py = pymongo.AsyncMongoClient(mongodb_uri)
+    try:
+        theirs = AsyncGridFSBucket(py[database.name], bucket_name="shared", chunk_size_bytes=100_000)
+        their_id = await theirs.upload_from_stream("theirs.bin", content, metadata={"by": "pymongo"})
+        await theirs.upload_from_stream_with_id("custom-id", "custom.bin", b"custom")
+        await theirs.upload_from_stream("empty.bin", b"")
+    finally:
+        await py.close()
+    bucket = database.gridfs("shared")
+    file_id = bsonic.ObjectId(str(their_id))
+    file = await bucket.get(file_id)
+    assert (file.filename, file.length, file.chunk_size, file.metadata) == (
+        "theirs.bin",
+        len(content),
+        100_000,
+        {"by": "pymongo"},
+    )
+    assert await bucket.read(file_id) == content
+    assert await bucket.read(file_id, start=99_990, end=100_010) == content[99_990:100_010]
+    assert await bucket.read_by_name("empty.bin") == b""
+    anything = database.gridfs("shared", id_type=object)
+    assert await anything.read("custom-id") == b"custom"
+    await anything.delete("custom-id")
+    # PyMongo created the indexes: a bsonic upload finds them.
+    assert await bucket.ensure_indexes() == []

@@ -302,6 +302,8 @@ class GridFSBucket[I]:
         if id_type is object:
             if id is None or isinstance(id, (Regex, MinKey, MaxKey)):
                 raise TypeError(f"a file id cannot be {type(id).__name__}: it does not match as a value")
+            if _operator_keys(id):
+                raise ValueError("a file id cannot hold keys that start with '$' (MongoDB stores no such _id)")
             return cast("I", id)
         if not isinstance(id, id_type) or (id_type is int and isinstance(id, bool)):
             hint = " (bsonic.ObjectId(text) parses one)" if id_type is ObjectId and isinstance(id, str) else ""
@@ -727,6 +729,18 @@ class GridFSBucket[I]:
             await self._files.drop()
             await self._chunks.drop()
         self._client._gridfs_ready.discard((self._database.name, self._name))
+
+
+def _operator_keys(value: object) -> bool:
+    """Whether ``value`` holds a mapping with a key that starts with ``$``, at any depth."""
+    if isinstance(value, Mapping):
+        return any(
+            (isinstance(key, str) and key.startswith("$")) or _operator_keys(item)
+            for key, item in cast("Mapping[object, object]", value).items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_operator_keys(item) for item in cast("list[object]", value))
+    return False
 
 
 def _ids_filter(field: str, ids: list[Any]) -> dict[str, Any]:
@@ -1174,6 +1188,8 @@ class GridFSDownload[I]:
                 self._core = None
                 return bool(self._buffer)
             self._buffer.extend(batch)
+            if self._core is not None and self._core.exhausted:
+                self._core = None
             self._read_ahead()
             if self._buffer:
                 return True
