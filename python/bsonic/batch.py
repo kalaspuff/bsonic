@@ -37,6 +37,7 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Self
 
+from bsonic._delete_rules import refuse_batch
 from bsonic.concerns import NONE, Concerns
 from bsonic.errors import (
     BatchWrite,
@@ -829,13 +830,23 @@ class BatchWriter:
         plan = repository._plan_update(instance, actions, condition, upsert, {}, "update")
         self._queue(Queued("update", repository, instance, condition, plan))
 
-    def delete(self, instance: _Persistence, /, *, condition: Condition | bool | None = None) -> None:
+    def delete(
+        self, instance: _Persistence, /, *, condition: Condition | bool | None = None, rules: bool = True
+    ) -> None:
         """Queues the delete of the instance's document, as :meth:`Repository.delete` makes it.
 
-        A document that is gone already counts as no delete, and is no error.
+        A document that is gone already counts as no delete, and is no error. A batch is not
+        atomic, so it cannot apply delete rules: an instance of a model that references declare
+        them for (``field(on_delete=...)``) is refused, unless ``rules=False`` says to delete it
+        without them (``tx.delete()`` of a transaction applies them).
+
+        Raises:
+            ValueError: References to the model declare delete rules, and ``rules=False`` is not said.
         """
         repository = self._repository(instance, "delete")
         plan = repository._plan_delete(instance, condition, {}, "delete")
+        if rules and (applied := repository._delete_rules(plan.cls)):
+            refuse_batch(plan.cls, applied, "batch.delete")
         self._queue(Queued("delete", repository, instance, condition, plan))
 
     async def flush(self) -> BatchWriteResult:
