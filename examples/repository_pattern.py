@@ -1,8 +1,9 @@
 """Repositories as the data layer: queries of an aggregate in a class, and a service on top.
 
 A `Repository` subclass collects the queries of one model under domain names, so that the
-conditions are written once. A service takes the repositories and a client, and makes a
-business operation (an order that takes stock) one transaction, which needs a replica set or a
+conditions are written once; the model names it with `repository=`, so that `client.model(...)`
+and the model's own calls (`Product.get(client, ...)`) build it. A service takes the client and
+makes a business operation (an order that takes stock) one transaction, which needs a replica set or a
 sharded cluster; on a standalone server this example stops there. Run it:
 uv run python examples/repository_pattern.py (the in-memory MongoDB it uses is a replica set, so
 it needs no server).
@@ -13,19 +14,31 @@ from __future__ import annotations
 import asyncio
 import os
 from datetime import datetime
+from typing import cast
 
 import bsonic
 from bsonic import Attr, field, testing
 
 
-class Product(bsonic.Model, collection="products"):
+class ProductRepository(bsonic.Repository["Product"]):
+    def in_stock(self) -> bsonic.Query[Product]:
+        return self.find(Product.stock > 0).sort(Product.name)
+
+
+class OrderRepository(bsonic.Repository["Order"]):
+    def of(self, customer: str) -> bsonic.Query[Order]:
+        """The orders of a customer, newest first."""
+        return self.find(Order.customer == customer).sort(Order.placed_at.desc())
+
+
+class Product(bsonic.Model, collection="products", repository=ProductRepository):
     id: Attr[str] = bsonic.id_field()  # the sku
     name: Attr[str]
     price: Attr[int] = field(gt=0)
     stock: Attr[int] = field(default=0, ge=0)
 
 
-class Order(bsonic.Model, collection="orders"):
+class Order(bsonic.Model, collection="orders", repository=OrderRepository):
     customer: Attr[str]
     product_id: Attr[str]
     quantity: Attr[int] = field(gt=0)
@@ -40,24 +53,14 @@ class OutOfStockError(Exception):
     """The product has less stock than the order asks for."""
 
 
-class ProductRepository(bsonic.Repository[Product]):
-    def in_stock(self) -> bsonic.Query[Product]:
-        return self.find(Product.stock > 0).sort(Product.name)
-
-
-class OrderRepository(bsonic.Repository[Order]):
-    def of(self, customer: str) -> bsonic.Query[Order]:
-        """The orders of a customer, newest first."""
-        return self.find(Order.customer == customer).sort(Order.placed_at.desc())
-
-
 class ShopService:
     """Business operations: each one is atomic, whatever the repositories it uses."""
 
     def __init__(self, client: bsonic.Client) -> None:
         self.client = client
-        self.products = ProductRepository(client)
-        self.orders = OrderRepository(client)
+        # The client builds the repositories the models name (type checkers see Repository[...]).
+        self.products = cast("ProductRepository", client.model(Product))
+        self.orders = cast("OrderRepository", client.model(Order))
 
     async def place(self, customer: str, product_id: str, quantity: int) -> Order:
         """Takes the stock and creates the order together, or neither."""
