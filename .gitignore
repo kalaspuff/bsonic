@@ -22,6 +22,9 @@ dist/
 build/
 wheelhouse/
 
+# The documentation staged into the package at build time (scripts/stage_docs.py)
+/python/bsonic/_docs/
+
 # MongoDB servers started by scripts/mongodb.py and the test fixtures (binaries are cached
 # outside the repository, never committed)
 /.mongodb/

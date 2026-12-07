@@ -31,10 +31,41 @@ def test_the_version_command_prints_the_version(capsys) -> None:
 
 
 def test_the_guide_command_prints_the_usage_guide_of_the_package(capsys) -> None:
-    assert main(["guide"]) == 0
+    assert main(["guide", "usage"]) == 0
     guide = capsys.readouterr().out
     assert guide == (Path(bsonic.__file__).parent / "AGENT_GUIDE.md").read_text(encoding="utf-8")
     assert guide.startswith("# bsonic usage guide")
+
+
+def test_the_guide_command_lists_the_pages_that_ship(capsys) -> None:
+    assert main(["guide"]) == 0
+    listing = capsys.readouterr().out
+    lines = {line.split()[0]: line for line in listing.splitlines() if line.startswith("  ") and line[2] != " "}
+    assert list(lines)[:4] == ["usage", "skill", "llms", "index"]
+    assert {"getting-started", "patterns", "web-applications", "errors", "configuration"} <= lines.keys()
+    assert "Application patterns: " in lines["patterns"]
+    assert main(["guide", "--list"]) == 0
+    assert capsys.readouterr().out == listing
+
+
+def test_the_guide_command_prints_a_page_a_section_or_what_to_try(capsys) -> None:
+    assert main(["guide", "patterns"]) == 0
+    page = capsys.readouterr().out
+    assert page.startswith("# Application patterns")
+    assert "](../" not in page  # links name `bsonic guide <page>` or are absolute
+    assert "](web-applications.md" not in page
+    assert "(`bsonic guide " in page
+    assert main(["guide", "patterns#soft-deletes"]) == 0
+    section = capsys.readouterr().out
+    assert section.startswith("## Soft deletes")
+    assert section in page
+    assert len(section) < len(page) / 2
+    assert main(["guide", "patterns.md"]) == 0  # a file name works too
+    assert capsys.readouterr().out == page
+    assert main(["guide", "pattern"]) == 2
+    assert "Did you mean patterns?" in capsys.readouterr().err
+    assert main(["guide", "patterns#nope"]) == 2
+    assert "a-job-queue-in-mongodb" in capsys.readouterr().err
 
 
 def test_the_events_command_lists_every_event_kind(capsys) -> None:

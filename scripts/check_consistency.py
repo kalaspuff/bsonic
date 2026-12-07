@@ -21,7 +21,7 @@ from typing import Any
 import bsonic
 import generate_reference
 import mongodb
-from bsonic import _core, errors
+from bsonic import _core, _docs, errors
 from bsonic.events import PYTHON_EVENT_KINDS, EventKind
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -421,6 +421,16 @@ def usage_guide_ships() -> Iterator[str]:
             yield f"{path} must link {target}"
     if "AGENT_GUIDE.md" not in read("README.md") or "bsonic guide" not in read("README.md"):
         yield "README.md must point agents at the usage guide (`bsonic guide`, AGENT_GUIDE.md)"
+
+
+@check
+def shipped_pages_resolve() -> Iterator[str]:
+    """The pages that ship (`bsonic guide`): each link to a file or a heading exists, and each page named does.
+
+    The links of the sources are relative, as GitHub follows them, and scripts/stage_docs.py renders
+    those between shipped pages as `bsonic guide <page>`; one that leads nowhere would ship dead.
+    """
+    yield from _docs.problems(ROOT)
 
 
 @check

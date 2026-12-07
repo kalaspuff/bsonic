@@ -47,7 +47,7 @@ recorded in [docs/adr](adr/README.md).
 │  types.py      Int64, Binary, Timestamp, Regex, Code, MinKey, MaxKey         │
 │  testing.py    memory_client(), inject_fault(), purge_expired(): for tests   │
 │  __main__.py   the `bsonic` command (`bsonic guide | version | events`)      │
-│  AGENT_GUIDE.md the usage guide that ships in the package (`bsonic guide`)   │
+│  AGENT_GUIDE.md the usage guide; _docs.py + _docs/ the other pages (ADR 0043)│
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Binding  crates/bsonic-py → bsonic._core (built per CPython, 3.14t+ too)     │
 │  client.rs     CoreClient, CoreCursor, CoreSession, CoreChangeStream         │
@@ -580,4 +580,4 @@ These are relied upon across layers; tests cover each of them.
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |
 | The in-memory MongoDB | `crates/bsonic-core/src/backend/memory/`, `crates/bsonic-py/src/memory.rs`, `python/bsonic/testing/` |
-| The `bsonic` command and the usage guide in the package | `python/bsonic/__main__.py` (`[project.scripts]` in `pyproject.toml`), `python/bsonic/AGENT_GUIDE.md` |
+| The `bsonic` command, the usage guide and the other pages of the documentation in the package ([ADR 0043](adr/0043-the-documentation-ships-in-the-package.md)) | `python/bsonic/__main__.py` (`[project.scripts]` in `pyproject.toml`), `python/bsonic/AGENT_GUIDE.md`, `python/bsonic/_docs.py`, `scripts/stage_docs.py` |

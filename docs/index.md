@@ -2,7 +2,7 @@
 
 bsonic is a typed, async MongoDB ODM (object-document mapper) for Python with a Rust core. Start with
 [Getting started](guides/getting-started.md); the compact all-in-one reference is the
-[usage guide](../python/bsonic/AGENT_GUIDE.md) (also printed by `bsonic guide`).
+[usage guide](../python/bsonic/AGENT_GUIDE.md) (also printed by `bsonic guide usage`).
 
 The guides' snippets show the body of an async function, with a `client` and the models of the
 page: `await` works there, not at the top of a script, where it is a `SyntaxError`. Run them in

@@ -247,7 +247,9 @@ jobs:
         run: |
           uv tool install "maturin==$MATURIN_VERSION" --with "ziglang==$ZIG_VERSION"
           echo "$(uv tool dir)/maturin/bin" >> "$GITHUB_PATH"
-      - run: maturin sdist --out dist
+      - run: |
+          uv run --no-project python scripts/stage_docs.py  # the pages `bsonic guide` prints, into the package
+          maturin sdist --out dist
       - name: Cross-build optimized aarch64 musl wheels with zig, one per interpreter (as the release does)
         # The release profile, not the release's fat-LTO dist profile (too slow for every run).
         # Interpreters that are not installed come from maturin's bundled sysconfig.
@@ -323,6 +325,7 @@ jobs:
             case $python in *t) request=$python ;; *) request=$python+gil ;; esac
             interpreters+=("$(uv python find --system "$request")")
           done
+          uv run --no-project python scripts/stage_docs.py  # the pages `bsonic guide` prints, into the package
           uvx --from "maturin==$MATURIN_VERSION" maturin build --release --locked --out dist -i "${interpreters[@]}"
       - name: Install each wheel and run the smoke test
         shell: bash

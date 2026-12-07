@@ -5,20 +5,21 @@ reference for writing applications with it, for developers and AI agents alike. 
 the package, so it always matches the installed version:
 
 ```bash
-bsonic guide            # or: python -m bsonic guide
+bsonic guide usage      # this guide (or: python -m bsonic guide usage)
+bsonic guide            # the list of the pages that ship with the package, one line each
 ```
 
-Section 18 holds the recipes of a web application (FastAPI, soft delete, versions from a client,
-filters and pages from query parameters, a job claim, GridFS, GraphQL, tests): everything this guide
-says is enough to build one without the pages below, which are in the repository, not in the
-package, and need a browser.
-
-The full guides are in the repository's [docs](https://github.com/kalaspuff/bsonic/blob/main/docs/index.md).
-For real applications, read the [web applications](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md),
-[patterns](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/patterns.md),
-[constraints and concurrency](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/constraints-and-concurrency.md),
-[deployment](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/deployment.md) and
-[moving from another ODM](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/moving-from-another-odm.md) guides.
+The guides, the reference, the skill for applications and the map of the docs ship in the package
+too, and `bsonic guide <page>` prints any of them (`bsonic guide patterns`, `bsonic guide errors`);
+`bsonic guide <page>#<section>` prints one section of a page (the anchor of its heading, as the
+links of the pages give it). Where this guide names a page, that is the command. Read, for real
+applications: `bsonic guide web-applications` (FastAPI and GraphQL), `bsonic guide patterns` (soft
+deletes, job queues, tenants, counters), `bsonic guide constraints-and-concurrency` (unique values,
+versions, idempotency), `bsonic guide deployment` (pool, timeouts, TLS, a production checklist) and
+`bsonic guide moving-from-another-odm`. Section 18 holds the recipes of a web application (FastAPI,
+soft delete, versions from a client, filters and pages from query parameters, a job claim, GridFS,
+GraphQL, tests), enough to build one from this guide alone. `bsonic guide skill` prints the rules
+for an application's own repository, and `bsonic guide llms` the map in the llms.txt format.
 
 Contents: rules of thumb · a complete program · modeling · queries and paths · reading · writing ·
 unique values and versions · batches · transactions and sessions · aggregations · change streams ·
@@ -331,7 +332,7 @@ adas = await Order.find(client).join(Order.customer, Customer.name == "Ada").all
 - Fields also take the instance or the id at run time (`Order(customer=ada)`), checked against the
   target's id type; type checkers take a `Ref`. Pydantic: `customer: bsonic.Ref[Customer]`, dumped as
   the id. A stored document of the target is not an id and is refused (an old export that embedded
-  the customer: take its `_id` first, `docs/guides/web-applications.md#with-references`).
+  the customer: take its `_id` first, `bsonic guide web-applications#with-references`).
 - GraphQL (Strawberry): `strawberry.auto` fails on a `Ref` or an `ObjectId` field with Strawberry's
   own decorator; `bsonic.strawberry.type(model=Order)` / `input(model=...)` (`uv add
   'bsonic[strawberry]'`) make them an `ID`, and `bsonic.strawberry.ref_loader(CustomerType.from_pydantic)`

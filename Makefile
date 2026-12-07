@@ -78,6 +78,7 @@ WHEEL_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unkno
 PYTHONS ?= 3.12 3.13 3.14 3.15 3.14t 3.15t
 
 wheels:  ## Release wheels (dist profile) for x86_64/aarch64 × glibc/musl × PYTHONS, built like release.yml (needs zig)
+	python3 scripts/stage_docs.py
 	@for target in $(WHEEL_TARGETS); do \
 		case $$target in *-musl) compat=musllinux_1_2 ;; *) compat=manylinux2014 ;; esac; \
 		echo "==> $$target ($$compat)"; \
@@ -86,6 +87,7 @@ wheels:  ## Release wheels (dist profile) for x86_64/aarch64 × glibc/musl × PY
 	done
 
 sdist:  ## Source distribution
+	python3 scripts/stage_docs.py
 	maturin sdist --out target/wheels
 
 check-dist:  ## What the wheels and the sdist in target/wheels hold, and their metadata (as the release checks them)
