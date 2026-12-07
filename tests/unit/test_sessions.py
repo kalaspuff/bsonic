@@ -209,13 +209,25 @@ async def test_a_commit_error_without_labels_is_raised() -> None:
     assert native.calls == ["start", "commit"]
 
 
-async def test_conflicts_until_the_deadline_raise_transaction_conflict() -> None:
+async def test_conflicts_until_the_deadline_raise_transaction_conflict(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The loop's clock is a fake one that each run of the function moves on by 20 ms, and the waits
+    # between attempts are none: the 50 ms deadline passes after a fixed number of attempts, however
+    # loaded the machine is.
+    clock = [0.0]
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock[0])
+    monkeypatch.setattr("bsonic.session._backoff", lambda attempt: 0.0)
     _, session, native = scripted()
     conflict = failure(errors.CommandError, TRANSIENT, code=112, code_name="WriteConflict")
-    function = Function(*[conflict] * 10_000)
+
+    class Conflicting(Function):
+        async def __call__(self, session: bsonic.Session) -> str:
+            clock[0] += 0.02
+            return await super().__call__(session)
+
+    function = Conflicting(*[conflict] * 10_000)
     with pytest.raises(errors.TransactionConflictError, match=r"WriteConflict.*nothing was applied") as raised:
         await session.run_transaction(function, timeout=0.05)
-    assert function.runs >= 2
+    assert function.runs == 3  # at 20 ms and 40 ms it tries again, at 60 ms the deadline has passed
     assert native.calls.count("start") == function.runs
     assert native.calls.count("commit") == 0
     error = raised.value
