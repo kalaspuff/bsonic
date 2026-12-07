@@ -623,7 +623,10 @@ deleted. Cascades go level by level, and delete each document once, so a cycle o
 a cascade deeper than 32 levels is refused (`ReferencedError`) rather than followed. `"deny"` is
 checked once the rest was written, in the transaction: a transaction of `client.transaction()` that
 deletes an author and the contract that refers to it commits, and one that leaves a reference
-raises `TransactionCanceledError`, with the `ReferencedError` in its `.errors`. Hooks run for the
+raises `TransactionCanceledError`, with the `ReferencedError` in its `.errors`. The check reads
+the transaction's snapshot, so a reference that another writer adds while the delete runs can
+still be left dangling; a writer that must never leave one also updates the referenced document in
+its transaction, which then conflicts with the delete. Hooks run for the
 document the call deletes, not for the documents of a cascade (deleted by filter, as
 `delete_many()` deletes). The commands of the rules are seen by `bsonic.collect()`, events and
 OpenTelemetry as the delete's.

@@ -678,10 +678,11 @@ assert (await client.model(Review).get_or_raise(review.id)).book is None
 What differs from MongoEngine:
 
 - **One transaction.** The delete and its rules commit together, and `"deny"` is checked in the
-  same transaction, so a failure part way or a reference added meanwhile leaves nothing half
-  deleted (MongoEngine applies each rule as a write of its own). A standalone server has no
-  transactions: run a single-node replica set, or say `atomic=False` to apply the rules as
-  MongoEngine did.
+  same transaction, so a failure part way leaves nothing half deleted (MongoEngine applies each
+  rule as a write of its own). Checking `"deny"` there narrows the race with a writer that adds a
+  reference meanwhile, but does not remove it: the transaction reads a snapshot. A standalone
+  server has no transactions: run a single-node replica set, or say `atomic=False` to apply the
+  rules as MongoEngine did.
 - **Every delete applies them**: `delete()` of an instance or by id, `delete_many()`,
   `find(...).delete()` (`QuerySet.delete()`), `find_one_and_delete()` and the deletes of a
   transaction. Batches refuse before sending anything, and `rules=False` deletes without them.

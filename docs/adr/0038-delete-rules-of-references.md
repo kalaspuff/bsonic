@@ -39,6 +39,14 @@ process never imported is skipped without a word.
   comparison per delete. A model that declares a rule and whose schema cannot be built (an
   annotation names a class not defined yet) makes deletes raise `TypeError` until it can: its
   rules cannot be told, and no delete may skip them silently.
+* **The cache of the rules is module state, the second after the default client
+  ([ADR 0026](0026-a-default-client-for-model-calls.md)).** A token that the creation of a model
+  class replaces, and the rules found at a token (`_generation` and `_found` in
+  `_delete_rules.py`), each a single reference that an assignment replaces: a new object each time,
+  so that classes created at once on threads without the GIL cannot lose an update. It holds what
+  the model classes declare, which Python holds process-wide already (their subclasses), and no
+  application sets it. A cache on each client would still need the token, since a class is created
+  without a client, and walking the classes on each delete would cost every delete of every model.
 * **A module that was never imported declares nothing.** A process that deletes an `Author`
   without importing the module of `Book` would skip `Book.author`'s rule. bsonic cannot find
   classes that were never created, so it gives the tool to make them exist:
@@ -79,6 +87,11 @@ process never imported is skipped without a word.
 * **Seen like any command.** Each command of a rule goes through a repository's `Collection`, in
   the delete's session and under its model's span, so that `collect()`, events, middleware and
   OpenTelemetry see it.
+* **Every stored document.** The rules read what they change with `Repository.find()` itself,
+  never through a `find()` that a model's own repository (`repository=`) overrides, which may leave
+  documents out (a soft delete's filter): their writes by filter reach every document that holds
+  the reference, so their reads must too, and a soft-deleted document that says `"deny"` still
+  refuses the delete.
 * **An index lint.** A field with a rule is queried by each delete of what it refers to, so
   `plan_indexes()` and `ensure_indexes()` warn (`IndexWarning`, code `"delete_rule"`) when no
   index of its collection starts with it ([ADR 0036](0036-an-index-lint-in-plan-indexes.md)); the
@@ -90,7 +103,9 @@ process never imported is skipped without a word.
 * **Rules on the referenced model** (`Author` lists what to cascade to): every rule written twice,
   and the referenced model would import its referrers.
 * **Applying the rules write by write**, as MongoEngine does: a failure part way leaves a half
-  cascade, and `"deny"` checked before the delete races with a writer that adds a reference.
+  cascade, and `"deny"` checked before the delete leaves a writer that adds a reference a wider
+  window than the transaction does (see the consequences: it narrows that race, it does not remove
+  it).
 * **Following references in hooks** (`after_delete`): hooks do not run for deletes by filter, and
   an application's hook is code that every delete path must remember to reach.
 * **Silently skipping rules on a standalone server**: a delete would mean something else in
@@ -104,3 +119,8 @@ process never imported is skipped without a word.
 * Applications declare the indexes their rules query, and import their models' modules as they
   start (`bsonic.import_models()`).
 * Batches of such models say `rules=False`, or move to a transaction.
+* `"deny"` narrows the race with a writer that adds a reference while the delete runs, without
+  closing it: the transaction reads a snapshot, and the insert of a document that refers to the
+  deleted one writes nothing that the delete writes, so neither conflicts. A writer that must never
+  leave a dangling reference also writes the referenced document in its own transaction (an update
+  of it, checked to match): the two transactions then conflict, and the one retried sees the other.
