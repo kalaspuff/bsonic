@@ -525,6 +525,13 @@ impl<'py> Decoder<'py> {
                 },
                 _ => mismatch(kind, tag),
             },
+            Kind::Binary => match tag {
+                reader::BINARY => {
+                    let (subtype, data) = reader::binary_value(value)?;
+                    Ok(self.types.binary.bind(py).call1((PyBytes::new(py, data), subtype))?)
+                }
+                _ => mismatch(kind, tag),
+            },
             Kind::DateTime => match tag {
                 reader::DATETIME => self.datetime(reader::i64_le(value)),
                 _ => mismatch(kind, tag),

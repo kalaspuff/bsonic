@@ -189,13 +189,14 @@ async def cancel_once_handed_over(call: Awaitable[Any]) -> None:
     await _cancelled(task)
 
 
-async def cancel_once_held(call: Awaitable[Any], fail_points: FailPoints) -> None:
+async def cancel_once_held(call: Awaitable[Any], fail_points: FailPoints, *, commands: int = 1) -> None:
     """Cancels ``call`` while the server holds its command (a ``blockConnection`` fail point it ran into).
 
     The write was sent: the core finishes it on its own, after the call raised ``CancelledError``.
+    ``commands`` is how many commands of the call (sent concurrently) the server holds first.
     """
     task = asyncio.ensure_future(call)
-    await fail_points.entered()
+    await fail_points.entered(commands=commands)
     task.cancel()
     async with asyncio.timeout(30):
         with pytest.raises(asyncio.CancelledError):
@@ -248,8 +249,8 @@ class FailPoints:
             finally:
                 await self._configure("off", {})
 
-    async def entered(self, timeout: float = 30) -> None:
-        """Waits until a command has run into the fail point (a ``blockConnection`` one holds it now).
+    async def entered(self, timeout: float = 30, *, commands: int = 1) -> None:
+        """Waits until ``commands`` commands have run into the fail point (a ``blockConnection`` one holds them now).
 
         A test that cancels a write while the server holds it needs the write to have been sent:
         how long that takes (encoding documents, a connection checked out) depends on the machine,
@@ -264,7 +265,7 @@ class FailPoints:
         await self._admin["admin"].command(
             {
                 "waitForFailPoint": "failCommand",
-                "timesEntered": self._entered + 1,
+                "timesEntered": self._entered + commands,
                 "maxTimeMS": int(timeout * 1000),
             }
         )

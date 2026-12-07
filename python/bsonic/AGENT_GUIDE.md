@@ -156,6 +156,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `datetime` | UTC datetime, to the millisecond; naive datetimes are refused |
 | `date`, `timedelta` | UTC datetime at midnight, 64-bit integer of milliseconds |
 | `UUID`, `bsonic.ObjectId` | binary (subtype 4), ObjectId |
+| `bsonic.Binary(data, subtype)` | binary of that subtype, read back with it (`field(subtype=5, max_length=16)` constrains it; pydantic: `bsonic.BinaryOptions(...)`) |
 | `Enum` of `str`/`int`/`bool` values, `Literal[...]` | the value |
 | `list[T]`, `tuple[T, ...]`, `set[T]`, `frozenset[T]` | array (list and tuple fields take lists and tuples; set fields take any of the four) |
 | `dict[str, T]` | document (keys may not be empty, start with `$` or contain `.`) |
@@ -1390,9 +1391,10 @@ on type TaskType cannot be both private and a strawberry.field`); `strawberry.au
 **one per request** (in the context), and its `convert` is any function from the document to what
 the resolver returns (`ProjectType.from_pydantic` for a pydantic model, your own for a native one).
 `bsonic.collect()` counts what a block sent: assert the number of reads in a test, so that an N+1
-cannot come back. Leave `from __future__ import annotations` out of the module that declares such
-a type (Strawberry's pydantic integration reads the annotations as they are: with strings the
-private field fails with that same `PrivateStrawberryFieldError`). Name the private field like the
+cannot come back. `from __future__ import annotations` is fine in the module that declares such
+a type: `bsonic.strawberry.type()` evaluates the annotations (so `strawberry.auto` and
+`strawberry.Private[...]` must be importable at the top of the module, not under `TYPE_CHECKING`;
+Strawberry's own pydantic decorator would fail with that same `PrivateStrawberryFieldError`). Name the private field like the
 model's field (`project`, as below) so that `from_pydantic()` fills it; under another name
 (`project_ref`) it is a required argument, and `from_pydantic(task, extra={"project_ref": task.project})`
 gives it.

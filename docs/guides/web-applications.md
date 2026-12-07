@@ -305,9 +305,12 @@ for (checked with Strawberry 0.345 on a model that has all of them):
   ```
 
   and `payment: PaymentType | None` on the type of the model that holds it.
-- **`from __future__ import annotations`** breaks `strawberry.Private[...]` fields of these types
-  ("cannot be both private and a strawberry.field"): leave it out of the module that declares
-  them.
+- **`from __future__ import annotations`** works with `bsonic.strawberry.type()` and `input()`,
+  which read the annotations as text and evaluate them (in the module, then the scope of the
+  class): `strawberry.auto` and `strawberry.Private[...]` must name what exists when the class is
+  created, so import them at the top of the module, not under `TYPE_CHECKING`, and declare what
+  a `Private` annotation names before the class (otherwise a `TypeError` says which annotation).
+  Strawberry's own `strawberry.experimental.pydantic.type` does not read text: use bsonic's.
 - **mypy** does not follow what a class decorator does, so it does not see `from_pydantic()` and
   `to_pydantic()` (Strawberry's plugin, `plugins = ["strawberry.ext.mypy_plugin"]`, knows only
   Strawberry's own decorators): the blocks here mark the calls `# type: ignore[attr-defined]`;

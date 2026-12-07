@@ -67,6 +67,7 @@ field are markers in its `Annotated[...]`, which pydantic ignores:
 | `bsonic.Version()` | A `str \| None = None` that every write replaces, for optimistic locking (`version()`). |
 | `bsonic.TTL()` | The `datetime` (or `datetime \| None`) that expires the document (`ttl()`). |
 | `bsonic.UseCodec(codec)` | How a type is stored, with a [codec](modeling.md#codecs) (`codec=`). |
+| `bsonic.BinaryOptions(subtype=5, max_length=16)` | On a `bsonic.Binary` field: the binary subtype it accepts and the length of its data (`subtype=`, `min_length=`, `max_length=`; pydantic validates them). |
 | `bsonic.OnDelete("cascade")` | On a field of references (`bsonic.Ref[Author]`, optional, or a list of them): what a delete of the document it refers to does to the documents that hold it, `"cascade"`, `"nullify"`, `"pull"`, `"deny"` or `"ignore"` ([delete rules](modeling.md#delete-rules), `on_delete=`). |
 | `bsonic.Id()` | The id, stored as `_id` (`id_field()`): the field `id` by default, or the field it marks. |
 
@@ -120,7 +121,7 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
 ## Types and how they are stored
 
 - **Types bsonic stores itself** ([BSON types](../reference/bson-types.md)) are stored as for
-  native models: numbers, strings, `bytes`, datetimes in UTC to the millisecond, `UUID`,
+  native models: numbers, strings, `bytes`, `bsonic.Binary`, datetimes in UTC to the millisecond, `UUID`,
   `ObjectId`, `Decimal`, enums by their values, `Literal`s, lists, sets, tuples of one type and
   dicts with string keys.
 - **Plain pydantic models** (`BaseModel` subclasses without a collection) are embedded documents,

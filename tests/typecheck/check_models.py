@@ -63,6 +63,19 @@ class Card(Payment, entity="card"):
     last4: Attr[str]
 
 
+class Blob(bsonic.Model, collection="blobs"):
+    digest: Attr[bsonic.Binary] = field(subtype=5, min_length=16, max_length=16)
+    extra: Attr[bsonic.Binary | None] = field(default=None, subtype=(0, 128))
+
+
+def binaries(blob: Blob) -> None:
+    Blob(digest=bsonic.Binary(b"\x00" * 16, 5))
+    Blob(digest=b"\x00" * 16)  # type: ignore[arg-type]
+    assert_type(blob.digest, bsonic.Binary)
+    assert_type(blob.extra, bsonic.Binary | None)
+    assert_type(Blob.digest, Attr[bsonic.Binary])
+
+
 def construction() -> None:
     user = User(email="ada@example.com", name="Ada")
     assert_type(user, User)
