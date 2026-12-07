@@ -80,6 +80,25 @@ that keeps dozens of commands in flight on one event loop and does little else w
 hundred `find_one()` calls at a time ran a quarter more per second with two than with one, on two
 CPUs), and every command then costs 4 to 7 µs more of CPU.
 
+### Models and their modules
+
+A model is known to bsonic once its class exists, that is once its module was imported. The
+[delete rules](modeling.md#delete-rules) of references are those of the models that exist: a
+worker or a script that deletes authors without importing the module that declares
+`Book.author = field(on_delete="cascade")` would delete them without it. `ensure_indexes()` without
+models takes the models that exist too. Import the models' modules as each process starts, next to
+creating its client:
+
+<!-- check: types -->
+```python
+models = bsonic.import_models("myapp.models")  # a package: every module under it; returns the models
+await client.ensure_indexes(*models)
+```
+
+`bsonic.import_models()` imports each module it is given, and every module and package under a
+package (which its `__init__.py` may not import), and raises `ConfigurationError` for one that
+defines no models.
+
 ## Pool size and timeouts
 
 Each in-flight operation holds a connection for the time of its round trip. The pool is **per
@@ -301,6 +320,8 @@ pools = {pool.address: (pool.connections, pool.in_use, pool.pending) for pool in
 - [ ] Indexes created by a deployment step (`ensure_indexes()`), unique fields included, before the
       code that relies on them serves; `verify_indexes()` at start-up or in the readiness check, so
       that a skipped step, or a deployment against another database, fails loudly.
+- [ ] The models' modules imported as each process starts (`bsonic.import_models()`), so that every
+      delete applies the delete rules of references and `ensure_indexes()` sees every model.
 - [ ] Write concern `majority` (the default) for data that must not be lost; reads from the primary
       unless data may be stale.
 - [ ] Handlers map `UniqueConstraintError`, `VersionConflictError`, `ValidationError`,

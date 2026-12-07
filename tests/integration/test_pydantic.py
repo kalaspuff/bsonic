@@ -284,6 +284,9 @@ async def test_delete_and_batches(models: bsonic.Client) -> None:
     deleted = await ada.delete()
     assert isinstance(deleted, Customer)
     assert await Customer.get(models, ada.id) is None
+    cy = await Customer.create(models, email="cy@example.com", name="Cy")
+    assert await cy.delete(returning=False) is True
+    assert await cy.delete(returning=False) is False
 
 
 # ---- reads ----------------------------------------------------------------------------------------

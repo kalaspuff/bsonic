@@ -830,11 +830,14 @@ class Query[M: _Persistence]:
             write, hint=self._hint, collation=self._collation, comment=self._comment
         )
 
-    async def delete(self) -> int:
+    async def delete(self, *, rules: bool = True, atomic: bool = True) -> int:
         """Deletes every document the query finds, as :meth:`Repository.delete_many` does, and returns how many.
 
         It runs no instance hooks. A polymorphic subclass's query deletes its own entities only;
-        ``hint()``, ``collation()`` and ``comment()`` go with the write.
+        ``hint()``, ``collation()`` and ``comment()`` go with the write. When references to the
+        model declare delete rules, it applies them as ``delete_many()`` does: it reads the ids
+        it deletes first, in one transaction with the delete (``rules=False`` deletes without
+        them, ``atomic=False`` applies them without a transaction).
 
         Example::
 
@@ -844,9 +847,26 @@ class Query[M: _Persistence]:
             ValueError: The query has a ``sort()``, ``skip()``, ``limit()``, a projection or any
                 other setting of a read that a delete would ignore (nothing is sent), or no
                 condition (use the repository's ``delete_many(bsonic.raw_filter({}))``).
+            ReferencedError: A reference to a document says ``on_delete="deny"`` (nothing is deleted).
+            UnsupportedTopologyError: Rules apply, and the server is standalone (say ``atomic=False``).
         """
         self._check_write("delete")
         repository = self._repository
+        applied = repository._delete_rules(repository.model_class) if rules else ()
+        if applied:
+            from bsonic._delete_rules import delete_many
+
+            with repository.client._model_span(repository.model_class, "delete"):
+                return await delete_many(
+                    repository,
+                    self._write_filter(),
+                    applied,
+                    atomic=atomic,
+                    method="delete",
+                    hint=self._hint,
+                    collation=self._collation,
+                    comment=self._comment,
+                )
         write = repository._plan_delete_many(self._write_filter())
         return await repository._send_delete_many(
             write, hint=self._hint, collation=self._collation, comment=self._comment

@@ -19,7 +19,7 @@ Type checkers then know the constructor (``User(email=..., name=...)``), the val
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, overload
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -35,6 +35,8 @@ __all__ = [
     "FieldInfo",
     "Id",
     "Indexed",
+    "OnDelete",
+    "OnDeleteRule",
     "Stored",
     "StoredName",
     "Unique",
@@ -66,6 +68,23 @@ class _Missing:
 #: No value given (a field without a default, an option left out).
 MISSING: Final[Any] = _Missing()
 
+#: What a delete of a document that a reference points to does to the documents that hold the
+#: reference (``field(on_delete=...)``, ADR 0038): ``"ignore"`` (the default) leaves them, ``"cascade"``
+#: deletes them, ``"nullify"`` sets the field to ``None``, ``"pull"`` removes the reference from a
+#: list, and ``"deny"`` refuses the delete while one holds it.
+type OnDeleteRule = Literal["ignore", "cascade", "nullify", "deny", "pull"]
+
+#: The values of :data:`OnDeleteRule`.
+ON_DELETE: Final = ("ignore", "cascade", "nullify", "deny", "pull")
+
+
+def check_on_delete(value: object, where: str) -> OnDeleteRule:
+    """``value`` as a delete rule, or ``TypeError`` naming ``where`` (``field()``, ``bsonic.OnDelete()``)."""
+    if not isinstance(value, str) or value not in ON_DELETE:
+        raise TypeError(f"{where} takes one of {', '.join(map(repr, ON_DELETE))}, got {value!r}")
+    return cast("OnDeleteRule", value)
+
+
 #: What a field is to bsonic: a plain field, the id, a value bsonic sets on writes, the date that
 #: expires the document, or a value a property computes, stored on writes (:func:`stored`).
 type Role = Literal["id", "created_at", "updated_at", "version", "ttl", "computed"]
@@ -92,6 +111,7 @@ class FieldInfo:
         "lt",
         "max_length",
         "min_length",
+        "on_delete",
         "pattern",
         "read_names",
         "repr",
@@ -127,6 +147,7 @@ class FieldInfo:
         repr: bool = True,
         role: Role | None = None,
         init: bool = True,
+        on_delete: OnDeleteRule = "ignore",
     ) -> None:
         if default is not MISSING and default_factory is not None:
             raise TypeError("a field takes default= or default_factory=, not both")
@@ -165,6 +186,7 @@ class FieldInfo:
         self.repr = repr
         self.role: Role | None = role
         self.init = init
+        self.on_delete: OnDeleteRule = check_on_delete(on_delete, "on_delete=")
 
     @property
     def has_default(self) -> bool:
@@ -175,7 +197,7 @@ class FieldInfo:
         options = ", ".join(
             f"{name}={getattr(self, name)!r}"
             for name in self.__slots__
-            if getattr(self, name) not in (None, False, (), MISSING) and name != "repr"
+            if getattr(self, name) not in (None, False, (), MISSING, "ignore") and name != "repr"
         )
         return f"FieldInfo({options})"
 
@@ -202,6 +224,7 @@ def field(
     discriminator: str | None = None,
     description: str | None = None,
     repr: bool = True,
+    on_delete: OnDeleteRule = "ignore",
 ) -> Any:
     """Declares a field of a model or an embedded document.
 
@@ -238,6 +261,13 @@ def field(
             one field that every member declares as a ``Literal`` of a value of its own is.
         description: Documentation of the field.
         repr: Show the field in ``repr()``.
+        on_delete: For a field of references (``Ref[Author]``, optional, or a list, tuple or set of
+            them): what a delete of a document it refers to does to the documents that hold it.
+            ``"ignore"`` (the default) leaves the reference dangling; ``"cascade"`` deletes them
+            (applying their own rules); ``"nullify"`` sets the field to ``None`` (an optional
+            reference); ``"pull"`` removes the reference from the list; ``"deny"`` refuses the
+            delete while one holds it (:class:`bsonic.ReferencedError`). Deletes apply the rules in
+            a transaction with the delete (see the modeling guide).
 
     Returns:
         The declaration (type checkers see the field's type).
@@ -263,6 +293,7 @@ def field(
         discriminator=discriminator,
         description=description,
         repr=repr,
+        on_delete=on_delete,
     )
 
 
@@ -598,6 +629,27 @@ class Version:
 @dataclass(frozen=True, slots=True)
 class TTL:
     """Marks the ``datetime`` (or ``datetime | None``) that expires a pydantic model's document (:func:`ttl`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class OnDelete:
+    """What a delete of a referenced document does to the pydantic model's documents that refer to it.
+
+    The marker of ``field(on_delete=...)``, for a field of references (``Ref[Author]``, optional,
+    or a list, tuple or set of them)::
+
+        class Book(bsonic.PydanticModel, collection="books"):
+            author: Annotated[bsonic.Ref[Author], bsonic.OnDelete("cascade")]
+            editor: Annotated[bsonic.Ref[Author] | None, bsonic.OnDelete("nullify")] = None
+
+    Attributes:
+        rule: ``"cascade"``, ``"nullify"``, ``"deny"``, ``"pull"`` or ``"ignore"``.
+    """
+
+    rule: OnDeleteRule
+
+    def __post_init__(self) -> None:
+        check_on_delete(self.rule, "bsonic.OnDelete()")
 
 
 @dataclass(frozen=True, slots=True)

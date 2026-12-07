@@ -280,10 +280,17 @@ await bsonic.fetch_refs(orders, Order.tags)  # one read for all their tags
 orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)
 ```
 
-- Nothing loads, saves or deletes through a reference: `fetch()` one, `fetch_refs()` many (list
+- Nothing loads or saves through a reference: `fetch()` one, `fetch_refs()` many (list
   endpoints, GraphQL DataLoaders: never `fetch()` in a loop), `lookup(Order.customer, into=...)` in
-  aggregations, save each instance, and delete what
-  refers to a document with `delete_many(Order.customer == ada)`.
+  aggregations, and save each instance.
+- Deletes follow a reference only by a delete rule on the field that refers:
+  `field(on_delete="cascade")` (`"nullify"` for `Ref[M] | None`, `"pull"` for lists, `"deny"`;
+  `bsonic.OnDelete(...)` in pydantic `Annotated`), with `index=True`. Every delete of the referenced
+  model (`delete()`, `delete_many()`, `find(...).delete()`, `tx.delete()`) applies them in one
+  transaction (a replica set; `atomic=False` on a standalone server); batches refuse them
+  (`rules=False` opts out). `"deny"` raises `bsonic.ReferencedError`. Import the models' modules at
+  start-up (`bsonic.import_models("app.models")`), or a process that never imported a referring
+  model skips its rule.
 - `fetch()` reads through the client passed, else what read the holder, else the default client;
   a dangling reference fetches `None`. `ref.value` without a fetch raises `RefNotFetchedError`.
 - Fields also take the instance or the id at run time (`Order(customer=ada)`), checked against the
@@ -526,7 +533,7 @@ bsonic.set_default_client(None)  # clears it
 | `users.put(user)` | `replaceOne` with upsert, by id | `UniqueConstraintError` |
 | `users.save(user)` / `user.save()` | new: `create()`; loaded: `updateOne` of what changed, filtered on id and version read | `DocumentNotFoundError`, `VersionConflictError` |
 | `users.update(user or id, *actions)` / `user.update(...)` | `findOneAndUpdate`, returns the stored result | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard) |
-| `users.delete(user or id)` / `user.delete()` | `findOneAndDelete`, returns what it deleted or `None` | `VersionConflictError` |
+| `users.delete(user or id)` / `user.delete()` | `findOneAndDelete`, returns what it deleted or `None` (`returning=False`: `deleteOne`, returns whether it deleted) | `VersionConflictError` |
 
 - `save()`, `update()` and `delete()` take `condition=` (`ConditionalCheckFailedError`, with the
   stored document in `.document`). Every write of a model raises `UniqueConstraintError` when a
@@ -534,6 +541,9 @@ bsonic.set_default_client(None)  # clears it
 - `update(..., returning=False)` sends `updateOne` and returns `None` (refresh before saving
   again). `update(..., upsert=True)` creates a complete document (defaults through
   `$setOnInsert`). `update()` of an instance with unsaved assignments raises `ValueError`.
+- `delete(..., returning=False)` sends `deleteOne` and returns `True`, or `False` when the document
+  was gone; the version check, `condition=`, hooks and delete rules are as without it. Use it when
+  the deleted document is not needed.
 - Instance shortcuts: `user.increment(User.visits)`, `user.decrement(...)`,
   `user.add(User.roles, "admin")`, `user.update(*actions)`, `user.refresh()`, `user.delete()`,
   `user.is_loaded`. Unbound instances (new, `copy()`, `from_document()`, unpickled) go through

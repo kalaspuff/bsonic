@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, assert_type
+from typing import Annotated, Any, assert_type
 
 import bsonic
 from bsonic import Attr, ObjectId, field
@@ -98,3 +98,50 @@ def lookups(client: bsonic.Client, loans: bsonic.Aggregation[dict[str, Any]]) ->
 
 def not_fetched(error: bsonic.RefNotFetchedError) -> tuple[LookupError, bsonic.BsonicError]:
     return error, error
+
+
+# ---- delete rules (field(on_delete=...), ADR 0038) ---------------------------------------------
+
+
+class Invoice(bsonic.Model, collection="invoices"):
+    customer: Attr[bsonic.Ref[Customer]] = field(on_delete="cascade", index=True)
+    product: Attr[bsonic.Ref[Product] | None] = field(default=None, on_delete="nullify")
+    tags: Attr[list[bsonic.Ref[Tag]]] = field(default_factory=list, on_delete="pull")
+
+
+class Hold(bsonic.Model, collection="holds"):
+    customer: Attr[bsonic.Ref[Customer]] = field(on_delete="deny")
+    # A rule is one of five literals: type checkers refuse another.
+    other: Attr[bsonic.Ref[Customer] | None] = field(default=None, on_delete="restrict")  # type: ignore[arg-type]
+
+
+class Lending(bsonic.PydanticModel, collection="lendings"):
+    person: Annotated[bsonic.Ref[Person], bsonic.OnDelete("cascade")]
+    witness: Annotated[bsonic.Ref[Person] | None, bsonic.OnDelete("nullify")] = None
+
+
+async def delete_rules(client: bsonic.Client, ada: Customer, session: bsonic.Session) -> None:
+    rule: bsonic.OnDeleteRule = "pull"
+    assert_type(bsonic.OnDelete(rule).rule, bsonic.OnDeleteRule)
+    bsonic.OnDelete("restrict")  # type: ignore[arg-type]
+    customers = client.model(Customer)
+    assert_type(await ada.delete(rules=False), Customer | None)
+    assert_type(await ada.delete(atomic=False), Customer | None)
+    assert_type(await customers.delete(ada.id, rules=True, atomic=True), Customer | None)
+    assert_type(await customers.delete_many(Customer.name == "ada", rules=False), int)
+    assert_type(await customers.find(Customer.name == "ada").delete(atomic=False), int)
+    assert_type(await customers.find_one_and_delete(Customer.name == "ada", rules=False), Customer | None)
+    await customers.batch_delete([ada], rules=False)
+    client.batch_writer().delete(ada, rules=False)
+    async with client.transaction() as tx:
+        tx.delete(ada, rules=False).delete_many(Customer.name == "bob", rules=False)
+    await customers.delete(ada, rules="no")  # type: ignore[call-overload]
+    await client.ensure_indexes(*bsonic.import_models("app.models"))  # the models, as declared_models() lists them
+    bsonic.import_models(["app.models"])  # type: ignore[arg-type]
+
+
+def referenced(error: bsonic.ReferencedError) -> bsonic.ConditionalCheckFailedError:
+    assert_type(error.model, type | None)
+    assert_type(error.field, str | None)
+    assert_type(error.target, type | None)
+    return error

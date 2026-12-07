@@ -462,13 +462,34 @@ Reads that return dicts (`Collection.find()`) raise `InvalidResponseError` for i
 | `save(user)`, new instance | `create()`: a new instance never overwrites a document | as `create()` |
 | `save(user)`, loaded instance | `updateOne` of what changed, filtered on the id and the version read | `DocumentNotFoundError` (gone), `VersionConflictError` (written by another writer since) |
 | `update(user or id, *actions)` | `findOneAndUpdate`, returning the document after the update | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard, or a rule across fields) |
-| `delete(user or id)` | `findOneAndDelete`, returning the deleted document, or `None` when it was gone | `VersionConflictError` |
+| `delete(user or id)` | `findOneAndDelete`, returning the deleted document, or `None` when it was gone (`returning=False`: `deleteOne`, returning whether it deleted it); with the [delete rules](modeling.md#delete-rules) of references to the model, in one transaction with their writes | `VersionConflictError`, `ReferencedError` (a reference's `on_delete="deny"`) |
 
 Every write of a model raises `UniqueConstraintError` when a unique index refuses a value
 ([Unique fields](#unique-fields)). `save()`, `update()` and `delete()` take `condition=`, a condition the document must meet; when
 it does not hold, the write raises `ConditionalCheckFailedError`, with the stored document in
 `.document`. When a write's filter matches nothing, one read by id tells which error to raise:
 the extra read happens only on failure.
+
+A delete of a model that fields of references declare [delete rules](modeling.md#delete-rules) for
+(`field(on_delete="cascade")`, ...) applies them in one transaction with it: the session's, when
+it runs in one, else its own, which a standalone server refuses (`UnsupportedTopologyError`).
+`delete(..., rules=False)` deletes without them, and `atomic=False` applies them without a
+transaction. A model that no rule refers to deletes with its one command.
+
+`delete(..., returning=False)` sends `deleteOne` rather than `findOneAndDelete`, for a caller that
+only wants the document gone: no document comes back to decode, and it returns `True`, or `False`
+when the document was gone already. The rest is `delete()`'s: the filter holds the version an
+instance was read with and `condition=` (a refusal raises as without it), the `before_delete` and
+`after_delete` hooks run with the instance, and the delete rules apply. Only the `after_load`
+hooks of the document a delete returns have none to run on, and a delete by id of a sharded model
+needs no shard key on MongoDB 7.0, as `deleteOne` by `_id` does not.
+
+<!-- check -->
+```python
+leaving = await users.create(User(email="leaving@example.com", name="Leaving"))
+assert await users.delete(leaving.id, returning=False)  # deleteOne: True, it deleted the document
+assert not await leaving.delete(returning=False)  # False: it was gone already
+```
 
 `create()`, `put()` and `save()` run the `before_save` hooks and the model validators, set
 `created_at` (on creation), `updated_at` and a new `version`, and bind the instance. The times come
@@ -622,7 +643,7 @@ primary, and settles it:
 | `create()` | has the version it set, or (no version) is the document it sent | returns without writing |
 | `save()` or `put()` of a versioned model | has the version it set | `save()` writes what changed since, if anything |
 | `update()` of a versioned model | has the version it set | returns the document read, without writing, when its actions are the same |
-| `delete()` | is gone | returns `None` |
+| `delete()` | is gone | returns `None` (`returning=False`: `False`) |
 
 A write that was applied leaves the instance as it would have (bound, with its automatic fields, or
 with the document an update returned), and its `after_*` hooks run then, once. Fields changed on the
@@ -717,7 +738,10 @@ default, as MongoDB does
 ([Reading and writing](reading-and-writing.md#updating-replacing-and-deleting)). The guards of
 their actions join the filter: a document whose field an action would take out of its bounds is not
 matched. `delete_many()` needs a condition; `bsonic.raw_filter({})` deletes every document of the
-model. `update_many()` and `delete_many()` are not retryable writes. They settle nothing: a write
+model. `delete_many()`, `find(...).delete()` and `find_one_and_delete()` apply the [delete
+rules](modeling.md#delete-rules) of references to the model as `delete()` does: a delete by filter
+reads the ids of what it deletes first, in the same transaction (`rules=False` and `atomic=False`
+as there). `update_many()` and `delete_many()` are not retryable writes. They settle nothing: a write
 by filter whose outcome is unknown raises `WriteOutcomeUnknownError`, and reading the documents is
 up to the caller.
 
@@ -803,6 +827,10 @@ refused document too, for a quarter of the client's CPU.
   cannot be prepared, nothing is sent, but the writes found applied are done: a batch writer
   counts them in its result, and the exception of `batch_create()`, `batch_put()` or
   `batch_delete()` names them in a note.
+- **Delete rules.** A batch cannot apply the [delete rules](modeling.md#delete-rules) of references
+  (its writes each have their own outcome): `batch_delete()` and `batch.delete()` of a model that
+  rules apply to raise `ValueError` before anything is sent. Delete such documents with `delete()`
+  or in a transaction, or say `rules=False` to delete them without the rules.
 - **Answered is settled.** [Middleware](observability.md#middleware) that raises after the server
   answered does not make the writes look unsent: they are settled from the answer (bound, hooks
   run, counted in the result), a batch writer does not queue them again, and the exception is raised

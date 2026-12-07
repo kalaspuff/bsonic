@@ -255,9 +255,12 @@ what exists, and links to the docs.
   nothing a forked child does may wait for a lock or a value that another thread of the parent
   may have been holding or making at the moment of fork() (docs/architecture.md, invariant 9).
 * Long timeouts in tests; `time.sleep` in async code; global mutable state in Python modules. The
-  one exception is the process-wide default client of `bsonic.set_default_client()` (`_default` in
-  `client.py`, [ADR 0026](docs/adr/0026-a-default-client-for-model-calls.md)); add no other, and
-  keep that one a single reference that an assignment replaces.
+  exceptions are the process-wide default client of `bsonic.set_default_client()` (`_default` in
+  `client.py`, [ADR 0026](docs/adr/0026-a-default-client-for-model-calls.md)) and the cache of the
+  delete rules that model classes declare (`_generation` and `_found` in `_delete_rules.py`,
+  [ADR 0038](docs/adr/0038-delete-rules-of-references.md)), which holds what the classes that exist
+  declare and which no application sets; add no other, and keep each a single reference that an
+  assignment replaces.
 * Logging document contents or key values (they may contain personal data).
 * Weakening validation to make a test pass.
 * Committing MongoDB binaries, or anything under `spikes/` into the build, lint or CI.

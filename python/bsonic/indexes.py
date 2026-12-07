@@ -29,7 +29,17 @@ if TYPE_CHECKING:
     from bsonic.collection import Collection
     from bsonic.models import _Persistence
 
-__all__ = ["IndexEntry", "IndexLint", "IndexReport", "IndexWarning", "ShardKey", "declared_models", "desc", "hashed"]
+__all__ = [
+    "IndexEntry",
+    "IndexLint",
+    "IndexReport",
+    "IndexWarning",
+    "ShardKey",
+    "declared_models",
+    "desc",
+    "hashed",
+    "import_models",
+]
 
 #: MongoDB's limits: indexes per collection (``_id_`` included) and keys per compound index.
 MAX_INDEXES: Final = 64
@@ -111,6 +121,52 @@ def declared_models(
     return tuple(found)  # type: ignore[arg-type]  # models, all of them
 
 
+def import_models(*modules: str) -> tuple[type[_Persistence], ...]:
+    """Imports the modules that define an application's models, packages with their submodules, and returns the models.
+
+    A model is known to bsonic once its class is created, so once its module is imported: the
+    delete rules of references (``field(on_delete=...)``) are those of the models that exist,
+    and ``ensure_indexes()`` without models ensures those. Call it as the application, a worker or
+    a script starts, so that a delete of an ``Author`` applies the rule of ``Book.author`` even
+    where nothing imported the module of ``Book`` (ADR 0038).
+
+    Example::
+
+        bsonic.import_models("myapp.models")  # myapp/models/__init__.py, books.py, authors.py, ...
+
+    Args:
+        modules: Module names. A package is imported with every module and package under it.
+
+    Returns:
+        The models those modules define (``declared_models(module=modules)``).
+
+    Raises:
+        ImportError: A module cannot be imported (raised as the import raised it).
+        ConfigurationError: No module was named, or one defines no models.
+    """
+    import importlib
+    import pkgutil
+
+    from bsonic.errors import ConfigurationError
+
+    if not modules:
+        raise ConfigurationError("import_models() needs the names of the modules that define the models")
+    for name in modules:
+        if not isinstance(name, str):
+            raise TypeError(f"import_models() takes module names, got {name!r}")
+        module = importlib.import_module(name)
+        path = getattr(module, "__path__", None)
+        if path is not None:  # a package: its submodules, which a package's __init__ may not import
+            for found in pkgutil.walk_packages(path, prefix=f"{module.__name__}."):
+                importlib.import_module(found.name)
+        if not declared_models(module=name):
+            raise ConfigurationError(
+                f"import_models(): {name!r} defines no models: name the modules (or packages) that define them "
+                "(models defined inside functions do not count)"
+            )
+    return declared_models(module=modules)
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class ShardKey:
     """The shard key of a sharded model, a class attribute of the class that declares the collection.
@@ -163,12 +219,18 @@ class IndexWarning(UserWarning):
     """The category of the warnings that ``client.ensure_indexes()`` and ``plan_indexes()`` give about declared indexes.
 
     An index that starts with the id (it is unique already, so no query needs the index to find
-    a document by it), and an index that another one of the model starts with (the longer one
-    serves every query the shorter one does). They are warnings, not refusals: the indexes are
-    created. Silence one with ``Index(..., allow="id_prefix")`` or ``allow="redundant"``, or all of
-    them with ``warnings.filterwarnings("ignore", category=bsonic.IndexWarning)``;
-    ``report.warnings`` lists them either way.
+    a document by it), an index that another one of the model starts with (the longer one
+    serves every query the shorter one does), and a field with a delete rule that no index starts
+    with (each delete of what it refers to reads the collection to apply it). They are warnings,
+    not refusals: the indexes are created. Silence one with ``Index(..., allow="id_prefix")`` or
+    ``allow="redundant"``, or all of them with ``warnings.filterwarnings("ignore",
+    category=bsonic.IndexWarning)``; ``report.warnings`` lists them either way.
     """
+
+
+#: What the index lint finds: what ``Index(allow=...)`` silences, and a delete rule's field
+#: without an index (``"delete_rule"``), which has no index to say it on.
+type LintFinding = LintCode | Literal["delete_rule"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,16 +239,18 @@ class IndexLint:
 
     Attributes:
         collection: The collection's full name (``"app.users"``).
-        index: The index's name.
+        index: The index's name (``"delete_rule"``: the name of the missing one, as
+            ``field(index=True)`` names it).
         code: ``"id_prefix"`` (the index starts with the id) or ``"redundant"`` (another index
-            starts with its keys): what ``Index(allow=...)`` silences.
+            starts with its keys), which ``Index(allow=...)`` silences, or ``"delete_rule"`` (a
+            field declares a delete rule, ``field(on_delete=...)``, and no index starts with it).
         message: What is wrong, and what to do about it.
-        other: The index that makes it redundant (``None`` for ``"id_prefix"``).
+        other: The index that makes it redundant (``None`` for the others).
     """
 
     collection: str
     index: str
-    code: LintCode
+    code: LintFinding
     message: str
     other: str | None = None
 
@@ -835,6 +899,34 @@ def lint_indexes(
     return found
 
 
+def lint_rules(collection: str, model: type, declared: Sequence[DeclaredIndex]) -> list[IndexLint]:
+    """The fields of the models of ``model``'s collection that declare a delete rule, and that no index starts with.
+
+    A delete of a document they refer to looks for the documents that hold it by the field (each
+    delete, for each rule): without an index, that is a scan of the collection. Hidden indexes
+    do not count (the query planner ignores them); a partial one does.
+    """
+    from bsonic._delete_rules import held_by
+    from bsonic._schema import schema_of
+
+    found: list[IndexLint] = []
+    for rule in held_by(collection_root(model)):
+        if rule.stored == "_id" or any(index.keys[0][0] == rule.stored and not index.hidden for index in declared):
+            continue
+        name = f"{rule.stored}_1"
+        holder = rule.holder()
+        pydantic = holder is not None and schema_of(holder).pydantic is not None
+        declare = "Annotated[..., bsonic.Indexed()]" if pydantic else "field(index=True)"
+        message = (
+            f"{rule.where} declares on_delete={rule.action!r}, and no index of {collection} starts with "
+            f"{rule.stored}, so each delete of what it refers to reads the whole collection to apply the rule: declare "
+            f"{declare} on it (or a bsonic.Index that starts with it), or silence the warning with "
+            "warnings.filterwarnings('ignore', category=bsonic.IndexWarning)"
+        )
+        found.append(IndexLint(collection, name, "delete_rule", message))
+    return found
+
+
 def _shard_keys(model: type) -> tuple[tuple[str, int | str], ...]:
     """The stored keys of the shard key of a model's collection that an index of its own supports.
 
@@ -901,9 +993,9 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
         seen.add(collection.full_name)
         declared = model_indexes(model)
         existing = {index["name"]: index for index in await collection.list_indexes()}
-        plan = _CollectionPlan(
-            collection, [], [], [], [], [], lint_indexes(collection.full_name, declared, _shard_keys(model))
-        )
+        lint = lint_indexes(collection.full_name, declared, _shard_keys(model))
+        lint.extend(lint_rules(collection.full_name, model, declared))
+        plan = _CollectionPlan(collection, [], [], [], [], [], lint)
         if type.__getattribute__(model, "__bsonic_options__").change_stream_images:
             info = await _collection_info(collection)
             plan.exists = info is not None
