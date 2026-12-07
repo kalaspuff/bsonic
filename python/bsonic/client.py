@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Self, Unpack, overload, o
 from urllib.parse import unquote
 
 from bsonic import _core
-from bsonic._core import CoreClient, MemoryStore
+from bsonic._core import CoreClient, MemoryStore, ObjectId
 from bsonic._utils import LoopLocal, count, seconds
 from bsonic.change_stream import (
     ChangeStream,
@@ -32,6 +32,7 @@ from bsonic.concerns import (
 from bsonic.database import Database
 from bsonic.database import _check_name as _check_database_name
 from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
+from bsonic.gridfs import DEFAULT_CHUNK_SIZE
 from bsonic.middleware import Request, Response
 from bsonic.results import MetricsSnapshot, ServerVersion
 from bsonic.session import DEFAULT_TRANSACTION_TIMEOUT, Session, TransactionReadConcern
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from bsonic.changes import ModelChangeStream, ModelWatchOptions
     from bsonic.collection import Collection
     from bsonic.concerns import Concerns
+    from bsonic.gridfs import GridFSBucket
     from bsonic.indexes import IndexReport
     from bsonic.middleware import Middleware
     from bsonic.models import _Persistence
@@ -205,6 +207,8 @@ class Client:
             _uri_database(uri) if default_database is None else _check_database_name(default_database)
         )
         self._repositories: dict[type, Repository[Any]] = {}
+        # The GridFS buckets (database, name) whose indexes the first write checked.
+        self._gridfs_ready: set[tuple[str, str]] = set()
         # A mode's name and a level are checked with the other settings (ConfigurationError).
         if isinstance(read_preference, ReadPreference):
             preference: dict[str, Any] | None = dict(read_preference.to_core())
@@ -828,6 +832,74 @@ class Client:
             ConfigurationError: The connection string names no database (``mongodb://host/app``).
         """
         return self._database_of(None, f"client.collection({name!r})").collection(self._physical_name(name))
+
+    @overload
+    def gridfs(
+        self,
+        name: str = "fs",
+        *,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> GridFSBucket[ObjectId]: ...
+    @overload
+    def gridfs[I](
+        self,
+        name: str = "fs",
+        *,
+        id_type: type[I],
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> GridFSBucket[I]: ...
+    def gridfs(
+        self,
+        name: str = "fs",
+        *,
+        id_type: type[Any] = ObjectId,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> GridFSBucket[Any]:
+        """The GridFS bucket of the logical name ``name`` in the default database: files stored in chunks.
+
+        Nothing is sent. Its collections are ``<name>.files`` and ``<name>.chunks``, the bucket's
+        name being the collection name of ``name`` (``collection_prefix`` and
+        ``collection_names`` apply, as they do to :meth:`collection`). ``database.gridfs(name)``
+        is the bucket of another database. See :class:`~bsonic.GridFSBucket`.
+
+        Example::
+
+            avatars = client.gridfs("avatars")
+            file_id = await avatars.upload("ada.png", data)
+
+        Args:
+            name: The bucket's logical name (``"fs"``, the drivers' default).
+            id_type: The type of its files' ids: :class:`~bsonic.ObjectId` (the default), ``str``,
+                ``int``, ``uuid.UUID``, or ``object`` for any value BSON stores.
+            chunk_size: The size of the chunks of the files it uploads, in bytes (255 KiB by
+                default, as the drivers').
+            read_preference: Which members serve its reads (default: the client's).
+            read_concern: The read concern level of its reads (default: the client's).
+            write_concern: How its writes are acknowledged (default: the client's).
+
+        Raises:
+            ConfigurationError: The connection string names no database (``mongodb://host/app``).
+            TypeError: An ``id_type`` other than those, or a setting of the wrong type.
+            ValueError: An invalid name, chunk size or setting.
+        """
+        database = self._database_of(None, f"client.gridfs({name!r})")
+        return database.gridfs(
+            self._physical_name(name),
+            id_type=id_type,
+            chunk_size=chunk_size,
+            read_preference=read_preference,
+            read_concern=read_concern,
+            write_concern=write_concern,
+        )
 
     def model[M: _Persistence](self, model: type[M], /) -> Repository[M]:
         """The typed operations of a model on this client: a :class:`~bsonic.Repository`.
