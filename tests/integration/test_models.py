@@ -674,3 +674,15 @@ async def test_an_upsert_whose_default_reads_what_the_filter_fixes_says_what_it_
     start = datetime(2026, 1, 1, tzinfo=UTC)
     with pytest.raises(ValueError, match=r"the default of ends_at reads 'starts_at', which an upsert does not give it"):
         await repository.update_many(Plan.starts_at == start, Plan.months.set(2), upsert=True)
+
+
+class Keyed(bsonic.Model, collection="keyed"):
+    id: Attr[str] = bsonic.id_field(default_factory=lambda values: values["code"])
+    note: Attr[str] = "x"
+
+
+async def test_an_upsert_by_filter_whose_id_default_reads_a_value_says_what_it_does_not_give(
+    models: bsonic.Client,
+) -> None:
+    with pytest.raises(ValueError, match=r"the default of id reads 'code', which an upsert does not give it"):
+        await models.model(Keyed).update_many(Keyed.note == "x", Keyed.note.set("y"), upsert=True)
