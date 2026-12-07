@@ -19,7 +19,7 @@ does all of a command's work on the loop's thread, and sleeps once per command, 
 
 Within the current design, nothing that the spike tried removes a wake-up for less CPU than it
 costs ([#138](https://github.com/kalaspuff/bsonic/issues/138) removed the avoidable ones): a
-worker that spins for the next call costs 23 to 33 µs more per command, a current-thread runtime
+worker that spins for the next call costs 19 to 42 µs more per call, a current-thread runtime
 on a thread of its own saves nothing repeatable for a command made alone, outcomes are already
 batched, and the driver's own tasks wake no other thread with one worker. Sending the command from
 the loop's thread and leaving the reply to the worker saves nothing either: the connection's

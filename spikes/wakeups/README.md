@@ -95,7 +95,8 @@ the worker): there the cost per call is the work, 31 µs.
 (CPU per call, median of 3 runs that took turns: `results/matrix1`.)
 
 - **Spinning before parking** (the worker, having finished a call, spins up to N µs for the next
-  one before it sleeps) costs 23 to 33 µs more per command: the next call comes 30 µs or more
+  one before it sleeps) costs 19 to 42 µs more per call (`find_one` 23 and 33 µs with spins of 20
+  and 50 µs, `insert_one` 19 and 27 µs, a find of 100 21 and 42 µs): the next call comes 30 µs or more
   later (the loop must wake, build the result and run the caller's Python first), so the spin
   burns more than the wake-up it sometimes saves. The time per call does not improve either.
 - **Waking the loop only when it is not polling** and **batching completions** are what main does
