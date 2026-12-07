@@ -327,6 +327,21 @@ class _Unreadable:
         self.token = token
 
 
+def _event_token(data: bytes) -> ResumeToken | None:
+    """The resume token (``_id``) of an event that does not decode as a whole, read from its bytes.
+
+    The server writes ``_id`` first, as a document of a hex string: that is read without the rest of
+    the event, whatever is wrong with it. ``None`` when the event does not start with one.
+    """
+    if data[4:9] != b"\x03_id\x00" or len(data) < 13:
+        return None
+    size = int.from_bytes(data[9:13], "little")
+    try:
+        return _token(_core.decode(data[9 : 9 + size]))
+    except InvalidResponseError:
+        return None
+
+
 def _readable(batch: RawBatch) -> list[Document | _Unreadable]:
     """The events of a batch, decoded; one that cannot be (a string that is not valid UTF-8) is left to its own read.
 
@@ -342,12 +357,10 @@ def _readable(batch: RawBatch) -> list[Document | _Unreadable]:
         try:
             events.append(_core.decode(data))
         except InvalidResponseError as error:
-            try:  # the event's token, when the rest of the event reads (its documents are left as bytes)
-                token = _token(_core.decode_change(data)[0].get("_id"))
-            except InvalidResponseError:
-                token = None
+            token = _event_token(data)
+            past = ", and its resume_token is past it" if token is not None else " (its token could not be read)"
             problem = InvalidResponseError(
-                f"a change event cannot be read ({error}); the stream goes on after it, and its resume_token is past it"
+                f"a change event cannot be read ({error}); the stream goes on after it{past}"
             )
             events.append(_Unreadable(problem, token))
     return events

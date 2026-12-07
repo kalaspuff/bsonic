@@ -210,3 +210,31 @@ async def test_the_opening_batch_of_a_stream_resumed_at_an_unreadable_event_does
     await stream.start()  # the error comes with the event, not with opening the stream
     with pytest.raises(bsonic.InvalidResponseError):
         await anext(stream)
+
+
+async def test_the_token_moves_past_an_event_that_is_unreadable_outside_its_documents() -> None:
+    # The invalid string is in a field name of the event itself, which no part of it can be read without.
+    bad = bytes(_core.encode({**event(2), "removedFields": ["MARKER"]})).replace(b"MARKER", b"ab\xff\xfe!!")
+    with pytest.raises(bsonic.InvalidResponseError):
+        _core.decode(bad)
+    with pytest.raises(bsonic.InvalidResponseError):
+        _core.decode_change(bad)
+    stream = raw_scripted(([encoded(1), bad, encoded(3)], {"_data": "after-3"}))
+    await stream.start()
+    await anext(stream)
+    with pytest.raises(bsonic.InvalidResponseError, match=r"resume_token is past it"):
+        await anext(stream)
+    assert stream.resume_token == {"_data": "event-2"}  # past it, as the error says
+    assert (await anext(stream))["documentKey"] == {"_id": 3}
+
+
+async def test_an_event_that_does_not_start_with_its_token_leaves_the_token_where_it_was() -> None:
+    bad = bytes(_core.encode({"operationType": "insert", "_id": {"_data": "event-2"}, "x": "MARKER"})).replace(
+        b"MARKER", b"ab\xff\xfe!!"
+    )
+    stream = raw_scripted(([encoded(1), bad, encoded(3)], {"_data": "after-3"}))
+    await stream.start()
+    await anext(stream)
+    with pytest.raises(bsonic.InvalidResponseError, match=r"its token could not be read"):
+        await anext(stream)
+    assert stream.resume_token == {"_data": "event-1"}
