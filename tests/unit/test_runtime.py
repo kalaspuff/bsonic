@@ -368,10 +368,15 @@ def test_loops_closing_while_other_threads_register(new_loop: Callable[[], async
 #: A child stuck where Python cannot interrupt it (a lock taken in fork()'s own hooks, which run
 #: before ``os.fork()`` returns) prints the Python stack of each of its threads when the wait ends.
 FORKING = """
-import faulthandler, os, signal, sys, time, warnings
+import asyncio, faulthandler, os, signal, sys, time, warnings
 
 warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
 faulthandler.register(signal.SIGUSR1, all_threads=True)  # inherited by the children
+
+# The first new event loop of a process makes asyncio's event loop policy under a lock (held while
+# it imports the policy's class): make it now, before any thread starts, so that no fork() lands in
+# that window and leaves a child where the policy is not made and the lock is held by no one alive.
+asyncio.new_event_loop().close()
 
 
 def wait_for_child(pid, timeout=10.0):
