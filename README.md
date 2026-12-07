@@ -220,7 +220,7 @@ same server, with documents of 10 fields and an embedded document:
 | insert 1,000 in one call | 6.6 ms | 8.3 ms | 3.8 ms | 11.9 ms | 7.5 ms |
 
 "bsonic + pydantic" reads `bsonic.PydanticModel`s that bsonic builds as `model_construct()` does
-(those that pydantic validates on reads take 468 ms for 100,000); writes include building the
+(those that pydantic validates on reads take 616 ms for 100,000); writes include building the
 objects, which bsonic's models and pydantic's check as they are made.
 
 Against the other ODMs, on the same documents and server, client CPU per call (the
