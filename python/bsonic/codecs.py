@@ -293,7 +293,7 @@ def type_codec(cls: type) -> Codec[Any] | None:
 
 
 def register_codec[T](cls: type[T], codec: Codec[T]) -> None:
-    """Stores the values of the class ``cls`` with ``codec``, wherever they appear: for a class the application does not own.
+    """Stores the values of ``cls`` with ``codec`` wherever they appear: for a class the application does not own.
 
     A class of the application's own declares its codec on itself instead
     (``__bsonic_codec__ = MoneyCodec()``), which needs no registration. Either way, every field

@@ -177,7 +177,7 @@ async def test_fields_store_the_type_by_its_codec_at_any_depth() -> None:
             "loose": {"when": 11},  # an Any value too: by its type's codec
         }
         assert await client.model(Event).collection.count_documents({"at": {"$type": "long"}}) == 1
-        read = await client.model(Event).get(event.id)
+        read = await client.model(Event).get_or_raise(event.id)
         assert read.at == Millis(1)
         assert read.many == [Millis(3), Millis(4)]
         assert read.unique == {Millis(5)}
@@ -449,16 +449,16 @@ def pydantic_models() -> tuple[type[Any], type[Any]]:
     class Part(pydantic.BaseModel):
         model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
         at: Millis
-        foreign: list[Foreign] = []
+        foreign: list[Foreign] = pydantic.Field(default_factory=list)
 
     class Order(bsonic.PydanticModel, collection="type_codec_orders"):
         model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
         at: Millis
         maybe: Millis | None = None
-        many: list[Millis] = []
-        by: dict[str, Foreign] = {}
+        many: list[Millis] = pydantic.Field(default_factory=list)
+        by: dict[str, Foreign] = pydantic.Field(default_factory=dict)
         part: Part | None = None
-        parts: list[Part] = []
+        parts: list[Part] = pydantic.Field(default_factory=list)
         stamp: Stamp | None = None
         text: Annotated[Millis | None, bsonic.UseCodec(TextCodec())] = None
 
@@ -492,7 +492,7 @@ async def test_pydantic_fields_store_the_type_by_its_codec_at_any_depth() -> Non
             "stamp": 6,  # the codec of its type, not pydantic's JSON form ("6ms")
             "text": "7",  # the field's own codec wins
         }
-        read = await repo.get(order.id)
+        read = await repo.get_or_raise(order.id)
         assert read == order
         assert await repo.find(bsonic.attr(order_model.at) >= Millis(1)).count() == 1
         assert await repo.find(bsonic.attr(order_model.stamp) == Stamp(6)).count() == 1
