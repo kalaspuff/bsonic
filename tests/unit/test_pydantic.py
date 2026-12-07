@@ -1405,6 +1405,31 @@ def test_none_is_taken_and_code_assigns_the_fields_bsonic_sets() -> None:
     assert (stamped.created, stamped.version) == (at, "v1")
 
 
+def test_a_nested_model_under_a_field_of_one_of_its_names_is_checked_too() -> None:
+    class Body(BaseModel):
+        name: Stamped  # the name of one of Stamped's own fields
+
+    with pytest.raises(pydantic.ValidationError, match=r"`created` is not input"):
+        Body.model_validate({"name": {"name": "a", "created": "2024-01-01T00:00:00Z"}})
+    with pytest.raises(pydantic.ValidationError, match=r"from_document\(\)"):
+        Body.model_validate({"name": {"name": "a", "_id": str(ObjectId())}})
+
+
+async def test_assigning_an_undeclared_attribute_of_a_written_instance_works() -> None:
+    class Noted(bsonic.PydanticModel, collection="noted_inputs"):
+        model_config = pydantic.ConfigDict(extra="allow")
+        name: str
+        created: Annotated[datetime | None, bsonic.CreatedAt()] = None
+
+    async with memory_client() as client:
+        noted = await Noted.create(client, name="a")
+        assert noted.created is not None
+        noted.note = "x"  # pydantic validates the instance's whole state, created included
+        assert noted.note == "x"  # pyrefly: ignore[missing-attribute]
+        noted.name = "b"
+        assert noted.name == "b"
+
+
 async def test_reads_refills_and_revalidation_take_the_fields_bsonic_set() -> None:
     async with memory_client() as client:
         stamped = await Stamped.create(client, name="a")

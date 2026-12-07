@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import collections.abc
 import contextlib
+import contextvars
 import copy as _copy
 import datetime as _dt
 import enum
@@ -682,6 +683,10 @@ def _automatic_inputs(cls: type) -> dict[str, str]:
 #: The validation context of what bsonic read or wrote (an empty mapping, as no context would be to a
 #: validator that reads one): its check of input keys passes it.
 _TRUSTED: Final = types.MappingProxyType({})
+
+#: The class of the instance whose attribute is being assigned (``validate_assignment=True`` hands
+#: its before-validators the instance's whole state, which is code, not input).
+_ASSIGNING: Final[contextvars.ContextVar[type | None]] = contextvars.ContextVar("bsonic_assigning", default=None)
 
 
 def _trusted_validator(cls: Any) -> Callable[..., Any]:
@@ -1518,6 +1523,13 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         # pydantic's mark of its own `__init__`: `model_validate()` and nested models skip it.
         __init__.__pydantic_base_init__ = True
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        token = _ASSIGNING.set(type(self))
+        try:
+            super().__setattr__(name, value)
+        finally:
+            _ASSIGNING.reset(token)
+
     @model_validator(mode="before")
     @classmethod
     def _refuse_stored_input(cls, data: Any, info: ValidationInfo) -> Any:
@@ -1525,10 +1537,9 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         # (a request body): the stored key of the id, and the fields bsonic sets, are not input. A
         # stored document has `from_document()`; bsonic's own reads and refills validate without
         # this check (`_trusted_validator`).
-        # What bsonic read or wrote comes with its context (_TRUSTED). An assignment
-        # (validate_assignment=True) names the model's own field it assigns: that is code, not
-        # input. A nested model's validation names the field of the model around it.
-        if info.context is _TRUSTED or (info.field_name is not None and info.field_name in cls.__pydantic_fields__):
+        # What bsonic read or wrote comes with its context (_TRUSTED), and an assignment to an
+        # instance of the class (its whole state, the fields bsonic set included) is code.
+        if info.context is _TRUSTED or _ASSIGNING.get() is cls:
             return data
         if type(data) is not dict and not isinstance(data, collections.abc.Mapping):
             return data
