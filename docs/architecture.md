@@ -18,6 +18,7 @@ recorded in [docs/adr](adr/README.md).
 │  expressions.py Path, Attr, Condition, UpdateAction: typed paths, filters,   │
 │                sort keys and updates, compiled against the model's schema    │
 │  _schema.py    each field's type and checks, and the class's plan            │
+│  schema.py     schema_of(): a read-only description of a class (ADR 0043)    │
 │  repository.py Repository: a model's reads and writes, conditional by id     │
 │  batch.py      BatchWriter: many writes in one call, an outcome each         │
 │  transactions.py Transaction: writes of models, sent in one transaction      │
@@ -568,6 +569,7 @@ These are relied upon across layers; tests cover each of them.
 | Request validation | `crates/bsonic-core/src/validate.rs`, `python/bsonic/collection.py` (arguments) |
 | BSON ⇄ Python | `crates/bsonic-py/src/codec.rs`, `python/bsonic/types.py` |
 | Model classes, fields and validation | `python/bsonic/models.py`, `python/bsonic/attributes.py`, `python/bsonic/_schema.py` |
+| The public description of a model class (`bsonic.schema_of()`) | `python/bsonic/schema.py` |
 | Pydantic models | `python/bsonic/_pydantic.py` (and the `pydantic` parts of the plan, decoder and encoder) |
 | Model documents ⇄ instances | `crates/bsonic-py/src/{plan,decoder,encoder,instance}.rs` |
 | Typed paths, conditions, sort keys and update actions | `python/bsonic/expressions.py` |

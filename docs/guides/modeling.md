@@ -1301,6 +1301,43 @@ class Order(bsonic.Model, collection="orders", change_stream_images=True):
     status: Attr[str]
 ```
 
+## Describing a model
+
+`bsonic.schema_of(Model)` returns what a model class declares as frozen, read-only data, the same for
+native and pydantic models and for embedded documents ([ADR 0043](../adr/0043-schema-of-describes-what-a-model-declares.md)):
+tools that work on any model use it (admin pages, serializers, documentation, API layers that decide
+what a client may sort by). It does no I/O and holds no private objects of bsonic's.
+
+<!-- check: alone -->
+```python
+from bsonic import Attr, field
+
+
+class Account(bsonic.Model, collection="accounts"):
+    email: Attr[str] = field(unique=True, max_length=80)
+    age: Attr[int | None] = field(default=None, ge=0)
+
+
+schema = bsonic.schema_of(Account)
+schema.collection  # "accounts"
+schema.id  # "id"
+email = schema.fields["email"]  # a FieldSchema, by Python name
+email.stored_name, email.type.kind, email.unique, email.max_length  # ("email", "str", True, 80)
+schema.fields["age"].type.nullable  # True: `int | None` is the kind "int", nullable
+[index.name for index in schema.indexes]  # ["email_1"]
+print(schema)  # a table of the fields, the indexes, the shard key and the entities
+```
+
+| Part | What it holds |
+| --- | --- |
+| `ModelSchema` | `cls`, `kind` (`"model"` or `"document"`), `collection`, `database`, `id`, `fields`, `properties` (stored properties), `indexes`, `shard_key`, `entity`, `type_attribute`, `entities` and the class options |
+| `FieldSchema` | `name`, `stored_name`, `type`, `declared_in`, `required`, `default` / `default_factory`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt`, `subtype`, `validators`), `unique`, `index`, `immutable`, `secret`, `read_names`, `on_delete`, `reference`, `description` |
+| `TypeSchema` | `kind` (`"str"`, `"list"`, `"document"`, `"union"`, `"enum"`, `"ref"`, `"codec"`, ...), `name`, `nullable`, `bson` (the BSON types it is stored as), and by kind `element`, `members`, `classes`, `model`, `enum`, `values`, `codec` |
+| `IndexSchema`, `ShardKeySchema` | The indexes `ensure_indexes()` creates (stored keys, unique, TTL, partial filter, who declares them) and the shard key |
+
+The result is a snapshot built on each call (keep it when you call often); it cannot change the
+class, and its mappings and dataclasses are read-only.
+
 ## Instances
 
 | | |

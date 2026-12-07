@@ -218,3 +218,28 @@ def default_client(client: Client, session: bsonic.Session) -> None:
     bsonic.set_default_client(session)  # type: ignore[arg-type]
     assert_type(bsonic.current_client(), Client)
     assert_type(bsonic.current_client().transaction(), bsonic.Transaction)
+
+
+class Described(bsonic.Model, collection="described"):
+    name: Attr[str] = bsonic.field(unique=True)
+
+
+def descriptions() -> None:
+    schema = bsonic.schema_of(Described)
+    assert_type(schema, bsonic.ModelSchema)
+    assert_type(schema.cls, type)
+    assert_type(schema.collection, str | None)
+    assert_type(schema.fields, Mapping[str, bsonic.FieldSchema])
+    assert_type(schema.indexes, tuple[bsonic.IndexSchema, ...])
+    assert_type(schema.shard_key, bsonic.ShardKeySchema | None)
+    field = schema.fields["name"]
+    assert_type(field.type, bsonic.TypeSchema)
+    assert_type(field.type.kind, bsonic.schema.TypeKind)
+    assert_type(field.stored_name, str)
+    assert_type(field.unique, bool)
+    assert_type(field.max_length, int | None)
+    assert_type(field.type.element, bsonic.TypeSchema | None)
+    assert_type(schema.indexes[0].keys, tuple[tuple[str, int | str], ...])
+    assert_type(bsonic.schema_of(Described) is schema, bool)
+    bsonic.schema_of(Described(name="a"))  # type: ignore[arg-type]
+    schema.collection = "other"  # type: ignore[misc]

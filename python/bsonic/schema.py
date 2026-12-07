@@ -1,0 +1,590 @@
+"""``bsonic.schema_of(Model)``: what a model class declares, as plain data for tools (ADR 0043).
+
+A :class:`ModelSchema` is a frozen description of a ``bsonic.Model``, a ``bsonic.Document``, a
+``bsonic.PydanticModel`` or a plain pydantic model that one embeds: the collection and database,
+the id, every field with its stored name, type, default, constraints and options, the stored
+properties, the indexes and the shard key, and for polymorphic models the entities. It is a view:
+no I/O, nothing it holds can change a model, and a class's own private structures (plans, checks)
+are not in it. Tools that work on any model use it: admin pages, serializers, documentation
+generators, migration scripts, and API layers that decide what a client may sort by.
+
+It is built when :func:`schema_of` is called (a class's declaration is read once; indexes and the
+entities of a collection are looked up again, as classes are created), so keep the result when you
+call it often.
+"""
+
+from __future__ import annotations
+
+import copy
+import typing
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, Literal
+
+from bsonic._schema import COPY, DEFAULT, FACTORY, REQUIRED, FieldSpec, TypeSpec
+from bsonic._schema import schema_of as _schema_of
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from bsonic.attributes import OnDeleteRule, Role
+    from bsonic.codecs import Codec
+    from bsonic.indexes import DeclaredIndex
+
+__all__ = ["FieldSchema", "IndexSchema", "ModelSchema", "ShardKeySchema", "TypeSchema", "schema_of"]
+
+#: What a type is: the kind of a plain field, a container (and its elements), an embedded document,
+#: a union (and its members), an enum or a literal, a reference, or a type a codec stores.
+type TypeKind = Literal[
+    "any",
+    "str",
+    "int",
+    "float",
+    "decimal",
+    "bool",
+    "bytes",
+    "binary",
+    "datetime",
+    "date",
+    "timedelta",
+    "uuid",
+    "objectid",
+    "enum",
+    "literal",
+    "list",
+    "tuple",
+    "set",
+    "frozenset",
+    "dict",
+    "document",
+    "union",
+    "tagged",
+    "ref",
+    "codec",
+]
+
+_KINDS: Final = frozenset(typing.get_args(TypeKind.__value__))
+_CONTAINERS: Final = frozenset({"list", "tuple", "set", "frozenset", "dict"})
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class TypeSchema:
+    """The type of a field: how its values are stored, and what it is made of.
+
+    ``Attr[int | None]`` is the kind ``"int"`` with ``nullable=True``; ``list[str]`` is the kind
+    ``"list"`` with an ``element`` of the kind ``"str"``.
+
+    Attributes:
+        kind: What the type is (see :data:`TypeKind`).
+        name: How messages name it (``"list[str]"``, ``"Address | None"``).
+        nullable: Whether ``None`` is a value (``X | None``).
+        bson: The BSON types its values are stored as (``"string"``, ``"int"``, ``"long"``, ``"array"``,
+            ``"object"``, ``"binData"``, ..., ``"null"``), sorted; all of them for ``Any`` and
+            for most codecs.
+        element: The type of the elements of a list, tuple, set or frozenset, or of a dict's values.
+        members: The members of a union (a union of types stored differently), in order.
+        classes: The embedded document classes of a ``"document"`` (one) or of a ``"tagged"`` union
+            of documents (its members, told apart by ``discriminator``).
+        discriminator: For ``"tagged"``: the stored key whose value tells the classes apart.
+        model: For ``"ref"``: the model that the reference points to.
+        enum: For ``"enum"``: the enum class.
+        values: For ``"enum"`` and ``"literal"``: the stored values, in order.
+        codec: For ``"codec"``: the :class:`~bsonic.Codec` that stores the values (``None`` when
+            pydantic's own JSON form does, for a type that bsonic stores as pydantic dumps it).
+    """
+
+    kind: TypeKind
+    name: str
+    nullable: bool = False
+    bson: tuple[str, ...] = ()
+    element: TypeSchema | None = None
+    members: tuple[TypeSchema, ...] = ()
+    classes: tuple[type, ...] = ()
+    discriminator: str | None = None
+    model: type | None = None
+    enum: type | None = None
+    values: tuple[Any, ...] = ()
+    codec: Codec[Any] | None = None
+
+    def __repr__(self) -> str:
+        return f"TypeSchema({self.name})"
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class FieldSchema:
+    """A field of a model or an embedded document, or a stored property.
+
+    Attributes:
+        name: The Python name.
+        stored_name: The key it is stored under (``"_id"`` for the id).
+        type: Its type.
+        declared_in: The class whose body declares it (a base's, for an inherited field).
+        required: Whether the constructor needs a value (no default, and ``init`` is true).
+        init: Whether the constructor takes it (``False`` for the automatic fields, the version
+            and stored properties).
+        has_default: Whether it has a default or a default factory.
+        default: The default (checked, as the field stores it), or ``None`` without one.
+        default_factory: The callable that makes the default, or ``None``.
+        role: ``"id"``, ``"created_at"``, ``"updated_at"``, ``"version"``, ``"ttl"``,
+            ``"computed"`` (a stored property) or ``None``.
+        min_length: The least length (of a ``Binary``: its data).
+        max_length: The greatest length.
+        pattern: The regular expression that strings must match as a whole.
+        ge: Values must be greater than or equal to this (also ``gt``, ``le``, ``lt``).
+        gt: Values must be greater than this.
+        le: Values must be less than or equal to this.
+        lt: Values must be less than this.
+        subtype: The binary subtypes a ``Binary`` field accepts (``None``: any).
+        validators: The callables that check (and may normalize) its values.
+        unique: A unique index on the field (``field(unique=True)``).
+        index: An index on the field (``field(index=True)``).
+        immutable: The value cannot change once stored.
+        secret: The value is kept out of reprs.
+        repr: Whether ``repr()`` of an instance shows it.
+        read_names: Keys it was stored under before a rename.
+        discriminator: The stored key that tells the documents of a union apart, when declared.
+        on_delete: What a delete of a referenced document does to this field's documents (``"ignore"``
+            unless declared).
+        description: Its documentation.
+        reference: For a field that holds references (``Ref[Author]``, optional or in a list, set or
+            dict): the model they point to; otherwise ``None``.
+    """
+
+    name: str
+    stored_name: str
+    type: TypeSchema
+    declared_in: type
+    required: bool = False
+    init: bool = True
+    has_default: bool = False
+    default: Any = None
+    default_factory: Callable[[], Any] | None = None
+    role: Role | None = None
+    min_length: int | None = None
+    max_length: int | None = None
+    pattern: str | None = None
+    ge: Any = None
+    gt: Any = None
+    le: Any = None
+    lt: Any = None
+    subtype: tuple[int, ...] | None = None
+    validators: tuple[Callable[[Any], Any], ...] = ()
+    unique: bool = False
+    index: bool = False
+    immutable: bool = False
+    secret: bool = False
+    repr: bool = True
+    read_names: tuple[str, ...] = ()
+    discriminator: str | None = None
+    on_delete: OnDeleteRule = "ignore"
+    description: str | None = None
+    reference: type | None = None
+
+    def __repr__(self) -> str:
+        return _field_line(self)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class IndexSchema:
+    """An index of a model's collection, as ``client.ensure_indexes()`` creates it.
+
+    Attributes:
+        name: The index's name.
+        keys: The stored paths and their kinds, in order: ``1``, ``-1`` or ``"hashed"``.
+        fields: The Python paths of the keys, as declared (``"address.city"``).
+        unique: A unique index.
+        expire_after: The TTL in seconds (``None``: not a TTL index).
+        partial_filter: The partial filter, with stored names.
+        collation: The collation.
+        hidden: Hidden from the query planner.
+        declared_by: Where it is declared (``"Member.number_per_org"``, ``"Member.email"``).
+        model: The class whose documents it covers (a subclass's indexes cover its entities only).
+    """
+
+    name: str
+    keys: tuple[tuple[str, int | str], ...]
+    fields: tuple[str, ...]
+    unique: bool = False
+    expire_after: int | None = None
+    partial_filter: Mapping[str, Any] | None = None
+    collation: Mapping[str, Any] | None = None
+    hidden: bool = False
+    declared_by: str = ""
+    model: type | None = None
+
+    def __repr__(self) -> str:
+        keys = ", ".join(f"{key}{'' if kind == 1 else f' {kind}'}" for key, kind in self.keys)
+        flags = [text for text, on in (("unique", self.unique), ("hidden", self.hidden)) if on]
+        if self.expire_after is not None:
+            flags.append(f"ttl {self.expire_after}s")
+        if self.partial_filter:
+            flags.append("partial")
+        if self.collation:
+            flags.append("collation")
+        return f"{self.name}: ({keys}){''.join(f' {flag}' for flag in flags)}  <- {self.declared_by}"
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ShardKeySchema:
+    """The shard key of a sharded model's collection.
+
+    Attributes:
+        keys: The stored paths and their kind (``1`` ranged, or ``"hashed"``).
+        fields: The Python names (paths) that were declared.
+    """
+
+    keys: tuple[tuple[str, int | str], ...]
+    fields: tuple[str, ...]
+
+    def __repr__(self) -> str:
+        return "ShardKeySchema(" + ", ".join(f"{key}{'' if kind == 1 else f' {kind}'}" for key, kind in self.keys) + ")"
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ModelSchema:
+    """What a model class declares.
+
+    Attributes:
+        cls: The class.
+        kind: ``"model"`` (``bsonic.Model``, ``bsonic.PydanticModel``: documents with an id of
+            their own in a collection) or ``"document"`` (embedded in documents).
+        pydantic: Whether it is a pydantic model.
+        abstract: Declares fields for subclasses; no instances, no collection of its own.
+        collection: The collection name (``None`` for documents and abstract models).
+        database: The database name, when the model names one (else the client's default).
+        id: The id field's Python name (``None`` for documents).
+        fields: The fields by Python name, in declaration order (a model's id first).
+        properties: The stored properties (``@bsonic.stored``) by Python name: computed on every
+            write and stored, not assigned by reads.
+        indexes: The indexes of the model's collection (of its class and every subclass, as
+            ``ensure_indexes()`` creates them); empty for documents and abstract models.
+        shard_key: The collection's shard key, or ``None``.
+        entity: This class's name in the type attribute of a polymorphic collection (``entity=``).
+        type_attribute: The stored key that holds the entity name (``None`` unless the collection is
+            polymorphic).
+        entities: For a polymorphic collection: its entity classes by name.
+        undeclared: ``"keep"`` or ``"forbid"`` keys in stored documents that no field declares.
+        validate_reads: Whether reads validate documents as constructing them would.
+        on_decode_error: What queries do with a stored document that does not fit.
+        change_stream_images: Whether the collection keeps pre- and post-images.
+        repository: The :class:`~bsonic.Repository` subclass the model declares (``None``: ``Repository``).
+    """
+
+    cls: type
+    kind: Literal["model", "document"]
+    pydantic: bool
+    abstract: bool
+    collection: str | None
+    database: str | None
+    id: str | None
+    fields: Mapping[str, FieldSchema]
+    properties: Mapping[str, FieldSchema] = field(default_factory=lambda: MappingProxyType({}))
+    indexes: tuple[IndexSchema, ...] = ()
+    shard_key: ShardKeySchema | None = None
+    entity: str | None = None
+    type_attribute: str | None = None
+    entities: Mapping[str, type] = field(default_factory=lambda: MappingProxyType({}))
+    undeclared: Literal["keep", "forbid"] = "keep"
+    validate_reads: bool = False
+    on_decode_error: Any = None
+    change_stream_images: bool = False
+    repository: type | None = None
+
+    def by_stored_name(self, key: str) -> FieldSchema | None:
+        """The field or stored property that is stored under ``key``, or ``None``."""
+        for each in (*self.fields.values(), *self.properties.values()):
+            if each.stored_name == key:
+                return each
+        return None
+
+    def __repr__(self) -> str:
+        return _model_text(self)
+
+
+def schema_of(model: type) -> ModelSchema:
+    """What a model class declares: its fields, how they are stored, indexes, shard key and polymorphism.
+
+    Works the same for ``bsonic.Model``, ``bsonic.Document``, ``bsonic.PydanticModel`` and the plain
+    pydantic models that models embed. A read-only view: no I/O, nothing in it changes the class.
+
+    Example::
+
+        schema = bsonic.schema_of(Account)
+        schema.collection  # "accounts"
+        schema.fields["email"].unique  # True
+        [(field.name, field.type.name) for field in schema.fields.values()]
+        print(schema)  # a table of the fields, the indexes and the rest
+
+    Args:
+        model: A model or document class (not an instance).
+
+    Returns:
+        The description.
+
+    Raises:
+        TypeError: ``cls`` is not a bsonic model or document, or its fields break bsonic's rules.
+        NameError: An annotation names a class that does not exist (yet).
+    """
+    if not isinstance(model, type):
+        raise TypeError(f"schema_of() takes a model class, got {type(model).__name__}: use type(instance)")
+    return _describe(model)
+
+
+# ---- building -------------------------------------------------------------------------------
+
+
+def _describe(cls: type) -> ModelSchema:
+    from bsonic import indexes
+    from bsonic._schema import is_pydantic
+
+    internal = _schema_of(cls)
+    options = type.__getattribute__(cls, "__bsonic_options__")
+    infos = type.__getattribute__(cls, "__bsonic_infos__")
+    is_model = bool(options.is_model)
+    fields = {name: _field(spec, infos, cls) for name, spec in internal.fields.items()}
+    properties = {spec.name: _field(spec, infos, cls) for spec in internal.computed}
+    declared: tuple[IndexSchema, ...] = ()
+    shard_key: ShardKeySchema | None = None
+    entities: dict[str, type] = {}
+    attribute: str | None = None
+    if is_model and not options.abstract:
+        root = indexes.collection_root(cls)
+        declared = tuple(_index(index) for index in indexes.model_indexes(cls))
+        key = indexes.shard_key_of(cls)
+        if key is not None:
+            shard_key = ShardKeySchema(tuple(_shard_keys(cls, key)), tuple(name for name, _ in key.keys))
+        for klass in (root, *indexes._subclasses(root)):
+            entity = type.__getattribute__(klass, "__bsonic_options__").entity
+            if entity is not None:
+                entities[entity] = klass
+        if entities or options.entity is not None:
+            attribute = type.__getattribute__(root, "__bsonic_options__").type_attribute or "_type"
+    repository = options.repository if isinstance(options.repository, type) else None
+    return ModelSchema(
+        cls=cls,
+        kind="model" if is_model else "document",
+        pydantic=is_pydantic(cls),
+        abstract=bool(options.abstract),
+        collection=options.collection if is_model else None,
+        database=options.database if is_model else None,
+        id=internal.id.name if internal.id is not None else None,
+        fields=MappingProxyType(fields),
+        properties=MappingProxyType(properties),
+        indexes=declared,
+        shard_key=shard_key,
+        entity=options.entity,
+        type_attribute=attribute,
+        entities=MappingProxyType(dict(sorted(entities.items()))),
+        undeclared=options.undeclared,
+        validate_reads=bool(options.validate_reads),
+        on_decode_error=options.on_decode_error,
+        change_stream_images=bool(options.change_stream_images),
+        repository=repository,
+    )
+
+
+def _shard_keys(cls: type, key: Any) -> list[tuple[str, int | str]]:
+    from bsonic import indexes
+
+    stored = indexes.shard_key_fields(cls)
+    return [(path, kind) for (_, path, _), (_, kind) in zip(stored, key.keys, strict=True)]
+
+
+def _index(index: DeclaredIndex) -> IndexSchema:
+    return IndexSchema(
+        name=index.name,
+        keys=tuple(index.keys),
+        fields=tuple(index.fields),
+        unique=index.unique,
+        expire_after=index.expire_after,
+        partial_filter=_frozen(index.partial_filter),
+        collation=_frozen(index.collation),
+        hidden=index.hidden,
+        declared_by=index.declared_by,
+        model=index.model,
+    )
+
+
+def _frozen(value: Any) -> Any:
+    """A copy of a filter that nothing can change: dicts become read-only mappings, lists tuples."""
+    if isinstance(value, dict):
+        return MappingProxyType({key: _frozen(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_frozen(item) for item in value)
+    return value
+
+
+def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
+    info = spec.info
+    declared = infos.get(spec.name)
+    owner = getattr(declared, "owner", None)
+    how, payload = spec.step[2], spec.step[3]
+    has_default = how in (DEFAULT, COPY, FACTORY)
+    default = (copy.deepcopy(payload) if how == COPY else payload) if how in (DEFAULT, COPY) else None
+    factory = payload if how == FACTORY else None
+    type_schema = _type(spec.type)
+    return FieldSchema(
+        name=spec.name,
+        stored_name=spec.stored,
+        type=type_schema,
+        declared_in=owner if isinstance(owner, type) else cls,
+        required=spec.init and how == REQUIRED,
+        init=spec.init,
+        has_default=has_default,
+        default=default,
+        default_factory=factory,
+        role=spec.role,
+        min_length=info.min_length,
+        max_length=info.max_length,
+        pattern=info.pattern,
+        ge=info.ge,
+        gt=info.gt,
+        le=info.le,
+        lt=info.lt,
+        subtype=info.subtype,
+        validators=tuple(info.validators),
+        unique=info.unique,
+        index=info.index,
+        immutable=info.immutable or spec.role == "id",
+        secret=info.secret,
+        repr=info.repr,
+        read_names=tuple(info.read_names),
+        discriminator=info.discriminator,
+        on_delete=info.on_delete,
+        description=info.description,
+        reference=_reference(type_schema),
+    )
+
+
+def _reference(spec: TypeSchema) -> type | None:
+    """The model that a type's references point to: of a ``Ref``, or of what a container holds."""
+    if spec.kind == "ref":
+        return spec.model
+    if spec.element is not None:
+        return _reference(spec.element)
+    return None
+
+
+def _type(spec: TypeSpec) -> TypeSchema:
+    nullable = spec.nullable
+    if spec.form == "optional" and spec.inner is not None:
+        inner = _type(spec.inner)
+        return TypeSchema(
+            kind=inner.kind,
+            name=spec.name,
+            nullable=True,
+            bson=tuple(sorted(spec.bson)),
+            element=inner.element,
+            members=inner.members,
+            classes=inner.classes,
+            discriminator=inner.discriminator,
+            model=inner.model,
+            enum=inner.enum,
+            values=inner.values,
+            codec=inner.codec,
+        )
+    form = spec.form
+    kind: TypeKind = form if form in _KINDS else "any"  # type: ignore[assignment]
+    kind_tuple = spec.kind if isinstance(spec.kind, tuple) else ()
+    element = _type(spec.element) if spec.element is not None and kind in _CONTAINERS else None
+    members: tuple[TypeSchema, ...] = ()
+    classes: tuple[type, ...] = ()
+    discriminator: str | None = None
+    model: type | None = None
+    enum: type | None = None
+    values: tuple[Any, ...] = ()
+    codec: Codec[Any] | None = None
+    if kind == "union":
+        members = tuple(_type(member) for member in spec.members)
+    elif kind in ("document", "tagged"):
+        classes = tuple(spec.documents)
+        if kind == "tagged":
+            discriminator = kind_tuple[2]
+    elif kind == "ref":
+        model = kind_tuple[3]
+    elif kind == "enum":
+        enum = kind_tuple[2]
+        values = tuple(kind_tuple[3])
+    elif kind == "literal":
+        values = tuple(kind_tuple[3])
+    elif kind == "codec":
+        found = kind_tuple[3] if len(kind_tuple) > 3 else None
+        if found is not None and not type(found).__module__.startswith("bsonic._pydantic"):
+            codec = found
+    return TypeSchema(
+        kind=kind,
+        name=spec.name,
+        nullable=nullable,
+        bson=tuple(sorted(spec.bson)),
+        element=element,
+        members=members,
+        classes=classes,
+        discriminator=discriminator,
+        model=model,
+        enum=enum,
+        values=values,
+        codec=codec,
+    )
+
+
+# ---- reprs ----------------------------------------------------------------------------------
+
+
+def _field_line(spec: FieldSchema) -> str:
+    stored = "" if spec.stored_name == spec.name else f" -> {spec.stored_name!r}"
+    extras: list[str]
+    if spec.role == "computed":
+        extras = ["stored property"]
+    else:
+        extras = []
+        if spec.role is not None:
+            extras.append(spec.role)
+        elif spec.required:
+            extras.append("required")
+        if spec.has_default:
+            if spec.default_factory is not None:
+                extras.append(f"default_factory={getattr(spec.default_factory, '__name__', 'factory')}")
+            elif not spec.secret:
+                extras.append(f"default={spec.default!r}")
+            else:
+                extras.append("default=<secret>")
+    for text, on in (
+        ("unique", spec.unique),
+        ("index", spec.index),
+        ("immutable", spec.immutable and spec.role != "id"),
+        ("secret", spec.secret),
+    ):
+        if on:
+            extras.append(text)
+    for option in ("min_length", "max_length", "pattern", "ge", "gt", "le", "lt", "subtype"):
+        value = getattr(spec, option)
+        if value is not None:
+            extras.append(f"{option}={value!r}")
+    if spec.on_delete != "ignore":
+        extras.append(f"on_delete={spec.on_delete!r}")
+    if spec.type.codec is not None:
+        extras.append(f"codec={type(spec.type.codec).__name__}")
+    return f"{spec.name}: {spec.type.name}{stored}" + (f"  [{', '.join(extras)}]" if extras else "")
+
+
+def _model_text(schema: ModelSchema) -> str:
+    head = f"ModelSchema {schema.cls.__name__} ({schema.kind}"
+    if schema.pydantic:
+        head += ", pydantic"
+    if schema.abstract:
+        head += ", abstract"
+    if schema.collection is not None:
+        where = schema.collection if schema.database is None else f"{schema.database}.{schema.collection}"
+        head += f", collection {where!r}"
+    lines = [head + ")"]
+    lines.extend(f"  {_field_line(spec)}" for spec in schema.fields.values())
+    lines.extend(f"  {_field_line(spec)}" for spec in schema.properties.values())
+    if schema.entity is not None or schema.entities:
+        lines.append(
+            f"  entity {schema.entity!r} in {schema.type_attribute!r}; entities: "
+            + ", ".join(f"{name!r} ({klass.__name__})" for name, klass in schema.entities.items())
+        )
+    if schema.shard_key is not None:
+        lines.append(f"  {schema.shard_key!r}")
+    lines.extend(f"  index {index!r}" for index in schema.indexes)
+    return "\n".join(lines)
