@@ -4,6 +4,7 @@
 Without ``from __future__ import annotations``: Strawberry reads ``Private`` and ``auto`` from real annotations.
 """
 
+import collections.abc
 import functools
 import inspect
 import typing
@@ -226,6 +227,7 @@ class Sticker(bsonic.PydanticModel, collection="gql_stickers"):
     label: bsonic.Ref[Label]
     more: list[bsonic.Ref[Label]] = pydantic.Field(default_factory=list)
     maybe: bsonic.Ref[Label] | None = None
+    abstract: collections.abc.Sequence[bsonic.Ref[Label]] | None = None
 
 
 @bsonic_strawberry.input(model=Sticker)
@@ -233,13 +235,17 @@ class StickerIn:
     label: strawberry.auto
     more: strawberry.auto
     maybe: strawberry.auto
+    abstract: strawberry.auto
 
 
 def test_the_id_of_a_reference_to_a_model_with_an_int_id_is_the_number() -> None:
-    sticker = StickerIn(label=strawberry.ID("5"), more=[strawberry.ID("6")], maybe=strawberry.ID("7")).to_pydantic()
+    sticker = StickerIn(
+        label=strawberry.ID("5"), more=[strawberry.ID("6")], maybe=strawberry.ID("7"), abstract=[strawberry.ID("8")]
+    ).to_pydantic()
     assert sticker.label == bsonic.Ref(Label, 5)
     assert sticker.more == [bsonic.Ref(Label, 6)]
     assert sticker.maybe == bsonic.Ref(Label, 7)
-    assert StickerIn(label=strawberry.ID("5"), more=[], maybe=None).to_pydantic().maybe is None
+    assert sticker.abstract == [bsonic.Ref(Label, 8)]
+    assert StickerIn(label=strawberry.ID("5"), more=[], maybe=None, abstract=None).to_pydantic().maybe is None
     with pytest.raises(pydantic.ValidationError, match="Label"):
-        StickerIn(label=strawberry.ID("five"), more=[], maybe=None).to_pydantic()
+        StickerIn(label=strawberry.ID("five"), more=[], maybe=None, abstract=None).to_pydantic()

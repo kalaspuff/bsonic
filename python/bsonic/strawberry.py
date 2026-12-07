@@ -181,7 +181,8 @@ def _from_id(annotation: Any, value: Any) -> Any:
         return _from_id(arguments[0], value)
     if origin is Union or origin is types.UnionType:
         for argument in arguments:
-            if typing.get_origin(argument) is Ref or typing.get_origin(argument) in (list, set, frozenset, tuple):
+            inner = typing.get_origin(argument)
+            if inner is Ref or inner is tuple or inner in _SEQUENCES:
                 return _from_id(argument, value)
         return value
     if (origin in _SEQUENCES or origin is tuple) and arguments and isinstance(value, list | tuple | set | frozenset):
