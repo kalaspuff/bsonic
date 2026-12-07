@@ -190,8 +190,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ([#138](https://github.com/kalaspuff/bsonic/issues/138)).
 
 - **A pipe wakes the event loop**: the runtime thread that finishes a call wakes the event loop
-  through a pipe rather than a Unix socket pair, which costs every call 1 to 3 µs less CPU and time
-  ([#138](https://github.com/kalaspuff/bsonic/issues/138)).
+  through a pipe rather than a Unix socket pair, which costs every call 1 to 3 µs less CPU, and a
+  little less time ([#138](https://github.com/kalaspuff/bsonic/issues/138)).
 
 ### Documentation
 
