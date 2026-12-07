@@ -27,17 +27,23 @@ assigned to the field and converts them to and from a value that bsonic stores w
 
     class Invoice(bsonic.Model, collection="invoices"):
         total: Attr[Money] = field(codec=MoneyCodec())
+
+A type that many fields hold declares its codec once, for every field of every model and for the
+documents of the dict-level API: on the class itself (``__bsonic_codec__``), or, for a class the
+application does not own, with :func:`register_codec` (ADR 0040).
 """
 
 from __future__ import annotations
 
 import datetime as _dt
+import threading
 import uuid
+from collections.abc import Mapping
 from typing import Any, Final, Literal, override
 
 from bsonic.types import Binary, Int64
 
-__all__ = ["Codec", "EpochMillisCodec", "UUIDCodec"]
+__all__ = ["Codec", "EpochMillisCodec", "UUIDCodec", "register_codec"]
 
 
 class Codec[T]:
@@ -240,3 +246,167 @@ class EpochMillisCodec(Codec[_dt.datetime]):
 
     def __hash__(self) -> int:
         return hash(type(self))
+
+
+# ---- codecs of types ----------------------------------------------------------------------------
+
+#: The codecs that :func:`register_codec` registered, by class: module state, the third after the
+#: default client and the cache of delete rules (ADR 0040). A single reference that each
+#: registration replaces with a new mapping, never changed in place, so that a lookup on another
+#: thread sees the old mapping or the new one, whole.
+_registered: Mapping[type, Codec[Any]] = {}
+#: Registrations take turns (without the GIL, two at once would each replace the mapping).
+_REGISTERING: Final = threading.Lock()
+_MISSING: Final = object()
+
+
+def type_codec(cls: type) -> Codec[Any] | None:
+    """The codec of the class ``cls``: its own ``__bsonic_codec__`` or registered one, else its nearest base's.
+
+    A class that declares ``__bsonic_codec__ = None`` has none (nor its subclasses, unless they
+    declare one). The Rust encoder calls this for a value that it would otherwise refuse.
+
+    Raises:
+        TypeError: The class is one that bsonic stores itself (a ``str`` subclass, an ``Enum``, a
+            document class, ...), which a codec of its type would store in two ways.
+    """
+    registered = _registered
+    codec: Any = None
+    for klass in type.__getattribute__(cls, "__mro__"):
+        own = type.__getattribute__(klass, "__dict__").get("__bsonic_codec__", _MISSING)
+        if own is not _MISSING:
+            codec = own
+            break
+        codec = registered.get(klass)
+        if codec is not None:
+            break
+    if codec is None:
+        return None
+    stored = _stored_by_bsonic(cls)
+    if stored is not None:
+        raise TypeError(
+            f"{cls.__name__} has a codec of its type, but bsonic stores {stored} values itself, and would store them "
+            f"in two ways (as {stored} in documents without a model); drop its __bsonic_codec__, and give the fields "
+            "that need another form field(codec=...)"
+        )
+    return codec
+
+
+def register_codec[T](cls: type[T], codec: Codec[T]) -> None:
+    """Stores the values of the class ``cls`` with ``codec``, wherever they appear: for a class the application does not own.
+
+    A class of the application's own declares its codec on itself instead
+    (``__bsonic_codec__ = MoneyCodec()``), which needs no registration. Either way, every field
+    of that type (native and pydantic models, at any depth: lists, sets, dicts, embedded
+    documents, unions, ``| None``) stores its values with the codec, unless the field gives its
+    own (``field(codec=...)``); conditions and update actions encode their values with it; and
+    the documents of the dict-level API (``client.collection(...)``'s writes and filters,
+    :func:`bsonic.raw_filter`, pipeline stages, :func:`bsonic.F` paths) encode instances of the
+    class with it rather than refuse them. Reads of plain documents stay as stored. Subclasses of
+    ``cls`` take its codec too, unless they have one of their own.
+
+    Register as the application starts, before the model classes that hold the type are
+    created (in the module that defines or imports the type for the application, which the
+    models' modules import): model classes resolve how they store their fields when they are
+    created.
+
+    Example::
+
+        bsonic.register_codec(pendulum.DateTime, PendulumCodec())
+
+    Raises:
+        TypeError: ``cls`` is not a class, or one that bsonic stores itself (``str`` and its
+            subclasses, ``Enum`` s, documents, ...); ``codec`` lacks ``validate()``, ``encode()``
+            or ``decode()``; ``cls`` declares ``__bsonic_codec__``, or has another codec
+            registered already; or a model class created before stores a field of the type
+            (or of a subclass) in another way.
+    """
+    global _registered
+    if not isinstance(cls, type):
+        raise TypeError(f"register_codec() takes a class, got {type(cls).__name__}")
+    name = cls.__name__
+    for method in ("validate", "encode", "decode"):
+        if not callable(getattr(codec, method, None)):
+            raise TypeError(
+                f"register_codec({name}, ...): a codec needs validate(), encode() and decode() (see bsonic.Codec)"
+            )
+    stored = _stored_by_bsonic(cls)
+    if stored is not None:
+        raise TypeError(
+            f"register_codec({name}, ...): bsonic stores {stored} values itself (as {stored} in documents without a "
+            "model too); give the fields that need another form field(codec=...)"
+        )
+    if "__bsonic_codec__" in type.__getattribute__(cls, "__dict__"):
+        raise TypeError(f"register_codec({name}, ...): {name} declares its own codec (__bsonic_codec__)")
+    with _REGISTERING:
+        found = _registered.get(cls)
+        if found is not None:
+            if found is codec or found == codec:
+                return  # the same registration again (a module imported twice)
+            raise TypeError(
+                f"register_codec({name}, ...): {name} has a codec registered already ({found!r}); a type's codec is "
+                "declared once, since documents already written hold its form"
+            )
+        used = _resolved_elsewhere(cls)
+        if used:
+            raise TypeError(
+                f"register_codec({name}, ...): {', '.join(used)} stores {name} values in another way, since its class "
+                f"was created before this registration; register the codec before the model classes that hold "
+                f"{name} are created (when the application starts, in a module that their modules import)"
+            )
+        _registered = {**_registered, cls: codec}
+
+
+def _stored_by_bsonic(cls: type) -> str | None:
+    """What bsonic stores the values of ``cls`` as without a codec (``"str"``), or ``None`` for other classes."""
+    import decimal
+    import enum
+    import re
+
+    from bsonic._core import EncodedValue, RawDocument, Ref
+    from bsonic._schema import _is_document_class
+    from bsonic.models import Document, _Persistence
+    from bsonic.types import Code, MaxKey, MinKey, ObjectId, Regex, Timestamp
+
+    if cls is object:
+        return "every"
+    if _is_document_class(cls) or issubclass(cls, (Document, _Persistence)):
+        return "document"
+    for base, stored in (
+        (enum.Enum, "Enum"),
+        (bool, "bool"),
+        (int, "int"),
+        (float, "float"),
+        (str, "str"),
+        ((bytes, bytearray, memoryview), "bytes"),
+        (Mapping, "dict"),
+        ((list, tuple, set, frozenset), "list"),
+        (_dt.date, "datetime"),
+        (_dt.timedelta, "timedelta"),
+        (decimal.Decimal, "Decimal"),
+        (uuid.UUID, "UUID"),
+        ((re.Pattern, Regex), "regular expression"),
+        ((ObjectId, Binary, Timestamp, Code, MinKey, MaxKey, Ref, EncodedValue, RawDocument), cls.__name__),
+        (type(None), "None"),
+    ):
+        if issubclass(cls, base):
+            return stored
+    return None
+
+
+def _resolved_elsewhere(cls: type) -> list[str]:
+    """The fields of model classes created so far whose stored form a codec of ``cls`` would change.
+
+    That is a field whose type is ``cls`` or a subclass, stored without a codec of its own field:
+    as pydantic dumps it, or with the codec of a base of ``cls``.
+    """
+    from bsonic._schema import kind_classes
+    from bsonic.indexes import _model_classes
+
+    found: list[str] = []
+    seen: set[type] = set()
+    for model in _model_classes():
+        for owner, field, held in kind_classes(model, seen):
+            if issubclass(held, cls):
+                found.append(f"{owner.__name__}.{field}")
+    return found

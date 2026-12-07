@@ -43,6 +43,7 @@ use crate::once::intern;
 use bsonic_core::Batch;
 use bsonic_core::bson::spec::BinarySubtype;
 use bsonic_core::bson::{Decimal128, RawArray, RawBsonRef, RawDocument, RawDocumentBuf};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyDict, PyFloat, PyFrozenSet,
@@ -78,6 +79,8 @@ pub(crate) struct Types {
     pub(crate) code: Py<PyType>,
     pub(crate) min_key: Py<PyType>,
     pub(crate) max_key: Py<PyType>,
+    /// `bsonic.codecs.type_codec`: the codec of a class (`__bsonic_codec__`, `register_codec()`).
+    pub(crate) type_codec: Py<PyAny>,
 }
 
 static TYPES: Cache<Types> = Cache::new();
@@ -108,6 +111,7 @@ pub(crate) fn types(py: Python<'_>) -> PyResult<&'static Types> {
             code: class("Code")?,
             min_key: class("MinKey")?,
             max_key: class("MaxKey")?,
+            type_codec: py.import("bsonic.codecs")?.getattr("type_codec")?.unbind(),
         })
     })
 }
@@ -654,11 +658,55 @@ impl<'py> Encoder<'py> {
         if value.is_instance_of::<PySet>() || value.is_instance_of::<PyFrozenSet>() {
             return Err(refuse("BSON has no set type: store a list (sorted(values))"));
         }
+        // Last: a value that would be refused is stored by the codec of its type, if it has one.
+        if let Some(tag) = self.by_type_codec(value, depth)? {
+            return Ok(tag);
+        }
         Err(refuse(format!(
             "cannot store a value of type {} as BSON; use str, int, float, bool, None, dict, list, tuple, bytes, \
-             datetime (aware), Decimal, UUID, ObjectId or the types of bsonic.types",
+             datetime (aware), Decimal, UUID, ObjectId or the types of bsonic.types, or give the class a codec \
+             (__bsonic_codec__ on the class, or bsonic.register_codec())",
             type_name(value)
         )))
+    }
+}
+
+impl<'py> Encoder<'py> {
+    /// Writes `value` as the codec of its class stores it (ADR 0040), or `None` when the class has
+    /// no codec. What the codec returns is a value, never an operator: its keys are checked as
+    /// strictly as a model's (no `$...`, no `.`, none empty), whatever this encoder checks.
+    fn by_type_codec(&mut self, value: &Bound<'py, PyAny>, depth: usize) -> Encoded<Option<u8>> {
+        let py = self.py;
+        let class = value.get_type();
+        let refused = |error: PyErr| {
+            if error.is_instance_of::<PyValueError>(py) || error.is_instance_of::<PyTypeError>(py) {
+                refuse(format!("{}: {}", type_name(value), error.value(py)))
+            } else {
+                python(error)
+            }
+        };
+        let codec = self.types.type_codec.bind(py).call1((&class,)).map_err(refused)?;
+        if codec.is_none() {
+            return Ok(None);
+        }
+        if depth > MAX_DEPTH {
+            return Err(refuse(format!(
+                "codecs nest more than {MAX_DEPTH} levels deep (does the codec of {} return a value of its own type?)",
+                type_name(value)
+            )));
+        }
+        let checked = codec.call_method1(intern!(py, "validate"), (value,)).map_err(refused)?;
+        let stored = codec.call_method1(intern!(py, "encode"), (checked,)).map_err(refused)?;
+        let strict = std::mem::replace(&mut self.strict, true);
+        let tag = self.value(&stored, depth + 1);
+        self.strict = strict;
+        tag.map(Some).map_err(|mut error| {
+            if error.cause.is_none() {
+                error.message =
+                    format!("{} (in the value that the codec of {} returned)", error.message, type_name(value));
+            }
+            error
+        })
     }
 }
 
