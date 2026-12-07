@@ -105,7 +105,11 @@ class Page[M]:
 
     @property
     def has_more(self) -> bool:
-        """Whether a page follows this one: ``cursor`` is not ``None`` (as dynamoxy's ``Page.has_more``)."""
+        """Whether documents follow this page: ``cursor`` is not ``None`` (as dynamoxy's ``Page.has_more``).
+
+        Under ``limit()`` it says what ``cursor`` says: on the page the limit cut, it is ``True``
+        when documents follow beyond the limit, though ``pages()`` yields no page after it.
+        """
         return self.cursor is not None
 
 
