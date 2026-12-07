@@ -311,7 +311,11 @@ class Card(Payment, entity="card"):
 
 Subclasses share the collection; reads return the class the stored entity names, and a
 subclass's repository sees only its own entities. `abstract=True` on the base refuses documents
-of unknown entities.
+of unknown entities. A subclass cannot name another collection (`class Draft(Article,
+collection="drafts")` is refused): the same fields in a second collection are an abstract base
+(`class ArticleBase(bsonic.Model, abstract=True)`) with a concrete model of each collection
+deriving from it, which inherits fields, validators, hooks, indexes and `repository=`; a `Draft` is
+then not an `Article`, so `Ref[Article]` and its delete rules never meet it.
 
 ### Indexes and shard keys
 

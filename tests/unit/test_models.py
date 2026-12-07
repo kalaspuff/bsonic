@@ -18,6 +18,7 @@ import bsonic
 from bsonic import Attr, FieldNotLoadedError, ObjectId, ValidationError, field
 from bsonic._schema import exact_test, schema_of
 from bsonic.expressions import Path, compile_sort
+from bsonic.indexes import model_indexes
 
 
 class Address(bsonic.Document):
@@ -1119,3 +1120,38 @@ def test_epoch_millis_are_refused_where_bsonic_needs_dates(body: str, message: s
     source = f"class Bad(bsonic.Model, collection='bad'):\n    {body}\n"
     with pytest.raises(TypeError, match=message):
         exec(source, {"bsonic": bsonic, "Attr": Attr, "field": field, "datetime": datetime})
+
+
+def test_a_subclass_cannot_name_a_collection_and_the_error_shows_the_abstract_base() -> None:
+    with pytest.raises(TypeError, match=r"abstract base .*abstract=True.*the-same-shape-in-two-collections"):
+
+        class Draft(User, collection="drafts"):
+            pass
+
+    assert "Draft" not in {klass.__name__ for klass in User.__subclasses__()}
+
+
+def test_an_abstract_base_gives_the_same_shape_to_two_collections() -> None:
+    class Shared(bsonic.Model, abstract=True):
+        title: Attr[str] = field(min_length=1)
+        slug: Attr[str] = field(unique=True)
+        by_title = bsonic.Index("title")
+
+        @bsonic.validator
+        def not_untitled(self) -> None:
+            if self.title == "untitled":
+                raise ValueError("give it a title")
+
+    class Published(Shared, collection="shared_published"):
+        views: Attr[int] = field(default=0)
+
+    class Pending(Shared, collection="shared_pending"):
+        note: Attr[str] = field(default="")
+
+    assert not issubclass(Pending, Published)
+    assert not isinstance(Pending(title="x", slug="x"), Published)
+    assert [index.name for index in model_indexes(Pending)] == ["slug_1", "title_1"]
+    assert [index.name for index in model_indexes(Published)] == ["slug_1", "title_1"]
+    assert Pending.__bsonic_options__.collection == "shared_pending"  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(bsonic.ValidationError, match="give it a title"):
+        Pending(title="untitled", slug="u")

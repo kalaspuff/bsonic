@@ -77,6 +77,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | `aggregate([...])` with dict stages | `User.aggregate(client).match(...).group(...)`, raw stages as `bsonic.raw_pipeline([...])` |
 | Collection and index settings in a model's `Config` or `model_config` | Class keywords (`collection="users"`) and `bsonic.Index(...)` class attributes; `await client.ensure_indexes(User)` as a deployment step |
 | A primary field with a Python name other than `id` | The same name, declared the id: `bsonic.Id()`, `bsonic.id_field()` or the stored name `_id` ([below](#a-primary-field-with-another-name)) |
+| A subclass of a model that names its own collection (the same fields in a second collection) | An abstract base with the shared part, and a model of each collection deriving from it; `class Draft(Article, collection=...)` is refused ([below](#a-subclass-with-its-own-collection)) |
 | `Field(alias=...)` that is also the stored key (`fullName`) | `field(stored_name=...)`, `bsonic.StoredName("fullName")`, and `read_names=` for the keys before a rename. bsonic stores a field under its name, **never its alias**: an aliased model that keeps its aliases writes `full_name`, and cannot read documents that hold `fullName` (`full_name: a required field is missing`) ([aliases](pydantic.md#field-names-aliases-and-stored-names)) |
 | pydantic validators, constraints | The same ones on `bsonic.PydanticModel`; `field(min_length=..., validators=...)` on native models |
 | `pre_save`, `post_save`, `pre_delete`... | `@bsonic.before_save`, `after_save`, `before_update`, `after_update`, `before_delete`, `after_delete` |
@@ -176,6 +177,18 @@ report = await client.ensure_indexes(Product)  # explicit: nothing creates index
 Indexes are created by `ensure_indexes()` and nothing else: reads and writes never create them. If
 the old library created them at start-up, that call becomes a step of the deployment. The
 [indexes](modeling.md#indexes) section has the options and the rules.
+
+## A subclass with its own collection
+
+Some ODMs let a subclass of a model name another collection (`Settings.name = "drafts"` on a
+subclass, `collection` in a subclass's config): the same fields in a second collection, without
+repeating them. In bsonic a subclass of a stored model is a member of the base's collection, so
+`class Draft(Article, collection="drafts")` is refused when the class is created, and the error says
+what to do: move the shared fields, validators, hooks and indexes to an abstract base and derive a
+model of each collection from it ([the same shape in two collections](modeling.md#the-same-shape-in-two-collections)).
+Both keep their names and ids, and `Draft` stops being an `Article`: code that relied on
+`isinstance(draft, Article)` (a function that accepts both, a `Ref[Article]` that was given a draft)
+takes the base's type (or a `Protocol`) where it means both, and one of them where it means one.
 
 ## A primary field with another name
 
