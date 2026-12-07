@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Self, override
 
 from bsonic import _core
+from bsonic import _delete_rules as _rules
 from bsonic._utils import seconds
 from bsonic.batch import (
     _DELETED,
@@ -637,7 +638,7 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
         if start in ruled and planned[start][1].kind == "delete_many":
             step = planned[start][1]
             assert step.condition is not None  # the filter of a write by filter
-            deleting[start] = await step.repository._within(session).find(step.condition).ids()
+            deleting[start] = await _rules.stored(step.repository._within(session), step.condition).ids()
         writes = [write for _, _, write in planned[start:end]]
         answered, _, failure = await client._bulk_write(
             [write.request(*write.repository._namespace()) for write in writes],
@@ -708,9 +709,7 @@ async def _apply_rules(
     Raises:
         TransactionCanceledError: A ``"deny"`` rule refused a delete, or a cascade goes too deep.
     """
-    from bsonic._delete_rules import Applying
-
-    applying = Applying(session.client, session, "tx.delete", planned[min(ruled)][2].cls)
+    applying = _rules.Applying(session.client, session, "tx.delete", planned[min(ruled)][2].cls)
     try:
         for index in sorted(ruled):
             if index in gone:

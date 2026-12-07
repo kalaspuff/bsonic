@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from bsonic.attributes import OnDeleteRule
     from bsonic.client import Client
     from bsonic.expressions import Condition, Path
+    from bsonic.query import Query
     from bsonic.repository import Repository, _Prepared
     from bsonic.session import Session
 
@@ -55,7 +56,7 @@ _generation: object = object()
 
 def model_created() -> None:
     """Notes that a model class was created (its rules, or a class that its rules refer to)."""
-    global _generation  # a cache's token, not application state
+    global _generation  # a cache's token, not application state (AGENTS.md, ADR 0038)
     _generation = object()
 
 
@@ -218,7 +219,7 @@ _found: tuple[object, weakref.WeakKeyDictionary[type, tuple[Rule, ...]]] | None 
 
 def _index() -> weakref.WeakKeyDictionary[type, tuple[Rule, ...]]:
     """The rules of the model classes that exist, found again once a model class was created since."""
-    global _found  # a cache of what the classes declare
+    global _found  # a cache of what the classes declare (AGENTS.md, ADR 0038)
     current = _generation  # read first: a class created while they are found makes them stale
     found = _found
     if found is not None and found[0] is current:
@@ -381,6 +382,18 @@ def _path(holder: type, field: str) -> Path[Any]:
     return paths[field]
 
 
+def stored(repository: Repository[Any], condition: Condition | bool) -> Query[Any]:
+    """The documents of ``repository``'s entities that meet ``condition``, all that are stored.
+
+    Never through a ``find()`` of the application's repository (``repository=``), which may leave
+    documents out (a soft delete's filter): the rules' writes by filter reach every document, so
+    what they read must too.
+    """
+    from bsonic.repository import Repository
+
+    return Repository.find(repository, condition)
+
+
 @dataclass(frozen=True, slots=True)
 class _Deny:
     """A ``"deny"`` rule to check: its condition, on the documents of its repository, and what it guards."""
@@ -529,7 +542,7 @@ class Applying:
         self.writes.append(lambda: repository._send_delete_many(write))
 
     async def _ids(self, repository: Repository[Any], condition: Condition) -> list[Any]:
-        query = repository.find(condition)
+        query = stored(repository, condition)
         if not self.transaction:
             query = query.read_preference("primary")  # what is stored now
         return await query.ids()
@@ -553,11 +566,11 @@ class Applying:
 
         for deny in self.denies:
             rule, repository, condition = deny.rule, deny.repository, deny.condition
-            query = repository.find(condition)
+            query = stored(repository, condition)
             if not self.transaction:
                 excluded = self.deleted.get(collection_root(repository.model_class))
                 if excluded:
-                    query = repository.find(and_(condition, repository._id_path.not_in(list(excluded.values()))))
+                    query = stored(repository, and_(condition, repository._id_path.not_in(list(excluded.values()))))
                 query = query.read_preference("primary")
             if await query.exists():
                 via = "it" if deny.depth == 0 else f"a {deny.deleted.__name__} that it deletes in cascade"
@@ -710,7 +723,7 @@ async def delete_many(
     model = repository.model_class
 
     def query(of: Repository[Any], condition: Condition | bool) -> Any:
-        found = of.find(condition)
+        found = stored(of, condition)
         if hint is not None:
             found = found.hint(hint)
         if collation is not None:

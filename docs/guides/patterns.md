@@ -237,6 +237,10 @@ their own.
 - Type checkers infer `Repository[Account]` for `client.model(Account)`, not the subclass (a class
   keyword cannot tell them which repository it names); use `cast("AccountRepository", ...)`, or
   `AccountRepository(client, Account)`, for the methods of your own.
+- Delete rules of references ([`field(on_delete=...)`](modeling.md#delete-rules)) reach every stored
+  document, never through the repository's `find()`: a cascade deletes soft-deleted documents for
+  good, `"nullify"` and `"pull"` change them, and a soft-deleted document whose field says `"deny"`
+  still refuses the delete (restored, its reference would dangle).
 - A unique index counts deleted documents, so a soft-deleted account's email stays taken. The
   partial index above scopes uniqueness to the live ones (a partial filter takes equality on a
   stored value, which is why `deleted` is a boolean next to `deleted_at`).

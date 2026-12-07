@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, override
 
 import pytest
 
@@ -96,7 +96,44 @@ class Post(bsonic.PydanticModel, collection="dr_posts"):
     editor: Annotated[Ref[Writer] | None, bsonic.OnDelete("nullify"), bsonic.Indexed()] = None
 
 
-MODELS = (Author, Book, Review, Shelf, Loan, Prize, Node, Pet, Collar, Owner, Item, Writer, Post)
+class Board(bsonic.Model, collection="dr_boards"):
+    name: Attr[str] = field(default="")
+
+
+class CardRepository(bsonic.Repository["Card"]):
+    """Leaves the archived cards out of its reads, as the soft-delete pattern does."""
+
+    @override
+    def find(self, *conditions: bsonic.Condition | bool) -> bsonic.Query[Card]:
+        return super().find(Card.archived == False, *conditions)  # noqa: E712
+
+
+class Card(bsonic.Model, collection="dr_cards", repository=CardRepository):
+    board: Attr[Ref[Board]] = field(on_delete="cascade", index=True)
+    archived: Attr[bool] = field(default=False)
+
+
+class Sticker(bsonic.Model, collection="dr_stickers"):
+    card: Attr[Ref[Card] | None] = field(default=None, on_delete="nullify", index=True)
+
+
+class PinRepository(bsonic.Repository["Pin"]):
+    """Leaves the archived pins out of its reads."""
+
+    @override
+    def find(self, *conditions: bsonic.Condition | bool) -> bsonic.Query[Pin]:
+        return super().find(Pin.archived == False, *conditions)  # noqa: E712
+
+
+class Pin(bsonic.Model, collection="dr_pins", repository=PinRepository):
+    board: Attr[Ref[Board]] = field(on_delete="deny", index=True)
+    archived: Attr[bool] = field(default=False)
+
+
+MODELS = (
+    *(Author, Book, Review, Shelf, Loan, Prize, Node, Pet, Collar, Owner, Item, Writer, Post),
+    *(Board, Card, Sticker, Pin),
+)
 
 
 @pytest.fixture
@@ -408,3 +445,43 @@ async def test_a_model_that_no_rule_refers_to_deletes_with_one_command(library: 
         await library.model(Cat).delete(collar_dog)
         await library.model(Item).delete_many(Item.owner == owner.id)
     assert [record.command for record in seen.records] == ["findAndModify", "delete"]
+
+
+@pytest.mark.parametrize("atomic", [True, False], ids=["atomic", "not_atomic"])
+async def test_the_rules_reach_the_documents_a_repository_of_the_application_leaves_out(
+    ready: bsonic.Client, topology: str, atomic: bool
+) -> None:
+    if atomic and topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+    cards = ready.model(Card)
+    assert isinstance(cards, CardRepository)
+
+    async def made() -> tuple[Board, Card, Card, Sticker]:
+        board = await ready.model(Board).create(Board())
+        live = await cards.create(Card(board=Ref(board)))
+        archived = await cards.create(Card(board=Ref(board), archived=True))
+        sticker = await ready.model(Sticker).create(Sticker(card=Ref(archived)))
+        assert await cards.find(Card.board == board.id).count() == 1  # the repository leaves one out
+        return board, live, archived, sticker
+
+    async def deleted(live: Card, archived: Card, sticker: Sticker) -> None:
+        assert not await cards.exists(live.id)
+        assert not await cards.exists(archived.id)
+        assert (await ready.model(Sticker).get_or_raise(sticker.id)).card is None
+
+    board, live, archived, sticker = await made()  # a cascade reads the ids of the cards: every card
+    await ready.model(Board).delete(board, atomic=atomic)
+    await deleted(live, archived, sticker)
+    board, live, archived, sticker = await made()  # delete_many() deletes every card, and reads them all
+    assert await cards.delete_many(Card.board == board.id, atomic=atomic) == 2
+    await deleted(live, archived, sticker)
+    if atomic:
+        board, live, archived, sticker = await made()
+        async with ready.transaction() as tx:
+            tx.delete_many(Card.board == board.id)
+        await deleted(live, archived, sticker)
+    board = await ready.model(Board).create(Board())
+    await ready.model(Pin).create(Pin(board=Ref(board), archived=True))
+    with pytest.raises(bsonic.ReferencedError, match=r"Pin\.board refers to it"):  # archived, and still held
+        await ready.model(Board).delete(board, atomic=atomic)
+    assert await ready.model(Board).exists(board.id)
