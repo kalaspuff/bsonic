@@ -534,17 +534,17 @@ async def test_a_cancelled_batch_finishes_what_it_sent_and_its_instances_remembe
     models.on("operation.cancelled", reported.put_nowait)
     accounts = models.model(Account)
     paid = await accounts.create(Account(owner="ada", balance=1))
-    await models.server_version()  # known before the batch
+    # One bulkWrite command on MongoDB 8.0 and later; before, an insert and an update, sent concurrently.
+    commands = 1 if await models.server_version() >= (8, 0) else 2  # known before the batch
     new = [Account(owner="grace"), Account(owner="alan")]
-    # One bulkWrite command on MongoDB 8.0 and later; before, an insert and an update.
-    async with fail_points.fail(["bulkWrite", "insert", "update"], times=2, blockConnection=True, blockTimeMS=400):
+    async with fail_points.fail(
+        ["bulkWrite", "insert", "update"], times=commands, blockConnection=True, blockTimeMS=400
+    ):
         batch = models.batch_writer()
         for account in new:
             batch.create(account)
         batch.update(paid, Account.balance.increment(5))
-        with pytest.raises(TimeoutError):
-            async with asyncio.timeout(0.1):
-                await batch.flush()
+        await cancel_once_held(batch.flush(), fail_points, commands=commands)
         event = await asyncio.wait_for(reported.get(), 10)
     assert (event.fields["operation"], event.fields["outcome"]) == ("bulk_write", "applied")
     counts = {name: event.fields[name] for name in ("applied", "refused", "unknown", "unsent")}
@@ -581,9 +581,7 @@ async def test_a_cancelled_batch_never_sends_the_commands_it_had_not_sent(
             batch = client.batch_writer()
             for instance in [*accounts, *carts]:
                 batch.create(instance)
-            with pytest.raises(TimeoutError):
-                async with asyncio.timeout(0.1):
-                    await batch.flush()
+            await cancel_once_held(batch.flush(), fail_points)
             event = await asyncio.wait_for(reported.get(), 10)
         stored_accounts = await client.model(Account).collection.count_documents({"_id": {"$ne": 0}})
         stored_carts = await client.model(Cart).collection.count_documents({})
