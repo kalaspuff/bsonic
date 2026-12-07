@@ -169,6 +169,13 @@ request.
   `Kind` there. CI runs 60 examples of each; `BSONIC_HYPOTHESIS_EXAMPLES=5000` (or
   `--hypothesis-profile=long`) runs more locally. A failure prints the value and a
   `@reproduce_failure(...)` line: turn what it finds into an example-based test next to the code.
+* Malformed input: `tests/unit/test_malformed_bson.py` feeds every decoder of the native module
+  arbitrary bytes and valid documents with mutations (Hypothesis), and
+  `crates/bsonic-core/tests/bson_reader.rs` does the same for the binding's BSON walker
+  (`crates/bsonic-py/src/reader.rs`, compiled there since the binding crate cannot run Rust tests
+  without libpython) and checks it against the `bson` crate (proptest; `BSONIC_PROPTEST_CASES`
+  for long runs). A decoder raises a typed error, never panics: a new decoder entry point gets a
+  call there.
 * CI runs pytest in parallel (`-n auto --dist worksteal`, pytest-xdist): a test must not depend
   on another having run before it or in the same process, and wall-clock bounds must leave room
   for a loaded machine.
