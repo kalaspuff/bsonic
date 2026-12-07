@@ -128,6 +128,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A change event with a string that is not valid UTF-8 lost its whole batch in a change stream of
+  dicts**: `collection.watch()`, `database.watch()` and `client.watch()` raised
+  `InvalidResponseError` for the batch, and the other events in it were dropped without a sign.
+  The error is now raised by the read that reaches that event alone, the events around it are read,
+  and the stream's `resume_token` is past it; a model's stream raised `ChangeDecodeError` already
+  ([#176](https://github.com/kalaspuff/bsonic/issues/176)).
+
 - **Clearer errors** ([#162](https://github.com/kalaspuff/bsonic/issues/162)): a UUID that is not
   16 bytes long says so (it said "got binary subtype 4"), and binary subtype 3 from older drivers
   points to `codec=bsonic.UUIDCodec(legacy=...)`, which reads it; an `$inc` that overflows an int64
