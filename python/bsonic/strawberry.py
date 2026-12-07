@@ -37,10 +37,10 @@ resolver that reads it in one query for all the references a request asks for
 
 from __future__ import annotations
 
+import ast
 import collections.abc
 import functools
 import operator
-import re
 import sys
 import types
 import typing
@@ -115,7 +115,17 @@ def _ids(value: Any) -> Any:
     return value
 
 
-_NEEDS_READING = re.compile(r"\b(auto|Private)\b")
+def _names_auto_or_private(annotation: str) -> bool:
+    """Whether the annotation text names ``auto`` or ``Private`` (as a name or an attribute, not inside a string)."""
+    try:
+        tree = ast.parse(annotation, mode="eval")
+    except SyntaxError:
+        return False
+    return any(
+        (isinstance(node, ast.Name) and node.id in {"auto", "Private"})
+        or (isinstance(node, ast.Attribute) and node.attr in {"auto", "Private"})
+        for node in ast.walk(tree)
+    )
 
 
 def _resolve_strings(cls: builtins.type[Any], annotations: dict[str, Any], scope: dict[str, Any]) -> None:
@@ -136,7 +146,7 @@ def _resolve_strings(cls: builtins.type[Any], annotations: dict[str, Any], scope
         try:
             annotations[name] = eval(annotation, namespace)  # noqa: S307 - a class's annotation, as typing.get_type_hints does
         except Exception as error:
-            if _NEEDS_READING.search(annotation):
+            if _names_auto_or_private(annotation):
                 raise TypeError(
                     f"bsonic.strawberry cannot read the annotation {annotation!r} of {cls.__qualname__}.{name} "
                     f"({error.__class__.__name__}: {error}). Strawberry's pydantic integration reads strawberry.auto "

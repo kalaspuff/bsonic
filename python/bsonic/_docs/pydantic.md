@@ -1,0 +1,389 @@
+# Pydantic models
+
+`bsonic.PydanticModel` is a pydantic model that bsonic stores in a collection. It validates,
+dumps, serializes to JSON and describes itself with a JSON schema as any pydantic model does, so
+the same class can be a FastAPI request or response model. It also has everything a
+`bsonic.Model` has: repositories, typed paths for queries and updates, saves of what changed with
+a version check, unique errors, indexes, batches, transactions, change streams and hooks. It
+needs pydantic 2.11 or later:
+
+```sh
+uv add 'bsonic[pydantic]'
+```
+
+<!-- check -->
+```python
+from datetime import datetime
+from typing import Annotated
+
+from pydantic import BaseModel, Field, HttpUrl
+
+import bsonic
+
+
+class Address(BaseModel):  # plain pydantic models nest as embedded documents
+    street: str
+    city: str
+
+
+class Customer(bsonic.PydanticModel, collection="customers"):
+    email: Annotated[str, bsonic.Unique()]
+    name: str = Field(min_length=1)
+    visits: int = Field(default=0, ge=0)
+    website: HttpUrl | None = None  # stored as pydantic dumps it to JSON
+    address: Address | None = None
+    created_at: Annotated[datetime | None, bsonic.CreatedAt()] = None
+    version: Annotated[str | None, bsonic.Version()] = None
+
+    by_city = bsonic.Index("address.city")
+
+
+ada = await Customer.create(client, email="ada@example.com", name="Ada")
+ada.address = Address(street="St James's Square", city="London")  # validated by pydantic
+await ada.save()  # sends what changed, if the document's version is still ada.version
+await ada.increment(bsonic.attr(Customer.visits))
+londoners = await Customer.find(client, bsonic.attr(Customer.address).city == "London").all()
+```
+
+`bsonic.attr()` gives type checkers the path of a field ([Typed paths](#typed-paths)); a path
+into an optional embedded document (`address: Address | None`) starts with it, since they see
+`Customer.address.city` as an attribute of a value that can be `None`.
+
+bsonic imports pydantic only when a program uses `bsonic.PydanticModel`; without pydantic
+installed, using it raises an `ImportError` that names the extra. [examples/pydantic_models.py](https://github.com/kalaspuff/bsonic/blob/main/examples/pydantic_models.py)
+runs all of this against a server.
+
+## Fields and markers
+
+Fields are pydantic's: annotations, `Field(...)` and `Annotated` metadata. bsonic's options of a
+field are markers in its `Annotated[...]`, which pydantic ignores:
+
+| Marker | Meaning (the option of a native model's `field()`) |
+| --- | --- |
+| `bsonic.Unique()` | A unique index on the field (`unique=True`, see indexes (`bsonic guide modeling#indexes`)). |
+| `bsonic.Indexed()` | An index on the field (`index=True`). |
+| `bsonic.StoredName("n", read_names=("old",))` | The key the field is stored under, and keys it was stored under before a rename (`stored_name=`, `read_names=`). |
+| `bsonic.CreatedAt()`, `bsonic.UpdatedAt()` | A `datetime \| None = None` that bsonic sets on the first write, and on every write (with `bsonic.UseCodec(bsonic.EpochMillisCodec())`, stored as epoch milliseconds). |
+| `bsonic.Version()` | A `str \| None = None` that every write replaces, for optimistic locking (`version()`). |
+| `bsonic.TTL()` | The `datetime` (or `datetime \| None`) that expires the document (`ttl()`). |
+| `bsonic.UseCodec(codec)` | How a type is stored, with a codec (`bsonic guide modeling#codecs`) (`codec=`). |
+| `bsonic.OnDelete("cascade")` | On a field of references (`bsonic.Ref[Author]`, optional, or a list of them): what a delete of the document it refers to does to the documents that hold it, `"cascade"`, `"nullify"`, `"pull"`, `"deny"` or `"ignore"` (delete rules (`bsonic guide modeling#delete-rules`), `on_delete=`). |
+| `bsonic.Id()` | The id, stored as `_id` (`id_field()`): the field `id` by default, or the field it marks. |
+
+Pydantic's own options mean what they do for native fields: `default` and `default_factory`,
+`Field(frozen=True)` (pydantic refuses to assign the field, stored or not, with a `ValidationError`
+of type `frozen_field`, and `save()` refuses with a `ValueError` a changed value that arrives
+otherwise, through `model_copy(update=...)` say), `Field(discriminator=...)`, `description`, and
+`repr=False`. Bounds and lengths (`ge`, `gt`, `le`, `lt`, `min_length`, `max_length`, in
+`Field(...)` or `Annotated` constraints) are pydantic's to check, and bsonic's update actions keep
+them on the server too: `increment()` of a field with `le=10` refuses to go past 10
+(update actions (`bsonic guide queries`)).
+
+Automatic fields default to `None`. Every write replaces `version` and `updated_at`, whatever the
+instance holds, but only `create()` (and `save()` of an instance not yet written) sets
+`created_at`: `put()` keeps the instance's value (it sets one only when the instance has none), and
+`save()` writes a changed one. A request body validated into the model can therefore set
+`created_at`: validate request bodies into a model of their own that has only the fields clients
+choose (`CustomerIn` in [the example](https://github.com/kalaspuff/bsonic/blob/main/examples/pydantic_models.py)), and build or change the
+stored model from its values.
+
+Every model has the field `id`: a new `bsonic.ObjectId` for each instance. A model redeclares it
+for another type; pyright wants `= Field()` on a field without a default that overrides one with
+a default:
+
+<!-- check -->
+```python
+class Country(bsonic.PydanticModel, collection="countries"):
+    id: Annotated[str, bsonic.Id()] = Field()  # a natural key: required
+    name: str
+```
+
+`bsonic.Id()` (or `bsonic.StoredName("_id")`) on a field of another name makes that field the id:
+the model then has no field `id`, in pydantic's fields too (`model_dump()`, the JSON schema), and a
+field named `id` that it declares is an ordinary one, stored as `id`
+(The id (`bsonic guide modeling#the-id`)):
+
+<!-- check -->
+```python
+class Product(bsonic.PydanticModel, collection="products"):
+    sku: Annotated[str, bsonic.Id()]  # Product.get(client, "lamp"); bsonic.attr(Product.sku) == ... is _id
+    name: str
+```
+
+The class keywords are the native models' (`collection=`, `database=`, `abstract=`, `entity=` and
+`type_attribute=` for polymorphic models (`bsonic guide modeling#polymorphic-models`), `undeclared=`,
+`on_decode_error=`, `validate_reads=`, `change_stream_images=` and `repository=`), and so are index declarations (`bsonic.Index(...)` and
+`bsonic.ShardKey(...)` class attributes). `model_config` is pydantic's; `PydanticModel` sets
+`validate_assignment=True`. Fields cannot be named as a method of the model API (`save`, `find`,
+`update`, ...): keep such a key with `bsonic.StoredName("save")` on a field of another name.
+
+## Types and how they are stored
+
+- **Types bsonic stores itself** (BSON types (`bsonic guide bson-types`)) are stored as for
+  native models: numbers, strings, `bytes`, datetimes in UTC to the millisecond, `UUID`,
+  `ObjectId`, `Decimal`, enums by their values, `Literal`s, lists, sets, tuples of one type and
+  dicts with string keys.
+- **Plain pydantic models** (`BaseModel` subclasses without a collection) are embedded documents,
+  at any depth, in lists and dicts too. Native models can embed them as well
+  (`address: Attr[Address]`).
+- **Unions of models** need a discriminator, a field that each member declares as a `Literal` of
+  one value: a stored document is read as the member its value names. When the members have one
+  such field, under the same name, it is the discriminator (`payment: Card | Invoice`, each with its
+  own `kind: Literal[...]`); `Field(discriminator="kind")` (or `Annotated[Card | Invoice,
+  Field(discriminator="kind")]` in a list) names it, and must when several fields would do. A union
+  whose members a stored value cannot tell apart is refused when the class is created (models
+  without such a field, `str | IPv4Address`), and so is a discriminator that is a function: reads
+  must find the member from the stored document alone.
+- **References to other models** (`customer: bsonic.Ref[Customer]`, `tags: list[bsonic.Ref[Tag]]`)
+  store the target's id, as in native models (references (`bsonic guide modeling#references-between-models`)).
+  Validation takes a reference, an instance of the model or its id (in JSON, the id's JSON form);
+  `model_dump()` gives the id, `model_dump(mode="json")` and FastAPI responses the id as the
+  target's id has it in JSON (an `ObjectId`'s 24 hexadecimal digits), and the JSON schema
+  describes that. A document of the target in the place of an id (an old export that embedded
+  it) is refused, and its error says to take its `_id` first: a field that took one would read
+  from a request body what is not an id (an importer (`bsonic guide web-applications#with-references`)).
+  A model whose fields are references stays exact: reads build the references without
+  validation. Strawberry (`bsonic guide web-applications#graphql-with-strawberry`) reads them as an `ID`
+  through `bsonic.strawberry`.
+- **Types bsonic does not know** (`HttpUrl`, `EmailStr`, `IPv4Address`, `tuple[int, str]`,
+  `dict[int, str]`, dataclasses, `RootModel`s) are stored as pydantic dumps them to JSON
+  (`TypeAdapter(T).dump_python(value, mode="json")`), and validated back when read. Conditions on
+  them take values of the field and store them the same way
+  (`Customer.website == "https://example.com"` matches `"https://example.com/"`). A type without
+  a JSON form (an `arbitrary_types_allowed` class) is refused: store it with a codec.
+- **Types with a codec of their own** (`__bsonic_codec__` on the class, or
+  `bsonic.register_codec(cls, codec)`: codecs of types (`bsonic guide modeling#codecs-of-types`)) are stored
+  by it in every field that holds them, at any depth, without `bsonic.UseCodec(...)`, and before
+  pydantic's JSON form: a field's own `UseCodec` still wins. Pydantic validates the values as
+  their type says, so a class pydantic does not know needs `arbitrary_types_allowed=True` in the
+  model's configuration (or a `__get_pydantic_core_schema__` of its own).
+- **A trap: a class of your own with a JSON form of its own and no codec** (a timestamp class
+  whose `__get_pydantic_core_schema__` serializes it as RFC 3339 text, a money type that
+  serializes as `"12.50 EUR"`) is stored as that text, with no error: pydantic's JSON form is a
+  legitimate way to store URLs, IP addresses or colours, and bsonic cannot tell which text forms
+  differ from what other writers store. If other programs store the type as a number or a
+  document, conditions on such a field then silently miss their documents (text never compares
+  equal to, or in a range with, an int64). Give the class a codec of its type, before the model
+  classes that hold it are created: `bsonic.register_codec()` refuses one that a model class
+  created before it stores as text, naming its fields.
+- **Datetimes:** `AwareDatetime`, `PastDatetime` and `FutureDatetime` are stored as dates, and
+  `PastDate` and `FutureDate` as dates without a time. `NaiveDatetime` is refused, since a date
+  read back is aware, and so is a naive value in a plain `datetime` field (which bsonic declares
+  `AwareDatetime` for pydantic): the constructor and assignment raise pydantic's `ValidationError`. A field that says more is left as
+  declared and takes what it declares: one with `Annotated` metadata (constraints, a codec), a
+  `@field_validator` (which may make a naive value aware) or `validate_default=True`; a write
+  still refuses a naive datetime there (`InvalidDocumentError`). After a write, the instance holds its datetimes as they were stored.
+  `Annotated[datetime, bsonic.UseCodec(bsonic.EpochMillisCodec())]` stores one as epoch
+  milliseconds, a 64-bit integer, as other programs often do (Datetimes as epoch
+  milliseconds (`bsonic guide modeling#datetimes-as-epoch-milliseconds`)); a value pydantic takes with
+  microseconds that are not whole milliseconds is refused when written (`InvalidDocumentError`):
+  take "now" from `bsonic.EpochMillisCodec.now()` (`Field(default_factory=bsonic.EpochMillisCodec.now)`),
+  which truncates it to the millisecond.
+- **Secrets:** `SecretStr` and `SecretBytes` are stored as their values (their JSON form masks
+  them), and a field of them is secret as `field(secret=True)` makes a native one: pages refuse
+  to sort by it (or by a document that holds it), since their cursors would show its values, and
+  reprs of conditions, updates and queries show `<secret>` for its values.
+- **Enums** are stored by their values. With `use_enum_values=True` the fields hold the values,
+  which must then be `str`, `int` or `bool`.
+
+As in pydantic, `x: int | None` without a default is required: a stored document without it does
+not fit the model.
+
+## Field names, aliases and stored names
+
+Aliases are pydantic's: the keys that validation takes (`Customer(displayName="Ada")`) and that
+`model_dump(by_alias=True)` writes. Documents store each field under its name, or the name its
+`bsonic.StoredName` gives, never its alias. A model that pydantic validates on reads (below) gives
+pydantic each value under the key it reads it from, so a validation alias that is a path
+(`AliasPath`) is refused there.
+
+The id's stored key `_id` is not an input key: `Customer.model_validate({"_id": ...})`,
+`model_validate_json()` and `Customer(**{"_id": ...})` raise a pydantic `ValidationError` that says
+to use the id field's name (`{"id": ...}`), or `Customer.from_document(document)` for a document as
+stored (a webhook, an export, a fixture), instead of ignoring the key and giving the instance a new
+id. A field that declares the alias `_id` takes it. Request bodies validated into a model gain no
+second way to set the id this way.
+
+## Reads: exact or validated
+
+A read of an *exact* model builds the instance in Rust, as `model_construct()` does: each value is
+decoded exactly (a stored value that is not of the field's type makes the read fail with
+`DocumentDecodeError`), the instance's `__dict__` holds the values, and its fields set is the
+fields the document holds. Pydantic does not validate it again: its values were validated when
+the application set them, and bounds and lengths are not checked on reads, as for native models.
+
+A model is exact unless validating a document could give something else than building it does.
+These make a model *validated*:
+
+- `@field_validator`, `@model_validator` and validators in `Annotated` metadata
+  (`AfterValidator`, ...);
+- `model_post_init()` and private attributes;
+- `extra="allow"`;
+- configuration that changes values: `str_strip_whitespace`, `str_to_lower`, `str_to_upper`,
+  `use_enum_values` and `validate_default`, and `StringConstraints` that strip or change case;
+- fields with `validate_default=True`, or a `default_factory` that takes the validated data;
+- the class keyword `validate_reads=True`.
+
+A validated model's reads decode each value in Rust as well, and then pydantic validates the
+document, in lax mode, from those values (so its validators run on every read, and bounds are
+checked). With `validate_reads=True`, the plain pydantic models that the document embeds are
+validated too, exact ones included, and so are those embedded in a native model that takes the
+keyword. A document that does not validate fails to read with `DocumentDecodeError`, whose
+messages give the fields and pydantic's message, never the values. Queries skip such documents,
+or replace them, when `on_decode_error=` says so (repositories (`bsonic guide repositories`)).
+
+## Writes
+
+- **Assignments are validated** by pydantic (`validate_assignment=True`): a wrong value raises
+  `pydantic.ValidationError`, as on any pydantic model.
+- **Model validators run again before each write** (`create()`, `save()`, `put()`, an `update()`
+  of an instance that sets or removes fields, batches, transactions), on the values the write
+  stores, since pydantic does not see a list changed in place. One that fails raises
+  `bsonic.ValidationError`, and nothing is sent.
+- **Update actions** (`bsonic.attr(Customer.name).set("Ada")`) check their values as the field
+  validates them: its type, constraints and field validators (but those that take a
+  `ValidationInfo`, which may read other fields). A wrong value raises `bsonic.ValidationError`
+  when the action is built.
+  Rules across fields (`@model_validator`) run before an `update()` of an instance whose actions all
+  set or remove fields, on the instance with those values applied, as before `save()`: a refusal
+  raises `bsonic.ValidationError`, and nothing is sent. They cannot run for other updates
+  (increments, appends, pipelines, updates by id, `update_many()`, `find_one_and_update()`), whose
+  result only the server knows: such an update can store what the model then refuses to read, and
+  the `DocumentDecodeError` it raises says that the update was applied. Keep a rule those must keep
+  in the write's `condition=`, or `save()` the changed instance
+  (constraints (`bsonic guide constraints-and-concurrency#conditions-as-business-rules`)).
+- `save()` sends what changed since the document was read, and `put()` replaces it, keeping the
+  keys that the model does not declare. `bsonic.changed(instance)` lists those fields, as on
+  native models (what changed (`bsonic guide repositories#what-changed`)).
+
+## Stored computed fields
+
+A `@computed_field` marked `@bsonic.stored` is stored with the document: every write computes it
+and stores it under its name, so that conditions, sorts and indexes reach it, while pydantic
+keeps it in `model_dump()` and the JSON schema. Reads do not assign the stored value: the
+property computes it again. It takes the options of `bsonic.stored` (`unique=True`,
+`index=True`, `stored_name=...`), and its path is typed for checkers without `bsonic.attr()`:
+
+<!-- check-setup
+from pydantic import computed_field
+-->
+<!-- check -->
+```python
+class Listing(bsonic.PydanticModel, collection="listings"):
+    city: str
+    street: str
+
+    @computed_field
+    @bsonic.stored(index=True)
+    def address(self) -> str:
+        return f"{self.street}, {self.city}"
+
+
+listing = await Listing.create(client, city="Oslo", street="Storgata 1")
+assert listing.model_dump()["address"] == "Storgata 1, Oslo"
+found = await Listing.find(client, Listing.address == "Storgata 1, Oslo").one()  # Listing.address: Attr[str]
+found.street = "Storgata 2"
+assert bsonic.changed(found) == {"street", "address"}
+await found.save()  # writes street and address
+```
+
+Without `@computed_field` a `@bsonic.stored` method is stored too, and left out of `model_dump()`.
+Stored computed fields follow the rules of stored properties (`bsonic guide modeling#stored-properties`):
+`save()` writes them when their value changed, `update()` of an instance computes them from the
+values its `set()` actions give, and writes that do not hold the document (`update()` by id,
+`update_many()`, `find_one_and_update()`, `get_or_create()`) are refused.
+
+## Typed paths
+
+At runtime a model's class attributes are its fields' paths: `Customer.email == "ada@example.com"`
+builds a condition, `Customer.address.city` a path into the embedded document, and
+`Customer.visits.increment()` an update action. Type checkers see pydantic's class attributes
+instead, the fields' values (`str`); `bsonic.attr()` types a path for them, and returns it at
+runtime:
+
+<!-- check -->
+```python
+ada = await Customer.find(client, bsonic.attr(Customer.email) == "ada@example.com").one()  # Customer
+await ada.update(bsonic.attr(Customer.visits).increment(2))
+first = await Customer.find(client).sort(bsonic.attr(Customer.name)).first()  # Customer | None
+if first is not None:
+    await first.update(bsonic.attr(Customer.visits).increment())
+```
+
+<!-- check: raises ValidationError -->
+```python
+bsonic.attr(Customer.visits) >= "1"  # type: ignore[operator]  # refused by pyright, mypy and pyrefly (and by bsonic: ValidationError)
+```
+
+A path into a union of models whose members declare a field differently (each its own `Literal`
+tag) is `bsonic.F("payment.kind")`:
+
+<!-- check -->
+```python
+from typing import Literal
+
+
+class Card(BaseModel):
+    kind: Literal["card"] = "card"
+    last4: str
+
+
+class Transfer(BaseModel):
+    kind: Literal["transfer"] = "transfer"
+    iban: str
+
+
+class Order(bsonic.PydanticModel, collection="orders"):
+    payment: Card | Transfer  # told apart by kind, a Literal of one value in each
+    refunds: list[Card | Transfer] = Field(default_factory=list)
+
+
+order = await Order.create(client, payment=Transfer(iban="SE35 5000 0000 0549 1000 0003"))
+read = await client.model(Order).get_or_raise(order.id)
+assert isinstance(read.payment, Transfer)
+assert await Order.find(client, bsonic.F("payment.kind") == "transfer").count() == 1
+```
+
+The ids of a query are typed by the id's path, `ids(bsonic.attr(Product.sku))` a `list[str]`, where
+`ids()` is a `list[Any]` (The id (`bsonic guide modeling#the-id`)).
+
+## Existing models
+
+A pydantic model that an application has already is stored by subclassing it together with
+`bsonic.PydanticModel`, and redeclaring only the fields that need a marker:
+
+<!-- check -->
+```python
+class Event(BaseModel):
+    title: str
+    starts: datetime
+
+
+class StoredEvent(Event, bsonic.PydanticModel, collection="events"):
+    title: Annotated[str, bsonic.Indexed()]
+```
+
+## Undeclared keys and extra values
+
+pydantic's `extra=` is about what validation takes. The keys of a stored document that no field
+declares are bsonic's, as for native models: they are kept, `bsonic.undeclared(instance)` returns
+them, and `put()` writes them back; `undeclared="forbid"` (a class keyword) refuses documents that
+have any. With `extra="allow"` they are pydantic's extra values instead (`model_extra`), and the
+extra values that the application sets are stored too; their keys are checked as a dict field's
+are (no `$` or `.`), so a request cannot slip an operator in.
+
+## Copies, pickles and JSON
+
+`model_copy()` and `copy.copy()` keep what the instance knows of its stored document, so saving
+the copy writes its changes to that document; `copy.deepcopy()` too, sharing the repository.
+Pickling leaves the repository out: an unpickled instance is unbound. In JSON (and JSON schema) an
+`ObjectId` is its 24 hexadecimal digits, which validation takes back.
+
+## Performance
+
+Reading 100,000 documents of the benchmark's model (10 fields and an embedded document) costs the
+client 367 ms of CPU for an exact model, and 468 ms when pydantic validates them
+(`validate_reads=True`), against 1,014 ms for PyMongo's dicts validated with `model_validate()`
+and 240 ms for a native `bsonic.Model`. Writes cost about a fifth more than native models': 7.5 ms
+to build and insert 1,000 instances in one call, against 6.3 ms for native models and 7.4 ms for
+PyMongo with `model_dump()`. Performance (`bsonic guide performance`) has every measurement and how to take it again.

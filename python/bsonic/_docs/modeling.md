@@ -1,0 +1,1316 @@
+# Modeling
+
+A model is a class whose instances are the documents of one collection. Its fields are typed,
+validated when they are set, and stored as the BSON types their annotations say. Embedded
+documents are classes too.
+
+<!-- check: raises ValidationError -->
+```python
+from datetime import datetime
+
+import bsonic
+from bsonic import Attr, field
+
+
+class Address(bsonic.Document):
+    street: Attr[str]
+    city: Attr[str]
+
+
+class User(bsonic.Model, collection="users"):
+    email: Attr[str] = field(unique=True, validators=(str.lower,))
+    name: Attr[str] = field(min_length=1)
+    age: Attr[int | None] = field(default=None, ge=0)
+    address: Attr[Address | None] = field(default=None)
+    tags: Attr[list[str]] = field(default_factory=list)
+    created_at: Attr[datetime] = bsonic.created_at()
+    version: Attr[str] = bsonic.version()
+
+
+user = User(email="Ada@Example.com", name="Ada", age=36)
+user.email  # "ada@example.com": the validator normalized it
+user.age = -1  # ValidationError: age: must be >= 0
+User.age  # the field's path, for queries and indexes
+```
+
+Type checkers know the constructor (which fields are required, and their types), the values on
+instances (`user.age` is `int | None`) and the paths on the class (`User.age` is
+`Attr[int | None]`), which build conditions and updates (Queries and updates (`bsonic guide queries`)).
+Reading a value runs no Python code: values live in the instance's `__slots__`. The constructor
+takes the fields as keyword arguments: each class compiles its own as its first instance is built,
+which checks every value as assignment does, and sets a value that its check would keep as it is (a
+`str` for a `str` field, an `int` that fits in 64 bits) without running the check. A class may
+define an `__init__` of its own that calls `super().__init__(**values)`.
+
+A client's repositories read and write them (Reading and writing models (`bsonic guide repositories`));
+`to_document()` and `from_document()` convert to and from the documents that collections of
+dicts take. Pydantic models can be stored the same way: Pydantic models (`bsonic guide pydantic`).
+
+## Fields
+
+Annotate each field `Attr[T]`, and give it options with `field()`:
+
+| Option | Meaning |
+| --- | --- |
+| `default=`, `default_factory=` | The value when the constructor gets none, and when a stored document lacks the field. A mutable default (a list, a dict, a document) is copied for each instance. |
+| `stored_name=` | The key the field is stored under (default: its name). It cannot be empty, start with `$` or contain `.`. |
+| `read_names=` | Keys the field was stored under before a rename (see [Changing shapes](#changing-shapes)). |
+| `min_length=`, `max_length=` | Lengths of strings, bytes, lists, sets and dicts. |
+| `pattern=` | A regular expression that strings must match as a whole. |
+| `ge=`, `gt=`, `le=`, `lt=` | Bounds of numbers, dates and other ordered values. |
+| `validators=` | Callables `value -> value` that check, and may normalize, a value; they raise `ValueError`. |
+| `unique=`, `index=` | Indexes on the field (see [Indexes](#indexes)). |
+| `immutable=` | The value cannot change once stored. |
+| `on_delete=` | On a field of references: what a delete of the document it refers to does to the documents that hold it, `"cascade"`, `"nullify"`, `"pull"`, `"deny"` or `"ignore"` (the default; see [Delete rules](#delete-rules)). |
+| `secret=` | Keep the value out of `repr()`, and out of the reprs of conditions, updates, queries and change descriptions (they show `<secret>`), of page cursors and of paths that API clients choose. |
+| `repr=` | Whether `repr()` shows the field (default `True`). |
+| `codec=` | How a type bsonic does not store itself is stored (see [Codecs](#codecs)). |
+| `discriminator=` | Which field tells the documents of a union apart (see [Unions](#unions)). |
+| `description=` | Documentation. |
+
+Defaults go in `field(default=...)`: a bare `= 0` works at runtime, but type checkers refuse
+it. A field without a default is required. `X | None` makes `None` a value, not a default:
+`age: Attr[int | None]` is required (pass `None`), and a stored document without it reads as
+`None`.
+
+Every other annotation in a model's body is refused, since type checkers would take it for a
+constructor argument: class attributes are `ClassVar[...]`, and other instance attributes need a
+slot (`__slots__ = ("_cache",)`). Field names cannot start with `_` (use `stored_name=` for
+such keys), nor be a name of the model API (`save`, `find`, `copy`, ...).
+
+### Types
+
+A field's annotation decides how its values are stored:
+
+| Annotation | Stored as | Assignment also takes |
+| --- | --- | --- |
+| `str` | string | `str` subclasses (`StrEnum` members), stored as `str` |
+| `int` | 32- or 64-bit integer | `IntEnum` members (as `int`) |
+| `float` | double | `int` (when a double holds it exactly: every integer up to 2**53) |
+| `Decimal` | decimal128 | `int` |
+| `bool` | boolean | |
+| `bytes` | binary (subtype 0) | `bytearray`, `memoryview` |
+| `datetime` | UTC datetime | aware datetimes in any time zone (converted to UTC) |
+| `date` | UTC datetime at midnight | |
+| `timedelta` | 64-bit integer of milliseconds | |
+| `UUID` | binary (subtype 4) | its text |
+| `bsonic.ObjectId` | ObjectId | its 24 hexadecimal digits |
+| an `Enum` of `str`, `int` or `bool` values | the member's value | the value (of its type: `True` is not `1`) |
+| `Literal["a", "b"]` | the value | |
+| `list[T]`, `tuple[T, ...]` | array | lists and tuples |
+| `set[T]`, `frozenset[T]` | array | lists, tuples, sets and frozensets (sets refuse duplicates when read) |
+| `dict[str, T]` | document | any `Mapping` with `str` keys |
+| a `bsonic.Document` class | document | |
+| `bsonic.Ref[M]`, a reference to a document of the model `M` | `M`'s id, as `M`'s id is stored | an `M` instance, or its id ([References](#references-between-models)) |
+| `X \| None` | `X`, or null | |
+| `X \| Y` | `X` or `Y` | |
+| `Any`, `bsonic.JsonValue` | any BSON value, as the client decodes it | |
+
+Datetimes must be aware (`datetime.now(UTC)`), and like timedeltas they keep milliseconds, as
+BSON does: an instance holds what a read returns (assigning a field normalizes it, and a write does
+the same for a list or dict edited in place, such as `item.times.append(moment)`, or an `int` in a
+`list[float]`; a `save()` that finds nothing to send writes nothing and leaves the instance as it is). Integers fit in 64 bits; larger ones go in a
+`Decimal` or a `str`. Keys of dicts cannot be empty, start with `$` or contain `.`, since MongoDB
+would read them as operators or paths, and neither can the keys of `Any` values: writing such a
+value raises `InvalidDocumentError`. Another writer may have stored such a key (MongoDB 5.0 and
+later allow them: hostnames and URLs as keys): the document reads, and `save()`, `update()` and
+`put()` of the instance write it back with the keys it holds, in the places it holds them, so that
+its other fields can still change; a new key like those is refused.
+
+A stored document is checked as it is read: a value of another type makes the read raise
+`DocumentDecodeError`, which names the field and the stored BSON type. A read takes what other
+writers store for the same value: a whole double in an `int` field, an integer in a `float` or
+`Decimal` field (when it is exact).
+
+### Validation
+
+Values are validated when an instance is constructed and when a field is assigned. A
+`ValidationError` lists every problem in `.errors`, one `FieldError(path, message, value)` each.
+Messages never quote values (they may be personal data), and mask the keys of dicts:
+
+<!-- check -->
+```python
+try:
+    User(name="", age=-1)  # type: ignore[call-arg]
+except bsonic.ValidationError as error:
+    for problem in error.errors:
+        print(problem.path, problem.message)  # email is required; name must have a length of ...
+```
+
+Rules across fields are methods marked `@bsonic.validator`. They run after the fields are
+checked, on construction, in `instance.validate()` and before each write (`create()`, `save()`,
+`put()`), and raise `ValueError`; a write of an instance they refuse raises `ValidationError` and
+sends nothing:
+
+<!-- check-setup
+from datetime import datetime
+
+from bsonic import Attr
+-->
+<!-- check: alone -->
+```python
+class Booking(bsonic.Model, collection="bookings"):
+    starts: Attr[datetime]
+    ends: Attr[datetime]
+
+    @bsonic.validator
+    def ends_after_start(self) -> None:
+        if self.ends <= self.starts:
+            raise ValueError("ends must be after starts")
+```
+
+Methods that run around writes and after reads, rather than check rules, are hooks
+(`@bsonic.before_save`, `after_update`, `after_load`, ...; Hooks (`bsonic guide repositories#hooks`); a
+client's hooks for many models are hooks of the client (`bsonic guide repositories#hooks-of-the-client`)). A
+method may carry several hook decorators, and runs for each event they name; a validator is a
+validator only.
+
+Assigning checks the assigned field only; `validate()` checks every field again (a list appended
+to after validation, say) and the model validators. An assignment that breaks a rule across fields
+(`booking.ends = booking.starts`) is refused when the instance is next written.
+
+These rules guard the writes that hold the whole document (`create()`, `save()`, `put()`), and an
+`update()` of an instance whose actions all set or remove fields (`Booking.ends.set(...)`,
+`.remove()`, paths into embedded documents): it runs them on the instance with those values
+applied, as assigning the fields and calling `save()` would, and a rule that refuses raises
+`ValidationError` and sends nothing. They see the instance's view of the document, as before
+`save()`. Other updates are applied by the server without them, since only the server knows what
+they store: increments and other actions (`increment()`, `append()`, ..., or one of them next to a
+`set()`), pipelines, updates by id, `update_many()` and `find_one_and_update()`. Put a rule those
+must keep in `condition=`, which the server checks in the same write (Conditions as business
+rules (`bsonic guide constraints-and-concurrency#conditions-as-business-rules`)), or change the instance and
+`save()` it.
+
+<!-- check: script -->
+```python
+import asyncio
+
+import bsonic
+from bsonic import Attr
+
+
+class Slot(bsonic.Model, collection="slots"):
+    starts: Attr[int]
+    ends: Attr[int]
+
+    @bsonic.validator
+    def ends_after_start(self) -> None:
+        if self.ends <= self.starts:
+            raise ValueError("ends must be after starts")
+
+
+async def main() -> None:
+    async with bsonic.testing.memory_client() as client:
+        slot = await Slot.create(client, starts=9, ends=10)
+        try:
+            await slot.update(Slot.ends.set(8))  # a set: the rules run, and nothing is sent
+        except bsonic.ValidationError as error:
+            print(error)  # Slot is invalid: ends must be after starts
+        await slot.update(Slot.starts.increment(5))  # only the server knows the result: applied
+        assert (slot.starts, slot.ends) == (14, 10)
+        await slot.update(Slot.ends.set(20), condition=Slot.starts < 20)  # the server checks it
+
+
+asyncio.run(main())
+```
+
+Reads do not validate again: what bsonic wrote was validated, and decoding checks every type
+exactly ([Changing shapes](#changing-shapes)), so a read keeps values as they were stored. For a
+collection that other programs write too, the class keyword `validate_reads=True` validates each
+document read as constructing the instance would (constraints, `validators=`, embedded documents
+and `@bsonic.validator` methods), and keeps the values its validators return. A document that
+fails to validate is a `DocumentDecodeError`, which queries raise, skip or replace as
+`on_decode_error=` says (Documents that do not fit (`bsonic guide repositories#documents-that-do-not-fit`)):
+
+<!-- check-setup
+from bsonic import Attr, field
+-->
+<!-- check: alone -->
+```python
+class Signup(bsonic.Model, collection="signups", validate_reads=True):
+    email: Attr[str] = field(validators=(str.lower,))
+    age: Attr[int] = field(ge=13)
+```
+
+## The id
+
+Every model has an id, stored as `_id`. By default it is the field `id`: a new `ObjectId` for each
+new instance. A model redeclares it for another type:
+
+<!-- check-setup
+from uuid import UUID, uuid4
+
+from bsonic import Attr
+-->
+<!-- check: alone -->
+```python
+class Country(bsonic.Model, collection="countries"):
+    id: Attr[str] = bsonic.id_field()  # a natural key: required in the constructor
+
+
+class Device(bsonic.Model, collection="devices"):
+    id: Attr[UUID] = bsonic.id_field(default_factory=uuid4)
+```
+
+Any one field can be the id instead, by name: `bsonic.id_field()` on it, or `field(stored_name="_id")`
+(`Annotated[..., bsonic.Id()]` or `bsonic.StoredName("_id")` on a pydantic model). The model then
+has no field `id`, and a field named `id` that it declares is an ordinary one, stored as `id`:
+
+<!-- check-setup
+from bsonic import Attr, field
+-->
+<!-- check -->
+```python
+class Product(bsonic.Model, collection="products"):
+    sku: Attr[str] = bsonic.id_field(min_length=3)  # stored as _id
+    name: Attr[str]
+
+
+class Account(bsonic.Model, collection="accounts"):
+    internal_id: Attr[bsonic.ObjectId] = field(stored_name="_id", default_factory=bsonic.ObjectId)
+    id: Attr[str] = field(unique=True)  # the application's id: a field with a unique index
+
+
+lamp = await Product.create(client, sku="lamp", name="Lamp")
+assert await Product.get(client, "lamp") == lamp  # get() takes the id, whatever its name
+lamps = await Product.find(client, Product.sku >= "l").sort(Product.sku).all()  # {"_id": {"$gte": "l"}}
+account = await Account.create(client, id="acc-1")
+assert await Account.find(client, Account.id == "acc-1").one() == account  # the field id, by its index
+```
+
+Everything that knows the id follows the field: `get()`, `batch_get()`, `ids()`, the filters of
+writes, batches and transactions, partial reads (which always read it), page cursors, shard keys,
+change events and the in-memory MongoDB. On such a model `Product.id` and `lamp.id` raise
+`AttributeError` that names the id: there is no alias, so `id` means one field on every model.
+
+An id cannot be `None`, `Any` or an array, cannot change once stored, and takes no `unique=True` or
+`index=True` (MongoDB's `_id` index is both). A model has one id: two fields declared the id, or a
+subclass that declares another, raise `TypeError` when the class is created.
+
+Type checkers see the inherited id as `Any`, so that models can redeclare it; a model that wants its
+ObjectId typed redeclares it too: `id: Attr[bsonic.ObjectId] = bsonic.id_field(default_factory=bsonic.ObjectId)`.
+They know the id only by the name `id`: on a model whose id has another name they still accept
+`Product.id` and `Product(id=...)`, which fail when they run. For the same reason `ids()` is typed
+`list[Any]`, since `id` may be an ordinary field; given the id's path, it is typed by the id's field:
+`await Account.find(client).ids(Account.internal_id)` is a `list[ObjectId]` (a path that is not the
+id raises `TypeError`). [ADR 0030](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0030-the-id-under-any-name.md) and
+[ADR 0031](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0031-inferred-discriminators-and-typed-ids.md) have the reasons.
+
+## Fields that bsonic sets
+
+`bsonic.created_at()` and `bsonic.updated_at()` declare datetimes set when the document is first
+written and on every write (stored as BSON dates, or as epoch milliseconds with
+`codec=bsonic.EpochMillisCodec()`, [below](#datetimes-as-epoch-milliseconds)); `bsonic.version()` declares a random token (`Attr[str]`) that every
+write replaces, for optimistic locking. The constructor does not take them, and reading one
+before the first write raises `FieldNotLoadedError` (an `AttributeError`). `bsonic.ttl()`
+declares the datetime that expires the document.
+
+## Stored properties
+
+A method marked `@bsonic.stored` is a property whose value is stored with the document: every
+write computes it and stores it under its name, so that conditions, sorts and indexes reach it.
+It takes the options of a field's index and name (`unique=True`, `index=True`,
+`stored_name="..."`):
+
+<!-- check-setup
+import re
+
+from bsonic import Attr, field
+-->
+<!-- check -->
+```python
+class Article(bsonic.Model, collection="articles"):
+    title: Attr[str]
+    tags: Attr[list[str]] = field(default_factory=list)
+
+    @bsonic.stored(unique=True)
+    def slug(self) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", self.title.lower()).strip("-")
+
+
+article = await Article.create(client, title="Typed models, fast reads")
+assert article.slug == "typed-models-fast-reads"  # computed by the property
+found = await Article.find(client, Article.slug == "typed-models-fast-reads").one()
+assert found.id == article.id
+article.title = "Typed models"
+await article.save()  # writes title and slug, since slug reads title
+assert await Article.find(client, Article.slug == "typed-models").count() == 1
+```
+
+- **The type** is the method's return annotation: the value is checked as a field of that type
+  is, and a write whose property returns what the type refuses raises `ValidationError`. Type
+  checkers see `Article.slug` as `Attr[str]` and `article.slug` as `str`.
+- **Reads do not assign the stored value**: the property computes it again from the fields, so
+  an instance never holds a value that disagrees with them. A stored value that the property
+  would now compute differently (the method changed, or the document was stored before it
+  existed) stays until a write stores it again: `put()` writes every field, `save()` only what
+  changed.
+- **`save()` writes it** whenever its value differs from what the property computes for the
+  document as read, which it does when a field it reads changed; `bsonic.changed()` lists it then.
+- **`update()` of an instance** computes it from the instance, with the values that the update's
+  `set()` and `unset()` actions give the fields it reads, and adds it to the same atomic update.
+  An action that changes a field it reads in a way bsonic cannot compute (an increment, an
+  element appended) is refused: set the whole field, or change it on the instance and `save()`
+  it. Without a version (`bsonic.version()`) to check, the update holds only while the other
+  fields it reads hold the instance's values (`ConditionalCheckFailedError` otherwise). bsonic
+  tells which fields a property reads by running it on a stand-in of the instance that records
+  them; a property that needs the instance itself counts as reading every field.
+- **Writes that do not hold the document are refused** for a model with stored properties, or
+  whose subclasses (polymorphic models) have some:
+  `update()` by id, `update_many()`, `find_one_and_update()` and `get_or_create()` raise
+  `ValueError` before any request, since bsonic cannot compute the values. The collection's own
+  methods write what they are given.
+- **Partial reads**: `only()` refuses a stored property (name the fields it reads), and an
+  instance that `only()` or `exclude()` read computes it from the fields it holds;
+  `save()` and `update()` of a partial instance raise `FieldNotLoadedError` when a stored
+  property reads a field it lacks (bsonic cannot tell what else it reads), and `changed()`
+  leaves such a property out. `project()` reads the stored value into a field of the smaller class.
+- The constructor does not take a stored property, assigning it raises `AttributeError`, and
+  `to_document()` and `to_dict()` include it. Models have stored properties, embedded documents
+  none: a `bsonic.Document` (or a pydantic model a model embeds) that declares one raises
+  `TypeError`.
+
+Pydantic models mark a `@computed_field` the same way (pydantic models (`bsonic guide pydantic`)).
+[ADR 0033](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0033-stored-properties-and-change-tracking.md) has the reasons.
+
+## Embedded documents, lists and dicts
+
+A `bsonic.Document` class is stored as an embedded document. Documents nest, in lists and in
+dicts, up to MongoDB's 100 levels (a deeper write raises `InvalidDocumentError`), and have the same
+fields, validation and methods as models, without a collection or an id.
+
+### Unions
+
+A union's members must be stored as different BSON types, so that a stored value says which one
+it is: `int | str` works, `int | timedelta` (both stored as integers) is refused when the class
+is created. Documents are all stored as documents, so a union of document classes needs a
+discriminator: a field that each class declares as a `Literal` of one value, a value of its own in
+each. When the members have one such field, under the same name, it is the discriminator:
+
+<!-- check-setup
+from typing import Literal
+
+from bsonic import Attr, field
+-->
+<!-- check -->
+```python
+class Circle(bsonic.Document):
+    kind: Attr[Literal["circle"]] = field(default="circle")
+    radius: Attr[float]
+
+
+class Square(bsonic.Document):
+    kind: Attr[Literal["square"]] = field(default="square")
+    side: Attr[float]
+
+
+class Drawing(bsonic.Model, collection="drawings"):
+    shapes: Attr[list[Circle | Square]] = field(default_factory=list)  # told apart by kind
+    main: Attr[Circle | Square | None] = field(default=None, discriminator="kind")  # the same, named
+
+
+drawing = await Drawing.create(client, shapes=[Circle(radius=1), Square(side=2)])
+read = await client.model(Drawing).get_or_raise(drawing.id)
+assert isinstance(read.shapes[1], Square)  # stored as {"kind": "square", "side": 2.0}
+assert await Drawing.find(client, Drawing.shapes.contains(Square(side=2))).count() == 1
+```
+
+`discriminator=` names the field, and a union whose members have several such fields (a `kind`
+and a `version` that differ in each) must name one; without one, or with a field whose value
+repeats or that is stored under different names, the union is refused when the class is created.
+Reads, writes and conditions do the same with the field inferred as with it named: a stored
+document is read as the member its value names, and one with another value, or none, fails to read
+with `DocumentDecodeError`. The discriminator applies to the union wherever it is in the field:
+alone, in a list or a dict, or with `| None`.
+
+## References between models
+
+A field annotated `bsonic.Ref[Customer]` refers to a `Customer` document: it stores the customer's
+id, in the exact type of `Customer`'s id (an `ObjectId` for bsonic's default id, or the field a
+model declares its id, such as a `str` SKU), and holds a `bsonic.Ref`. Lists of references and
+optional ones work as other types do, and so do references in embedded documents.
+
+<!-- check-setup
+from bsonic import Attr, field
+-->
+<!-- check -->
+```python
+class Customer(bsonic.Model, collection="customers"):
+    name: Attr[str]
+
+
+class Label(bsonic.Model, collection="labels"):
+    slug: Attr[str] = bsonic.id_field()
+
+
+class Purchase(bsonic.Model, collection="purchases"):
+    customer: Attr[bsonic.Ref[Customer]] = field(index=True)
+    labels: Attr[list[bsonic.Ref[Label]]] = field(default_factory=list)
+    gift_for: Attr[bsonic.Ref[Customer] | None] = field(default=None)
+
+
+ada = await Customer.create(client, name="Ada")
+await Label.create(client, slug="gift")
+purchase = await Purchase.create(client, customer=bsonic.Ref(ada), labels=[bsonic.Ref(Label, "gift")])
+# stored as {"_id": ..., "customer": ObjectId(...), "labels": ["gift"], "gift_for": None}
+assert purchase.customer.id == ada.id
+bought = await client.model(Purchase).get_or_raise(purchase.id)
+customer = await bought.customer.fetch()  # Customer | None: one read, when asked
+assert customer == ada
+assert bought.customer.value == ada  # what the fetch found, kept on the reference
+```
+
+A reference is built from an instance, `bsonic.Ref(ada)`, or from a model and an id,
+`bsonic.Ref(Customer, ada_id)`; the id is checked against the type of the model's id, so
+`bsonic.Ref(Customer, "x")` raises `ValueError`. A field also takes the instance or the id itself
+when it is assigned (`Purchase(customer=ada)`, `purchase.customer = ada_id`), and checks them the
+same way, with `ValidationError` for an instance of another model or an id of another type. Type
+checkers take a `Ref` there: they see the field's type, so typed code writes `bsonic.Ref(ada)`.
+
+A reference has:
+
+* `ref.id`: the id (`Any` to type checkers, which know a model's id only by the name `id`,
+  [ADR 0030](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0030-the-id-under-any-name.md)), and `ref.model`, the model.
+* `await ref.fetch()`: reads the document, `Customer | None`; a reference whose document was
+  deleted reads `None`, never an error. It reads through the client passed
+  (`await ref.fetch(client)`, or a session), else the client or session that read the document
+  holding the reference (a reference built from an instance: the client that read or wrote that
+  instance), else the current default client (`bsonic.use()` and
+  `bsonic.set_default_client()` (`bsonic guide repositories`)); without any, it raises `TypeError` before
+  any I/O.
+* `ref.value`: what the last fetch found (`None`: no document), without I/O. A reference that
+  nothing fetched raises `bsonic.RefNotFetchedError` (a `LookupError`); `ref.fetched` tells
+  which. A reference built from an instance holds that instance.
+
+**Written first.** A reference may be built from an instance that was never written, but a write
+of a model that holds one (`create()`, `put()`, `save()`, `update()` with a `set()` or an append of
+it, `batch_writer()`, `transaction()`) raises `ValidationError` before any I/O, naming the field
+(`customer: refers to an instance of Customer that was never written: create() it first`), so that
+no document stores an id nobody wrote. An instance counts as written when a repository read or
+wrote it, or when the same batch or transaction writes it (queued before or after the write that
+refers to it). References built from an id are never checked: they cost no I/O, and a document
+stored by someone else may be what they point to.
+
+The value is a snapshot: nothing refreshes it. `fetch()` always reads again, and a reference read
+with its document, built from an id, unpickled or deep-copied starts without one. A field
+assigned a reference holds a reference of its own with the same id and value (as a shallow copy
+does), so a later fetch through one instance leaves another's as it was. References compare equal
+when they point to the same model and id, and hash by their id.
+
+**Many at once.** `await bsonic.fetch_refs(purchases, Purchase.customer)` fetches the references
+that a field of many instances holds with one `batch_get()` for each model they point to, never
+one read per instance; the field may hold one reference, an optional one, or a list, tuple or
+set of them. It also takes the references themselves (`fetch_refs([p.customer for p in
+purchases])`, of any models). Each reference keeps what was found as its `value`, and the result
+maps each reference whose document exists to it:
+
+<!-- check -->
+```python
+purchases = await Purchase.find(client).all()
+customers = await bsonic.fetch_refs(purchases, Purchase.customer)  # one read
+for item in purchases:
+    buyer = item.customer.value  # no I/O: fetch_refs() filled it (None for a deleted customer)
+    assert buyer is None or customers[item.customer] is buyer
+labels = await bsonic.fetch_refs(purchases, Purchase.labels)  # every label of every purchase: one read
+```
+
+`fetch_refs()` reads through `client=`, else what read the first reference, else the current
+client. It is the tool for list endpoints and GraphQL DataLoaders (Web
+applications (`bsonic guide web-applications`)). It also takes paths inside embedded documents
+(`fetch_refs(orders, Order.lines.product)`, through a list of embedded lines).
+
+**With the read.** The query that reads can load the references itself:
+`Purchase.find(client).fetch(Purchase.customer).all()` returns purchases whose
+`purchase.customer.value` is the customer, and `.join(Purchase.customer, Customer.name == "Ada")`
+keeps the purchases whose customer is named Ada (Reading and
+writing (`bsonic guide repositories#references-loaded-with-the-read`), Queries (`bsonic guide queries#through-a-reference`)).
+
+**Conditions** on a reference take an instance, a reference or an id, and compare the stored id:
+`Purchase.customer == ada`, `Purchase.customer.is_in([ada, bob_id])`,
+`Purchase.labels.contains(bsonic.Ref(Label, "gift"))` (Queries (`bsonic guide queries`)). A value of another
+model, or an id of another type, raises `ValidationError` when the condition is built. A reference
+field can have an index (`field(index=True)`), a unique one included.
+
+**What may be referenced.** The target is a model with a collection (`bsonic.Model` or
+`bsonic.PydanticModel`); an embedded document, or an abstract model without a collection, is
+refused when the class is created, and so is an id that is a reference. A model may refer to itself
+(`parent: Attr[bsonic.Ref[Category] | None]`), and models may refer to each other. A reference to
+a polymorphic model fetches the subclass the document is; a reference to a subclass (`Ref[Card]`)
+fetches only its entities (`None` for a document of a sibling), and a reference to a subclass
+assigned to a field of its base becomes one to the base. The target may be in another database of
+the same client (`database=`); `fetch()` and `fetch_refs()` read it there.
+
+**Left out on purpose** ([design section 16](https://github.com/kalaspuff/bsonic/blob/main/docs/design/api.md#16-left-out-on-purpose)). A
+reference never loads itself, and reads and saves never follow references:
+
+* *Implicit loading* (an order read with its customer): the query says what to load,
+  `.fetch(Purchase.customer)`, or filters through it with `.join(...)`; else `fetch()` a
+  reference, or `fetch_refs()` the references of many orders, or join them in an aggregation with
+  `lookup(Purchase.customer, into="customer")` (Aggregation (`bsonic guide aggregation#references`)).
+* *Cascading saves* (saving an order saves its customer): save each instance you changed,
+  `await customer.save()`, or both in one transaction (Transactions (`bsonic guide transactions-and-sessions`)).
+* *Cascading deletes that nobody declared*: MongoDB keeps no foreign keys, so a document may refer
+  to one that was deleted, and its reference then fetches `None`. A field that says what a delete
+  does to the documents holding it declares a [delete rule](#delete-rules).
+
+Pydantic models declare `customer: bsonic.Ref[Customer]` (Pydantic models (`bsonic guide pydantic`)):
+`model_dump()` and JSON give the id, in the form the target's id has in JSON (an `ObjectId`'s 24
+hexadecimal digits), and JSON schemas describe it so; validation takes a reference, an instance or
+the id. [ADR 0034](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0034-references-between-models.md) has the reasons.
+
+### Delete rules
+
+A field of references may say what a delete of the document it refers to does to the documents that
+hold it, with `field(on_delete=...)` (in a pydantic model, `Annotated[..., bsonic.OnDelete(...)]`):
+
+| Rule | A delete of the document referred to | The field |
+| --- | --- | --- |
+| `"cascade"` | deletes the documents that refer to it, and applies their own rules | any field of references |
+| `"nullify"` | sets the field to `None` in the documents that refer to it | `Ref[M] \| None` |
+| `"pull"` | removes the reference from the list of the documents that refer to it | a list, tuple or set of references |
+| `"deny"` | is refused (`bsonic.ReferencedError`) while a document refers to it; nothing is deleted | any field of references |
+| `"ignore"` (the default) | leaves the references as they are: they fetch `None` | |
+
+<!-- check -->
+```python
+class Author(bsonic.Model, collection="authors"):
+    name: Attr[str]
+
+
+class Book(bsonic.Model, collection="books"):
+    title: Attr[str]
+    author: Attr[bsonic.Ref[Author]] = field(on_delete="cascade", index=True)
+
+
+class Review(bsonic.Model, collection="reviews"):
+    book: Attr[bsonic.Ref[Book] | None] = field(default=None, on_delete="nullify", index=True)
+
+
+class Reading(bsonic.Model, collection="reading_lists"):
+    books: Attr[list[bsonic.Ref[Book]]] = field(default_factory=list, on_delete="pull", index=True)
+
+
+class Contract(bsonic.Model, collection="contracts"):
+    author: Attr[bsonic.Ref[Author]] = field(on_delete="deny", index=True)
+
+
+grace = await Author.create(client, name="Grace")
+book = await Book.create(client, title="Notes", author=bsonic.Ref(grace))
+review = await Review.create(client, book=bsonic.Ref(book))
+reading = await Reading.create(client, books=[bsonic.Ref(book)])
+
+await grace.delete()  # one transaction: Grace, her books, the reviews' and lists' references to them
+assert await client.model(Book).get(book.id) is None
+assert (await client.model(Review).get_or_raise(review.id)).book is None
+assert (await client.model(Reading).get_or_raise(reading.id)).books == []
+
+bob = await Author.create(client, name="Bob")
+await Contract.create(client, author=bsonic.Ref(bob))
+try:
+    await bob.delete()
+except bsonic.ReferencedError as error:  # nothing was deleted
+    assert (error.model, error.field) == (Contract, "author")
+```
+
+**Every delete applies them.** `delete()` of an instance or by id, `find_one_and_delete()`,
+`delete_many()`, `find(...).delete()`, and `tx.delete()` and `tx.delete_many()` of a
+transaction (`bsonic guide transactions-and-sessions`) apply the rules of the references to the model they
+delete, its subclasses' and bases' included. A delete by filter reads the ids of what it deletes
+first. Batches cannot apply them (each write of a batch has its own outcome): `batch_delete()` and
+`batch_writer().delete()` of such a model raise `ValueError` before anything is sent. Every one of
+them takes `rules=False`, which deletes without the rules and leaves the references dangling:
+
+<!-- check -->
+```python
+carl = await Author.create(client, name="Carl")
+await client.model(Author).batch_delete([carl], rules=False)  # its books keep a dangling reference
+```
+
+**In one transaction.** The delete and its rules run in one transaction (the session's, when the
+delete runs in one): a `"deny"` that holds, or any step that fails, aborts it, and nothing is
+deleted. Cascades go level by level, and delete each document once, so a cycle of references ends;
+a cascade deeper than 32 levels is refused (`ReferencedError`) rather than followed. `"deny"` is
+checked once the rest was written, in the transaction: a transaction of `client.transaction()` that
+deletes an author and the contract that refers to it commits, and one that leaves a reference
+raises `TransactionCanceledError`, with the `ReferencedError` in its `.errors`. The check reads
+the transaction's snapshot, so a reference that another writer adds while the delete runs can
+still be left dangling; a writer that must never leave one also updates the referenced document in
+its transaction, which then conflicts with the delete. Hooks run for the
+document the call deletes, not for the documents of a cascade (deleted by filter, as
+`delete_many()` deletes). The commands of the rules are seen by `bsonic.collect()`, events and
+OpenTelemetry as the delete's.
+
+**On a standalone server**, which has no transactions, a delete that rules apply to raises
+`UnsupportedTopologyError` before anything runs. `atomic=False` applies them without a
+transaction: the `"deny"` rules are checked first, then the document is deleted, then the other
+rules are written, and a failure part way leaves what was written. Development servers are best run
+as a single-node replica set (Deployment (`bsonic guide deployment`)), where deletes behave as in production.
+
+**The rules come from the models that exist.** The rule of `Book.author` is known once the class
+`Book` exists, that is once its module was imported: a worker that deletes authors without ever
+importing the module of `Book` would not apply it. Import the modules of the models as the
+application, a worker or a script starts, with `bsonic.import_models("myapp.models")` (a package
+with every module under it; it returns the models), as Deployment (`bsonic guide deployment#models-and-their-modules`)
+shows. A model that declares a rule and names a class that is not defined makes deletes raise
+`TypeError` until it is, rather than skip its rule.
+
+**What may declare one.** A model's own field of references (`Ref[M]`, `Ref[M] | None`, a list,
+tuple or set of them; an abstract base may declare it for its models). Refused when the class is
+created: a rule on a field that holds no references, or on a field of an embedded document;
+`"nullify"` of a required reference or of a list, `"pull"` of one reference or of a list with
+`min_length`; `"nullify"` and `"pull"` of an immutable field or of a model with [stored
+properties](#stored-properties), which an update by filter cannot compute; and a subclass that
+changes the rule of a field of its base (the base's rule applies to every document of the
+collection). A subclass may add a rule where its base has none, for its own documents.
+
+Each delete looks for the documents that hold a reference by its field, so give each such field an
+index (`index=True`); [the index lint](#the-index-lint) warns about one without.
+[ADR 0038](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0038-delete-rules-of-references.md) has the reasons.
+
+## Enums and literals
+
+An `Enum` field stores its members' values (`str`, `int` or `bool`), and reads them back as
+members; a stored value that the enum does not declare makes the read fail. `Literal[...]`
+fields work the same way with plain values, and with enum members (`Literal[Shade.DARK]`),
+which are stored as their values.
+
+## Changing shapes
+
+Stored documents outlive the code that wrote them. bsonic reads them as follows:
+
+* **Keys that no field declares** are kept: `bsonic.undeclared(instance)` returns them, and
+  writing the whole document back keeps them. `undeclared="forbid"` (a class keyword) makes
+  reading a document with one raise `DocumentDecodeError` instead. A document given to
+  `from_document()` rather than read may come from a request, so a key in it that is empty,
+  starts with `$` or contains `.`, at any level, raises `InvalidDocumentError`: MongoDB would
+  read it as an operator or a path.
+* **Renamed fields** read their old keys with `read_names=`: a document without the field's
+  key reads it from the first old one it has (`name: Attr[str] = field(stored_name="n",
+  read_names=("full_name",))`), and `save()` moves it to the new key. Conditions, sorts and
+  indexes see only the new key, until each document is saved again: `find(User.name == "Ada")`
+  misses a document still stored under `full_name`, though a read decodes it.
+* **A field added later** reads as its default, and a required one makes the read fail.
+* **Anything else** goes through an upgrade, a classmethod marked `@bsonic.upgrade`. It runs only
+  for documents that fail to read, gets the document as a `dict` and returns it fixed:
+
+<!-- check-setup
+from typing import Any
+
+from bsonic import Attr
+-->
+<!-- check: alone -->
+```python
+class User(bsonic.Model, collection="users"):
+    age: Attr[int]
+
+    @bsonic.upgrade
+    @classmethod
+    def ages_as_text(cls, document: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(document.get("age"), str):  # version 1 stored ages as text
+            document["age"] = int(document["age"])
+        return document
+```
+
+## Polymorphic models
+
+One collection of related shapes, told apart by a field, is a common MongoDB design. Subclasses
+of a model with `entity=` share its collection, and store their entity name in the type
+attribute (`"_type"` by default, `type_attribute=` where the collection is declared):
+
+<!-- check-setup
+from datetime import date
+from decimal import Decimal
+
+from bsonic import Attr
+
+document = {"_id": bsonic.ObjectId(), "kind": "card", "amount": Decimal("9.99"), "last4": "4242"}
+-->
+<!-- check: alone -->
+```python
+class Payment(bsonic.Model, collection="payments", type_attribute="kind"):
+    amount: Attr[Decimal]
+
+
+class Card(Payment, entity="card"):
+    last4: Attr[str]
+
+
+class Invoice(Payment, entity="invoice"):
+    due: Attr[date]
+
+
+Payment.from_document(document)  # a Card or an Invoice, as the document's "kind" says
+```
+
+A document whose entity no class declares reads as the base, keeping its type attribute with
+the undeclared keys; when the base is `abstract=True`, such a document cannot be read.
+
+## The same shape in two collections
+
+A subclass of a stored model is one of its polymorphic members: it keeps the base's collection
+(naming another is refused when the class is created), its documents are the base's, and
+`Article.find()` reads them. For the same fields in a second collection (drafts next to published
+articles, an archive, a staging copy), declare the shared part on an **abstract base** and derive
+each collection's model from it. Abstract classes have no collection and no instances; the fields,
+validators, hooks, indexes, `repository=` and options of the base are inherited by every model that
+derives from it, and each model creates its own indexes in its own collection:
+
+<!-- check-setup
+from bsonic import Attr, field
+-->
+<!-- check: alone -->
+```python
+class ArticleBase(bsonic.Model, abstract=True):  # the shape both collections share
+    title: Attr[str] = field(min_length=1)
+    slug: Attr[str] = field(unique=True)
+
+    by_title = bsonic.Index("title")
+
+    @bsonic.before_save
+    def tidy(self) -> None:
+        self.title = self.title.strip()
+
+
+class Article(ArticleBase, collection="articles"):
+    published: Attr[bool] = field(default=True)
+
+
+class Draft(ArticleBase, collection="drafts"):
+    note: Attr[str] = field(default="")
+
+
+await client.ensure_indexes(Article, Draft)  # a unique slug in each collection, and a title index
+draft = await Draft.create(client, title=" A draft ", slug="a-draft", note="to review")
+article = await Article.create(client, title=draft.title, slug=draft.slug)  # publish: a model of the other collection
+assert draft.title == "A draft"  # the base's hook ran for both
+assert not isinstance(draft, Article)  # a Draft is not an Article: queries, references and
+assert await Article.find(client).count() == 1  # delete rules of one never see the other
+assert await Draft.find(client).count() == 1
+```
+
+That a `Draft` is not an `Article` is the point of the pattern: a reference `Ref[Article]` refuses a
+`Draft` (their ids are different documents of different collections), a function that takes an
+`Article` does not take a `Draft`, and a delete rule on `Ref[Article]` never applies to one.
+Shared behaviour that does not need a collection (a method, a validator, a Protocol) goes on the
+abstract base too. A pydantic model does the same with `bsonic.PydanticModel` and `abstract=True`.
+Polymorphic subclasses of either model (`entity=`) stay in the collection of the model they extend. [ADR 0041](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0041-a-subclass-keeps-its-bases-collection.md) has the reasons for not letting a subclass name another collection.
+
+## Indexes
+
+A model declares the indexes of its collection: `field(unique=True)`, `field(index=True)` and
+`bsonic.ttl()` on one field, and `bsonic.Index` class attributes for the others.
+
+<!-- check-setup
+from datetime import datetime
+
+from bsonic import Attr, field
+-->
+<!-- check: alone -->
+```python
+from datetime import timedelta
+
+
+class Member(bsonic.Model, collection="members"):
+    email: Attr[str] = field(unique=True, validators=(str.lower,))
+    org_id: Attr[bsonic.ObjectId]
+    number: Attr[int]
+    handle: Attr[str | None] = field(default=None, unique=True)
+    name: Attr[str] = field(default="")
+    joined: Attr[datetime] = bsonic.created_at()
+    expires_at: Attr[datetime | None] = bsonic.ttl(default=None)
+
+    number_per_org = bsonic.Index("org_id", "number", unique=True)  # compound
+    newest_first = bsonic.Index("org_id", bsonic.desc("joined"))  # descending
+    numbered = bsonic.Index("number", partial_filter=bsonic.F("number") > 0)  # partial
+    forget = bsonic.Index("joined", expire_after=timedelta(days=365))  # TTL
+    by_name = bsonic.Index("name", collation={"locale": "en", "strength": 2})
+
+
+report = await client.ensure_indexes(Member)  # a deployment step: creates what is missing
+```
+
+- **Keys** are field names, or dotted paths through embedded documents (`"address.city"`), with
+  `bsonic.desc()` and `bsonic.hashed()` for the direction or kind. They are checked when the class
+  is created, with a suggestion for a typo, and translated to stored names. Strings are used rather
+  than the paths, which do not exist yet while the class body runs. Indexes are declared on models:
+  a field of an embedded document class takes no `unique=`, `index=` or `bsonic.ttl()`, and the
+  models that embed it declare `bsonic.Index("address.city", ...)`; an abstract class's fields may,
+  for the models that inherit them. Text and geospatial indexes are created with
+  `Collection.create_indexes()`.
+- **Names** are MongoDB's own (`org_id_1_number_1`), so that indexes created by hand or by other
+  tools are recognized. An index with a partial filter or a collation adds 8 hex digits of a hash
+  of them (`number_1_3f9a0c2e`), since indexes on the same keys with other options need other
+  names; `name=` is kept as given. The class attribute names the index in Python:
+  `query.hint(Member.number_per_org)`.
+- **Rules checked when the class is created**, from MongoDB's: at most 64 indexes per collection
+  (with the `_id` one) and 32 keys per index, at most one hashed key and never a unique hashed
+  index, TTL only on a single field other than the id with `expire_after` from 0 to 2147483647
+  seconds, and partial filters of equality, `$exists: true`, `$gt`, `$gte`, `$lt`, `$lte`,
+  `$type`, `$in`, `$or` and a top-level `$and`. Models take no `sparse=`: a partial filter does
+  more, and MongoDB refuses the two together.
+- **An optional unique field** (`handle` above) would let only one document lack a value, since a
+  unique index takes a document without a value for null. Its index gets a partial filter on the
+  field's types (`{"handle": {"$type": "string"}}`), so that any number of documents can have none.
+  The same goes for every unique key that a document can lack: a field of an optional embedded
+  document (`"work.city"`), a path through an array (`"reviews.author"`, which an empty array
+  lacks), and an array field, whose index holds its elements (`{"aliases": {"$type": "string"}}`).
+  The query planner uses such an index only for a filter that implies its partial filter, so
+  `Member.handle == "ada"` compiles to `{"handle": {"$eq": "ada", "$type": "string"}}`, and
+  `contains()` on such an array adds the `$type` too; it changes no result, and without it a lookup
+  by handle scans the collection. An equality with a whole array (`Member.aliases == []`) takes no
+  `$type`.
+- **The indexes of a subclass** of a [polymorphic model](#polymorphic-models) cover its entities:
+  their partial filter is on the type attribute (`{"kind": {"$in": ["card"]}}`), so a unique
+  field of `Card` is unique among cards.
+- **TTL.** `bsonic.ttl()` expires the document at the field's date (`expireAfterSeconds: 0`), and
+  `Index(field, expire_after=...)` that long after it. MongoDB deletes expired documents in a task
+  that runs every 60 seconds, so reads may still return them for a while, and never expires a
+  document without a date in the field.
+
+`client.ensure_indexes(*models)` creates the indexes its collections lack, and drops nothing. Run
+it as a deployment step rather than when an application starts, since building an index on a large
+collection takes a while. It compares by name, keys and options:
+
+| What it finds | What it does |
+| --- | --- |
+| The index, as declared | Nothing (`report.unchanged`) |
+| No index of that name | Creates it (`report.created`), unless another name has the same keys and options: that one is kept (`report.adopted`) |
+| An index of that name with other keys or options | Raises `IndexConflictError` before it changes anything; `modify=True` changes a TTL or `hidden` in place (`report.modified`) |
+| An index no model declares | Leaves it alone (`report.undeclared`) |
+
+`client.plan_indexes(*models)` reports what `ensure_indexes()` would do, without changing
+anything, and `client.verify_indexes(*models, strict=False)` is the start-up assertion that the
+step ran: it raises `MissingIndexError` naming each model and index when a unique or TTL index is
+missing (every declared index with `strict=True`), since an unbuilt `unique=True` is silently not
+enforced. The classes of a polymorphic model share a collection, so any of them stands for all.
+
+Given no models, both take every model that has been defined (`bsonic.declared_models()`), or
+those of a module and its submodules with `module=`, so that a deployment step needs no list to
+keep up to date:
+
+<!-- check-setup
+import bsonic
+from bsonic import Attr
+-->
+<!-- check -->
+```python
+class Gadget(bsonic.Model, collection="gadgets"):
+    sku: Attr[str] = bsonic.field(unique=True)
+
+
+async def deploy(client: bsonic.Client) -> None:
+    report = await client.ensure_indexes(module=__name__)  # the models this module defines
+    assert [entry.name for entry in report.created if entry.collection.endswith(".gadgets")] == ["sku_1"]
+    assert Gadget in bsonic.declared_models(module=__name__)
+```
+
+The registry holds the concrete models, native and pydantic, in the order their classes were
+defined: importing a module registers its models, abstract classes and embedded documents are
+left out, and so are models defined inside a function (a test's own, a factory's), which
+`declared_models(local=True)` would add. It is Python's own list of each class's subclasses, which
+holds them weakly: a model defined in a function leaves it once nothing refers to its class and the
+garbage collector has freed it, which may be well after the function returned. Ensure a model
+defined in a function by naming it: `client.ensure_indexes(Local)`. The pytest
+plugin (`bsonic guide testing#the-pytest-plugin`) ensures the indexes of the models it is configured for before
+each test.
+
+### The index lint
+
+`plan_indexes()` and `ensure_indexes()` look at the indexes a collection's models declare, and
+warn (`bsonic.IndexWarning`, and `report.warnings`, a tuple of `IndexLint`) about two things that
+only cost writes, and one that costs deletes. The indexes are created all the same: they are warnings, not refusals.
+
+| Code | What it finds |
+| --- | --- |
+| `id_prefix` | An index that starts with the id (the field that is the id, [ADR 0030](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0030-the-id-under-any-name.md)): the id is unique and indexed already, so no query needs the index to find a document by it. Hashed ids, and the indexes that start with the shard key (bsonic adds one, or you declare it), are left alone |
+| `redundant` | An index that another index of the collection starts with, with the same partial filter and collation (`Index("a")` beside `Index("a", "b")`): the longer one serves every query the shorter one does. Unique indexes (they enforce something), TTL and hidden ones (a hidden index is being tried out for removal) are never redundant, and neither is an index beside a hidden one. One key is read in either direction; a compound index must match its directions |
+| `delete_rule` | A field with a [delete rule](#delete-rules) that no index of its collection starts with: each delete of what it refers to looks for the documents that hold it by that field. Declare the index (`field(index=True)`, `bsonic.Indexed()`, or a `bsonic.Index` that starts with it); the warning has no `Index` to carry `allow=`, so a warnings filter silences it |
+
+Remove the index, or silence the warning for one index with `allow=`: `bsonic.Index("a",
+allow="redundant")` (or `"id_prefix"`, or both in a list). `warnings.filterwarnings("ignore",
+category=bsonic.IndexWarning)` silences all of them, and `warnings.filterwarnings("error",
+category=bsonic.IndexWarning)` makes them fail a test run or a deployment step; the report lists
+the warnings whatever the filter says (the ones `allow=` silenced are not listed). The indexes
+that `field(index=True)`, `unique=True` and `bsonic.ttl()` declare are linted too, and are
+silenced by the filter or by declaring the index with `bsonic.Index(...)` instead.
+
+<!-- check-setup
+import warnings
+import bsonic
+from bsonic import Attr
+-->
+<!-- check -->
+```python
+class Sensor(bsonic.Model, collection="sensors"):
+    site: Attr[str]
+    kind: Attr[str]
+
+    by_site = bsonic.Index("site")  # redundant: by_site_kind starts with it
+    by_site_kind = bsonic.Index("site", "kind")
+    by_id = bsonic.Index("id", "kind", allow="id_prefix")  # kept on purpose, so not reported
+
+
+async def lint(client: bsonic.Client) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        report = await client.plan_indexes(Sensor)
+    assert [(lint.index, lint.code, lint.other) for lint in report.warnings] == [
+        ("site_1", "redundant", "site_1_kind_1")
+    ]
+    assert [warning.category for warning in caught] == [bsonic.IndexWarning]
+```
+
+A write that a unique index refuses raises `UniqueConstraintError`, which names the fields
+(Reading and writing models (`bsonic guide repositories#unique-fields`)).
+
+## Shard keys
+
+<!-- check-setup
+from bsonic import Attr, field
+
+customer_id = bsonic.ObjectId()
+order_id = bsonic.ObjectId()
+-->
+<!-- check: alone -->
+```python
+class Order(bsonic.Model, collection="orders"):
+    customer_id: Attr[bsonic.ObjectId]
+    total: Attr[int] = field(default=0)
+
+    shard_key = bsonic.ShardKey("customer_id", "id")  # ranged; or ShardKey(bsonic.hashed("id"))
+
+
+order = await client.model(Order).get(order_id, customer_id=customer_id)  # read from one shard
+```
+
+- The class that declares the collection declares its shard key; its fields become
+  `immutable=True`, since a document whose shard key changes moves between shards.
+- Writes of an instance filter on its shard key as stored, so that they go to one shard. Calls by
+  id take the shard key's values as keywords: `get()`, `get_or_raise()`, `exists()`, `update()`,
+  `delete()` and `Order.get(client, ...)`. Without them, a read asks every shard.
+- **MongoDB 7.0** needs the whole shard key for `findAndModify` on a sharded collection, where the
+  id alone does not do: on servers before 7.1, `update()` (unless `returning=False`), `delete()`,
+  `find_one_and_update()`, `find_one_and_delete()` and `get_or_create()` without it raise
+  `ValueError` before any request. bsonic does not ask whether the collection is sharded, so these
+  calls raise it for every model that declares a shard key, on a standalone server or a replica
+  set of 7.0 too.
+- A unique index must start with the shard key's fields, or MongoDB could not enforce it across
+  shards; the class is refused otherwise.
+- `ensure_indexes()` creates the index that supports the shard key, unless a declared index
+  starts with it. Sharding a collection is an operator's step; `client.shard_collection(Order)`
+  does it on development and test clusters.
+
+## Codecs
+
+A field of a type bsonic does not store itself takes a codec: an object with `validate()`
+(checks an assigned value), `encode()` (to a value bsonic stores) and `decode()` (back).
+Subclass `bsonic.Codec`:
+
+<!-- check-setup
+from dataclasses import dataclass
+
+from bsonic import Attr, field
+
+
+@dataclass
+class Money:
+    cents: int
+    currency: str
+-->
+<!-- check: alone -->
+```python
+class MoneyCodec(bsonic.Codec[Money]):
+    def validate(self, value: object) -> Money:
+        if not isinstance(value, Money):
+            raise ValueError(f"expected Money, got {type(value).__name__}")
+        return value
+
+    def encode(self, value: Money) -> dict[str, object]:
+        return {"cents": value.cents, "currency": value.currency}
+
+    def decode(self, value: object) -> Money:
+        if not isinstance(value, dict):
+            raise ValueError("expected a document")
+        return Money(value["cents"], value["currency"])
+
+
+class Invoice(bsonic.Model, collection="invoices"):
+    total: Attr[Money] = field(codec=MoneyCodec())
+```
+
+`bsonic.UUIDCodec(legacy="java")` reads and writes UUIDs as binary subtype 3, in the byte order
+that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).
+
+### Codecs of types
+
+A type that many fields hold (a timestamp class, a money type, an id wrapper) declares its codec
+once, rather than on each field. A class of the application's own declares it on itself, as
+`__bsonic_codec__`:
+
+<!-- check: script -->
+```python
+import asyncio
+from typing import ClassVar
+
+import bsonic
+from bsonic import Attr, field
+
+
+class Millis:
+    """Milliseconds since 1970, as other programs store timestamps."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec["Millis"]]
+
+    def __init__(self, ms: int) -> None:
+        self.ms = ms
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Millis) and other.ms == self.ms
+
+    def __hash__(self) -> int:
+        return hash(self.ms)
+
+
+class MillisCodec(bsonic.Codec[Millis]):
+    def validate(self, value: object) -> Millis:
+        if not isinstance(value, Millis):
+            raise ValueError(f"expected Millis, got {type(value).__name__}")
+        return value
+
+    def encode(self, value: Millis) -> bsonic.Int64:
+        return bsonic.Int64(value.ms)
+
+    def decode(self, value: object) -> Millis:
+        if not isinstance(value, int):
+            raise ValueError("expected an integer of milliseconds")
+        return Millis(value)
+
+
+Millis.__bsonic_codec__ = MillisCodec()
+
+
+class Session(bsonic.Model, collection="sessions"):
+    started: Attr[Millis]  # no codec= needed
+    pings: Attr[list[Millis]] = field(default_factory=list)
+
+
+async def main() -> None:
+    async with bsonic.testing.memory_client() as client:
+        await Session.create(client, started=Millis(1714566615123), pings=[Millis(1714566616000)])
+        assert await Session.find(client, Session.started >= Millis(1714566615000)).count() == 1
+
+        # Documents without a model use it too: filters, updates, pipelines, raw_filter(), F(...).
+        sessions = client.collection("sessions")
+        assert await sessions.count_documents({"started": {"$gte": Millis(1714566615000)}}) == 1
+        assert await sessions.count_documents({"started": {"$type": "long"}}) == 1
+
+
+asyncio.run(main())
+```
+
+A class the application does not own (a library's, the standard library's) is registered instead,
+with `bsonic.register_codec(cls, codec)`, as the application starts:
+
+<!-- check: script -->
+```python
+import asyncio
+from fractions import Fraction
+
+import bsonic
+from bsonic import Attr
+
+
+class FractionCodec(bsonic.Codec[Fraction]):
+    def validate(self, value: object) -> Fraction:
+        if not isinstance(value, Fraction):
+            raise ValueError(f"expected Fraction, got {type(value).__name__}")
+        return value
+
+    def encode(self, value: Fraction) -> list[int]:
+        return [value.numerator, value.denominator]
+
+    def decode(self, value: object) -> Fraction:
+        if not isinstance(value, list) or len(value) != 2:
+            raise ValueError("expected [numerator, denominator]")
+        return Fraction(value[0], value[1])
+
+
+bsonic.register_codec(Fraction, FractionCodec())  # before the model classes that hold Fraction
+
+
+class Recipe(bsonic.Model, collection="recipes"):
+    portions: Attr[dict[str, Fraction]]
+
+
+async def main() -> None:
+    async with bsonic.testing.memory_client() as client:
+        recipe = await Recipe.create(client, portions={"flour": Fraction(3, 4)})
+        assert (await client.model(Recipe).get_or_raise(recipe.id)).portions == {"flour": Fraction(3, 4)}
+
+
+asyncio.run(main())
+```
+
+Either way:
+
+* Every field of the type uses the codec, at any depth (`list[Millis]`, `dict[str, Millis]`,
+  `Millis | None`, embedded documents, unions of documents), in native models and
+  `PydanticModel`s; conditions and update actions encode their values with it
+  (`Session.started >= Millis(...)` compares the stored integers), as they do a field's codec. A
+  union of the type with other values (`Millis | str`) is refused, as with a field's codec: a
+  codec does not say which BSON types it stores, so a read could not tell the members apart.
+* A field's own codec wins: `field(codec=...)` (or `bsonic.UseCodec(...)`) stores that field
+  another way.
+* Subclasses take their base's codec, unless they declare their own (`__bsonic_codec__ = None`
+  for none).
+* Documents without a model (`client.collection(...)`'s writes, filters and updates,
+  `bsonic.raw_filter()`, `bsonic.raw_update()`, pipeline stages, `bsonic.F(...)`, `Any` fields)
+  store an instance as the codec's `encode()` returns it, after its `validate()`. Reads of them
+  give back what is stored (the integer, above): bsonic never guesses a class from a stored value.
+  A value of a class with no codec is refused, as before (`InvalidDocumentError`), never turned
+  into text.
+* What a codec returns is a value: a key in it that starts with `$`, holds a `.`, or is empty is
+  refused (`InvalidDocumentError`), even inside a filter or pipeline whose own keys are
+  operators.
+* Classes that bsonic stores itself (`str`, `int` and the other types of the table above, their
+  subclasses, enums, documents and models) take no codec of their type, since documents without a
+  model would store them as what they are: `register_codec()` refuses them, and a field of such a
+  class that declares `__bsonic_codec__` is refused when its model class is created. Give the
+  fields that need another form `field(codec=...)`.
+* Register before the model classes that hold the type are created: they resolve how they store
+  each field when they are created. A native model refuses a field of a class with no codec
+  (`TypeError`, naming both ways to give it one); `register_codec()` refuses a class that a
+  pydantic model created before it stores in another way, naming its fields. A second codec for a
+  registered class is refused too (the same one again is fine): documents written already hold
+  the first one's form.
+
+See [ADR 0040](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0040-codecs-declared-once-per-type.md) for why the registry is process-wide.
+
+### Datetimes as epoch milliseconds
+
+Collections that other programs write often hold timestamps as numbers of milliseconds since
+1970-01-01 (`Date.now()` in JavaScript) rather than as BSON dates. `bsonic.EpochMillisCodec()` keeps
+that form: the field holds aware `datetime` values in UTC, as a `datetime` field does, and stores each
+as a 64-bit integer of milliseconds. `bsonic.created_at()` and `bsonic.updated_at()` take it too:
+
+<!-- check-setup
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from bsonic import Attr, field
+-->
+<!-- check -->
+```python
+class Event(bsonic.Model, collection="events"):
+    name: Attr[str]
+    at: Attr[datetime] = field(codec=bsonic.EpochMillisCodec())
+    created: Attr[datetime] = bsonic.created_at(codec=bsonic.EpochMillisCodec())
+    updated: Attr[datetime] = bsonic.updated_at(codec=bsonic.EpochMillisCodec())
+
+
+launch = datetime(2024, 5, 1, 12, 30, 15, 123000, tzinfo=UTC)
+event = await Event.create(client, name="launch", at=launch)  # stored as {"at": 1714566615123, ...}
+since = await Event.find(client, Event.at >= launch - timedelta(days=1)).all()  # {"at": {"$gte": 1714480215123}}
+assert since == [event]
+```
+
+The conversion is exact, as bsonic's others are: a datetime without a time zone, or with microseconds
+that are not whole milliseconds, is refused (`ValidationError`) rather than rounded, where it is
+assigned and in the values of conditions and update actions alike, which `datetime.now(UTC)` nearly
+always has: truncate such values first
+(`value.replace(microsecond=value.microsecond // 1000 * 1000)`); and a stored value that is not a whole number of milliseconds in the years 1 to 9999 fails
+to read with `DocumentDecodeError`. Reads take 32- and 64-bit integers, and doubles of whole numbers
+(JavaScript's drivers store large numbers as doubles); writes store 64-bit integers. Conditions and
+sorts on the field compare the stored milliseconds, so a condition reaches the documents of other
+writers too. A TTL index needs BSON dates, since MongoDB expires a document only by a date: a TTL
+index on such a field (`bsonic.TTL()`, `Index(..., expire_after=...)`) is refused when the class is
+created.
+
+That makes "now" a value of its own: `bsonic.EpochMillisCodec.now()` is the time now in UTC,
+truncated to whole milliseconds, for a default (`default_factory=bsonic.EpochMillisCodec.now`) and
+the bound of a condition. `bsonic.created_at()` and `updated_at()` need nothing: bsonic takes their
+time to the millisecond.
+
+<!-- check: script -->
+```python
+import asyncio
+from datetime import datetime, timedelta
+
+import bsonic
+from bsonic import Attr, field
+
+
+class Visit(bsonic.Model, collection="visits"):
+    path: Attr[str]
+    at: Attr[datetime] = field(default_factory=bsonic.EpochMillisCodec.now, codec=bsonic.EpochMillisCodec())
+    updated: Attr[datetime] = bsonic.updated_at(codec=bsonic.EpochMillisCodec())
+
+
+async def main() -> None:
+    async with bsonic.testing.memory_client() as client:
+        await Visit.create(client, path="/")
+        since = bsonic.EpochMillisCodec.now() - timedelta(hours=1)  # not datetime.now(UTC)
+        recent = await Visit.find(client, Visit.at >= since).count()
+        assert recent == 1
+
+
+asyncio.run(main())
+```
+
+To move such a field to BSON dates instead, drop the codec and convert the documents that still hold
+numbers in an upgrade, which runs for the documents that fail to read; `save()` and `put()` write
+what it changed. Until every document is written again (a migration that runs
+once (`bsonic guide patterns#migrations-that-run-once`) reads and saves them), conditions on the field miss the
+documents still stored as numbers:
+
+<!-- check -->
+```python
+class Signup(bsonic.Model, collection="signups"):
+    at: Attr[datetime]  # a BSON date
+
+    @bsonic.upgrade
+    @classmethod
+    def at_from_milliseconds(cls, document: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(document.get("at"), int | float):  # stored as epoch milliseconds before
+            document["at"] = bsonic.EpochMillisCodec().decode(document["at"])
+        return document
+
+
+await client.collection("signups").insert_one({"at": 1714566615123})  # as the old code stored it
+old = await Signup.find(client).one()
+assert old.at == launch
+await old.save()  # writes what the upgrade changed: a BSON date now
+assert await Signup.find(client, Signup.at == launch).count() == 1
+```
+
+## Change streams
+
+A model declared with `change_stream_images=True` (where its collection is declared) has its
+collection keep the documents before and after each change, which change streams read as
+`change.old` and `change.new`; `client.ensure_indexes(Order)` turns that on. See
+Change streams (`bsonic guide change-streams#models`).
+
+<!-- check-setup
+from bsonic import Attr
+-->
+<!-- check: alone -->
+```python
+class Order(bsonic.Model, collection="orders", change_stream_images=True):
+    status: Attr[str]
+```
+
+## Instances
+
+| | |
+| --- | --- |
+| `instance.to_document()` | The document as stored: stored names, the id first, enums as their values |
+| `Model.from_document(document)` | An instance of a stored document (of the class its entity names) |
+| `instance.to_dict()` | The values by Python name, embedded documents as dicts |
+| `instance.copy(**changes)` | A new, unsaved instance with the same values and the same id (the fields bsonic sets start empty, and undeclared keys stay behind); `copy(id=bsonic.ObjectId())` for a new document. It is not bound to a repository: write it with a repository's `create()` or `put()`, or its own `create(client)`; without a client, its methods use the current client (`bsonic guide repositories#without-passing-the-client`), and raise `RuntimeError` when there is none |
+| `instance.validate()` | Every field and model validator again |
+| `copy.copy()`, `copy.deepcopy()`, `copy.replace()` (Python 3.13+), `pickle` | Exact duplicates, bound to the instance's repository and its stored document (an unpickled one is not bound) |
+| `==` | The same class and the same values; instances are not hashable |
+
+Instances that bsonic reads are built without `__init__` and without validation: Rust checks
+each stored value against its field's type as it builds them, in about the time it takes to
+build a `dict` of the same document.

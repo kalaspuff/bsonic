@@ -8,6 +8,8 @@ the import (``test_strawberry.py`` is the one without).
 
 from __future__ import annotations
 
+from typing import Literal
+
 import pytest
 
 strawberry = pytest.importorskip("strawberry")
@@ -117,3 +119,12 @@ def test_an_auto_or_private_that_cannot_be_read_says_how_to_fix_it() -> None:
         class Broken:
             text: strawberry.auto
             writer: strawberry.Private[Missing[int]]  # noqa: F821
+
+
+def test_text_that_only_quotes_auto_is_left_to_strawberry() -> None:
+    @bsonic_strawberry.type(model=Note)
+    class Quoting:
+        text: strawberry.auto
+        kind: Literal["auto", "Private"] | Missing = "auto"  # noqa: F821
+
+    assert [field.name for field in Quoting.__strawberry_definition__.fields if field.name == "kind"] == ["kind"]
