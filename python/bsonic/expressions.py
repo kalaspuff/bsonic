@@ -874,7 +874,16 @@ class Path[T]:
     @overload
     def set(self, value: T, /) -> UpdateAction: ...
     def set(self, value: Any, /) -> UpdateAction:
-        """``$set``: the value, validated by the field's type, constraints and validators."""
+        """``$set``: the value, validated by the field's type, constraints and validators.
+
+        ``set(None)`` of a field that leaves ``None`` out of the document (``store_none=False``)
+        is a ``$unset``.
+        """
+        if value is None:
+            field = self._field_spec()
+            if field is not None and field.omit_none:
+                self._validated(value, "set")
+                return self.remove()
         return UpdateAction(
             "$set", self, self._validated(value, "set"), self._parent_guard(), self._unwritten_in([value], False)
         )
@@ -885,6 +894,14 @@ class Path[T]:
     def set_on_insert(self, value: T, /) -> UpdateAction: ...
     def set_on_insert(self, value: Any, /) -> UpdateAction:
         """``$setOnInsert``: the value, when an upsert inserts the document."""
+        if value is None:
+            field = self._field_spec()
+            if field is not None and field.omit_none:
+                raise _refuse(
+                    self,
+                    "set_on_insert(None) of a field that leaves None out of the document (store_none=False) has "
+                    "nothing to insert: an upsert leaves the field out, and reads give None",
+                )
         return UpdateAction(
             "$setOnInsert", self, self._validated(value, "set_on_insert"), None, self._unwritten_in([value], False)
         )

@@ -2346,6 +2346,8 @@ class Repository[M: _Persistence]:
                 else:
                     value = payload[0]()
             known[spec.name] = value
+            if value is None and spec.omit_none:
+                continue  # left out: reads give None
             inserts[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}")
         entity = _options(cls).entity
         if entity is not None:

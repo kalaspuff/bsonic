@@ -129,12 +129,14 @@ class Account(bsonic.PydanticModel, collection="accounts"):
     external_id: Annotated[UUID, bsonic.UseCodec(bsonic.UUIDCodec(legacy="java"))]
     changed: Annotated[datetime | None, bsonic.UpdatedAt()] = None
     expires: Annotated[datetime, bsonic.TTL()]
+    nickname: Annotated[str | None, bsonic.StoreNone(False)] = None
 
 
 def pydantic_markers(account: Account) -> None:
     assert_type(account.external_id, UUID)
     bsonic.StoredName(5)  # type: ignore[arg-type]
     bsonic.UseCodec("uuid")  # type: ignore[arg-type]
+    bsonic.StoreNone("no")  # type: ignore[arg-type]
 
 
 def stored_properties() -> None:

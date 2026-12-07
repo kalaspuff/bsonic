@@ -38,6 +38,7 @@ from bsonic.types import Binary
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
+    from bsonic import models
     from bsonic.codecs import Codec
 
 __all__ = ["FieldSpec", "Invalid", "Schema", "TypeSpec", "UnsupportedType", "schema_of"]
@@ -1392,7 +1393,19 @@ class FieldSpec:
             :data:`FACTORY_VALUES` (a factory that gets the values of the earlier fields).
     """
 
-    __slots__ = ("annotation", "check", "info", "init", "missing", "name", "role", "step", "stored", "type")
+    __slots__ = (
+        "annotation",
+        "check",
+        "info",
+        "init",
+        "missing",
+        "name",
+        "omit_none",
+        "role",
+        "step",
+        "stored",
+        "type",
+    )
 
     def __init__(
         self,
@@ -1413,6 +1426,8 @@ class FieldSpec:
         self.info = info
         self.role: Role | None = role
         self.missing = missing
+        #: ``None`` leaves the key out of the stored document (``store_none=False``; see ``omits_none()``).
+        self.omit_none = False
         self.init = info.init
         step: tuple[str, Callable[[Any], Any], int, Any]
         if info.default_factory is not None:
@@ -1833,6 +1848,47 @@ def _build(cls: type) -> Schema:
         _BUILDING.discard(cls)
 
 
+def omits_none(
+    where: str,
+    spec: TypeSpec,
+    info: FieldInfo,
+    options: models.ModelOptions,
+    missing: tuple[str] | tuple[str, Any],
+    role: Role | None,
+) -> bool:
+    """Whether a field leaves its key out of the stored document while its value is ``None``.
+
+    The field's ``store_none=`` decides; without it the class's does, for the fields that can be
+    ``None``. A key left out reads as the field's default, so only a field whose default is
+    ``None`` can leave it out.
+
+    Raises:
+        TypeError: ``store_none=False`` on a field that cannot be ``None``, is the id, or has
+            another default than ``None``.
+    """
+    explicit = info.store_none
+    if explicit is True or (explicit is None and options.store_none):
+        return False
+    if role == "computed":
+        return spec.nullable or spec.form == "any"  # the property is computed on a read: a key left out changes nothing
+    if role == "id" or not (spec.nullable or spec.form == "any"):
+        if explicit is None:
+            return False
+        raise TypeError(
+            f"{where}: store_none=False leaves a None out of the document, and this field cannot be None "
+            "(an optional field, `X | None`, can)"
+        )
+    if missing != ("value", None):
+        given = "is required (pydantic's `X | None` without a default)" if missing == ("required",) else "has a default"
+        said = "StoreNone(False)" if explicit is not None else "store_none=False on the class"
+        raise TypeError(
+            f"{where}: {said} leaves a None out of the document, and a document without the key reads as the "
+            f"field's default, but the field {given} that is not None: give it a default of None, or keep its "
+            "nulls with field(store_none=True) (in a pydantic model Annotated[..., bsonic.StoreNone(True)])"
+        )
+    return True
+
+
 def _build_fields(cls: type, models: Any) -> Schema:
     infos: dict[str, Declared] = type.__getattribute__(cls, "__bsonic_infos__")
     options: models.ModelOptions = type.__getattribute__(cls, "__bsonic_options__")
@@ -1872,7 +1928,9 @@ def _build_fields(cls: type, models: Any) -> Schema:
                 if key in stored_names:
                     raise TypeError(f"{where}: {key!r} is also the stored name of {stored_names[key]}")
                 stored_names[key] = attr
-            computed.append(FieldSpec(attr, stored, spec, _constrained(spec, info, where), info, role, ("computed",)))
+            made = FieldSpec(attr, stored, spec, _constrained(spec, info, where), info, role, ("computed",))
+            made.omit_none = omits_none(where, spec, info, options, ("computed",), role)
+            computed.append(made)
             nested.extend(spec.documents)
             continue
         if role == "id" and not is_model:
@@ -1937,7 +1995,9 @@ def _build_fields(cls: type, models: Any) -> Schema:
             missing = ("value", None)
         else:
             missing = ("required",)
-        specs.append(FieldSpec(attr, stored, spec, check, info, role, missing, annotation))
+        made = FieldSpec(attr, stored, spec, check, info, role, missing, annotation)
+        made.omit_none = omits_none(where, spec, info, options, missing, role)
+        specs.append(made)
         nested.extend(spec.documents)
     if is_model and (not specs or specs[0].role != "id"):
         raise TypeError(f"{name}: a model's first field is its id")
@@ -1951,7 +2011,7 @@ def _build_fields(cls: type, models: Any) -> Schema:
     if not plan.defined:
         plan.define(
             [
-                (spec.name, spec.stored, spec.type.kind, spec.missing, spec.info.read_names)
+                (spec.name, spec.stored, spec.type.kind, spec.missing, spec.info.read_names, spec.omit_none)
                 for spec in (*specs, *computed)
             ],
             undeclared=options.undeclared,

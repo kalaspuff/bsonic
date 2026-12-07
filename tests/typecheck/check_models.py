@@ -55,6 +55,11 @@ class Article(Base, collection="articles", undeclared="forbid"):
     body: Attr[str] = field(default="")
 
 
+class Nickname(bsonic.Model, collection="nicknames", store_none=False):
+    nickname: Attr[str | None] = field(default=None)
+    bio: Attr[str | None] = field(default=None, store_none=True)
+
+
 class Payment(bsonic.Model, collection="payments", type_attribute="kind"):
     amount: Attr[Decimal]
 

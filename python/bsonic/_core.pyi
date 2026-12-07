@@ -774,7 +774,9 @@ class DocumentPlan:
     def __new__(cls, model: type, name: str) -> Self: ...
     def define(
         self,
-        fields: Sequence[tuple[str, str, Kind, Missing, Sequence[str]]],
+        fields: Sequence[
+            tuple[str, str, Kind, Missing, Sequence[str]] | tuple[str, str, Kind, Missing, Sequence[str], bool]
+        ],
         *,
         undeclared: str = "keep",
         extra_slot: str | None = None,

@@ -189,6 +189,7 @@ Class keywords:
 | `database` | A logical database name, when not the client's default. |
 | `abstract` | A base class with shared fields and no collection. |
 | `entity`, `type_attribute` | Polymorphic models ([section 3.13](#313-polymorphic-models)). |
+| `store_none` | `False` leaves a `None` out of stored documents (`field(store_none=...)` per field; [ADR 0044](../adr/0044-leave-none-out-of-stored-documents.md)). |
 | `undeclared` | `"keep"` (the default) or `"forbid"` ([section 3.8](#38-undeclared-keys-and-changing-shapes)). |
 | `on_decode_error` | `"raise"` (the default), `"skip"` or a function ([section 3.8](#38-undeclared-keys-and-changing-shapes)). |
 | `collation` | The collection's default collation, applied when bsonic creates the collection. |
