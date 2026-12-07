@@ -18,6 +18,7 @@ recorded in [docs/adr](adr/README.md).
 │  expressions.py Path, Attr, Condition, UpdateAction: typed paths, filters,   │
 │                sort keys and updates, compiled against the model's schema    │
 │  _schema.py    each field's type and checks, and the class's plan            │
+│  schema.py     schema_of(): a read-only description of a class (ADR 0044)    │
 │  repository.py Repository: a model's reads and writes, conditional by id     │
 │  batch.py      BatchWriter: many writes in one call, an outcome each         │
 │  transactions.py Transaction: writes of models, sent in one transaction      │
@@ -47,7 +48,7 @@ recorded in [docs/adr](adr/README.md).
 │  types.py      Int64, Binary, Timestamp, Regex, Code, MinKey, MaxKey         │
 │  testing.py    memory_client(), inject_fault(), purge_expired(): for tests   │
 │  __main__.py   the `bsonic` command (`bsonic guide | version | events`)      │
-│  AGENT_GUIDE.md the usage guide; _docs.py + _docs/ the other pages (ADR 0043)│
+│  AGENT_GUIDE.md the usage guide; _docs.py + _docs/ the other pages (ADR 0044)│
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Binding  crates/bsonic-py → bsonic._core (built per CPython, 3.14t+ too)     │
 │  client.rs     CoreClient, CoreCursor, CoreSession, CoreChangeStream         │
@@ -568,6 +569,7 @@ These are relied upon across layers; tests cover each of them.
 | Request validation | `crates/bsonic-core/src/validate.rs`, `python/bsonic/collection.py` (arguments) |
 | BSON ⇄ Python | `crates/bsonic-py/src/codec.rs`, `python/bsonic/types.py` |
 | Model classes, fields and validation | `python/bsonic/models.py`, `python/bsonic/attributes.py`, `python/bsonic/_schema.py` |
+| The public description of a model class (`bsonic.schema_of()`) | `python/bsonic/schema.py` |
 | Pydantic models | `python/bsonic/_pydantic.py` (and the `pydantic` parts of the plan, decoder and encoder) |
 | Model documents ⇄ instances | `crates/bsonic-py/src/{plan,decoder,encoder,instance}.rs` |
 | Typed paths, conditions, sort keys and update actions | `python/bsonic/expressions.py` |
@@ -580,4 +582,4 @@ These are relied upon across layers; tests cover each of them.
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |
 | The in-memory MongoDB | `crates/bsonic-core/src/backend/memory/`, `crates/bsonic-py/src/memory.rs`, `python/bsonic/testing/` |
-| The `bsonic` command, the usage guide and the other pages of the documentation in the package ([ADR 0043](adr/0043-the-documentation-ships-in-the-package.md)) | `python/bsonic/__main__.py` (`[project.scripts]` in `pyproject.toml`), `python/bsonic/AGENT_GUIDE.md`, `python/bsonic/_docs.py`, `scripts/stage_docs.py` |
+| The `bsonic` command, the usage guide and the other pages of the documentation in the package ([ADR 0044](adr/0044-the-documentation-ships-in-the-package.md)) | `python/bsonic/__main__.py` (`[project.scripts]` in `pyproject.toml`), `python/bsonic/AGENT_GUIDE.md`, `python/bsonic/_docs.py`, `scripts/stage_docs.py` |

@@ -1,4 +1,4 @@
-# 0043: The documentation ships in the package (`bsonic guide <page>`)
+# 0044: The documentation ships in the package (`bsonic guide <page>`)
 
 Status: Accepted (the agent-usability trial, issues #210 and #211)
 

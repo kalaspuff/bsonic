@@ -219,6 +219,20 @@ It lists the concrete models, native and pydantic, defined so far in the order o
 definition: what `ensure_indexes()` and `plan_indexes()` take when given no models. Abstract
 models and embedded documents are not in it.
 
+## `bsonic.schema_of(model)`
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `model` | (required) | A model or document class, native or pydantic (not an instance) |
+
+Returns a `bsonic.ModelSchema`, a frozen and read-only description of a model or document class: its
+collection and database, id, fields (stored name, type, default, constraints, options, references
+and delete rules), stored properties, indexes, shard key and polymorphic entities. It does no I/O
+and works the same for native and pydantic models; it raises `TypeError` for a class that is not a
+model or document and `NameError` for an annotation that names a class that does not exist yet. See
+[Describing a model](../guides/modeling.md#describing-a-model) and
+[ADR 0043](../adr/0043-schema-of-describes-what-a-model-declares.md).
+
 ## `bsonic.import_models(...)`
 
 | Parameter | Default | Description |

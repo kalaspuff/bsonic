@@ -427,6 +427,15 @@ a number. A
 `PydanticModel` has every repository operation of a `bsonic.Model`; bsonic imports pydantic only
 when it is used. pydantic 2.11 or later.
 
+### Describing a model
+
+`bsonic.schema_of(Model)` is the way to ask a class what it declares (never read `__bsonic_*`
+attributes): a frozen `ModelSchema` with `collection`, `database`, `id`, `fields` (by Python name:
+`stored_name`, `type.kind`, `type.name`, `required`, `default`, `min_length`..., `unique`,
+`secret`, `reference`, `on_delete`), `properties` (stored properties), `indexes`, `shard_key`,
+`entities` (polymorphic classes) and the class options. No I/O, the same for `PydanticModel`;
+`print(bsonic.schema_of(Model))` shows the fields, indexes and entities as a table.
+
 ## 4. Queries and paths
 
 `User.age` is a typed path. Comparisons and methods build conditions, sort keys and update
