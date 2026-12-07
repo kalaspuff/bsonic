@@ -31,21 +31,28 @@ def test_the_version_command_prints_the_version(capsys) -> None:
 
 
 def test_the_guide_command_prints_the_usage_guide_of_the_package(capsys) -> None:
+    text = (Path(bsonic.__file__).parent / "AGENT_GUIDE.md").read_text(encoding="utf-8")
     assert main(["guide", "usage"]) == 0
     guide = capsys.readouterr().out
-    assert guide == (Path(bsonic.__file__).parent / "AGENT_GUIDE.md").read_text(encoding="utf-8")
+    assert guide == text
     assert guide.startswith("# bsonic usage guide")
+    # As 0.2.0 did, a bare `bsonic guide` prints the guide, after a note on the other pages.
+    assert main(["guide"]) == 0
+    bare = capsys.readouterr().out
+    assert bare.endswith(text)
+    note = bare.removesuffix(text)
+    assert "`bsonic guide --list`" in note
+    assert len(note) < 500
 
 
 def test_the_guide_command_lists_the_pages_that_ship(capsys) -> None:
-    assert main(["guide"]) == 0
+    assert main(["guide", "--list"]) == 0
     listing = capsys.readouterr().out
     lines = {line.split()[0]: line for line in listing.splitlines() if line.startswith("  ") and line[2] != " "}
     assert list(lines)[:4] == ["usage", "skill", "llms", "index"]
     assert {"getting-started", "patterns", "web-applications", "errors", "configuration"} <= lines.keys()
     assert "Application patterns: " in lines["patterns"]
-    assert main(["guide", "--list"]) == 0
-    assert capsys.readouterr().out == listing
+    assert "`bsonic guide` alone" in listing
 
 
 def test_the_guide_command_prints_a_page_a_section_or_what_to_try(capsys) -> None:

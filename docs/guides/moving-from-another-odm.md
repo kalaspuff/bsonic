@@ -101,7 +101,7 @@ not moved yet, so both can run in one process while you migrate.
 
 1. **Install and read.** `uv add bsonic` (or `'bsonic[pydantic]'` if your models are pydantic's);
    read [Getting started](getting-started.md) and the [usage guide](../../python/bsonic/AGENT_GUIDE.md)
-   (`bsonic guide usage`).
+   (`bsonic guide`).
 2. **Make the client** where the old engine or client is made, with the same connection string, in
    the application's start-up, and close it at shutdown. Pass `app_name`. See [Deployment](deployment.md)
    for pool sizes, timeouts and the checklist. Call `await client.ping()` at startup.

@@ -5,8 +5,8 @@ reference for writing applications with it, for developers and AI agents alike. 
 the package, so it always matches the installed version:
 
 ```bash
-bsonic guide usage      # this guide (or: python -m bsonic guide usage)
-bsonic guide            # the list of the pages that ship with the package, one line each
+bsonic guide            # this guide (or: python -m bsonic guide), also `bsonic guide usage`
+bsonic guide --list     # the pages that ship with the package, one line each
 ```
 
 The guides, the reference, the skill for applications and the map of the docs ship in the package

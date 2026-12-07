@@ -11,6 +11,13 @@ from pathlib import Path
 import bsonic
 from bsonic._docs import Docs
 
+#: What a bare `bsonic guide` prints before the usage guide (as 0.2.0 did): the other pages exist.
+_NOTE = (
+    "<!-- This is the usage guide (`bsonic guide usage`). The guides, the reference and the skill ship with the\n"
+    "     package too: `bsonic guide --list` lists the pages, `bsonic guide <page>` prints one and\n"
+    "     `bsonic guide <page>#<section>` one section of it. -->\n\n"
+)
+
 
 def _docs() -> Docs:
     return Docs(Path(__file__).resolve().parent)
@@ -33,7 +40,7 @@ def guide(page: str = "usage") -> str:
 
 
 def pages() -> str:
-    """The pages that ship with the package, one line each (what ``bsonic guide`` prints)."""
+    """The pages that ship with the package, one line each (what ``bsonic guide --list`` prints)."""
     return _docs().listing(bsonic.__version__)
 
 
@@ -50,12 +57,15 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     guide_command = commands.add_parser(
         "guide",
-        help="print a page of the documentation of this version, or list the pages (for developers and AI agents)",
-        description="Print a page of the documentation that ships with this version of bsonic: `bsonic guide usage` "
-        "is the usage guide, `bsonic guide patterns#job-queue` one section of a guide. Without a page, list them.",
+        help="print the usage guide or another page of this version's documentation (for developers and AI agents)",
+        description="Print a page of the documentation that ships with this version of bsonic: `bsonic guide` "
+        "(or `bsonic guide usage`) is the usage guide, `bsonic guide patterns#job-queue` one section of a guide, "
+        "`bsonic guide --list` lists the pages.",
     )
-    guide_command.add_argument("page", nargs="?", help="a page (`bsonic guide` lists them), or page#section")
-    guide_command.add_argument("--list", action="store_true", help="list the pages (the default without a page)")
+    guide_command.add_argument(
+        "page", nargs="?", help="a page (--list lists them) or page#section; without one, the usage guide"
+    )
+    guide_command.add_argument("--list", action="store_true", help="list the pages, one line each")
     commands.add_parser("version", help="print the versions of bsonic, Python and the platform")
     commands.add_parser("events", help="list the event kinds, with their loggers' default levels")
     arguments = parser.parse_args(argv)
@@ -63,8 +73,10 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(encoding="utf-8")
     if arguments.command == "guide":
-        if arguments.page is None or arguments.list:
+        if arguments.list:
             sys.stdout.write(pages())
+        elif arguments.page is None:
+            sys.stdout.write(_NOTE + guide())
         else:
             try:
                 sys.stdout.write(guide(arguments.page))

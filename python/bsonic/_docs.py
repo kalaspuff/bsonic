@@ -294,7 +294,7 @@ class Docs:
         if name not in self.names:
             close = difflib.get_close_matches(name, self.names, n=3)
             hint = f" Did you mean {', '.join(close)}?" if close else ""
-            raise KeyError(f"no page {name!r}.{hint} `bsonic guide` lists the pages.")
+            raise KeyError(f"no page {name!r}.{hint} `bsonic guide --list` lists the pages.")
         return name, anchor
 
     def read(self, request: str) -> str:
@@ -314,7 +314,7 @@ class Docs:
         return found
 
     def listing(self, version: str) -> str:
-        """The pages with a line on each, for ``bsonic guide`` without a page."""
+        """The pages with a line on each, for ``bsonic guide --list``."""
         covers: dict[str, tuple[str, str]] = {}
         if "index" in self.names:
             for row in _ROW.finditer(self.text("index")):
@@ -330,6 +330,7 @@ class Docs:
         lines = [
             f"The documentation that ships with bsonic {version}. Print a page with `bsonic guide <page>`,",
             "or one section of it with `bsonic guide <page>#<section>` (the anchor of its heading).",
+            "`bsonic guide` alone prints the usage guide.",
             "",
         ]
         for name in names:

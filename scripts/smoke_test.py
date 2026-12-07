@@ -172,9 +172,11 @@ def main(argv: list[str]) -> None:
             check=True,
         ).stdout
 
-    assert guide_page("usage") == package.joinpath("AGENT_GUIDE.md").read_text(encoding="utf-8")
+    usage = package.joinpath("AGENT_GUIDE.md").read_text(encoding="utf-8")
+    assert guide_page("usage") == usage
+    assert guide_page().endswith(usage), "a bare `bsonic guide` prints the usage guide, as 0.2.0 did"
     # The guides, the reference, the skill and the maps ship too, and `bsonic guide` lists and prints them.
-    pages = guide_page()
+    pages = guide_page("--list")
     for name, heading in (
         ("patterns", "# Application patterns"),
         ("errors", "# Errors"),

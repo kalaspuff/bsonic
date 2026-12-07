@@ -8,8 +8,8 @@ description: Build MongoDB data access in Python with bsonic (typed async ODM wi
 Before writing code, read the full usage guide that ships with the installed version:
 
 ```bash
-uv run bsonic guide usage   # or: python -m bsonic guide usage
-uv run bsonic guide        # the list of the other pages that ship with the package
+uv run bsonic guide        # or: python -m bsonic guide
+uv run bsonic guide --list # the other pages that ship with the package
 ```
 
 It is authoritative for the installed version; this skill only summarizes it. Its section 18 has the

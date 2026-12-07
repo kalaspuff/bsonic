@@ -28,12 +28,14 @@ that held the recipes were out of reach.
   between shipped pages becomes ``text (`bsonic guide page#section`)``, a link to a file that does not
   ship (an ADR, an example, the architecture) an absolute GitHub URL. `scripts/check_consistency.py`
   fails when a link in a source leads to a missing file or heading, so nothing ships dead.
-* **`bsonic guide` lists the pages with a line each; `bsonic guide <page>` prints one and
+* **`bsonic guide --list` lists the pages with a line each; `bsonic guide <page>` prints one and
   `bsonic guide <page>#<section>` one section** (the anchor GitHub gives the heading, which the links
-  of the pages use). The usage guide is the page `usage`, no longer what a bare `bsonic guide` prints.
+  of the pages use). A bare `bsonic guide` still prints the usage guide, as 0.2.0 did (copies of the
+  skill tell agents to run it), with a short note at its top that names the other pages; the usage
+  guide is also the page `usage`.
 
 ## Consequences
 
 * The wheel grows by the pages' compressed size (numbers in the pull request of the change).
-* A new guide needs its row in `docs/index.md` (checked as before): the list is built from that table.
+* A new guide needs its row in `docs/index.md` (checked as before): `bsonic guide --list` is built from that table.
 * A build that skips `stage_docs.py` fails `check_dist.py` in CI and in the release.
