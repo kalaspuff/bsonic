@@ -462,7 +462,7 @@ Reads that return dicts (`Collection.find()`) raise `InvalidResponseError` for i
 | `save(user)`, new instance | `create()`: a new instance never overwrites a document | as `create()` |
 | `save(user)`, loaded instance | `updateOne` of what changed, filtered on the id and the version read | `DocumentNotFoundError` (gone), `VersionConflictError` (written by another writer since) |
 | `update(user or id, *actions)` | `findOneAndUpdate`, returning the document after the update | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard, or a rule across fields) |
-| `delete(user or id)` | `findOneAndDelete`, returning the deleted document, or `None` when it was gone; with the [delete rules](modeling.md#delete-rules) of references to the model, in one transaction with their writes | `VersionConflictError`, `ReferencedError` (a reference's `on_delete="deny"`) |
+| `delete(user or id)` | `findOneAndDelete`, returning the deleted document, or `None` when it was gone (`returning=False`: `deleteOne`, returning whether it deleted it); with the [delete rules](modeling.md#delete-rules) of references to the model, in one transaction with their writes | `VersionConflictError`, `ReferencedError` (a reference's `on_delete="deny"`) |
 
 Every write of a model raises `UniqueConstraintError` when a unique index refuses a value
 ([Unique fields](#unique-fields)). `save()`, `update()` and `delete()` take `condition=`, a condition the document must meet; when
@@ -475,6 +475,21 @@ A delete of a model that fields of references declare [delete rules](modeling.md
 it runs in one, else its own, which a standalone server refuses (`UnsupportedTopologyError`).
 `delete(..., rules=False)` deletes without them, and `atomic=False` applies them without a
 transaction. A model that no rule refers to deletes with its one command.
+
+`delete(..., returning=False)` sends `deleteOne` rather than `findOneAndDelete`, for a caller that
+only wants the document gone: no document comes back to decode, and it returns `True`, or `False`
+when the document was gone already. The rest is `delete()`'s: the filter holds the version an
+instance was read with and `condition=` (a refusal raises as without it), the `before_delete` and
+`after_delete` hooks run with the instance, and the delete rules apply. Only the `after_load`
+hooks of the document a delete returns have none to run on, and a delete by id of a sharded model
+needs no shard key on MongoDB 7.0, as `deleteOne` by `_id` does not.
+
+<!-- check -->
+```python
+leaving = await users.create(User(email="leaving@example.com", name="Leaving"))
+assert await users.delete(leaving.id, returning=False)  # deleteOne: True, it deleted the document
+assert not await leaving.delete(returning=False)  # False: it was gone already
+```
 
 `create()`, `put()` and `save()` run the `before_save` hooks and the model validators, set
 `created_at` (on creation), `updated_at` and a new `version`, and bind the instance. The times come
@@ -628,7 +643,7 @@ primary, and settles it:
 | `create()` | has the version it set, or (no version) is the document it sent | returns without writing |
 | `save()` or `put()` of a versioned model | has the version it set | `save()` writes what changed since, if anything |
 | `update()` of a versioned model | has the version it set | returns the document read, without writing, when its actions are the same |
-| `delete()` | is gone | returns `None` |
+| `delete()` | is gone | returns `None` (`returning=False`: `False`) |
 
 A write that was applied leaves the instance as it would have (bound, with its automatic fields, or
 with the document an update returned), and its `after_*` hooks run then, once. Fields changed on the

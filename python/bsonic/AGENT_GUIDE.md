@@ -533,7 +533,7 @@ bsonic.set_default_client(None)  # clears it
 | `users.put(user)` | `replaceOne` with upsert, by id | `UniqueConstraintError` |
 | `users.save(user)` / `user.save()` | new: `create()`; loaded: `updateOne` of what changed, filtered on id and version read | `DocumentNotFoundError`, `VersionConflictError` |
 | `users.update(user or id, *actions)` / `user.update(...)` | `findOneAndUpdate`, returns the stored result | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard) |
-| `users.delete(user or id)` / `user.delete()` | `findOneAndDelete`, returns what it deleted or `None` | `VersionConflictError` |
+| `users.delete(user or id)` / `user.delete()` | `findOneAndDelete`, returns what it deleted or `None` (`returning=False`: `deleteOne`, returns whether it deleted) | `VersionConflictError` |
 
 - `save()`, `update()` and `delete()` take `condition=` (`ConditionalCheckFailedError`, with the
   stored document in `.document`). Every write of a model raises `UniqueConstraintError` when a
@@ -541,6 +541,9 @@ bsonic.set_default_client(None)  # clears it
 - `update(..., returning=False)` sends `updateOne` and returns `None` (refresh before saving
   again). `update(..., upsert=True)` creates a complete document (defaults through
   `$setOnInsert`). `update()` of an instance with unsaved assignments raises `ValueError`.
+- `delete(..., returning=False)` sends `deleteOne` and returns `True`, or `False` when the document
+  was gone; the version check, `condition=`, hooks and delete rules are as without it. Use it when
+  the deleted document is not needed.
 - Instance shortcuts: `user.increment(User.visits)`, `user.decrement(...)`,
   `user.add(User.roles, "admin")`, `user.update(*actions)`, `user.refresh()`, `user.delete()`,
   `user.is_loaded`. Unbound instances (new, `copy()`, `from_document()`, unpickled) go through

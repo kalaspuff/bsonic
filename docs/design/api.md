@@ -1172,7 +1172,7 @@ deleted = await users.delete(user)  # the deleted document, or None
 | `put(doc)` | `replaceOne` with `upsert`; a loaded instance keeps its undeclared keys | `UniqueConstraintError` |
 | `save(doc)`, new instance | `create()`: a new instance never overwrites a document | as `create()` |
 | `save(doc)`, loaded instance | `updateOne` filtered on `_id`, the shard key and the version read, with `$set` and `$unset` of what changed, `updated_at` and a new version | `DocumentNotFoundError` when the document is gone, `VersionConflictError` when its version changed |
-| `delete(target)` | `findOneAndDelete` filtered on `_id`, the shard key and the version read | `VersionConflictError` when its version changed; returns `None` when the document is gone |
+| `delete(target)` | `findOneAndDelete` filtered on `_id`, the shard key and the version read; `returning=False`: `deleteOne` with the same filter, returning whether it deleted the document | `VersionConflictError` when its version changed; returns `None` (`False`) when the document is gone |
 
 **Deletes apply the delete rules of the references to the document** (`field(on_delete=...)`,
 [ADR 0038](../adr/0038-delete-rules-of-references.md)). The rules of a model are those of the model
@@ -1309,7 +1309,9 @@ user, created = await users.get_or_create(User.email == email, name="Ada")
   member so that it can be retried, and recommends `updateOne` where the result is not needed
   ([`findOneAndUpdate`][find-one-and-update]). `update(..., returning=False)` sends `updateOne`,
   which is a retryable write too, and returns `None`; an instance is then not refreshed. Hot
-  counters use it.
+  counters use it. `delete(..., returning=False)` likewise sends `deleteOne` and returns whether it
+  deleted the document: the filter, hooks and delete rules are those of `delete()`, and no document
+  comes back to decode ([#141](https://github.com/kalaspuff/bsonic/issues/141)).
 - `get_or_create(filter, **values)` returns the document that matches the filter's equality
   conditions, or creates it from those conditions, `values` and the defaults, in one
   `findOneAndUpdate` with `upsert`, whose result says whether it created one

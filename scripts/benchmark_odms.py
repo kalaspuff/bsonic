@@ -23,7 +23,9 @@ without reaching for PyMongo behind its back:
 The rows: get one by id; find one by an indexed field (``email``); read 100, 10,000 and 100,000
 documents into model instances; insert one; insert 1,000 in one call; change one field of an
 instance that was read and save it (reading the instances is not timed); count with a filter;
-delete one by id (the documents are inserted before each round and are not timed).
+delete one by id (the documents are inserted before each round and are not timed; bsonic deletes
+with ``returning=False``, a ``deleteOne`` as the others send, rather than its default
+``findAndModify`` that returns the deleted document).
 
 Run it on the wheel built with ``--profile dist``, as ``scripts/benchmark.py`` says, and pin it to
 two CPUs (``taskset -c 2,3``). Without pydantic, PyMongo, MongoEngine, Beanie or odmantic installed,
@@ -189,7 +191,9 @@ class Bsonic(Library):
         return await self.users.find(self.user.age >= THRESHOLD).count()
 
     async def delete(self) -> object:
-        return await self.written.delete(self.doomed())
+        # deleteOne, as the others send: returning=False is what bsonic recommends when the deleted
+        # document is not needed (delete() returns it by default, through findAndModify)
+        return await self.written.delete(self.doomed(), returning=False)
 
 
 def native(cls: Any, fields: dict[str, Any]) -> Any:

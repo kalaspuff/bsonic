@@ -629,16 +629,17 @@ def _inside(repository: Repository[Any], session: Session) -> Repository[Any]:
 
 
 async def delete_one(
-    repository: Repository[Any], planned: _Prepared, rules: Sequence[Rule], *, atomic: bool
-) -> tuple[bytes | None, _Prepared]:
+    repository: Repository[Any], planned: _Prepared, rules: Sequence[Rule], *, atomic: bool, returning: bool = True
+) -> tuple[bytes | bool | None, _Prepared]:
     """The delete of one document (``repository._plan_delete``) with its rules.
 
-    Returns its document as it was (``None``: gone, or its condition does not hold), and the write.
+    Returns its document as it was (``None``: gone, or its condition does not hold), and the write;
+    ``returning=False`` sends ``deleteOne``, and returns whether it deleted the document.
 
     Its ``before_delete`` hooks run once, before the delete is sent (in the transaction's first
     attempt, after a standalone server refused it).
     """
-    from bsonic.repository import _remember, _sending, _unknown_outcome
+    from bsonic.repository import _remember, _remove, _sending, _unknown_outcome
 
     client = repository.client
     instance = planned.instance
@@ -649,16 +650,17 @@ async def delete_one(
         if prepared is None:
             write = await repository._prepare_delete(planned)
             assert write.filter is not None
-            await repository._check_shard_key(write.filter, "delete", instance=instance is not None)
+            if returning:
+                await repository._check_shard_key(write.filter, "delete", instance=instance is not None)
             prepared = write
         return prepared
 
-    async def attempt(session: Session) -> bytes | None:
+    async def attempt(session: Session) -> bytes | bool | None:
         write = await prepare()
         assert write.filter is not None
-        data = await _inside(repository, session).collection._find_and_modify_raw(write.filter)
-        if data is None:
-            return None  # gone, or its version or condition does not hold: the caller reads why
+        data = await _remove(_inside(repository, session).collection, write.filter, returning)
+        if not data:
+            return data  # gone, or its version or condition does not hold: the caller reads why
         applying = Applying(client, session, "delete", write.cls)
         await applying.plan(write.cls, [write.id_value])
         await applying.write()
@@ -677,13 +679,13 @@ async def delete_one(
         await applying.plan(write.cls, [write.id_value])
         await applying.check_denies()
         with _sending(write, "delete"):
-            data = await repository.collection._find_and_modify_raw(write.filter)
-        if data is not None:
+            data = await _remove(repository.collection, write.filter, returning)
+        if data:
             await applying.write()
         return data, write
     sent = False  # the attempt sent everything, and its commit may have been sent
 
-    async def run(session: Session) -> bytes | None:
+    async def run(session: Session) -> bytes | bool | None:
         nonlocal sent
         sent = False
         data = await attempt(session)

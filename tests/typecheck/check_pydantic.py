@@ -90,6 +90,7 @@ async def persistence(client: bsonic.Client, customer: Customer, customer_id: bs
     assert_type(await customer.add(bsonic.attr(Customer.tags), "vip"), Customer)
     assert_type(await customer.refresh(), Customer)
     assert_type(await customer.delete(), Customer | None)
+    assert_type(await customer.delete(returning=False), bool)
     assert_type(await client.ensure_indexes(Customer), bsonic.IndexReport)
     await Customer.create(client, email="a@example.com")  # type: ignore[call-overload]
     # Without a client (bsonic.use(), bsonic.set_default_client()): the same results and refusals.

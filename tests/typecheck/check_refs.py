@@ -135,7 +135,7 @@ async def delete_rules(client: bsonic.Client, ada: Customer, session: bsonic.Ses
     client.batch_writer().delete(ada, rules=False)
     async with client.transaction() as tx:
         tx.delete(ada, rules=False).delete_many(Customer.name == "bob", rules=False)
-    await customers.delete(ada, rules="no")  # type: ignore[arg-type]
+    await customers.delete(ada, rules="no")  # type: ignore[call-overload]
     await client.ensure_indexes(*bsonic.import_models("app.models"))  # the models, as declared_models() lists them
     bsonic.import_models(["app.models"])  # type: ignore[arg-type]
 
