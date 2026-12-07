@@ -198,6 +198,27 @@ async def test_reads_and_writes_stop_at_the_documents_they_need(collection: bson
     assert await collection.find({}).to_list() == [{"_id": 2, "a": "x"}]
 
 
+async def test_writes_by_an_id_equality_apply_the_rest_of_the_filter_to_that_document(
+    collection: bsonic.Collection,
+) -> None:
+    # The filter of every model write by id: `$eq` on `_id`, with a version or a condition beside it.
+    documents = [{"_id": n, "version": 1, "tag": "a"} for n in range(50)]
+    await collection.insert_many(documents)
+    other = {"_id": {"$eq": 7}, "version": 2}
+    assert (await collection.update_one(other, {"$set": {"tag": "b"}})).matched_count == 0
+    assert (await collection.delete_one(other)).deleted_count == 0
+    assert (await collection.update_one({"_id": {"$eq": 7}, "version": 1}, {"$set": {"tag": "b"}})).modified_count == 1
+    assert (await collection.find_one({"_id": 7}) or {})["tag"] == "b"
+    # An equal number of another type is the same id; a missing id matches nothing.
+    assert (await collection.update_one({"_id": {"$eq": 8.0}}, {"$set": {"tag": "c"}})).modified_count == 1
+    assert (await collection.update_one({"_id": {"$eq": 99}}, {"$set": {"tag": "c"}})).matched_count == 0
+    deleted = await collection.find_one_and_delete({"_id": {"$eq": 9}, "tag": "a"})
+    assert deleted == {"_id": 9, "version": 1, "tag": "a"}
+    assert await collection.find_one_and_delete({"_id": {"$eq": 9}, "tag": "a"}) is None
+    assert await collection.count_documents({}) == 49
+    assert await collection.count_documents({"tag": "c"}) == 1
+
+
 async def test_count_documents_with_skip_and_limit(collection: bsonic.Collection) -> None:
     await collection.insert_many([{"n": n} for n in range(10)])
     assert await collection.count_documents() == 10
