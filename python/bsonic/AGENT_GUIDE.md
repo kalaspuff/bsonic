@@ -295,7 +295,12 @@ orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)
   a dangling reference fetches `None`. `ref.value` without a fetch raises `RefNotFetchedError`.
 - Fields also take the instance or the id at run time (`Order(customer=ada)`), checked against the
   target's id type; type checkers take a `Ref`. Pydantic: `customer: bsonic.Ref[Customer]`, dumped as
-  the id.
+  the id. A stored document of the target is not an id and is refused (an old export that embedded
+  the customer: take its `_id` first, `docs/guides/web-applications.md#with-references`).
+- GraphQL (Strawberry): `strawberry.auto` fails on a `Ref` or an `ObjectId` field with Strawberry's
+  own decorator; `bsonic.strawberry.type(model=Order)` / `input(model=...)` (`uv add
+  'bsonic[strawberry]'`) make them an `ID`, and `bsonic.strawberry.ref_loader(CustomerType.from_pydantic)`
+  is the DataLoader of the objects (one query per model for a request: never `fetch()` in a resolver).
 
 ### Polymorphic models
 

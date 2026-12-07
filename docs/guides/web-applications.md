@@ -5,9 +5,9 @@ JSON and GraphQL, list endpoints whose filters and sort orders come from the req
 The examples use [FastAPI](https://fastapi.tiangolo.com) and [Strawberry](https://strawberry.rocks);
 the ideas carry over to any ASGI framework.
 
-The blocks of this page that use FastAPI or Strawberry are not run by CI (they are not
-dependencies of bsonic); the ones with bsonic's own parts are, on the in-memory MongoDB. Install
-what you use yourself: `uv add fastapi strawberry-graphql 'bsonic[pydantic]'`.
+The blocks of this page that use FastAPI are not run by CI (it is not a dependency of bsonic); the
+ones with bsonic's own parts and Strawberry's are, on the in-memory MongoDB. Install what you use
+yourself: `uv add fastapi 'bsonic[pydantic,strawberry]'`.
 
 The models of the page:
 
@@ -222,23 +222,30 @@ Strawberry's [pydantic integration](https://strawberry.rocks/docs/integrations/p
 pydantic model into a GraphQL type, and it works on a `PydanticModel`:
 `strawberry.experimental.pydantic.type(model=...)` with `strawberry.auto` fields, and
 `from_pydantic()` on the instances a read returned. (The integration is Strawberry's experimental
-one: check its documentation for the version you use.) `strawberry.auto` takes the type of the
-pydantic field; the `ObjectId` of `id` and of references is not a type GraphQL knows, so declare
-those as `strawberry.ID`, which serializes as text:
+one: check its documentation for the version you use.) It cannot read two kinds of fields by
+itself, and `bsonic.strawberry` (`uv add 'bsonic[strawberry]'`, Strawberry 0.345 or later) does: its
+`type()` and `input()` take Strawberry's arguments, and a `strawberry.auto` field of an `ObjectId`
+or of a `Ref[...]` is a GraphQL `ID` (an `ObjectId` is not a type GraphQL knows, and Strawberry
+fails when the schema is built on a `Ref`, whose type argument is a model). A reference is its
+target's id here, as it is in JSON; the object it points to is a resolver, below. So `ID` fields,
+lists and optional ones of them need no annotation, and `from_pydantic()` fills them with the ids.
 
+<!-- check -->
 ```python
 import strawberry
 
+import bsonic.strawberry as bsonic_strawberry
 
-@strawberry.experimental.pydantic.type(model=Author)
+
+@bsonic_strawberry.type(model=Author)
 class AuthorType:
-    id: strawberry.ID
+    id: strawberry.auto  # the ObjectId, as an ID: 24 hexadecimal digits
     name: strawberry.auto
 
 
-@strawberry.experimental.pydantic.type(model=Post)
+@bsonic_strawberry.type(model=Post)
 class PostType:
-    id: strawberry.ID
+    id: strawberry.auto
     title: strawberry.auto
     views: strawberry.auto
     created_at: strawberry.auto
@@ -254,7 +261,7 @@ class Query:
     @strawberry.field
     async def posts(self, limit: int = 20) -> list[PostType]:
         found = await Post.find().sort(bsonic.attr(Post.created_at).desc()).limit(min(limit, 100)).all()
-        return [PostType.from_pydantic(post) for post in found]
+        return [PostType.from_pydantic(post) for post in found]  # type: ignore[attr-defined]
 
     @strawberry.field
     async def post(self, id: strawberry.ID) -> PostType | None:
@@ -262,12 +269,14 @@ class Query:
             post = await Post.get(bsonic.ObjectId(id))
         except ValueError:  # not 24 hexadecimal digits
             return None
-        return None if post is None else PostType.from_pydantic(post)
+        return None if post is None else PostType.from_pydantic(post)  # type: ignore[attr-defined]
 
 
 schema = strawberry.Schema(Query)
 ```
 
+`strawberry.experimental.pydantic.type` itself does the same for everything else, and a field you
+annotate yourself (`id: strawberry.ID`) is left as you declared it, so a page of types can mix both.
 Models with more than plain fields need a few more lines, which Strawberry's integration asks
 for (checked with Strawberry 0.345 on a model that has all of them):
 
@@ -299,8 +308,10 @@ for (checked with Strawberry 0.345 on a model that has all of them):
 - **`from __future__ import annotations`** breaks `strawberry.Private[...]` fields of these types
   ("cannot be both private and a strawberry.field"): leave it out of the module that declares
   them.
-- **mypy** does not see `from_pydantic()` unless Strawberry's plugin is on
-  (`plugins = ["strawberry.ext.mypy_plugin"]` in the mypy configuration); pyright needs nothing.
+- **mypy** does not follow what a class decorator does, so it does not see `from_pydantic()` and
+  `to_pydantic()` (Strawberry's plugin, `plugins = ["strawberry.ext.mypy_plugin"]`, knows only
+  Strawberry's own decorators): the blocks here mark the calls `# type: ignore[attr-defined]`;
+  pyright needs nothing.
 
 The resolvers call models without a client (the default client of the lifespan, or a request's
 `use()` block): Strawberry runs resolvers in the task of the request, so both reach them. To pass
@@ -322,6 +333,7 @@ to read them in one:
   calls one function with all of them. Strawberry ships one (`strawberry.dataloader.DataLoader`);
   its load function is `batch_get()` and a lookup:
 
+<!-- check -->
 ```python
 from strawberry.dataloader import DataLoader
 
@@ -329,7 +341,7 @@ from strawberry.dataloader import DataLoader
 def authors_loader(client: bsonic.Client) -> DataLoader[bsonic.ObjectId, AuthorType | None]:
     async def load_authors(ids: list[bsonic.ObjectId]) -> list[AuthorType | None]:
         found = {author.id: author for author in await client.model(Author).batch_get(ids)}  # one query
-        return [AuthorType.from_pydantic(found[i]) if i in found else None for i in ids]
+        return [AuthorType.from_pydantic(found[i]) if i in found else None for i in ids]  # type: ignore[attr-defined]
 
     return DataLoader(load_fn=load_authors)
 
@@ -351,6 +363,17 @@ position. It sends one query for every thousand ids.
 ```python
 authors = await client.model(Author).batch_get([author.id, bsonic.ObjectId(), author.id])
 assert [a.id for a in authors] == [author.id, author.id]  # the unknown id is left out
+```
+
+<!-- check-setup
+await Post.create(client, title="Hello", author_id=author.id)
+-->
+<!-- check -->
+```python
+result = await schema.execute("{ posts { title author { name } } }", context_value={"authors": authors_loader(client)})
+assert result.errors is None
+assert result.data is not None
+assert {post["author"]["name"] for post in result.data["posts"]} == {author.name}
 ```
 
 ### With references
@@ -377,35 +400,82 @@ await bsonic.fetch_refs(comments, bsonic.attr(Comment.author))  # one query for 
 names = [c.author.value.name if c.author.value else "(deleted)" for c in comments]  # no more reads
 ```
 
-As a DataLoader's load function, `fetch_refs()` takes the references the resolvers asked for, and
-the dict it returns answers each of them (references are hashable, by model and id, so they are the
-loader's keys):
+In GraphQL a reference is a field of its own kind twice over: the id (`ID`, what a client sends to
+set it and what it can show without asking for the object), and the object, which a resolver
+reads. `bsonic.strawberry.ref_loader()` is the DataLoader for the second: its load function is
+`fetch_refs()`, which takes the references the resolvers asked for and answers each of them
+(references are hashable, by model and id, so they are the loader's keys), with one query for
+each model. `convert` makes of each document what the resolver returns. A page of 20 comments of
+the same author reads that author once, and a reference whose document is gone loads `None`:
 
+<!-- check -->
 ```python
-from strawberry.dataloader import DataLoader
-
-
-def authors_by_ref(client: bsonic.Client) -> DataLoader[bsonic.Ref[Author], AuthorType | None]:
-    async def load(refs: list[bsonic.Ref[Author]]) -> list[AuthorType | None]:
-        found = await bsonic.fetch_refs(refs, client=client)  # one query for every distinct id
-        return [AuthorType.from_pydantic(found[ref]) if ref in found else None for ref in refs]
-
-    return DataLoader(load_fn=load)
-
-
-@strawberry.experimental.pydantic.type(model=Comment)
+@bsonic_strawberry.type(model=Comment)
 class CommentType:
-    id: strawberry.ID
+    id: strawberry.auto
     text: strawberry.auto
-    author_ref: strawberry.Private[bsonic.Ref[Author]]
+    author: strawberry.Private[bsonic.Ref[Author]]  # the reference, kept for the resolvers: not in the schema
 
+    @strawberry.field(name="authorId")
+    def author_id(self) -> strawberry.ID:  # what a client can show without asking for the object
+        return strawberry.ID(str(self.author.id))
+
+    @strawberry.field(name="author")
+    async def author_object(self, info: strawberry.Info) -> AuthorType | None:
+        return await info.context["authors"].load(self.author)  # one query for the request's authors
+
+
+@strawberry.type
+class CommentQuery:
     @strawberry.field
-    async def author(self, info: strawberry.Info) -> AuthorType | None:
-        return await info.context["authors"].load(self.author_ref)
+    async def comments(self, limit: int = 20) -> list[CommentType]:
+        found = await Comment.find().limit(min(limit, 100)).all()
+        return [CommentType.from_pydantic(comment) for comment in found]  # type: ignore[attr-defined]
+
+
+comment_schema = strawberry.Schema(CommentQuery)
+loader = bsonic_strawberry.ref_loader(AuthorType.from_pydantic, client=client)  # type: ignore[attr-defined]  # one per request
+result = await comment_schema.execute(
+    "{ comments { text authorId author { name } } }", context_value={"authors": loader}
+)
+assert result.errors is None
+assert result.data is not None
+assert [c["author"]["name"] for c in result.data["comments"]] == ["Writer of comments"] * 3
 ```
 
-`CommentType.from_pydantic(comment, extra={"author_ref": comment.author})` builds one: the
-reference is kept for the resolver and left out of the schema.
+Without the object, a `strawberry.auto` field of the reference is the id alone (`author:
+strawberry.auto` is `author: ID!`), and an input type (`bsonic_strawberry.input(model=Comment)`)
+takes the id from a client, which `to_pydantic()` validates as it validates one in a request body.
+A reference whose target's id is an `int` or a string is an `ID` too: GraphQL writes every ID as
+text.
+
+A `Ref` field never takes a whole document in the place of an id. A document of the target, as an
+older export embedded it, is refused (`expected Ref[Author] ... got a document`): a reference is the
+id alone, and a field that accepted a document would read from a request body what is not an id,
+and could look like it updates the referenced document. Take the `_id` first, in the code that
+imports the old data (the request still names ids only):
+
+<!-- check -->
+```python
+from typing import Any
+
+import pydantic
+
+
+def comment_from_export(old: dict[str, Any]) -> Comment:
+    author = old["author"]  # an old export embedded the author's whole document
+    return Comment.model_validate({**old, "author": author["_id"] if isinstance(author, dict) else author})
+
+
+old = {"text": "Imported", "author": {"_id": writer.id, "name": writer.name}}
+try:
+    Comment.model_validate(old)
+except pydantic.ValidationError:
+    pass  # a document is not an id: take its _id, as the function does
+else:
+    raise AssertionError("a document was taken for an id")
+assert comment_from_export(old).author == bsonic.Ref(writer)
+```
 
 ## A list endpoint with a filter grammar
 

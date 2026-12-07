@@ -39,6 +39,7 @@ dependencies = []
 [project.optional-dependencies]
 pydantic = ["pydantic>=2.11"]
 otel = ["opentelemetry-api>=1.25"]
+strawberry = ["strawberry-graphql>=0.345", "pydantic>=2.11"]
 all = ["pydantic>=2.11", "opentelemetry-api>=1.25"]
 
 [project.urls]
@@ -70,6 +71,8 @@ test = [
     "pydantic>=2.11",
     # GridFS files written by bsonic are read by PyMongo's GridFSBucket, and the other way round.
     "pymongo>=4.13",
+    # bsonic.strawberry (the strawberry extra): GraphQL types of models, against the latest Strawberry.
+    "strawberry-graphql>=0.345.1",
 ]
 lint = [
     "ruff>=0.17",

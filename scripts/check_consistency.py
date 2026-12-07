@@ -260,7 +260,7 @@ def submodules_typed() -> Iterator[str]:
     tree = ast.parse(read("python/bsonic/__init__.py"))
     bound = {
         alias.name
-        for node in tree.body
+        for node in ast.walk(tree)  # also `if TYPE_CHECKING:` (bsonic.strawberry needs Strawberry: loaded when used)
         if isinstance(node, ast.ImportFrom) and node.module == "bsonic"
         for alias in node.names
         if alias.asname == alias.name or alias.name in bsonic.__all__

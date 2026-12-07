@@ -139,8 +139,12 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   Validation takes a reference, an instance of the model or its id (in JSON, the id's JSON form);
   `model_dump()` gives the id, `model_dump(mode="json")` and FastAPI responses the id as the
   target's id has it in JSON (an `ObjectId`'s 24 hexadecimal digits), and the JSON schema
-  describes that. A model whose fields are references stays exact: reads build the references
-  without validation.
+  describes that. A document of the target in the place of an id (an old export that embedded
+  it) is refused, and its error says to take its `_id` first: a field that took one would read
+  from a request body what is not an id ([an importer](web-applications.md#with-references)).
+  A model whose fields are references stays exact: reads build the references without
+  validation. [Strawberry](web-applications.md#graphql-with-strawberry) reads them as an `ID`
+  through `bsonic.strawberry`.
 - **Types bsonic does not know** (`HttpUrl`, `EmailStr`, `IPv4Address`, `tuple[int, str]`,
   `dict[int, str]`, dataclasses, `RootModel`s) are stored as pydantic dumps them to JSON
   (`TypeAdapter(T).dump_python(value, mode="json")`), and validated back when read. Conditions on

@@ -137,6 +137,7 @@ ada.model_dump_json()  # '{"id":"…","email":"ada@example.com","name":"Ada","vi
 uv add bsonic               # or: pip install bsonic
 uv add 'bsonic[pydantic]'   # pydantic models
 uv add 'bsonic[otel]'       # OpenTelemetry
+uv add 'bsonic[strawberry]' # Strawberry GraphQL types of models (bsonic.strawberry)
 ```
 
 Wheels for CPython 3.12 to 3.15, and the free-threaded 3.14t and 3.15t (beta), on Linux (x86_64

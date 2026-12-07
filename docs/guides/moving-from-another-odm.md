@@ -482,6 +482,14 @@ What the old ODM did implicitly becomes one explicit call:
   `bsonic.OnDelete("cascade")` in a pydantic model, which every delete of the referenced model
   applies in one transaction with it.
 
+In GraphQL (Strawberry), a reference is its target's `ID` and the object a resolver:
+`bsonic.strawberry.type(model=Comment)` reads `author: strawberry.auto` of a `Ref[Author]` as an
+`ID` (Strawberry's own decorator fails on it), and `bsonic.strawberry.ref_loader()` is the
+DataLoader that reads the objects of a request with one query per model
+([Web applications](web-applications.md#with-references)). A document of the target in place of
+an id (an export that embedded it) is refused by validation, with a message that says to take its
+`_id` first.
+
 A reference stored as the plain id (what most ODMs and drivers store) reads as it is. A DBRef
 (`{"$ref": ..., "$id": ...}`) does not: an upgrade keeps its id, as above, and the next `save()`
 of the document stores the id alone.
