@@ -417,7 +417,8 @@ These are dynamoxy's, unchanged:
   other updates, whose result only the server knows, cannot run them.
 - The lifecycle hooks are `@bsonic.before_save`, `after_save`, `before_update`, `after_update`,
   `before_delete`, `after_delete` and `after_load` (sync), as model methods or as client hooks
-  (`client.hook("after_save", User)`).
+  (`client.hook("after_save", User)`, a function of the instance and a `bsonic.HookContext`, run
+  after the model's own; without a model, for every model).
 
 Reads of native models and of exact pydantic models ([section 3.14](#314-pydantic-models)) do
 not validate by default. What a model reads was validated when it was written, and decoding

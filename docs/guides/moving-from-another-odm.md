@@ -326,6 +326,10 @@ except Exception as error:
 `put()` and `save()` run the save hooks, `update()` and the `increment()` family the update hooks, and
 writes by filter or id run none. A `before_*` hook that raises aborts the write. A callback that
 the old ODM ran on several events keeps one method, with a decorator for each event stacked on it.
+Callbacks registered outside the model classes (signals, event listeners) become hooks of the
+client, `client.hook("after_save", User, handler)` or `client.hook("after_delete", None, handler)`
+for every model, which take the instance and a `bsonic.HookContext` and run after the model's own
+([hooks of the client](repositories.md#hooks-of-the-client)).
 
 **Custom BSON types** become codecs: a `bsonic.Codec` with `validate()`, `encode()` and `decode()`,
 given to a native field as `field(codec=MoneyCodec())` and to a pydantic field as
@@ -829,7 +833,7 @@ and queries with keyword lookups (`age__gte=18`). The plan above applies with th
 | `.get()`, `.first()`, `.count()`, `DoesNotExist` | `.one()`, `.first()`, `.count()`, `DocumentNotFoundError` (`get_or_raise(id)`); `.one()` of several raises `ValueError` |
 | `.update(set__a=1, inc__n=1)`, `modify()` | `Model.find(client, cond).update(User.a.set(1), User.n.increment())`, `repo.update_many(cond, ..., upsert=True)`, `await user.update(...)`, `find_one_and_update(...)` |
 | `push__tags=`, `pull__tags=`, `add_to_set__tags=`, positional `set__items__S__qty=` | `User.tags.push(x)`, `.pull(x)`, `.add({x})` on a `set[str]` field, `Order.items.where(Item.sku == "a").qty.set(5)` |
-| `pre_save`, `post_save`, `pre_delete`, `post_delete`, `clean()` | `@bsonic.before_save`, `after_save`, `before_delete`, `after_delete` on the model; `@bsonic.validator` for `clean()`. No `pre_init` and `post_init` |
+| `pre_save`, `post_save`, `pre_delete`, `post_delete`, `clean()` | `@bsonic.before_save`, `after_save`, `before_delete`, `after_delete` on the model; a handler connected with `signals.post_save.connect(handler, sender=User)` is `client.hook("after_save", User, handler)` taking `(instance, context)` (no model: every model; [hooks of the client](repositories.md#hooks-of-the-client)); `@bsonic.validator` for `clean()`. No `pre_init` and `post_init` |
 | `save()` after changing a list in place | The same: bsonic tracks in-place changes of lists, dicts and embedded documents, and `save()` sends them |
 | `queryset_manager`, `queryset_class` | A subclass of `bsonic.Repository`, named by the model with `repository=` so that `Model.find()` and `client.model(Model)` build it ([a repository of your own](repositories.md#a-repository-of-your-own); soft deletes: [patterns](patterns.md#soft-deletes)) |
 | `SequenceField` | A counter document and one atomic `find_one_and_update(..., Counter.value.increment(1), upsert=True, return_document="after")`; transactions for numbers without gaps ([Sequences](patterns.md#sequences)) |

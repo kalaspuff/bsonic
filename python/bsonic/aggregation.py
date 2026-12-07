@@ -1417,12 +1417,12 @@ def _decode_batch(
         if failures:
             found = {position: words(failure) for position, failure in failures}
             instances = _recover(repository, cls, schema, batch, instances, found, policy)
-    hooks = schema.hooks.get("after_load")
-    if hooks:
-        from bsonic.repository import _after_load
+    if schema.hooks.get("after_load") or (
+        "after_load" in repository._hooks.points and repository._hooks.matching("after_load", cls)
+    ):
+        from bsonic.repository import _after_loads
 
-        for instance in instances:
-            _after_load(instance)
+        _after_loads(instances, repository, cls)
     return instances
 
 

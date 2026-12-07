@@ -968,7 +968,9 @@ Methods marked `@bsonic.before_save`, `after_save`, `before_update`, `after_upda
 hook that raises aborts the write, an `after_*` one raises after it. Writes by filter and by id run
 no instance hooks, and [`without_hooks()`](#writes-without-hooks) skips them in writes of instances. `@bsonic.after_load` methods (sync) run on every instance built or refilled from
 a stored document: those that reads and queries return, an instance that `refresh()` or `update()`
-refilled, and the documents that deletes and writes by filter return.
+refilled, and the documents that deletes and writes by filter return. [Hooks of the
+client](#hooks-of-the-client) run at the same points, after the model's, for one model or for every
+model.
 
 The decorators stack: a method marked with several runs for each event they name, so one method
 can invalidate a cache after every write:
@@ -1040,12 +1042,98 @@ properties that read a field it lacks, which `save()` refuses to write.
 marks only synchronous methods: a class that breaks either rule raises `TypeError` when it is
 created.
 
+### Hooks of the client
+
+Auditing, cache eviction, outbox writes and metrics per model are concerns of the application rather
+than of each model. `client.hook(point, Model)` registers a hook of the client for a model and its
+subclasses, and `client.hook(point)` one for every model, without touching the model classes. The
+points are those of the decorators (`before_save`, `after_save`, `before_update`, `after_update`,
+`before_delete`, `after_delete`, `after_load`), and a hook is a function of the instance and a
+`bsonic.HookContext`, sync or async (`after_load` hooks are sync):
+
+<!-- check -->
+```python
+audit_log: list[str] = []
+
+
+@client.hook("after_save", User)
+async def audit(user: User, context: bsonic.HookContext) -> None:
+    audit_log.append(f"{context.operation} {user.email}")  # or: await audit_store.record(...)
+
+
+@client.hook("before_save")  # every model
+def tag(instance: object, context: bsonic.HookContext) -> None:
+    print(f"{context.operation} a {context.model.__name__}")
+
+
+grace = await users.create(User(email="grace@example.com", name="Grace"))  # create a User, then audit() runs
+grace.name = "Grace Hopper"
+await grace.save()
+assert audit_log[-2:] == ["create grace@example.com", "save grace@example.com"]
+```
+
+They run where the model's own hooks run, after them: around the writes of instances (`create`,
+`put`, `save`, `update`, `delete`, the `batch_*` methods, [batch writers](#batches) and
+[transactions](transactions-and-sessions.md)), and on every instance a read builds or refills
+(`after_load`). Writes by id or filter run none. A `before_*` hook that raises aborts the write
+(in a batch or a transaction, before anything is sent), and an `after_*` one raises after it. Hooks
+of one point run in the order they were registered. Every repository of the client runs them,
+`client.model()`, `session.model()`, the repositories `with_options()` makes, and models' own
+methods under `bsonic.use(client)`, and no other client does. Given the hook as its third argument,
+`client.hook()` registers it and returns a function that removes it, as `client.on()` and
+`client.use()` do:
+
+<!-- check -->
+```python
+evicted: list[object] = []
+remove = client.hook("after_delete", None, lambda instance, context: evicted.append(instance.id), name="evict")
+await users.delete(grace)
+remove()  # later deletes evict nothing
+assert evicted == [grace.id]
+```
+
+| `HookContext` | |
+| --- | --- |
+| `operation` | What the write does: `"create"` (also a `save()` of a new instance, which creates it), `"put"`, `"save"`, `"update"` or `"delete"`, the same in a batch or a transaction; `"load"` for `after_load` |
+| `model` | The model of the repository that runs it: `type(instance)` is the instance's own class, a subclass for a [polymorphic model](#polymorphic-models); for `after_load` on an aggregation's results `into()` another model, that model |
+| `client` | The client |
+| `session` | The session of a repository from `session.model(User)`, so that the hook writes in the same session and its transaction; `None` outside one, and for batch writers and `client.transaction()` blocks, whose hooks run before and after their writes are sent |
+
+An outbox is a hook that writes in the session of the write, so that the event and the document
+it tells of commit or abort together:
+
+<!-- check -->
+```python
+class Event(bsonic.Model, collection="outbox"):
+    kind: Attr[str]
+    user: Attr[bsonic.ObjectId]
+
+
+@client.hook("after_save", User)
+async def outbox(user: User, context: bsonic.HookContext) -> None:
+    events = (context.session or context.client).model(Event)  # in the write's transaction, if any
+    await events.create(Event(kind=context.operation, user=user.id))
+
+
+async def sign_up(session: bsonic.Session) -> None:
+    await session.model(User).create(User(email="linus@example.com", name="Linus"))
+
+
+async with client.start_session() as session:
+    await session.run_transaction(sign_up)  # the user and its event, or neither
+```
+
+[`without_hooks()`](#writes-without-hooks) skips the client's hooks with the model's: by the
+function's name, or the `name=` given to `client.hook()`.
+
 ### Writes without hooks
 
 A backfill, an import or a repair writes instances that must not send emails, bump counters or
 evict caches. `repository.without_hooks()` is a repository whose writes of instances skip the
-`before_*` and `after_*` hooks (`create`, `put`, `save`, `update`, `delete` and the `batch_*`
-methods), and `without_hooks("evict", ...)` skips only the hook methods it names:
+`before_*` and `after_*` hooks, the model's and the [client's](#hooks-of-the-client) (`create`,
+`put`, `save`, `update`, `delete` and the `batch_*` methods), and `without_hooks("evict", ...)`
+skips only the hooks it names: hook methods, and hooks of the client by their function's name or
+their `name=`:
 
 <!-- check -->
 ```python
@@ -1061,8 +1149,8 @@ Only hooks are skipped. Validators, automatic fields (`created_at`, `updated_at`
 version and unique checks, the rules across the fields of an `update()` and every error apply as
 for any write, so a skipped hook never lets an invalid document through. `after_load` hooks still
 run on what the repository reads, since they are no write hooks. A name that is no
-`before_*` or `after_*` hook of the model (or of one of its subclasses) raises `ValueError`, so a
-misspelt name does not silently skip nothing. Calling `without_hooks()` on its result adds names
+`before_*` or `after_*` hook of the model (or of one of its subclasses), nor of a hook of the client
+that runs for them, raises `ValueError`, so a misspelt name does not silently skip nothing. Calling `without_hooks()` on its result adds names
 up (and no names skips every hook).
 
 Instances that a repository reads or writes are bound to it, so the repository you got
