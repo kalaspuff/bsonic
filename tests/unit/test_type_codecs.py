@@ -449,6 +449,31 @@ def test_a_parameterized_generic_class_takes_the_codec_of_its_type() -> None:
             box: Attr[Box[int]]
 
 
+def test_register_codec_after_a_pydantic_model_stored_a_parameterized_class_as_pydantic_dumps_it_is_refused() -> None:
+    import pydantic
+
+    class Wrap[T]:
+        def __init__(self, value: T) -> None:
+            self.value = value
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+            from pydantic_core import core_schema
+
+            return core_schema.no_info_plain_validator_function(
+                lambda value: value if isinstance(value, Wrap) else Wrap(value),
+                serialization=core_schema.plain_serializer_function_ser_schema(lambda value: str(value.value)),
+            )
+
+    class Wrapped(bsonic.PydanticModel, collection="type_codec_wrapped"):
+        model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+        typed: Wrap[int]
+
+    schema_of(Wrapped)
+    with pytest.raises(TypeError, match=r"Wrapped\.typed stores Wrap values in another way, since its class was created"):
+        bsonic.register_codec(Wrap, bsonic.Codec())
+
+
 # ---- pydantic models ----------------------------------------------------------------------------
 
 

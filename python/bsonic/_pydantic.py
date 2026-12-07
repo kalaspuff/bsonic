@@ -889,6 +889,9 @@ class _Fallback:
             else (lambda _: False)
         )
         held = base if isinstance(base, type) and typing.get_origin(base) is None else None
+        origin = typing.get_origin(base)
+        if held is None and isinstance(origin, type) and origin.__module__ != "builtins":
+            held = origin  # a generic class, parameterized (Box[int]): a codec of Box would store it
         # The class last: bsonic.register_codec() refuses a class that a model stores as pydantic dumps it.
         return TypeSpec(name, ("codec", name, inner, form, held), form.validate, accepts, bson)
 
