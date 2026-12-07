@@ -794,8 +794,8 @@ class Client:
 
         Raises:
             ValueError: ``point`` is no hook point.
-            TypeError: ``model`` is no model class, the hook is not callable, or an ``after_load``
-                hook is async.
+            TypeError: ``model`` is no model class, the hook is not callable or cannot be called
+                with ``(instance, context)``, or an ``after_load`` hook is async.
         """
         if hook is None:
             check_target(point, model, name)  # a wrong point or model fails where the decorator is written
