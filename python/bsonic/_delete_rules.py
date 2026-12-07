@@ -58,7 +58,7 @@ def model_created(cls: type | None = None) -> None:
     """Notes that a model class was created (its rules, or a class that its rules refer to).
 
     The class is marked as created: a class whose definition raised has no mark, and its schema
-    failing again later does not make every delete raise (:func:`_schema_or_none`).
+    failing again later does not make every delete raise (:func:`_schema`).
     """
     global _generation  # a cache's token, not application state (AGENTS.md, ADR 0038)
     if cls is not None:
@@ -777,10 +777,12 @@ async def delete_many(
         try:
             count += await repository._send_delete_many(write, hint=hint, collation=collation, comment=comment)
         except Exception as error:
-            error.add_note(
-                f"atomic=False: {count} {model.__name__} documents were deleted before this failed, and the delete "
-                "rules of their references were not applied; delete again with the same filter to go on"
-            )
+            if count:
+                error.add_note(
+                    f"atomic=False: {count} {model.__name__} documents were deleted before this failed, and the delete "
+                    "rules of their references were not applied: the references to them remain (a delete again with "
+                    "the same filter deletes the rest only, and applies the rules of those)"
+                )
             raise
     await _write_after(applying, f"{count} {model.__name__} documents were deleted")
     return count

@@ -2543,8 +2543,9 @@ class Repository[M: _Persistence]:
             instance = planned.instance
             if instance is not None and await self._settle(instance, "delete") == "done":
                 return None if returning else False
-            # (Inlined: a model that no rule refers to pays two attribute reads, not a call.)
-            ruled = rules and (self._rules[1] or self._rules[0] is not _rules._generation)
+            # (Inlined: a model that no rule refers to pays an attribute read, not a call.)
+            known_at, known = self._rules  # one read: the pair stays together
+            ruled = rules and (known or known_at is not _rules._generation)
             applied = self._delete_rules(planned.cls) if ruled else ()
             data: bytes | bool | None
             if applied:
@@ -3032,7 +3033,8 @@ class Repository[M: _Persistence]:
             for target in targets:
                 if kind == "delete":
                     plan = self._plan_delete(target, None, {}, method)
-                    ruled = rules and (self._rules[1] or self._rules[0] is not _rules._generation)
+                    known_at, known = self._rules  # one read: the pair stays together
+                    ruled = rules and (known or known_at is not _rules._generation)
                     if ruled and (applied := self._delete_rules(plan.cls)):
                         _rules.refuse_batch(plan.cls, applied, method)
                     queued.append(Queued(kind, self, target, plan=plan))

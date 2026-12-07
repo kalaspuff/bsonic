@@ -484,3 +484,42 @@ async def test_a_rule_that_fails_after_a_delete_without_a_transaction_says_the_d
         for note in raised.value.__notes__
     )
     assert await writers.get(ada.id) is None  # a delete again finds nothing to apply the rules of
+
+
+async def test_a_delete_many_without_a_transaction_that_fails_part_way_says_what_it_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+    for name in ("Ada", "Bo"):
+        await client.model(Note).create(Note(writer=Ref(await writers.create(Writer(name=name)))))
+    monkeypatch.setattr(bsonic._delete_rules, "_CHUNK", 1)  # one delete per writer
+    send = bsonic.Repository._send_delete_many
+    calls = 0
+
+    async def failing_second(self: Any, *args: Any, **kwargs: Any) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("the second chunk failed")
+        return await send(self, *args, **kwargs)
+
+    monkeypatch.setattr(bsonic.Repository, "_send_delete_many", failing_second)
+    with pytest.raises(RuntimeError) as raised:
+        await writers.delete_many(Writer.name != "", atomic=False)
+    assert any("1 Writer documents were deleted before this failed" in note for note in raised.value.__notes__)
+    calls = 1  # the next call fails: nothing deleted before the failure, and no note
+    with pytest.raises(RuntimeError) as nothing:
+        await writers.delete_many(Writer.name != "", atomic=False)
+    assert not getattr(nothing.value, "__notes__", [])
+
+
+async def test_a_find_one_and_delete_without_a_transaction_whose_rule_fails_says_the_document_was_deleted() -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+    ada = await writers.create(Writer(name="Ada"))
+    await client.model(Note).create(Note(writer=Ref(ada)))
+    bsonic.testing.inject_fault(client, commands="update", error=2)  # the nullify of the note
+    with pytest.raises(bsonic.CommandError) as raised:
+        await writers.find_one_and_delete(Writer.name == "Ada", atomic=False)
+    assert any("the Writer document was deleted, and its delete rules" in note for note in raised.value.__notes__)
