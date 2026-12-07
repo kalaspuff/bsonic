@@ -18,9 +18,7 @@ what the earlier releases promised, and found the bugs fixed below.
 **Upgrading from 0.2.0.** Nothing in the API was removed or renamed. Check these (details below,
 under "Changes in behaviour" and "Bug fixes"): a `PydanticModel` refuses a naive datetime where it
 is given (it was refused when written), and a value for `created_at`, `updated_at` or `version` in
-`model_validate()` or the constructor (assign it on the instance instead);
-`delete(instance, returning=False)` returns `True` when the instance's earlier delete, whose outcome
-was unknown, is found applied (it returned `False`); every `after_*` hook runs when one of them
+`model_validate()` or the constructor (assign it on the instance instead); every `after_*` hook runs when one of them
 raises (the ones after it were skipped); a document over 16 MiB raises `DocumentTooLargeError`, a
 `ValidationError`, where it raised `WriteError` or `CommandError` for some writes;
 `PydanticModel.model_validate({"_id": ...})` raises rather than ignore the key; a write of a model
@@ -109,8 +107,9 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
 
 - **`delete(..., returning=False)`**: `repo.delete(instance or id, returning=False)` and
   `instance.delete(returning=False)` send `deleteOne` rather than `findOneAndDelete` and return
-  whether they deleted the document (`False` when it was gone already), for callers that only want
-  it gone. The version check, `condition=`, the `before_delete`/`after_delete` hooks and the delete
+  whether they deleted the document (`False` when it was gone already; `True` when the instance's
+  earlier delete, whose outcome was unknown, is found applied, as `batch_delete()` counts it), for
+  callers that only want it gone. The version check, `condition=`, the `before_delete`/`after_delete` hooks and the delete
   rules of references are those of `delete()`, whose default of returning the deleted document is
   unchanged ([#141](https://github.com/kalaspuff/bsonic/issues/141)).
 
@@ -262,9 +261,6 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
   refuse `_id`, so a request body validated into the model cannot set `created_at`, which `put()`
   keeps. Assignments in code set them, as an import or a migration does, and `from_document()`
   reads a stored document.
-- **`delete(instance, returning=False)` returns `True` when its earlier delete is found applied**:
-  a delete whose outcome was unknown, settled by the instance's next delete, counts as that
-  delete's, as `batch_delete()` counts it and ADR 0027 says (it returned `False`, "gone already").
 - **An `after_*` hook that raises no longer skips the others**: every `after_save`,
   `after_update` and `after_delete` hook of the model and the client runs, and the first error is
   raised after them with a note that the write was applied (not undone) and which other hooks
