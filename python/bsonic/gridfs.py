@@ -985,7 +985,7 @@ class GridFSUpload[I]:
             return self._file
         core = self._core or await self._upload()
         bucket = self._bucket
-        if self._closing and (file := await self._written(core)) is not None:
+        if self._closing and not self._failed and (file := await self._written(core)) is not None:
             return file
         if core.finish():
             await self._flush(core)
