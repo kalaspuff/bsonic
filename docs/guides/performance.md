@@ -79,7 +79,8 @@ recommends, with no PyMongo behind its back: `Document.get()`, `find().to_list()
 `insert_many()` and `save_changes()` (state management on) in Beanie; `AIOEngine.find()`,
 `save_all()` and `remove()` in odmantic; `objects.with_id()`, `objects.no_cache()`,
 `objects.insert(load_bulk=False)` and `save()` of a changed document in MongoEngine; `get()`,
-`find()`, `batch_create()` and `save()` in bsonic. MongoEngine is synchronous: its calls block
+`find()`, `batch_create()`, `save()` and `delete(id, returning=False)` in bsonic.
+MongoEngine is synchronous: its calls block
 the event loop while they run, and are timed as they are. Beanie and odmantic validate every
 document they read with pydantic, so "bsonic + pydantic, validated" is the column to compare them
 with.
@@ -97,7 +98,7 @@ Client CPU per call (`time.process_time()`, every thread):
 | insert 1,000 in one call | 6.3 ms | 7.7 ms | 7.4 ms | 36.3 ms | 26.7 ms | 163 ms | 3.8 ms |
 | change a field, save | 101 µs | 104 µs | 107 µs | 145 µs | 311 µs | 218 µs | 124 µs |
 | count with a filter | 282 µs | 285 µs | 281 µs | 319 µs | 414 µs | 425 µs | 349 µs |
-| delete one by id | 87 µs | 87 µs | 87 µs | 93 µs | 138 µs | 147 µs | 121 µs |
+| delete one by id | 81 µs | 81 µs | 81 µs | 94 µs | 139 µs | 148 µs | 122 µs |
 
 And the time per call, round trips and the server's work included:
 
@@ -112,7 +113,7 @@ And the time per call, round trips and the server's work included:
 | insert 1,000 in one call | 8.2 ms | 9.4 ms | 9.2 ms | 38.2 ms | 28.3 ms | 251 ms | 5.5 ms |
 | change a field, save | 153 µs | 155 µs | 158 µs | 204 µs | 365 µs | 304 µs | 180 µs |
 | count with a filter | 15.2 ms | 15.2 ms | 15.2 ms | 15.2 ms | 15.3 ms | 15.5 ms | 15.3 ms |
-| delete one by id | 137 µs | 136 µs | 137 µs | 148 µs | 194 µs | 217 µs | 176 µs |
+| delete one by id | 131 µs | 129 µs | 129 µs | 149 µs | 193 µs | 218 µs | 177 µs |
 
 **Where bsonic is not the fastest.** Against the ODMs, bsonic uses the least client CPU in every
 row. Against PyMongo's dicts, which are not an ODM, it is slower where it does work that dicts do
@@ -131,10 +132,11 @@ per document), and Beanie writes through an encoder in Python. odmantic's `save_
 `insert_many`; that is its 163 ms for 1,000 documents. bsonic decodes and encodes in Rust, and
 validates a value once, when it is set.
 
-**Where it wins by less.** `delete` by id is 87 µs of CPU in bsonic and 93 µs in MongoEngine, and
+**Where it wins by less.** `delete` by id is 81 µs of CPU in bsonic and 94 µs in MongoEngine, and
 a changed field takes 101 µs against MongoEngine's 145 µs, since both are one command and every command costs the client about 70 µs of CPU
-whatever it does ([#138](https://github.com/kalaspuff/bsonic/issues/138)); `delete()` also asks the
-server for the deleted document ([#141](https://github.com/kalaspuff/bsonic/issues/141)). The gaps are largest where the other ODMs build or
+whatever it does ([#138](https://github.com/kalaspuff/bsonic/issues/138)). The delete row sends
+`deleteOne` (`returning=False`), as the others do; `delete()` by default asks the server for the
+deleted document and decodes it, which costs about 4 µs of CPU more ([#141](https://github.com/kalaspuff/bsonic/issues/141)). The gaps are largest where the other ODMs build or
 check many objects: 100,000 documents take bsonic 232 ms, Beanie 1,655 ms and MongoEngine 3,348 ms.
 
 Measured in December 2026 with bsonic 0.2.0 (built with `--profile dist`), PyMongo 4.20.2,
@@ -146,7 +148,9 @@ libraries; the three runs agreed within 2% in all but the count row (up to 9%). 
 method are those of the tables above. The update row changes the age of an instance that was
 read, and saves it (reading is not timed; Beanie's `set()` takes 252 µs of CPU, 306 µs per call,
 against 311 µs and 365 µs of `save_changes()`); the delete row deletes documents that were
-inserted before the round. Your machine will differ: the ratios are what to compare.
+inserted before the round, with `delete(id, returning=False)` in bsonic, and was measured again in
+the same way when that came (three runs that agreed within 2%; `delete(id)` had taken 87 µs of CPU
+and 137 µs per call). Your machine will differ: the ratios are what to compare.
 
 ```sh
 python scripts/mongodb.py run -- uv run --with pymongo --with pydantic --with mongoengine \
