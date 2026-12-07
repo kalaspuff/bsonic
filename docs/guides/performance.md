@@ -15,11 +15,11 @@ dict, and `model_dump()` to write):
 
 | | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | bsonic dicts | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| get one by id | 82 µs | 82 µs | 86 µs | 78 µs | 138 µs | 140 µs | 144 µs |
+| get one by id | 80 µs | 80 µs | 84 µs | 76 µs | 137 µs | 139 µs | 142 µs |
 | find 100 | 264 µs | 293 µs | 392 µs | 245 µs | 334 µs | 455 µs | 516 µs |
 | find 10,000 | 20.5 ms | 29.2 ms | 39.3 ms | 19.6 ms | 25.6 ms | 41.2 ms | 60.1 ms |
 | find 100,000 | 240 ms | 367 ms | 468 ms | 234 ms | 338 ms | 500 ms | 1,014 ms |
-| insert one | 83 µs | 88 µs |  | 72 µs | 127 µs | 144 µs | 137 µs |
+| insert one | 81 µs | 86 µs |  | 70 µs | 126 µs | 145 µs | 136 µs |
 | insert 1,000 in one call | 6.3 ms | 7.5 ms |  | 1.3 ms | 3.8 ms | 11.8 ms | 7.4 ms |
 
 **Reads.** bsonic builds 100,000 models with 240 ms of the client's CPU: almost a third less than
@@ -68,9 +68,9 @@ Measured in December 2026 with bsonic 0.2.0, PyMongo 4.20.2 and pydantic 2.14.4 
 standalone MongoDB 9.0.8 on the same machine, a VM on Apple silicon with 4 CPUs (the process pinned
 to two of them with `taskset -c 2,3`), with bsonic built as it is published (`--profile dist`).
 Each cell is the median of three full runs; the runs agreed within 9%, most within 2%. The CPU rows
-of one call (get one by id, insert one) are from runs with one runtime thread
-([#138](https://github.com/kalaspuff/bsonic/issues/138)), which agreed within 2%; the time per call
-did not change with it. Numbers on other machines differ; the ratios are what to compare.
+of one call (get one by id, insert one) are from runs with one runtime thread and a pipe that wakes
+the event loop ([#138](https://github.com/kalaspuff/bsonic/issues/138)), which agreed within 3%; the
+time per call moved by 2% at most. Numbers on other machines differ; the ratios are what to compare.
 
 ## Against other ODMs
 
@@ -91,15 +91,15 @@ Client CPU per call (`time.process_time()`, every thread):
 
 | | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | MongoEngine | Beanie | odmantic | PyMongo dicts |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| get one by id | 83 µs | 83 µs | 87 µs | 182 µs | 225 µs | 203 µs | 139 µs |
-| find one by an indexed field | 89 µs | 90 µs | 94 µs | 171 µs | 177 µs | 203 µs | 139 µs |
+| get one by id | 80 µs | 80 µs | 85 µs | 180 µs | 222 µs | 203 µs | 138 µs |
+| find one by an indexed field | 87 µs | 88 µs | 93 µs | 172 µs | 176 µs | 203 µs | 138 µs |
 | find 100 | 265 µs | 297 µs | 397 µs | 2.9 ms | 1.0 ms | 1.5 ms | 335 µs |
 | find 10,000 | 20.3 ms | 29.0 ms | 38.6 ms | 285 ms | 119 ms | 152 ms | 26.2 ms |
 | find 100,000 | 232 ms | 360 ms | 461 ms | 3,348 ms | 1,655 ms | 2,065 ms | 336 ms |
-| insert one | 83 µs | 89 µs | 89 µs | 155 µs | 231 µs | 231 µs | 127 µs |
+| insert one | 80 µs | 86 µs | 87 µs | 155 µs | 231 µs | 231 µs | 127 µs |
 | insert 1,000 in one call | 6.3 ms | 7.7 ms | 7.4 ms | 36.3 ms | 26.7 ms | 163 ms | 3.8 ms |
-| change a field, save | 101 µs | 106 µs | 110 µs | 150 µs | 319 µs | 218 µs | 128 µs |
-| count with a filter | 274 µs | 268 µs | 268 µs | 318 µs | 415 µs | 425 µs | 348 µs |
+| change a field, save | 96 µs | 101 µs | 105 µs | 145 µs | 311 µs | 218 µs | 125 µs |
+| count with a filter | 258 µs | 258 µs | 256 µs | 310 µs | 397 µs | 425 µs | 335 µs |
 | delete one by id | 81 µs | 81 µs | 81 µs | 94 µs | 139 µs | 148 µs | 122 µs |
 
 And the time per call, round trips and the server's work included:
@@ -123,7 +123,7 @@ not: inserting 1,000 documents (6.3 ms against 3.8 ms: building and checking the
 binding each to its stored document, [#139](https://github.com/kalaspuff/bsonic/issues/139)), and reading 10,000 and more `bsonic.PydanticModel`s (29.0 ms
 and 360 ms against 26.2 ms and 336 ms: the instances pydantic needs, [#140](https://github.com/kalaspuff/bsonic/issues/140)). Time per call follows CPU,
 except in `count`, which is the server's scan of 100,000 documents (15 ms) for every library: what
-differs there is the client's overhead of 268 to 425 µs.
+differs there is the client's overhead of 256 to 425 µs.
 
 **Why the others cost more** (profiled with `cProfile`, 5,000 documents). MongoEngine builds each
 document in Python, field by field: 34 `__setattr__` calls through its field descriptors per
@@ -135,7 +135,7 @@ per document), and Beanie writes through an encoder in Python. odmantic's `save_
 validates a value once, when it is set.
 
 **Where it wins by less.** `delete` by id is 81 µs of CPU in bsonic and 94 µs in MongoEngine, and
-a changed field takes 101 µs against MongoEngine's 150 µs, since both are one command and every command costs the client about 70 µs of CPU
+a changed field takes 96 µs against MongoEngine's 145 µs, since both are one command and every command costs the client about 70 µs of CPU
 whatever it does ([#138](https://github.com/kalaspuff/bsonic/issues/138)). The delete row sends
 `deleteOne` (`returning=False`), as the others do; `delete()` by default asks the server for the
 deleted document and decodes it, which costs more: timed side by side in one process (documents of
@@ -148,10 +148,10 @@ Python 3.15.0, against a standalone MongoDB 9.0.8 on the same machine (a VM with
 silicon, aarch64; the process pinned to two of them with `taskset -c 2,3`). The figure of each
 cell is the median over three full runs of the median over 7 rounds, which take turns between the
 libraries; the three runs agreed within 2% in all but the count row (up to 9%). The CPU rows of one
-command but the delete row are from runs with one runtime thread
-([#138](https://github.com/kalaspuff/bsonic/issues/138)), which agreed within 5%, odmantic's cells
-excepted, which are from the runs before. The documents and the method are those of the tables above. The update row changes the age of an instance that was
-read, and saves it (reading is not timed; Beanie's `set()` takes 259 µs of CPU against 319 µs of
+command but the delete row are from runs with one runtime thread and a pipe that wakes the event
+loop ([#138](https://github.com/kalaspuff/bsonic/issues/138)), which agreed within 4% (the count
+row within 7%), odmantic's cells excepted, which are from the runs before. The documents and the method are those of the tables above. The update row changes the age of an instance that was
+read, and saves it (reading is not timed; Beanie's `set()` takes 252 µs of CPU against 311 µs of
 `save_changes()`); the delete row deletes documents that were
 inserted before the round, with `delete(id, returning=False)` in bsonic, and was measured again in
 the same way when that came (three runs that agreed within 2%). Before, it timed `delete(id)`: 87 µs

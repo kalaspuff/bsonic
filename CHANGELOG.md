@@ -211,6 +211,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   that keeps hundreds of small commands in flight on CPUs of its own by 18 to 20%
   ([#138](https://github.com/kalaspuff/bsonic/issues/138)).
 
+- **A pipe wakes the event loop**: the runtime thread that finishes a call wakes the event loop
+  through a pipe rather than a Unix socket pair, which costs every call 1 to 3 µs less CPU, and a
+  little less time ([#138](https://github.com/kalaspuff/bsonic/issues/138)).
+
 ### Documentation
 
 - **Sequences** (the "Sequences" section of the patterns guide): a counter document and one atomic
