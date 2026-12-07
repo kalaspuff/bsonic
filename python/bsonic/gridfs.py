@@ -18,7 +18,7 @@ import asyncio
 import inspect
 import uuid
 from collections import deque
-from collections.abc import AsyncIterable, Buffer, Iterable, Mapping
+from collections.abc import AsyncIterable, Buffer, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol, Self, cast, override
@@ -381,9 +381,7 @@ class GridFSBucket[I]:
             if document is None:
                 raise self._not_found(id)
             return document
-        # The _id breaks ties of uploadDate, so that revision k and revision k - count name the same file.
-        direction = -1 if revision < 0 else 1
-        sort = {"uploadDate": direction, "_id": direction}
+        sort = {"uploadDate": -1 if revision < 0 else 1}
         skip = -revision - 1 if revision < 0 else revision
         cursor = self._files.find({"filename": {"$eq": filename}}, sort=sort, skip=skip, limit=1, session=session)
         found = await cursor.to_list()
@@ -1130,7 +1128,7 @@ class GridFSDownload[I]:
         self._expected = 0
         self._received = 0
         # The error a read failed with: later reads raise it again rather than end as if the file had.
-        self._failure: BaseException | None = None
+        self._failure: Callable[[], BaseException] | None = None
 
     @override
     def __repr__(self) -> str:
@@ -1279,15 +1277,27 @@ class GridFSDownload[I]:
         raise error
 
     def _failed(self, error: BaseException) -> None:
-        """Ends the download with ``error``, which later reads raise again."""
-        self._failure = error
+        """Ends the download with ``error``, which later reads raise again (as a new error, of its message).
+
+        The download keeps no reference to ``error``, whose traceback holds the frames of the read
+        that failed (and the batches it had read).
+        """
+        message = str(error)
+        if isinstance(error, GridFSCorruptFileError):
+            id, n = error.id, error.n
+            self._failure = lambda: GridFSCorruptFileError(message, id=id, n=n)
+        else:
+            what = f"{type(error).__name__}: {message}" if message else type(error).__name__
+            self._failure = lambda: _core.ShutdownError(
+                f"a read of this download failed ({what}): open a new download to read the file"
+            )
         self._core = None
         self._buffer.clear()
 
     async def _fill(self) -> bool:
         """Reads the next batch into the buffer; ``False`` once every chunk was read."""
         if self._failure is not None:
-            raise self._failure
+            raise self._failure()
         if self._file is None:
             await self._open()
             if self._buffer:

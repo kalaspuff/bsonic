@@ -204,18 +204,6 @@ async def test_files_of_the_same_name_are_its_revisions(bucket: bsonic.GridFSBuc
         await bucket.read_by_name("missing.txt", revision=0)
 
 
-async def test_revisions_of_the_same_upload_date_are_ordered_by_id(database: bsonic.Database) -> None:
-    bucket = database.gridfs("same_date", id_type=str)
-    when = datetime(2026, 1, 1, tzinfo=UTC)
-    for name in ("b", "c", "a"):
-        await bucket.files.insert_one({"_id": name, "length": 1, "chunkSize": 1, "uploadDate": when, "filename": "f"})
-        await bucket.chunks.insert_one({"files_id": name, "n": 0, "data": name.encode()})
-    forward = [await bucket.read_by_name("f", revision=revision) for revision in (0, 1, 2)]
-    backward = [await bucket.read_by_name("f", revision=revision) for revision in (-3, -2, -1)]
-    # Each revision names one file: revision k and revision k - 3 are the same.
-    assert forward == backward == [b"a", b"b", b"c"]
-
-
 async def test_find_get_rename_and_delete(bucket: bsonic.GridFSBucket[bsonic.ObjectId]) -> None:
     ada = await bucket.upload("ada.png", b"a" * 10, metadata={"user": "ada"})
     bob = await bucket.upload("bob.png", b"b" * 20, metadata={"user": "bob"})
@@ -636,7 +624,8 @@ async def test_a_read_after_a_failed_read_raises_again(bucket: bsonic.GridFSBuck
     for _ in range(2):
         with pytest.raises(GridFSCorruptFileError) as again:
             await download.read()
-        assert again.value is caught.value
+        assert (str(again.value), again.value.id, again.value.n) == (str(caught.value), file_id, 12)
+        assert again.value is not caught.value  # a new error: the download keeps no traceback of the read
         with pytest.raises(GridFSCorruptFileError):
             await anext(download)
     await download.close()

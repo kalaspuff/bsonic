@@ -160,7 +160,7 @@ async for chunk in avatars.download(file_id, start=1_000_000):
     ...
 ```
 
-Files of the same name are its revisions, ordered by their upload date (and by `_id` when dates are equal). `download_by_name()` and
+Files of the same name are its revisions, ordered by their upload date. `download_by_name()` and
 `read_by_name()` read the latest, or another revision: `0` is the first, `1` the second, `-1` the
 latest, `-2` the one before it.
 
