@@ -115,6 +115,8 @@ class ModelOptions:
         validate_reads: Documents are validated as they are read, as constructing them would.
         change_stream_images: The collection keeps pre- and post-images for change streams
             (``ensure_indexes()`` turns them on).
+        repository: The :class:`~bsonic.Repository` subclass that ``client.model()`` and the model's
+            classmethods build (``None``: ``Repository``).
     """
 
     is_model: bool
@@ -127,6 +129,19 @@ class ModelOptions:
     on_decode_error: Any = None
     validate_reads: bool = False
     change_stream_images: bool = False
+    repository: Any = None
+
+
+def check_repository_model(cls: type, repository: type) -> None:
+    """Refuses a repository of another model than ``cls`` or one of its bases (``Repository[Model]`` names it)."""
+    from bsonic.repository import _model_of_class
+
+    model = _model_of_class(repository)
+    if model is not None and not issubclass(cls, model):
+        raise TypeError(
+            f"{cls.__name__}: repository {repository.__name__} is the repository of {model.__name__}, which "
+            f"{cls.__name__} does not extend: use a repository of {cls.__name__} (or of a base of it)"
+        )
 
 
 def resolve_options(
@@ -144,6 +159,7 @@ def resolve_options(
     on_decode_error: Any = None,
     validate_reads: bool | None = None,
     change_stream_images: bool | None = None,
+    repository: Any = None,
 ) -> ModelOptions:
     """A class's options: its class keywords, checked, with what its bases declare (``inherited``).
 
@@ -194,6 +210,16 @@ def resolve_options(
             raise TypeError(f"{where}: change_stream_images must be a bool, got {change_stream_images!r}")
         if base_collection is not None or (collection is None and not abstract):
             raise TypeError(f"{where}: change_stream_images= is declared where the collection is")
+    if repository is not None:
+        if not is_model:
+            raise TypeError(f"{where}: repository= is for models")
+        from bsonic.repository import Repository
+
+        if not isinstance(repository, type) or not issubclass(repository, Repository):
+            raise TypeError(
+                f"{where}: repository must be a subclass of bsonic.Repository (class {where}(..., "
+                f"repository=MyRepository), with class MyRepository(bsonic.Repository[...])), got {repository!r}"
+            )
     options = ModelOptions(
         is_model=is_model,
         abstract=abstract,
@@ -209,6 +235,9 @@ def resolve_options(
         if validate_reads is not None
         else any(options.validate_reads for options in inherited),
         change_stream_images=bool(change_stream_images) or base_images,
+        repository=repository
+        if repository is not None
+        else next((options.repository for options in inherited if options.repository is not None), None),
     )
     if is_model and not abstract and not library and options.collection is None:
         raise TypeError(f'{where}: a model needs a collection (class {name}(bsonic.Model, collection="..."))')
@@ -595,6 +624,7 @@ class ModelMeta(type):
         on_decode_error: Any = None,
         validate_reads: bool | None = None,
         change_stream_images: bool | None = None,
+        repository: type[Repository[Any]] | None = None,
         **kwargs: Any,
     ) -> ModelMeta:
         library = bool(namespace.pop("__bsonic_library__", False))
@@ -617,6 +647,7 @@ class ModelMeta(type):
             on_decode_error=on_decode_error,
             validate_reads=validate_reads,
             change_stream_images=change_stream_images,
+            repository=repository,
         )
         check_concrete_bases(where, model_bases)
         # The fields: the bases', then the class body's.
@@ -730,6 +761,8 @@ class ModelMeta(type):
         }
         for attr, table in tables.items():
             table[cls] = paths_of_class[attr]
+        if repository is not None:  # before the class counts as built: a refused one is no subclass of its base
+            check_repository_model(cls, repository)
         type.__setattr__(cls, "__bsonic_infos__", infos)
         type.__setattr__(cls, "__bsonic_options__", options)
         type.__setattr__(cls, "__bsonic_paths__", paths_of_class)
@@ -1944,6 +1977,12 @@ class Model(Document, _Persistence, abstract=True):
             each change for change streams (``full_document="when_available"`` or
             ``"required"``, ``full_document_before_change=``): ``client.ensure_indexes()`` turns
             them on (``changeStreamPreAndPostImages``). Declared where the collection is.
+        repository: A subclass of :class:`~bsonic.Repository` that ``client.model(Model)``,
+            ``session.model(Model)`` and the model's classmethods (``Model.find()``,
+            ``Model.get()``, ``Model.create()``, ...) build instead of ``Repository``, and that
+            subclasses of the model inherit unless they give their own. A model's repository is
+            made as ``MyRepository(client, Model)``. Static type checkers keep inferring
+            ``Repository[Model]`` for ``client.model(Model)``.
 
     Instances that a repository read or wrote are bound to it and write themselves through it:
     ``save()``, ``update()``, ``increment()``, ``add()``, ``refresh()`` and ``delete()`` call
@@ -1987,6 +2026,7 @@ class Model(Document, _Persistence, abstract=True):
             on_decode_error: DecodeErrorPolicy | None = None,
             validate_reads: bool = ...,
             change_stream_images: bool = ...,
+            repository: type[Repository[Any]] | None = None,
         ) -> None:
             """The class keywords (see the class's documentation)."""
 

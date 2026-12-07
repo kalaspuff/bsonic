@@ -135,6 +135,7 @@ from bsonic.models import (
     _NoField,
     _Persistence,
     check_concrete_bases,
+    check_repository_model,
     collect_methods,
     hides_id,
     resolve_options,
@@ -146,6 +147,7 @@ if TYPE_CHECKING:
 
     from bsonic._core import DocumentPlan
     from bsonic.query import DecodeErrorPolicy
+    from bsonic.repository import Repository
 
 __all__ = ["PydanticModel", "build_schema", "discriminator_of", "prepare"]
 
@@ -1495,6 +1497,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         on_decode_error: DecodeErrorPolicy | None = None,
         validate_reads: bool | None = None,
         change_stream_images: bool | None = None,
+        repository: type[Repository[Any]] | None = None,
         **kwargs: Any,
     ) -> None:
         # The class keywords that are not pydantic's configuration (ConfigDict) come here.
@@ -1512,8 +1515,11 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
             on_decode_error=on_decode_error,
             validate_reads=validate_reads,
             change_stream_images=change_stream_images,
+            repository=repository,
         )
         check_concrete_bases(cls.__name__, bases)
+        if repository is not None:
+            check_repository_model(cls, repository)
         type.__setattr__(cls, "__bsonic_options__", options)
         super().__init_subclass__(**kwargs)
 
