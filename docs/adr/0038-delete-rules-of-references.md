@@ -37,13 +37,16 @@ process never imported is skipped without a word.
   functions too, held weakly); the rules are found again on the next delete once a model class
   was created, and a repository keeps them until then, so a model that no rule refers to pays one
   comparison per delete. A model that declares a rule and whose schema cannot be built (an
-  annotation names a class not defined yet) makes deletes raise `TypeError` until it can: its
-  rules cannot be told, and no delete may skip them silently.
+  annotation names a class not defined yet, or a type without a codec) makes deletes raise
+  `TypeError` until it can: its rules cannot be told, and no delete may skip them silently. A class
+  whose own definition raised never counts: it is not a model of the application.
 * **The cache of the rules is module state, the second after the default client
   ([ADR 0026](0026-a-default-client-for-model-calls.md)).** A token that the creation of a model
   class replaces, and the rules found at a token (`_generation` and `_found` in
   `_delete_rules.py`), each a single reference that an assignment replaces: a new object each time,
-  so that classes created at once on threads without the GIL cannot lose an update. It holds what
+  so that classes created at once on threads without the GIL cannot lose an update. A repository
+  keeps the token and the rules it found as one tuple (`Repository._rules`), read once per delete,
+  so that a thread never pairs one's token with another's rules. It holds what
   the model classes declare, which Python holds process-wide already (their subclasses), and no
   application sets it. A cache on each client would still need the token, since a class is created
   without a client, and walking the classes on each delete would cost every delete of every model.

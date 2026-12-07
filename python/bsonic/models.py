@@ -815,7 +815,7 @@ class ModelMeta(type):
                 schema_of(cls)
                 if is_model and not abstract:
                     model_indexes(cls)  # refuses indexes that MongoDB would, now rather than at ensure_indexes()
-        model_created()  # the delete rules of references are found again (bsonic._delete_rules)
+        model_created(cls)  # the delete rules of references are found again (bsonic._delete_rules)
         return cls  # pyrefly: ignore[bad-return]
 
 
