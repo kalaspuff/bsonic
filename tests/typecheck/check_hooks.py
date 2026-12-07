@@ -52,6 +52,10 @@ def decorators(client: Client) -> None:
     @client.hook("after_save", User, name="audit_admins")
     def admins(user: User, context: HookContext) -> None: ...
 
+    @client.hook("after_save", model=User)  # dynamoxy's form
+    def keyword(user: User, context: HookContext) -> None:
+        assert_type(user.email, str)
+
     @client.hook("before_save", Admin)
     def promote(admin: User, context: HookContext) -> None:  # a hook of a base model takes its subclasses
         assert_type(admin, User)

@@ -140,3 +140,19 @@ def test_a_hook_that_cannot_take_the_instance_and_the_context_is_refused_when_it
     client.hook("after_save", Animal, Callable(), name="callable")
     client.hook("after_save", Animal, print)  # a builtin whose signature Python may not tell
     assert len(client._hooks.hooks) == 4
+
+
+def test_the_model_and_the_hook_may_be_given_by_keyword() -> None:
+    client = bsonic.Client()
+
+    @client.hook("after_save", model=Animal)  # dynamoxy's form
+    def audit(instance: Any, context: HookContext) -> None:
+        pass
+
+    remove = client.hook("after_delete", model=None, hook=nothing)
+    assert [(hook.point, hook.model, hook.function) for hook in client._hooks.hooks] == [
+        ("after_save", Animal, audit),
+        ("after_delete", None, nothing),
+    ]
+    remove()
+    assert len(client._hooks.hooks) == 1

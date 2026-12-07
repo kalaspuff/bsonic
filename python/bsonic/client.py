@@ -735,26 +735,26 @@ class Client:
 
     @overload
     def hook[M: _Persistence](
-        self, point: HookPoint, model: type[M], /, *, name: str | None = None
+        self, point: HookPoint, /, model: type[M], *, name: str | None = None
     ) -> Callable[[ClientHook[M]], ClientHook[M]]: ...
     @overload
     def hook(
-        self, point: HookPoint, model: None = None, /, *, name: str | None = None
+        self, point: HookPoint, /, model: None = None, *, name: str | None = None
     ) -> Callable[[ClientHook[Any]], ClientHook[Any]]: ...
     @overload
     def hook[M: _Persistence](
-        self, point: HookPoint, model: type[M], hook: ClientHook[M], /, *, name: str | None = None
+        self, point: HookPoint, /, model: type[M], hook: ClientHook[M], *, name: str | None = None
     ) -> Callable[[], None]: ...
     @overload
     def hook(
-        self, point: HookPoint, model: None, hook: ClientHook[Any], /, *, name: str | None = None
+        self, point: HookPoint, /, model: None, hook: ClientHook[Any], *, name: str | None = None
     ) -> Callable[[], None]: ...
     def hook(
         self,
         point: HookPoint,
+        /,
         model: type[_Persistence] | None = None,
         hook: ClientHook[Any] | None = None,
-        /,
         *,
         name: str | None = None,
     ) -> Any:
@@ -771,7 +771,7 @@ class Client:
 
         Works as a decorator; given the hook, it returns a function that removes it::
 
-            @client.hook("after_save", User)
+            @client.hook("after_save", User)  # or model=User
             async def audit(user: User, context: bsonic.HookContext) -> None:
                 await audit_log.record(context.operation, user.id)
 
