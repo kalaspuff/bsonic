@@ -113,8 +113,9 @@ move the docs, examples and tests to the new API, and note it under `### Depreca
 `field()`, and the specifiers that take it), its check in `python/bsonic/_schema.py` (refuse
 combinations that make no sense when the class is created), the plan if Rust needs it
 (`DocumentPlan.define` in `crates/bsonic-py/src/plan.rs` and `_core.pyi`), tests in
-`tests/unit/test_models.py`, the typing suite (`tests/typecheck/check_models.py`) and the table
-in `docs/guides/modeling.md`.
+`tests/unit/test_models.py`, the typing suite (`tests/typecheck/check_models.py`), the table
+in `docs/guides/modeling.md`, and what `bsonic.schema_of()` shows of it (`FieldSchema` and its text in
+`python/bsonic/schema.py`, `tests/unit/test_schema_of.py`).
 
 **New index option** (of `bsonic.Index`, or a field option that declares an index): the parameter
 in `python/bsonic/collection.py` (`Index`), its resolution and the refusals of what MongoDB would
@@ -149,8 +150,8 @@ failure through it (`refusal()`, `duplicate()`), so that batches (`python/bsonic
 `bson_types`), its decoding in `decoder.rs` (exact: refuse what does not convert losslessly)
 and encoding in `encoder.rs` (`expected`, `typed`), its `TypeSpec` and check in
 `python/bsonic/_schema.py` (`resolve_type`; the check normalizes values to what a read returns),
-round trips and refusals in `tests/unit/test_model_types.py`, and the tables in
-`docs/guides/modeling.md`. A type that needs no Rust is a codec (`bsonic.Codec`), not a kind.
+round trips and refusals in `tests/unit/test_model_types.py`, its `TypeKind` in `python/bsonic/schema.py`
+(what `bsonic.schema_of()` calls it), and the tables in `docs/guides/modeling.md`. A type that needs no Rust is a codec (`bsonic.Codec`), not a kind.
 
 **A change that may move the numbers** (decoding, encoding, the bridge, the hot paths of
 repositories and batches): run `scripts/benchmark.py` on the wheel built with `--profile dist`

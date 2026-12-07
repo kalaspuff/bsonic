@@ -226,7 +226,7 @@ def test_polymorphic_models_name_their_entities() -> None:
     assert list(dog.fields) == ["id", "name", "breed"]
     assert dog.fields["name"].declared_in is Pet and dog.fields["breed"].declared_in is Dog
     assert [index.fields for index in pets.indexes] == [("breed",)]  # the index of an entity is limited to it
-    assert pets.indexes[0].model is Dog and pets.indexes[0].partial_filter == {"kind": {"$in": ["dog"]}}
+    assert pets.indexes[0].model is Dog and pets.indexes[0].partial_filter == {"kind": {"$in": ("dog",)}}
 
 
 def test_an_abstract_base_describes_fields_without_a_collection_and_its_models_inherit_them() -> None:
@@ -388,3 +388,38 @@ def test_a_description_is_built_for_every_class_after_it_is_defined() -> None:
     before = bsonic.schema_of(Later)
     assert list(before.fields) == ["id", "name"]
     assert bsonic.schema_of(Later).cls is Later
+
+
+class Shade(enum.Enum):
+    DARK = "dark"
+    LIGHT = "light"
+
+
+class Mutable(bsonic.Model, collection="schema_mutable"):
+    tags: Attr[list[str]] = field(default_factory=list)
+    seeded: Attr[list[str]] = field(default=["a"])
+    shade: Attr[Literal[Shade.DARK, "plain"]] = field(default="plain")
+    scoped = bsonic.Index("tags", partial_filter={"tags": {"$in": ["a", "b"]}}, name="scoped")
+
+
+def test_a_mutable_default_is_a_copy_that_cannot_change_the_models_default() -> None:
+    schema = bsonic.schema_of(Mutable)
+    schema.fields["seeded"].default.append("changed")
+    assert Mutable().seeded == ["a"]
+    assert bsonic.schema_of(Mutable).fields["seeded"].default == ["a"]
+
+
+def test_the_filters_of_indexes_are_read_only_all_the_way_down() -> None:
+    index = next(each for each in bsonic.schema_of(Mutable).indexes if each.name.startswith("scoped"))
+    assert index.partial_filter is not None
+    assert index.partial_filter["tags"]["$in"] == ("a", "b")  # lists are tuples
+    with pytest.raises(TypeError):
+        index.partial_filter["tags"]["$in"] += ("c",)  # type: ignore[index]
+    with pytest.raises(TypeError):
+        index.partial_filter["tags"]["$nin"] = ()  # type: ignore[index]
+
+
+def test_literal_values_are_the_stored_values_as_enum_values_are() -> None:
+    shade = bsonic.schema_of(Mutable).fields["shade"].type
+    assert shade.kind == "literal"
+    assert shade.values == ("dark", "plain")
