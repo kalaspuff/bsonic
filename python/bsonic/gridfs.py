@@ -302,6 +302,10 @@ class GridFSBucket[I]:
         if id_type is object:
             if id is None or isinstance(id, (Regex, MinKey, MaxKey)):
                 raise TypeError(f"a file id cannot be {type(id).__name__}: it does not match as a value")
+            if isinstance(id, (list, tuple, set, frozenset)):
+                # MongoDB stores no array as an _id, and the chunks' files_id index would take each element:
+                # refused before the chunks are written, rather than left behind under the other ids.
+                raise TypeError(f"a file id cannot be a {type(id).__name__}: MongoDB stores no array as an _id")
             if _operator_keys(id):
                 raise ValueError("a file id cannot hold keys that start with '$' (MongoDB stores no such _id)")
             return cast("I", id)
@@ -1304,6 +1308,14 @@ class GridFSDownload[I]:
             while buffer or await self._fill():
                 parts.extend(buffer)
                 buffer.clear()
+        except BaseException:
+            # Cancelled while it waited for a batch: what it took from the buffer goes back, so that the next
+            # read() (or iteration) starts where this one did, as "the bytes left to read" promises. A download
+            # that was closed meanwhile, or whose read failed (its core is gone), keeps nothing: there is no
+            # next read to give it to.
+            if not self._closed and self._core is not None:
+                buffer.extendleft(reversed(parts))
+            raise
         finally:
             self._joined = False
             self._reading = False
