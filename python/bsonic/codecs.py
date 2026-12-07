@@ -321,7 +321,7 @@ def register_codec[T](cls: type[T], codec: Codec[T]) -> None:
             registered already; or a model class created before stores a field of the type
             (or of a subclass) in another way.
     """
-    global _registered
+    global _registered  # the registry of codecs of types, on purpose (AGENTS.md, ADR 0040)
     if not isinstance(cls, type):
         raise TypeError(f"register_codec() takes a class, got {type(cls).__name__}")
     name = cls.__name__

@@ -24,7 +24,7 @@ recorded in [docs/adr](adr/README.md).
 │  query.py      Query, QueryCursor, Page: typed finds, read-ahead, pages      │
 │  aggregation.py Aggregation, accumulators: typed pipelines, result models    │
 │  indexes.py    ShardKey, the indexes a model declares, ensure_indexes()      │
-│  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
+│  codecs.py     Codec, UUIDCodec, register_codec: types bsonic doesn't store  │
 │  refs.py       Ref's checks, fetch(), fetch_refs(), its pydantic schema      │
 │  _delete_rules.py on_delete= of references: checked, found, applied          │
 │  client.py     Client: settings, lazy connection, event pump, metrics; the   │
@@ -322,8 +322,16 @@ defaults, and the plans of the documents it embeds ([ADR 0010](adr/0010-models-i
   *exact* model as `model_construct()` does (its `__dict__`, fields set, extra values and
   private attributes); for the others it hands pydantic's validator a dict of the values it
   decoded, one document at a time. Their values live in `__dict__`, and bsonic's own state in
-  slots of `PydanticModel`. Types that bsonic does not store itself are codecs that store
-  pydantic's JSON form of the value.
+  slots of `PydanticModel`. Types that bsonic does not store itself, and that have no codec of
+  their type, are codecs that store pydantic's JSON form of the value.
+* **Codecs of types** (`__bsonic_codec__` on a class, `bsonic.register_codec()`;
+  [ADR 0040](adr/0040-codecs-declared-once-per-type.md)): the schema gives a field of such a
+  class, at any depth, the spec that a field's own codec makes, so the plans encode and decode it
+  and typed conditions encode their values through it. `codec.rs` calls `codecs.type_codec()` for
+  a value that it would otherwise refuse (documents without a model, `Any` values), and encodes
+  what the codec returns with keys checked. The registry (`_registered` in `codecs.py`) is the
+  third piece of module state bsonic keeps on purpose, after the default client and the delete
+  rules' cache.
 * **Lifetime**: a plan holds its class, and the class holds its plan through its schema. Plans
   show Python's garbage collector every object they hold (`__traverse__`), so a model class that
   nothing else refers to (one defined in a function, say) is freed with its plan. The class is

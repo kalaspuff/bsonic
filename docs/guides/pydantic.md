@@ -147,6 +147,21 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
   them take values of the field and store them the same way
   (`Customer.website == "https://example.com"` matches `"https://example.com/"`). A type without
   a JSON form (an `arbitrary_types_allowed` class) is refused: store it with a codec.
+- **Types with a codec of their own** (`__bsonic_codec__` on the class, or
+  `bsonic.register_codec(cls, codec)`: [codecs of types](modeling.md#codecs-of-types)) are stored
+  by it in every field that holds them, at any depth, without `bsonic.UseCodec(...)`, and before
+  pydantic's JSON form: a field's own `UseCodec` still wins. Pydantic validates the values as
+  their type says, so a class pydantic does not know needs `arbitrary_types_allowed=True` in the
+  model's configuration (or a `__get_pydantic_core_schema__` of its own).
+- **A trap: a class of your own with a JSON form of its own and no codec** (a timestamp class
+  whose `__get_pydantic_core_schema__` serializes it as RFC 3339 text, a money type that
+  serializes as `"12.50 EUR"`) is stored as that text, with no error: pydantic's JSON form is a
+  legitimate way to store URLs, IP addresses or colours, and bsonic cannot tell which text forms
+  differ from what other writers store. If other programs store the type as a number or a
+  document, conditions on such a field then silently miss their documents (text never compares
+  equal to, or in a range with, an int64). Give the class a codec of its type, before the model
+  classes that hold it are created: `bsonic.register_codec()` refuses one that a model class
+  created before it stores as text, naming its fields.
 - **Datetimes:** `AwareDatetime`, `PastDatetime` and `FutureDatetime` are stored as dates, and
   `PastDate` and `FutureDate` as dates without a time. `NaiveDatetime` is refused, since a date
   read back is aware, and so is a naive value in a plain `datetime` field (which bsonic declares

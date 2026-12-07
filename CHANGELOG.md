@@ -10,6 +10,26 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **Codecs declared once per type**: a class of the application's own declares its codec on
+  itself (`__bsonic_codec__: ClassVar[bsonic.Codec[Millis]]`, assigned a `MillisCodec()`), and a
+  class it does not own is registered once with `bsonic.register_codec(cls, codec)`, as the
+  application starts. Every field of the type then uses the codec without `field(codec=)`, at any
+  depth (lists, tuples, sets, dicts, embedded documents, unions of documents, `| None`) and in
+  native and pydantic models alike (before pydantic's JSON form), and a field's own codec still
+  wins; typed conditions and update actions encode their values through it; and documents without
+  a model (`client.collection(...)`'s writes, filters and updates, `bsonic.raw_filter()`,
+  `bsonic.raw_update()`, pipeline stages, `bsonic.F(...)`, `Any` values) encode instances of the
+  type with it, where they raised `InvalidDocumentError` before. Reads of plain documents give
+  back what is stored. What a codec returns is a value: a key in it that starts with `$`, holds a
+  `.` or is empty is refused, even inside a filter whose own keys are operators. A registration
+  after a model class that already stores the type in another way (a pydantic field stored as
+  pydantic dumps it) is refused, naming the fields; so are a second codec for a class, and a codec
+  for a class that bsonic stores itself (`str` and its subclasses, enums, documents, ...). A native
+  model's refusal of a field of a class without a codec now names both ways to give it one.
+  Values of other types, and models without such fields, encode and decode as before
+  ([ADR 0040](docs/adr/0040-codecs-declared-once-per-type.md),
+  [#185](https://github.com/kalaspuff/bsonic/issues/185)).
+
 - **`delete(..., returning=False)`**: `repo.delete(instance or id, returning=False)` and
   `instance.delete(returning=False)` send `deleteOne` rather than `findOneAndDelete` and return
   whether they deleted the document (`False` when it was gone already), for callers that only want

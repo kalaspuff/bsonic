@@ -146,7 +146,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `X \| None`, `X \| Y` | either (members must be different BSON types; unions of documents need a discriminator: a field each declares as a `Literal` of its own value, inferred when there is one, else `discriminator=`) |
 | `Any`, `bsonic.JsonValue` | any BSON value |
 | `datetime` as epoch milliseconds (an int64, as other programs store `Date.now()`) | `codec=bsonic.EpochMillisCodec()` (exact: refuses sub-millisecond and naive values, so take "now" from `bsonic.EpochMillisCodec.now()`; conditions compare milliseconds; no TTL index) |
-| other types | a `codec=` (`bsonic.Codec` subclass) |
+| other types | a codec (`bsonic.Codec` subclass): declared once per type with `__bsonic_codec__ = MyCodec()` on a class you own, or `bsonic.register_codec(Cls, MyCodec())` (as the application starts, before the models) for one you do not; then every field of it (any depth), condition, update, `raw_filter()`, `client.collection(...)` call and pipeline uses it. `field(codec=)` for one field only (it wins) |
 
 | `field()` option | Meaning |
 | --- | --- |
@@ -373,7 +373,11 @@ await ada.increment(bsonic.attr(Customer.visits))  # bsonic.attr() types a path 
 
 Markers: `bsonic.Id()`, `Unique()`, `Indexed()`, `StoredName(...)`, `CreatedAt()`,
 `UpdatedAt()`, `Version()`, `TTL()`, `UseCodec(...)`. Types bsonic does not store itself
-(`HttpUrl`, IP addresses, dataclasses) are stored as pydantic dumps them to JSON. A
+(`HttpUrl`, IP addresses, dataclasses) are stored as pydantic dumps them to JSON, unless their
+class has a codec of its type (`__bsonic_codec__`, `bsonic.register_codec()`). A class of your
+own with a JSON form of its own (a timestamp class that dumps RFC 3339 text) and no codec is
+stored as that text without an error: give it a codec of its type if other programs store it as
+a number. A
 `PydanticModel` has every repository operation of a `bsonic.Model`; bsonic imports pydantic only
 when it is used. pydantic 2.11 or later.
 
@@ -755,7 +759,10 @@ await client["app"].command({"dbStats": 1})
 Also `insert_many`, `update_many`, `delete_one`, `delete_many`, `count_documents`, `distinct`,
 `find_raw_batches()` and `aggregate_raw_batches()` (BSON batches, not decoded), `list_indexes`,
 `drop_index`, `drop`. Every BSON type has a Python type: `bsonic.ObjectId`, `Int64`, `Binary`,
-`Timestamp`, `Regex`, `Code`, `MinKey`, `MaxKey`; datetimes are aware UTC.
+`Timestamp`, `Regex`, `Code`, `MinKey`, `MaxKey`; datetimes are aware UTC. A value of a class
+with a codec of its type (`__bsonic_codec__`, `bsonic.register_codec()`) is stored as its codec
+encodes it (`{"at": {"$gte": Millis(5)}}`), and read back as stored; any other class is refused
+(`InvalidDocumentError`), never stringified.
 
 ## 13. Read preference and concerns
 
