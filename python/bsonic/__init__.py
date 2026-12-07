@@ -48,6 +48,7 @@ from bsonic import errors as errors
 from bsonic import events as events
 from bsonic import expressions as expressions
 from bsonic import gridfs as gridfs
+from bsonic import hooks as hooks
 from bsonic import indexes as indexes
 from bsonic import middleware as middleware
 from bsonic import models as models
@@ -179,6 +180,7 @@ from bsonic.expressions import (
     raw_update,
 )
 from bsonic.gridfs import GridFSBucket, GridFSCursor, GridFSDownload, GridFSFile, GridFSUpload
+from bsonic.hooks import HookContext
 from bsonic.indexes import (
     IndexEntry,
     IndexLint,
@@ -294,6 +296,7 @@ __all__ = [
     "GridFSFile",
     "GridFSFileNotFoundError",
     "GridFSUpload",
+    "HookContext",
     "Id",
     "Index",
     "IndexConflictError",

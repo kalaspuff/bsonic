@@ -441,10 +441,16 @@ async def write_batch(
             write.repository._written(instance, write.document, write.stamps)
     hook_errors: list[Exception] = []
     for write in done:  # every instance is final before the first hook runs
-        if write.instance is not None and _AFTER[write.kind] in write.info.schema.hooks:
+        point = _AFTER[write.kind]
+        if write.instance is not None and (point in write.info.schema.hooks or point in write.repository._hooks.points):
             try:
                 await _run_hooks(
-                    write.instance, write.info.schema, _AFTER[write.kind], write, skip=write.repository._skip
+                    write.instance,
+                    write.info.schema,
+                    point,
+                    write,
+                    skip=write.repository._skip,
+                    repository=write.repository,
                 )
             except Exception as problem:  # noqa: BLE001 - raised once every hook ran
                 hook_errors.append(problem)

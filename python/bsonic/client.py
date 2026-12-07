@@ -33,6 +33,7 @@ from bsonic.database import Database
 from bsonic.database import _check_name as _check_database_name
 from bsonic.events import EventDispatcher, EventHook, EventKind, LoggingConfig
 from bsonic.gridfs import DEFAULT_CHUNK_SIZE, _check_bucket_name
+from bsonic.hooks import _ClientHooks, check_hook, check_target
 from bsonic.middleware import Request, Response
 from bsonic.results import MetricsSnapshot, ServerVersion
 from bsonic.session import DEFAULT_TRANSACTION_TIMEOUT, Session, TransactionReadConcern
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
     from bsonic.collection import Collection
     from bsonic.concerns import Concerns
     from bsonic.gridfs import GridFSBucket
+    from bsonic.hooks import ClientHook, HookPoint
     from bsonic.indexes import IndexReport
     from bsonic.middleware import Middleware
     from bsonic.models import _Persistence
@@ -258,6 +260,8 @@ class Client:
         # The middleware as a tuple, replaced (never changed) when one is added or removed: a call
         # runs the chain it started with.
         self._middleware: tuple[Middleware, ...] = ()
+        # The client's lifecycle hooks (`hook`), which every repository of the client shares.
+        self._hooks = _ClientHooks()
         self._core_client: CoreClient | None = None
         self._connect_lock = LoopLocal(asyncio.Lock)
         # Event loops of several threads may use the client at once (on free-threaded Python, in
@@ -728,6 +732,80 @@ class Client:
                     self._middleware = tuple(chain)
 
         return remove
+
+    @overload
+    def hook[M: _Persistence](
+        self, point: HookPoint, model: type[M], /, *, name: str | None = None
+    ) -> Callable[[ClientHook[M]], ClientHook[M]]: ...
+    @overload
+    def hook(
+        self, point: HookPoint, model: None = None, /, *, name: str | None = None
+    ) -> Callable[[ClientHook[Any]], ClientHook[Any]]: ...
+    @overload
+    def hook[M: _Persistence](
+        self, point: HookPoint, model: type[M], hook: ClientHook[M], /, *, name: str | None = None
+    ) -> Callable[[], None]: ...
+    @overload
+    def hook(
+        self, point: HookPoint, model: None, hook: ClientHook[Any], /, *, name: str | None = None
+    ) -> Callable[[], None]: ...
+    def hook(
+        self,
+        point: HookPoint,
+        model: type[_Persistence] | None = None,
+        hook: ClientHook[Any] | None = None,
+        /,
+        *,
+        name: str | None = None,
+    ) -> Any:
+        """Registers a lifecycle hook of the client, for ``model`` (and its subclasses) or every model.
+
+        The points are those of the model decorators: ``before_save``, ``after_save``,
+        ``before_update``, ``after_update``, ``before_delete``, ``after_delete`` and ``after_load``.
+        The hook is a function of ``(instance, context)``, sync or async (``after_load`` hooks are
+        sync), and ``context`` a :class:`~bsonic.HookContext`: the operation, the model, the client
+        and the session. It runs where the model's own hooks run, after them: around the writes of
+        instances (``create``, ``put``, ``save``, ``update``, ``delete``, batches, transactions),
+        and on every instance a read builds or refills (``after_load``). Writes by id or filter run
+        none. A ``before_*`` hook that raises aborts the write; an ``after_*`` one raises after it.
+
+        Works as a decorator; given the hook, it returns a function that removes it::
+
+            @client.hook("after_save", User)
+            async def audit(user: User, context: bsonic.HookContext) -> None:
+                await audit_log.record(context.operation, user.id)
+
+
+            remove = client.hook("after_delete", None, evict)  # every model
+            remove()
+
+        Every repository of the client runs them (``client.model()``, ``session.model()``,
+        ``with_options()``, ``bsonic.use(client)``), and no other client does. A write runs the
+        hooks registered when it reaches them. ``repo.without_hooks()`` skips them with the model's
+        hooks, and ``without_hooks("audit")`` those named so: by the function's ``__name__``, or
+        ``name=``.
+
+        Args:
+            point: Where the hook runs.
+            model: The model class whose instances (and those of its subclasses) it runs for;
+                ``None``: every model.
+            hook: The hook (omitted: this works as a decorator).
+            name: The name ``without_hooks()`` knows it by (default: the function's ``__name__``).
+
+        Raises:
+            ValueError: ``point`` is no hook point.
+            TypeError: ``model`` is no model class, the hook is not callable, or an ``after_load``
+                hook is async.
+        """
+        if hook is None:
+            check_target(point, model, name)  # a wrong point or model fails where the decorator is written
+
+            def decorator(function: ClientHook[Any]) -> ClientHook[Any]:
+                self._hooks.add(check_hook(point, model, function, name))
+                return function
+
+            return decorator
+        return self._hooks.add(check_hook(point, model, hook, name))
 
     def _model_span(self, model: type | None, operation: str) -> contextlib.AbstractContextManager[None]:
         """A span around a model-level operation, for the model layer: ``with client._model_span(User, "save"):``.
