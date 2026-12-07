@@ -573,8 +573,11 @@ class Repository[M: _Persistence]:
         self._without_session: Repository[M] | None = None
         # The hooks its writes skip: None (none), True (all), or the names of the hooks (`without_hooks`).
         self._skip: HookSkips = None
+        # The repository that instances it reads or writes are bound to: itself, but for the clones that
+        # the blocks of batch writers and transactions make to skip hooks (they bind to what they came from).
+        self._home: Repository[M] = self
         self._plan = schema.plan
-        self._binding = (("_bsonic_repo", self),)
+        self._binding: tuple[tuple[str, Repository[Any]]] = (("_bsonic_repo", self),)
         # The id, whatever its name (`id` unless the model declares another field the id).
         id_spec = schema.id
         assert id_spec is not None
@@ -623,7 +626,8 @@ class Repository[M: _Persistence]:
             outside = object.__new__(type(self))
             outside.__dict__.update(self.__dict__)
             outside.session = None
-            outside._binding = (("_bsonic_repo", outside),)
+            outside._home = outside if self._home is self else self._home._outside()
+            outside._binding = (("_bsonic_repo", outside._home),)
             outside.collection = self.collection._in_session(None)
             outside._without_session = None
             self._without_session = outside
@@ -634,7 +638,8 @@ class Repository[M: _Persistence]:
         inside = object.__new__(type(self))
         inside.__dict__.update(self.__dict__)
         inside.session = session
-        inside._binding = (("_bsonic_repo", inside),)
+        inside._home = inside if self._home is self else self._home._within(session)
+        inside._binding = (("_bsonic_repo", inside._home),)
         inside.collection = self.collection._in_session(session)
         inside._without_session = self._outside()
         return inside
@@ -666,7 +671,8 @@ class Repository[M: _Persistence]:
         """
         clone = object.__new__(type(self))
         clone.__dict__.update(self.__dict__)
-        clone._binding = (("_bsonic_repo", clone),)
+        clone._home = clone if self._home is self else self._home
+        clone._binding = (("_bsonic_repo", clone._home),)
         clone.collection = self.collection.with_options(
             read_preference=read_preference, read_concern=read_concern, write_concern=write_concern
         )
@@ -709,13 +715,18 @@ class Repository[M: _Persistence]:
             self._check_hook_names(names)
         return self._with_skip(_merge_skips(self._skip, names))
 
-    def _with_skip(self, skip: HookSkips) -> Self:
-        """This repository with the hooks ``skip`` says its writes skip (see :meth:`without_hooks`)."""
+    def _with_skip(self, skip: HookSkips, *, bound: bool = True) -> Self:
+        """This repository with the hooks ``skip`` says its writes skip (see :meth:`without_hooks`).
+
+        The instances that the clone reads or writes are bound to it, unless ``bound`` is false (the
+        blocks of batch writers and transactions): they stay bound to this repository.
+        """
         if skip == self._skip:
             return self
         clone = object.__new__(type(self))
         clone.__dict__.update(self.__dict__)
-        clone._binding = (("_bsonic_repo", clone),)
+        clone._home = clone if bound else self._home
+        clone._binding = (("_bsonic_repo", clone._home),)
         clone._without_session = None
         clone._skip = skip
         return clone
@@ -1569,7 +1580,7 @@ class Repository[M: _Persistence]:
         for name, value in stamps.items():
             set_slot(instance, name, value)
         set_slot(instance, "_bsonic_raw", bytes(document))
-        set_slot(instance, "_bsonic_repo", self)
+        set_slot(instance, "_bsonic_repo", self._home)
         read = _read_as(instance)
         if read & _READ_ONLY:  # it keeps the bytes it wrote now, as an instance read for saving does
             set_slot(instance, "_bsonic_read", read & _PARTIAL or None)
@@ -2455,7 +2466,7 @@ class Repository[M: _Persistence]:
         document[version.stored] = token
         object.__setattr__(instance, version.name, token)
         object.__setattr__(instance, "_bsonic_raw", _core.encode(document))
-        object.__setattr__(instance, "_bsonic_repo", self)
+        object.__setattr__(instance, "_bsonic_repo", self._home)
 
     async def _prepare_delete(self, write: _Prepared) -> _Prepared:
         """Completes a planned delete of an instance: runs its ``before_delete`` hooks, and builds the filter."""

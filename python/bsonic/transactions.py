@@ -247,7 +247,7 @@ class Transaction:
             skipping = self._hookless.get(repository)
             if skipping is None:
                 skipping = self._hookless[repository] = repository._with_skip(
-                    _union_skips(repository._skip, self._skip)
+                    _union_skips(repository._skip, self._skip), bound=False
                 )
             return skipping
         return repository

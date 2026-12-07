@@ -303,3 +303,51 @@ async def test_a_transaction_of_a_quiet_repositorys_instances_skips_hooks(
     async with models.start_session() as session:
         await session.run_transaction(lambda s: s.model(Member).without_hooks().update(ada, Member.seats.increment(1)))
     assert (ada.seats, events(ada)) == (2, [])
+
+
+async def test_instances_written_in_a_block_are_not_bound_to_a_quiet_repository(
+    models: bsonic.Client, members: bsonic.Repository[Member], topology: str
+) -> None:
+    created, saved = Member(email="created@example.net"), await members.create(Member(email="saved@example.net"))
+    async with models.batch_writer() as batch:
+        with batch.without_hooks():
+            batch.create(created)
+            batch.save(saved)
+    assert (events(created), events(saved)[-2:]) == ([], ["before_save", "send_welcome"])
+    saved.events = []
+    for member in (created, saved):
+        assert (
+            object.__getattribute__(member, "_bsonic_repo") is members
+        )  # the repository that wrote it, not its quiet clone
+        member.seats += 1
+        await member.save()  # outside the block: hooks run
+        assert events(member) == ["before_save", "send_welcome"]
+    queued, other = await members.get_or_raise(created.id), await members.get_or_raise(saved.id)
+    queued.events = other.events = []
+    async with models.batch_writer() as batch:
+        with batch.without_hooks():
+            queued.seats += 1
+            batch.save(queued)
+        other.seats += 1
+        batch.save(other)  # queued outside the block: hooks run
+    assert (events(queued), events(other)) == ([], ["before_save", "send_welcome"])
+    queued.seats += 1
+    batch = models.batch_writer()
+    batch.save(queued)  # the block did not leave it quiet
+    await batch.flush()
+    assert events(queued) == ["before_save", "send_welcome"]
+    if topology == "standalone":
+        return
+    one, two = Member(email="one@example.net"), Member(email="two@example.net")
+    async with models.transaction() as tx:
+        with tx.without_hooks():
+            tx.create(one)
+            tx.create(two)
+    assert (events(one), events(two)) == ([], [])
+    one.seats += 1
+    await one.save()
+    assert events(one) == ["before_save", "send_welcome"]
+    two.seats += 1
+    async with models.transaction() as tx:
+        tx.save(two)
+    assert events(two) == ["before_save", "send_welcome"]
