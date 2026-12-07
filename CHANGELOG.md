@@ -189,6 +189,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **A change stream ended after the primary of a replica set stepped down, rather than resuming**:
+  MongoDB 9.0 answers the `getMore` of a stream on a primary that stepped down with
+  `InterruptedDueToReplStateChange` (11602) and no `ResumableChangeStreamError` label, and bsonic
+  resumed only after labelled errors, so the next read raised `CommandError`. Streams now also
+  resume after the codes the change streams specification lists as resumable (the state-change,
+  shutdown and network codes), from their last token, as after a labelled error (found by the
+  failover tests, [#209](https://github.com/kalaspuff/bsonic/issues/209)).
+
 - **Values that a native model's field changed or could not write as it took them** (found by the
   property tests of the model layer): a `float` field rounded an `int` that a double cannot hold
   exactly (`2**53 + 1` became `9007199254740992.0`), and now refuses it, naming `int` and `Decimal`

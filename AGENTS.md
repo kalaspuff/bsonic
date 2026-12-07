@@ -176,6 +176,12 @@ request.
   without libpython) and checks it against the `bson` crate (proptest; `BSONIC_PROPTEST_CASES`
   for long runs). A decoder raises a typed error, never panics: a new decoder entry point gets a
   call there.
+* Failover: `tests/integration/test_failover.py` starts a replica set of its own for each test
+  (`scripts/mongodb.py`'s `deployment()`, elections after one second), steps its primary down or
+  kills it while writes, transactions, change streams and cursors run, and checks bsonic's promises
+  (each write once or `WriteOutcomeUnknownError`, transactions all or nothing, streams resume,
+  nothing past its timeout). The tests run where `BSONIC_TEST_TOPOLOGY=replset` (CI's replica set
+  jobs: `python scripts/mongodb.py run --topology replset -- uv run pytest tests/integration/test_failover.py`).
 * CI runs pytest in parallel (`-n auto --dist worksteal`, pytest-xdist): a test must not depend
   on another having run before it or in the same process, and wall-clock bounds must leave room
   for a loaded machine.
