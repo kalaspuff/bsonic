@@ -26,13 +26,13 @@ Example::
 from __future__ import annotations
 
 import typing
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Final, overload
 
 from bsonic._core import Ref
 from bsonic.errors import RefNotFetchedError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from bsonic.client import Client
     from bsonic.expressions import Path
@@ -348,27 +348,54 @@ async def fetch_refs(
 
 
 async def _load(refs: list[Ref[Any]], repositories: Mapping[type, Repository[Any]]) -> dict[Ref[Any], Any]:
-    """Reads the documents ``refs`` point to, one ``batch_get()`` per model, through ``repositories`` (by model).
+    """Reads the documents ``refs`` point to, one read per model (a ``$in`` for every thousand ids).
 
     Each reference keeps what was found as its value (``None``: no document); returns the
-    references whose document exists, and it.
+    references whose document exists, and it. ``repositories`` reads each model.
     """
+    from bsonic.expressions import raw_filter
+    from bsonic.repository import _BATCH_GET_CHUNK
+
     by_model: dict[type, list[Ref[Any]]] = {}
     for ref in refs:
         by_model.setdefault(ref.model, []).append(ref)
     found: dict[Ref[Any], Any] = {}
     for model, group in by_model.items():
         repository = repositories[model]
+        key = id_key(repository)
+        keys = [key(ref.id) for ref in group]
+        unique = list(dict.fromkeys(keys))
         encode = repository._id_path._encode
-        keys = [encode(ref.id) for ref in group]
-        read = await repository.batch_get(dict.fromkeys(ref.id for ref in group))
-        by_key = {encode(getattr(instance, repository._id_name)): instance for instance in read}
-        for ref, key in zip(group, keys, strict=True):
-            instance = by_key.get(key)
+        name = repository._id_name
+        by_key: dict[Any, Any] = {}
+        with repository.client._model_span(model, "batch_get"):
+            for start in range(0, len(unique), _BATCH_GET_CHUNK):
+                chunk = unique[start : start + _BATCH_GET_CHUNK]
+                ids = chunk if key is encode else [encode(value) for value in chunk]
+                async for instance in repository.find().filter(raw_filter({"_id": {"$in": ids}})):
+                    by_key[key(getattr(instance, name))] = instance
+        for ref, wanted in zip(group, keys, strict=True):
+            instance = by_key.get(wanted)
             ref._set_value(instance)
             if instance is not None:
                 found[ref] = instance
     return found
+
+
+#: The kinds of ids that are equal in Python exactly when their stored values are.
+_PLAIN_IDS: Final = frozenset({"objectid", "str", "int", "uuid"})
+
+
+def id_key(repository: Repository[Any]) -> Callable[[Any], Any]:
+    """What tells the ids of the repository's model apart: the id itself, or its stored form (a ``Decimal``'s, ...)."""
+    spec = repository._id_path._type()
+    if spec is not None and spec.kind in _PLAIN_IDS:
+        return _same
+    return repository._id_path._encode
+
+
+def _same(value: Any) -> Any:
+    return value
 
 
 def _target(path: Path[Any], call: str) -> type[_Persistence]:

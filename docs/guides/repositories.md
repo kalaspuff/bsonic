@@ -177,6 +177,8 @@ awaited. Queries are immutable, so they can be kept and extended; each builder r
 | `only(*fields)`, `exclude(*fields)` | Partial instances: only these fields, or all but these ([below](#partial-and-shaped-reads)) |
 | `read_only()` | Instances that keep no copy of their document, for reads that never save ([below](#partial-and-shaped-reads)) |
 | `project(Class)`, `raw()` | The documents as instances of a smaller class, or as `bsonic.RawDocument`s: call them last ([below](#partial-and-shaped-reads)) |
+| `fetch(*paths)` | The references at these paths loaded with the read: `house.owner.value` is the `Owner` ([below](#references-loaded-with-the-read)) |
+| `join(path, *conditions)` | Only the documents whose references at `path` point to a document that meets the conditions, those references loaded, in one `aggregate` ([Queries](queries.md#through-a-reference)) |
 
 | Read | Returns |
 | --- | --- |
@@ -366,6 +368,85 @@ async for document in users.find().only(User.email).raw():  # bsonic.RawDocument
 
 Groups, lookups and other pipelines are aggregations: `users.aggregate()`
 ([Aggregations of models](aggregation.md)).
+
+### References loaded with the read
+
+A [reference](modeling.md#references-between-models) stores an id and never reads by itself. A
+query that should return its documents with what their references point to says which with
+`fetch()`, and each reference's `value` is then the document, without another `await`:
+
+<!-- check: alone -->
+```python
+import bsonic
+from bsonic import Attr, field
+
+
+class Owner(bsonic.Model, collection="owners"):
+    name: Attr[str]
+
+
+class Tag(bsonic.Model, collection="tags"):
+    label: Attr[str]
+
+
+class Address(bsonic.Document):
+    street: Attr[str]
+    landlord: Attr[bsonic.Ref[Owner] | None] = field(default=None)
+
+
+class House(bsonic.Model, collection="houses"):
+    city: Attr[str]
+    owner: Attr[bsonic.Ref[Owner]]
+    tags: Attr[list[bsonic.Ref[Tag]]] = field(default_factory=list)
+    address: Attr[Address | None] = field(default=None)
+
+
+ann = await Owner.create(client, name="Ann")
+garden = await Tag.create(client, label="garden")
+await House.create(client, city="Oslo", owner=bsonic.Ref(ann), tags=[bsonic.Ref(garden)])
+
+houses = await House.find(client, House.city == "Oslo").fetch(House.owner, House.tags).all()
+for house in houses:
+    owner = house.owner.value  # Owner | None: None when the owner was deleted
+    labels = [tag.value.label for tag in house.tags if tag.value is not None]
+first = await House.find(client).sort(House.city).fetch(House.owner, House.address.landlord).first()
+```
+
+A path is a field of references (one, optional, or a list, tuple or set of them), or one inside
+embedded documents and lists of them (`House.address.landlord`, `Post.comments.author`). Type
+checkers see the instances as the query's model, and `house.owner.value` as `Owner | None`, so no
+`cast()` is needed.
+
+- **How it reads.** After each batch of documents, the query reads what their references point to
+  with one `batch_get()` for each model (a `$in` of the ids, as `bsonic.fetch_refs()` does), so
+  `all()` of 100 houses with two fields of references to `Owner` and one to `Tag` sends three
+  `find`s. `first()` and `one()` read the document and its references with one `aggregate`
+  (a `$lookup` for each path), which saves a round trip. Instances that point to the same
+  document share one instance of it; a polymorphic target is read as the subclass its document
+  is, and a reference to a subclass (`Ref[Dog]`) finds only that subclass's documents.
+- **Everything else stays.** Order, `skip()`, `limit()`, pages and their cursors, `only()` and
+  `exclude()` (they must read the field that holds the references), `read_only()`, read
+  preference, `on_decode_error()` and iteration batch by batch work as without `fetch()`, and
+  the references are read through the query's session or client. `count()`, `ids()` and
+  `distinct()` ignore it, and `update()`, `delete()`, `project()` and `raw()` refuse it.
+- **Where the targets are.** A target in another database is read there. A target whose
+  `repository=` class leaves documents out of its `find()` (soft deletes) is read through it, so
+  such a document loads as `None`; its `first()` then reads with `find`s rather than an
+  `aggregate`.
+- **Filtering by the referenced document** is `join()`: `House.find(client).join(House.owner,
+  Owner.name == "Ann")` finds the houses whose owner is named Ann, and loads their owners, in one
+  `aggregate` ([Queries](queries.md#through-a-reference)). `join(House.owner)` without conditions
+  loads the owners in that `aggregate` too.
+
+`fetch()` or `join()`? Measured on the `--profile dist` wheel against a local MongoDB 9.0
+([ADR 0042](../adr/0042-references-loaded-with-the-read.md)), the two take the same time for one
+document and about the same for 100; for 10,000, `fetch()` took 45 ms against 48 ms when each house
+had an owner of its own, and 20 ms against 39 ms when 100 owners had 100 houses each (the `$lookup`
+sends an owner with each of its houses), while `join()` used less client CPU (24 ms against 35 ms,
+and 16 against 17). Use `fetch()` to load, and `join()` when conditions on the referenced document
+choose the documents. A reference read without either still fetches when asked, `await
+house.owner.fetch()`, and `bsonic.fetch_refs(houses, House.owner)` loads the references of
+instances read before.
 
 ## Pages
 

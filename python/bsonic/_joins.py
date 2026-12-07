@@ -294,17 +294,18 @@ def decode(query: Query[Any], batch: RawBatch, policy: DecodeErrorPolicy) -> lis
     documents, found = batch.split(DOCUMENT, [f"j{position}" for position in range(len(references))])
     instances = query._load_batch(documents, policy)
     by_model: dict[type, dict[Any, Any]] = {}
+    from bsonic.refs import id_key
+
     for reference, targets in zip(references, found, strict=True):
         repository = target_repository(query, reference.target)
         known = by_model.setdefault(reference.target, {})
+        key = id_key(repository)
         if len(targets):
-            encode = repository._id_path._encode
             name = repository._id_name
             for target in repository._load_batch(targets, repository._on_decode_error):
-                known[encode(getattr(target, name))] = target
-        encode = repository._id_path._encode
+                known[key(getattr(target, name))] = target
         for ref in reference.refs(instances):
-            ref._set_value(known.get(encode(ref.id)))
+            ref._set_value(known.get(key(ref.id)))
     return instances
 
 

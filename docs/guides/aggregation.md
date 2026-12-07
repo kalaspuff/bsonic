@@ -318,8 +318,17 @@ per_author = await (
 The path may be an optional reference, or a list of them (`lookup(Book.tags, into="tags")` adds
 each tag that exists, once). A reference to a subclass of a polymorphic model finds that
 subclass's entities only, and a target in another database is refused, as `$lookup` reads the
-collections of one database. To read the targets of a page of results, `bsonic.fetch_refs()` is
-often simpler: one query for each model, and typed instances in place of dicts.
+collections of one database.
+
+For the documents of a model with their references loaded, or filtered by a field of what the
+references point to, a query is simpler: `Book.find(client).fetch(Book.author)` reads typed
+`Book` instances whose `book.author.value` is the `Author`, and
+`Book.find(client).join(Book.author, Author.name == "Ursula K. Le Guin")` filters by the author in
+one `aggregate` ([Queries](queries.md#through-a-reference), [Reading and
+writing](repositories.md#references-loaded-with-the-read)). Write the lookup yourself when the
+result is not the model's documents: groups and counts per referenced document (as above), an
+order by the referenced document's fields (`lookup()`, `unwind()`, then `sort(Author.name)`),
+fields computed from both, or a join on another field than the id.
 
 ## Raw stages and variables
 

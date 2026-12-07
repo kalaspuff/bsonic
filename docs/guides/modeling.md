@@ -515,7 +515,14 @@ labels = await bsonic.fetch_refs(purchases, Purchase.labels)  # every label of e
 
 `fetch_refs()` reads through `client=`, else what read the first reference, else the current
 client. It is the tool for list endpoints and GraphQL DataLoaders ([Web
-applications](web-applications.md)).
+applications](web-applications.md)). It also takes paths inside embedded documents
+(`fetch_refs(orders, Order.lines.product)`, through a list of embedded lines).
+
+**With the read.** The query that reads can load the references itself:
+`Purchase.find(client).fetch(Purchase.customer).all()` returns purchases whose
+`purchase.customer.value` is the customer, and `.join(Purchase.customer, Customer.name == "Ada")`
+keeps the purchases whose customer is named Ada ([Reading and
+writing](repositories.md#references-loaded-with-the-read), [Queries](queries.md#through-a-reference)).
 
 **Conditions** on a reference take an instance, a reference or an id, and compare the stored id:
 `Purchase.customer == ada`, `Purchase.customer.is_in([ada, bob_id])`,
@@ -535,7 +542,8 @@ the same client (`database=`); `fetch()` and `fetch_refs()` read it there.
 **Left out on purpose** ([design section 16](../design/api.md#16-left-out-on-purpose)). A
 reference never loads itself, and reads and saves never follow references:
 
-* *Implicit loading* (an order read with its customer): read the order, then `fetch()` its
+* *Implicit loading* (an order read with its customer): the query says what to load,
+  `.fetch(Purchase.customer)`, or filters through it with `.join(...)`; else `fetch()` a
   reference, or `fetch_refs()` the references of many orders, or join them in an aggregation with
   `lookup(Purchase.customer, into="customer")` ([Aggregation](aggregation.md#references)).
 * *Cascading saves* (saving an order saves its customer): save each instance you changed,
