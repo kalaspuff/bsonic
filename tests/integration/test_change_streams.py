@@ -144,15 +144,22 @@ async def test_database_and_deployment_streams(items: bsonic.Collection) -> None
     database = items.database
     client = database.client
     other = database["other"]
-    async with database.watch(max_await_time=WAIT) as of_database, client.watch(max_await_time=WAIT) as of_all:
+    # The deployment's stream sees the changes of every test that runs at once, and the documents that
+    # some of them write on purpose (invalid UTF-8 among them): this one reads this test's database only.
+    only_ours = [{"$match": {"ns.db": database.name}}]
+    async with (
+        database.watch(max_await_time=WAIT) as of_database,
+        client.watch(only_ours, max_await_time=WAIT) as of_all,
+    ):
         await items.insert_one({"_id": 1})
         await other.insert_one({"_id": 2})
         seen = await changes(of_database, 2)
         assert {(event["ns"]["coll"], event["documentKey"]["_id"]) for event in seen} == {(items.name, 1), ("other", 2)}
-        everywhere: list[dict[str, Any]] = []
-        async with asyncio.timeout(10):
-            while len([event for event in everywhere if event["ns"].get("db") == database.name]) < 2:
-                everywhere.append(await anext(of_all))
+        everywhere = await changes(of_all, 2)
+        assert {(event["ns"]["db"], event["ns"]["coll"], event["documentKey"]["_id"]) for event in everywhere} == {
+            (database.name, items.name, 1),
+            (database.name, "other", 2),
+        }
 
 
 @pytest.mark.usefixtures("replicated")
