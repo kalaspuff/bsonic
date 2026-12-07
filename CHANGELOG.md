@@ -8,6 +8,22 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+bsonic 0.3.0 loads references with the read and filters through them, applies delete rules that
+references declare, stores files in GridFS buckets, takes a codec once per type, and adds the
+hooks of the client, a repository class per model, `bsonic.schema_of()`, Strawberry GraphQL types
+and binary fields of any subtype. It ships its guides in the package (`bsonic guide --list`), and
+costs less client CPU per command. Property, malformed-input, failover and soak tests now check
+what the earlier releases promised, and found the bugs fixed below.
+
+**Upgrading from 0.2.0.** Nothing in the API was removed or renamed. Check these (details below,
+under "Changes in behaviour" and "Bug fixes"): a `PydanticModel` refuses a naive datetime where it
+is given (it was refused when written); a document over 16 MiB raises `DocumentTooLargeError`, a
+`ValidationError`, where it raised `WriteError` or `CommandError` for some writes;
+`PydanticModel.model_validate({"_id": ...})` raises rather than ignore the key; a write of a model
+that holds a `Ref` to an instance never written is refused; a `float` field refuses an `int` a
+double cannot hold exactly, and an `Enum` field a value of another type than its members'; and
+`after()` raises `InvalidCursorError`, still a `ValueError`.
+
 ### Features
 
 - **Hooks of the client**: `@client.hook("after_save", User)` registers a lifecycle hook for a
@@ -19,9 +35,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   instances (`create`, `put`, `save`, `update`, `delete`, batches, transactions) and every
   instance a read builds or refills; writes by id or filter run none, and a `before_*` hook that
   raises aborts the write. Every repository of the client runs them (`session.model()`,
-  `with_options()`, `bsonic.use()`), and no other client. `client.hook(point, User, hook)` returns
-  a function that removes it, and `without_hooks()` skips them with the model's, by the function's
-  name or `name=` ([#124](https://github.com/kalaspuff/bsonic/issues/124)).
+  `with_options()`, `bsonic.use()`), and no other client. `client.hook(point, User, hook)` (or `model=User`, as in
+  dynamoxy) returns a function that removes it, and `without_hooks()` skips them with the model's,
+  by the function's name or `name=`; a function that cannot take `(instance, context)` is refused
+  when it is registered ([#124](https://github.com/kalaspuff/bsonic/issues/124)).
 
 - **References loaded with the read, and filters through them**: `Query.fetch(*paths)` loads the
   references at the paths with the query that reads them (`House.find(client).fetch(House.owner,
@@ -38,7 +55,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   now says how to filter or load through the reference. `bsonic.fetch_refs()` takes paths inside
   embedded documents, and reads with about a quarter less client CPU (each id is encoded once).
   `scripts/benchmark_references.py` measures the ways
-  ([ADR 0042](docs/adr/0042-references-loaded-with-the-read.md),
+  ([ADR 0042](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0042-references-loaded-with-the-read.md),
   [#150](https://github.com/kalaspuff/bsonic/issues/150)).
 
 - **Codecs declared once per type**: a class of the application's own declares its codec on
@@ -58,7 +75,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   for a class that bsonic stores itself (`str` and its subclasses, enums, documents, ...). A native
   model's refusal of a field of a class without a codec now names both ways to give it one.
   Values of other types, and models without such fields, encode and decode as before
-  ([ADR 0040](docs/adr/0040-codecs-declared-once-per-type.md),
+  ([ADR 0040](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0040-codecs-declared-once-per-type.md),
   [#185](https://github.com/kalaspuff/bsonic/issues/185)).
 
 - **GridFS buckets**: `client.gridfs("avatars")` (the default database) and
@@ -81,7 +98,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   deployment step). Every command goes through the client's operations (telemetry, `collect()`,
   middleware, the in-memory MongoDB), with sessions and transactions. New errors:
   `bsonic.GridFSFileNotFoundError` (a `DocumentNotFoundError`) and `bsonic.GridFSCorruptFileError`
-  ([ADR 0039](docs/adr/0039-gridfs-buckets.md), [files guide](docs/guides/gridfs.md),
+  ([ADR 0039](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0039-gridfs-buckets.md), [files guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/gridfs.md),
   [#149](https://github.com/kalaspuff/bsonic/issues/149)).
 
 - **`delete(..., returning=False)`**: `repo.delete(instance or id, returning=False)` and
@@ -105,7 +122,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the model classes that exist: `bsonic.import_models("myapp.models")` imports a package's modules
   as a process starts. The index lint warns (`"delete_rule"`) about a field with a rule that no
   index starts with. A model that no rule refers to deletes as before, with one command
-  ([ADR 0038](docs/adr/0038-delete-rules-of-references.md),
+  ([ADR 0038](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0038-delete-rules-of-references.md),
   [#142](https://github.com/kalaspuff/bsonic/issues/142)).
 
 - **`repository=` class keyword**: `class Account(bsonic.Model, collection="accounts",
@@ -176,6 +193,56 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   declared index must exist, an index adopted under another name counts as present). It is in the
   deployment guide's checklist and the moving guide's checks ([#144](https://github.com/kalaspuff/bsonic/issues/144)).
 
+- **`bsonic.schema_of(Model)`**: a frozen, read-only description of what a model class declares,
+  for admin pages, serializers, documentation generators and API layers: the collection and
+  database, the id, every field (stored name, type, default, constraints, `unique`, `secret`,
+  references and `on_delete`, where it was declared), stored properties, the indexes as
+  `ensure_indexes()` creates them, the shard key, polymorphic entities and the class options. The
+  same for `Model`, `Document`, `PydanticModel` and the pydantic models they embed, with no I/O;
+  `print()` shows a table. It is the way to ask a class what it declares, rather than its
+  `__bsonic_*` attributes ([ADR 0043](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0043-schema-of-describes-what-a-model-declares.md),
+  [#126](https://github.com/kalaspuff/bsonic/issues/126)).
+
+- **Default factories that take the fields before them**: `field(default_factory=...)`,
+  `bsonic.ttl()` and `bsonic.id_field()` of native models take a factory with one parameter, the
+  dict of the validated values of the fields declared before it, as pydantic's does
+  (`end: Attr[datetime] = field(default_factory=lambda values: values["start"] + timedelta(days=1))`).
+  A stored document that lacks the field runs it with the values the document holds; factories
+  without a parameter are called as before ([#125](https://github.com/kalaspuff/bsonic/issues/125)).
+
+- **`bsonic.Binary` fields**: `Attr[bsonic.Binary]` (optional, in lists and sets) stores binary data
+  of the value's subtype and reads it back with that subtype, for every subtype from 0 to 255;
+  `field(subtype=5)` or `field(subtype=(0, 128))` limits the subtypes, and `min_length=` and
+  `max_length=` the data (`bsonic.BinaryOptions(...)` on a pydantic field). `bytes` stays subtype 0
+  and `UUID` subtype 4 ([#153](https://github.com/kalaspuff/bsonic/issues/153)).
+
+- **Strawberry GraphQL** (`bsonic[strawberry]`, the new optional module `bsonic.strawberry`):
+  `bsonic.strawberry.type(model=Order)` and `input(model=...)`, with Strawberry's own arguments,
+  make `strawberry.auto` fields of a `Ref` or an `ObjectId` (alone, optional or in a list) a GraphQL
+  `ID`, where Strawberry's decorator failed on a `Ref` when the schema was built; they read
+  annotations written as text (`from __future__ import annotations`).
+  `bsonic.strawberry.ref_loader(convert)` is a `DataLoader` over `bsonic.fetch_refs()`: the objects
+  that references point to cost one query per model for a request
+  ([#187](https://github.com/kalaspuff/bsonic/issues/187)).
+
+- **`bsonic.InvalidCursorError`** (a `BsonicError` and a `ValueError`, so existing `except
+  ValueError` code keeps working): `after()` of a cursor that is not a page's of the query's order,
+  with a message that says to pass a page's cursor back as returned and to answer 400 for one that
+  came in a request.
+
+- **The documentation ships in the package**: the guides, the reference, the skill for
+  applications and `llms.txt` are in every wheel and the sdist, so that an agent working offline
+  from an installed package reads what a reader of the repository reads. `bsonic guide --list`
+  lists the pages, `bsonic guide <page>` prints one (`bsonic guide patterns`, `bsonic guide
+  errors`) and `bsonic guide <page>#<section>` one section; a bare `bsonic guide` still prints the
+  usage guide ([ADR 0044](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0044-the-documentation-ships-in-the-package.md),
+  [#211](https://github.com/kalaspuff/bsonic/issues/211)).
+
+- **A deprecation policy**: an API that is renamed or retired keeps working for one minor version,
+  with a `DeprecationWarning` that names its replacement and the version that removes it (type
+  checkers flag it too), and the changelog lists it under "Deprecated". Nothing is deprecated in
+  this release.
+
 ### Changes in behaviour
 
 - **A `PydanticModel` refuses a naive datetime where it comes in**: its plain `datetime` fields
@@ -201,6 +268,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ([#129](https://github.com/kalaspuff/bsonic/issues/129)).
 
 ### Bug fixes
+
+- **A document that holds keys of other writers can be saved**: a stored `dict` or `Any` field with
+  a key MongoDB reads as a path or an operator (`"example.com"`, `""`), which other writers store
+  (hostnames as keys), could be read, but `save()`, `update()` of the instance and `put()` raised
+  `InvalidDocumentError` for any change. The keys the stored document holds now pass when it is
+  written back, and a new such key is still refused. A document stored before an automatic field
+  existed (`version()`, `created_at()`) now says so where it said the instance was never written.
 
 - **A change stream ended after the primary of a replica set stepped down, rather than resuming**:
   MongoDB 9.0 answers the `getMore` of a stream on a primary that stepped down with
@@ -288,7 +362,26 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   through a pipe rather than a Unix socket pair, which costs every call 1 to 3 µs less CPU, and a
   little less time ([#138](https://github.com/kalaspuff/bsonic/issues/138)).
 
+- **The in-memory MongoDB finds a write's document by its `_id` index**: `{_id: {$eq: id}}`, the
+  filter of every model write by id, read the whole collection, so deletes, updates and saves by id
+  in tests took time in proportion to the collection's size; they take the one candidate from the
+  index, as `{_id: id}` did.
+
 ### Documentation
+
+- **Moving from another ODM** (MongoEngine and Beanie): the concepts side by side, the code of each
+  in bsonic's, and the traps that change data or results without an error after a port (`ref.id`
+  of a target with a field `id`, equality of references and instances, JSON of references,
+  indexes that exist only after `ensure_indexes()`, saves that never cascade).
+- **Performance against other ODMs**: `scripts/benchmark_odms.py` and the tables of the
+  performance guide compare bsonic with MongoEngine, Beanie and odmantic on the same documents and
+  server.
+- **Recipes of a web application** in the usage guide (`bsonic guide`): FastAPI, soft delete with a
+  `repository=` class, versions from the client, filters and pages from query parameters, a job
+  claim, GridFS in a handler, GraphQL without N+1, and tests on the in-memory MongoDB.
+- **The same fields in two collections** are an abstract base with a model of each collection
+  ([ADR 0041](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0041-a-subclass-keeps-its-bases-collection.md)): a subclass that names
+  another collection stays refused, with a message that shows the pattern.
 
 - **Sequences** (the "Sequences" section of the patterns guide): a counter document and one atomic
   `find_one_and_update(..., upsert=True, return_document="after")` as the replacement of
@@ -296,6 +389,21 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   in commit order, and transactions for gap-free ones. Native models get no `to_json()` or
   `from_json()`: the moving guide shows `to_dict()` with `json` and points to pydantic's JSON for
   `PydanticModel` ([#159](https://github.com/kalaspuff/bsonic/issues/159)).
+
+### Tests
+
+- **Property tests of the model layer** (Hypothesis): every field kind's values round-trip exactly
+  or are refused with a `ValidationError`, through encoding and decoding and through a write, a
+  read, a `save()` and `==` on the deployment.
+- **Malformed input**: every decoder of the native module, and the binding's BSON walker, take
+  arbitrary bytes and mutated documents and raise a typed error, never a panic.
+- **Failover**: tests step a replica set's primary down, or kill it, while writes, transactions,
+  change streams and cursors run, and check that each write is applied once or raises
+  `WriteOutcomeUnknownError`, transactions are all or nothing and streams resume.
+- **Soak**: `scripts/soak.py` runs about a million mixed operations and checks that memory, objects,
+  file descriptors and the client's gauges hold steady (in CI on the in-memory MongoDB and a replica
+  set).
+
 
 ## [0.2.0] - 2026-12-06
 
