@@ -359,9 +359,9 @@ client](../guides/repositories.md#hooks-of-the-client).
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `point` | required | `"before_save"`, `"after_save"`, `"before_update"`, `"after_update"`, `"before_delete"`, `"after_delete"` or `"after_load"`, positional |
-| `model` | `None` (every model) | The model class whose instances (and its subclasses') the hook runs for, positional |
-| `hook` | `None` (a decorator) | A function of `(instance, context)`, sync or async (`after_load`: sync), positional |
+| `point` | required | `"before_save"`, `"after_save"`, `"before_update"`, `"after_update"`, `"before_delete"`, `"after_delete"` or `"after_load"`, positional only |
+| `model` | `None` (every model) | The model class whose instances (and its subclasses') the hook runs for, positional or `model=` (dynamoxy's form) |
+| `hook` | `None` (a decorator) | A function of `(instance, context)`, sync or async (`after_load`: sync), checked to take them when it is registered; positional or `hook=` |
 | `name` | `None` (the function's `__name__`) | The name `without_hooks()` skips it by |
 
 ## `HookContext`
