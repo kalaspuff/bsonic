@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable
     from types import TracebackType
 
-    from bsonic._core import CallStats, CoreGridFSDownload, CoreGridFSUpload
+    from bsonic._core import CallStats, CoreGridFSChunks, CoreGridFSDownload, CoreGridFSUpload
     from bsonic.client import Client
     from bsonic.collection import Filter, Sort
     from bsonic.concerns import Concerns, ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
@@ -584,8 +584,11 @@ class GridFSBucket[I]:
             GridFSFileNotFoundError: No file has the id.
             GridFSCorruptFileError: A chunk is missing, or not the size the files document gives it.
         """
-        async with self.download(id, start=start, end=end, session=session) as download:
-            return await download.read()
+        download = self.download(id, start=start, end=end, session=session)
+        try:
+            return await download.read()  # opens it, to read the first batch whole
+        finally:
+            await download.close()
 
     async def read_by_name(
         self,
@@ -597,10 +600,11 @@ class GridFSBucket[I]:
         session: Session | None = None,
     ) -> bytes:
         """The bytes of a revision of the file of the name ``filename``, all at once (see :meth:`download_by_name`)."""
-        async with self.download_by_name(
-            filename, revision=revision, start=start, end=end, session=session
-        ) as download:
+        download = self.download_by_name(filename, revision=revision, start=start, end=end, session=session)
+        try:
             return await download.read()
+        finally:
+            await download.close()
 
     # ---- files ----------------------------------------------------------------------------
 
@@ -1047,6 +1051,7 @@ class GridFSDownload[I]:
         "_file",
         "_filename",
         "_id",
+        "_joined",
         "_revision",
         "_session",
         "_start",
@@ -1075,9 +1080,11 @@ class GridFSDownload[I]:
         self._session = _session(bucket._client, session)
         self._file: GridFSFile[I] | None = None
         self._core: CoreGridFSDownload | None = None
-        self._buffer: deque[bytes] = deque()
+        # Chunks as bytes; and the batches read() asks for whole, which it joins in one copy.
+        self._buffer: deque[bytes | CoreGridFSChunks] = deque()
+        self._joined = False
         # The next batch, read while the caller handles one (outside a session).
-        self._ahead: asyncio.Task[list[bytes] | None] | None = None
+        self._ahead: asyncio.Task[list[bytes] | CoreGridFSChunks | None] | None = None
         self._closed = False
 
     @override
@@ -1126,7 +1133,11 @@ class GridFSDownload[I]:
             native = await _native(client, session)
             stored_id = document["_id"]
 
-            def perform(stats: CallStats | None) -> Awaitable[tuple[list[bytes], CoreGridFSDownload | None]]:
+            joined = self._joined
+
+            def perform(
+                stats: CallStats | None,
+            ) -> Awaitable[tuple[list[bytes] | CoreGridFSChunks, CoreGridFSDownload | None]]:
                 return _core.CoreGridFSDownload.open(
                     core,
                     bucket._database.name,
@@ -1138,6 +1149,7 @@ class GridFSDownload[I]:
                     end=end,
                     session=native,
                     stats=stats,
+                    joined=joined,
                 )
 
             first, rest = await client._call("find", bucket._chunks, perform, session=session)
@@ -1146,7 +1158,7 @@ class GridFSDownload[I]:
                 rest.close()
             raise _core.ShutdownError("the download was closed")
         self._file = file
-        self._buffer.extend(first)
+        self._take(first)
         self._core = rest
         self._read_ahead()
         return file
@@ -1157,14 +1169,27 @@ class GridFSDownload[I]:
             self._ahead = asyncio.get_running_loop().create_task(self._next_batch(), name="bsonic-gridfs-read-ahead")
             self._ahead.add_done_callback(_retrieve)
 
-    async def _next_batch(self) -> list[bytes] | None:
+    async def _next_batch(self) -> list[bytes] | CoreGridFSChunks | None:
         core = self._core
         if core is None:
             return None
         bucket = self._bucket
+        joined = self._joined
         return await bucket._client._call(
-            "get_more", bucket._chunks, lambda stats: core.next_chunks(stats=stats), session=self._session
+            "get_more",
+            bucket._chunks,
+            lambda stats: core.next_chunks(stats=stats, joined=joined),
+            session=self._session,
         )
+
+    def _take(self, batch: list[bytes] | CoreGridFSChunks) -> None:
+        """Puts a batch in the buffer: as it is for read(), else as its chunks."""
+        if isinstance(batch, list):
+            self._buffer.extend(batch)
+        elif self._joined:
+            self._buffer.append(batch)
+        else:  # read ahead for a read() that was cancelled
+            self._buffer.extend(batch.to_list())
 
     async def _fill(self) -> bool:
         """Reads the next batch into the buffer; ``False`` once every chunk was read."""
@@ -1190,7 +1215,7 @@ class GridFSDownload[I]:
             if batch is None:
                 self._core = None
                 return bool(self._buffer)
-            self._buffer.extend(batch)
+            self._take(batch)
             if self._core is not None and self._core.exhausted:
                 self._core = None
             self._read_ahead()
@@ -1203,19 +1228,27 @@ class GridFSDownload[I]:
 
     async def __anext__(self) -> bytes:
         buffer = self._buffer
-        if buffer or await self._fill():
-            return buffer.popleft()
+        while buffer or await self._fill():
+            piece = buffer.popleft()
+            if isinstance(piece, bytes):
+                return piece
+            buffer.extendleft(reversed(piece.to_list()))  # a batch of a read() that was cancelled
         await self.close()
         raise StopAsyncIteration
 
     async def read(self) -> bytes:
         """The bytes left to read, all at once (it holds them all)."""
-        pieces: list[bytes] = []
+        parts: list[bytes | CoreGridFSChunks] = []
         buffer = self._buffer
-        while buffer or await self._fill():
-            pieces.extend(buffer)
-            buffer.clear()
-        return b"".join(pieces)
+        # Its batches come whole, and their chunks are copied once, into the bytes it returns.
+        self._joined = True
+        try:
+            while buffer or await self._fill():
+                parts.extend(buffer)
+                buffer.clear()
+        finally:
+            self._joined = False
+        return _core.CoreGridFSChunks.join(parts)
 
     async def close(self) -> None:
         """Closes the download: its cursor is closed on the server, and nothing more is read. Safe to repeat."""

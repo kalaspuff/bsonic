@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bsonic_core::bson::{RawBson, RawDocumentBuf};
 use bsonic_core::gridfs::{Bucket, Download, DownloadError, File, Pieces, Stored, Upload};
+use parking_lot::Mutex;
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
@@ -244,6 +245,15 @@ fn download_error(py: Python<'_>, error: DownloadError, id: &RawBson) -> PyErr {
     }
 }
 
+/// The chunks of a batch for Python: a list of `bytes`, or a `CoreGridFSChunks` that
+/// `CoreGridFSChunks.join` copies once into the file's bytes (`joined`).
+fn batch_for(py: Python<'_>, pieces: Pieces, joined: bool) -> PyResult<Py<PyAny>> {
+    if joined {
+        return Ok(Py::new(py, PyGridFSChunks { pieces: Mutex::new(Some(pieces)) })?.into_any());
+    }
+    pieces_list(py, pieces)
+}
+
 /// The chunks of a batch as a list of `bytes` (the batch is freed off the event loop's thread).
 fn pieces_list(py: Python<'_>, pieces: Pieces) -> PyResult<Py<PyAny>> {
     let list = PyList::empty(py);
@@ -274,7 +284,7 @@ impl PyGridFSDownload {
     /// `database`, through `client`). Returns `(chunks of the first batch, CoreGridFSDownload or
     /// None)`: `None` when the first batch has every chunk.
     #[staticmethod]
-    #[pyo3(signature = (client, database, bucket, id, length, chunk_size, *, start = None, end = None, session = None, stats = None))]
+    #[pyo3(signature = (client, database, bucket, id, length, chunk_size, *, start = None, end = None, session = None, stats = None, joined = false))]
     #[allow(clippy::too_many_arguments)]
     fn open<'py>(
         py: Python<'py>,
@@ -288,6 +298,7 @@ impl PyGridFSDownload {
         end: Option<u64>,
         session: Option<PyRef<'py, PyCoreSession>>,
         stats: Option<PyRef<'py, PyCallStats>>,
+        joined: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let core = client.client()?;
         let pid = client.pid;
@@ -308,7 +319,7 @@ impl PyGridFSDownload {
             let more = !download.is_exhausted();
             Deferred::new(move |py| {
                 let first = match first {
-                    Ok(Some(pieces)) => pieces_list(py, pieces)?,
+                    Ok(Some(pieces)) => batch_for(py, pieces, joined)?,
                     Ok(None) => PyList::empty(py).into_any().unbind(),
                     Err(error) => return Err(download_error(py, error, &id)),
                 };
@@ -328,8 +339,13 @@ impl PyGridFSDownload {
 
     /// The chunks of the next batch (awaitable; a `getMore`), as a list of `bytes`, or `None` once
     /// every chunk was read. A read that fails or is cancelled closes the download.
-    #[pyo3(signature = (*, stats = None))]
-    fn next_chunks<'py>(&self, py: Python<'py>, stats: Option<PyRef<'py, PyCallStats>>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, stats = None, joined = false))]
+    fn next_chunks<'py>(
+        &self,
+        py: Python<'py>,
+        stats: Option<PyRef<'py, PyCallStats>>,
+        joined: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
         check_process(self.pid, "download")?;
         let download = Arc::clone(&self.download);
         let closed = Arc::clone(&self.closed);
@@ -354,7 +370,7 @@ impl PyGridFSDownload {
                 drop_elsewhere(current);
             }
             Deferred::new(move |py| match next {
-                Ok(Some(pieces)) => pieces_list(py, pieces),
+                Ok(Some(pieces)) => batch_for(py, pieces, joined),
                 Ok(None) => Ok(py.None()),
                 Err(error) => Err(download_error(py, error, &id)),
             })
@@ -380,5 +396,86 @@ impl PyGridFSDownload {
         {
             drop_elsewhere(download);
         }
+    }
+}
+
+/// The chunks of a batch of a download, held as the server sent them (`joined=True`), for
+/// `CoreGridFSChunks.join`.
+#[pyclass(name = "CoreGridFSChunks", module = "bsonic._core", frozen)]
+pub struct PyGridFSChunks {
+    /// `None` once `join` copied them.
+    pieces: Mutex<Option<Pieces>>,
+}
+
+#[pymethods]
+impl PyGridFSChunks {
+    /// The bytes of the chunks.
+    #[getter]
+    fn nbytes(&self) -> usize {
+        self.pieces.lock().as_ref().map_or(0, Pieces::bytes)
+    }
+
+    /// The chunks as a list of `bytes` (empty once `join` took them).
+    fn to_list(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self.pieces.lock().take() {
+            Some(pieces) => pieces_list(py, pieces),
+            None => Ok(PyList::empty(py).into_any().unbind()),
+        }
+    }
+
+    /// The bytes of `parts` (`bytes` and `CoreGridFSChunks`, in order) as one `bytes`: each chunk
+    /// is copied once, and the batches are freed off the event loop's thread.
+    #[staticmethod]
+    fn join<'py>(py: Python<'py>, parts: &Bound<'py, PyList>) -> PyResult<Bound<'py, PyBytes>> {
+        enum Part<'a, 'py> {
+            Bytes(Bound<'py, PyBytes>),
+            Chunks(&'a Pieces),
+        }
+        let batches: Vec<Option<Pieces>> = parts
+            .iter()
+            .map(|part| match part.cast::<PyGridFSChunks>() {
+                Ok(chunks) => chunks.get().pieces.lock().take(),
+                Err(_) => None,
+            })
+            .collect();
+        let mut ordered = Vec::with_capacity(batches.len());
+        let mut total = 0usize;
+        for (part, batch) in parts.iter().zip(&batches) {
+            if let Some(pieces) = batch {
+                total += pieces.bytes();
+                ordered.push(Part::Chunks(pieces));
+            } else if part.is_instance_of::<PyGridFSChunks>() {
+                // Joined before: its chunks are gone.
+                return Err(PyValueError::new_err("these GridFS chunks were joined already"));
+            } else {
+                let bytes = part.cast_into::<PyBytes>()?;
+                total += bytes.as_bytes().len();
+                ordered.push(Part::Bytes(bytes));
+            }
+        }
+        let joined = PyBytes::new_with(py, total, |buffer| {
+            let mut at = 0;
+            for part in &ordered {
+                match part {
+                    Part::Bytes(bytes) => {
+                        let bytes = bytes.as_bytes();
+                        buffer[at..at + bytes.len()].copy_from_slice(bytes);
+                        at += bytes.len();
+                    }
+                    Part::Chunks(pieces) => {
+                        for piece in pieces.iter() {
+                            buffer[at..at + piece.len()].copy_from_slice(piece);
+                            at += piece.len();
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        drop(ordered);
+        for batch in batches.into_iter().flatten() {
+            drop_elsewhere(batch);
+        }
+        Ok(joined)
     }
 }

@@ -605,6 +605,50 @@ async def test_a_closed_download_reads_nothing_more(bucket: bsonic.GridFSBucket[
         await unopened.open()
 
 
+async def test_reads_join_whole_batches_after_any_chunks_already_read(bucket: bsonic.GridFSBucket[Any]) -> None:
+    content = data(20 * MIB + 5)
+    file_id = await bucket.upload("big", content, chunk_size=MIB)
+    assert await bucket.read(file_id) == content
+    assert await bucket.read(file_id, start=3, end=17 * MIB) == content[3 : 17 * MIB]
+    async with bucket.download(file_id) as download:
+        first = await anext(download)  # the first batch came as chunks
+        assert first + await download.read() == content
+        assert await download.read() == b""
+    # The batches read() asks for are copied once, into the bytes it returns, and only once.
+    async with bucket.download(file_id, session=None) as download:
+        core = download._core
+        assert core is not None
+        batch = await core.next_chunks(joined=True)
+        assert isinstance(batch, bsonic._core.CoreGridFSChunks)
+        assert batch.nbytes == 8 * MIB
+        assert bsonic._core.CoreGridFSChunks.join([b"<", batch, b">"]) == b"<" + content[8 * MIB : 16 * MIB] + b">"
+        with pytest.raises(ValueError, match="joined already"):
+            bsonic._core.CoreGridFSChunks.join([batch])
+        assert batch.to_list() == []
+    assert bsonic._core.CoreGridFSChunks.join([]) == b""
+
+
+async def test_a_cancelled_read_leaves_chunks_to_iterate(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("cancelled")
+    content = data(40 * MIB)
+    file_id = await bucket.upload("big", content, chunk_size=MIB)
+    # In a session, no batch is read ahead: the read's second batch is the getMore the server holds.
+    async with client.start_session() as session:
+        download = bucket.download(file_id, session=session)
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
+            reading = asyncio.ensure_future(download.read())
+            await fail_points.entered()
+            reading.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reading
+        pieces = [piece async for piece in download]
+    # The first batch went with the cancelled read(); the batch it asked for whole comes as chunks.
+    assert all(type(piece) is bytes and len(piece) == MIB for piece in pieces)
+    assert b"".join(pieces) == content[8 * MIB :]
+
+
 async def test_a_download_closed_while_it_reads_reads_nothing_more(
     client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
 ) -> None:
