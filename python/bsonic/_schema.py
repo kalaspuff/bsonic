@@ -1438,7 +1438,7 @@ def _constrained(spec: TypeSpec, info: FieldInfo, where: str) -> Callable[[Any],
         least, most = info.min_length, info.max_length
 
         def lengths(value: Any) -> Any:
-            length = len(value.data) if type(value) is Binary else len(value)
+            length = len(value.data) if isinstance(value, Binary) else len(value)
             if least is not None and length < least:
                 raise ValueError(f"must have a length of at least {least}")
             if most is not None and length > most:

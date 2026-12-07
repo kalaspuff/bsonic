@@ -876,6 +876,17 @@ def test_binary_assignment_refuses_other_types_subtypes_and_lengths(name: str, v
         setattr(blobs, name, value)
 
 
+def test_a_subclass_of_binary_is_checked_by_its_data_length_and_subtype() -> None:
+    class Sub(Binary):
+        pass
+
+    with pytest.raises(ValidationError, match="must have a length of at least 16"):
+        Blobs(digest=Sub(b"abc", 5))
+    with pytest.raises(ValidationError, match="must have the binary subtype 5, got subtype 1"):
+        Blobs(digest=Sub(b"\x00" * 16, 1))
+    assert Blobs(digest=Sub(b"\x00" * 16, 5)).digest.data == b"\x00" * 16
+
+
 def test_binary_accepts_what_its_options_allow() -> None:
     blobs = Blobs(digest=Binary(b"\x01" * 16, 5), custom=Binary(b"x", 128))
     assert round_trip(blobs) == blobs
