@@ -48,7 +48,7 @@ recorded in [docs/adr](adr/README.md).
 │  types.py      Int64, Binary, Timestamp, Regex, Code, MinKey, MaxKey         │
 │  testing.py    memory_client(), inject_fault(), purge_expired(): for tests   │
 │  __main__.py   the `bsonic` command (`bsonic guide | version | events`)      │
-│  AGENT_GUIDE.md the usage guide that ships in the package (`bsonic guide`)   │
+│  AGENT_GUIDE.md the usage guide; _docs.py + _docs/ the other pages (ADR 0044)│
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Binding  crates/bsonic-py → bsonic._core (built per CPython, 3.14t+ too)     │
 │  client.rs     CoreClient, CoreCursor, CoreSession, CoreChangeStream         │
@@ -489,8 +489,12 @@ These are relied upon across layers; tests cover each of them.
    to Python, which fork() leaves with nothing held. The binding's caches of Python objects and
    interned strings are `once::Cache`s and its `intern!` (`crates/bsonic-py/src/once.rs`), never
    PyO3's `PyOnceLock` or `intern!`, which mark a cell as being filled while they wait for the GIL,
-   so that a fork in between leaves the child waiting for it forever.
-   `tests/unit/test_runtime.py` forks while cancelled writes end and while the first call runs.
+   so that a fork in between leaves the child waiting for it forever. The Python locks of the
+   codec registry and of schema builds (`codecs._REGISTERING`, `_schema._BUILD_LOCK`) are taken
+   before fork() and released after it in both processes (`os.register_at_fork`), in the order
+   `register_codec()` takes them.
+   `tests/unit/test_runtime.py` forks while cancelled writes end, while the first call runs and
+   while another thread registers a codec.
 10. **Clean interpreter exit.** An `atexit` hook stops the runtime before finalization; later
     awaitables raise `ShutdownError` (`tests/integration/test_lifecycle.py`).
 11. **Secrets and payloads are never logged.** Events, spans, metrics, usage records and
@@ -582,4 +586,4 @@ These are relied upon across layers; tests cover each of them.
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |
 | The in-memory MongoDB | `crates/bsonic-core/src/backend/memory/`, `crates/bsonic-py/src/memory.rs`, `python/bsonic/testing/` |
-| The `bsonic` command and the usage guide in the package | `python/bsonic/__main__.py` (`[project.scripts]` in `pyproject.toml`), `python/bsonic/AGENT_GUIDE.md` |
+| The `bsonic` command, the usage guide and the other pages of the documentation in the package ([ADR 0044](adr/0044-the-documentation-ships-in-the-package.md)) | `python/bsonic/__main__.py` (`[project.scripts]` in `pyproject.toml`), `python/bsonic/AGENT_GUIDE.md`, `python/bsonic/_docs.py`, `scripts/stage_docs.py` |

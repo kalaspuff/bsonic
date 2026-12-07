@@ -98,6 +98,7 @@ from bsonic._schema import (
     check_time_codec,
     epoch_millis,
     finish,
+    omits_none,
     raise_invalid,
     render,
     resolve_id,
@@ -118,6 +119,7 @@ from bsonic.attributes import (
     Role,
     Stored,
     StoredName,
+    StoreNone,
     Unique,
     UpdatedAt,
     UseCodec,
@@ -356,6 +358,8 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
             options["codec"] = marker.codec
         elif isinstance(marker, OnDelete):
             options["on_delete"] = marker.rule
+        elif isinstance(marker, StoreNone):
+            options["store_none"] = marker.store
         elif isinstance(marker, BinaryOptions):
             options["subtype"] = marker.subtype
         elif isinstance(marker, _MARKERS):
@@ -1225,9 +1229,10 @@ def build_schema(cls: type) -> Schema:
         if stored == "_id" and role != "id" and is_model:
             raise TypeError(f"{where}: only the id is stored as _id")
         _check_role(where, role, spec, info, field)
-        specs.append(
-            FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, _missing(role, field))
-        )
+        missing = _missing(role, field)
+        made = FieldSpec(attr, stored, spec, _FieldCheck(cls, attr, spec.check), info, role, missing)
+        made.omit_none = omits_none(where, spec, info, options, missing, role)
+        specs.append(made)
         nested.extend(spec.documents)
     if is_model and (not specs or specs[0].role != "id"):
         raise TypeError(f"{name}: a model's first field is its id")
@@ -1244,7 +1249,9 @@ def build_schema(cls: type) -> Schema:
         if stored in stored_names:
             raise TypeError(f"{where}: {stored!r} is also the stored name of {stored_names[stored]}")
         stored_names[stored] = attr
-        computed.append(FieldSpec(attr, stored, spec, spec.check, info, "computed", ("computed",)))
+        made = FieldSpec(attr, stored, spec, spec.check, info, "computed", ("computed",))
+        made.omit_none = omits_none(where, spec, info, options, ("computed",), "computed")
+        computed.append(made)
         nested.extend(spec.documents)
     entity_key = options.type_attribute or "_type"
     if is_model and entity_key in stored_names:
@@ -1261,7 +1268,7 @@ def build_schema(cls: type) -> Schema:
     if not plan.defined:
         plan.define(
             [
-                (spec.name, spec.stored, spec.type.kind, spec.missing, spec.info.read_names)
+                (spec.name, spec.stored, spec.type.kind, spec.missing, spec.info.read_names, spec.omit_none)
                 for spec in (*specs, *computed)
             ],
             undeclared=options.undeclared,
@@ -1507,6 +1514,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         validate_reads: bool | None = None,
         change_stream_images: bool | None = None,
         repository: type[Repository[Any]] | None = None,
+        store_none: bool | None = None,
         **kwargs: Any,
     ) -> None:
         # The class keywords that are not pydantic's configuration (ConfigDict) come here.
@@ -1525,6 +1533,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
             validate_reads=validate_reads,
             change_stream_images=change_stream_images,
             repository=repository,
+            store_none=store_none,
         )
         check_concrete_bases(cls.__name__, bases)
         if repository is not None:

@@ -130,6 +130,15 @@ def _token() -> str:
     return secrets.token_hex(8)
 
 
+def _unknown_value(cls: type, name: str, error: KeyError) -> str:
+    """The refusal of an upsert whose default reads a value that the write does not give it."""
+    return (
+        f"upsert of {cls.__name__}: the default of {name} reads {error}, which an upsert does not give it (it "
+        "knows the fields it completes before this one, not the id, the filter's equalities or what the actions "
+        f"set): give {name} with an action ({cls.__name__}.{name}.set_on_insert(...)) or create the document first"
+    )
+
+
 def _model_of_class(cls: type) -> type | None:
     """The model of a repository class: its ``model``, or ``M`` of a ``Repository[M]`` base."""
     for klass in cls.__mro__:
@@ -2296,6 +2305,7 @@ class Repository[M: _Persistence]:
                     "action, put an equality on the whole field in the filter, or create the document first"
                 )
         inserts: dict[str, Any] = {}
+        known: dict[str, Any] = {}  # the values of the fields before this one, for defaults that take them
         for spec in schema.fields.values():
             if spec.stored in touched or spec.role in ("updated_at", "version"):
                 continue
@@ -2306,7 +2316,10 @@ class Repository[M: _Persistence]:
             if value is MISSING and spec.role == "id":  # an upsert by filter: a new id, as the constructor makes
                 info = spec.info
                 if info.default_factory is not None:
-                    value = info.default_factory()
+                    try:
+                        value = info.default_factory({}) if info.factory_values else info.default_factory()  # type: ignore[call-arg]
+                    except KeyError as error:
+                        raise ValueError(_unknown_value(cls, spec.name, error)) from None
                 elif info.default is not MISSING:
                     value = info.default
                 else:
@@ -2323,7 +2336,18 @@ class Repository[M: _Persistence]:
                     )
                 if how == "empty":
                     continue
-                value = payload[0] if how == "value" else payload[0]()
+                if how == "value":
+                    value = payload[0]
+                elif how == "factory_values":
+                    try:
+                        value = payload[0](dict(known))
+                    except KeyError as error:
+                        raise ValueError(_unknown_value(cls, spec.name, error)) from None
+                else:
+                    value = payload[0]()
+            known[spec.name] = value
+            if value is None and spec.omit_none:
+                continue  # left out: reads give None
             inserts[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}")
         entity = _options(cls).entity
         if entity is not None:
@@ -2351,7 +2375,8 @@ class Repository[M: _Persistence]:
             filter: Equality on the fields of a unique index (``User.email == email``, or
                 ``(Member.org_id == org) & (Member.number == 7)``).
             values: Values of other fields for a new document, by field name, checked as
-                ``set_on_insert()`` checks them.
+                ``set_on_insert()`` checks them. A ``None`` for a field that leaves ``None`` out of
+                documents (``store_none=False``) leaves the key out of the new document.
 
         Returns:
             The instance, bound to this repository, and whether this call created it.
@@ -2394,6 +2419,9 @@ class Repository[M: _Persistence]:
                     raise ValueError(
                         f"get_or_create() of {name}: {key} has its value from the filter; leave out {key}="
                     )
+                field = path._field_spec()
+                if value is None and field is not None and field.omit_none:
+                    continue  # a None that the model leaves out: the new document has no key
                 actions.append(path.set_on_insert(value))
             update: dict[str, Any] = compile_update(actions, model).update if actions else {}
             inserts = update.setdefault("$setOnInsert", {})
@@ -2522,6 +2550,8 @@ class Repository[M: _Persistence]:
                 then the other rules, and a failure part way leaves what was written.
             returning: ``False`` sends ``deleteOne`` and returns ``True``, or ``False`` when the
                 document was gone already: nothing is read or decoded (no ``after_load`` hooks).
+                An earlier delete of the instance whose outcome was unknown, found applied,
+                counts as this one's: ``True``, as ``batch_delete()`` counts it.
                 Hooks, checks and rules are those of the default.
             shard_key: The values of the shard key's fields, for a delete by id.
 
@@ -2542,7 +2572,7 @@ class Repository[M: _Persistence]:
             planned = self._plan_delete(target, condition, shard_key, "delete")
             instance = planned.instance
             if instance is not None and await self._settle(instance, "delete") == "done":
-                return None if returning else False
+                return None if returning else True  # its earlier delete deleted it
             # (Inlined: a model that no rule refers to pays an attribute read, not a call.)
             known_at, known = self._rules  # one read: the pair stays together
             ruled = rules and (known or known_at is not _rules._generation)
@@ -2564,7 +2594,7 @@ class Repository[M: _Persistence]:
                 if instance is not None and (settled := await self._settle(instance, "delete")) is not None:
                     # Its earlier write was applied since: done, or this one goes on from there.
                     if settled == "done":
-                        return None if returning else False
+                        return None if returning else True  # its earlier delete deleted it
                     return await self.delete(
                         instance, condition=condition, rules=rules, atomic=atomic, returning=returning
                     )

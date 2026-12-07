@@ -29,6 +29,7 @@ from bsonic._schema import (
     COPY,
     DEFAULT,
     FACTORY,
+    FACTORY_VALUES,
     REQUIRED,
     Declared,
     Invalid,
@@ -117,6 +118,8 @@ class ModelOptions:
             (``ensure_indexes()`` turns them on).
         repository: The :class:`~bsonic.Repository` subclass that ``client.model()`` and the model's
             classmethods build (``None``: ``Repository``).
+        store_none: ``False`` leaves a ``None`` out of the stored document (an optional field's key
+            is not written); ``True`` (the default) stores it as a null.
     """
 
     is_model: bool
@@ -130,6 +133,7 @@ class ModelOptions:
     validate_reads: bool = False
     change_stream_images: bool = False
     repository: Any = None
+    store_none: bool = True
 
 
 def check_repository_model(cls: type, repository: type) -> None:
@@ -160,6 +164,7 @@ def resolve_options(
     validate_reads: bool | None = None,
     change_stream_images: bool | None = None,
     repository: Any = None,
+    store_none: bool | None = None,
 ) -> ModelOptions:
     """A class's options: its class keywords, checked, with what its bases declare (``inherited``).
 
@@ -216,6 +221,8 @@ def resolve_options(
             raise TypeError(f"{where}: change_stream_images must be a bool, got {change_stream_images!r}")
         if base_collection is not None or (collection is None and not abstract):
             raise TypeError(f"{where}: change_stream_images= is declared where the collection is")
+    if store_none is not None and not isinstance(store_none, bool):
+        raise TypeError(f"{where}: store_none must be a bool, got {store_none!r}")
     if repository is not None:
         if not is_model:
             raise TypeError(f"{where}: repository= is for models")
@@ -244,6 +251,7 @@ def resolve_options(
         repository=repository
         if repository is not None
         else next((options.repository for options in inherited if options.repository is not None), None),
+        store_none=store_none if store_none is not None else all(options.store_none for options in inherited),
     )
     if is_model and not abstract and not library and options.collection is None:
         raise TypeError(f'{where}: a model needs a collection (class {name}(bsonic.Model, collection="..."))')
@@ -594,7 +602,7 @@ def _constructor_signature(cls: type) -> inspect.Signature | None:
         _, _, how, payload = spec.step
         if how == REQUIRED:
             default = inspect.Parameter.empty
-        elif how == FACTORY:
+        elif how in (FACTORY, FACTORY_VALUES):
             default = _FACTORY
         else:  # a copy of a mutable default, which each instance gets a copy of
             default = _copy.deepcopy(payload) if how == COPY else payload
@@ -631,6 +639,7 @@ class ModelMeta(type):
         validate_reads: bool | None = None,
         change_stream_images: bool | None = None,
         repository: type[Repository[Any]] | None = None,
+        store_none: bool | None = None,
         **kwargs: Any,
     ) -> ModelMeta:
         library = bool(namespace.pop("__bsonic_library__", False))
@@ -654,6 +663,7 @@ class ModelMeta(type):
             validate_reads=validate_reads,
             change_stream_images=change_stream_images,
             repository=repository,
+            store_none=store_none,
         )
         check_concrete_bases(where, model_bases)
         # The fields: the bases', then the class body's.
@@ -985,6 +995,16 @@ def _read_problems(instance: Any, prefix: tuple[str | int, ...], problems: list[
                     raise
 
 
+def _earlier_values(instance: Any, schema: Schema, name: str) -> dict[str, Any]:
+    """The values of the fields that the constructor sets before ``name``: what a factory of one parameter gets."""
+    values: dict[str, Any] = {}
+    for earlier, _, _, _ in schema.init_steps:
+        if earlier == name:
+            break
+        values[earlier] = getattr(instance, earlier)
+    return values
+
+
 def _unexpected(cls: type, schema: Schema, values: Mapping[str, Any]) -> typing.NoReturn:
     """Raises the ``TypeError`` of the keyword arguments of a constructor that take no field."""
     unknown = next(iter(values))
@@ -1028,6 +1048,7 @@ def _compile_init(cls: type, schema: Schema, generic: Callable[..., None]) -> Ca
         "_field_errors": field_errors,
         "_raise_invalid": raise_invalid,
         "_deepcopy": _copy.deepcopy,
+        "_getattr": getattr,
         "_unexpected": _unexpected,
         "_run_validators": _run_validators,
     }
@@ -1056,11 +1077,33 @@ def _compile_init(cls: type, schema: Schema, generic: Callable[..., None]) -> Ca
         lines.append("    _set(_self, '_bsonic_unresolved', None)")  # no write of it whose outcome is unknown
         lines.append("    _set(_self, '_bsonic_read', None)")  # not read
     lines.append("    _errors = None")
-    for name, check, how, payload in steps:
+    for position, (name, check, how, payload) in enumerate(steps):
         spec = schema.fields[name]
         key = repr(name)
         # A field with constraints or validators runs its check on every value.
         test = exact_test(spec.type, name, bind) if check is spec.type.check else None
+        if how == FACTORY_VALUES:
+            # Called with the values of the earlier fields, which are set: unless one was invalid.
+            earlier = ", ".join(f"{step[0]!r}: _getattr(_self, {step[0]!r})" for step in steps[:position])
+            lines += [
+                f"    if {name} is _M and _errors is None:",
+                f"        {name} = {bind(payload)}({{{earlier}}})",
+                f"    if {name} is not _M:",
+            ]
+            tail = [f"if {test}:", f"    _set(_self, {key}, {name})", "else:"] if test is not None else []
+            margin = "    " if test is not None else ""
+            tail += [
+                f"{margin}try:",
+                f"{margin}    {name} = {bind(check)}({name})",
+                f"{margin}except (_ValueError, _Invalid) as _error:",
+                f"{margin}    if _errors is None:",
+                f"{margin}        _errors = []",
+                f"{margin}    _errors.extend(_field_errors({key}, _error, {name}))",
+                f"{margin}else:",
+                f"{margin}    _set(_self, {key}, {name})",
+            ]
+            lines += [f"        {line}" for line in tail]
+            continue
         lines.append(f"    if {name} is _M:")
         if how == DEFAULT:  # checked when the class was created
             lines.append(f"        _set(_self, {key}, {bind(payload)})")
@@ -1163,7 +1206,9 @@ class Document(metaclass=ModelMeta, abstract=True):
 
     if TYPE_CHECKING:
 
-        def __init_subclass__(cls, *, abstract: bool = False, undeclared: Literal["keep", "forbid"] = ...) -> None:
+        def __init_subclass__(
+            cls, *, abstract: bool = False, undeclared: Literal["keep", "forbid"] = ..., store_none: bool = ...
+        ) -> None:
             """The class keywords (see :class:`Model`)."""
 
     else:
@@ -1202,7 +1247,12 @@ class Document(metaclass=ModelMeta, abstract=True):
                             errors = []
                         errors.append(FieldError(name, "is required"))
                         continue
-                    value = payload()
+                    if how == FACTORY_VALUES:
+                        if errors is not None:
+                            continue  # an earlier field is invalid: the factory is not called (as pydantic's)
+                        value = payload(_earlier_values(self, schema, name))
+                    else:
+                        value = payload()
                 try:
                     value = check(value)
                 except (ValueError, Invalid) as error:
@@ -2015,6 +2065,13 @@ class Model(Document, _Persistence, abstract=True):
             subclasses of the model inherit unless they give their own. A model's repository is
             made as ``MyRepository(client, Model)``. Static type checkers keep inferring
             ``Repository[Model]`` for ``client.model(Model)``.
+        store_none: ``False`` leaves a ``None`` out of the stored document: the key of an
+            optional field that is ``None`` is not written (``save()`` and ``update()`` remove
+            it), and reads give ``None`` for a missing key as before. ``True`` (the default)
+            stores ``None`` as a null. Subclasses inherit it, and ``field(store_none=True)``
+            overrides it for one field. A field with a default other than ``None`` is refused
+            under ``store_none=False`` (reading would give the default for the missing key), and
+            embedded documents declare their own.
 
     Instances that a repository read or wrote are bound to it and write themselves through it:
     ``save()``, ``update()``, ``increment()``, ``add()``, ``refresh()`` and ``delete()`` call
@@ -2059,6 +2116,7 @@ class Model(Document, _Persistence, abstract=True):
             validate_reads: bool = ...,
             change_stream_images: bool = ...,
             repository: type[Repository[Any]] | None = None,
+            store_none: bool = ...,
         ) -> None:
             """The class keywords (see the class's documentation)."""
 

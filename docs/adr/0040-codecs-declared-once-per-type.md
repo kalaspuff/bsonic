@@ -39,7 +39,12 @@ client's codec options), and ODMs built on it inherit that.
   ([ADR 0038](0038-delete-rules-of-references.md)).** `_registered` in `codecs.py`, a single
   reference that each registration replaces with a new mapping (never changed in place, so a
   lookup on another thread without the GIL sees the old one or the new one, whole);
-  registrations take turns on a lock. The alternatives were weighed and refused:
+  registrations take turns on a lock, and hold the lock of schema builds too, so that a class
+  whose schema another thread is building is waited for and its fields are checked against the
+  codec (a registration never lands between resolving a field and keeping the schema). Both locks
+  are taken before `fork()` and released after it in the parent and the child
+  (`os.register_at_fork` in `_schema.py`), so that a child never inherits one held by a thread it
+  does not have. The alternatives were weighed and refused:
   * *A codec registry on the client* (PyMongo's place). Model classes resolve how they store each
     field when they are created, before any client exists, and one class serves every client of
     a process: a field stored by one client's registry and read by another's would disagree. The

@@ -18,14 +18,14 @@ application could rely on ([issue 126](https://github.com/kalaspuff/bsonic/issue
 `Model`, `Document`, `PydanticModel` and the plain pydantic models that models embed. The names are
 what the project commits to:
 
-* **`ModelSchema`**: `cls`, `kind` (`"model"` or `"document"`), `pydantic`, `abstract`, `collection`,
+* **`ModelSchema`**: `model`, `kind` (`"model"` or `"document"`), `pydantic`, `abstract`, `collection`,
   `database`, `id` (the id field's name), `fields` and `properties` (read-only mappings by Python
   name, in declaration order; `properties` are the `@bsonic.stored` ones), `indexes`, `shard_key`,
   `entity`, `type_attribute`, `entities` (name to class), and the class options `undeclared`,
   `validate_reads`, `on_decode_error`, `change_stream_images` and `repository`;
   `by_stored_name(key)`.
 * **`FieldSchema`**: `name`, `stored_name`, `type`, `declared_in`, `required`, `init`, `has_default`,
-  `default`, `default_factory`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`,
+  `default`, `default_factory`, `factory_takes_values`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`,
   `gt`, `le`, `lt`, `subtype`, `validators`), the options (`unique`, `index`, `immutable`, `secret`,
   `repr`, `read_names`, `discriminator`, `on_delete`, `description`) and `reference` (the model a
   field of references points to).

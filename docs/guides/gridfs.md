@@ -47,7 +47,9 @@ concern and write concern of its database, or those given to `gridfs(...)` and
 `bucket.with_options(...)`.
 
 Files have `ObjectId` ids, unless the bucket is opened with another `id_type`: `str`, `int`,
-`uuid.UUID`, or `object` for ids of any type (files that several tools stored). Every call checks
+`uuid.UUID`, or `object` for ids of any type (files that several tools stored; not `None`, a
+list, a regular expression or a document with `$` keys, which MongoDB stores or matches as no
+id). Every call checks
 the ids it is given against it, so an id from a request is parsed first:
 
 <!-- check -->

@@ -48,7 +48,7 @@ Repositories take conditions, sort keys and update actions
 | `User.age == 3` | `{"age": {"$eq": 3}}` |
 | `User.age != 3` | `{"age": {"$ne": 3}}`, which also matches a missing key |
 | `User.age.between(18, 65)` | `{"age": {"$gte": 18, "$lte": 65}}` |
-| `User.age == None`, `!= None` | `{"age": {"$eq": null}}`: null or missing; `$ne`: neither |
+| `User.age == None`, `!= None` | `{"age": {"$eq": null}}`: null or missing (so it finds the documents of a `store_none=False` model that leave `None` out); `$ne`: neither |
 | `User.age.is_in([...])`, `.not_in([...])` | `$in`, `$nin` |
 | `User.age.exists()`, `.not_exists()` | `$exists` |
 | `User.address.city == "Oslo"` | `{"address.city": {"$eq": "Oslo"}}` |
@@ -132,7 +132,9 @@ The query becomes one `aggregate`: its own filter, a `$lookup` of the documents 
 point to, and a `$match` of the conditions on them with `$elemMatch`, so that for a list of
 references one document meets all the conditions of a `join()` (several `join()`s must each hold).
 The conditions are built and checked as `find()`'s are, values never operators, and must be on the
-target model: a path of another model raises `TypeError` when `join()` is called. The references
+target model: a path of another model raises `TypeError` when `join()` is called, and so does a
+condition that becomes `$expr` (a `size() >=` or `<=` bound of a list of documents, a raw filter
+with `$expr`), which MongoDB does not apply inside `$elemMatch`. The references
 at the path are loaded by the same read (`house.owner.value`, `None` for a deleted owner), and
 `client.collect()` shows the one `aggregate`.
 
@@ -165,6 +167,10 @@ is the usual way.
   `TypeError`. A function gets the element's path: `User.tags.elem_match(lambda tag: tag > "a")`.
 * **Conditions on an element itself** (`lambda tag: ...`) combine with `&` only, since MongoDB
   has no `$or` there: use `is_in()` for one of several values.
+* **A value stored as a regular expression is compared one at a time.** `$in`, `$nin`, `$all` and
+  `$pull` read a regular expression among their values as a pattern, so `is_in()`, `not_in()`,
+  `contains_all()`, `contains_any()`, `discard()` and `==` of a set refuse a value that is one, or
+  that a codec stores as one (`ValidationError`); `==` and `contains()` compare it as a value.
 
 ### Sizes
 
@@ -244,7 +250,7 @@ when the action is built, before any I/O:
 | `User.tags.prepend(["a"])` | `$push` with `$each` and `$position: 0` |
 | `User.tags.push("a", "b", slice=-100, sort=1)` | `$push` with `$each`, `$slice` and `$sort` |
 | `User.roles.add({"admin"})` on set fields | `$addToSet` with `$each` |
-| `User.tags.add_to_set("a", "b")` on list fields | `$addToSet` with `$each`: the values the list lacks |
+| `User.tags.add_to_set(["a", "b"])` on list fields | `$addToSet` with `$each`: the values the list lacks |
 | `User.roles.discard({"admin"})` on set fields | `$pull` with `$in` |
 | `User.tags.pull("x")` | `{"$pull": {"tags": {"$eq": "x"}}}`: the elements equal to it |
 | `User.lines.pull(Line.qty == 0)` | `{"$pull": {"lines": {"qty": {"$eq": 0}}}}`: the elements that match |
@@ -261,14 +267,17 @@ when the action is built, before any I/O:
   `remove()` (MongoDB would leave a null: use `pull()`), and paths through an array
   (`User.lines.qty.set(0)`: name one element, `each()` or `where()`).
 * **`add_to_set()`, `set_now()` and the renames are checked as the others are.** `add_to_set()`
-  checks each value by the element's type (set fields take `add()`) and, with `max_length=`, needs
+  takes an iterable, as `append()` does (a string or a document alone is refused), checks each
+  value by the element's type (set fields take `add()`) and, with `max_length=`, needs
   room for its values. `set_now()` takes the server's time, which no bound or validator of the
   field can check, so it is refused for a field that declares any, and for fields not stored as a
   date (epoch milliseconds, `date`, text). The renames take a stored key, which is checked as every
   key is (not empty, no `$` first, no `.`, no NUL: a name never becomes an operator or a path),
   next to the field's own key (so `User.address.city.rename_from("town")` renames
   `address.town`); they refuse the id, a key that another field declares (its data would be
-  overwritten or taken: also inside an embedded document), `rename_to()` of a required field
+  overwritten or taken: also inside an embedded document), the type attribute of a polymorphic
+  model (`_type`, or its `type_attribute=`: the documents would read as another class),
+  `rename_to()` of a required field
   (documents without it could not be read), a field of an array element (`lines[0].qty`,
   `each()`, `where()`: MongoDB cannot rename those), and `upsert=True` (an upsert may insert a
   document, which has nothing to rename and gets the field's default). `rename_from()` does not check the moved value against the field: a read that finds the

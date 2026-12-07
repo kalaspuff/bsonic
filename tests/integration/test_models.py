@@ -632,3 +632,57 @@ async def test_a_named_tuple_in_an_any_value_is_left_as_it_is(models: bsonic.Cli
     point = Loose(anything=Point(moment, "y"))
     await models.model(Loose).create(point)  # (stored as an array; the instance keeps its own class)
     assert isinstance(point.anything, Point)
+
+
+class Plan(bsonic.Model, collection="plans"):
+    starts_at: Attr[datetime]
+    months: Attr[int] = field(default=1)
+    ends_at: Attr[datetime] = field(
+        default_factory=lambda values: values["starts_at"] + timedelta(days=30 * values["months"])
+    )
+
+
+async def test_a_default_that_takes_the_earlier_values_is_read_from_documents_that_lack_the_field(
+    models: bsonic.Client,
+) -> None:
+    repository = models.model(Plan)
+    made = await repository.create(Plan(starts_at=datetime(2026, 1, 1, tzinfo=UTC), months=2))
+    assert made.ends_at == datetime(2026, 3, 2, tzinfo=UTC)
+    # Another writer's document without the field: the factory runs on read, with the stored values.
+    collection = models.collection("plans")
+    await collection.update_one({"_id": made.id}, {"$unset": {"ends_at": ""}})
+    read = await repository.get_or_raise(made.id)
+    assert read.ends_at == made.ends_at
+    await collection.update_one({"_id": made.id}, {"$set": {"months": 3}})
+    assert (await repository.get_or_raise(made.id)).ends_at == datetime(2026, 4, 1, tzinfo=UTC)
+
+
+async def test_an_upsert_whose_default_reads_a_field_it_does_not_know_says_so(models: bsonic.Client) -> None:
+    repository = models.model(Plan)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    with pytest.raises(ValueError, match=r"upsert of Plan: the default of ends_at reads 'starts_at'.*set_on_insert"):
+        await repository.update(bsonic.ObjectId(), Plan.starts_at.set(start), upsert=True)
+    new_id = bsonic.ObjectId()  # naming the field the default derives from lets the upsert insert
+    await repository.update(new_id, Plan.starts_at.set(start), Plan.ends_at.set_on_insert(start), upsert=True)
+    assert (await repository.get_or_raise(new_id)).ends_at == start
+
+
+async def test_an_upsert_whose_default_reads_what_the_filter_fixes_says_what_it_does_not_give(
+    models: bsonic.Client,
+) -> None:
+    repository = models.model(Plan)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    with pytest.raises(ValueError, match=r"the default of ends_at reads 'starts_at', which an upsert does not give it"):
+        await repository.update_many(Plan.starts_at == start, Plan.months.set(2), upsert=True)
+
+
+class Keyed(bsonic.Model, collection="keyed"):
+    id: Attr[str] = bsonic.id_field(default_factory=lambda values: values["code"])
+    note: Attr[str] = field(default="x")
+
+
+async def test_an_upsert_by_filter_whose_id_default_reads_a_value_says_what_it_does_not_give(
+    models: bsonic.Client,
+) -> None:
+    with pytest.raises(ValueError, match=r"the default of id reads 'code', which an upsert does not give it"):
+        await models.model(Keyed).update_many(Keyed.note == "x", Keyed.note.set("y"), upsert=True)

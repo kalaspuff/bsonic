@@ -6,8 +6,12 @@ description: Write or review the documents that show how to use bsonic (guides, 
 # Writing about using bsonic
 
 1. `python/bsonic/AGENT_GUIDE.md` is the canonical usage reference and ships in the wheel
-   (`bsonic guide`). Keep it, `skills/bsonic/SKILL.md`, `llms.txt`, the guides and the examples
-   consistent with each other.
+   (`bsonic guide usage`); so do the guides, the reference, `skills/bsonic/SKILL.md`, `llms.txt` and
+   `docs/index.md`, copied at build time with their links between pages rewritten to `bsonic guide
+   <page>#<section>` (ADR 0044: `bsonic guide --list` lists them, `scripts/stage_docs.py` stages them,
+   `scripts/check_consistency.py` checks every link and anchor). Link guides to each other with
+   relative links, as GitHub follows them; in the usage guide, name a page as `` `bsonic guide
+   <page>` `` (a code span on one line). Keep them and the examples consistent with each other.
 2. **Show**: one shared client (`async with`), models in repositories, the write that states the
    intent (`create`, `save`, `update` with actions, `put`), unique fields and versions,
    transactions only for invariants across documents, keyset pages, `bsonic.testing` or the

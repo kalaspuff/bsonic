@@ -18,6 +18,7 @@ Type checkers then know the constructor (``User(email=..., name=...)``), the val
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, overload
 
@@ -37,6 +38,7 @@ __all__ = [
     "Indexed",
     "OnDelete",
     "OnDeleteRule",
+    "StoreNone",
     "Stored",
     "StoredName",
     "Unique",
@@ -76,6 +78,47 @@ type OnDeleteRule = Literal["ignore", "cascade", "nullify", "deny", "pull"]
 
 #: The values of :data:`OnDeleteRule`.
 ON_DELETE: Final = ("ignore", "cascade", "nullify", "deny", "pull")
+
+
+#: What ``default_factory=`` takes: a callable without parameters (``list``, ``uuid4``), or one with
+#: one, which gets a dict of the validated values of the fields declared before the field.
+type DefaultFactory = Callable[[], Any] | Callable[[dict[str, Any]], Any]
+
+
+def factory_takes_values(factory: Callable[..., Any]) -> bool:
+    """Whether a ``default_factory`` takes the values of the earlier fields: it has one required positional parameter.
+
+    Factories without a required parameter (``list``, ``uuid4``, ``datetime.now``, classes whose
+    parameters all have defaults) and those whose signature Python cannot read (most builtins) are
+    called without arguments, as before.
+
+    Raises:
+        TypeError: The factory has more required parameters, or one that is keyword-only.
+    """
+    try:
+        parameters = list(inspect.signature(factory).parameters.values())
+    except (ValueError, TypeError):
+        return False
+    required = [
+        parameter
+        for parameter in parameters
+        if parameter.default is inspect.Parameter.empty
+        and parameter.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    ]
+    if not required:
+        return False
+    if len(required) == 1 and required[0].kind is not inspect.Parameter.KEYWORD_ONLY:
+        return True
+    raise TypeError(
+        f"default_factory takes no parameters, or one that gets a dict of the values of the fields before this one "
+        f"(lambda values: values['start'] + timedelta(days=1)); {getattr(factory, '__name__', factory)!r} requires "
+        f"{', '.join(parameter.name for parameter in required)}"
+    )
 
 
 def check_subtype(subtype: int | Iterable[int] | None) -> tuple[int, ...] | None:
@@ -118,6 +161,7 @@ class FieldInfo:
         "default_factory",
         "description",
         "discriminator",
+        "factory_values",
         "ge",
         "gt",
         "immutable",
@@ -133,6 +177,7 @@ class FieldInfo:
         "repr",
         "role",
         "secret",
+        "store_none",
         "stored_name",
         "subtype",
         "unique",
@@ -143,7 +188,7 @@ class FieldInfo:
         self,
         *,
         default: Any = MISSING,
-        default_factory: Callable[[], Any] | None = None,
+        default_factory: DefaultFactory | None = None,
         stored_name: str | None = None,
         read_names: Sequence[str] = (),
         codec: Codec[Any] | None = None,
@@ -166,7 +211,10 @@ class FieldInfo:
         role: Role | None = None,
         init: bool = True,
         on_delete: OnDeleteRule = "ignore",
+        store_none: bool | None = None,
     ) -> None:
+        if store_none is not None and not isinstance(store_none, bool):
+            raise TypeError(f"store_none must be a bool, got {store_none!r}")
         if default is not MISSING and default_factory is not None:
             raise TypeError("a field takes default= or default_factory=, not both")
         if default_factory is not None and not callable(default_factory):
@@ -184,6 +232,8 @@ class FieldInfo:
             raise TypeError(f"pattern must be a str, got {type(pattern).__name__}")
         self.default = default
         self.default_factory = default_factory
+        #: Whether the factory takes the values of the fields before the field (one parameter).
+        self.factory_values = default_factory is not None and factory_takes_values(default_factory)
         self.stored_name = stored_name
         self.read_names = tuple(read_names)
         self.codec = codec
@@ -206,6 +256,8 @@ class FieldInfo:
         self.role: Role | None = role
         self.init = init
         self.on_delete: OnDeleteRule = check_on_delete(on_delete, "on_delete=")
+        #: ``False``: a ``None`` leaves the key out; ``True``: stored as null; ``None``: the class's choice.
+        self.store_none = store_none
 
     @property
     def has_default(self) -> bool:
@@ -224,7 +276,7 @@ class FieldInfo:
 def field(
     *,
     default: Any = MISSING,
-    default_factory: Callable[[], Any] | None = None,
+    default_factory: DefaultFactory | None = None,
     stored_name: str | None = None,
     read_names: Sequence[str] = (),
     codec: Codec[Any] | None = None,
@@ -245,13 +297,19 @@ def field(
     description: str | None = None,
     repr: bool = True,
     on_delete: OnDeleteRule = "ignore",
+    store_none: bool | None = None,
 ) -> Any:
     """Declares a field of a model or an embedded document.
 
     Args:
         default: The value when the constructor gets none, and when a stored document lacks the
             field. Each instance gets its own copy of a mutable one (a list, a dict, a document).
-        default_factory: Creates the value when none is given (``list``, ``uuid4``, ...).
+        default_factory: Creates the value when none is given (``list``, ``uuid4``, ...). A
+            factory with one parameter gets a dict of the validated values of the fields declared
+            before this one (``lambda values: values["start"] + timedelta(days=1)``), as pydantic's
+            does; its result is validated like a given value, it is not called when an earlier
+            field is invalid, and it also runs for a stored document that lacks the field, from the
+            values the document holds.
         stored_name: The key the field is stored under (default: its name). It cannot be empty,
             start with ``$`` or contain ``.``. ``"_id"`` makes the field the model's id (as
             :func:`id_field` does).
@@ -292,6 +350,11 @@ def field(
             reference); ``"pull"`` removes the reference from the list; ``"deny"`` refuses the
             delete while one holds it (:class:`bsonic.ReferencedError`). Deletes apply the rules in
             a transaction with the delete (see the modeling guide).
+        store_none: ``False`` leaves the key out of the stored document while the value is
+            ``None`` (an optional field with no default, or ``None`` as its default): ``save()``
+            and ``update()`` remove the key, and reads give ``None`` for it. ``True`` stores a
+            null, as a class's ``store_none=False`` would otherwise leave out (the default,
+            ``None``, takes the class's choice).
 
     Returns:
         The declaration (type checkers see the field's type).
@@ -319,13 +382,14 @@ def field(
         description=description,
         repr=repr,
         on_delete=on_delete,
+        store_none=store_none,
     )
 
 
 def id_field(
     *,
     default: Any = MISSING,
-    default_factory: Callable[[], Any] | None = None,
+    default_factory: DefaultFactory | None = None,
     codec: Codec[Any] | None = None,
     min_length: int | None = None,
     max_length: int | None = None,
@@ -430,7 +494,7 @@ def version(*, init: Literal[False] = False, stored_name: str | None = None, des
 def ttl(
     *,
     default: Any = MISSING,
-    default_factory: Callable[[], Any] | None = None,
+    default_factory: DefaultFactory | None = None,
     stored_name: str | None = None,
     description: str | None = None,
 ) -> Any:
@@ -731,6 +795,27 @@ class OnDelete:
 
     def __post_init__(self) -> None:
         check_on_delete(self.rule, "bsonic.OnDelete()")
+
+
+@dataclass(frozen=True, slots=True)
+class StoreNone:
+    """Whether a pydantic model's optional field stores ``None`` as a null, or leaves its key out.
+
+    The marker of ``field(store_none=...)``, which overrides the class's ``store_none=``::
+
+        class Profile(bsonic.PydanticModel, collection="profiles", store_none=False):
+            nickname: str | None = None  # no key while None
+            bio: Annotated[str | None, bsonic.StoreNone(True)] = None  # stored as null
+
+    Attributes:
+        store: ``False`` leaves the key out while the value is ``None``; ``True`` stores a null.
+    """
+
+    store: bool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.store, bool):
+            raise TypeError(f"bsonic.StoreNone() takes True or False, got {self.store!r}")
 
 
 @dataclass(frozen=True, slots=True)

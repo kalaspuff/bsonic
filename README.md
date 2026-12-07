@@ -151,7 +151,7 @@ do yet is listed in the
 | | |
 | --- | --- |
 | [Getting started](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/getting-started.md) | Install, connect, the first documents and models |
-| [Usage guide](https://github.com/kalaspuff/bsonic/blob/main/python/bsonic/AGENT_GUIDE.md) | The compact reference (`bsonic guide`) |
+| [Usage guide](https://github.com/kalaspuff/bsonic/blob/main/python/bsonic/AGENT_GUIDE.md) | The compact reference (`bsonic guide`; `bsonic guide --list` lists every page that ships with the package) |
 | [Guides](https://github.com/kalaspuff/bsonic/blob/main/docs/index.md) | Modeling, pydantic models, queries and updates, reading and writing, aggregations, transactions, change streams, errors and retries, observability, performance, testing, [web applications](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md), [patterns](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/patterns.md), [constraints and concurrency](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/constraints-and-concurrency.md), [deployment](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/deployment.md), [moving from another ODM](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/moving-from-another-odm.md) |
 | [Examples](https://github.com/kalaspuff/bsonic/blob/main/examples/README.md) | Runnable programs |
 | [Reference](https://github.com/kalaspuff/bsonic/blob/main/docs/reference/configuration.md) | Configuration, [errors](https://github.com/kalaspuff/bsonic/blob/main/docs/reference/errors.md), [events](https://github.com/kalaspuff/bsonic/blob/main/docs/reference/events.md), [BSON types](https://github.com/kalaspuff/bsonic/blob/main/docs/reference/bson-types.md) |
@@ -160,7 +160,7 @@ do yet is listed in the
 | [Changelog](https://github.com/kalaspuff/bsonic/blob/main/CHANGELOG.md) | Release notes, and what this release does not do yet |
 
 **AI agents**: run `bsonic guide` (or read [AGENT_GUIDE.md](https://github.com/kalaspuff/bsonic/blob/main/python/bsonic/AGENT_GUIDE.md))
-before writing code with bsonic; application repositories can copy the skill in
+before writing code with bsonic (it works offline: the guides, the reference and the skill ship in the package, `bsonic guide --list` lists them); application repositories can copy the skill in
 [skills/bsonic](https://github.com/kalaspuff/bsonic/blob/main/skills/bsonic/SKILL.md). Agents changing bsonic itself start with
 [AGENTS.md](https://github.com/kalaspuff/bsonic/blob/main/AGENTS.md).
 

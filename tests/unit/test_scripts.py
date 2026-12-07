@@ -318,7 +318,9 @@ def _wheel(
     version = check_dist.cargo_version()
     python = abi.rstrip("t")
     package = ROOT / "python" / "bsonic"
-    files = {f"bsonic/{name}": (package / name).read_bytes() for name in check_dist.package_files() if name not in drop}
+    files = {f"bsonic/{name}": (package / name).read_bytes() for name in check_dist.package_files()}
+    files |= {f"bsonic/{name}": text.encode() for name, text in check_dist.docs_files().items()}
+    files = {name: content for name, content in files.items() if name.removeprefix("bsonic/") not in drop}
     files[native or f"bsonic/_core.cpython-{abi[2:]}-x86_64-linux-gnu.so"] = b"\x7fELF"
     info = f"bsonic-{version}.dist-info"
     files[f"{info}/METADATA"] = _metadata(version, requires=requires).encode()
@@ -353,6 +355,7 @@ def _sdist(directory: Path, *, drop: tuple[str, ...] = (), add: dict[str, bytes]
         files[f"crates/{crate}/src/lib.rs"] = b"//! The crate.\n"
     package = ROOT / "python" / "bsonic"
     files |= {f"python/bsonic/{name}": (package / name).read_bytes() for name in check_dist.package_files()}
+    files |= {f"python/bsonic/{name}": text.encode() for name, text in check_dist.docs_files().items()}
     files = {name: content for name, content in files.items() if name not in drop} | (add or {})
     path = directory / f"bsonic-{version}.tar.gz"
     with tarfile.open(path, "w:gz") as sdist:
@@ -365,14 +368,17 @@ def _sdist(directory: Path, *, drop: tuple[str, ...] = (), add: dict[str, bytes]
 
 def _check_wheel(path: Path) -> list[str]:
     check_dist = load("check_dist")
-    problems, _, _ = check_dist.check_wheel(path, check_dist.cargo_version(), check_dist.package_files())
+    problems, _, _ = check_dist.check_wheel(
+        path, check_dist.cargo_version(), check_dist.package_files(), check_dist.docs_files()
+    )
     return problems
 
 
 def test_check_dist_passes_the_distributions_the_release_builds(tmp_path: Path) -> None:
     check_dist = load("check_dist")
-    version, files = check_dist.cargo_version(), check_dist.package_files()
+    version, files, pages = check_dist.cargo_version(), check_dist.package_files(), check_dist.docs_files()
     assert {"py.typed", "_core.pyi", "__init__.py"} <= files
+    assert {"_docs/patterns.md", "_docs/skill.md", "_docs/llms.md", "_docs/index.md", "_docs/errors.md"} <= pages.keys()
     for platform, abi, native in (
         ("manylinux_2_17_x86_64.manylinux2014_x86_64", "cp312", None),
         ("musllinux_1_2_aarch64", "cp315t", "bsonic/_core.cpython-315t-aarch64-linux-musl.so"),
@@ -380,8 +386,8 @@ def test_check_dist_passes_the_distributions_the_release_builds(tmp_path: Path) 
         ("win_amd64", "cp313", "bsonic/_core.cp313-win_amd64.pyd"),
     ):
         wheel = _wheel(tmp_path, platform=platform, abi=abi, native=native)
-        assert check_dist.check_wheel(wheel, version, files) == ([], platform, f"3.{abi[3:5]}{abi[5:]}")
-    assert check_dist.check_sdist(_sdist(tmp_path), version, files) == []
+        assert check_dist.check_wheel(wheel, version, files, pages) == ([], platform, f"3.{abi[3:5]}{abi[5:]}")
+    assert check_dist.check_sdist(_sdist(tmp_path), version, files, pages) == []
     assert list(check_dist.readme_problems()) == []
 
 
@@ -390,6 +396,9 @@ def test_check_dist_passes_the_distributions_the_release_builds(tmp_path: Path) 
     [
         ({"drop": ("py.typed",)}, "lacks bsonic/py.typed"),
         ({"drop": ("_core.pyi",)}, "lacks bsonic/_core.pyi"),
+        ({"drop": ("_docs/patterns.md",)}, "lacks bsonic/_docs/patterns.md"),
+        ({"add": {"bsonic/_docs/patterns.md": b"an old copy\n"}}, "bsonic/_docs/patterns.md is not what stage_docs.py"),
+        ({"add": {"bsonic/_docs/notes.md": b"# Notes\n"}}, "holds bsonic/_docs/notes.md"),
         (
             {"add": {"bsonic/__pycache__/client.cpython-312.pyc": b""}},
             "holds bsonic/__pycache__/client.cpython-312.pyc",
@@ -426,7 +435,7 @@ def test_check_dist_refuses_what_a_wheel_must_not_hold(tmp_path: Path, change: d
 def test_check_dist_refuses_what_an_sdist_must_not_hold(tmp_path: Path, change: dict, problem: str) -> None:
     check_dist = load("check_dist")
     problems = check_dist.check_sdist(
-        _sdist(tmp_path, **change), check_dist.cargo_version(), check_dist.package_files()
+        _sdist(tmp_path, **change), check_dist.cargo_version(), check_dist.package_files(), check_dist.docs_files()
     )
     assert any(problem in found for found in problems), problems
 

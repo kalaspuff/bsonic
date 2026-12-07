@@ -143,6 +143,20 @@ def binary(attachment: Attachment) -> None:
     bsonic.BinaryOptions(subtype="5")  # type: ignore[arg-type]
 
 
+# ---- None left out of stored documents -----------------------------------------------------------------
+
+
+class Nickname(bsonic.PydanticModel, collection="nicknames", store_none=False):
+    nickname: str | None = None
+    bio: Annotated[str | None, bsonic.StoreNone(True)] = None
+
+
+def nicknames(nickname: Nickname) -> None:
+    assert_type(nickname.nickname, str | None)
+    assert_type(bsonic.StoreNone(False).store, bool)
+    Nickname(nickname=1)  # type: ignore[arg-type]
+
+
 # ---- datetimes stored as epoch milliseconds ------------------------------------------------------
 
 

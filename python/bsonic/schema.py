@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from bsonic._schema import COPY, DEFAULT, FACTORY, REQUIRED, FieldSpec, TypeSpec
+from bsonic._schema import COPY, DEFAULT, FACTORY, FACTORY_VALUES, REQUIRED, FieldSpec, TypeSpec
 from bsonic._schema import schema_of as _schema_of
 
 if TYPE_CHECKING:
@@ -125,6 +125,7 @@ class FieldSchema:
         has_default: Whether it has a default or a default factory.
         default: The default (checked, as the field stores it), or ``None`` without one.
         default_factory: The callable that makes the default, or ``None``.
+        factory_takes_values: Whether it takes a dict of the values of the fields before this one.
         role: ``"id"``, ``"created_at"``, ``"updated_at"``, ``"version"``, ``"ttl"``,
             ``"computed"`` (a stored property) or ``None``.
         min_length: The least length (of a ``Binary``: its data).
@@ -145,6 +146,8 @@ class FieldSchema:
         discriminator: The stored key that tells the documents of a union apart, when declared.
         on_delete: What a delete of a referenced document does to this field's documents (``"ignore"``
             unless declared).
+        store_none: ``False`` when a ``None`` leaves the key out of the stored document (``store_none=False``
+            of the field or its class; only a field that can be ``None`` does).
         description: Its documentation.
         reference: For a field that holds references (``Ref[Author]``, optional or in a list, set or
             dict): the model they point to; otherwise ``None``.
@@ -158,7 +161,8 @@ class FieldSchema:
     init: bool = True
     has_default: bool = False
     default: Any = None
-    default_factory: Callable[[], Any] | None = None
+    default_factory: Callable[..., Any] | None = None
+    factory_takes_values: bool = False
     role: Role | None = None
     min_length: int | None = None
     max_length: int | None = None
@@ -177,6 +181,7 @@ class FieldSchema:
     read_names: tuple[str, ...] = ()
     discriminator: str | None = None
     on_delete: OnDeleteRule = "ignore"
+    store_none: bool = True
     description: str | None = None
     reference: type | None = None
 
@@ -245,7 +250,7 @@ class ModelSchema:
     """What a model class declares.
 
     Attributes:
-        cls: The class.
+        model: The model or document class.
         kind: ``"model"`` (``bsonic.Model``, ``bsonic.PydanticModel``: documents with an id of
             their own in a collection) or ``"document"`` (embedded in documents).
         pydantic: Whether it is a pydantic model.
@@ -264,13 +269,14 @@ class ModelSchema:
             polymorphic).
         entities: For a polymorphic collection: its entity classes by name.
         undeclared: ``"keep"`` or ``"forbid"`` keys in stored documents that no field declares.
+        store_none: ``False`` when the class leaves a ``None`` out of the stored document (the class keyword).
         validate_reads: Whether reads validate documents as constructing them would.
         on_decode_error: What queries do with a stored document that does not fit.
         change_stream_images: Whether the collection keeps pre- and post-images.
         repository: The :class:`~bsonic.Repository` subclass the model declares (``None``: ``Repository``).
     """
 
-    cls: type
+    model: type
     kind: Literal["model", "document"]
     pydantic: bool
     abstract: bool
@@ -285,6 +291,7 @@ class ModelSchema:
     type_attribute: str | None = None
     entities: Mapping[str, type] = field(default_factory=lambda: MappingProxyType({}))
     undeclared: Literal["keep", "forbid"] = "keep"
+    store_none: bool = True
     validate_reads: bool = False
     on_decode_error: Any = None
     change_stream_images: bool = False
@@ -361,7 +368,7 @@ def _describe(cls: type) -> ModelSchema:
             attribute = type.__getattribute__(root, "__bsonic_options__").type_attribute or "_type"
     repository = options.repository if isinstance(options.repository, type) else None
     return ModelSchema(
-        cls=cls,
+        model=cls,
         kind="model" if is_model else "document",
         pydantic=is_pydantic(cls),
         abstract=bool(options.abstract),
@@ -376,6 +383,7 @@ def _describe(cls: type) -> ModelSchema:
         type_attribute=attribute,
         entities=MappingProxyType(dict(sorted(entities.items()))),
         undeclared=options.undeclared,
+        store_none=options.store_none,
         validate_reads=bool(options.validate_reads),
         on_decode_error=options.on_decode_error,
         change_stream_images=bool(options.change_stream_images),
@@ -419,9 +427,9 @@ def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
     declared = infos.get(spec.name)
     owner = getattr(declared, "owner", None)
     how, payload = spec.step[2], spec.step[3]
-    has_default = how in (DEFAULT, COPY, FACTORY)
+    has_default = how in (DEFAULT, COPY, FACTORY, FACTORY_VALUES)
     default = (copy.deepcopy(payload) if how == COPY else payload) if how in (DEFAULT, COPY) else None
-    factory = payload if how == FACTORY else None
+    factory = payload if how in (FACTORY, FACTORY_VALUES) else None
     type_schema = _type(spec.type)
     return FieldSchema(
         name=spec.name,
@@ -433,6 +441,7 @@ def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
         has_default=has_default,
         default=default,
         default_factory=factory,
+        factory_takes_values=how == FACTORY_VALUES,
         role=spec.role,
         min_length=info.min_length,
         max_length=info.max_length,
@@ -451,6 +460,7 @@ def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
         read_names=tuple(info.read_names),
         discriminator=info.discriminator,
         on_delete=info.on_delete,
+        store_none=not spec.omit_none,
         description=info.description,
         reference=_reference(type_schema),
     )
@@ -560,6 +570,8 @@ def _field_line(spec: FieldSchema) -> str:
         value = getattr(spec, option)
         if value is not None:
             extras.append(f"{option}={value!r}")
+    if not spec.store_none:
+        extras.append("store_none=False")
     if spec.on_delete != "ignore":
         extras.append(f"on_delete={spec.on_delete!r}")
     if spec.type.codec is not None:
@@ -568,7 +580,7 @@ def _field_line(spec: FieldSchema) -> str:
 
 
 def _model_text(schema: ModelSchema) -> str:
-    head = f"ModelSchema {schema.cls.__name__} ({schema.kind}"
+    head = f"ModelSchema {schema.model.__name__} ({schema.kind}"
     if schema.pydantic:
         head += ", pydantic"
     if schema.abstract:
