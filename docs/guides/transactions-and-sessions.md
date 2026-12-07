@@ -65,9 +65,9 @@ the same without `async with`. Each method returns the transaction, so calls cha
 | `tx.put(instance)` | The whole instance, creating or replacing its document, as `Repository.put` does |
 | `tx.save(instance, condition=...)` | What changed since it was read, as `Repository.save` does (nothing when nothing changed) |
 | `tx.update(instance, *actions, condition=..., upsert=...)` | Update actions, as `Repository.update` does; `tx.update(id, *actions, model=Account)` by id |
-| `tx.delete(instance, condition=...)` | The delete, as `Repository.delete` does; `tx.delete(id, model=Account)` by id. A document gone already is no error |
+| `tx.delete(instance, condition=..., rules=...)` | The delete, as `Repository.delete` does, with the [delete rules](modeling.md#delete-rules) of references to it; `tx.delete(id, model=Account)` by id. A document gone already is no error |
 | `tx.update_many(filter, *actions, upsert=...)` | Update actions of every document that meets `filter`, as `Repository.update_many` does (no hooks, no instance); `upsert=True` inserts one document when none matches |
-| `tx.delete_many(filter)` | The delete of every document that meets `filter`, as `Repository.delete_many` does (no hooks); a filter that matches nothing is no error |
+| `tx.delete_many(filter, rules=...)` | The delete of every document that meets `filter`, as `Repository.delete_many` does (no hooks; the delete rules too); a filter that matches nothing is no error |
 | `tx.check(instance, condition)` | Nothing but a new version: the transaction commits only if the document exists, has the version the instance was read with, and meets `condition` (see [Checks](#checks)); `tx.check(id, condition, model=Account)` by id |
 
 Each write is the write that the repository's method of the same name makes,
@@ -101,6 +101,15 @@ its writes: one read per collection), and its `after_*` hooks run. Writes regist
 `with tx.without_hooks():` (or `tx.without_hooks("name", ...)`) skip their instances' hooks, as
 [`repository.without_hooks()`](repositories.md#writes-without-hooks) does; validators, checks and
 errors still apply.
+
+**Delete rules.** The [delete rules](modeling.md#delete-rules) of the references to what
+`tx.delete()` and `tx.delete_many()` delete apply in the transaction, once its last write was sent
+(a `tx.delete_many()` that rules apply to reads the ids it deletes just before it is sent): what
+they cascade to is deleted, references are set to `None` or pulled, and then each `"deny"` rule
+looks for a document that still refers to what was deleted. So a transaction that deletes an
+author and the contract that denies it commits, and one that leaves the contract is refused:
+`TransactionCanceledError`, whose `.errors` holds the `ReferencedError` of the delete
+(`"ConditionalCheckFailed"`). `rules=False` deletes without them.
 
 ### Checks
 
@@ -141,7 +150,7 @@ except bsonic.TransactionCanceledError as error:
 
 | `.code` | The write |
 | --- | --- |
-| `"ConditionalCheckFailed"` | Matched nothing: its condition or version did not hold (`ConditionalCheckFailedError`, `VersionConflictError`), its document is gone (`DocumentNotFoundError`), or a guard of an update action refused it (`ValidationError`) |
+| `"ConditionalCheckFailed"` | Matched nothing: its condition or version did not hold (`ConditionalCheckFailedError`, `VersionConflictError`), its document is gone (`DocumentNotFoundError`), or a guard of an update action refused it (`ValidationError`); or a delete that a reference's `on_delete="deny"` refused (`ReferencedError`) |
 | `"DuplicateKey"` | A unique index refused it (`DocumentAlreadyExistsError`, `UniqueConstraintError`); the error keeps MongoDB's code, 11000 |
 | MongoDB's code name, or `"code N"` | MongoDB refused it otherwise (document validation, say); `"code N"` (`"code 121"`) when the error has no code name, as the error of each write of MongoDB 8.0's `bulkWrite` has none |
 | `"None"` | Did not fail; it was undone with the rest |
@@ -409,7 +418,9 @@ A standalone server has no transactions and no snapshot reads. bsonic raises
 code: 20 (`IllegalOperation`) for transactions, 123 (`NotAReplicaSet`) for snapshot reads. When
 the client already knows it is connected to a standalone server, the transaction is refused
 when it starts; otherwise its first operation is refused by the server. Causally consistent
-sessions work everywhere (a standalone server is consistent anyway).
+sessions work everywhere (a standalone server is consistent anyway). A delete that [delete
+rules](modeling.md#delete-rules) apply to runs in a transaction, and is refused the same way
+unless it says `atomic=False` (the rules without a transaction) or `rules=False`.
 
 ## Errors
 

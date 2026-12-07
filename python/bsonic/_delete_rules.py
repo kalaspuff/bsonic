@@ -1,0 +1,829 @@
+"""Delete rules of references: ``field(on_delete=...)`` and ``bsonic.OnDelete(...)`` (ADR 0038).
+
+A field of references (``Ref[Author]``, optional, or a list, tuple or set of them) may declare
+what a delete of a document it refers to does to the documents that hold it:
+
+* ``"cascade"`` deletes them, and applies their own rules;
+* ``"nullify"`` sets the field to ``None`` (an optional reference);
+* ``"pull"`` removes the reference from the list;
+* ``"deny"`` refuses the delete while one holds it (:class:`~bsonic.errors.ReferencedError`);
+* ``"ignore"`` (the default) leaves the reference dangling, as a model without rules does.
+
+The rule is declared where the reference is, and the delete of the referenced model applies it:
+the rules of a model are those of the model classes that exist in the process (the registry of
+ADR 0035, models defined in functions included), found again when a model class is created.
+Every delete of the model layer applies them, in a transaction with the delete, or refuses
+before any I/O (batches): see :class:`Applying` and the functions below, which the repository,
+queries and transactions call. A model that no rule refers to pays one comparison per delete.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import weakref
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final
+
+from bsonic import _core
+from bsonic.errors import ReferencedError, UnsupportedTopologyError, WriteOutcomeUnknownError
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
+
+    from bsonic._schema import FieldSpec, Schema, TypeSpec
+    from bsonic.attributes import OnDeleteRule
+    from bsonic.client import Client
+    from bsonic.expressions import Condition, Path
+    from bsonic.query import Query
+    from bsonic.repository import Repository, _Prepared
+    from bsonic.session import Session
+
+#: How many levels of ``"cascade"`` a delete follows: deeper, it is refused (``ReferencedError``),
+#: and nothing is deleted. A document is deleted once however many paths lead to it, so cycles end.
+MAX_DEPTH: Final = 32
+
+#: Ids per command of a rule: a ``$in`` of each thousand (as ``batch_get()`` reads them).
+_CHUNK: Final = 1000
+
+#: The forms of the fields that hold several references.
+_MANY: Final = frozenset({"list", "tuple", "set", "frozenset"})
+
+#: A token of the model classes that exist, replaced by a new one when a model class is created:
+#: the rules are found again on the next delete. A new object each time, never a counter, so that
+#: two classes created at once (threads without the GIL) cannot leave it as one of them found it.
+_generation: object = object()
+
+
+def model_created() -> None:
+    """Notes that a model class was created (its rules, or a class that its rules refer to)."""
+    global _generation  # a cache's token, not application state (AGENTS.md, ADR 0038)
+    _generation = object()
+
+
+# ---- declarations ------------------------------------------------------------------------------
+
+
+def reference(spec: TypeSpec) -> tuple[type, bool] | None:
+    """The model a field of references refers to, and whether it holds several; ``None`` for other fields.
+
+    ``Ref[M]`` and ``Ref[M] | None`` hold one; a list, tuple, set or frozenset of them (optional
+    too, with optional elements) several.
+    """
+    base = spec.inner if spec.form == "optional" and spec.inner is not None else spec
+    many = False
+    if base.form in _MANY and base.element is not None:
+        many = True
+        base = base.element
+        if base.form == "optional" and base.inner is not None:
+            base = base.inner
+    if base.form != "ref":
+        return None
+    target = base.kind[3]  # ("ref", name, id kind, the model class)
+    assert isinstance(target, type)
+    return target, many
+
+
+def check_fields(
+    cls: type, specs: Sequence[FieldSpec], computed: Sequence[FieldSpec], *, is_model: bool, pydantic: bool
+) -> tuple[FieldSpec, ...]:
+    """The fields of ``cls`` that declare a delete rule, checked when its schema is built.
+
+    Raises:
+        TypeError: A rule on a field that holds no references, on an embedded document, a rule
+            that the field cannot take (``"nullify"`` of a required reference or of a list,
+            ``"pull"`` of one reference), a rule that changes an immutable field or a model's
+            stored properties, or a subclass that changes the rule of a field of its base.
+    """
+    name = cls.__name__
+    option = "bsonic.OnDelete" if pydantic else "on_delete="
+    ruled: list[FieldSpec] = []
+    for spec in specs:
+        rule = spec.info.on_delete
+        if rule == "ignore":
+            continue
+        where = f"{name}.{spec.name}"
+        said = f"bsonic.OnDelete({rule!r})" if pydantic else f"on_delete={rule!r}"
+        if not is_model and not type.__getattribute__(cls, "__bsonic_options__").abstract:
+            raise TypeError(
+                f"{where}: {option} declares what a delete does to the documents that hold the reference, and {name} "
+                "is an embedded document: declare the rule on a model's own field of references"
+            )
+        found = reference(spec.type)
+        if found is None:
+            raise TypeError(
+                f"{where}: {option} is for a field of references (Ref[Author], Ref[Author] | None, or a list, tuple or "
+                f"set of them), and {spec.name} is {spec.type.name}"
+            )
+        many = found[1]
+        if rule == "nullify" and many:
+            raise TypeError(
+                f"{where}: {said} sets one reference to None, and {spec.name} holds several: "
+                f"{_spelled('pull', pydantic)} removes the reference from it"
+            )
+        if rule == "nullify" and not spec.type.nullable:
+            raise TypeError(
+                f"{where}: {said} sets the field to None, which {spec.type.name} does not take: declare it "
+                f"{spec.type.name} | None"
+            )
+        if rule == "pull" and not many:
+            raise TypeError(
+                f"{where}: {said} removes a reference from a list, and {spec.name} holds one: "
+                f"{_spelled('nullify', pydantic)} sets it to None"
+            )
+        if rule == "pull" and spec.info.min_length:
+            raise TypeError(
+                f"{where}: {said} may leave fewer references than min_length={spec.info.min_length}, which nothing "
+                "can check as the rule removes them: drop min_length, or use 'cascade' or 'deny'"
+            )
+        if rule in ("nullify", "pull") and spec.info.immutable:
+            raise TypeError(
+                f"{where}: {said} changes the field, which cannot change once stored (immutable, or a shard key's): "
+                "use 'cascade' or 'deny'"
+            )
+        if rule in ("nullify", "pull") and computed:
+            names = ", ".join(item.name for item in computed)
+            raise TypeError(
+                f"{where}: {said} updates the documents that hold the reference by a filter, which cannot compute "
+                f"the stored properties of {name} ({names}): use 'cascade' or 'deny'"
+            )
+        ruled.append(spec)
+    _check_bases(cls, specs, pydantic)
+    return tuple(ruled)
+
+
+def _spelled(rule: str, pydantic: bool) -> str:
+    return f"bsonic.OnDelete({rule!r})" if pydantic else f"on_delete={rule!r}"
+
+
+def _check_bases(cls: type, specs: Sequence[FieldSpec], pydantic: bool) -> None:
+    """Refuses a subclass that changes the rule of a field of a base whose documents it shares.
+
+    A base with a collection applies its rule to every document of the collection, the
+    subclass's too, so a subclass keeps it. A subclass may add a rule where its base has none.
+    """
+    for base in cls.__mro__[1:]:
+        own = type.__getattribute__(base, "__dict__")
+        options = own.get("__bsonic_options__")
+        infos = own.get("__bsonic_infos__")
+        if options is None or not options.is_model or options.collection is None or not isinstance(infos, dict):
+            continue
+        for spec in specs:
+            declared = infos.get(spec.name)
+            if declared is None or declared.info.on_delete == "ignore":
+                continue
+            rule = declared.info.on_delete
+            if spec.info.on_delete != rule:
+                raise TypeError(
+                    f"{cls.__name__}.{spec.name}: {base.__name__}.{spec.name} declares {_spelled(rule, pydantic)}, "
+                    f"which applies to every {base.__name__} document, those of {cls.__name__} too: a subclass keeps "
+                    f"the rule (declare {_spelled(rule, pydantic)} here as well)"
+                )
+
+
+# ---- the registry ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Rule:
+    """A delete rule as deletes apply it: a field of the class whose repository finds the documents that hold it.
+
+    Classes are held weakly, so that a model class that nothing else holds is freed.
+
+    Attributes:
+        holder: The class: the first class of the collection (from its base) that declares the
+            field with this rule, whose documents all follow it.
+        field: The field's name.
+        stored: Its stored name.
+        action: ``"cascade"``, ``"nullify"``, ``"deny"`` or ``"pull"``.
+        target: The model the field refers to.
+        many: The field holds several references (a list, tuple or set).
+    """
+
+    holder: weakref.ref[type]
+    field: str
+    stored: str
+    action: OnDeleteRule
+    target: weakref.ref[type]
+    many: bool
+
+    @property
+    def where(self) -> str:
+        holder = self.holder()
+        return f"{holder.__name__ if holder is not None else '?'}.{self.field}"
+
+
+#: The rules found, by the class that declares the collection of their targets, and the generation
+#: of the model classes they were found at.
+_found: tuple[object, weakref.WeakKeyDictionary[type, tuple[Rule, ...]]] | None = None
+
+
+def _index() -> weakref.WeakKeyDictionary[type, tuple[Rule, ...]]:
+    """The rules of the model classes that exist, found again once a model class was created since."""
+    global _found  # a cache of what the classes declare (AGENTS.md, ADR 0038)
+    current = _generation  # read first: a class created while they are found makes them stale
+    found = _found
+    if found is not None and found[0] is current:
+        return found[1]
+    index = _find()
+    _found = (current, index)
+    return index
+
+
+def _find() -> weakref.WeakKeyDictionary[type, tuple[Rule, ...]]:
+    """Walks the model classes (``bsonic.declared_models()``'s registry, local ones too) for their rules.
+
+    Raises:
+        TypeError: A model declares a rule and its schema cannot be built (a class its
+            annotations name is not defined): its rules cannot be told, so no delete may skip them.
+    """
+    from bsonic._schema import schema_of
+    from bsonic.indexes import _model_classes, collection_root
+
+    by_root: dict[type, list[Rule]] = {}
+    seen: set[tuple[type, str]] = set()
+    for cls in _model_classes():
+        options = type.__getattribute__(cls, "__bsonic_options__")
+        if not options.is_model or options.abstract or options.collection is None:
+            continue
+        schema = _schema(cls)
+        if schema is None or not schema.delete_rules:
+            continue
+        for spec in schema.delete_rules:
+            holder = _holder(cls, spec)
+            if (holder, spec.name) in seen:
+                continue
+            seen.add((holder, spec.name))
+            declared = schema_of(holder).fields[spec.name]
+            found = reference(declared.type)
+            assert found is not None  # checked when the schema was built
+            target, many = found
+            rule = Rule(
+                weakref.ref(holder), spec.name, declared.stored, declared.info.on_delete, weakref.ref(target), many
+            )
+            by_root.setdefault(collection_root(target), []).append(rule)
+    return weakref.WeakKeyDictionary({root: tuple(rules) for root, rules in by_root.items()})
+
+
+def _schema(cls: type) -> Schema | None:
+    """The schema of a model class, built now if it was not.
+
+    ``None`` for a class that bsonic refused when it was created (its definition raised, and no
+    application can use it), and for one that names a class not defined yet and declares no rule.
+
+    Raises:
+        TypeError: The class declares a rule and names a class not defined yet.
+    """
+    from bsonic._schema import schema_of
+
+    schema = type.__getattribute__(cls, "__dict__").get("__bsonic_schema__")
+    if schema is not None:
+        return schema
+    try:
+        return schema_of(cls)
+    except NameError as error:  # an annotation names a class not defined (yet): its schema waits for it
+        infos = type.__getattribute__(cls, "__dict__").get("__bsonic_infos__") or {}
+        ruled = [
+            (name, declared.info.on_delete) for name, declared in infos.items() if declared.info.on_delete != "ignore"
+        ]
+        if not ruled:
+            return None  # a model that cannot be used, with no rule to apply
+        name, rule = ruled[0]
+        raise TypeError(
+            f"{cls.__name__}.{name} declares on_delete={rule!r}, and the schema of {cls.__name__} cannot be built "
+            f"({type(error).__name__}: {error}), so the rules of its references cannot be told and no delete of a "
+            "model may skip them: fix the model (define what its annotations name), or delete with rules=False"
+        ) from error
+    except Exception:  # noqa: BLE001 - refused when it was created, as it is again now
+        return None
+
+
+def _holder(cls: type, spec: FieldSpec) -> type:
+    """The class whose repository applies the rule of ``spec`` to the documents of ``cls``.
+
+    The first class of the collection that declares the field with the same rule: its documents,
+    those of its subclasses too, follow it (a subclass keeps the rule of its base).
+    """
+    from bsonic._schema import schema_of
+
+    for klass in reversed(cls.__mro__):
+        options = type.__getattribute__(klass, "__dict__").get("__bsonic_options__")
+        if options is None or not options.is_model or options.collection is None:
+            continue
+        declared = schema_of(klass).fields.get(spec.name)
+        if declared is not None and declared.info.on_delete == spec.info.on_delete:
+            return klass
+    return cls
+
+
+def related(rule: Rule, model: type) -> bool:
+    """Whether documents of ``model`` may be what the rule's field refers to (its target, a base or a subclass)."""
+    target = rule.target()
+    return target is not None and (issubclass(model, target) or issubclass(target, model))
+
+
+def rules_for(model: type) -> tuple[Rule, ...]:
+    """The rules of the references to documents of ``model``: those a delete of its documents applies.
+
+    Raises:
+        TypeError: A model that declares a rule cannot be built (see :func:`_find`).
+    """
+    from bsonic.indexes import collection_root
+
+    rules = _index().get(collection_root(model))
+    if not rules:
+        return ()
+    return tuple(rule for rule in rules if rule.holder() is not None and related(rule, model))
+
+
+def held_by(root: type) -> tuple[Rule, ...]:
+    """The rules of the fields of the models of ``root``'s collection (for the index lint)."""
+    from bsonic.indexes import collection_root
+
+    return tuple(
+        rule
+        for rules in _index().values()
+        for rule in rules
+        if (holder := rule.holder()) is not None and collection_root(holder) is root
+    )
+
+
+def describe(rules: Sequence[Rule]) -> str:
+    """The rules as the subject of a message: ``Book.author (on_delete='cascade') refers to it``."""
+    names = [f"{rule.where} (on_delete={rule.action!r})" for rule in rules]
+    if len(names) == 1:
+        return f"{names[0]} refers to it"
+    return f"{', '.join(names[:-1])} and {names[-1]} refer to it"
+
+
+def refuse_batch(model: type, rules: Sequence[Rule], method: str) -> None:
+    """Refuses a delete of a batch whose model has rules: a batch cannot apply them.
+
+    Raises:
+        ValueError: Always (callers check that there are rules).
+    """
+    raise ValueError(
+        f"{method}() of {_a(model)}: {describe(rules)}, and a batch cannot apply delete rules (its "
+        "writes each have their own outcome, and the rules run in a transaction with their delete): delete it with "
+        "delete(), or in client.transaction() with tx.delete(); or say rules=False to delete it without applying "
+        "them, leaving the references dangling"
+    )
+
+
+# ---- applying them -----------------------------------------------------------------------------
+
+
+def _chunks(values: Sequence[Any]) -> Iterator[Sequence[Any]]:
+    for start in range(0, len(values), _CHUNK):
+        yield values[start : start + _CHUNK]
+
+
+def _path(holder: type, field: str) -> Path[Any]:
+    paths: dict[str, Path[Any]] = type.__getattribute__(holder, "__bsonic_paths__")
+    return paths[field]
+
+
+def stored(repository: Repository[Any], condition: Condition | bool) -> Query[Any]:
+    """The documents of ``repository``'s entities that meet ``condition``, all that are stored.
+
+    Never through a ``find()`` of the application's repository (``repository=``), which may leave
+    documents out (a soft delete's filter): the rules' writes by filter reach every document, so
+    what they read must too.
+    """
+    from bsonic.repository import Repository
+
+    return Repository.find(repository, condition)
+
+
+@dataclass(frozen=True, slots=True)
+class _Deny:
+    """A ``"deny"`` rule to check: its condition, on the documents of its repository, and what it guards."""
+
+    rule: Rule
+    repository: Repository[Any]
+    condition: Condition
+    #: The model of the documents it refers to, and how many cascades from the delete they are.
+    deleted: type
+    depth: int
+    #: The delete it guards: its method and model, and what the caller tells it by (a transaction's write).
+    method: str
+    model: type
+    tag: Any
+
+
+class Applying:
+    """The rules that a delete applies: planned by reading what they reach, then written.
+
+    In a transaction (``session.in_transaction``), :meth:`plan` reads the ids that a cascade
+    needs to follow further, :meth:`write` sends the rules' writes, and :meth:`check_denies`
+    then looks for a document that still refers to what was deleted (the transaction's reads see
+    its writes). Without one (``atomic=False``), :meth:`plan` reads the ids of everything a
+    cascade deletes, and :meth:`check_denies` runs before anything is written, leaving out the
+    documents the delete deletes; the delete and :meth:`write` follow.
+
+    Every command goes through the ``Collection`` of a repository (of the session, when there is
+    one), so that middleware, events, spans and ``collect()`` see it.
+    """
+
+    def __init__(self, client: Client, session: Session | None, method: str, model: type) -> None:
+        self.client = client
+        self.session = session
+        self.method = method
+        self.model = model
+        self.transaction = session is not None and session.in_transaction
+        #: What the delete deletes, by the class that declares the collection: each id by its
+        #: encoded form (the cycle check), with its value.
+        self.deleted: dict[type, dict[bytes, Any]] = {}
+        self.writes: list[Callable[[], Awaitable[object]]] = []
+        self.denies: list[_Deny] = []
+        #: What the delete being planned is told by (see :meth:`plan`), and the one refused.
+        self._tag: Any = None
+        self.refused: Any = None
+
+    def _repository(self, model: type) -> Repository[Any]:
+        session = self.session
+        return session.model(model) if session is not None else self.client.model(model)
+
+    def deleting(self, model: type, ids: Sequence[Any]) -> list[Any]:
+        """Notes that the delete deletes the documents of ``model`` with ``ids``: those it did not already."""
+        from bsonic.indexes import collection_root
+
+        root = collection_root(model)
+        seen = self.deleted.setdefault(root, {})
+        id_path = self._repository(root)._id_path
+        new: list[Any] = []
+        for value in ids:
+            key = _core.encode({"_id": id_path._encode(value)})
+            if key not in seen:
+                seen[key] = value
+                new.append(value)
+        return new
+
+    async def plan(self, model: type, ids: Sequence[Any], *, method: str | None = None, tag: Any = None) -> None:
+        """Plans the rules of the documents of ``model`` with ``ids`` (which the delete deletes) and of their cascades.
+
+        One :class:`Applying` may plan the rules of several deletes (the writes of a transaction):
+        ``method`` names each, and ``tag`` is what :attr:`refused` holds when one of its rules
+        refuses it.
+
+        Raises:
+            ReferencedError: A cascade goes deeper than :data:`MAX_DEPTH`.
+        """
+        self.model = model
+        if method is not None:
+            self.method = method
+        self._tag = tag
+        level: list[tuple[type, list[Any]]] = [(model, self.deleting(model, ids))]
+        depth = 0
+        while level:
+            following: list[tuple[type, list[Any]]] = []
+            for deleted, deleted_ids in level:
+                if not deleted_ids:
+                    continue
+                for rule in rules_for(deleted):
+                    holder = rule.holder()
+                    if holder is not None:
+                        await self._plan_rule(rule, holder, deleted, deleted_ids, depth, following)
+            level = following
+            depth += 1
+
+    async def _plan_rule(
+        self,
+        rule: Rule,
+        holder: type,
+        deleted: type,
+        ids: Sequence[Any],
+        depth: int,
+        following: list[tuple[type, list[Any]]],
+    ) -> None:
+        from bsonic.expressions import and_
+
+        repository = self._repository(holder)
+        path = _path(holder, rule.field)
+        for part in _chunks(ids):
+            condition = path.contains_any(part) if rule.many else path.is_in(part)
+            if rule.action == "deny":
+                self.denies.append(
+                    _Deny(rule, repository, condition, deleted, depth, self.method, self.model, self._tag)
+                )
+            elif rule.action == "nullify":
+                self._update(repository, condition, path.set(None))
+            elif rule.action == "pull":
+                self._update(repository, condition, path.pull(lambda element, part=part: element.is_in(part)))
+            elif self.transaction and depth < MAX_DEPTH and not rules_for(holder):
+                self._delete(repository, condition)  # nothing to follow: the filter deletes them
+            else:
+                found = await self._ids(repository, condition)
+                new = self.deleting(holder, found)
+                if new and depth >= MAX_DEPTH:
+                    self.refused = self._tag
+                    raise ReferencedError(
+                        f"{self.method}() of {_a(self.model)}: the cascade of {rule.where} (on_delete='cascade') goes "
+                        f"deeper than {MAX_DEPTH} levels, which bsonic does not follow, so nothing was deleted: delete "
+                        "the deepest documents first",
+                        model=holder,
+                        field=rule.field,
+                        target=deleted,
+                    )
+                if new:
+                    following.append((holder, new))
+                if self.transaction:
+                    self._delete(repository, condition)
+                else:
+                    # What was read, and still refers to what is deleted.
+                    for found_part in _chunks(found):
+                        self._delete(repository, and_(condition, repository._id_path.is_in(found_part)))
+
+    def _update(self, repository: Repository[Any], condition: Condition, action: Any) -> None:
+        write = repository._plan_update_many(condition, (action,), False, "update_many")
+        self.writes.append(lambda: repository._send_update_many(write))
+
+    def _delete(self, repository: Repository[Any], condition: Condition) -> None:
+        write = repository._plan_delete_many(condition)
+        self.writes.append(lambda: repository._send_delete_many(write))
+
+    async def _ids(self, repository: Repository[Any], condition: Condition) -> list[Any]:
+        query = stored(repository, condition)
+        if not self.transaction:
+            query = query.read_preference("primary")  # what is stored now
+        return await query.ids()
+
+    async def write(self) -> None:
+        """Sends the writes of the rules, in order: level by level, as planned."""
+        for write in self.writes:
+            await write()
+
+    async def check_denies(self) -> None:
+        """Refuses the delete while a document holds a reference whose field says ``"deny"``.
+
+        In a transaction after the writes, which its reads see (what the delete deletes is gone);
+        otherwise before them, leaving out what the delete deletes.
+
+        Raises:
+            ReferencedError: A document refers to what the delete deletes.
+        """
+        from bsonic.expressions import and_
+        from bsonic.indexes import collection_root
+
+        for deny in self.denies:
+            rule, repository, condition = deny.rule, deny.repository, deny.condition
+            query = stored(repository, condition)
+            if not self.transaction:
+                excluded = self.deleted.get(collection_root(repository.model_class))
+                if excluded:
+                    query = stored(repository, and_(condition, repository._id_path.not_in(list(excluded.values()))))
+                query = query.read_preference("primary")
+            if await query.exists():
+                via = "it" if deny.depth == 0 else f"a {deny.deleted.__name__} that it deletes in cascade"
+                holder = rule.holder()
+                self.refused = deny.tag
+                raise ReferencedError(
+                    f"{deny.method}() of {_a(deny.model)}: {rule.where} refers to {via}, and declares "
+                    f"on_delete='deny', so nothing was deleted: delete or change the "
+                    f"{holder.__name__ if holder is not None else ''} documents that refer to it first",
+                    model=holder,
+                    field=rule.field,
+                    target=deny.deleted,
+                )
+
+
+def _a(model: type) -> str:
+    name = model.__name__
+    return f"an {name}" if name[:1].lower() in "aeiou" else f"a {name}"
+
+
+# ---- the deletes -------------------------------------------------------------------------------
+
+
+def _standalone(method: str, model: type, rules: Sequence[Rule], error: UnsupportedTopologyError) -> Exception:
+    from bsonic.session import _derived
+
+    return _derived(
+        UnsupportedTopologyError,
+        f"{method}() of {_a(model)}: {describe(rules)}, and its rules run in a transaction with the "
+        "delete, which a standalone server does not have: run a replica set (a single-node one will do), or say "
+        "atomic=False to apply them without a transaction (a failure part way leaves what was written), or "
+        f"rules=False to delete without them ({error.message or error})",
+        error,
+    )
+
+
+async def _transaction[R](
+    repository: Repository[Any],
+    method: str,
+    model: type,
+    rules: Sequence[Rule],
+    attempt: Callable[[Session], Awaitable[R]],
+) -> R:
+    """Runs ``attempt`` in a transaction of the repository's session (or a new one), retried as transactions are."""
+    session = repository.session
+    try:
+        if session is not None:
+            return await session.run_transaction(attempt)
+        return await repository.client.run_transaction(attempt)
+    except UnsupportedTopologyError as error:
+        raise _standalone(method, model, rules, error) from error
+
+
+def _inside(repository: Repository[Any], session: Session) -> Repository[Any]:
+    return repository if repository.session is session else repository._within(session)
+
+
+async def delete_one(
+    repository: Repository[Any], planned: _Prepared, rules: Sequence[Rule], *, atomic: bool
+) -> tuple[bytes | None, _Prepared]:
+    """The delete of one document (``repository._plan_delete``) with its rules.
+
+    Returns its document as it was (``None``: gone, or its condition does not hold), and the write.
+
+    Its ``before_delete`` hooks run once, before the delete is sent (in the transaction's first
+    attempt, after a standalone server refused it).
+    """
+    from bsonic.repository import _remember, _sending, _unknown_outcome
+
+    client = repository.client
+    instance = planned.instance
+    prepared: _Prepared | None = None
+
+    async def prepare() -> _Prepared:
+        nonlocal prepared
+        if prepared is None:
+            write = await repository._prepare_delete(planned)
+            assert write.filter is not None
+            await repository._check_shard_key(write.filter, "delete", instance=instance is not None)
+            prepared = write
+        return prepared
+
+    async def attempt(session: Session) -> bytes | None:
+        write = await prepare()
+        assert write.filter is not None
+        data = await _inside(repository, session).collection._find_and_modify_raw(write.filter)
+        if data is None:
+            return None  # gone, or its version or condition does not hold: the caller reads why
+        applying = Applying(client, session, "delete", write.cls)
+        await applying.plan(write.cls, [write.id_value])
+        await applying.write()
+        await applying.check_denies()
+        return data
+
+    session = repository.session
+    if session is not None and session.in_transaction:
+        write = await prepare()
+        with _sending(write, "delete"):
+            return await attempt(session), write
+    if not atomic:
+        write = await prepare()
+        assert write.filter is not None
+        applying = Applying(client, session, "delete", write.cls)
+        await applying.plan(write.cls, [write.id_value])
+        await applying.check_denies()
+        with _sending(write, "delete"):
+            data = await repository.collection._find_and_modify_raw(write.filter)
+        if data is not None:
+            await applying.write()
+        return data, write
+    sent = False  # the attempt sent everything, and its commit may have been sent
+
+    async def run(session: Session) -> bytes | None:
+        nonlocal sent
+        sent = False
+        data = await attempt(session)
+        sent = True
+        return data
+
+    try:
+        data = await _transaction(repository, "delete", planned.cls, rules, run)
+    except WriteOutcomeUnknownError as error:
+        if prepared is None or not sent or instance is None:
+            raise
+        _remember(prepared)  # its next write settles it: a document gone was deleted, with its rules
+        raise _unknown_outcome(prepared, "delete", error) from error
+    except asyncio.CancelledError:
+        if prepared is not None and sent and instance is not None:
+            _remember(prepared)
+        raise
+    assert prepared is not None
+    return data, prepared
+
+
+async def delete_many(
+    repository: Repository[Any],
+    filter: Condition | bool,
+    rules: Sequence[Rule],
+    *,
+    atomic: bool,
+    method: str,
+    hint: str | dict[str, Any] | None = None,
+    collation: Any = None,
+    comment: str | None = None,
+) -> int:
+    """Deletes every document that meets ``filter`` with its rules, and returns how many: their ids are read first."""
+    from bsonic.expressions import and_
+
+    client = repository.client
+    model = repository.model_class
+
+    def query(of: Repository[Any], condition: Condition | bool) -> Any:
+        found = stored(of, condition)
+        if hint is not None:
+            found = found.hint(hint)
+        if collation is not None:
+            found = found.collation(collation)
+        if comment is not None:
+            found = found.comment(comment)
+        return found
+
+    async def attempt(session: Session) -> int:
+        inside = _inside(repository, session)
+        ids = await query(inside, filter).ids()
+        if not ids:
+            return 0
+        count = await inside._send_delete_many(
+            inside._plan_delete_many(filter), hint=hint, collation=collation, comment=comment
+        )
+        applying = Applying(client, session, method, model)
+        await applying.plan(model, ids)
+        await applying.write()
+        await applying.check_denies()
+        return count
+
+    session = repository.session
+    if session is not None and session.in_transaction:
+        return await attempt(session)
+    if atomic:
+        return await _transaction(repository, method, model, rules, attempt)
+    ids = await query(repository, filter).read_preference("primary").ids()
+    if not ids:
+        return 0
+    applying = Applying(client, session, method, model)
+    await applying.plan(model, ids)
+    await applying.check_denies()
+    count = 0
+    for part in _chunks(ids):  # what was read, and still meets the filter
+        write = repository._plan_delete_many(and_(filter, repository._id_path.is_in(part)))
+        count += await repository._send_delete_many(write, hint=hint, collation=collation, comment=comment)
+    await applying.write()
+    return count
+
+
+async def find_one_and_delete(
+    repository: Repository[Any], filter: Condition | bool, sort: Any, rules: Sequence[Rule], *, atomic: bool
+) -> bytes | None:
+    """Deletes the first document that meets ``filter`` (in ``sort`` order) with its rules: its bytes, or ``None``."""
+    from bsonic.expressions import _condition, and_, compile_filter
+    from bsonic.repository import _sort
+
+    client = repository.client
+    model = repository.model_class
+    method = "find_one_and_delete"
+
+    def compiled(of: Repository[Any], condition: Condition | bool) -> dict[str, Any]:
+        return of._scoped(compile_filter(_condition(condition), model))
+
+    await repository._check_shard_key(compiled(repository, filter), method)
+    order = _sort(sort, model)
+
+    async def attempt(session: Session) -> bytes | None:
+        inside = _inside(repository, session)
+        data = await inside.collection._find_and_modify_raw(compiled(inside, filter), sort=order)
+        if data is None:
+            return None
+        applying = Applying(client, session, method, model)
+        await applying.plan(model, [_id_of(repository, data)])
+        await applying.write()
+        await applying.check_denies()
+        return data
+
+    session = repository.session
+    if session is not None and session.in_transaction:
+        return await attempt(session)
+    if atomic:
+        return await _transaction(repository, method, model, rules, attempt)
+    first = await repository.collection._find_one_raw(
+        compiled(repository, filter), projection={"_id": 1}, sort=order, read_preference="primary"
+    )
+    if first is None:
+        return None
+    found = _id_of(repository, first)
+    applying = Applying(client, session, method, model)
+    await applying.plan(model, [found])
+    await applying.check_denies()
+    data = await repository.collection._find_and_modify_raw(
+        compiled(repository, and_(filter, repository._id_path == found)), sort=order
+    )
+    if data is not None:  # (None: changed since it was read, and no longer meets the filter)
+        await applying.write()
+    return data
+
+
+def _id_of(repository: Repository[Any], data: bytes) -> Any:
+    """The ``_id`` of a document, decoded with the model's id type (as ``Query.ids()`` reads it)."""
+    from bsonic.query import _not_fitting, _value_kind_of
+
+    model = repository.model_class
+    kind = _value_kind_of(repository._id_path._type())
+    errors: list[tuple[str, str]] = []
+    only = _core.encode({"_id": _core.RawDocument(data)["_id"]})  # the id alone: the other fields stay unread
+    found = _core.decode_fields(only, lambda _: kind, errors)
+    if errors:
+        raise _not_fitting(model, repository._id_name, f"the _id of a {model.__name__} document", errors)
+    return found.get("_id")

@@ -85,7 +85,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | A BSON type of your own (a serializer) | `bsonic.Codec`, `field(codec=...)`, `bsonic.UseCodec(...)` |
 | Timestamps stored as integers of epoch milliseconds | `datetime` fields with `bsonic.EpochMillisCodec()`, for `created_at`/`updated_at` too ([below](#timestamps-stored-as-milliseconds)) |
 | A union of embedded models without a discriminator, each with a `Literal` tag of its own | The same union: the tag field is the discriminator ([below](#unions-of-embedded-models)) |
-| A reference field that loads its document on every read (a `$lookup` each time), saves in cascade, or a field of ids resolved one at a time | `bsonic.Ref[Customer]` (`Attr[bsonic.Ref[Customer]]` on native models), stored as the id; `await invoice.customer.fetch()` for one, `bsonic.fetch_refs(invoices, ...)` for a list, `lookup(bsonic.attr(Invoice.customer), ...)` in aggregations ([below](#references-that-loaded-themselves)) |
+| A reference field that loads its document on every read (a `$lookup` each time), saves or deletes in cascade, or a field of ids resolved one at a time | `bsonic.Ref[Customer]` (`Attr[bsonic.Ref[Customer]]` on native models), stored as the id; `await invoice.customer.fetch()` for one, `bsonic.fetch_refs(invoices, ...)` for a list, `lookup(bsonic.attr(Invoice.customer), ...)` in aggregations ([below](#references-that-loaded-themselves)); deletes in cascade are a [delete rule](modeling.md#delete-rules) on the field, `field(on_delete="cascade")` |
 | `async with session.start_transaction()` around every save | Nothing: a write of one document is atomic ([below](#a-transaction-per-save-becomes-an-atomic-write)); `client.transaction()` for several |
 | A mongod in Docker for the tests | `bsonic.testing.memory_client()` |
 | A hash of `model_dump_json()` | A hash of a pinned set of fields ([below](#hashes-of-a-models-json)) |
@@ -477,7 +477,10 @@ What the old ODM did implicitly becomes one explicit call:
   become a DataLoader over `fetch_refs()` ([Web applications](web-applications.md#with-references)).
 - **Saving in cascade** becomes a `save()` of each changed instance, in `client.transaction()` when
   they must change together.
-- **Deleting in cascade** becomes a delete of what refers to it: `delete_many(bsonic.attr(Invoice.customer) == ada)`, and `tx.delete_many(...)` next to `tx.delete(ada)` in `client.transaction()` when it must go together with the rest.
+- **Deleting in cascade** becomes a [delete rule](modeling.md#delete-rules) on the field that
+  refers: `field(on_delete="cascade")` (`"nullify"`, `"pull"`, `"deny"`), or
+  `bsonic.OnDelete("cascade")` in a pydantic model, which every delete of the referenced model
+  applies in one transaction with it.
 
 A reference stored as the plain id (what most ODMs and drivers store) reads as it is. A DBRef
 (`{"$ref": ..., "$id": ...}`) does not: an upgrade keeps its id, as above, and the next `save()`
@@ -578,6 +581,7 @@ and queries with keyword lookups (`age__gte=18`). The plan above applies with th
 | `StringField(regex=, max_length=)`, `IntField(min_value=)`, `ListField(max_length=)` | `field(pattern=, max_length=, ge=, le=)`; the same keywords check list lengths. `EmailField` and `URLField` are pydantic's `EmailStr` and `HttpUrl` |
 | `DecimalField`, `DateTimeField`, `UUIDField` | `Decimal` (stored as Decimal128, **not** as a string or a double), `datetime` (always timezone-aware, stored in UTC to the millisecond), `UUID` (binary subtype 4): [what to check in stored data](#what-differs-in-stored-data-from-mongoengine) |
 | `ReferenceField(User)`, `LazyReferenceField` | `Attr[bsonic.Ref[User]]`, stored as the id; read with `await post.author.fetch()` or `bsonic.fetch_refs()` ([below](#references-and-reverse_delete_rule)) |
+| `reverse_delete_rule=CASCADE` (`NULLIFY`, `PULL`, `DENY`, `DO_NOTHING`) | `field(on_delete="cascade")` (`"nullify"`, `"pull"`, `"deny"`, `"ignore"`), applied in one transaction with every delete ([below](#references-and-reverse_delete_rule)) |
 | `GenericReferenceField` | None. Store the kind next to the id in an embedded document |
 | `unique=True`, `unique_with=`, `sparse=True`, `indexes` in `meta` | `field(unique=True)`, `bsonic.Index("a", "b", unique=True)`, `field(index=True)`; an optional unique field takes any number of nulls |
 | `meta = {"auto_create_index": True}` (the default) | Nothing creates indexes by itself: `await client.ensure_indexes(User)` in a deployment step |
@@ -637,8 +641,9 @@ assert stored is not None and stored["_cls"] == "Animal.Dog"  # the key and the 
 A MongoEngine `ReferenceField` stores the referenced `_id` (or a DBRef, with `dbref=True`, which
 `@bsonic.upgrade` reads as [above](#references-that-loaded-themselves)), and loads it when the code
 reads the attribute. In bsonic the field is a `Ref`, and nothing is loaded until the code asks.
-`reverse_delete_rule` has no counterpart on the field: the rule is written where the delete is,
-which makes it visible to a reader and puts it in one transaction:
+`reverse_delete_rule` becomes `on_delete=` on the same field, with the same rules:
+`CASCADE`, `NULLIFY`, `PULL` and `DENY` are `"cascade"`, `"nullify"`, `"pull"` and `"deny"`, and
+`DO_NOTHING` is `"ignore"`, the default ([Delete rules](modeling.md#delete-rules)):
 
 <!-- check: alone -->
 ```python
@@ -652,45 +657,44 @@ class Author(bsonic.Model, collection="authors"):
 
 class Book(bsonic.Model, collection="books"):
     title: Attr[str]
-    author: Attr[bsonic.Ref[Author] | None] = field(default=None)
+    author: Attr[bsonic.Ref[Author]] = field(on_delete="cascade", index=True)  # reverse_delete_rule=CASCADE
 
 
 class Review(bsonic.Model, collection="reviews"):
-    book: Attr[bsonic.Ref[Book]]
+    book: Attr[bsonic.Ref[Book] | None] = field(default=None, on_delete="nullify", index=True)  # NULLIFY
     stars: Attr[int]
 
 
-async def delete_author(client: bsonic.Client, author: Author) -> None:
-    """CASCADE: the author's books and their reviews go with the author, in one transaction."""
-
-    books = await Book.find(client, Book.author == author).all()
-    async with client.transaction() as tx:
-        tx.delete_many(Review.book.is_in(books))  # CASCADE (two levels)
-        tx.delete_many(Book.author == author)  # CASCADE
-        tx.delete(author)
-
-
-async def delete_author_denied(client: bsonic.Client, author: Author) -> None:
-    """DENY: refuse while a book refers to the author."""
-    if await Book.find(client, Book.author == author).exists():
-        raise ValueError("the author still has books")
-    await author.delete()  # (a book created between the check and the delete needs a transaction)
-
-
-async def release_books(client: bsonic.Client, author: Author) -> None:
-    """NULLIFY: the books stay, without an author."""
-    await client.model(Book).update_many(Book.author == author, Book.author.set(None))
+class Prize(bsonic.Model, collection="prizes"):
+    author: Attr[bsonic.Ref[Author]] = field(on_delete="deny", index=True)  # DENY
 
 
 tolstoy = await Author.create(client, name="Tolstoy")
 war = await Book.create(client, title="War and Peace", author=bsonic.Ref(tolstoy))
-await Review.create(client, book=bsonic.Ref(war), stars=5)
-await release_books(client, tolstoy)
-assert (await client.model(Book).get_or_raise(war.id)).author is None
-await client.model(Book).update(war.id, Book.author.set(bsonic.Ref(tolstoy)))  # attached again
-await delete_author(client, tolstoy)
-assert await Book.find(client).count() == 0 and await Review.find(client).count() == 0
+review = await Review.create(client, book=bsonic.Ref(war), stars=5)
+await tolstoy.delete()  # the author and the book go, the review stays without a book: one transaction
+assert await Book.find(client).count() == 0
+assert (await client.model(Review).get_or_raise(review.id)).book is None
 ```
+
+What differs from MongoEngine:
+
+- **One transaction.** The delete and its rules commit together, and `"deny"` is checked in the
+  same transaction, so a failure part way leaves nothing half deleted (MongoEngine applies each
+  rule as a write of its own). Checking `"deny"` there narrows the race with a writer that adds a
+  reference meanwhile, but does not remove it: the transaction reads a snapshot. A standalone
+  server has no transactions: run a single-node replica set, or say `atomic=False` to apply the
+  rules as MongoEngine did.
+- **Every delete applies them**: `delete()` of an instance or by id, `delete_many()`,
+  `find(...).delete()` (`QuerySet.delete()`), `find_one_and_delete()` and the deletes of a
+  transaction. Batches refuse before sending anything, and `rules=False` deletes without them.
+- **`DENY` raises `bsonic.ReferencedError`** (MongoEngine's `OperationError`), which names the
+  model and the field.
+- **The models must exist.** As MongoEngine's document registry, bsonic knows the rule of a model
+  once its module was imported: import the models' modules as each process starts, with
+  `bsonic.import_models("myapp.models")` ([Deployment](deployment.md#models-and-their-modules)).
+- **Indexes.** Each delete looks for the documents that hold a reference by its field: give each
+  such field `index=True` (the index lint warns about one without).
 
 Reading a book whose author was deleted gives a `Ref` whose `fetch()` returns `None`; MongoEngine
 raised `DoesNotExist` on access. Decide for each reference whether a dangling id is a state of the
@@ -764,7 +768,7 @@ Beanie is pydantic-based and async, so its models carry over closely: a Beanie `
 | `await user.save()` (upsert), `replace()` | `await repo.put(user)` for the same upsert; `await user.save()` of a read instance sends what changed |
 | `use_state_management`, `is_changed`, `get_changes()`, `save_changes()` | Always on: `bsonic.changed(user)` names the changed fields, `await user.save()` is `save_changes()`. `rollback()` is `await user.refresh()`; `previous_changes` has no counterpart |
 | `use_revision`, `revision_id`, `ReplaceError` | `bsonic.version()` field, `VersionConflictError` from `save()`, `delete()` and `update()` of a stale instance; `put()` does not check it (as `ignore_revision=True`) |
-| `Link[T]`, `fetch_links=True`, `nesting_depth`, `WriteRules`, `DeleteRules`, `BackLink` | `Ref[T]` stored as the id: `await ref.fetch()`, `bsonic.fetch_refs()`, `lookup()`; cascades are explicit ([below](#links-fetch_links-and-cascades)) |
+| `Link[T]`, `fetch_links=True`, `nesting_depth`, `WriteRules`, `DeleteRules`, `BackLink` | `Ref[T]` stored as the id: `await ref.fetch()`, `bsonic.fetch_refs()`, `lookup()`; saves are explicit, and deletes in cascade a [delete rule](modeling.md#delete-rules) on the field that refers ([below](#links-fetch_links-and-cascades)) |
 | `update(Set({User.age: 3}))`, `Inc`, `Push`, `AddToSet`, `Pull`, `Unset`, `CurrentDate`, `Rename` | `await user.update(User.age.set(3), User.n.increment())`: `set`, `remove`, `increment`, `append`, `prepend`, `pull`, `add` (on `set[...]` fields), `add_to_set` (on lists), `set_now` (`$currentDate`), `rename_from` and `rename_to` (`$rename`), `min`, `max`, `mul`. `$bit` and the other operators stay `bsonic.raw_update({...})` |
 | `find(...).update_many(...)`, `.delete()` | `User.find(client, cond).update(...)`, `.delete()` (or `client.model(User).update_many(cond, ...)`, `.delete_many(cond)`); `tx.update_many(cond, ...)` and `tx.delete_many(cond)` in `client.transaction()` |
 | `before_event(Insert)`, `after_event(Save, Update)`, `skip_actions` | `@bsonic.before_save` (create, put, save: `self.is_loaded` is False on insert), `before_update`, `before_delete`, `after_*`, `after_load`. Writes by id or filter run no instance hooks; `skip_actions` is `repo.without_hooks()` (all) or `repo.without_hooks("name", ...)` ([Writes without hooks](repositories.md#writes-without-hooks)) |
@@ -816,10 +820,15 @@ with a `$lookup` on every query. In bsonic a field of `Ref[Owner]` is stored as 
 the [DBRef upgrade](#references-that-loaded-themselves) reads documents that hold DBRefs, and the next
 `save()` of each stores the id. A condition on the linked document (`House.owner.name == "Ann"`)
 becomes an aggregation with a `lookup()` and a `match()`; `bsonic.fetch_refs(houses, House.owner)`
-loads the owners of a list in one query. `WriteRules.WRITE` and `DeleteRules.DELETE_LINKS` are
-the transactions of [From MongoEngine](#references-and-reverse_delete_rule): save or delete each
-document by name. A `Ref` built from an instance that was never saved stores an id that points at
-nothing, so create the target first.
+loads the owners of a list in one query. `WriteRules.WRITE` is a `save()` of each document, in
+`client.transaction()` when they go together. `DeleteRules.DELETE_LINKS` (a delete of the house
+deletes the owners it links to) runs the other way in bsonic: a [delete rule](modeling.md#delete-rules)
+is declared on the field that refers, and applies when what it refers to is deleted, so the owner's
+`House.owner = field(on_delete="cascade")` deletes the houses of a deleted owner, as
+[From MongoEngine](#references-and-reverse_delete_rule) shows; deleting what a document links to
+when the document goes is a `tx.delete()` of each in a transaction. A `Ref` built from an instance
+that was never saved is refused when the document that holds it is written, so create the target
+first.
 
 ### State management and revisions
 

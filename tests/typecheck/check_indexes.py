@@ -64,7 +64,7 @@ async def deployment(client: bsonic.Client) -> None:
     assert_type(await client.shard_collection(Order), None)
     lint = report.warnings[0]
     assert_type(report.warnings, tuple[bsonic.IndexLint, ...])
-    assert_type(lint.code, Literal["id_prefix", "redundant"])
+    assert_type(lint.code, Literal["id_prefix", "redundant", "delete_rule"])
     assert_type(lint.message, str)
     assert_type(lint.other, str | None)
     assert_type(lint.index, str)

@@ -26,7 +26,8 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     │   ├── ConditionalCheckFailedError a write of one document whose condition did not hold (.document)
     │   │   ├── DocumentAlreadyExistsError create() of an id that is taken
     │   │   ├── VersionConflictError another writer changed the document since it was read (.expected_version)
-    │   │   └── UniqueConstraintError a unique index of the model refused the value (.field, .fields, .index, .value)
+    │   │   ├── UniqueConstraintError a unique index of the model refused the value (.field, .fields, .index, .value)
+    │   │   └── ReferencedError     a delete refused by a reference's on_delete="deny" (.model, .field, .target)
     │   ├── IndexConflictError      an index exists with other keys or options than a model declares (.index)
     │   ├── CommandError            a command failed
     │   ├── WriteError              a write was refused (.index in an insert_many)
@@ -121,6 +122,7 @@ __all__ = [
     "NetworkError",
     "OperationTimeoutError",
     "RefNotFetchedError",
+    "ReferencedError",
     "ServerError",
     "ServerSelectionError",
     "ShutdownError",
@@ -387,6 +389,29 @@ class UniqueConstraintError(ConditionalCheckFailedError):
         self.field = self.fields[0] if len(self.fields) == 1 else None
         self.index = index
         self.value = value
+
+
+class ReferencedError(ConditionalCheckFailedError):
+    """A delete refused because documents refer to what it deletes, and their field says ``on_delete="deny"``.
+
+    Nothing was deleted: the rules run in a transaction with the delete, which this aborts. It
+    names the model and the field that refer, never an id or a value: delete or change those
+    documents first. It is also raised when a cascade of ``on_delete="cascade"`` goes deeper than
+    bsonic follows (``.field`` is then the field it stopped at).
+
+    Attributes:
+        model: The model whose documents refer to the deleted one (``Book``).
+        field: Its field that refers (``"author"``).
+        target: The model of the deleted document (``Author``).
+    """
+
+    def __init__(
+        self, message: str, *, model: type | None = None, field: str | None = None, target: type | None = None
+    ) -> None:
+        super().__init__(message)
+        self.model = model
+        self.field = field
+        self.target = target
 
 
 class IndexConflictError(ServerError):

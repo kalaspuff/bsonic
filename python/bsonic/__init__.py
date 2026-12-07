@@ -82,6 +82,8 @@ from bsonic.attributes import (
     CreatedAt,
     Id,
     Indexed,
+    OnDelete,
+    OnDeleteRule,
     Stored,
     StoredName,
     Unique,
@@ -138,6 +140,7 @@ from bsonic.errors import (
     MissingIndexError,
     NetworkError,
     OperationTimeoutError,
+    ReferencedError,
     RefNotFetchedError,
     ServerError,
     ServerSelectionError,
@@ -171,7 +174,17 @@ from bsonic.expressions import (
     raw_pipeline,
     raw_update,
 )
-from bsonic.indexes import IndexEntry, IndexLint, IndexReport, IndexWarning, ShardKey, declared_models, desc, hashed
+from bsonic.indexes import (
+    IndexEntry,
+    IndexLint,
+    IndexReport,
+    IndexWarning,
+    ShardKey,
+    declared_models,
+    desc,
+    hashed,
+    import_models,
+)
 from bsonic.middleware import CallNext, Middleware, Request, Response
 from bsonic.models import (
     Document,
@@ -293,6 +306,8 @@ __all__ = [
     "ModelChangeStream",
     "NetworkError",
     "ObjectId",
+    "OnDelete",
+    "OnDeleteRule",
     "OperationMetrics",
     "OperationRecord",
     "OperationTimeoutError",
@@ -314,6 +329,7 @@ __all__ = [
     "ReadPreferenceMode",
     "Ref",
     "RefNotFetchedError",
+    "ReferencedError",
     "Regex",
     "Repository",
     "Request",
@@ -376,6 +392,7 @@ __all__ = [
     "first",
     "hashed",
     "id_field",
+    "import_models",
     "last",
     "not_",
     "or_",

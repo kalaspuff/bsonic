@@ -1,0 +1,487 @@
+"""Delete rules of references (``field(on_delete=...)``): what each delete does to the documents that refer to it."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from typing import Annotated, Any, override
+
+import pytest
+
+import bsonic
+from bsonic import Attr, Ref, field
+from bsonic._delete_rules import MAX_DEPTH
+from tests.integration.conftest import FailPoints
+
+
+class Author(bsonic.Model, collection="dr_authors"):
+    name: Attr[str] = field(default="")
+
+    __slots__ = ("events",)
+
+    @bsonic.before_delete
+    def before_delete(self) -> None:
+        self.events = [*getattr(self, "events", []), "before_delete"]
+
+    @bsonic.after_delete
+    def after_delete(self) -> None:
+        self.events = [*getattr(self, "events", []), "after_delete"]
+
+
+class Book(bsonic.Model, collection="dr_books"):
+    title: Attr[str] = field(default="")
+    author: Attr[Ref[Author]] = field(on_delete="cascade", index=True)
+
+
+class Review(bsonic.Model, collection="dr_reviews"):
+    book: Attr[Ref[Book] | None] = field(default=None, on_delete="nullify", index=True)
+    updated_at: Attr[datetime] = bsonic.updated_at()
+    version: Attr[str] = bsonic.version()
+
+
+class Shelf(bsonic.Model, collection="dr_shelves"):
+    books: Attr[list[Ref[Book]]] = field(default_factory=list, on_delete="pull", index=True)
+
+
+class Loan(bsonic.Model, collection="dr_loans"):
+    book: Attr[Ref[Book]] = field(on_delete="deny", index=True)
+
+
+class Prize(bsonic.Model, collection="dr_prizes"):
+    author: Attr[Ref[Author]] = field(on_delete="deny", index=True)
+
+
+class Node(bsonic.Model, collection="dr_nodes"):
+    parent: Attr[Ref[Node] | None] = field(default=None, on_delete="cascade", index=True)
+
+
+class Pet(bsonic.Model, collection="dr_pets"):
+    name: Attr[str] = field(default="")
+
+
+class Dog(Pet, entity="dog"):
+    pass
+
+
+class Cat(Pet, entity="cat"):
+    pass
+
+
+class Collar(bsonic.Model, collection="dr_collars"):
+    dog: Attr[Ref[Dog]] = field(on_delete="cascade", index=True)
+
+
+class Owner(bsonic.Model, collection="dr_owners"):
+    name: Attr[str] = field(default="")
+
+
+class Item(bsonic.Model, collection="dr_items"):
+    owner: Attr[Ref[Owner] | None] = field(default=None, index=True)
+
+
+class Signed(Item, entity="signed"):
+    owner: Attr[Ref[Owner] | None] = field(default=None, on_delete="cascade", index=True)
+
+
+class Unsigned(Item, entity="unsigned"):
+    pass
+
+
+class Writer(bsonic.PydanticModel, collection="dr_writers"):
+    name: str = ""
+
+
+class Post(bsonic.PydanticModel, collection="dr_posts"):
+    writer: Annotated[Ref[Writer], bsonic.OnDelete("cascade"), bsonic.Indexed()]
+    editor: Annotated[Ref[Writer] | None, bsonic.OnDelete("nullify"), bsonic.Indexed()] = None
+
+
+class Board(bsonic.Model, collection="dr_boards"):
+    name: Attr[str] = field(default="")
+
+
+class CardRepository(bsonic.Repository["Card"]):
+    """Leaves the archived cards out of its reads, as the soft-delete pattern does."""
+
+    @override
+    def find(self, *conditions: bsonic.Condition | bool) -> bsonic.Query[Card]:
+        return super().find(Card.archived == False, *conditions)  # noqa: E712
+
+
+class Card(bsonic.Model, collection="dr_cards", repository=CardRepository):
+    board: Attr[Ref[Board]] = field(on_delete="cascade", index=True)
+    archived: Attr[bool] = field(default=False)
+
+
+class Sticker(bsonic.Model, collection="dr_stickers"):
+    card: Attr[Ref[Card] | None] = field(default=None, on_delete="nullify", index=True)
+
+
+class PinRepository(bsonic.Repository["Pin"]):
+    """Leaves the archived pins out of its reads."""
+
+    @override
+    def find(self, *conditions: bsonic.Condition | bool) -> bsonic.Query[Pin]:
+        return super().find(Pin.archived == False, *conditions)  # noqa: E712
+
+
+class Pin(bsonic.Model, collection="dr_pins", repository=PinRepository):
+    board: Attr[Ref[Board]] = field(on_delete="deny", index=True)
+    archived: Attr[bool] = field(default=False)
+
+
+MODELS = (
+    *(Author, Book, Review, Shelf, Loan, Prize, Node, Pet, Collar, Owner, Item, Writer, Post),
+    *(Board, Card, Sticker, Pin),
+)
+
+
+@pytest.fixture
+def replicated(topology: str) -> None:
+    if topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+
+
+@pytest.fixture
+async def ready(models: bsonic.Client) -> bsonic.Client:
+    """The models' client, with their collections and indexes created (before any transaction)."""
+    for model in MODELS:
+        collection = models.model(model).collection
+        await collection.database.command({"create": collection.name})
+    await models.ensure_indexes(*MODELS)
+    return models
+
+
+@pytest.fixture
+async def library(ready: bsonic.Client, replicated: None) -> bsonic.Client:
+    return ready
+
+
+class Shelved:
+    """An author with two books, a review and a shelf of them, and another author's book."""
+
+    def __init__(self, client: bsonic.Client) -> None:
+        self.client = client
+
+    async def make(self) -> Shelved:
+        client = self.client
+        self.author = await client.model(Author).create(Author(name="Ada"))
+        self.other = await client.model(Author).create(Author(name="Bob"))
+        self.first = await client.model(Book).create(Book(title="one", author=Ref(self.author)))
+        self.second = await client.model(Book).create(Book(title="two", author=Ref(self.author)))
+        self.kept = await client.model(Book).create(Book(title="kept", author=Ref(self.other)))
+        self.review = await client.model(Review).create(Review(book=Ref(self.first)))
+        self.shelf = await client.model(Shelf).create(Shelf(books=[Ref(self.first), Ref(self.kept), Ref(self.second)]))
+        return self
+
+    async def applied(self) -> None:
+        """The rules of a delete of the author applied: its books deleted, the review and the shelf without them."""
+        client = self.client
+        assert await client.model(Author).get(self.author.id) is None
+        books = client.model(Book).find(Book.id.is_in([self.first.id, self.second.id, self.kept.id]))
+        assert [book.title for book in await books.all()] == ["kept"]
+        review = await client.model(Review).get_or_raise(self.review.id)
+        assert review.book is None
+        assert review.version != self.review.version  # changed: an instance read before conflicts
+        assert [ref.id for ref in (await client.model(Shelf).get_or_raise(self.shelf.id)).books] == [self.kept.id]
+
+    async def untouched(self) -> None:
+        """Nothing was deleted or changed."""
+        client = self.client
+        assert await client.model(Author).get(self.author.id) is not None
+        books = client.model(Book).find(Book.id.is_in([self.first.id, self.second.id, self.kept.id]))
+        assert sorted(book.title for book in await books.all()) == ["kept", "one", "two"]
+        book = (await client.model(Review).get_or_raise(self.review.id)).book
+        assert book is not None
+        assert book.id == self.first.id
+        assert len((await client.model(Shelf).get_or_raise(self.shelf.id)).books) == 3
+
+
+type Delete = Callable[[bsonic.Client, Author], Awaitable[Any]]
+
+
+async def by_instance(client: bsonic.Client, author: Author) -> Any:
+    return await author.delete()
+
+
+async def by_id(client: bsonic.Client, author: Author) -> Any:
+    return await client.model(Author).delete(author.id)
+
+
+async def by_filter(client: bsonic.Client, author: Author) -> Any:
+    return await client.model(Author).delete_many(Author.id == author.id)
+
+
+async def by_query(client: bsonic.Client, author: Author) -> Any:
+    return await client.model(Author).find(Author.name == author.name).delete()
+
+
+async def by_find_one_and_delete(client: bsonic.Client, author: Author) -> Any:
+    return await client.model(Author).find_one_and_delete(Author.name == author.name)
+
+
+async def in_a_transaction(client: bsonic.Client, author: Author) -> Any:
+    async with client.transaction() as tx:
+        tx.delete(author)
+
+
+async def in_a_transaction_by_id(client: bsonic.Client, author: Author) -> Any:
+    async with client.transaction() as tx:
+        tx.update_many(Book.title == "nothing", Book.title.set("x"))  # a write before it
+        tx.delete(author.id, model=Author)
+
+
+async def in_a_transaction_by_filter(client: bsonic.Client, author: Author) -> Any:
+    async with client.transaction() as tx:
+        tx.delete_many(Author.name == author.name)
+
+
+async def in_a_session_transaction(client: bsonic.Client, author: Author) -> Any:
+    async def work(session: bsonic.Session) -> Any:
+        return await session.model(Author).delete(author.id)
+
+    return await client.run_transaction(work)
+
+
+DELETES: list[Delete] = [
+    by_instance,
+    by_id,
+    by_filter,
+    by_query,
+    by_find_one_and_delete,
+    in_a_transaction,
+    in_a_transaction_by_id,
+    in_a_transaction_by_filter,
+    in_a_session_transaction,
+]
+
+
+@pytest.mark.parametrize("delete", DELETES, ids=[delete.__name__ for delete in DELETES])
+async def test_every_delete_applies_the_rules_of_the_references_to_it(library: bsonic.Client, delete: Delete) -> None:
+    shelved = await Shelved(library).make()
+    await delete(library, shelved.author)
+    await shelved.applied()
+
+
+@pytest.mark.parametrize("delete", DELETES, ids=[delete.__name__ for delete in DELETES])
+async def test_every_delete_is_refused_while_a_deny_rule_holds(library: bsonic.Client, delete: Delete) -> None:
+    shelved = await Shelved(library).make()
+    await library.model(Prize).create(Prize(author=Ref(shelved.author)))
+    with pytest.raises((bsonic.ReferencedError, bsonic.TransactionCanceledError)) as caught:
+        await delete(library, shelved.author)
+    error = caught.value
+    if isinstance(error, bsonic.TransactionCanceledError):
+        assert [type(item) for item in error.errors] == [bsonic.ReferencedError]
+        assert [reason.code for reason in error.cancellation_reasons if reason.error] == ["ConditionalCheckFailed"]
+        error = error.errors[0]
+    assert isinstance(error, bsonic.ReferencedError)
+    assert isinstance(error, bsonic.ConditionalCheckFailedError)
+    assert (error.model, error.field, error.target) == (Prize, "author", Author)
+    assert "Prize.author refers to it, and declares on_delete='deny', so nothing was deleted" in str(error)
+    assert str(shelved.author.id) not in str(error)  # a model and a field, never an id
+    await shelved.untouched()
+
+
+async def test_a_delete_runs_its_hooks_once_and_its_rules_commands_are_seen(library: bsonic.Client) -> None:
+    shelved = await Shelved(library).make()
+    author = shelved.author
+    with bsonic.collect() as seen:
+        assert await author.delete() is not None
+    assert author.events == ["before_delete", "after_delete"]  # the root's hooks: cascaded documents run none
+    commands = [(record.command, record.collection) for record in seen.records]
+    assert commands[0] == ("findAndModify", "dr_authors")
+    assert ("delete", "dr_books") in commands
+    assert ("update", "dr_reviews") in commands
+    assert ("update", "dr_shelves") in commands
+    assert commands[-1][0] == "commitTransaction"
+    assert {record.model for record in seen.records if record.collection} >= {"Author", "Book", "Review", "Shelf"}
+    await shelved.applied()
+
+
+async def test_a_deny_rule_reached_through_a_cascade_refuses_the_delete(library: bsonic.Client) -> None:
+    shelved = await Shelved(library).make()
+    await library.model(Loan).create(Loan(book=Ref(shelved.second)))
+    with pytest.raises(bsonic.ReferencedError, match=r"Loan.book refers to a Book that it deletes in cascade") as got:
+        await shelved.author.delete()
+    assert (got.value.model, got.value.field, got.value.target) == (Loan, "book", Book)
+    await shelved.untouched()
+    with pytest.raises(bsonic.ReferencedError):
+        await library.model(Author).delete(shelved.author, atomic=False)  # checked before anything is written
+    await shelved.untouched()
+
+
+async def test_a_transaction_that_removes_the_denied_reference_too_may_delete(library: bsonic.Client) -> None:
+    shelved = await Shelved(library).make()
+    prize = await library.model(Prize).create(Prize(author=Ref(shelved.author)))
+    async with library.transaction() as tx:
+        tx.delete(shelved.author)
+        tx.delete(prize)  # after it: the rule is checked once every write was sent
+    await shelved.applied()
+
+
+async def test_a_failing_step_of_a_rule_rolls_the_delete_back(library: bsonic.Client, fail_points: FailPoints) -> None:
+    shelved = await Shelved(library).make()
+    async with fail_points.fail(["update"], errorCode=2):  # BadValue: the nullify of the review fails
+        with pytest.raises(bsonic.BsonicError):
+            await shelved.author.delete()
+    await shelved.untouched()
+
+
+async def test_without_rules_the_references_are_left_dangling(ready: bsonic.Client) -> None:
+    shelved = await Shelved(ready).make()
+    await ready.model(Prize).create(Prize(author=Ref(shelved.author)))
+    assert await shelved.author.delete(rules=False) is not None
+    assert await ready.model(Author).get(shelved.author.id) is None
+    assert sorted(book.title for book in await ready.model(Book).find().all()) == ["kept", "one", "two"]
+    assert await ready.model(Author).delete_many(Author.name == "Bob", rules=False) == 1
+
+
+async def test_atomic_false_applies_the_rules_without_a_transaction(ready: bsonic.Client) -> None:
+    shelved = await Shelved(ready).make()
+    with bsonic.collect() as seen:
+        assert await shelved.author.delete(atomic=False) is not None
+    assert "commitTransaction" not in [record.command for record in seen.records]
+    await shelved.applied()
+    shelved = await Shelved(ready).make()
+    assert await ready.model(Author).find(Author.name == "Ada").delete(atomic=False) == 1
+    await shelved.applied()
+
+
+async def test_a_standalone_server_refuses_rules_that_need_a_transaction(ready: bsonic.Client, topology: str) -> None:
+    if topology != "standalone":
+        pytest.skip("only a standalone server refuses transactions")
+    shelved = await Shelved(ready).make()
+    with pytest.raises(bsonic.UnsupportedTopologyError, match=r"delete\(\) of an Author: .* atomic=False"):
+        await shelved.author.delete()
+    assert getattr(shelved.author, "events", []) == []  # refused before its hooks ran
+    await shelved.untouched()
+
+
+async def test_an_aborted_session_transaction_takes_the_rules_back_with_it(library: bsonic.Client) -> None:
+    shelved = await Shelved(library).make()
+
+    class AbortError(Exception):
+        pass
+
+    async def work(session: bsonic.Session) -> None:
+        await session.model(Author).delete(shelved.author.id)
+        assert await session.model(Book).find(Book.author == shelved.author.id).count() == 0  # it sees them
+        raise AbortError
+
+    with pytest.raises(AbortError):
+        await library.run_transaction(work)
+    await shelved.untouched()
+
+
+async def test_a_cascade_follows_its_rules_down_to_the_depth_limit(library: bsonic.Client) -> None:
+    nodes = library.model(Node)
+
+    async def chain(length: int) -> list[Node]:
+        made = [await nodes.create(Node())]
+        for _ in range(length):
+            made.append(await nodes.create(Node(parent=Ref(made[-1]))))
+        return made
+
+    deep = await chain(MAX_DEPTH)  # the root and MAX_DEPTH levels below it
+    await deep[0].delete()
+    assert await nodes.find(Node.id.is_in([node.id for node in deep])).count() == 0
+
+    deeper = await chain(MAX_DEPTH + 1)
+    with pytest.raises(bsonic.ReferencedError, match=rf"goes deeper than {MAX_DEPTH} levels, .* nothing was deleted"):
+        await deeper[0].delete()
+    assert await nodes.find(Node.id.is_in([node.id for node in deeper])).count() == MAX_DEPTH + 2
+    await deeper[-1].delete()  # from below, it is in reach
+    await deeper[0].delete()
+    assert await nodes.find(Node.id.is_in([node.id for node in deeper])).count() == 0
+
+
+@pytest.mark.parametrize("atomic", [True, False])
+async def test_a_cascade_in_a_cycle_deletes_each_document_once(library: bsonic.Client, atomic: bool) -> None:
+    nodes = library.model(Node)
+    first = await nodes.create(Node())
+    second = await nodes.create(Node(parent=Ref(first)))
+    third = await nodes.create(Node(parent=Ref(second)))
+    await nodes.update(first, Node.parent.set(Ref(third)))  # first <- second <- third <- first
+    alone = await nodes.create(Node())
+    await nodes.update(alone, Node.parent.set(Ref(alone)))  # its own parent
+    await nodes.delete(first.id, atomic=atomic)
+    assert await nodes.find(Node.id.is_in([first.id, second.id, third.id])).count() == 0
+    await nodes.delete(alone.id, atomic=atomic)
+    assert await nodes.get(alone.id) is None
+
+
+async def test_the_rules_of_polymorphic_models_follow_their_entities(library: bsonic.Client) -> None:
+    dog = await library.model(Dog).create(Dog(name="rex"))
+    cat = await library.model(Cat).create(Cat(name="tom"))
+    collar = await library.model(Collar).create(Collar(dog=Ref(dog)))
+    await library.model(Pet).delete(cat.id)  # a Cat: no rule refers to it
+    assert await library.model(Collar).get(collar.id) is not None
+    await library.model(Pet).delete(dog.id)  # by the base's repository: the Dog's rules apply
+    assert await library.model(Collar).get(collar.id) is None
+
+    owner = await library.model(Owner).create(Owner(name="ann"))
+    signed = await library.model(Signed).create(Signed(owner=Ref(owner)))
+    unsigned = await library.model(Unsigned).create(Unsigned(owner=Ref(owner)))
+    await owner.delete()
+    assert await library.model(Item).get(signed.id) is None  # the subclass's rule
+    assert await library.model(Item).get(unsigned.id) is not None  # its base has none: left dangling
+
+
+async def test_pydantic_models_apply_their_rules(library: bsonic.Client) -> None:
+    writers = library.model(Writer)
+    ada = await writers.create(Writer(name="ada"))
+    bob = await writers.create(Writer(name="bob"))
+    post = await library.model(Post).create(Post(writer=Ref(ada), editor=Ref(bob)))
+    edited = await library.model(Post).create(Post(writer=Ref(bob), editor=Ref(ada)))
+    await ada.delete()
+    assert await library.model(Post).get(post.id) is None
+    assert (await library.model(Post).get_or_raise(edited.id)).editor is None
+
+
+async def test_a_model_that_no_rule_refers_to_deletes_with_one_command(library: bsonic.Client) -> None:
+    owner = await library.model(Owner).create(Owner(name="x"))
+    collar_dog = await library.model(Cat).create(Cat())
+    with bsonic.collect() as seen:
+        await library.model(Cat).delete(collar_dog)
+        await library.model(Item).delete_many(Item.owner == owner.id)
+    assert [record.command for record in seen.records] == ["findAndModify", "delete"]
+
+
+@pytest.mark.parametrize("atomic", [True, False], ids=["atomic", "not_atomic"])
+async def test_the_rules_reach_the_documents_a_repository_of_the_application_leaves_out(
+    ready: bsonic.Client, topology: str, atomic: bool
+) -> None:
+    if atomic and topology == "standalone":
+        pytest.skip("delete rules run in a transaction, which needs a replica set or a sharded cluster")
+    cards = ready.model(Card)
+    assert isinstance(cards, CardRepository)
+
+    async def made() -> tuple[Board, Card, Card, Sticker]:
+        board = await ready.model(Board).create(Board())
+        live = await cards.create(Card(board=Ref(board)))
+        archived = await cards.create(Card(board=Ref(board), archived=True))
+        sticker = await ready.model(Sticker).create(Sticker(card=Ref(archived)))
+        assert await cards.find(Card.board == board.id).count() == 1  # the repository leaves one out
+        return board, live, archived, sticker
+
+    async def deleted(live: Card, archived: Card, sticker: Sticker) -> None:
+        assert not await cards.exists(live.id)
+        assert not await cards.exists(archived.id)
+        assert (await ready.model(Sticker).get_or_raise(sticker.id)).card is None
+
+    board, live, archived, sticker = await made()  # a cascade reads the ids of the cards: every card
+    await ready.model(Board).delete(board, atomic=atomic)
+    await deleted(live, archived, sticker)
+    board, live, archived, sticker = await made()  # delete_many() deletes every card, and reads them all
+    assert await cards.delete_many(Card.board == board.id, atomic=atomic) == 2
+    await deleted(live, archived, sticker)
+    if atomic:
+        board, live, archived, sticker = await made()
+        async with ready.transaction() as tx:
+            tx.delete_many(Card.board == board.id)
+        await deleted(live, archived, sticker)
+    board = await ready.model(Board).create(Board())
+    await ready.model(Pin).create(Pin(board=Ref(board), archived=True))
+    with pytest.raises(bsonic.ReferencedError, match=r"Pin\.board refers to it"):  # archived, and still held
+        await ready.model(Board).delete(board, atomic=atomic)
+    assert await ready.model(Board).exists(board.id)

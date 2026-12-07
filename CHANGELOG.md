@@ -10,6 +10,23 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **Delete rules of references**: `field(on_delete="cascade" | "nullify" | "pull" | "deny")` on a
+  field of references (and `bsonic.OnDelete(...)` in a pydantic model's `Annotated`) says what a
+  delete of the document it refers to does to the documents that hold it; `"ignore"`, the default,
+  leaves them as before. Every delete of the referenced model (`delete()` of an instance or by id,
+  `find_one_and_delete()`, `delete_many()`, `Query.delete()`, `tx.delete()`, `tx.delete_many()`)
+  applies them in one transaction with it (the session's, when one is in progress): cascades
+  follow their own rules level by level, delete each document once and stop at 32 levels, and
+  `"deny"` refuses with the new `bsonic.ReferencedError` (a `ConditionalCheckFailedError` that
+  names the model and the field), nothing deleted. Batches refuse such deletes before any I/O,
+  `rules=False` deletes without the rules, and `atomic=False` applies them without a transaction,
+  which a standalone server otherwise refuses (`UnsupportedTopologyError`). The rules are those of
+  the model classes that exist: `bsonic.import_models("myapp.models")` imports a package's modules
+  as a process starts. The index lint warns (`"delete_rule"`) about a field with a rule that no
+  index starts with. A model that no rule refers to deletes as before, with one command
+  ([ADR 0038](docs/adr/0038-delete-rules-of-references.md),
+  [#142](https://github.com/kalaspuff/bsonic/issues/142)).
+
 - **`repository=` class keyword**: `class Account(bsonic.Model, collection="accounts",
   repository=AccountRepository)` makes `client.model(Account)`, `session.model(Account)` and the
   model's own calls (`Account.find()`, `Account.get()`, `Account.create()`, instances' `save()`,
