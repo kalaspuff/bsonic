@@ -90,7 +90,7 @@ def test_a_field_that_cannot_leave_its_key_out_is_refused_when_the_class_is_made
         class Cannot(bsonic.Model, collection="cannots"):
             name: Attr[str] = field(store_none=False)
 
-    with pytest.raises(TypeError, match=r"Defaulted\.size: store_none=False on the class .* has a default"):
+    with pytest.raises(TypeError, match=r"Defaulted\.size: store_none=False .* has a default that is not None"):
 
         class Defaulted(bsonic.Model, collection="defaulted", store_none=False):
             size: Attr[int | None] = field(default=3)
@@ -134,7 +134,7 @@ def test_pydantic_models_take_the_keyword_and_the_marker() -> None:
 
 
 def test_a_pydantic_field_without_a_default_cannot_leave_its_key_out() -> None:
-    with pytest.raises(TypeError, match=r"Needs\.nickname: store_none=False on the class .* is required"):
+    with pytest.raises(TypeError, match=r"Needs\.nickname: store_none=False .* is required"):
 
         class Needs(bsonic.PydanticModel, collection="needs", store_none=False):
             nickname: str | None
@@ -142,6 +142,13 @@ def test_a_pydantic_field_without_a_default_cannot_leave_its_key_out() -> None:
     with pytest.raises(TypeError, match="takes True or False"):
         bsonic.StoreNone("no")  # type: ignore[arg-type]
     assert pydantic.BaseModel is not None
+
+
+def test_a_required_any_field_is_refused_with_the_way_out() -> None:
+    with pytest.raises(TypeError, match=r"Loose\.payload: .* is required, it has no default .*field\(default=None\)"):
+
+        class Loose(bsonic.Model, collection="loose", store_none=False):
+            payload: Attr[Any]
 
 
 def test_the_schema_shows_what_each_field_stores() -> None:

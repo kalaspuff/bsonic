@@ -2418,6 +2418,9 @@ class Repository[M: _Persistence]:
                     raise ValueError(
                         f"get_or_create() of {name}: {key} has its value from the filter; leave out {key}="
                     )
+                field = path._field_spec()
+                if value is None and field is not None and field.omit_none:
+                    continue  # a None that the model leaves out: the new document has no key
                 actions.append(path.set_on_insert(value))
             update: dict[str, Any] = compile_update(actions, model).update if actions else {}
             inserts = update.setdefault("$setOnInsert", {})

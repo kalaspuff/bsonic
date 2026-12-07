@@ -1879,12 +1879,16 @@ def omits_none(
             "(an optional field, `X | None`, can)"
         )
     if missing != ("value", None):
-        given = "is required (pydantic's `X | None` without a default)" if missing == ("required",) else "has a default"
-        said = "StoreNone(False)" if explicit is not None else "store_none=False on the class"
+        given = (
+            "is required, it has no default (a pydantic `X | None` without `= None` is required too)"
+            if missing == ("required",)
+            else "has a default that is not None"
+        )
         raise TypeError(
-            f"{where}: {said} leaves a None out of the document, and a document without the key reads as the "
-            f"field's default, but the field {given} that is not None: give it a default of None, or keep its "
-            "nulls with field(store_none=True) (in a pydantic model Annotated[..., bsonic.StoreNone(True)])"
+            f"{where}: store_none=False leaves a None out of the document, and a document without the key reads as "
+            f"the field's default, but the field {given}: give it a default of None (field(default=None); `= None` "
+            "in a pydantic model), or keep its nulls with field(store_none=True) (in a pydantic model "
+            "Annotated[..., bsonic.StoreNone(True)])"
         )
     return True
 
