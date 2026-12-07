@@ -85,9 +85,10 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// when the call's task wakes two others at once (the driver does as it checks its connection in
 /// and drops its implicit session or cursor): waking an idle thread is the costliest part of a
 /// command, and one worker saves 6 to 10 µs of CPU on each (#138). With the GIL, the event loops
-/// of a process take turns anyway, and one worker keeps up with them unless a loop keeps dozens of
-/// commands in flight and does little else. Free-threaded event loops run side by side, and get
-/// more workers.
+/// of a process take turns anyway, and one worker keeps up with them, using the least CPU per
+/// command under load too; more workers raise the peak rate of a process that keeps hundreds of
+/// small commands in flight on CPUs of its own (by 18 to 20% with two). Free-threaded event loops
+/// run side by side, and get more workers.
 fn worker_threads(gil_enabled: bool) -> usize {
     std::env::var("BSONIC_WORKER_THREADS")
         .ok()
