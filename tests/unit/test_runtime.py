@@ -101,6 +101,43 @@ async def test_calls_after_close_are_refused() -> None:
         await core.ping()
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the names of the threads from /proc")
+@pytest.mark.parametrize("setting", [None, "3"])
+def test_the_runtime_has_one_worker_while_the_gil_is_enabled(setting: str | None) -> None:
+    """With the GIL, the runtime has one worker thread: with more, Tokio wakes another idle worker
+    for each call that comes from an event loop, which cost every command 4 to 7 µs of CPU (#138).
+    Free-threaded Python without the GIL gets the number of CPUs, from 2 to 4; ``BSONIC_WORKER_THREADS``
+    sets the number."""
+    import subprocess
+    import textwrap
+
+    source = """
+        import asyncio, os, sys
+        from bsonic import _core
+
+        async def first_call():  # starts the runtime
+            await _core.cancelled_writes_ended()
+
+        asyncio.run(first_call())
+        names = [open(f"/proc/self/task/{task}/comm").read().strip() for task in os.listdir("/proc/self/task")]
+        print(getattr(sys, "_is_gil_enabled", lambda: True)(), names.count("bsonic-worker"))
+    """
+    env = {name: value for name, value in os.environ.items() if name != "BSONIC_WORKER_THREADS"}
+    if setting is not None:
+        env["BSONIC_WORKER_THREADS"] = setting
+    completed = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(source)], env=env, capture_output=True, text=True, timeout=60, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    gil, workers = completed.stdout.split()
+    if setting is not None:
+        assert int(workers) == int(setting)
+    elif gil == "True":
+        assert int(workers) == 1
+    else:
+        assert 2 <= int(workers) <= 4
+
+
 def test_loops_without_add_reader_are_woken_threadsafe() -> None:
     class NoReaders(asyncio.SelectorEventLoop):  # like the Windows proactor loop
         def add_reader(self, *args: Any, **kwargs: Any) -> None:
