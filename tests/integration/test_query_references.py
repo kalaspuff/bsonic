@@ -447,3 +447,19 @@ async def test_a_subclass_that_declares_the_field_again_loads_only_its_own_refer
     assert visits[1].pet.value == rex
     with pytest.raises(bsonic.RefNotFetchedError):
         _ = visits[0].pet.value  # a reference to a Pet, which the Dog scope of DogVisit.pet does not read
+
+
+class Lease(bsonic.Model, collection="qr_leases"):
+    tenant: Attr[Ref[Owner]]
+
+    @bsonic.stored
+    def payer(self) -> Ref[Owner]:
+        return self.tenant
+
+
+async def test_a_stored_property_of_a_reference_is_joined(models: bsonic.Client) -> None:
+    ann = await Owner.create(models, name="Ann")
+    await Lease.create(models, tenant=Ref(ann))
+    (lease,) = await Lease.find(models).join(Lease.payer, Owner.name == "Ann").all()
+    assert lease.tenant.id == ann.id
+    assert await Lease.find(models).join(Lease.payer, Owner.name == "Bo").count() == 0
