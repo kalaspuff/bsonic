@@ -315,6 +315,8 @@ class _Unresolved:
     conditional: bool
     #: Its call was cancelled: the core may still be finishing it, and a read waits for it to end.
     cancelled: bool = False
+    #: The hooks the write skipped (:meth:`Repository.without_hooks`): settling it runs the others' ``after_*``.
+    skip: HookSkips = None
 
 
 @dataclass(slots=True)
@@ -374,6 +376,7 @@ def _remember(write: _Prepared, *, cancelled: bool = False) -> None:
         _actions(write) if write.kind == "update" else None,
         bool(write.conditions or write.guards),
         cancelled,
+        write.repository._skip,
     )
     object.__setattr__(instance, "_bsonic_unresolved", unresolved)
 
@@ -1699,7 +1702,9 @@ class Repository[M: _Persistence]:
 
     async def _settled_hooks(self, instance: Any, settling: _Settling) -> None:
         """Runs the ``after_*`` hooks of the instance's earlier write, which :meth:`_settled` found applied."""
-        await _run_hooks(instance, settling.info.schema, _AFTER_HOOKS[settling.unresolved.kind], skip=self._skip)
+        await _run_hooks(
+            instance, settling.info.schema, _AFTER_HOOKS[settling.unresolved.kind], skip=settling.unresolved.skip
+        )
 
     def _edits_since(self, instance: Any, info: _Kind, data: bytes, method: str) -> dict[str, Any]:
         """The fields changed on a read instance since its update whose outcome was unknown, with their values.
