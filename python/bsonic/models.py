@@ -118,6 +118,8 @@ class ModelOptions:
             (``ensure_indexes()`` turns them on).
         repository: The :class:`~bsonic.Repository` subclass that ``client.model()`` and the model's
             classmethods build (``None``: ``Repository``).
+        store_none: ``False`` leaves a ``None`` out of the stored document (an optional field's key
+            is not written); ``True`` (the default) stores it as a null.
     """
 
     is_model: bool
@@ -131,6 +133,7 @@ class ModelOptions:
     validate_reads: bool = False
     change_stream_images: bool = False
     repository: Any = None
+    store_none: bool = True
 
 
 def check_repository_model(cls: type, repository: type) -> None:
@@ -161,6 +164,7 @@ def resolve_options(
     validate_reads: bool | None = None,
     change_stream_images: bool | None = None,
     repository: Any = None,
+    store_none: bool | None = None,
 ) -> ModelOptions:
     """A class's options: its class keywords, checked, with what its bases declare (``inherited``).
 
@@ -217,6 +221,8 @@ def resolve_options(
             raise TypeError(f"{where}: change_stream_images must be a bool, got {change_stream_images!r}")
         if base_collection is not None or (collection is None and not abstract):
             raise TypeError(f"{where}: change_stream_images= is declared where the collection is")
+    if store_none is not None and not isinstance(store_none, bool):
+        raise TypeError(f"{where}: store_none must be a bool, got {store_none!r}")
     if repository is not None:
         if not is_model:
             raise TypeError(f"{where}: repository= is for models")
@@ -245,6 +251,7 @@ def resolve_options(
         repository=repository
         if repository is not None
         else next((options.repository for options in inherited if options.repository is not None), None),
+        store_none=store_none if store_none is not None else all(options.store_none for options in inherited),
     )
     if is_model and not abstract and not library and options.collection is None:
         raise TypeError(f'{where}: a model needs a collection (class {name}(bsonic.Model, collection="..."))')
@@ -632,6 +639,7 @@ class ModelMeta(type):
         validate_reads: bool | None = None,
         change_stream_images: bool | None = None,
         repository: type[Repository[Any]] | None = None,
+        store_none: bool | None = None,
         **kwargs: Any,
     ) -> ModelMeta:
         library = bool(namespace.pop("__bsonic_library__", False))
@@ -655,6 +663,7 @@ class ModelMeta(type):
             validate_reads=validate_reads,
             change_stream_images=change_stream_images,
             repository=repository,
+            store_none=store_none,
         )
         check_concrete_bases(where, model_bases)
         # The fields: the bases', then the class body's.
@@ -1197,7 +1206,9 @@ class Document(metaclass=ModelMeta, abstract=True):
 
     if TYPE_CHECKING:
 
-        def __init_subclass__(cls, *, abstract: bool = False, undeclared: Literal["keep", "forbid"] = ...) -> None:
+        def __init_subclass__(
+            cls, *, abstract: bool = False, undeclared: Literal["keep", "forbid"] = ..., store_none: bool = ...
+        ) -> None:
             """The class keywords (see :class:`Model`)."""
 
     else:
@@ -2054,6 +2065,13 @@ class Model(Document, _Persistence, abstract=True):
             subclasses of the model inherit unless they give their own. A model's repository is
             made as ``MyRepository(client, Model)``. Static type checkers keep inferring
             ``Repository[Model]`` for ``client.model(Model)``.
+        store_none: ``False`` leaves a ``None`` out of the stored document: the key of an
+            optional field that is ``None`` is not written (``save()`` and ``update()`` remove
+            it), and reads give ``None`` for a missing key as before. ``True`` (the default)
+            stores ``None`` as a null. Subclasses inherit it, and ``field(store_none=True)``
+            overrides it for one field. A field with a default other than ``None`` is refused
+            under ``store_none=False`` (reading would give the default for the missing key), and
+            embedded documents declare their own.
 
     Instances that a repository read or wrote are bound to it and write themselves through it:
     ``save()``, ``update()``, ``increment()``, ``add()``, ``refresh()`` and ``delete()`` call
@@ -2098,6 +2116,7 @@ class Model(Document, _Persistence, abstract=True):
             validate_reads: bool = ...,
             change_stream_images: bool = ...,
             repository: type[Repository[Any]] | None = None,
+            store_none: bool = ...,
         ) -> None:
             """The class keywords (see the class's documentation)."""
 

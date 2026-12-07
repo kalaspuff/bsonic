@@ -48,7 +48,7 @@ Repositories take conditions, sort keys and update actions
 | `User.age == 3` | `{"age": {"$eq": 3}}` |
 | `User.age != 3` | `{"age": {"$ne": 3}}`, which also matches a missing key |
 | `User.age.between(18, 65)` | `{"age": {"$gte": 18, "$lte": 65}}` |
-| `User.age == None`, `!= None` | `{"age": {"$eq": null}}`: null or missing; `$ne`: neither |
+| `User.age == None`, `!= None` | `{"age": {"$eq": null}}`: null or missing (so it finds the documents of a `store_none=False` model that leave `None` out); `$ne`: neither |
 | `User.age.is_in([...])`, `.not_in([...])` | `$in`, `$nin` |
 | `User.age.exists()`, `.not_exists()` | `$exists` |
 | `User.address.city == "Oslo"` | `{"address.city": {"$eq": "Oslo"}}` |

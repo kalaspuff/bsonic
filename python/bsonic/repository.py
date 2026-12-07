@@ -2346,6 +2346,8 @@ class Repository[M: _Persistence]:
                 else:
                     value = payload[0]()
             known[spec.name] = value
+            if value is None and spec.omit_none:
+                continue  # left out: reads give None
             inserts[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}")
         entity = _options(cls).entity
         if entity is not None:
@@ -2373,7 +2375,8 @@ class Repository[M: _Persistence]:
             filter: Equality on the fields of a unique index (``User.email == email``, or
                 ``(Member.org_id == org) & (Member.number == 7)``).
             values: Values of other fields for a new document, by field name, checked as
-                ``set_on_insert()`` checks them.
+                ``set_on_insert()`` checks them. A ``None`` for a field that leaves ``None`` out of
+                documents (``store_none=False``) leaves the key out of the new document.
 
         Returns:
             The instance, bound to this repository, and whether this call created it.
@@ -2416,6 +2419,9 @@ class Repository[M: _Persistence]:
                     raise ValueError(
                         f"get_or_create() of {name}: {key} has its value from the filter; leave out {key}="
                     )
+                field = path._field_spec()
+                if value is None and field is not None and field.omit_none:
+                    continue  # a None that the model leaves out: the new document has no key
                 actions.append(path.set_on_insert(value))
             update: dict[str, Any] = compile_update(actions, model).update if actions else {}
             inserts = update.setdefault("$setOnInsert", {})

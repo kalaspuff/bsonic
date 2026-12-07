@@ -413,6 +413,8 @@ pub struct Field {
     pub missing: Missing,
     /// Stored keys the field had before a rename, read when its key is missing.
     pub read_names: Vec<Box<[u8]>>,
+    /// A `None` value writes no key (`store_none=False`).
+    pub omit_none: bool,
 }
 
 /// Whether documents may hold keys that no field declares.
@@ -629,7 +631,7 @@ impl DocumentPlan {
 
     /// Defines the plan, once.
     ///
-    /// `fields`: `(attribute, stored key, kind, missing, read_names)` tuples, in declaration
+    /// `fields`: `(attribute, stored key, kind, missing, read_names[, omit_none])` tuples, in declaration
     /// order; `missing` is `("required",)`, `("empty",)`, `("value", value)`, `("factory",
     /// callable)`, `("factory_values", callable)` or `("computed",)` ([`Missing::Computed`]).
     /// `entities`: `(type attribute, {entity: plan}, fallback)` for a polymorphic model;
@@ -670,6 +672,7 @@ impl DocumentPlan {
             let kind = Kind::parse(&spec.get_item(2)?)?;
             let missing = parse_missing(&spec.get_item(3)?)?;
             let read_names: Vec<String> = spec.get_item(4)?.extract()?;
+            let omit_none = spec.len() > 5 && spec.get_item(5)?.extract::<bool>()?;
             if by_key.insert(key.clone().into_bytes().into_boxed_slice(), (position, false)).is_some() {
                 return Err(PyValueError::new_err(format!("{}: two fields are stored as {key:?}", self.name)));
             }
@@ -681,6 +684,7 @@ impl DocumentPlan {
                 kind,
                 missing,
                 read_names: read_names.iter().map(|old| old.as_bytes().into()).collect(),
+                omit_none,
             });
         }
         for (position, field) in parsed.iter().enumerate() {
