@@ -153,12 +153,7 @@ impl File {
     /// The file a files document describes. `length` and `chunkSize` may be stored as any number
     /// type (drivers store 64- and 32-bit integers; other tools doubles).
     pub fn from_document(document: &RawDocument) -> Result<Self> {
-        let id: RawBson = document
-            .get("_id")
-            .ok()
-            .flatten()
-            .ok_or_else(|| corrupt_document("it has no _id"))?
-            .into();
+        let id: RawBson = document.get("_id").ok().flatten().ok_or_else(|| corrupt_document("it has no _id"))?.into();
         let length = document.get("length").ok().flatten().and_then(whole_number);
         let chunk_size = document.get("chunkSize").ok().flatten().and_then(whole_number);
         let (Some(length), Some(chunk_size)) = (length, chunk_size) else {

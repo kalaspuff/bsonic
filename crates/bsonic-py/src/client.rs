@@ -164,7 +164,7 @@ impl PyCallStats {
 /// Without stats it is `future` itself: the future of a call is several KiB, and an `async`
 /// block that chose between the two would hold it twice (as what it captured, and as what it
 /// awaits), which the bridge then copies.
-fn observed<F: Future<Output = Deferred> + Send + 'static>(
+pub(crate) fn observed<F: Future<Output = Deferred> + Send + 'static>(
     stats: Option<PyRef<'_, PyCallStats>>,
     future: F,
 ) -> impl Future<Output = Deferred> + Send + 'static {
@@ -175,7 +175,7 @@ fn observed<F: Future<Output = Deferred> + Send + 'static>(
 }
 
 /// The outcome of a finished call, converted to Python on the event loop's thread.
-fn finish<T: Send + 'static>(
+pub(crate) fn finish<T: Send + 'static>(
     result: bsonic_core::Result<T>,
     convert: impl for<'py> FnOnce(Python<'py>, T) -> PyResult<Py<PyAny>> + Send + 'static,
 ) -> Deferred {
@@ -501,7 +501,7 @@ impl IndexArg<'_> {
 }
 
 /// The core session of `session` (a `CoreSession` of this process), if one is given.
-fn session_of(session: Option<PyRef<'_, PyCoreSession>>) -> PyResult<Option<Session>> {
+pub(crate) fn session_of(session: Option<PyRef<'_, PyCoreSession>>) -> PyResult<Option<Session>> {
     match session {
         None => Ok(None),
         Some(session) => {
@@ -545,11 +545,11 @@ fn parse_event_kinds(names: &[String]) -> PyResult<Vec<EventKind>> {
 pub struct PyCoreClient {
     client: Client,
     /// The process that created the client (a fork() child must create its own).
-    pid: u32,
+    pub(crate) pid: u32,
 }
 
 impl PyCoreClient {
-    fn client(&self) -> PyResult<Client> {
+    pub(crate) fn client(&self) -> PyResult<Client> {
         if std::process::id() != self.pid {
             return Err(ShutdownError::new_err(
                 "this bsonic client was created before fork(); create a new Client in the child process",

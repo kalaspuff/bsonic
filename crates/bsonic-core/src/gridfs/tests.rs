@@ -121,7 +121,9 @@ async fn ranges_read_only_the_chunks_they_need() {
     let bucket = bucket(&store);
     let bytes = data(100);
     let document = upload(&bucket, id(1), &bytes, 10).await;
-    for (start, end) in [(0, 100), (0, 0), (100, 100), (5, 5), (0, 10), (10, 20), (3, 97), (95, 100), (99, 100), (9, 11)] {
+    for (start, end) in
+        [(0, 100), (0, 0), (100, 100), (5, 5), (0, 10), (10, 20), (3, 97), (95, 100), (99, 100), (9, 11)]
+    {
         let read = download(&bucket, &document, Some((start, end))).await;
         assert_eq!(read, &bytes[start as usize..end as usize], "{start}..{end}");
     }
@@ -215,27 +217,33 @@ fn chunk_filter(n: i32) -> RawDocumentBuf {
 
 #[tokio::test]
 async fn chunks_that_do_not_fit_the_files_document_fail_the_download() {
-    let delete = |n: i32| async move |bucket: &Bucket| {
-        let request = DeleteRequest { filter: chunk_filter(n), many: false, options: Default::default() };
-        bucket.client.delete(&bucket.chunks, request, None).await.unwrap();
+    let delete = |n: i32| {
+        async move |bucket: &Bucket| {
+            let request = DeleteRequest { filter: chunk_filter(n), many: false, options: Default::default() };
+            bucket.client.delete(&bucket.chunks, request, None).await.unwrap();
+        }
     };
-    let set = |n: i32, update: RawDocumentBuf| async move |bucket: &Bucket| {
-        let request = UpdateRequest {
-            filter: chunk_filter(n),
-            update: Update::Document(update),
-            many: false,
-            upsert: false,
-            array_filters: None,
-            options: Default::default(),
-        };
-        assert_eq!(bucket.client.update(&bucket.chunks, request, None).await.unwrap().modified_count, 1);
+    let set = |n: i32, update: RawDocumentBuf| {
+        async move |bucket: &Bucket| {
+            let request = UpdateRequest {
+                filter: chunk_filter(n),
+                update: Update::Document(update),
+                many: false,
+                upsert: false,
+                array_filters: None,
+                options: Default::default(),
+            };
+            assert_eq!(bucket.client.update(&bucket.chunks, request, None).await.unwrap().modified_count, 1);
+        }
     };
-    let message = |n: u64, problem: &str| format!("the GridFS file in media.avatars.chunks is corrupt: chunk {n} of 3 {problem}");
+    let message =
+        |n: u64, problem: &str| format!("the GridFS file in media.avatars.chunks is corrupt: chunk {n} of 3 {problem}");
 
     assert_eq!(corrupt(delete(1)).await, (1, message(1, "is missing")));
     assert_eq!(corrupt(delete(2)).await, (2, message(2, "is missing")));
     assert_eq!(corrupt(delete(0)).await, (0, message(0, "is missing")));
-    let short = rawdoc! { "$set": { "data": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![1, 2] } } };
+    let short =
+        rawdoc! { "$set": { "data": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![1, 2] } } };
     assert_eq!(
         corrupt(set(1, short)).await,
         (1, message(1, "is 2 bytes, and the file's length and chunk size make it 10 bytes"))
@@ -243,7 +251,10 @@ async fn chunks_that_do_not_fit_the_files_document_fail_the_download() {
     assert_eq!(corrupt(set(2, rawdoc! { "$set": { "data": "text" } })).await, (2, message(2, "has no binary data")));
     assert_eq!(corrupt(set(1, rawdoc! { "$unset": { "n": "" } })).await, (1, message(1, "is missing")));
     // Chunk 1 numbered 0: two chunks 0, and no 1.
-    assert_eq!(corrupt(set(1, rawdoc! { "$set": { "n": 0 } })).await, (1, message(1, "comes after chunk 0, which is stored twice")));
+    assert_eq!(
+        corrupt(set(1, rawdoc! { "$set": { "n": 0 } })).await,
+        (1, message(1, "comes after chunk 0, which is stored twice"))
+    );
 }
 
 #[tokio::test]
@@ -263,7 +274,7 @@ async fn an_aborted_upload_deletes_its_chunks_and_nothing_else() {
     let other = upload(&bucket, id(2), &data(30), 10).await;
     let upload = bucket.upload(id(1), "a".to_owned(), None, 10, None).unwrap();
     upload.write(&data(35)).await.unwrap();
-    assert_eq!(upload.finish().unwrap(), true);
+    assert!(upload.finish().unwrap());
     upload.flush().await.unwrap();
     assert_eq!(chunks_of(&bucket, &id(1)).await.len(), 4);
     upload.abort().await.unwrap();
@@ -301,7 +312,9 @@ async fn an_id_taken_by_a_file_with_chunks_fails_at_the_first_chunk_and_deletes_
     let error = upload.close().await.unwrap_err();
     let ErrorKind::BulkWrite { write_errors, inserted, .. } = &error.kind else { panic!("{error:?}") };
     assert!(inserted.is_empty());
-    assert!(matches!(&write_errors[0].kind, ErrorKind::DuplicateKey { index_name: Some(name), .. } if name == CHUNKS_INDEX));
+    assert!(
+        matches!(&write_errors[0].kind, ErrorKind::DuplicateKey { index_name: Some(name), .. } if name == CHUNKS_INDEX)
+    );
     assert_eq!(upload.settle().await, (Stored::No, Stored::No));
     // An abort after the failure deletes nothing of the other file.
     upload.abort().await.unwrap();
@@ -332,15 +345,69 @@ async fn a_failed_write_ends_the_upload_and_leaves_its_chunks() {
     assert!(upload.finish().unwrap());
     upload.flush().await.unwrap();
     // Not a retryable error: the client does not send it again.
-    store.inject_fault(Fault { commands: vec!["insert".into()], times: Some(1), error_code: Some(2), ..Fault::default() });
+    store.inject_fault(Fault {
+        commands: vec!["insert".into()],
+        times: Some(1),
+        error_code: Some(2),
+        ..Fault::default()
+    });
     let error = upload.insert_file().await.unwrap_err();
     assert_eq!(error.code, Some(2));
     let refused = upload.insert_file().await.unwrap_err();
     assert_eq!(refused.kind, ErrorKind::InvalidArgument);
-    assert!(refused.message.contains("a write of this GridFS upload failed (insert_one: command)"), "{}", refused.message);
+    assert!(
+        refused.message.contains("a write of this GridFS upload failed (insert_one: command)"),
+        "{}",
+        refused.message
+    );
     // Its chunks stay, orphaned: nothing finds them without a files document.
     assert_eq!(chunks_of(&bucket, &id(1)).await.len(), 2);
     assert!(bucket.find_file(&id(1), None).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_unknown_outcome_whose_chunks_were_stored_is_deleted_by_the_abort() {
+    let store = store();
+    let bucket = bucket(&store);
+    let upload = bucket.upload(id(1), "a".to_owned(), None, 10, None).unwrap();
+    upload.take(&data(30)).unwrap();
+    // Applied, and its answer lost (the retry too).
+    store.inject_fault(Fault {
+        commands: vec!["insert".into()],
+        times: Some(2),
+        lose_response: true,
+        ..Fault::default()
+    });
+    let error = upload.flush().await.unwrap_err();
+    assert!(matches!(error.kind, ErrorKind::OutcomeUnknown { .. }), "{error:?}");
+    assert_eq!(upload.settle().await, (Stored::Maybe, Stored::No));
+    assert_eq!(chunks_of(&bucket, &id(1)).await.len(), 3);
+    assert!(upload.owns_chunks().await.unwrap());
+    upload.abort().await.unwrap();
+    assert!(chunks_of(&bucket, &id(1)).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_outcome_never_deletes_the_chunks_of_another_file_with_the_id() {
+    let store = store();
+    let bucket = bucket(&store);
+    let existing = upload(&bucket, id(1), &data(30), 10).await;
+    let upload = bucket.upload(id(1), "again".to_owned(), None, 10, None).unwrap();
+    upload.take(&data(30)).unwrap();
+    // Not applied (the connection closed before it ran), and nothing says so.
+    store.inject_fault(Fault {
+        commands: vec!["insert".into()],
+        times: Some(2),
+        close_connection: true,
+        ..Fault::default()
+    });
+    let error = upload.flush().await.unwrap_err();
+    assert!(matches!(error.kind, ErrorKind::OutcomeUnknown { .. }), "{error:?}");
+    assert_eq!(upload.settle().await.0, Stored::Maybe);
+    // Chunk 0 of the id is the other file's: the upload stored none.
+    assert!(!upload.owns_chunks().await.unwrap());
+    upload.abort().await.unwrap();
+    assert_eq!(download(&bucket, &existing, None).await, data(30));
 }
 
 #[tokio::test(start_paused = true)]

@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use super::{BATCH_BYTES, Bucket, MAX_CHUNK_SIZE, equal_to, in_task};
-use crate::backend::{DeleteRequest, Namespace};
+use crate::backend::{DeleteRequest, FindRequest, Namespace};
 use crate::error::{Error, ErrorKind, Result};
 use crate::{Client, Session, oid};
 
@@ -80,6 +80,8 @@ struct State {
     failure: Option<Error>,
     chunks: Stored,
     file: Stored,
+    /// The `_id` of its chunk 0, once it is built.
+    first_chunk: Option<[u8; 12]>,
     /// The `uploadDate` of the files document, once it is built.
     upload_date: Option<bson::DateTime>,
 }
@@ -151,6 +153,7 @@ impl Upload {
             failure: None,
             chunks: Stored::No,
             file: Stored::No,
+            first_chunk: None,
             upload_date: None,
         };
         Ok(Self {
@@ -366,8 +369,32 @@ impl Upload {
         Ok(())
     }
 
+    /// Whether the chunks stored under the file's id are the upload's (`find_one` of chunk 0):
+    /// its chunk 0 is the upload's, or there is none. Chunks are written in order, each batch
+    /// stopping at its first refused chunk, so the upload that stored chunk 0 stored every chunk
+    /// of the id; another file's chunk 0 means that the upload stored none. An upload whose first
+    /// write's outcome is unknown ([`Stored::Maybe`]) checks this before
+    /// [`Upload::delete_chunks`]: its write may have been refused because the id is another
+    /// file's.
+    pub async fn owns_chunks(&self) -> Result<bool> {
+        let Some(first) = self.inner.state.lock().first_chunk else { return Ok(false) };
+        let mut filter = equal_to(cstr!("files_id"), &self.inner.id);
+        filter.append(cstr!("n"), rawdoc! { "$eq": 0 });
+        let request =
+            FindRequest { filter, projection: Some(rawdoc! { "_id": 1 }), limit: Some(1), ..FindRequest::default() };
+        let found = self.inner.client.find_one(&self.inner.chunks, request, self.inner.session.as_ref()).await?;
+        Ok(match found {
+            None => true,
+            Some(document) => match document.get("_id") {
+                Ok(Some(bson::RawBsonRef::ObjectId(id))) => id.bytes() == first,
+                _ => false,
+            },
+        })
+    }
+
     /// Deletes the upload's chunks (`delete_many` of its `files_id`). Call it once the upload is
-    /// settled.
+    /// settled, when it stored chunks ([`Stored::Yes`], or [`Stored::Maybe`] and
+    /// [`Upload::owns_chunks`]): every chunk of the id is then the upload's.
     pub async fn delete_chunks(&self) -> Result<()> {
         let filter = equal_to(cstr!("files_id"), &self.inner.id);
         let request = DeleteRequest { filter, many: true, options: Default::default() };
@@ -402,7 +429,12 @@ impl Upload {
         if file != Stored::No {
             self.delete_file().await?;
         }
-        if chunks != Stored::No {
+        let owned = match chunks {
+            Stored::No => false,
+            Stored::Maybe => self.owns_chunks().await?,
+            Stored::Yes => true,
+        };
+        if owned {
             self.delete_chunks().await?;
         }
         Ok(())
@@ -432,9 +464,13 @@ impl Inner {
         let size = 4 + (1 + 4 + 12) + self.files_id.len() + (1 + 2 + 4) + (1 + 5 + 4 + 1 + data.len()) + 1;
         let mut bytes = Vec::with_capacity(size);
         bytes.extend_from_slice(&(size as i32).to_le_bytes());
+        let id = oid::generate();
+        if state.next_n == 0 {
+            state.first_chunk = Some(id);
+        }
         bytes.push(0x07);
         bytes.extend_from_slice(b"_id\0");
-        bytes.extend_from_slice(&oid::generate());
+        bytes.extend_from_slice(&id);
         bytes.extend_from_slice(&self.files_id);
         bytes.push(0x10);
         bytes.extend_from_slice(b"n\0");

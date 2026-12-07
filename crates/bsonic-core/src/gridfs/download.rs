@@ -249,7 +249,10 @@ impl Download {
                 if data.len() as u64 != expected {
                     return Err(self.corrupt(
                         n,
-                        &format!("is {} bytes, and the file's length and chunk size make it {expected} bytes", data.len()),
+                        &format!(
+                            "is {} bytes, and the file's length and chunk size make it {expected} bytes",
+                            data.len()
+                        ),
                     ));
                 }
                 // Cut to the range: the first chunk may start later, the last end sooner.

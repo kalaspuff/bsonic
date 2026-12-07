@@ -6,6 +6,7 @@
 
 from collections.abc import (
     Awaitable,
+    Buffer,
     Callable,
     Coroutine,
     ItemsView,
@@ -663,6 +664,62 @@ class CoreSession:
     def commit_transaction(self, *, stats: CallStats | None = None) -> Awaitable[None]: ...
     def abort_transaction(self, *, stats: CallStats | None = None) -> Awaitable[None]: ...
     def end(self) -> Awaitable[None]: ...
+
+#: What a GridFS upload may have stored: ``"no"``, ``"maybe"`` or ``"yes"``.
+type Stored = Literal["no", "maybe", "yes"]
+
+@final
+class CoreGridFSUpload:
+    """The upload of one GridFS file (``bsonic_core::gridfs::Upload``)."""
+
+    def __new__(
+        cls,
+        client: CoreClient,
+        database: str,
+        bucket: str,
+        id: object,
+        filename: str,
+        *,
+        chunk_size: int,
+        metadata: Mapping[str, Any] | None = None,
+        session: CoreSession | None = None,
+    ) -> Self: ...
+    @property
+    def id(self) -> Any: ...
+    @property
+    def length(self) -> int: ...
+    @property
+    def chunk_size(self) -> int: ...
+    def take(self, data: Buffer, start: int = 0, end: int | None = None) -> bool: ...
+    def finish(self) -> bool: ...
+    def flush(self, *, stats: CallStats | None = None) -> Awaitable[None]: ...
+    def insert_file(self, *, stats: CallStats | None = None) -> Awaitable[Document]: ...
+    def discard(self) -> None: ...
+    def settle(self) -> Awaitable[tuple[Stored, Stored]]: ...
+    def delete_file(self, *, stats: CallStats | None = None) -> Awaitable[None]: ...
+    def owns_chunks(self, *, stats: CallStats | None = None) -> Awaitable[bool]: ...
+    def delete_chunks(self, *, stats: CallStats | None = None) -> Awaitable[None]: ...
+
+@final
+class CoreGridFSDownload:
+    """The download of a GridFS file, or of a range of its bytes (``bsonic_core::gridfs::Download``)."""
+
+    @staticmethod
+    def open(
+        client: CoreClient,
+        database: str,
+        bucket: str,
+        id: object,
+        length: int,
+        chunk_size: int,
+        *,
+        start: int | None = None,
+        end: int | None = None,
+        session: CoreSession | None = None,
+        stats: CallStats | None = None,
+    ) -> Awaitable[tuple[list[bytes], CoreGridFSDownload | None]]: ...
+    def next_chunks(self, *, stats: CallStats | None = None) -> Awaitable[list[bytes] | None]: ...
+    def close(self) -> None: ...
 
 @final
 class RawBatch:
