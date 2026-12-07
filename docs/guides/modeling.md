@@ -645,7 +645,8 @@ OpenTelemetry as the delete's.
 **On a standalone server**, which has no transactions, a delete that rules apply to raises
 `UnsupportedTopologyError` before anything runs. `atomic=False` applies them without a
 transaction: the `"deny"` rules are checked first, then the document is deleted, then the other
-rules are written, and a failure part way leaves what was written. Development servers are best run
+rules are written, and a failure part way leaves what was written: the error that follows the
+delete has a note saying what was deleted and that its rules were not all applied. Development servers are best run
 as a single-node replica set ([Deployment](deployment.md)), where deletes behave as in production.
 
 **The rules come from the models that exist.** The rule of `Book.author` is known once the class
@@ -653,8 +654,9 @@ as a single-node replica set ([Deployment](deployment.md)), where deletes behave
 importing the module of `Book` would not apply it. Import the modules of the models as the
 application, a worker or a script starts, with `bsonic.import_models("myapp.models")` (a package
 with every module under it; it returns the models), as [Deployment](deployment.md#models-and-their-modules)
-shows. A model that declares a rule and names a class that is not defined makes deletes raise
-`TypeError` until it is, rather than skip its rule.
+shows. A model that declares a rule and whose fields cannot be resolved (it names a class that is
+not defined, or a type without a codec) makes deletes raise `TypeError` until they can, rather than
+skip its rule.
 
 **What may declare one.** A model's own field of references (`Ref[M]`, `Ref[M] | None`, a list,
 tuple or set of them; an abstract base may declare it for its models). Refused when the class is
