@@ -785,8 +785,16 @@ async def delete_many(
                 )
             raise
     if count < len(ids):  # some changed since they were read and were kept: only the rules of those it deleted
-        applying = Applying(client, session, method, model)
-        await applying.plan(model, await _gone(repository, ids))
+        try:
+            applying = Applying(client, session, method, model)
+            await applying.plan(model, await _gone(repository, ids))
+        except Exception as error:
+            error.add_note(
+                f"atomic=False: {count} {model.__name__} documents were deleted, and the delete rules of their "
+                "references were not applied: the references to them remain (a delete again with the same filter "
+                "finds nothing to delete)"
+            )
+            raise
     await _write_after(applying, f"{count} {model.__name__} documents were deleted")
     return count
 
