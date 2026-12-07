@@ -1251,6 +1251,14 @@ def test_a_factory_after_an_invalid_earlier_field_still_checks_a_value_given_for
     assert sorted(problem.path for problem in error.value.errors) == ["a", "b"]
 
 
+def test_a_document_that_does_not_fit_reports_its_problems_not_the_factorys_key_error() -> None:
+    # `start` is missing and `days` is of the wrong type: the factories that read them do not run.
+    with pytest.raises(bsonic.DocumentDecodeError) as error:
+        Stay.from_document({"_id": ObjectId(), "days": "many"})
+    assert "start" in str(error.value)
+    assert not isinstance(error.value.__cause__, KeyError)
+
+
 def test_a_subclass_that_redeclares_a_field_gives_the_factory_its_values() -> None:
     booking = LongStay(start=JAN_1)
     assert booking.days == 14

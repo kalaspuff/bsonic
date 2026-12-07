@@ -815,6 +815,8 @@ impl<'py> Decoder<'py> {
                     Missing::Empty | Missing::Computed => {}
                     Missing::Value(value) => self.values[slot] = Some(value.bind(py).clone()),
                     Missing::Factory(factory) => self.values[slot] = Some(factory.bind(py).call0()?),
+                    // The document does not fit already: the factory would read what is not there.
+                    Missing::FactoryValues(_) if !problems.is_empty() => {}
                     Missing::FactoryValues(factory) => {
                         // The values of the fields before this one, as they read (defaults included).
                         let earlier = PyDict::new(py);

@@ -665,3 +665,12 @@ async def test_an_upsert_whose_default_reads_a_field_it_does_not_know_says_so(mo
     new_id = bsonic.ObjectId()  # naming the field the default derives from lets the upsert insert
     await repository.update(new_id, Plan.starts_at.set(start), Plan.ends_at.set_on_insert(start), upsert=True)
     assert (await repository.get_or_raise(new_id)).ends_at == start
+
+
+async def test_an_upsert_whose_default_reads_what_the_filter_fixes_says_what_it_does_not_give(
+    models: bsonic.Client,
+) -> None:
+    repository = models.model(Plan)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    with pytest.raises(ValueError, match=r"the default of ends_at reads 'starts_at', which an upsert does not give it"):
+        await repository.update_many(Plan.starts_at == start, Plan.months.set(2), upsert=True)

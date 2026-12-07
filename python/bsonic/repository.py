@@ -130,6 +130,15 @@ def _token() -> str:
     return secrets.token_hex(8)
 
 
+def _unknown_value(cls: type, name: str, error: KeyError) -> str:
+    """The refusal of an upsert whose default reads a value that the write does not give it."""
+    return (
+        f"upsert of {cls.__name__}: the default of {name} reads {error}, which an upsert does not give it (it "
+        "knows the fields it completes before this one, not the id, the filter's equalities or what the actions "
+        f"set): give {name} with an action ({cls.__name__}.{name}.set_on_insert(...)) or create the document first"
+    )
+
+
 def _model_of_class(cls: type) -> type | None:
     """The model of a repository class: its ``model``, or ``M`` of a ``Repository[M]`` base."""
     for klass in cls.__mro__:
@@ -2307,7 +2316,10 @@ class Repository[M: _Persistence]:
             if value is MISSING and spec.role == "id":  # an upsert by filter: a new id, as the constructor makes
                 info = spec.info
                 if info.default_factory is not None:
-                    value = info.default_factory({}) if info.factory_values else info.default_factory()  # type: ignore[call-arg]
+                    try:
+                        value = info.default_factory({}) if info.factory_values else info.default_factory()  # type: ignore[call-arg]
+                    except KeyError as error:
+                        raise ValueError(_unknown_value(cls, spec.name, error)) from None
                 elif info.default is not MISSING:
                     value = info.default
                 else:
@@ -2330,11 +2342,7 @@ class Repository[M: _Persistence]:
                     try:
                         value = payload[0](dict(known))
                     except KeyError as error:
-                        raise ValueError(
-                            f"upsert of {cls.__name__}: the default of {spec.name} reads {error}, whose value the "
-                            f"write does not know: give {spec.name} with an action "
-                            f"({cls.__name__}.{spec.name}.set_on_insert(...)) or create the document first"
-                        ) from None
+                        raise ValueError(_unknown_value(cls, spec.name, error)) from None
                 else:
                     value = payload[0]()
             known[spec.name] = value
