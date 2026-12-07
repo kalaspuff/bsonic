@@ -560,3 +560,23 @@ def test_the_guides_check_builds_a_program_of_each_page() -> None:
     # Statements and functions run in the async function, where `await` works.
     assert "    note = await f()" in body
     assert "    def helper() -> int:" in body
+
+
+def test_the_soak_test_tells_a_steady_state_from_a_leak() -> None:
+    soak = load("soak")
+
+    def samples(objects: list[int], rss: list[float], in_flight: int = 0) -> list[object]:
+        return [
+            soak.Sample(index * 1000, float(index), rss[index], count, 10, 4, 1, in_flight, 0, 1)
+            for index, count in enumerate(objects)
+        ]
+
+    bounds = soak.Bounds()
+    steady = samples([40_000, 44_000, 44_010, 44_005, 44_012, 44_011], [50, 60, 61, 61, 62, 61])
+    assert soak._check(steady, 1, bounds) == []
+    growing = samples([40_000, 44_000, 44_500, 45_000, 45_600, 46_200, 46_900], [50, 60, 60, 60, 60, 60, 60])
+    assert any("grew at every checkpoint" in problem for problem in soak._check(growing, 1, bounds))
+    swelling = samples([40_000, 44_000, 44_000, 44_000], [50, 60, 90, 200])
+    assert any("RSS grew by" in problem for problem in soak._check(swelling, 1, bounds))
+    stuck = samples([40_000, 44_000, 44_000], [50, 60, 60], in_flight=2)
+    assert any("calls in flight" in problem for problem in soak._check(stuck, 1, bounds))
