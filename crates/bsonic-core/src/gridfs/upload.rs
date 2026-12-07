@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use bson::{RawBson, RawDocumentBuf, cstr, rawdoc};
+use bson::{RawArrayBuf, RawBson, RawDocumentBuf, cstr, rawdoc};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use super::{BATCH_BYTES, Bucket, MAX_CHUNK_SIZE, equal_to, in_task};
-use crate::backend::{DeleteRequest, FindRequest, Namespace};
+use crate::backend::{DeleteRequest, Namespace};
 use crate::error::{Error, ErrorKind, Result};
 use crate::{Client, Session, oid};
 
@@ -17,6 +17,9 @@ const MAX_BATCH_CHUNKS: usize = 100_000;
 
 /// The largest `n` a chunk can have (an `Int32`, as the specification stores it).
 const MAX_N: u64 = i32::MAX as u64;
+
+/// The most chunks an abort deletes in one `delete` (their `_id`s in an `$in`: about 1.9 MB).
+pub const DELETE_BATCH_CHUNKS: usize = 100_000;
 
 /// Whether an upload's chunks, or its files document, are stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,8 +83,12 @@ struct State {
     failure: Option<Error>,
     chunks: Stored,
     file: Stored,
-    /// The `_id` of its chunk 0, once it is built.
-    first_chunk: Option<[u8; 12]>,
+    /// The `_id`s of the chunks handed to a write, in order: what an abort deletes.
+    sent: Vec<[u8; 12]>,
+    /// How many of them an abort deleted.
+    deleted: usize,
+    /// The most chunks a delete takes ([`DELETE_BATCH_CHUNKS`]; fewer in tests).
+    delete_batch: usize,
     /// The `uploadDate` of the files document, once it is built.
     upload_date: Option<bson::DateTime>,
 }
@@ -116,9 +123,10 @@ struct Inner {
 /// its end (within the client's `timeout`), and the upload records what it stored, which
 /// [`Upload::settle`] waits for. A write that fails ends the upload: what it stored stays, as the
 /// GridFS specification has it (orphaned chunks, which no download finds). [`Upload::abort`]
-/// deletes what the upload stored: its chunks (`files_id`), and its files document when one may
-/// have been written (by its id and its `uploadDate`, so that the document of another file with
-/// that id is never deleted).
+/// deletes what the upload stored: the chunks it sent (by their `_id`s, so that the chunks of
+/// another file with that id are never deleted, even in a bucket without the unique index of the
+/// chunks), and its files document when one may have been written (by its id and its
+/// `uploadDate`, for the same reason).
 #[derive(Clone, Debug)]
 pub struct Upload {
     inner: Arc<Inner>,
@@ -153,7 +161,9 @@ impl Upload {
             failure: None,
             chunks: Stored::No,
             file: Stored::No,
-            first_chunk: None,
+            sent: Vec::new(),
+            deleted: 0,
+            delete_batch: DELETE_BATCH_CHUNKS,
             upload_date: None,
         };
         Ok(Self {
@@ -267,12 +277,15 @@ impl Upload {
             }
             state.writing = true;
             state.ready_bytes = 0;
-            std::mem::take(&mut state.ready)
+            let documents = std::mem::take(&mut state.ready);
+            state.sent.extend(documents.iter().map(chunk_id));
+            documents
         };
         let inner = Arc::clone(&self.inner);
         in_task(async move {
+            let writing = Writing::new(&inner, false);
             let result = inner.client.insert_many(&inner.chunks, documents, true, inner.session.as_ref()).await;
-            inner.ended(|state| match &result {
+            writing.ended(|state| match &result {
                 Ok(_) => state.chunks = Stored::Yes,
                 Err(error) => {
                     state.chunks = state.chunks.max(Stored::by_failed(error));
@@ -309,8 +322,9 @@ impl Upload {
         let inner = Arc::clone(&self.inner);
         let written = document.clone();
         in_task(async move {
+            let writing = Writing::new(&inner, true);
             let result = inner.client.insert_one(&inner.files, written, inner.session.as_ref()).await;
-            inner.ended(|state| match &result {
+            writing.ended(|state| match &result {
                 Ok(_) => {
                     state.file = Stored::Yes;
                     state.phase = Phase::Written;
@@ -369,38 +383,35 @@ impl Upload {
         Ok(())
     }
 
-    /// Whether the chunks stored under the file's id are the upload's (`find_one` of chunk 0):
-    /// its chunk 0 is the upload's, or there is none. Chunks are written in order, each batch
-    /// stopping at its first refused chunk, so the upload that stored chunk 0 stored every chunk
-    /// of the id; another file's chunk 0 means that the upload stored none. An upload whose first
-    /// write's outcome is unknown ([`Stored::Maybe`]) checks this before
-    /// [`Upload::delete_chunks`]: its write may have been refused because the id is another
-    /// file's.
-    pub async fn owns_chunks(&self) -> Result<bool> {
-        let Some(first) = self.inner.state.lock().first_chunk else { return Ok(false) };
-        let mut filter = equal_to(cstr!("files_id"), &self.inner.id);
-        filter.append(cstr!("n"), rawdoc! { "$eq": 0 });
-        let request =
-            FindRequest { filter, projection: Some(rawdoc! { "_id": 1 }), limit: Some(1), ..FindRequest::default() };
-        let found = self.inner.client.find_one(&self.inner.chunks, request, self.inner.session.as_ref()).await?;
-        Ok(match found {
-            None => true,
-            Some(document) => match document.get("_id") {
-                Ok(Some(bson::RawBsonRef::ObjectId(id))) => id.bytes() == first,
-                _ => false,
-            },
-        })
-    }
-
-    /// Deletes the upload's chunks (`delete_many` of its `files_id`). Call it once the upload is
-    /// settled, when it stored chunks ([`Stored::Yes`], or [`Stored::Maybe`] and
-    /// [`Upload::owns_chunks`]): every chunk of the id is then the upload's.
-    pub async fn delete_chunks(&self) -> Result<()> {
-        let filter = equal_to(cstr!("files_id"), &self.inner.id);
-        let request = DeleteRequest { filter, many: true, options: Default::default() };
-        self.inner.client.delete(&self.inner.chunks, request, self.inner.session.as_ref()).await?;
-        self.inner.state.lock().chunks = Stored::No;
-        Ok(())
+    /// Deletes the chunks the upload sent (`delete` of their `_id`s and `files_id`), at most
+    /// [`DELETE_BATCH_CHUNKS`] of them, and returns whether some are left for the next call. Call
+    /// it once the upload is settled, when its chunks may be stored ([`Stored::Maybe`] or
+    /// [`Stored::Yes`]). It never deletes the chunks of another file with the same id: a write
+    /// refused because the id is taken, or chunks written beside another file's in a bucket
+    /// without the unique index of the chunks, leave that file's chunks as they are.
+    pub async fn delete_chunks(&self) -> Result<bool> {
+        let (ids, end) = {
+            let state = self.inner.state.lock();
+            let end = state.sent.len().min(state.deleted + state.delete_batch);
+            let mut ids = RawArrayBuf::new();
+            for id in &state.sent[state.deleted..end] {
+                ids.push(bson::oid::ObjectId::from_bytes(*id));
+            }
+            (ids, end)
+        };
+        if !ids.is_empty() {
+            let mut filter = equal_to(cstr!("files_id"), &self.inner.id);
+            filter.append(cstr!("_id"), rawdoc! { "$in": ids });
+            let request = DeleteRequest { filter, many: true, options: Default::default() };
+            self.inner.client.delete(&self.inner.chunks, request, self.inner.session.as_ref()).await?;
+        }
+        let mut state = self.inner.state.lock();
+        state.deleted = state.deleted.max(end);
+        let left = state.deleted < state.sent.len();
+        if !left {
+            state.chunks = Stored::No;
+        }
+        Ok(left)
     }
 
     /// Takes `data` and writes the chunks it completes, a batch at a time.
@@ -429,13 +440,8 @@ impl Upload {
         if file != Stored::No {
             self.delete_file().await?;
         }
-        let owned = match chunks {
-            Stored::No => false,
-            Stored::Maybe => self.owns_chunks().await?,
-            Stored::Yes => true,
-        };
-        if owned {
-            self.delete_chunks().await?;
+        if chunks != Stored::No {
+            while self.delete_chunks().await? {}
         }
         Ok(())
     }
@@ -449,6 +455,27 @@ impl Upload {
 
     pub(super) fn writing(&self) -> bool {
         self.inner.state.lock().writing
+    }
+
+    pub(super) fn set_delete_batch(&self, chunks: usize) {
+        self.inner.state.lock().delete_batch = chunks;
+    }
+
+    /// A write of the chunks that are ready whose task panics before it ends.
+    pub(super) async fn panicking_write(&self) -> Result<()> {
+        {
+            let mut state = self.inner.state.lock();
+            state.writing = true;
+            let ready = std::mem::take(&mut state.ready);
+            state.sent.extend(ready.iter().map(chunk_id));
+        }
+        let inner = Arc::clone(&self.inner);
+        in_task(async move {
+            let _writing = Writing::new(&inner, false);
+            std::hint::black_box(None::<()>).expect("a GridFS write task that panics, as a test asks");
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -465,9 +492,6 @@ impl Inner {
         let mut bytes = Vec::with_capacity(size);
         bytes.extend_from_slice(&(size as i32).to_le_bytes());
         let id = oid::generate();
-        if state.next_n == 0 {
-            state.first_chunk = Some(id);
-        }
         bytes.push(0x07);
         bytes.extend_from_slice(b"_id\0");
         bytes.extend_from_slice(&id);
@@ -514,6 +538,53 @@ impl Inner {
         }
         self.settled.notify_waiters();
     }
+}
+
+/// A write of an upload that is running: it records how the write ended, or, if the write's task
+/// is dropped before it ends (it panicked, or the runtime shut down), that its outcome is unknown,
+/// so that [`Upload::settle`] and those waiting for it never wait for good.
+struct Writing {
+    /// `None` once the write ended.
+    inner: Option<Arc<Inner>>,
+    /// A write of the files document, not of chunks.
+    of_file: bool,
+}
+
+impl Writing {
+    fn new(inner: &Arc<Inner>, of_file: bool) -> Self {
+        Self { inner: Some(Arc::clone(inner)), of_file }
+    }
+
+    fn ended(mut self, record: impl FnOnce(&mut State)) {
+        if let Some(inner) = self.inner.take() {
+            inner.ended(record);
+        }
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.take() else { return };
+        let of_file = self.of_file;
+        inner.ended(|state| {
+            if of_file {
+                state.file = state.file.max(Stored::Maybe);
+            } else {
+                state.chunks = state.chunks.max(Stored::Maybe);
+            }
+            if state.failure.is_none() {
+                state.failure = Some(Error::new(ErrorKind::Other, "a write of the GridFS upload ended unexpectedly"));
+            }
+        });
+    }
+}
+
+/// The `_id` of a chunk's document, which [`Inner::add_chunk`] writes first (after the length,
+/// the type and the key: bytes 9 to 21).
+fn chunk_id(document: &RawDocumentBuf) -> [u8; 12] {
+    let mut id = [0; 12];
+    id.copy_from_slice(&document.as_bytes()[9..21]);
+    id
 }
 
 impl State {
