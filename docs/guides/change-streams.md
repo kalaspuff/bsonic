@@ -170,6 +170,13 @@ async with orders.watch(max_await_time=5) as stream:
 Leaving `async with`, `await stream.close()` and garbage collection close the stream on the
 server.
 
+An event with a string that is not valid UTF-8 (a document that another writer's driver stored)
+cannot be read as a dict: reading it raises `InvalidResponseError`, and the stream goes on after
+it. The events around it, in the same batch too, are read, and `stream.resume_token` is past it,
+so a loop that catches the error and continues loses nothing else. A model's stream raises
+`ChangeDecodeError` for the same event, as for any change that does not fit its model, and
+`watch_raw_batches()` hands the bytes over.
+
 ## Choosing what is reported
 
 A pipeline after the change stream stage filters and reshapes the events: `$match`, `$project`,

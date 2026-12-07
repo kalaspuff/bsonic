@@ -14,20 +14,24 @@ UNREACHABLE = "mongodb://127.0.0.1:1/"
 
 
 class ScriptedStream:
-    """Stands in for the native change stream: returns the scripted batches, then ends."""
+    """Stands in for the native change stream: returns the scripted batches (as raw ones), then ends."""
 
-    def __init__(self, *batches: tuple[list[dict[str, Any]], dict[str, Any] | None]) -> None:
+    def __init__(self, *batches: tuple[Any, dict[str, Any] | None]) -> None:
         self.batches = list(batches)
         self.exhausted = False
         self.closed = False
 
-    async def next_batch(self, *, stats: object = None) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    async def next_batch(self, *, stats: object = None) -> tuple[_core.RawBatch, dict[str, Any] | None]:
         if not self.batches:
             self.exhausted = True
-            return [], None
-        batch = self.batches.pop(0)
+            return _core.RawBatch.from_documents([]), None
+        events, token = self.batches.pop(0)
         self.exhausted = not self.batches
-        return batch
+        if isinstance(events, _core.RawBatch):
+            return events, token
+        return _core.RawBatch.from_documents(
+            [item if isinstance(item, bytes) else bytes(_core.encode(item)) for item in events]
+        ), token
 
     def close(self) -> None:
         self.closed = True
@@ -81,7 +85,7 @@ async def test_a_raw_stream_moves_its_token_past_a_batch_once_it_returned_it() -
 
     client = bsonic.Client(UNREACHABLE)
     # A start in the past: the opening's batch holds changes, the last of them an invalidation.
-    native = ScriptedStream((batch(1, 2), {"_data": "after-2"}))  # type: ignore[arg-type]
+    native = ScriptedStream((batch(1, 2), {"_data": "after-2"}))
 
     async def open_stream() -> Any:
         return native
@@ -146,3 +150,63 @@ def test_arguments_are_checked_before_anything_is_sent() -> None:
     with pytest.raises(ValueError, match="batch_size"):
         items.watch(batch_size=0)
     assert repr(items.watch_raw_batches()) == "<bsonic.RawBatchChangeStream not started>"
+
+
+def unreadable(number: int) -> bytes:
+    """The BSON of an event whose document holds a string that is not valid UTF-8."""
+    data = bytes(_core.encode({**event(number), "fullDocument": {"_id": number, "title": "MARKER"}}))
+    assert b"MARKER" in data
+    return data.replace(b"MARKER", b"ab\xff\xfe!!")
+
+
+def raw_scripted(*batches: tuple[list[bytes], dict[str, Any] | None]) -> bsonic.ChangeStream:
+    native = ScriptedStream(*batches)
+
+    async def open_stream() -> Any:
+        return native
+
+    return bsonic.ChangeStream(bsonic.Client(UNREACHABLE), open_stream)
+
+
+def encoded(number: int) -> bytes:
+    return bytes(_core.encode(event(number)))
+
+
+async def test_an_event_that_is_not_valid_utf8_fails_its_own_read_and_the_stream_goes_on() -> None:
+    stream = raw_scripted(
+        ([], {"_data": "start"}),
+        ([encoded(1), unreadable(2), encoded(3)], {"_data": "after-3"}),
+        ([unreadable(4)], {"_data": "after-4"}),
+        ([encoded(5)], {"_data": "after-5"}),
+    )
+    await stream.start()
+    assert (await anext(stream))["documentKey"] == {"_id": 1}
+    assert stream.resume_token == {"_data": "event-1"}
+    with pytest.raises(bsonic.InvalidResponseError, match=r"a change event cannot be read.*goes on after it"):
+        await anext(stream)
+    assert stream.resume_token == {"_data": "event-2"}  # past the event that failed
+    assert (await anext(stream))["documentKey"] == {"_id": 3}  # the event after it in the batch is read
+    assert stream.resume_token == {"_data": "after-3"}
+    with pytest.raises(bsonic.InvalidResponseError):  # a batch that holds nothing else
+        await anext(stream)
+    assert stream.resume_token == {"_data": "after-4"}
+    assert stream.alive
+    assert [change["documentKey"]["_id"] async for change in stream] == [5]
+    assert stream.resume_token == {"_data": "after-5"}
+
+
+async def test_try_next_raises_for_an_unreadable_event_and_reads_on() -> None:
+    stream = raw_scripted(([unreadable(1), encoded(2)], {"_data": "after-2"}))
+    with pytest.raises(bsonic.InvalidResponseError):
+        await stream.try_next()
+    change = await stream.try_next()
+    assert change is not None
+    assert change["documentKey"] == {"_id": 2}
+    assert stream.resume_token == {"_data": "after-2"}
+
+
+async def test_the_opening_batch_of_a_stream_resumed_at_an_unreadable_event_does_not_fail_start() -> None:
+    stream = raw_scripted(([unreadable(1)], {"_data": "after-1"}))
+    await stream.start()  # the error comes with the event, not with opening the stream
+    with pytest.raises(bsonic.InvalidResponseError):
+        await anext(stream)
