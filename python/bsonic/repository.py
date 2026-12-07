@@ -3337,23 +3337,51 @@ async def _run_hooks(
             return
     # In after_save hooks, changed() answers what the write sent (the instance matches it now).
     token = _JUST_SAVED.set((instance, write)) if write is not None and kind == "after_save" else None
+    # A before_* hook that raises stops the write and the hooks after it. An after_* hook runs once
+    # the write was applied: one that raises does not keep the others (an audit after a cache
+    # eviction) from running, and the first error is raised after them, saying so.
+    after = kind.startswith("after_")
+    failed: list[tuple[str, Exception]] = []
     try:
         for hook in hooks:
-            result = hook(instance)
-            if inspect.isawaitable(result):
-                await result
+            try:
+                result = hook(instance)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as error:
+                if not after:
+                    raise
+                failed.append((hook.__name__, error))
         if client:
             if operation is None:
                 assert write is not None
                 operation = write.kind
             context = repository._hook_context(operation)
             for entry in client:
-                result = entry.function(instance, context)
-                if inspect.isawaitable(result):
-                    await result
+                try:
+                    result = entry.function(instance, context)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as error:
+                    if not after:
+                        raise
+                    failed.append((entry.name, error))
     finally:
         if token is not None:
             _JUST_SAVED.reset(token)
+    if failed:
+        (name, error), others = failed[0], failed[1:]
+        error.add_note(
+            f"{kind} hook {name} of {type(instance).__name__} raised after the write was applied (it is not undone): "
+            f"the {kind} hooks after it ran"
+            + (
+                f", and {len(others)} other(s) raised too: "
+                + ", ".join(f"{other} ({type(problem).__name__}: {problem})" for other, problem in others)
+                if others
+                else ""
+            )
+        )
+        raise error
 
 
 #: The instance whose after_save hooks run, and its write (:func:`changed`).

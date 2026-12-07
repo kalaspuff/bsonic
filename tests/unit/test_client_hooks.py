@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 import bsonic
+import bsonic.testing
 from bsonic import Attr
 from bsonic.hooks import HookContext
 
@@ -166,3 +167,50 @@ def test_the_model_and_the_hook_may_be_given_by_keyword() -> None:
     ]
     remove()
     assert len(client._hooks.hooks) == 1
+
+
+class Audited(bsonic.Model, collection="unit_hook_audited"):
+    name: Attr[str]
+
+    @bsonic.after_save
+    def evict(self) -> None:
+        raise RuntimeError("the cache is down")
+
+    @bsonic.before_delete
+    def guard(self) -> None:
+        raise PermissionError("kept")
+
+
+async def test_an_after_hook_that_raises_keeps_no_other_from_running_and_says_the_write_was_applied() -> None:
+    ran: list[str] = []
+    async with bsonic.testing.memory_client() as client:
+        client.hook("after_save", Audited, lambda instance, context: ran.append("audit"), name="audit")
+
+        def outbox(instance: Any, context: HookContext) -> None:
+            ran.append("outbox")
+            raise ValueError("the outbox is full")
+
+        client.hook("after_save", Audited, outbox)
+        audited = client.model(Audited)
+        with pytest.raises(RuntimeError, match="the cache is down") as caught:
+            await audited.create(Audited(name="a"))
+        assert ran == ["audit", "outbox"]  # after the model's hook that raised
+        (note,) = caught.value.__notes__
+        assert "after_save hook evict of Audited raised after the write was applied (it is not undone)" in note
+        assert "1 other(s) raised too: outbox (ValueError: the outbox is full)" in note
+        assert await audited.find().count() == 1
+
+
+async def test_a_before_hook_that_raises_still_stops_the_write_and_the_hooks_after_it() -> None:
+    ran: list[str] = []
+    async with bsonic.testing.memory_client() as client:
+        client.hook("before_delete", Audited, lambda instance, context: ran.append("client"), name="client")
+        audited = client.model(Audited)
+        with pytest.raises(RuntimeError):
+            await audited.create(Audited(name="a"))
+        (stored,) = await audited.find().all()
+        with pytest.raises(PermissionError, match="kept") as caught:
+            await audited.delete(stored)
+        assert not getattr(caught.value, "__notes__", None)
+        assert ran == []
+        assert await audited.find().count() == 1
