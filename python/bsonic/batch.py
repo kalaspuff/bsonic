@@ -34,6 +34,7 @@ raises after the answer came, the writes are settled from it, and the exception 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Self
 
@@ -55,16 +56,18 @@ from bsonic.repository import (
     Repository,
     _compiled,
     _forget,
+    _merge_skips,
     _remember,
     _run_hooks,
     _Settling,
+    _union_skips,
     _WrittenIds,
 )
 from bsonic.results import BatchWriteResult
 from bsonic.telemetry import _DELETED, _FAILED, _INSERTED, _NOT_SENT, _UPDATED
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Container, Sequence
+    from collections.abc import Awaitable, Callable, Container, Iterator, Sequence
     from types import TracebackType
 
     from bsonic._core import BulkWriteOutcome, BulkWriteSpec
@@ -73,7 +76,7 @@ if TYPE_CHECKING:
     from bsonic.concerns import WriteConcern
     from bsonic.database import Database
     from bsonic.expressions import Condition, RawPipeline, UpdateAction
-    from bsonic.repository import _Prepared
+    from bsonic.repository import HookSkips, _Prepared
 
 __all__ = ["BatchWriter"]
 
@@ -439,7 +442,9 @@ async def write_batch(
     for write in done:  # every instance is final before the first hook runs
         if write.instance is not None and _AFTER[write.kind] in write.info.schema.hooks:
             try:
-                await _run_hooks(write.instance, write.info.schema, _AFTER[write.kind], write)
+                await _run_hooks(
+                    write.instance, write.info.schema, _AFTER[write.kind], write, skip=write.repository._skip
+                )
             except Exception as problem:  # noqa: BLE001 - raised once every hook ran
                 hook_errors.append(problem)
     found_applied = sum(found.found.values()) if found is not None else 0
@@ -744,6 +749,9 @@ class BatchWriter:
         self._pending: list[Queued] = []
         self._instances: set[int] = set()
         self.result = BatchWriteResult()
+        # The hooks that the writes queued now skip (see `without_hooks`), and the repositories made for them.
+        self._skip: HookSkips = None
+        self._hookless: dict[Repository[Any], Repository[Any]] = {}
 
     def __len__(self) -> int:
         return len(self._pending)
@@ -767,8 +775,45 @@ class BatchWriter:
             )
         bound = _get(instance, "_bsonic_repo")
         if isinstance(bound, Repository) and bound.client is self.client:
-            return bound._outside()  # a batch's writes each have their outcome: never in a transaction
-        return self.client.model(type(instance))
+            repository = bound._outside()  # a batch's writes each have their outcome: never in a transaction
+        else:
+            repository = self.client.model(type(instance))
+        if self._skip is not None:
+            skipping = self._hookless.get(repository)
+            if skipping is None:
+                skipping = self._hookless[repository] = repository._with_skip(
+                    _union_skips(repository._skip, self._skip), bound=False
+                )
+            return skipping
+        return repository
+
+    @contextlib.contextmanager
+    def without_hooks(self, *names: str) -> Iterator[None]:
+        """The writes queued in the block skip their instances' hooks: all of them, or those named.
+
+        As :meth:`Repository.without_hooks <bsonic.Repository.without_hooks>` does for the
+        repository's writes: the ``before_*`` and ``after_*`` hooks do not run, and validators,
+        automatic fields, checks and errors still apply. The block is for the writes of many models,
+        so a name that a model has no hook of skips nothing for it. Blocks nest and add up; writes
+        queued outside the block run their hooks.
+
+        Example::
+
+            async with client.batch_writer() as batch:
+                batch.create(order)  # its hooks run
+                with batch.without_hooks():
+                    batch.create(imported)  # none do
+                    with batch.without_hooks("send_welcome"):  # the same: all are skipped already
+                        batch.put(other)
+        """
+        if not all(isinstance(name, str) for name in names):
+            raise TypeError("without_hooks() takes the names of hook methods (strings), or none for every hook")
+        previous, hookless = self._skip, self._hookless
+        self._skip, self._hookless = _merge_skips(previous, names), {}
+        try:
+            yield
+        finally:
+            self._skip, self._hookless = previous, hookless
 
     def _queue(self, entry: Queued) -> None:
         self._pending.append(entry)

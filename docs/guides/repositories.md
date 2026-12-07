@@ -807,7 +807,7 @@ transaction) until the session ends, and through the client's repository of its 
 Methods marked `@bsonic.before_save`, `after_save`, `before_update`, `after_update`,
 `before_delete` and `after_delete` (sync or async) run around the writes of instances: a `before_*`
 hook that raises aborts the write, an `after_*` one raises after it. Writes by filter and by id run
-no instance hooks. `@bsonic.after_load` methods (sync) run on every instance built or refilled from
+no instance hooks, and [`without_hooks()`](#writes-without-hooks) skips them in writes of instances. `@bsonic.after_load` methods (sync) run on every instance built or refilled from
 a stored document: those that reads and queries return, an instance that `refresh()` or `update()`
 refilled, and the documents that deletes and writes by filter return.
 
@@ -880,6 +880,51 @@ properties that read a field it lacks, which `save()` refuses to write.
 `@bsonic.validator` and `@bsonic.upgrade` stack with no other decorator, and `@bsonic.after_load`
 marks only synchronous methods: a class that breaks either rule raises `TypeError` when it is
 created.
+
+### Writes without hooks
+
+A backfill, an import or a repair writes instances that must not send emails, bump counters or
+evict caches. `repository.without_hooks()` is a repository whose writes of instances skip the
+`before_*` and `after_*` hooks (`create`, `put`, `save`, `update`, `delete` and the `batch_*`
+methods), and `without_hooks("evict", ...)` skips only the hook methods it names:
+
+<!-- check -->
+```python
+plans = client.model(Plan)
+imported = await plans.without_hooks().create(Plan(name="Imported", price=5))  # evict() does not run
+imported.price = 6
+await plans.without_hooks().save(imported)
+await plans.without_hooks("evict").update(imported, Plan.price.increment(1))  # skips only evict
+await plans.without_hooks().batch_delete([imported])
+```
+
+Only hooks are skipped. Validators, automatic fields (`created_at`, `updated_at`, `version`),
+version and unique checks, the rules across the fields of an `update()` and every error apply as
+for any write, so a skipped hook never lets an invalid document through. `after_load` hooks still
+run on what the repository reads, since they are no write hooks. A name that is no
+`before_*` or `after_*` hook of the model (or of one of its subclasses) raises `ValueError`, so a
+misspelt name does not silently skip nothing. Calling `without_hooks()` on its result adds names
+up (and no names skips every hook).
+
+Instances that a repository reads or writes are bound to it, so the repository you got
+`without_hooks()` from decides what their own `save()` and `delete()` skip: those of
+`quiet.find()` skip the same hooks, and `client.model(Plan)` still runs every hook. A
+[batch writer](#batches) and a [transaction](transactions-and-sessions.md) write instances of many
+models, so they take the choice per block, for the writes queued in it:
+
+<!-- check -->
+```python
+quiet_plan = Plan(name="Quiet", price=1)
+loud_plan = Plan(name="Loud", price=2)
+async with client.batch_writer() as batch:
+    with batch.without_hooks():  # or batch.without_hooks("evict")
+        batch.create(quiet_plan)
+    batch.create(loud_plan)  # evict() runs for this one
+```
+
+`tx.without_hooks()` does the same for the writes registered in a transaction, and blocks nest
+and add up. The method is on the repository because the repository runs the writes: writes by id
+or filter run no instance hooks to begin with.
 
 ## Polymorphic models
 

@@ -28,6 +28,10 @@ async def transactions(client: bsonic.Client, account: Account, account_id: bson
         assert_type(block, Transaction)
         assert_type(block.create(Log(text="a")), Transaction)
         assert_type(block.put(Log()), Transaction)
+        with block.without_hooks("audit"):
+            assert_type(block.create(Log()), Transaction)
+        with block.without_hooks():
+            block.save(account)
         assert_type(block.save(account, condition=Account.balance >= 0), Transaction)
         assert_type(block.update(account, Account.balance.decrement(4), condition=Account.balance >= 4), Transaction)
         assert_type(block.update(account_id, Account.balance.increment(4), model=Account, upsert=True), Transaction)

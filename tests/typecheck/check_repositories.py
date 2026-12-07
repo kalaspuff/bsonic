@@ -81,6 +81,10 @@ async def repositories(client: bsonic.Client, user_id: bsonic.ObjectId) -> None:
     assert_type(await users.find(User.age == 1).update(User.visits.increment()), UpdateResult)
     assert_type(await users.find(User.age == 1).delete(), int)
     assert_type(users.with_options(read_preference="nearest"), Repository[User])
+    assert_type(users.without_hooks(), Repository[User])
+    assert_type(users.without_hooks("send_welcome", "audit"), Repository[User])
+    assert_type(await UserRepository(client).without_hooks().by_email("a@example.com"), User | None)
+    users.without_hooks(1)  # type: ignore[arg-type]
     assert_type(await UserRepository(client).by_email("a@example.com"), User | None)
     await users.create(Note(title="a"))  # type: ignore[arg-type]
     await users.save(Note(title="a"))  # type: ignore[arg-type]

@@ -248,6 +248,10 @@ bsonic.changed(article)  # frozenset of the fields save() would write ("title", 
 - `bsonic.changed(instance)`: the fields `save()` would send (all fields of a new instance; the
   fields bsonic stamps left out). In `before_save` what will be written, in `after_save` what
   was written, empty in update hooks.
+- `repo.without_hooks()` / `repo.without_hooks("name", ...)`: a repository whose writes of instances
+  skip every `before_*`/`after_*` hook (or those named; for backfills and imports); validators,
+  automatic fields, checks and errors still apply, `after_load` still runs. In batches and
+  transactions: `with batch.without_hooks():` / `with tx.without_hooks():` around the writes.
 
 ### References between models
 

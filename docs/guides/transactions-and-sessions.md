@@ -97,7 +97,10 @@ unless they are all inserts. Inserts alone (on every version), and every write b
 commands of their kinds: consecutive inserts into one collection as one `insert` command, and every
 other write as a command of its own. Once the transaction committed, every instance it wrote is
 bound and holds what its write left it (an updated instance is read again in the transaction, after
-its writes: one read per collection), and its `after_*` hooks run.
+its writes: one read per collection), and its `after_*` hooks run. Writes registered inside
+`with tx.without_hooks():` (or `tx.without_hooks("name", ...)`) skip their instances' hooks, as
+[`repository.without_hooks()`](repositories.md#writes-without-hooks) does; validators, checks and
+errors still apply.
 
 ### Checks
 
