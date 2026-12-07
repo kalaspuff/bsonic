@@ -1159,6 +1159,8 @@ try:
     await rename(client, task.id, "Edit of a deleted task", task.version or "")
 except LookupError:
     pass  # HTTP 404
+else:
+    raise AssertionError("the edit of a deleted task went through")
 
 await client.model(Project).delete(archive.id)  # the delete rule: the project's tasks go, deleted or not
 assert await tasks_of(client).with_deleted().count() == 0
