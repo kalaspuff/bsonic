@@ -387,3 +387,23 @@ async def test_join_with_fetch_reads_other_databases_and_hiding_repositories_as_
                 assert listing.board.value is None  # through BoardRepository.find(), as fetch() alone reads it
     finally:
         await client[name].drop()
+
+
+async def test_after_load_hooks_of_the_client_run_on_the_loaded_targets(models: bsonic.Client) -> None:
+    await _houses(models)
+    loaded: list[tuple[str, str]] = []
+
+    def seen(instance: bsonic.Model, context: bsonic.HookContext) -> None:
+        loaded.append((type(instance).__name__, context.operation))
+
+    remove = models.hook("after_load", None, seen)
+    try:
+        houses = await House.find(models, House.number < 2).sort(House.number).join(House.owner).fetch(House.tags).all()
+        assert sorted(name for name, _ in loaded) == ["House", "House", "Owner", "Owner", "Tag", "Tag"]
+        loaded.clear()
+        assert _names(houses) == [(0, "Ann"), (1, "Bob")]
+        first = await House.find(models, House.number == 0).fetch(House.owner).one()
+        assert first.owner.value is not None
+        assert sorted(name for name, _ in loaded) == ["House", "Owner"]
+    finally:
+        remove()
