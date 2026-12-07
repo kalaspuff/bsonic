@@ -1571,14 +1571,17 @@ async def test_with_options_and_untyped_paths(models: bsonic.Client) -> None:
 async def cancelled_after_sending(
     client: bsonic.Client, fail_points: FailPoints, command: str, write: Callable[[], Awaitable[object]]
 ) -> bsonic.Event:
-    """Cancels ``write`` while the server holds its command, and returns its ``operation.cancelled`` event."""
+    """Cancels ``write`` while the server holds its command, and returns its ``operation.cancelled`` event.
+
+    It cancels once the server holds the command, never after a fixed delay: a write cancelled
+    before it was sent (hooks, delete rules, a connection checked out on a loaded machine) is
+    dropped unsent, and no event follows (#220).
+    """
     reported: asyncio.Queue[bsonic.Event] = asyncio.Queue()
     unsubscribe = client.on("operation.cancelled", reported.put_nowait)
     try:
-        async with fail_points.fail([command], blockConnection=True, blockTimeMS=300):
-            with pytest.raises(TimeoutError):
-                async with asyncio.timeout(0.1):
-                    await write()
+        async with fail_points.fail([command], blockConnection=True, blockTimeMS=500):
+            await cancel_once_held(write(), fail_points)
             return await asyncio.wait_for(reported.get(), 10)
     finally:
         unsubscribe()
