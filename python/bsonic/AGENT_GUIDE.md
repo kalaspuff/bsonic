@@ -18,7 +18,7 @@ For real applications, read the [web applications](https://github.com/kalaspuff/
 
 Contents: rules of thumb · a complete program · modeling · queries and paths · reading · writing ·
 unique values and versions · batches · transactions and sessions · aggregations · change streams ·
-collections of dicts · read preference and concerns · configuration · errors · observability ·
+collections of dicts and files (GridFS) · read preference and concerns · configuration · errors · observability ·
 testing · limits of this release.
 
 ## 1. Rules of thumb
@@ -757,6 +757,34 @@ Also `insert_many`, `update_many`, `delete_one`, `delete_many`, `count_documents
 `drop_index`, `drop`. Every BSON type has a Python type: `bsonic.ObjectId`, `Int64`, `Binary`,
 `Timestamp`, `Regex`, `Code`, `MinKey`, `MaxKey`; datetimes are aware UTC.
 
+### Files (GridFS)
+
+<!-- check-setup
+data = b"\x89PNG..."
+user_id = bsonic.ObjectId()
+-->
+<!-- check: alone -->
+```python
+avatars = client.gridfs("avatars")  # default database; client.database("media").gridfs() is "fs"
+file_id = await avatars.upload("ada.png", data, metadata={"user": user_id})  # bytes, a file, (async) iterable
+async for chunk in avatars.download(file_id):  # streamed, about 8 MiB per batch
+    ...
+image = await avatars.read(file_id, start=0, end=1024)  # or the whole file
+async with avatars.download(file_id) as download:
+    download.file.length  # GridFSFile: id, filename, length, chunk_size, upload_date, metadata
+latest = await avatars.read_by_name("ada.png", revision=-1)
+files = await avatars.find({"metadata.user": {"$eq": user_id}}, sort={"uploadDate": -1}).to_list()
+await avatars.rename(file_id, "ada-2.png")
+await avatars.delete(file_id)
+reports = client.gridfs("reports", id_type=str)  # ids of another type: given to upload(id=...)
+```
+
+Files are stored as every driver's GridFS stores them (PyMongo reads them, and the other way
+round). An upload holds about 9 MiB of a file, writes its files document last (a partial file is
+never visible), and deletes its chunks when it is cancelled or its source raises. A model refers to
+a file with an `ObjectId` field; deleting the document does not delete the file. The first write of
+an empty bucket creates its indexes; `await bucket.ensure_indexes()` as a deployment step.
+
 ## 13. Read preference and concerns
 
 <!-- check-setup
@@ -809,8 +837,9 @@ server errors add `.code`, `.code_name`, `.labels`, `.details`. Messages never q
 | --- | --- | --- |
 | `ValidationError` | A value or request is invalid, before it is sent (`.errors`) | Fix the input |
 | `DocumentTooLargeError` | A `ValidationError`: a document or update over MongoDB's 16 MiB limit (before it is sent, or the server's `BSONObjectTooLarge`) | 413, or store the large value elsewhere and keep a reference |
-| `DocumentNotFoundError` | `get_or_raise()`, `one()`, `refresh()`, a write of a missing document (`.id`) | 404, or create it |
-| `DocumentAlreadyExistsError` | `create()` of a taken id | Another id, or `put()` |
+| `DocumentNotFoundError` | `get_or_raise()`, `one()`, `refresh()`, a write of a missing document (`.id`); `GridFSFileNotFoundError`, a GridFS file by id or name | 404, or create it |
+| `GridFSCorruptFileError` | A GridFS file's chunk is missing or of the wrong size (`.id`, `.n`) | Upload it again, or read from the primary |
+| `DocumentAlreadyExistsError` | `create()`, or a GridFS upload, of a taken id | Another id, or `put()` |
 | `UniqueConstraintError` | A unique index refused a value (`.field`, `.fields`, `.index`, `.value`) | Ask for another value |
 | `VersionConflictError` | Another writer changed the document since it was read | `refresh()`, re-apply, retry |
 | `ConditionalCheckFailedError` | `condition=` did not hold (`.document`) | Decide again from the stored document |
@@ -972,4 +1001,4 @@ async def client():
   and zstd compression: a connection string that asks for one fails at the first operation with
   `ConfigurationError`, which says what to use instead. TLS uses rustls, which does not
   take `tlsAllowInvalidHostnames` or `tlsDisableOCSPEndpointCheck`.
-- No client-side field level encryption or queryable encryption, and no GridFS API.
+- No client-side field level encryption or queryable encryption.

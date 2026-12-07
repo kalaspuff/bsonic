@@ -23,6 +23,7 @@ source of each page are run and type-checked in CI (`scripts/check_guides.py`).
 | [Aggregations of models](guides/aggregation.md) | Typed pipelines: stages, groups and accumulators, lookups, result models, raw stages and their variables |
 | [Reading and writing documents](guides/reading-and-writing.md) | Collections of dicts: queries, cursors, updates, aggregation, indexes, commands |
 | [Transactions and sessions](guides/transactions-and-sessions.md) | Transactions of models and of functions, their retries, causally consistent sessions, snapshot reads |
+| [Files (GridFS)](guides/gridfs.md) | Files of any size in a bucket: uploads and downloads streamed in batches, ranges and revisions, typed ids, cancelled uploads, files of models, indexes, transactions, PyMongo's GridFS |
 | [Change streams](guides/change-streams.md) | Changes as they happen, of collections and of models, resume tokens, images, raw batches |
 | [Read preference and concerns](guides/read-preference-and-concerns.md) | Which members serve reads, what data they see, how writes are acknowledged |
 | [Errors and retries](guides/errors-and-retries.md) | What fails, retries, timeouts, cancellations, writes whose outcome is unknown |
@@ -55,7 +56,7 @@ bsonic is alpha: the API may change in 0.x minor versions, and the
   compression: a connection string that asks for one fails at first use with
   `ConfigurationError`, which says what to use instead
   ([configuration](reference/configuration.md)).
-- No client-side field level encryption, queryable encryption or GridFS.
+- No client-side field level encryption or queryable encryption.
 - The in-memory MongoDB refuses by name what it does not implement: change streams, collations
   other than the simple one ([ADR 0025](adr/0025-in-memory-collations.md) says why),
   pipeline-style updates, text, geospatial and wildcard indexes, and many aggregation stages and

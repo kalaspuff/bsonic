@@ -600,7 +600,7 @@ and queries with keyword lookups (`age__gte=18`). The plan above applies with th
 | `switch_collection()`, `switch_db()` | A second client (`collection_prefix=`, `collection_names=` on the client name collections per environment) |
 | `run_in_transaction()` | `client.transaction()` or `client.run_transaction(fn)` ([Transactions](transactions-and-sessions.md)) |
 | `query_counter()` | `with client.collect() as seen:` |
-| `FileField`, `ImageField` (GridFS) | Not supported ([what bsonic does not do yet](../index.md#what-bsonic-does-not-do-yet)); keep files in object storage, or use PyMongo's GridFS next to bsonic |
+| `FileField`, `ImageField` (GridFS) | A GridFS bucket (`client.gridfs("images")`) stores the file, and an `ObjectId` field keeps its id; deleting the document does not delete the file, and no thumbnails are made ([files](gridfs.md)). Files MongoEngine stored are read as they are |
 | `PointField`, `near`, `within_polygon`, `search_text` | Geo and text indexes are created with `Collection.create_indexes()`, and the queries are raw filters (`bsonic.raw_filter({"$text": {"$search": "coffee"}})`); the in-memory MongoDB refuses them |
 | `map_reduce`, `exec_js` | Not supported; use an aggregation |
 

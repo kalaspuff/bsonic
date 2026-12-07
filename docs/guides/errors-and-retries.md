@@ -126,8 +126,8 @@ transaction go to the deployment, which refuses a too-large one itself (or the d
 before: `.code` tells); the server's refusals (`BSONObjectTooLarge`, code 10334, and 17419
 and 17420 for the document an update or an upsert would store) become it too, with their `.code`.
 In a batch it is the `.error` of the `FailedWrite`, in a transaction one of
-`TransactionCanceledError.errors`. It is not retryable: store the large value elsewhere (GridFS or
-object storage) and keep a reference to it in the document.
+`TransactionCanceledError.errors`. It is not retryable: store the large value elsewhere (a
+[GridFS bucket](gridfs.md) or object storage) and keep a reference to it in the document.
 
 <!-- check-setup
 orders = client["app"]["orders"]

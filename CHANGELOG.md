@@ -10,6 +10,27 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **GridFS buckets**: `client.gridfs("avatars")` (the default database) and
+  `client.database("media").gridfs()` store files of any size as every driver's GridFS does, so
+  that PyMongo reads what bsonic stores and the other way round. `await bucket.upload(name, data,
+  metadata=...)` takes bytes, a file opened in binary mode or an iterable of bytes (asynchronous or
+  not) and returns the id; `open_upload()` takes the bytes in pieces; `async for chunk in
+  bucket.download(id)` streams a file (or the bytes `start` to `end` of it), `read()` returns it,
+  and `download_by_name()`/`read_by_name()` read a revision; `get()` and `find()` return
+  `bsonic.GridFSFile` records, and `delete()`, `rename()`, their `_by_name` forms and `drop()`
+  change them. Uploads and downloads stream in the Rust core, about 8 MiB of chunks per command,
+  holding about 9 MiB of an upload and two batches of a download whatever the file's size. The files
+  document is written last, so a partial file is never visible; an upload that is cancelled or
+  whose source raises deletes its chunks, and a write that fails leaves them invisible, as the
+  specification asks. Ids are `ObjectId` unless the bucket is opened with `id_type=` (`str`, `int`,
+  `uuid.UUID`, `object`), and are matched with `$eq`; `metadata` is encoded strictly. The first
+  write of an empty bucket creates its two indexes, as the drivers do (`ensure_indexes()` as a
+  deployment step). Every command goes through the client's operations (telemetry, `collect()`,
+  middleware, the in-memory MongoDB), with sessions and transactions. New errors:
+  `bsonic.GridFSFileNotFoundError` (a `DocumentNotFoundError`) and `bsonic.GridFSCorruptFileError`
+  ([ADR 0039](docs/adr/0039-gridfs-buckets.md), [files guide](docs/guides/gridfs.md),
+  [#149](https://github.com/kalaspuff/bsonic/issues/149)).
+
 - **`delete(..., returning=False)`**: `repo.delete(instance or id, returning=False)` and
   `instance.delete(returning=False)` send `deleteOne` rather than `findOneAndDelete` and return
   whether they deleted the document (`False` when it was gone already), for callers that only want
