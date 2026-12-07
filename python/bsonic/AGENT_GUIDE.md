@@ -1334,8 +1334,9 @@ def create_app(client: bsonic.Client | None = None) -> FastAPI:
 ```
 
 Write `Annotated[bsonic.Client, Depends(get_client)]` in each signature as above, or alias it with a
-module-level `type Db = Annotated[...]` (an alias made inside `create_app` is refused by pyright:
-`Variable not allowed in type expression`).
+module-level `type Db = Annotated[bsonic.Client, Depends(get_client)]`, which needs `get_client` at
+module level too (take the client from `request.app.state`, as above). An alias made inside
+`create_app` is refused by pyright: `Variable not allowed in type expression`.
 
 A test builds the app around the plugin's client. `httpx.ASGITransport` does not run the
 lifespan (hence `create_app(client)` sets the client at once); the handlers then run in the test's
