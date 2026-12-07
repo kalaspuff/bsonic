@@ -55,7 +55,8 @@ testing · limits of this release.
    it. Both need a replica set or a sharded cluster.
 7. **Catch specific errors.** `DocumentNotFoundError`, `DocumentAlreadyExistsError`,
    `UniqueConstraintError`, `VersionConflictError`, `ConditionalCheckFailedError`,
-   `TransactionCanceledError`, `ValidationError` (`.errors`), and `WriteOutcomeUnknownError` for a
+   `TransactionCanceledError`, `ValidationError` (`.errors`), `InvalidCursorError` (a cursor from a
+   request that `after()` refuses: answer 400), and `WriteOutcomeUnknownError` for a
    write that may have been applied: never repeat an increment blindly after it.
 8. **Paginate with keyset cursors** (`query.page_size(50).page()`, then `.after(page.cursor)`;
    `query.pages()` loops over the pages), not `skip()`. `all()` reads every document: use it for
@@ -504,7 +505,8 @@ returns unbound instances; it and `raw()` return a `ProjectedQuery` that only re
 them last. Use `read_only()`, `project()` or `raw()` for bulk reads that never save.
 
 Cursors are opaque text that cannot change the filter, but are not signed: never use them for
-authorization. `page()` refuses `skip()`/`limit()` (`pages()` only `skip()`), sorts on secret
+authorization. `after()` raises `bsonic.InvalidCursorError` (also a `ValueError`) for a cursor that is
+not a page's or is of another order: a cursor that came in a request is input, so catch it. `page()` refuses `skip()`/`limit()` (`pages()` only `skip()`), sorts on secret
 fields (or documents that hold one) and on fields whose values MongoDB sorts across types
 (`str | int`, `Any`, arrays).
 
@@ -867,6 +869,7 @@ server errors add `.code`, `.code_name`, `.labels`, `.details`. Messages never q
 | `DocumentTooLargeError` | A `ValidationError`: a document or update over MongoDB's 16 MiB limit (before it is sent, or the server's `BSONObjectTooLarge`) | 413, or store the large value elsewhere and keep a reference |
 | `DocumentNotFoundError` | `get_or_raise()`, `one()`, `refresh()`, a write of a missing document (`.id`); `GridFSFileNotFoundError`, a GridFS file by id or name | 404, or create it |
 | `GridFSCorruptFileError` | A GridFS file's chunk is missing or of the wrong size (`.id`, `.n`) | Upload it again, or read from the primary |
+| `InvalidCursorError` | `after()` of something that is not the cursor of a page of the query's order (also a `ValueError`) | Answer 400; pass `page.cursor` back as returned |
 | `DocumentAlreadyExistsError` | `create()`, or a GridFS upload, of a taken id | Another id, or `put()` |
 | `UniqueConstraintError` | A unique index refused a value (`.field`, `.fields`, `.index`, `.value`) | Ask for another value |
 | `VersionConflictError` | Another writer changed the document since it was read | `refresh()`, re-apply, retry |

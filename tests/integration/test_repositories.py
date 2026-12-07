@@ -931,9 +931,9 @@ async def test_pages_follow_the_sort_with_nulls_and_ties(models: bsonic.Client, 
         page = await query.after(page.cursor).page()
     assert len(seen) == len(made)
     assert seen == [user.id for user in expected]
-    with pytest.raises(ValueError, match="another order"):
+    with pytest.raises(bsonic.InvalidCursorError, match="another order"):
         users.find().sort(User.name).after((await query.page()).cursor)
-    with pytest.raises(ValueError, match="not a page cursor"):
+    with pytest.raises(bsonic.InvalidCursorError, match="not a page cursor"):
         query.after("not-a-cursor!")
 
 
@@ -2114,7 +2114,7 @@ async def test_pages_follow_the_collations_order(models: bsonic.Client, backend:
     assert seen == expected
     assert [contact.name async for page in query.pages() for contact in page] == expected
     first = await query.page()
-    with pytest.raises(ValueError, match="another order"):
+    with pytest.raises(bsonic.InvalidCursorError, match="another order"):
         contacts.find().sort(Contact.name).page_size(2).after(first.cursor)  # no collation: another order
 
 

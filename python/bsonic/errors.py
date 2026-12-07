@@ -48,6 +48,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     ├── InvalidResponseError        a reply bsonic cannot read
     ├── ShutdownError               the client is closed or the interpreter is exiting
     ├── UnsupportedFeatureError     (also a NotImplementedError) what the in-memory MongoDB does not implement
+    ├── InvalidCursorError          (also a ValueError) a cursor that after() refuses: not a page's, or of another order
     ├── FieldNotLoadedError         (also an AttributeError) a field that a partial read left out
     └── RefNotFetchedError          (also a LookupError) the value of a reference nothing fetched
 
@@ -120,6 +121,7 @@ __all__ = [
     "GridFSCorruptFileError",
     "GridFSFileNotFoundError",
     "IndexConflictError",
+    "InvalidCursorError",
     "InvalidDocumentError",
     "InvalidResponseError",
     "MissingIndexError",
@@ -287,6 +289,15 @@ class FieldNotLoadedError(BsonicError, AttributeError):
     """A field without a value: a partial read left it out, or bsonic sets it on the first write.
 
     It is an ``AttributeError``, so ``getattr(user, "email", None)`` and ``hasattr()`` work.
+    """
+
+
+class InvalidCursorError(BsonicError, ValueError):
+    """``after()`` was given something that is not the cursor of a page of the query's order.
+
+    A cursor that a client sends back (a ``?cursor=`` parameter) is input: catch this error and
+    answer 400. It is a ``ValueError``, so code that caught that keeps working. The message never
+    holds the cursor.
     """
 
 

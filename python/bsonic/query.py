@@ -21,7 +21,13 @@ from bsonic import _core
 from bsonic._schema import epoch_millis, is_pydantic, schema_of, subclasses
 from bsonic._utils import count, seconds
 from bsonic.concerns import read_preference_argument
-from bsonic.errors import BsonicError, DocumentDecodeError, DocumentNotFoundError, FieldError
+from bsonic.errors import (
+    BsonicError,
+    DocumentDecodeError,
+    DocumentNotFoundError,
+    FieldError,
+    InvalidCursorError,
+)
 from bsonic.expressions import (
     _ABSOLUTE,
     _ARRAYS,
@@ -348,7 +354,8 @@ class Query[M: _Persistence]:
         The cursor must come from a page of a query with the same order: call :meth:`sort` first.
 
         Raises:
-            ValueError: The cursor is not one that a page of this order returned.
+            InvalidCursorError: The cursor is not one that a page of this order returned (a
+                ``ValueError``).
             TypeError: The order has a field that pages cannot follow (see :meth:`page`).
         """
         if cursor is None:
@@ -1574,19 +1581,25 @@ def _encode_cursor(
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
 
 
+_NOT_A_CURSOR: Final = (
+    "after(): this is not a page cursor bsonic wrote; pass the cursor of a page of this query as it was "
+    "returned (a cursor that came in a request is input: answer 400 on InvalidCursorError)"
+)
+
+
 def _decode_cursor(cursor: str, fingerprint: str, size: int) -> list[Any]:
     if len(cursor) > _MAX_CURSOR:
-        raise ValueError("after(): this is not a page cursor bsonic wrote")
+        raise InvalidCursorError(_NOT_A_CURSOR)
     try:
         data = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
         payload = _core.decode(data)
     except (binascii.Error, ValueError, TypeError, BsonicError):
-        raise ValueError("after(): this is not a page cursor bsonic wrote") from None
+        raise InvalidCursorError(_NOT_A_CURSOR) from None
     values = payload.get("v")
     if not isinstance(values, list) or len(values) != size or not isinstance(payload.get("f"), str):
-        raise ValueError("after(): this is not a page cursor bsonic wrote")
+        raise InvalidCursorError(_NOT_A_CURSOR)
     if payload["f"] != fingerprint:
-        raise ValueError(
+        raise InvalidCursorError(
             "after(): the cursor is of a page in another order; sort the query, and give it the collation, "
             "as that page's was"
         )
@@ -1618,10 +1631,10 @@ def _check_cursor_value(path: Path[Any], value: Any) -> None:
     element = bytes(_core.encode({"v": value}))[4]
     kind = _BSON_TYPES.get(element)
     if spec is None or kind is None:
-        raise ValueError("after(): this is not a page cursor bsonic wrote")
+        raise InvalidCursorError(_NOT_A_CURSOR)
     allowed = {_SORTS_AS.get(name, name) for name in spec.bson}
     if _SORTS_AS.get(kind, kind) not in allowed:
-        raise ValueError("after(): this is not a page cursor bsonic wrote")
+        raise InvalidCursorError(_NOT_A_CURSOR)
 
 
 def _after_filter(keys: Sequence[tuple[str, int, Path[Any] | None]], values: Sequence[Any]) -> dict[str, Any]:
