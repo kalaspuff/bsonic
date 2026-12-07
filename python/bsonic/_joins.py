@@ -104,7 +104,21 @@ def reference(model: type, path: object, method: str) -> Reference:
     key = _Context(model).key(typed)  # a path of this model, a base or a subclass
     target = _target(typed, f"{method}()")
     names = tuple(typed._python.split("."))
-    return Reference(typed, names, key, target, typed._model)
+    return Reference(typed, names, key, target, _declaring(typed._model, names[0]))
+
+
+def _declaring(model: type, name: str) -> type:
+    """The class that declares the field ``name`` of ``model``: its most basic class that has it.
+
+    A path reached through a subclass (``Bird.vet`` of a field that ``Animal`` declares) holds
+    references in the documents of every class that has the field, which a join matches on.
+    """
+    from bsonic._schema import schema_of
+
+    for klass in reversed(model.__mro__):
+        if "__bsonic_infos__" in type.__getattribute__(klass, "__dict__") and name in schema_of(klass).fields:
+            return klass
+    return model
 
 
 @dataclass(frozen=True, slots=True)

@@ -407,3 +407,27 @@ async def test_after_load_hooks_of_the_client_run_on_the_loaded_targets(models: 
         assert sorted(name for name, _ in loaded) == ["House", "Owner"]
     finally:
         remove()
+
+
+class Animal(bsonic.Model, collection="qr_animals"):
+    number: Attr[int] = field(default=0)
+    vet: Attr[Ref[Owner] | None] = field(default=None)
+
+
+class Bird(Animal, entity="bird"):
+    wings: Attr[int] = field(default=2)
+
+
+async def test_a_path_through_a_subclass_loads_the_references_of_every_class_that_has_the_field(
+    models: bsonic.Client,
+) -> None:
+    ann = await Owner.create(models, name="Ann")
+    await Animal.create(models, number=0, vet=Ref(ann))
+    await Bird.create(models, number=1, vet=Ref(ann))
+    for query in (
+        Animal.find(models).sort(Animal.number).join(Bird.vet, Owner.name == "Ann"),
+        Animal.find(models).sort(Animal.number).fetch(Bird.vet),
+    ):
+        animals = await query.all()
+        assert [type(animal) for animal in animals] == [Animal, Bird]
+        assert [animal.vet.value if animal.vet is not None else None for animal in animals] == [ann, ann]
