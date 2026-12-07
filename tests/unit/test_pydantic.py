@@ -1376,3 +1376,43 @@ def test_a_subclass_cannot_name_a_collection_and_an_abstract_base_gives_two_coll
         assert model.__bsonic_options__.collection == collection  # pyright: ignore[reportAttributeAccessIssue]
         assert [index.name for index in model_indexes(model)] == ["name_1"]
     assert not isinstance(Old(name="x"), Live)
+
+
+# ---- binary data with a subtype ---------------------------------------------------------------------
+
+
+class Blob(bsonic.PydanticModel, collection="pydantic_blobs"):
+    data: bsonic.Binary
+    digest: Annotated[bsonic.Binary | None, bsonic.BinaryOptions(subtype=5, min_length=16, max_length=16)] = None
+    kinds: Annotated[bsonic.Binary, bsonic.BinaryOptions(subtype=(0, 128))] = bsonic.Binary(b"", 0)
+
+
+async def test_a_pydantic_models_binary_fields_keep_their_subtypes() -> None:
+    value = bsonic.Binary(b"abc", 0x81)
+    async with memory_client() as client:
+        made = await Blob.create(client, data=value, digest=bsonic.Binary(b"\x01" * 16, 5))
+        stored = await client.model(Blob).collection.find_one({"_id": made.id})
+        assert stored is not None
+        assert stored["data"] == value
+        read = await Blob.get(client, made.id)
+        assert read == made
+        assert read is not None
+        assert type(read.data) is bsonic.Binary
+        found = await Blob.find(client, Blob.data == value).all()
+        assert [blob.id for blob in found] == [made.id]
+        assert await Blob.find(client, Blob.data == bsonic.Binary(b"abc", 0)).all() == []
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        ({"data": b"abc"}, "data"),
+        ({"data": bsonic.Binary(b""), "digest": bsonic.Binary(b"\x00" * 16, 4)}, "must have the binary subtype 5"),
+        ({"data": bsonic.Binary(b""), "digest": bsonic.Binary(b"\x00" * 15, 5)}, "length of at least 16"),
+        ({"data": bsonic.Binary(b""), "digest": bsonic.Binary(b"\x00" * 17, 5)}, "length of at most 16"),
+        ({"data": bsonic.Binary(b""), "kinds": bsonic.Binary(b"", 5)}, "subtype 0 or 128, got subtype 5"),
+    ],
+)
+def test_a_pydantic_models_binary_options_are_validated(values: dict[str, Any], message: str) -> None:
+    with pytest.raises(pydantic.ValidationError, match=message):
+        Blob(**values)

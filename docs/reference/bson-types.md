@@ -41,6 +41,14 @@ its keys checked as a model's are: none starts with `$`, holds a `.`, or is empt
 value is never read as an operator. Reads give back what is stored (the codec's form): documents
 without a model never guess a class.
 
+A model field of the type `bsonic.Binary` stores and reads any subtype (0 to 255) as a `Binary`;
+`bytes` fields are subtype 0, and `uuid.UUID` fields subtype 4. A server checks what bsonic leaves
+to the application: it refuses binary data of subtype 7 (a BSON column) that is not a valid column,
+at any depth (`OperationFailure`, "Invalid BSON column"), and it replaces an empty timestamp
+(`Timestamp(0, 0)`) at the top level of an inserted document with the time of the insert, so that a
+model field of `Any` (or any other document of a write by `insert`) that holds one reads back as
+that time. Timestamps are MongoDB's own: use a `datetime` for times of your own.
+
 `ObjectId(oid=None)` creates a new id, or parses 24 hexadecimal digits, 12 bytes or another
 ObjectId; it has `.binary`, `.generation_time` (aware, UTC), `ObjectId.from_datetime(dt)` (the
 smallest id of a second, for range queries) and `ObjectId.is_valid(value)`. ObjectIds are

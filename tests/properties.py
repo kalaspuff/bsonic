@@ -282,6 +282,29 @@ def datetimes() -> st.SearchStrategy[datetime]:
     )
 
 
+#: What MongoDB replaces with the time of the insert when a document holds it at its top level (a field of a
+#: model holds it there), so that the field would not read back as written (docs/reference/bson-types.md).
+EMPTY_TIMESTAMP = bsonic.Timestamp(0, 0)
+#: A BSON column (binary subtype 7) that MongoDB accepts: no columns, ended (a server validates them).
+EMPTY_COLUMN = b"\x00"
+#: The binary subtypes a server stores whatever their data: it validates subtype 7 (BSON columns), and
+#: the data of the others is the application's.
+SUBTYPES = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 0x7F, 0x80, 0xFE, 0xFF]
+
+
+def binaries() -> st.SearchStrategy[bsonic.Binary]:
+    """Binary values of every subtype, short and long, with the data that readers might mistake: UUIDs, empty."""
+    data = st.one_of(
+        st.binary(max_size=8),
+        st.binary(min_size=16, max_size=16),
+        st.sampled_from([b"", b"\x00", b"\x00" * 4, b"\xff" * 300]),
+    )
+    return st.one_of(
+        st.builds(bsonic.Binary, data, st.sampled_from(SUBTYPES)),
+        st.builds(bsonic.Binary, st.just(EMPTY_COLUMN), st.just(7)),
+    )
+
+
 def bson_values(depth: int = 2) -> st.SearchStrategy[Any]:
     """Values of ``Any`` fields: what the client decodes, nested, with odd keys among them."""
     scalars = st.one_of(
@@ -299,7 +322,7 @@ def bson_values(depth: int = 2) -> st.SearchStrategy[Any]:
         st.builds(bsonic.Timestamp, st.integers(0, 2**32 - 1), st.integers(0, 2**32 - 1)),
         st.just(bsonic.MinKey()),
         st.just(bsonic.MaxKey()),
-        st.builds(bsonic.Binary, st.binary(max_size=8), st.sampled_from([0, 1, 2, 5, 6, 7, 8, 9, 0x80, 0xFF])),
+        binaries(),
     )
     if depth == 0:
         return scalars
@@ -520,6 +543,12 @@ KINDS: list[Kind] = [
         st.one_of(st.binary(max_size=64), st.binary(max_size=8).map(bytearray), st.binary(max_size=8).map(memoryview)),
         pydantic=bytes,
     ),
+    Kind(
+        "binary",
+        bsonic.Binary,
+        st.one_of(binaries(), st.binary(max_size=8), st.just(None)),
+        pydantic=bsonic.Binary,
+    ),
     Kind("datetime", datetime, datetimes(), pydantic=datetime, expected=_millis),
     Kind("date", date, st.one_of(st.dates(), datetimes()), pydantic=date),
     Kind("timedelta", timedelta, st.timedeltas(), pydantic=timedelta, expected=_floor_millis),
@@ -588,7 +617,7 @@ KINDS: list[Kind] = [
     Kind("optional", int | None, st.one_of(st.none(), integers()), pydantic=int | None),
     Kind("int_or_str", int | str, st.one_of(integers(), texts()), pydantic=int | str),
     Kind("ref", bsonic.Ref[Target], _refs(), pydantic=bsonic.Ref[Target]),
-    Kind("any", Any, bson_values(), read=as_read),
+    Kind("any", Any, bson_values().filter(lambda value: value != EMPTY_TIMESTAMP), read=as_read),
     Kind("field_codec", Money, st.builds(Money, integers(), texts()), options={"codec": MoneyCodec()}),
     Kind(
         "pydantic_field_codec",
