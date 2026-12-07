@@ -126,7 +126,7 @@ def updates() -> None:
     assert_type(User.score.max(3.0), UpdateAction)
     assert_type(User.score.add(1.5), UpdateAction)
     assert_type(User.roles.add({"a"}), UpdateAction)
-    assert_type(User.tags.add_to_set("a", "b"), UpdateAction)
+    assert_type(User.tags.add_to_set(["a", "b"]), UpdateAction)
     assert_type(User.seen.set_now(), UpdateAction)
     assert_type(User.joined.set_now(), UpdateAction)
     assert_type(User.age.rename_to("years"), UpdateAction)
@@ -152,9 +152,9 @@ def updates() -> None:
     User.tags.append([1])  # type: ignore[list-item]
     User.roles.append(["a"])  # type: ignore[misc, arg-type]
     User.tags.discard(["a"])  # type: ignore[misc, arg-type]
-    User.tags.add_to_set(1)  # type: ignore[arg-type]
-    User.roles.add_to_set("a")  # type: ignore[misc, arg-type]
-    User.age.add_to_set(1)  # type: ignore[misc, arg-type]
+    User.tags.add_to_set([1])  # type: ignore[list-item]
+    User.roles.add_to_set(["a"])  # type: ignore[misc, arg-type]
+    User.age.add_to_set([1])  # type: ignore[misc, arg-type]
     User.age.rename_to(1)  # type: ignore[arg-type]
     User.age.set_now()  # type: ignore[misc]
     User.email.set_now()  # type: ignore[misc]

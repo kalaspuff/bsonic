@@ -1268,7 +1268,7 @@ constraints, before any I/O:
 | `User.tags.prepend(["a"])` | `$push` with `$each` and `$position: 0` |
 | `User.tags.push("new", slice=-100, sort=None)` | `$push` with `$each`, `$slice`, `$sort` |
 | `User.roles.add({"admin"})` on set fields | `$addToSet` with `$each` |
-| `User.tags.add_to_set("a", "b")` on list fields | `$addToSet` with `$each` |
+| `User.tags.add_to_set(["a", "b"])` on list fields | `$addToSet` with `$each` |
 | `User.roles.discard({"admin"})` on set fields | `$pull` with `$in` |
 | `User.tags.pull("x")`, `Order.lines.pull(Line.qty == 0)` | `$pull` of the elements equal to a value (`{"$eq": value}`, also for a document, which `$pull` would otherwise read as a query of its fields), or of the elements matching a condition |
 | `User.tags.pop_first()`, `.pop_last()` | `$pop` |

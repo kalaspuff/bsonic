@@ -250,7 +250,7 @@ when the action is built, before any I/O:
 | `User.tags.prepend(["a"])` | `$push` with `$each` and `$position: 0` |
 | `User.tags.push("a", "b", slice=-100, sort=1)` | `$push` with `$each`, `$slice` and `$sort` |
 | `User.roles.add({"admin"})` on set fields | `$addToSet` with `$each` |
-| `User.tags.add_to_set("a", "b")` on list fields | `$addToSet` with `$each`: the values the list lacks |
+| `User.tags.add_to_set(["a", "b"])` on list fields | `$addToSet` with `$each`: the values the list lacks |
 | `User.roles.discard({"admin"})` on set fields | `$pull` with `$in` |
 | `User.tags.pull("x")` | `{"$pull": {"tags": {"$eq": "x"}}}`: the elements equal to it |
 | `User.lines.pull(Line.qty == 0)` | `{"$pull": {"lines": {"qty": {"$eq": 0}}}}`: the elements that match |
@@ -267,7 +267,8 @@ when the action is built, before any I/O:
   `remove()` (MongoDB would leave a null: use `pull()`), and paths through an array
   (`User.lines.qty.set(0)`: name one element, `each()` or `where()`).
 * **`add_to_set()`, `set_now()` and the renames are checked as the others are.** `add_to_set()`
-  checks each value by the element's type (set fields take `add()`) and, with `max_length=`, needs
+  takes an iterable, as `append()` does (a string or a document alone is refused), checks each
+  value by the element's type (set fields take `add()`) and, with `max_length=`, needs
   room for its values. `set_now()` takes the server's time, which no bound or validator of the
   field can check, so it is refused for a field that declares any, and for fields not stored as a
   date (epoch milliseconds, `date`, text). The renames take a stored key, which is checked as every
