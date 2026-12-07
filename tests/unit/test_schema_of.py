@@ -95,7 +95,7 @@ class Article(Base, collection="schema_articles"):
 
 def test_a_model_describes_its_collection_and_options() -> None:
     schema = bsonic.schema_of(Account)
-    assert schema.cls is Account
+    assert schema.model is Account
     assert (schema.kind, schema.collection, schema.database, schema.pydantic, schema.abstract) == (
         "model",
         "schema_accounts",
@@ -387,7 +387,7 @@ def test_a_description_is_built_for_every_class_after_it_is_defined() -> None:
 
     before = bsonic.schema_of(Later)
     assert list(before.fields) == ["id", "name"]
-    assert bsonic.schema_of(Later).cls is Later
+    assert bsonic.schema_of(Later).model is Later
 
 
 class Shade(enum.Enum):

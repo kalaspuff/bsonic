@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import threading
 from typing import Any
 
@@ -109,3 +110,59 @@ def test_a_hook_reaches_the_reads_of_its_model_its_bases_and_its_subclasses() ->
     assert not hooks.reaches("after_save", Dog)
     client.hook("after_load", None, other)
     assert hooks.reaches("after_load", Cat)
+
+
+def test_a_hook_that_cannot_take_the_instance_and_the_context_is_refused_when_it_is_registered() -> None:
+    client = bsonic.Client()
+
+    def model_style(instance: Any) -> None:  # the signature of a model's hook method, without self
+        pass
+
+    with pytest.raises(TypeError, match=r"model_style takes \(instance: 'Any'\) -> 'None'.*\(instance, context\)"):
+        client.hook("after_save", Animal, model_style)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="add the context parameter"):
+        client.hook("before_delete")(lambda: None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="add the context parameter"):
+        client.hook("after_load", None, lambda instance, context, extra: None)  # type: ignore[call-overload]
+    assert client._hooks.hooks == ()
+
+    def with_default(instance: Any, context: HookContext | None = None, *, extra: int = 0) -> None:
+        pass
+
+    def variadic(*args: Any) -> None:
+        pass
+
+    class Callable:
+        def __call__(self, instance: Any, context: HookContext) -> None:
+            pass
+
+    client.hook("after_save", Animal, with_default)
+    client.hook("after_save", Animal, variadic)
+    client.hook("after_save", Animal, Callable(), name="callable")
+    client.hook("after_save", Animal, print)  # a builtin whose signature Python may not tell
+
+    def one(instance: Any) -> None:
+        pass
+
+    @functools.wraps(one)
+    def wrapper(instance: Any, context: HookContext) -> None:  # what is called is the wrapper
+        one(instance)
+
+    client.hook("after_save", Animal, wrapper)
+    assert len(client._hooks.hooks) == 5
+
+
+def test_the_model_and_the_hook_may_be_given_by_keyword() -> None:
+    client = bsonic.Client()
+
+    @client.hook("after_save", model=Animal)  # dynamoxy's form
+    def audit(instance: Any, context: HookContext) -> None:
+        pass
+
+    remove = client.hook("after_delete", model=None, hook=nothing)
+    assert [(hook.point, hook.model, hook.function) for hook in client._hooks.hooks] == [
+        ("after_save", Animal, audit),
+        ("after_delete", None, nothing),
+    ]
+    remove()
+    assert len(client._hooks.hooks) == 1

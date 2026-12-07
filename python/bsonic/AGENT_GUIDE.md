@@ -230,6 +230,11 @@ class Booking(bsonic.Model, collection="bookings"):
 
 - Reads keep keys no field declares (`bsonic.undeclared(instance)`), unless the class keyword
   `undeclared="forbid"` makes such documents fail to read.
+- `store_none=False` (class keyword; `field(store_none=...)`, pydantic `Annotated[..., bsonic.StoreNone(False)]`)
+  leaves the key of an optional field out of stored documents while it is `None`: `save()` and
+  `X.field.set(None)` `$unset` it, reads give `None`, and `== None` still matches. The field needs
+  `None` as its default (refused when the class is made otherwise); the unique index of an optional
+  field already ignores missing keys.
 - Reads do not run validators; `validate_reads=True` (a class keyword) validates each document
   read, for collections other programs write too.
 - `class X(bsonic.Model, collection=..., repository=XRepository)`: `client.model(X)`, `X.find()`, `X.get()`,
@@ -432,7 +437,7 @@ when it is used. pydantic 2.11 or later.
 `bsonic.schema_of(Model)` is the way to ask a class what it declares (never read `__bsonic_*`
 attributes): a frozen `ModelSchema` with `collection`, `database`, `id`, `fields` (by Python name:
 `stored_name`, `type.kind`, `type.name`, `required`, `default`, `min_length`..., `unique`,
-`secret`, `reference`, `on_delete`), `properties` (stored properties), `indexes`, `shard_key`,
+`secret`, `reference`, `on_delete`, `store_none`), `properties` (stored properties), `indexes`, `shard_key`,
 `entities` (polymorphic classes) and the class options. No I/O, the same for `PydanticModel`;
 `print(bsonic.schema_of(Model))` shows the fields, indexes and entities as a table.
 

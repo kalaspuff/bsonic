@@ -62,6 +62,7 @@ Annotate each field `Attr[T]`, and give it options with `field()`:
 | `validators=` | Callables `value -> value` that check, and may normalize, a value; they raise `ValueError`. |
 | `unique=`, `index=` | Indexes on the field (see [Indexes](#indexes)). |
 | `immutable=` | The value cannot change once stored. |
+| `store_none=` | `False` leaves the key out of the stored document while the value is `None`; `True` stores a null, where the class says `store_none=False` (see [Leaving None out](#leaving-none-out-of-stored-documents)). |
 | `on_delete=` | On a field of references: what a delete of the document it refers to does to the documents that hold it, `"cascade"`, `"nullify"`, `"pull"`, `"deny"` or `"ignore"` (the default; see [Delete rules](#delete-rules)). |
 | `secret=` | Keep the value out of `repr()`, and out of the reprs of conditions, updates, queries and change descriptions (they show `<secret>`), of page cursors and of paths that API clients choose. |
 | `repr=` | Whether `repr()` shows the field (default `True`). |
@@ -115,6 +116,57 @@ Every other annotation in a model's body is refused, since type checkers would t
 constructor argument: class attributes are `ClassVar[...]`, and other instance attributes need a
 slot (`__slots__ = ("_cache",)`). Field names cannot start with `_` (use `stored_name=` for
 such keys), nor be a name of the model API (`save`, `find`, `copy`, ...).
+
+### Leaving None out of stored documents
+
+An optional field that is `None` is stored as a null by default. Some applications and other
+readers of the collection prefer a missing key (smaller documents, `$exists` queries that mean
+"has a value", sparse indexes). Say so with the class keyword `store_none=False` (every optional
+field of the class), or `field(store_none=False)` (one field; `store_none=True` keeps the null of a
+field in such a class). In a pydantic model the per-field option is the marker
+`Annotated[str | None, bsonic.StoreNone(False)]`.
+
+<!-- check: alone -->
+```python
+import bsonic
+from bsonic import Attr, field
+
+
+class Profile(bsonic.Model, collection="profiles", store_none=False):
+    name: Attr[str]
+    nickname: Attr[str | None] = field(default=None)
+    bio: Attr[str | None] = field(default=None, store_none=True)  # this one stores its null
+
+
+ada = Profile(name="Ada")
+assert "nickname" not in ada.to_document()
+assert ada.to_document()["bio"] is None
+```
+
+What it does:
+
+* Creates and writes of whole documents (`create()`, `put()`, `save()`, batches, transactions) write
+  no key for a `None`. `save()` of an instance whose field became `None` removes the key (`$unset`),
+  and `Profile.nickname.set(None)` in an update is an `$unset`, so a delete rule `on_delete="nullify"`
+  removes the key too. Upserts insert no key for a `None`, and `set_on_insert(None)` of such a
+  field is refused (there is nothing to insert).
+* Reads give `None` for a missing key (the field's default), exactly as for a stored null, and a
+  document that holds a null reads the same. `save()` of such a document unchanged writes nothing:
+  stored nulls stay until the field is written. `Profile.nickname == None` matches both a null and
+  a missing key (MongoDB's equality with null), `!= None` neither; `exists()` is false for a
+  missing key and true for a null, so mixed collections need `== None`, not `not_exists()`.
+* It concerns fields: a `None` inside a list or a dict, or a field of an embedded document
+  (which declares its own `store_none=`), is stored as it is. A subclass inherits the keyword
+  (`store_none=True` turns it off for it), and `schema_of()` shows the choice (`store_none` of the
+  model and of each field).
+* Fields that cannot be `None` are not affected by the class keyword, and the field option
+  refuses them, the id, and any field whose default is not `None` (a key left out would read as
+  that default): the class is refused when it is created, with the field to change. In a pydantic
+  model the field also needs `= None`, since pydantic requires `str | None` without a default.
+* Unique and partial indexes need nothing: bsonic's unique index of an optional field already
+  leaves out documents with no value (a `$type` partial filter), a missing key is that.
+  A partial filter of your own that selects the nulls of such a field (`{"$type": "null"}`) would
+  index nothing, so the class is refused; `{"$exists": true}` selects the documents that have a value.
 
 ### Types
 
@@ -1367,8 +1419,8 @@ print(schema)  # a table of the fields, the indexes, the shard key and the entit
 
 | Part | What it holds |
 | --- | --- |
-| `ModelSchema` | `cls`, `kind` (`"model"` or `"document"`), `collection`, `database`, `id`, `fields`, `properties` (stored properties), `indexes`, `shard_key`, `entity`, `type_attribute`, `entities` and the class options |
-| `FieldSchema` | `name`, `stored_name`, `type`, `declared_in`, `required`, `default` / `default_factory` / `factory_takes_values`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt`, `subtype`, `validators`), `unique`, `index`, `immutable`, `secret`, `read_names`, `on_delete`, `reference`, `description` |
+| `ModelSchema` | `model`, `kind` (`"model"` or `"document"`), `collection`, `database`, `id`, `fields`, `properties` (stored properties), `indexes`, `shard_key`, `entity`, `type_attribute`, `entities` and the class options |
+| `FieldSchema` | `name`, `stored_name`, `type`, `declared_in`, `required`, `default` / `default_factory` / `factory_takes_values`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt`, `subtype`, `validators`), `unique`, `index`, `immutable`, `secret`, `read_names`, `on_delete`, `store_none`, `reference`, `description` |
 | `TypeSchema` | `kind` (`"str"`, `"list"`, `"document"`, `"union"`, `"enum"`, `"ref"`, `"codec"`, ...), `name`, `nullable`, `bson` (the BSON types it is stored as), and by kind `element`, `members`, `classes`, `model`, `enum`, `values`, `codec` |
 | `IndexSchema`, `ShardKeySchema` | The indexes `ensure_indexes()` creates (stored keys, unique, TTL, partial filter, who declares them) and the shard key |
 

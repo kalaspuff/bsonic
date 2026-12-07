@@ -489,8 +489,12 @@ These are relied upon across layers; tests cover each of them.
    to Python, which fork() leaves with nothing held. The binding's caches of Python objects and
    interned strings are `once::Cache`s and its `intern!` (`crates/bsonic-py/src/once.rs`), never
    PyO3's `PyOnceLock` or `intern!`, which mark a cell as being filled while they wait for the GIL,
-   so that a fork in between leaves the child waiting for it forever.
-   `tests/unit/test_runtime.py` forks while cancelled writes end and while the first call runs.
+   so that a fork in between leaves the child waiting for it forever. The Python locks of the
+   codec registry and of schema builds (`codecs._REGISTERING`, `_schema._BUILD_LOCK`) are taken
+   before fork() and released after it in both processes (`os.register_at_fork`), in the order
+   `register_codec()` takes them.
+   `tests/unit/test_runtime.py` forks while cancelled writes end, while the first call runs and
+   while another thread registers a codec.
 10. **Clean interpreter exit.** An `atexit` hook stops the runtime before finalization; later
     awaitables raise `ShutdownError` (`tests/integration/test_lifecycle.py`).
 11. **Secrets and payloads are never logged.** Events, spans, metrics, usage records and

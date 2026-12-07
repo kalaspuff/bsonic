@@ -542,6 +542,46 @@ def test_a_child_forked_while_another_thread_makes_the_first_call_starts() -> No
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_a_child_forked_while_another_thread_registers_a_codec_registers_its_own() -> None:
+    """``register_codec()`` holds the registry's lock (and the schema builds') while it walks the model
+    classes: a fork() then left it held in the child, whose first registration waited forever. The locks
+    are taken before fork() and released on both sides."""
+    source = """
+        import threading
+        import bsonic
+        from bsonic import codecs
+
+        class Millis: pass
+        class Other: pass
+        class MillisCodec(bsonic.Codec[Millis]): pass
+        class OtherCodec(bsonic.Codec[Other]): pass
+
+        walking = threading.Event()
+        found = codecs._resolved_elsewhere
+
+        def slow(cls):  # stands for walking many model classes
+            walking.set()
+            time.sleep(0.5)
+            return found(cls)
+
+        codecs._resolved_elsewhere = slow
+        thread = threading.Thread(target=bsonic.register_codec, args=(Millis, MillisCodec()))
+        thread.start()
+        walking.wait()
+        pid = os.fork()
+        if pid == 0:
+            codecs._resolved_elsewhere = found
+            bsonic.register_codec(Other, OtherCodec())
+            print("child registered", flush=True)
+            os._exit(0)
+        print("child exit", wait_for_child(pid), flush=True)
+        thread.join()
+        print("thread registered", Millis in codecs._registered, flush=True)
+    """
+    assert run_forking(source) == ["child registered", "child exit 0", "thread registered True"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
 def test_children_forked_while_cancelled_writes_end_start() -> None:
     """Children forked while the runtime's threads end cancelled writes all start: none waits for a
     lock that one of those threads held at fork() (the trackers of cancelled calls and detached

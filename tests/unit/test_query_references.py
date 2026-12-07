@@ -161,6 +161,8 @@ def test_join_refuses_conditions_of_another_model_and_other_databases(client: bs
         houses.join(House.owner, "name")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="is given twice"):
         houses.join(House.owner, Owner.name == "a").join(House.owner, Owner.nickname == "b")
+    with pytest.raises(TypeError, match=r"join\(House.owner, \.\.\.\): a condition compiles to \$expr"):
+        houses.join(House.owner, bsonic.raw_filter({"$expr": {"$eq": ["$name", "$nick"]}}))  # refused in $elemMatch
     with pytest.raises(TypeError, match=r"Archive is stored in another database.*fetch\(\) its references instead"):
         houses.join(House.archive)
     houses.fetch(House.archive)  # fetch() reads it with a find
