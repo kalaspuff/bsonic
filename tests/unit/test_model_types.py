@@ -212,6 +212,13 @@ def test_floats_refuse_integers_that_a_double_cannot_hold_exactly() -> None:
             compile_filter(Floats.values.contains(inexact))
     with pytest.raises(ValidationError, match="values\\[1\\]: the integer cannot be stored exactly as a float"):
         Floats(values=[1, 2**53 + 1])
+    # A list edited in place skips assignment: its write refuses the integer, rather than round it.
+    floats = Floats(values=[1.5])
+    floats.values.append(2**53 + 1)
+    with pytest.raises(InvalidDocumentError, match=r"values\[1\]: the integer cannot be stored exactly as a float"):
+        floats.to_document()
+    floats.values[1] = 2**60
+    assert floats.to_document()["values"] == [1.5, 2.0**60]
 
 
 def test_enums_take_values_of_the_type_of_their_members_values() -> None:
