@@ -103,6 +103,11 @@ class Page[M]:
     def __len__(self) -> int:
         return len(self.items)
 
+    @property
+    def has_more(self) -> bool:
+        """Whether a page follows this one: ``cursor`` is not ``None`` (as dynamoxy's ``Page.has_more``)."""
+        return self.cursor is not None
+
 
 class Query[M: _Persistence]:
     """The documents of a model that a filter finds, in an order; immutable, read on demand.
