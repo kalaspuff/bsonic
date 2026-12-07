@@ -173,12 +173,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 ### Performance
 
 - **One runtime thread by default while the GIL is enabled**: every command costs the client
-  4 to 7 µs less CPU (of about 75 µs on the benchmark's machine). With two worker threads or more,
-  Tokio woke a second idle worker for each call that came from an event loop, and again as the
-  driver finished the command; with the GIL, the event loops of a process take turns, and one
-  thread keeps up with them. Free-threaded Python without the GIL keeps 2 to 4 workers, and
-  `BSONIC_WORKER_THREADS` still sets the number: more help a process that keeps dozens of commands
-  in flight on one event loop ([#138](https://github.com/kalaspuff/bsonic/issues/138)).
+  6 to 10 µs less CPU (of about 80 µs on the benchmark's machine), its time unchanged. With two
+  worker threads or more, Tokio woke a second idle worker for each call that came from an event
+  loop, and again as the driver finished the command; with the GIL, the event loops of a process
+  take turns, and one thread keeps up with them. A call answered without a round trip (a cached
+  `server_version()`) costs about 8 µs more. Free-threaded Python without the GIL keeps 2 to 4
+  workers, and `BSONIC_WORKER_THREADS` still sets the number: more help a process that keeps dozens
+  of commands in flight on one event loop ([#138](https://github.com/kalaspuff/bsonic/issues/138)).
 
 ### Documentation
 

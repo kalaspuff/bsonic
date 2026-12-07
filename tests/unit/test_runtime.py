@@ -105,7 +105,7 @@ async def test_calls_after_close_are_refused() -> None:
 @pytest.mark.parametrize("setting", [None, "3"])
 def test_the_runtime_has_one_worker_while_the_gil_is_enabled(setting: str | None) -> None:
     """With the GIL, the runtime has one worker thread: with more, Tokio wakes another idle worker
-    for each call that comes from an event loop, which cost every command 4 to 7 µs of CPU (#138).
+    for each call that comes from an event loop, which cost every command 6 to 10 µs of CPU (#138).
     Free-threaded Python without the GIL gets the number of CPUs, from 2 to 4; ``BSONIC_WORKER_THREADS``
     sets the number."""
     import subprocess

@@ -78,7 +78,7 @@ GIL is enabled, which is what a command costs the least CPU with, and the number
 `BSONIC_WORKER_THREADS=2` (or more), set before the first call, gives it more: they help a process
 that keeps dozens of commands in flight on one event loop and does little else with them (a
 hundred `find_one()` calls at a time ran a quarter more per second with two than with one, on two
-CPUs), and every command then costs 4 to 7 µs more of CPU.
+CPUs), and every command then costs 6 to 10 µs more of CPU.
 
 ### Models and their modules
 
