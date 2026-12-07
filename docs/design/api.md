@@ -341,7 +341,14 @@ are truncated when written, and the instance is updated to the stored value. A `
 the same resolution, for the same reason.
 
 `codec=` (pydantic: `bsonic.UseCodec(...)`) takes any object with the `Codec` interface, as in
-dynamoxy, for other types.
+dynamoxy, for other types. A type that many fields hold declares its codec once
+([ADR 0040](../adr/0040-codecs-declared-once-per-type.md)): a class of the application's own on
+itself (`__bsonic_codec__: ClassVar[bsonic.Codec[Millis]] = MillisCodec()`), and a class it does
+not own with `bsonic.register_codec(cls, codec)` as it starts. Every field of the type then uses
+it at any depth, in native and pydantic models, and so do typed conditions and updates, and the
+documents without a model (`client.collection(...)`, `raw_filter()`, pipeline stages, `Any`
+values); a field's own `codec=` wins. What a codec returns is a value: a key in it that starts
+with `$`, holds a `.` or is empty is refused.
 
 ### 3.5 Optional fields, defaults and missing keys
 
@@ -394,7 +401,13 @@ passed, else what read the order, else the default client) and keeps it as
 run time the instance or the id; a condition on it takes a customer, a reference or an id. Nothing
 is fetched implicitly ([section 16](#16-left-out-on-purpose)):
 `await bsonic.fetch_refs(orders, Order.customer)` fetches the customers of many orders with one
-`batch_get()`, and fills each reference's value.
+`batch_get()`, and fills each reference's value. The query that reads the orders can do it
+([ADR 0042](../adr/0042-references-loaded-with-the-read.md)): `Order.find(client).fetch(Order.customer)`
+loads the references at its paths with each batch (one `$in` per target model; `first()` and
+`one()` one `aggregate`), and `Order.find(client).join(Order.customer, Customer.name == "Ada")`
+keeps the orders whose customer meets typed conditions on `Customer` (one `aggregate` with a
+`$lookup`), with those references loaded. `Order.customer.name` is no path: a condition through a
+reference is a `join()`, said out loud.
 
 **Delete rules** ([ADR 0038](../adr/0038-delete-rules-of-references.md)). A field of references
 may say what a delete of the document it refers to does to the documents that hold it:
@@ -419,7 +432,10 @@ These are dynamoxy's, unchanged:
 - The lifecycle hooks are `@bsonic.before_save`, `after_save`, `before_update`, `after_update`,
   `before_delete`, `after_delete` and `after_load` (sync), as model methods or as client hooks
   (`client.hook("after_save", User)`, a function of the instance and a `bsonic.HookContext`, run
-  after the model's own; without a model, for every model).
+  after the model's own; without a model, for every model). `repo.without_hooks()` is a
+  repository whose writes of instances skip them (`without_hooks("audit")`: those named), for
+  backfills and imports; `with batch.without_hooks():` and `with tx.without_hooks():` do the same
+  for the writes queued in the block.
 
 Reads of native models and of exact pydantic models ([section 3.14](#314-pydantic-models)) do
 not validate by default. What a model reads was validated when it was written, and decoding
@@ -580,7 +596,6 @@ class Place(bsonic.Model, collection="places"):
     kind: Attr[str]
     rating: Attr[float]
     visited_at: Attr[datetime]
-    location: Attr[bsonic.geo.Point]
     description: Attr[str] = field(default="")
     reviews: Attr[list[Review]] = field(default_factory=list)
 
@@ -588,8 +603,6 @@ class Place(bsonic.Model, collection="places"):
     open_only = bsonic.Index("rating", partial_filter=bsonic.F("kind") == "open")  # partial
     by_author = bsonic.Index("reviews.author")                              # multikey
     forget_visits = bsonic.Index("visited_at", expire_after=timedelta(days=90))  # TTL
-    search = bsonic.TextIndex("name", "description", weights={"name": 5})   # text
-    nearby = bsonic.GeoIndex("location")                                    # 2dsphere
     by_name = bsonic.Index("name", collation={"locale": "en", "strength": 2})
 ```
 
@@ -620,11 +633,13 @@ class Place(bsonic.Model, collection="places"):
   equality, `$exists: true`, `$gt`, `$gte`, `$lt`, `$lte`, `$type`, `$and`, `$or` and `$in`
   ([partial indexes][partial-indexes]). Hashed indexes are never unique. bsonic offers no
   `sparse=`, since partial indexes do more, and MongoDB refuses the two together.
-- **Text** indexes support `bsonic.text_search(...)`. MongoDB recommends its Search indexes over
-  text indexes where they are available ([text indexes][text-indexes]); those are reached
-  through raw pipelines ([section 9](#9-aggregation)).
-- **2dsphere** indexes hold GeoJSON (`bsonic.geo.Point` and its siblings) and support `near()`,
-  `within()` and `intersects()` ([2dsphere][geo-2dsphere]).
+- **Text, 2dsphere and wildcard** indexes are not declared on models yet: they are created with
+  `Collection.create_indexes()`, and queried with `raw_filter()` (`$text`, `$near`,
+  `$geoWithin`). Later, `bsonic.TextIndex(...)` and `bsonic.GeoIndex(...)` declarations with
+  typed conditions (`bsonic.text_search(...)`, `near()`, `within()`, `intersects()`,
+  [2dsphere][geo-2dsphere]). MongoDB recommends its Search indexes over text indexes where they
+  are available ([text indexes][text-indexes]); those are reached through raw pipelines
+  ([section 9](#9-aggregation)).
 
 ### 3.12 Shard keys
 
@@ -937,9 +952,13 @@ with bsonic.use(client):  # or bsonic.set_default_client(client), process-wide
     user = await User.get(user_id)  # the same call, with the current client
 
 
-class UserRepository(bsonic.Repository[User]):  # the queries of an aggregate, in one place
+class UserRepository(bsonic.Repository["User"]):  # the queries of an aggregate, in one place
     async def by_email(self, email: str) -> User | None:
         return await self.find(User.email == email).first()
+
+
+class User(bsonic.Model, collection="users", repository=UserRepository):  # every call builds it
+    email: Attr[str]
 ```
 
 This is dynamoxy's shape ([dynamoxy ADR 0007][dynamoxy-adr-0007],
@@ -952,6 +971,9 @@ current context (a context variable), else the process-wide `bsonic.set_default_
 and raises `TypeError` before any I/O without either; a client passed explicitly always wins,
 and `bsonic.current_client()` returns the client a call without one would use. Instances that a
 repository read or wrote remember it and write themselves through it.
+The `repository=` class keyword makes `client.model(User)`, `session.model(User)` and the model's
+own calls build that subclass, so that a soft delete in its `find()` and `get()` holds at every
+call site; type checkers still infer `Repository[User]`.
 A `bsonic.Session` or the session of a transaction is accepted wherever a client is
 ([section 7](#7-transactions-and-sessions)), so the same repository code runs inside and outside
 transactions.
@@ -996,7 +1018,8 @@ Queries are immutable: every method returns a new query, so queries can be share
 The builder methods are `filter()`, `sort()`, `limit()`, `skip()`, `batch_size()`,
 `prefetch()`, `page_size()`, `after()`, `hint()`, `collation()`, `allow_disk_use()`, `timeout()`,
 `comment()`, `read_preference()`, `read_concern()`, `on_decode_error()`, `only()`, `exclude()`,
-`project()`, `read_only()` and `raw()`.
+`fetch()`, `join()`, `project()`, `read_only()` and `raw()`. `update(*actions)` and `delete()`
+write every document the query's filter matches ([section 6.4](#64-writes-by-filter)).
 
 `collation()` takes the mapping that `bsonic.Index(..., collation=...)` takes, and goes with every
 read, the order of pages (a page cursor is of the collation of its query) and writes by query;
@@ -1040,7 +1063,10 @@ next_page = await recent.after(page.cursor).page()
 - A cursor holds the last document's sort values, encoded as BSON, plus a fingerprint of the
   query's sort. `after()` checks the fingerprint, decodes the values with the codecs of the sort
   fields, and turns them into a range condition. A cursor from an API client can therefore only
-  move the page, never change the filter.
+  move the page, never change the filter. A cursor that is not a page's of this query's order
+  raises `InvalidCursorError` (a `ValueError`): a cursor from a request is input, answered 400.
+- `query.pages()` is an async generator of the same pages and cursors, read from one server
+  cursor with the next batch read ahead.
 - The range condition follows MongoDB's sort order, not only `$gt` and `$lt`, which match values
   of the operand's BSON type alone ([comparison order][comparison-order]). Null and a missing key
   sort alike, before every number, string or date. So for an optional sort field, a page that
@@ -1091,7 +1117,7 @@ interleave.
 
 **Cursor lifetime.** The server closes a cursor that sits idle for 10 minutes, and a session
 that sits idle for 30 ([cursors][cursors]). A consumer that takes longer per batch gets
-`CursorNotFoundError`: lower the batch size, or read in pages. bsonic does not offer
+a `CommandError` with code 43 (`CursorNotFound`): lower the batch size, or read in pages. bsonic does not offer
 `noCursorTimeout`, which leaks cursors when a client dies.
 
 **Closing cursors.** The server closes a cursor that reaches its end, and `first()`, `one()`,
@@ -1773,27 +1799,42 @@ attributes (`.id`, `.document`, `.value`, `FieldError.value`), as dynamoxy's do.
 ```text
 BsonicError
 ├── ConfigurationError
-│   └── UnsupportedTopologyError          transactions or change streams on a standalone server
+│   ├── UnsupportedTopologyError          transactions or change streams on a standalone server
+│   └── MissingIndexError                 verify_indexes(): a declared index is missing
 ├── ValidationError                       .errors: tuple[FieldError, ...]
 │   ├── DocumentTooLargeError             over MongoDB's 16 MiB
+│   ├── InvalidDocumentError              a value BSON cannot hold (collections of dicts)
 │   └── DocumentDecodeError               .model, .id, .errors
 │       └── ChangeDecodeError             .resume_token
 ├── DocumentNotFoundError                 .model, .id
+│   └── GridFSFileNotFoundError
+├── GridFSCorruptFileError                .id, .n
+├── InvalidCursorError                    also a ValueError: after() of a cursor that is not a page's
+├── FieldNotLoadedError                   also an AttributeError: a field a partial read left out
+├── RefNotFetchedError                    also a LookupError: ref.value before a fetch
 ├── ServerError                           .code, .code_name, .labels, .message
 │   ├── ConditionalCheckFailedError       .document
 │   │   ├── DocumentAlreadyExistsError
 │   │   ├── VersionConflictError          .expected_version
-│   │   └── UniqueConstraintError         .field, .fields, .index, .value
+│   │   ├── UniqueConstraintError         .field, .fields, .index, .value
+│   │   └── ReferencedError               a "deny" delete rule refused the delete
 │   ├── TransactionCanceledError          .cancellation_reasons, .errors
 │   ├── TransactionConflictError          retryable; transient after every retry
 │   ├── WriteConcernError                 .details
+│   ├── WriteError                        a write the server refused (collections of dicts)
+│   │   ├── DuplicateKeyError
+│   │   └── BulkWriteError
 │   ├── IndexConflictError                .index
-│   ├── CursorNotFoundError, ExecutionTimeoutError
-│   └── AuthenticationError, AuthorizationError
+│   └── CommandError                      any other refusal, with its code
 ├── BatchWriteError                       .failed, .unsent, .result, .write_concern_error
 ├── ChangeStreamInvalidatedError          .resume_token
-├── TransportError                        network failures, server selection and timeouts
-│   └── WriteOutcomeUnknownError          __cause__, .document; not retryable (section 6.7)
+├── NetworkError                          the connection failed (retryable)
+│   └── ServerSelectionError              no server to send to
+├── OperationTimeoutError                 the client's timeout passed (retryable)
+├── WriteOutcomeUnknownError              __cause__, .document; not retryable (section 6.7)
+├── AuthenticationError
+├── InvalidResponseError                  a reply bsonic cannot read
+├── UnsupportedFeatureError               also a NotImplementedError: the in-memory MongoDB refuses it
 └── ShutdownError
 ```
 
@@ -1910,18 +1951,21 @@ schema = bsonic.schema_of(User)  # what the class declares: fields, stored names
   has built it (the default `commitQuorum`), so a voting member that is down can make a build
   hang ([index builds][index-builds]). `createIndexes` returns when the build is done.
 - **Run it as a deployment step, not when the application starts**: on a large collection the
-  build takes time, and every instance of an application would wait for it.
-  `python -m bsonic ensure-indexes app.models` (with `--plan` for a dry run) does that.
+  build takes time, and every instance of an application would wait for it. A script of the
+  deployment calls `client.ensure_indexes(module="app.models")` (`plan_indexes()` for a dry run),
+  and the application checks at start-up that the step ran: `client.verify_indexes()` raises
+  `MissingIndexError`, naming the model and the index, when a unique or TTL index is missing
+  (`strict=True`: any declared index).
 
 How index changes roll out:
 
 | Change | Steps |
 | --- | --- |
-| Add an index | Declare it, run `ensure-indexes`, then deploy the code that relies on it. |
-| Remove an index | Hide it (`hidden=True`, which MongoDB applies in place), watch for slow queries, then drop it with `client.drop_index(User, name)` and remove the declaration. A hidden index is still maintained and still enforces uniqueness ([hidden indexes][hidden-indexes]). |
+| Add an index | Declare it, run `ensure_indexes()`, then deploy the code that relies on it. |
+| Remove an index | Hide it (`hidden=True`, which MongoDB applies in place), watch for slow queries, then drop it with `client.model(User).collection.drop_index(name)` and remove the declaration. A hidden index is still maintained and still enforces uniqueness ([hidden indexes][hidden-indexes]). |
 | Change an index's keys or options | Declare the new index under another name, build it, deploy, then remove the old one as above. |
-| Make an existing field unique | MongoDB cannot build a unique index over duplicates ([unique indexes][unique-indexes]). `client.prepare_unique(User.email)` runs `collMod` with `prepareUnique`, so new duplicates are refused, then reports the documents that still collide (a `dryRun` conversion). After the data is fixed, `ensure-indexes --modify` converts the index ([convert to unique][convert-to-unique]). |
-| Change a TTL | Change `expire_after`, then `ensure-indexes --modify`, which runs `collMod` ([TTL indexes][ttl-indexes]). Shortening it can make many documents expire at once. |
+| Make an existing field unique | MongoDB cannot build a unique index over duplicates ([unique indexes][unique-indexes]). `collMod` with `prepareUnique` (a `database.command(...)`; a typed `prepare_unique()` is later) makes new duplicates refused, and a `dryRun` conversion reports the documents that still collide. After the data is fixed, `collMod` with `unique: true` converts the index ([convert to unique][convert-to-unique]). |
+| Change a TTL | Change `expire_after`, then `ensure_indexes(modify=True)`, which runs `collMod` ([TTL indexes][ttl-indexes]). Shortening it can make many documents expire at once. |
 | Unique index on a sharded collection | Check for duplicates first: the build can succeed on some shards and fail on others. If it does, drop the index from `mongos` ([index builds][index-builds]). |
 
 ## 15. Performance
@@ -2025,7 +2069,7 @@ Performance claims in docs and pull requests come from this benchmark, with how 
 | --- | --- |
 | A synchronous API | bsonic is async, like dynamoxy. Wrapping each call in an event loop would cost the speed that is the point. |
 | A client held by the model class | Models hold no client. A default client for calls that pass none, scoped (`bsonic.use(client)`, a context variable) or process-wide (`bsonic.set_default_client(client)`), came with [ADR 0026](../adr/0026-a-default-client-for-model-calls.md); a client passed explicitly always wins. |
-| References between documents that load themselves, cascading saves, and cascading deletes that nobody declared | Hidden queries, N+1 reads and unclear consistency. `Ref[...]` fields fetch when asked, many at once with `bsonic.fetch_refs()` ([section 3.6](#36-embedded-documents), [ADR 0034](../adr/0034-references-between-models.md)), and `lookup()` in aggregations says what it reads. Writes save what they are given. A delete deletes what it is given, and what the delete rules that fields of references declare reach (`field(on_delete=...)`, opt-in and applied in one transaction with it, [ADR 0038](../adr/0038-delete-rules-of-references.md)). |
+| References between documents that load themselves, cascading saves, and cascading deletes that nobody declared | Hidden queries, N+1 reads and unclear consistency. `Ref[...]` fields fetch when asked, many at once with `bsonic.fetch_refs()` ([section 3.6](#36-embedded-documents), [ADR 0034](../adr/0034-references-between-models.md)), and `lookup()` in aggregations says what it reads. A query loads references with the read only when it is asked (`fetch()`, `join()`, [ADR 0042](../adr/0042-references-loaded-with-the-read.md)). Writes save what they are given. A delete deletes what it is given, and what the delete rules that fields of references declare reach (`field(on_delete=...)`, opt-in and applied in one transaction with it, [ADR 0038](../adr/0038-delete-rules-of-references.md)). |
 | Updates that read other fields (`User.last_seen.set(User.created_at)`), and `set_if_not_exists()` | They need pipeline updates, whose expressions need `$literal` everywhere ([section 4.2](#42-values-stay-values)). `raw_update([...])` covers them until a typed form is designed. |
 | Typed conditions on full documents in change streams | A `$match` on looked-up documents can lose its resume token while documents are deleted quickly ([change streams][change-streams]). Filter by operation type, or use `raw_pipeline`. |
 | Time series and capped collections, views | Other access patterns. The dict-level API reaches them. GridFS is no longer left out: buckets on the client (`client.gridfs(...)`) store files as the drivers do, streamed in the core ([ADR 0039](../adr/0039-gridfs-buckets.md), [files guide](../guides/gridfs.md)). |
@@ -2033,7 +2077,7 @@ Performance claims in docs and pull requests come from this benchmark, with how 
 | `$jsonSchema` validators generated from models | bsonic validates its writes already. Generating a validator for other writers is a later feature. |
 | Server-side JavaScript (`$where`, `$function`, `$accumulator`, map-reduce) | Never emitted. Map-reduce is deprecated since 5.0 ([server-side JavaScript][server-js]). |
 | `noCursorTimeout`, hedged reads | `noCursorTimeout` leaks cursors when a client dies; hedged reads were removed in 8.1 ([hedged reads][hedged-reads]). |
-| MongoDB before 7.0 | bsonic is built and tested against 7.0 and 8.0, on every topology. |
+| MongoDB before 7.0 | bsonic is built and tested against 7.0, 8.0 and 9.0, on every topology. |
 | A migration framework | `after_load` hooks and background rewrites (`save()` of each document) cover schema changes, as in dynamoxy. |
 
 ## 17. Open questions
@@ -2107,7 +2151,7 @@ Each has a recommendation, which this document assumes until someone decides oth
 | `table=` | `collection=` | MongoDB's word |
 | `partition_key()`, `sort_key()` | `id_field()` (`_id`), `ShardKey(...)` | MongoDB's primary key is `_id`; the shard key decides placement, not identity |
 | `attribute_name=`, `AttributeName` | `stored_name=`, `StoredName` | MongoDB calls them field names, and "field" already means the Python side |
-| `GlobalIndex`, `LocalIndex`, `Projection` | `Index`, `TextIndex`, `GeoIndex` | MongoDB's indexes belong to one collection and are updated with each write |
+| `GlobalIndex`, `LocalIndex`, `Projection` | `Index` | MongoDB's indexes belong to one collection and are updated with each write |
 | `unique=True` with guard items | `unique=True` with a unique index | MongoDB enforces it ([section 3.10](#310-unique-fields)) |
 | `entity=`, `type_attribute=` | the same, for subclasses | Polymorphic reads ([section 3.13](#313-polymorphic-models)) |
 | `datetime_format=` | none | BSON has a date type |
