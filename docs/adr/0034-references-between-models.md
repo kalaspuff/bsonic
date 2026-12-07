@@ -1,6 +1,7 @@
 # 0034: References between models: `bsonic.Ref`, fetched when asked, many at once
 
-Status: Accepted (amends the [API design](../design/api.md)'s sections 3.6 and 16)
+Status: Accepted (amends the [API design](../design/api.md)'s sections 3.6 and 16), amended by
+[0038](0038-delete-rules-of-references.md) (delete rules: cascades, declared and opt-in)
 
 ## Context
 

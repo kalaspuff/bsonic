@@ -431,6 +431,8 @@ async def test_shard_key_fields_target_writes_and_are_immutable(models: bsonic.C
     deleted = await orders.delete(order.id, customer_id=customer)
     assert deleted is not None
     assert (deleted.status, deleted.total) == ("paid", 26)
+    other = await orders.create(Order(customer_id=customer))
+    assert await orders.delete(other.id, returning=False) is True  # deleteOne by _id needs no shard key
 
 
 async def test_mongodb_7_0_needs_the_shard_key_for_find_and_modify(models: bsonic.Client) -> None:
@@ -459,6 +461,7 @@ async def test_mongodb_7_0_needs_the_shard_key_for_find_and_modify(models: bsoni
         (Order.customer_id == customer) & (Order.id == order.id), Order.status.set("packing")
     )
     assert claimed is not None
+    assert await orders.delete(order.id, returning=False) is True  # deleteOne by _id needs no shard key
 
 
 # ---- change stream images ------------------------------------------------------------------------

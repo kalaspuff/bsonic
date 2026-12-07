@@ -79,6 +79,7 @@ from pydantic.types import AllowInfNan, Discriminator, FailFast, Strict, Tag
 from pydantic_core import PydanticCustomError, PydanticUndefined, SchemaValidator
 
 from bsonic import _core
+from bsonic._delete_rules import check_fields, model_created
 from bsonic._schema import (
     _ALL_BSON,
     _BUILD_LOCK,
@@ -112,6 +113,7 @@ from bsonic.attributes import (
     FieldInfo,
     Id,
     Indexed,
+    OnDelete,
     Role,
     Stored,
     StoredName,
@@ -351,6 +353,8 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
             options["read_names"] = marker.read_names
         elif isinstance(marker, UseCodec):
             options["codec"] = marker.codec
+        elif isinstance(marker, OnDelete):
+            options["on_delete"] = marker.rule
         elif isinstance(marker, _MARKERS):
             marked = _ROLES[type(marker)]
             if role is not None and role != marked:
@@ -1238,6 +1242,7 @@ def build_schema(cls: type) -> Schema:
         raise TypeError(
             f"{name}: the type attribute {entity_key!r} is also the stored name of {stored_names[entity_key]}"
         )
+    delete_rules = check_fields(cls, specs, computed, is_model=is_model, pydantic=True)
     decorators = cls.__pydantic_decorators__  # pyrefly: ignore[missing-attribute]
     revalidates = bool(_own_validators(decorators) or decorators.root_validators)
     inputs = _input_keys(cls) if not exact or revalidates else {attr: attr for attr in infos}  # pyrefly: ignore
@@ -1269,6 +1274,7 @@ def build_schema(cls: type) -> Schema:
     if revalidates:
         validators.insert(0, _Revalidate(inputs))
     schema = Schema(cls, specs, plan, validators, upgrades, hooks, computed)
+    schema.delete_rules = delete_rules
     extra = PydanticSchema(exact=exact, reasons=reasons, inputs=inputs, times=())
     schema.pydantic = extra
     type.__setattr__(cls, "__bsonic_schema__", schema)
@@ -1526,6 +1532,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         super().__pydantic_init_subclass__(**kwargs)
         _drop_default_id(cls)
         _install(cls)
+        model_created()  # the delete rules of references are found again (bsonic._delete_rules)
 
     def to_document(self) -> dict[str, Any]:
         """The document as bsonic stores it: stored names, and values as stored (see :meth:`bsonic.Model.to_document`).

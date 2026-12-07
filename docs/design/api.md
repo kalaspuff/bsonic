@@ -395,6 +395,14 @@ is fetched implicitly ([section 16](#16-left-out-on-purpose)):
 `await bsonic.fetch_refs(orders, Order.customer)` fetches the customers of many orders with one
 `batch_get()`, and fills each reference's value.
 
+**Delete rules** ([ADR 0038](../adr/0038-delete-rules-of-references.md)). A field of references
+may say what a delete of the document it refers to does to the documents that hold it:
+`author: Attr[Ref[Author]] = field(on_delete="cascade")` (or `bsonic.OnDelete("cascade")` in a
+pydantic model's `Annotated`). `"cascade"` deletes them, `"nullify"` sets an optional reference to
+`None`, `"pull"` removes the reference from a list, `"deny"` refuses the delete while one holds it
+(`ReferencedError`), and `"ignore"`, the default, leaves it dangling. Every delete of the referenced
+model applies them in one transaction with it ([section 6.1](#61-create-put-save-and-delete)).
+
 ### 3.7 Validation and hooks
 
 These are dynamoxy's, unchanged:
@@ -1164,7 +1172,19 @@ deleted = await users.delete(user)  # the deleted document, or None
 | `put(doc)` | `replaceOne` with `upsert`; a loaded instance keeps its undeclared keys | `UniqueConstraintError` |
 | `save(doc)`, new instance | `create()`: a new instance never overwrites a document | as `create()` |
 | `save(doc)`, loaded instance | `updateOne` filtered on `_id`, the shard key and the version read, with `$set` and `$unset` of what changed, `updated_at` and a new version | `DocumentNotFoundError` when the document is gone, `VersionConflictError` when its version changed |
-| `delete(target)` | `findOneAndDelete` filtered on `_id`, the shard key and the version read | `VersionConflictError` when its version changed; returns `None` when the document is gone |
+| `delete(target)` | `findOneAndDelete` filtered on `_id`, the shard key and the version read; `returning=False`: `deleteOne` with the same filter, returning whether it deleted the document | `VersionConflictError` when its version changed; returns `None` (`False`) when the document is gone |
+
+**Deletes apply the delete rules of the references to the document** (`field(on_delete=...)`,
+[ADR 0038](../adr/0038-delete-rules-of-references.md)). The rules of a model are those of the model
+classes that exist, so an application imports its models as it starts (`bsonic.import_models()`).
+`delete()`, `find_one_and_delete()`, `delete_many()`, `Query.delete()` and a transaction's
+`tx.delete()` and `tx.delete_many()` apply them in one transaction with the delete (the session's,
+when one is in progress): cascades delete by filter level by level (a document once, so cycles end;
+at most 32 levels), and `"deny"` is checked once everything else was written, so that what the
+transaction deletes or changes does not count. A refusal or a failure aborts it: nothing is
+deleted. Batches cannot apply them and refuse before any I/O. `rules=False` deletes without them;
+`atomic=False` applies them without a transaction, for a standalone server, which otherwise raises
+`UnsupportedTopologyError`. A model that no rule refers to deletes with its one command.
 
 When the filter of `save()`, `update()` or `delete()` matches nothing, one read by id tells
 why: the document is gone, its version changed, or `condition=` does not hold. The read
@@ -1289,7 +1309,9 @@ user, created = await users.get_or_create(User.email == email, name="Ada")
   member so that it can be retried, and recommends `updateOne` where the result is not needed
   ([`findOneAndUpdate`][find-one-and-update]). `update(..., returning=False)` sends `updateOne`,
   which is a retryable write too, and returns `None`; an instance is then not refreshed. Hot
-  counters use it.
+  counters use it. `delete(..., returning=False)` likewise sends `deleteOne` and returns whether it
+  deleted the document: the filter, hooks and delete rules are those of `delete()`, and no document
+  comes back to decode ([#141](https://github.com/kalaspuff/bsonic/issues/141)).
 - `get_or_create(filter, **values)` returns the document that matches the filter's equality
   conditions, or creates it from those conditions, `values` and the defaults, in one
   `findOneAndUpdate` with `upsert`, whose result says whether it created one
@@ -2000,7 +2022,7 @@ Performance claims in docs and pull requests come from this benchmark, with how 
 | --- | --- |
 | A synchronous API | bsonic is async, like dynamoxy. Wrapping each call in an event loop would cost the speed that is the point. |
 | A client held by the model class | Models hold no client. A default client for calls that pass none, scoped (`bsonic.use(client)`, a context variable) or process-wide (`bsonic.set_default_client(client)`), came with [ADR 0026](../adr/0026-a-default-client-for-model-calls.md); a client passed explicitly always wins. |
-| References between documents that load themselves, and cascading saves and deletes | Hidden queries, N+1 reads and unclear consistency. `Ref[...]` fields fetch when asked, many at once with `bsonic.fetch_refs()` ([section 3.6](#36-embedded-documents), [ADR 0034](../adr/0034-references-between-models.md)), and `lookup()` in aggregations says what it reads. Writes save and delete what they are given. |
+| References between documents that load themselves, cascading saves, and cascading deletes that nobody declared | Hidden queries, N+1 reads and unclear consistency. `Ref[...]` fields fetch when asked, many at once with `bsonic.fetch_refs()` ([section 3.6](#36-embedded-documents), [ADR 0034](../adr/0034-references-between-models.md)), and `lookup()` in aggregations says what it reads. Writes save what they are given. A delete deletes what it is given, and what the delete rules that fields of references declare reach (`field(on_delete=...)`, opt-in and applied in one transaction with it, [ADR 0038](../adr/0038-delete-rules-of-references.md)). |
 | Updates that read other fields (`User.last_seen.set(User.created_at)`), and `set_if_not_exists()` | They need pipeline updates, whose expressions need `$literal` everywhere ([section 4.2](#42-values-stay-values)). `raw_update([...])` covers them until a typed form is designed. |
 | Typed conditions on full documents in change streams | A `$match` on looked-up documents can lose its resume token while documents are deleted quickly ([change streams][change-streams]). Filter by operation type, or use `raw_pipeline`. |
 | GridFS, time series and capped collections, views | Other access patterns. The dict-level API reaches them. |

@@ -1,0 +1,436 @@
+"""Delete rules of references (``field(on_delete=...)``, ``bsonic.OnDelete``): declarations, the registry and refusals.
+
+What the rules do on a server is in tests/integration/test_delete_rules.py.
+"""
+
+from __future__ import annotations
+
+import gc
+import subprocess
+import sys
+import textwrap
+import warnings
+from pathlib import Path
+from typing import Annotated, Any
+
+import pytest
+
+import bsonic
+from bsonic import Attr, Ref, field
+from bsonic._delete_rules import rules_for
+from bsonic.testing import MemoryStore, memory_client
+
+
+class Writer(bsonic.Model, collection="dr_unit_writers"):
+    name: Attr[str] = field(default="")
+
+
+class Novel(bsonic.Model, collection="dr_unit_novels"):
+    writer: Attr[Ref[Writer]] = field(on_delete="cascade", index=True)
+
+
+class Note(bsonic.Model, collection="dr_unit_notes"):
+    writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify")
+    novels: Attr[list[Ref[Novel]]] = field(default_factory=list, on_delete="pull", index=True)
+
+
+class Contract(bsonic.Model, collection="dr_unit_contracts"):
+    writer: Attr[Ref[Writer]] = field(on_delete="deny", index=True)
+
+
+class Unruled(bsonic.Model, collection="dr_unit_unruled"):
+    name: Attr[str] = field(default="")
+
+
+# ---- declarations ------------------------------------------------------------------------------
+
+
+def test_the_rule_is_a_field_option_with_ignore_as_its_default() -> None:
+    assert Novel.__bsonic_infos__["writer"].info.on_delete == "cascade"  # pyrefly: ignore[missing-attribute]
+    assert "on_delete='cascade'" in repr(Novel.__bsonic_infos__["writer"].info)  # pyrefly: ignore[missing-attribute]
+    assert "on_delete" not in repr(Writer.__bsonic_infos__["name"].info)  # pyrefly: ignore[missing-attribute]
+    with pytest.raises(TypeError, match=r"on_delete= takes one of 'ignore', 'cascade', 'nullify', 'deny', 'pull'"):
+        field(on_delete="restrict")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+
+
+def test_the_fields_of_references_take_the_rules_they_can_apply() -> None:
+    class Holder(bsonic.Model, collection="dr_unit_holders"):
+        one: Attr[Ref[Writer]] = field(on_delete="cascade")
+        denied: Attr[Ref[Writer]] = field(on_delete="deny")
+        maybe: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify")
+        listed: Attr[list[Ref[Writer]]] = field(default_factory=list, on_delete="pull")
+        as_set: Attr[set[Ref[Writer]]] = field(default_factory=set, on_delete="pull")
+        as_tuple: Attr[tuple[Ref[Writer], ...]] = field(default=(), on_delete="cascade")
+        optional_list: Attr[list[Ref[Writer] | None] | None] = field(default=None, on_delete="pull")
+        ignored: Attr[Ref[Writer] | None] = field(default=None, on_delete="ignore")
+
+    found = {rule.field: (rule.action, rule.many) for rule in rules_for(Writer) if rule.holder() is Holder}
+    assert found == {
+        "one": ("cascade", False),
+        "denied": ("deny", False),
+        "maybe": ("nullify", False),
+        "listed": ("pull", True),
+        "as_set": ("pull", True),
+        "as_tuple": ("cascade", True),
+        "optional_list": ("pull", True),
+    }
+
+
+@pytest.mark.parametrize(
+    ("annotation", "options", "message"),
+    [
+        ("Attr[str]", {"default": ""}, r"is for a field of references .* and other is str"),
+        ("Attr[list[str]]", {"default_factory": list}, r"is for a field of references"),
+        ("Attr[Ref[Writer]]", {}, r"on_delete='nullify' sets the field to None, which Ref\[Writer\] does not take"),
+        ("Attr[list[Ref[Writer]]]", {"default_factory": list}, r"holds several: on_delete='pull' removes"),
+        ("Attr[Ref[Writer] | None]", {"default": None, "_rule": "pull"}, r"holds one: on_delete='nullify' sets"),
+        (
+            "Attr[list[Ref[Writer]]]",
+            {"default_factory": list, "min_length": 1, "_rule": "pull"},
+            r"may leave fewer references than min_length=1",
+        ),
+        (
+            "Attr[Ref[Writer] | None]",
+            {"default": None, "immutable": True},
+            r"changes the field, which cannot change once stored",
+        ),
+    ],
+)
+def test_rules_that_a_field_cannot_apply_are_refused_when_the_class_is_created(
+    annotation: str, options: dict[str, Any], message: str
+) -> None:
+    rule = options.pop("_rule", "nullify")
+    namespace: dict[str, Any] = {"Attr": Attr, "Ref": Ref, "Writer": Writer, "bsonic": bsonic, "field": field}
+    source = textwrap.dedent(
+        f"""
+        class Refused(bsonic.Model, collection="dr_unit_refused"):
+            other: {annotation} = field(on_delete={rule!r}, **options)
+        """
+    )
+    namespace["options"] = options
+    with pytest.raises(TypeError, match=message):
+        exec(source, namespace)
+
+
+def test_a_rule_that_updates_a_model_with_stored_properties_is_refused() -> None:
+    with pytest.raises(TypeError, match=r"cannot compute the stored properties of Computed \(label\): use 'cascade'"):
+
+        class Computed(bsonic.Model, collection="dr_unit_computed"):
+            writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify")
+
+            @bsonic.stored
+            def label(self) -> str:
+                return "x"
+
+    class Cascaded(bsonic.Model, collection="dr_unit_cascaded"):
+        writer: Attr[Ref[Writer]] = field(on_delete="cascade")
+
+        @bsonic.stored
+        def label(self) -> str:
+            return "x"
+
+    assert [rule.field for rule in rules_for(Writer) if rule.holder() is Cascaded] == ["writer"]
+
+
+def test_a_rule_belongs_on_a_models_own_field_not_in_an_embedded_document() -> None:
+    with pytest.raises(TypeError, match=r"Part.writer: on_delete= .* Part is an embedded document"):
+
+        class Part(bsonic.Document):
+            writer: Attr[Ref[Writer]] = field(on_delete="cascade")
+
+    class Fields(bsonic.Model, abstract=True):  # declares fields for models: their rules
+        writer: Attr[Ref[Writer]] = field(on_delete="cascade")
+
+    class Concrete(Fields, collection="dr_unit_concrete"):
+        pass
+
+    assert [rule.holder() for rule in rules_for(Writer) if rule.field == "writer" and rule.holder() is Concrete]
+
+
+def test_a_subclass_keeps_the_rule_of_its_base() -> None:
+    class Base(bsonic.Model, collection="dr_unit_bases"):
+        writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="cascade")
+
+    class Kept(Base, entity="kept"):
+        writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="cascade")
+
+    class Plain(bsonic.Model, collection="dr_unit_plain"):
+        writer: Attr[Ref[Writer] | None] = field(default=None)
+
+    class Added(Plain, entity="added"):  # a rule where the base has none: for the subclass's documents
+        writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify")
+
+    holders = {rule.holder(): rule.action for rule in rules_for(Writer) if rule.holder() in (Base, Kept, Added)}
+    assert holders == {Base: "cascade", Added: "nullify"}  # Kept's documents are Base's: one rule
+    assert Kept.__bsonic_options__.entity == "kept"  # pyrefly: ignore[missing-attribute]
+
+    # (Last: a class refused once Python made it stays among its base's subclasses while held.)
+    with pytest.raises(TypeError, match=r"Changed.writer: Base.writer declares on_delete='cascade', .* keeps the rule"):
+
+        class Changed(Base, entity="changed"):
+            writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify")
+
+
+def test_pydantic_models_declare_rules_with_on_delete_markers() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    with pytest.raises(TypeError, match=r"bsonic.OnDelete\(\) takes one of"):
+        bsonic.OnDelete("restrict")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+
+    class Essay(bsonic.PydanticModel, collection="dr_unit_essays"):
+        writer: Annotated[Ref[Writer], bsonic.OnDelete("cascade")]
+        editor: Annotated[Ref[Writer] | None, bsonic.OnDelete("nullify")] = None
+        cited: Annotated[list[Ref[Writer]], bsonic.OnDelete("pull")] = pydantic.Field(default_factory=list)
+
+    found = {rule.field: rule.action for rule in rules_for(Writer) if rule.holder() is Essay}
+    assert found == {"writer": "cascade", "editor": "nullify", "cited": "pull"}
+
+    with pytest.raises(TypeError, match=r"bsonic.OnDelete\('nullify'\) sets the field to None, which Ref\[Writer\]"):
+
+        class Broken(bsonic.PydanticModel, collection="dr_unit_broken"):
+            writer: Annotated[Ref[Writer], bsonic.OnDelete("nullify")]
+
+    with pytest.raises(TypeError, match=r"bsonic.OnDelete is for a field of references"):
+
+        class NotARef(bsonic.PydanticModel, collection="dr_unit_not_refs"):
+            name: Annotated[str, bsonic.OnDelete("cascade")] = ""
+
+
+# ---- the registry ------------------------------------------------------------------------------
+
+
+def test_the_rules_of_a_model_are_those_of_the_references_to_it() -> None:
+    found = {(rule.where, rule.action) for rule in rules_for(Writer) if rule.holder() in (Novel, Note, Contract)}
+    assert found == {("Novel.writer", "cascade"), ("Note.writer", "nullify"), ("Contract.writer", "deny")}
+    assert {(rule.where, rule.action) for rule in rules_for(Novel)} >= {("Note.novels", "pull")}
+    assert rules_for(Unruled) == ()
+
+
+def test_a_repository_finds_the_rules_of_a_model_created_after_it_looked() -> None:
+    client = memory_client()
+    repository = client.model(Unruled)
+    assert repository._delete_rules(Unruled) == ()
+
+    class Late(bsonic.Model, collection="dr_unit_late"):
+        unruled: Attr[Ref[Unruled] | None] = field(default=None, on_delete="nullify")
+
+    assert [rule.where for rule in repository._delete_rules(Unruled)] == ["Late.unruled"]
+    del Late
+    gc.collect()
+    bsonic._delete_rules.model_created()  # (a model class freed is not a class created: as the next one does)
+    assert repository._delete_rules(Unruled) == ()
+
+
+def test_the_rules_of_a_polymorphic_target_follow_its_subclasses() -> None:
+    class Media(bsonic.Model, collection="dr_unit_media"):
+        title: Attr[str] = field(default="")
+
+    class Film(Media, entity="film"):
+        pass
+
+    class Song(Media, entity="song"):
+        pass
+
+    class Poster(bsonic.Model, collection="dr_unit_posters"):
+        film: Attr[Ref[Film] | None] = field(default=None, on_delete="nullify")
+        media: Attr[Ref[Media] | None] = field(default=None, on_delete="nullify")
+
+    client = memory_client()
+    assert sorted(rule.field for rule in client.model(Film)._delete_rules(Film)) == ["film", "media"]
+    assert sorted(rule.field for rule in client.model(Media)._delete_rules(Song)) == ["media"]
+    assert sorted(rule.field for rule in client.model(Media)._delete_rules(Media)) == ["film", "media"]
+    assert sorted(rule.field for rule in client.model(Song)._delete_rules(Song)) == ["media"]
+
+
+def test_a_model_that_names_a_class_not_defined_refuses_deletes_while_its_rules_cannot_be_told() -> None:
+    # In a process of its own: the class stays in the registry until it is freed.
+    script = textwrap.dedent(
+        """
+        import asyncio
+        import bsonic
+        from bsonic import Attr, Ref, field
+        from bsonic.testing import memory_client
+
+        class Owner(bsonic.Model, collection="owners"):
+            name: Attr[str] = field(default="")
+
+        class Pending(bsonic.Model, collection="pending"):
+            owner: Attr[Ref[Owner]] = field(on_delete="cascade")
+            later: Attr[Ref["Undefined"] | None] = field(default=None)
+
+        async def main():
+            client = memory_client()
+            owner = await client.model(Owner).create(Owner())
+            try:
+                await client.model(Owner).delete(owner)
+            except TypeError as error:
+                print("refused:", error)
+            print("deleted:", await client.model(Owner).delete(owner, rules=False) is not None)
+
+        asyncio.run(main())
+        """
+    )
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, timeout=120)
+    refused = "refused: Pending.owner declares on_delete='cascade', and the schema of Pending cannot be built"
+    assert refused in done.stdout
+    assert "deleted: True" in done.stdout
+
+
+def test_a_model_class_that_bsonic_refused_is_no_rule() -> None:
+    with pytest.raises(TypeError):
+
+        class Refused(bsonic.Model, collection="dr_unit_refused_class"):
+            writer: Attr[Ref[Writer]] = field(on_delete="nullify")  # refused: required
+
+    # It may linger in the registry (the traceback holds it), and is no rule of Writer.
+    assert not [rule for rule in rules_for(Writer) if rule.where.startswith("Refused.")]
+
+
+def test_a_rule_holds_its_classes_weakly() -> None:
+    def define() -> type:
+        class Transient(bsonic.Model, collection="dr_unit_transient"):
+            writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify")
+
+        return Transient
+
+    transient = define()
+    assert [rule for rule in rules_for(Writer) if rule.holder() is transient]
+    rule = next(rule for rule in rules_for(Writer) if rule.holder() is transient)
+    del transient
+    gc.collect()
+    assert rule.holder() is None
+    assert rule.where == "?.writer"
+
+
+# ---- deletes that cannot apply them ------------------------------------------------------------
+
+
+async def test_batches_refuse_deletes_that_rules_apply_to_before_anything_is_sent() -> None:
+    client = memory_client()
+    writers = client.model(Writer)
+    ada = await writers.create(Writer(name="Ada"))
+    with bsonic.collect() as sent:
+        with pytest.raises(ValueError, match=r"batch_delete\(\) of a Writer: .* refer to it, and a batch cannot apply"):
+            await writers.batch_delete([ada])
+        with pytest.raises(ValueError, match=r"rules=False to delete it without applying them"):
+            await writers.batch_delete([ada.id])
+        batch = client.batch_writer()
+        with pytest.raises(ValueError, match=r"batch.delete\(\) of a Writer: .* tx.delete\(\)"):
+            batch.delete(ada)
+    assert sent.records == []
+    assert (await writers.batch_delete([ada], rules=False)).deleted == 1
+    unruled = await client.model(Unruled).create(Unruled())
+    assert (await client.model(Unruled).batch_delete([unruled])).deleted == 1
+
+
+async def test_a_standalone_server_refuses_rules_that_need_a_transaction_unless_atomic_is_false() -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+
+    class Hooked(bsonic.Model, collection="dr_unit_hooked"):
+        calls: Attr[int] = field(default=0)
+
+        @bsonic.before_delete
+        def count(self) -> None:
+            self.calls += 1
+
+    class Pointer(bsonic.Model, collection="dr_unit_pointers"):
+        hooked: Attr[Ref[Hooked] | None] = field(default=None, on_delete="nullify")
+
+    hooked = await client.model(Hooked).create(Hooked())
+    pointer = await client.model(Pointer).create(Pointer(hooked=Ref(hooked)))
+    with pytest.raises(bsonic.UnsupportedTopologyError, match=r"delete\(\) of a Hooked: Pointer.hooked") as caught:
+        await client.model(Hooked).delete(hooked)
+    assert caught.value.code == 20
+    assert "atomic=False" in str(caught.value)
+    assert "rules=False" in str(caught.value)
+    assert hooked.calls == 0  # refused before its hooks ran
+    assert await client.model(Hooked).get(hooked.id) is not None
+
+    assert await client.model(Hooked).delete(hooked, atomic=False) is not None
+    assert hooked.calls == 1
+    assert (await client.model(Pointer).get_or_raise(pointer.id)).hooked is None
+
+    ada = await writers.create(Writer())
+    for call in (
+        lambda: writers.delete_many(Writer.id == ada.id),
+        lambda: writers.find(Writer.id == ada.id).delete(),
+        lambda: writers.find_one_and_delete(Writer.id == ada.id),
+    ):
+        with pytest.raises(bsonic.UnsupportedTopologyError, match=r"atomic=False"):
+            await call()
+    assert await writers.get(ada.id) is not None
+
+
+# ---- the index lint ----------------------------------------------------------------------------
+
+
+async def test_the_index_lint_names_a_rule_on_a_field_that_no_index_starts_with() -> None:
+    class Linted(bsonic.Model, collection="dr_unit_linted"):
+        writer: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify")
+        novels: Attr[list[Ref[Novel]]] = field(default_factory=list, on_delete="pull")
+        indexed: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify", index=True)
+        compound: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify")
+        hidden: Attr[Ref[Writer] | None] = field(default=None, on_delete="nullify")
+
+        by_compound = bsonic.Index("compound", "writer")
+        by_hidden = bsonic.Index("hidden", hidden=True)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        report = await memory_client().plan_indexes(Linted)
+    found = [(lint.index, lint.code) for lint in report.warnings]
+    assert sorted(found) == [("hidden_1", "delete_rule"), ("novels_1", "delete_rule"), ("writer_1", "delete_rule")]
+    assert [warning.category for warning in caught] == [bsonic.IndexWarning] * 3
+    message = next(lint.message for lint in report.warnings if lint.index == "writer_1")
+    assert message.startswith("Linted.writer declares on_delete='nullify', and no index of test.dr_unit_linted")
+    assert "field(index=True)" in message
+    assert "warnings.filterwarnings" in message
+
+
+async def test_the_index_lint_of_a_pydantic_holder_names_its_marker() -> None:
+    pytest.importorskip("pydantic")
+
+    class Cited(bsonic.PydanticModel, collection="dr_unit_cited"):
+        writer: Annotated[Ref[Writer] | None, bsonic.OnDelete("nullify")] = None
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        report = await memory_client().plan_indexes(Cited)
+    assert [lint.code for lint in report.warnings] == ["delete_rule"]
+    assert "Annotated[..., bsonic.Indexed()]" in report.warnings[0].message
+
+
+# ---- import_models -----------------------------------------------------------------------------
+
+
+def test_import_models_imports_a_package_with_its_submodules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    package = tmp_path / "dr_shop"
+    (package / "models").mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "models" / "__init__.py").write_text("")  # imports none of its modules
+    (package / "models" / "customers.py").write_text(
+        "import bsonic\nfrom bsonic import Attr\n\n\n"
+        "class Customer(bsonic.Model, collection='dr_shop_customers'):\n    name: Attr[str] = ''\n"
+    )
+    (package / "models" / "orders.py").write_text(
+        "import bsonic\nfrom bsonic import Attr, Ref, field\nfrom dr_shop.models.customers import Customer\n\n\n"
+        "class Order(bsonic.Model, collection='dr_shop_orders'):\n"
+        "    customer: Attr[Ref[Customer]] = field(on_delete='cascade')\n"
+    )
+    (package / "empty.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        found = bsonic.import_models("dr_shop.models")
+        assert sorted(model.__name__ for model in found) == ["Customer", "Order"]
+        customer = sys.modules["dr_shop.models.customers"].Customer
+        assert [rule.where for rule in rules_for(customer)] == ["Order.customer"]
+        with pytest.raises(bsonic.ConfigurationError, match=r"'dr_shop.empty' defines no models"):
+            bsonic.import_models("dr_shop.empty")
+        with pytest.raises(ModuleNotFoundError):
+            bsonic.import_models("dr_shop.missing")
+        with pytest.raises(bsonic.ConfigurationError, match=r"needs the names of the modules"):
+            bsonic.import_models()
+    finally:
+        for name in [name for name in sys.modules if name == "dr_shop" or name.startswith("dr_shop.")]:
+            del sys.modules[name]

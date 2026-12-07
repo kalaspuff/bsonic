@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Self, override
 
 from bsonic import _core
+from bsonic import _delete_rules as _rules
 from bsonic._utils import seconds
 from bsonic.batch import (
     _DELETED,
@@ -60,6 +61,7 @@ from bsonic.errors import (
     DocumentNotFoundError,
     DuplicateKeyError,
     InvalidResponseError,
+    ReferencedError,
     TransactionCanceledError,
     WriteOutcomeUnknownError,
 )
@@ -109,6 +111,8 @@ class _Step:
     condition: Condition | bool | None = None
     #: An update, a delete, a check, or a write by filter, planned when it was registered.
     plan: _Prepared | None = None
+    #: A delete applies the delete rules of the references to its documents (ADR 0038).
+    rules: bool = True
 
     @property
     def model(self) -> type:
@@ -367,6 +371,7 @@ class Transaction:
         *,
         condition: Condition | bool | None = None,
         model: type[_Persistence] | None = None,
+        rules: bool = True,
         **shard_key: Any,
     ) -> Self:
         """Registers the delete of a document, as :meth:`Repository.delete` makes it.
@@ -375,13 +380,19 @@ class Transaction:
         ``model=`` and the values of the model's shard key fields as keywords. A document that is
         gone already is no error, as with ``delete()``.
 
+        The delete rules of the references to the document (``field(on_delete=...)``) apply in
+        the transaction, once its writes are sent: what they cascade to is deleted, references
+        are set to ``None`` or pulled, and a ``"deny"`` rule that a document still meets then
+        aborts it (``TransactionCanceledError``, with a ``ReferencedError`` for this write).
+        ``rules=False`` deletes without them.
+
         Raises:
             TypeError: The condition is not one, or is of another model; or an id without ``model=``.
             ValueError: The transaction writes the instance already.
         """
         repository = self._target(target, model, "delete")
         plan = repository._plan_delete(target, condition, shard_key, "delete")
-        return self._add(_Step("delete", repository, target, condition, plan))
+        return self._add(_Step("delete", repository, target, condition, plan, rules=rules))
 
     def _model_of(
         self, filter: Condition | bool, actions: Sequence[Any], model: type[_Persistence] | None, method: str
@@ -435,11 +446,16 @@ class Transaction:
         plan = repository._plan_update_many(filter, actions, upsert, "update_many", unwritten=[])
         return self._add(_Step("update_many", repository, None, plan=plan))
 
-    def delete_many(self, filter: Condition | bool, /, *, model: type[_Persistence] | None = None) -> Self:
+    def delete_many(
+        self, filter: Condition | bool, /, *, model: type[_Persistence] | None = None, rules: bool = True
+    ) -> Self:
         """Registers the delete of every document that meets ``filter``, as :meth:`Repository.delete_many` makes it.
 
         The model is the one the paths of the filter are of, or ``model=`` for a filter that has
-        no path (``bsonic.raw_filter({})``, every document of the model). It runs no hooks.
+        no path (``bsonic.raw_filter({})``, every document of the model). It runs no hooks. When
+        references to the model declare delete rules, the ids of the documents it deletes are
+        read in the transaction first, and the rules apply as :meth:`delete`'s do (``rules=False``
+        deletes without them).
 
         Example::
 
@@ -451,7 +467,7 @@ class Transaction:
         """
         repository = self._model_of(filter, (), model, "delete_many")
         plan = repository._plan_delete_many(filter)
-        return self._add(_Step("delete_many", repository, None, plan=plan))
+        return self._add(_Step("delete_many", repository, None, filter, plan, rules=rules))
 
     def check(
         self,
@@ -604,12 +620,25 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
     outcomes: list[BulkWriteOutcome] = []
     errors: dict[int, tuple[str, BsonicError]] = {}
     gone: set[int] = set()
+    ruled = _ruled(planned)
+    #: The ids that each write by filter with rules deletes, read in the transaction before it.
+    deleting: dict[int, list[Any]] = {}
     while len(outcomes) < len(planned) and not errors:
         start = len(outcomes)
         database = _database(planned[start][2])
         end = next(
-            (index for index in range(start, len(planned)) if _database(planned[index][2]) != database), len(planned)
+            (
+                index
+                for index in range(start, len(planned))
+                if _database(planned[index][2]) != database
+                or (index > start and index in ruled and planned[index][1].kind == "delete_many")
+            ),
+            len(planned),
         )
+        if start in ruled and planned[start][1].kind == "delete_many":
+            step = planned[start][1]
+            assert step.condition is not None  # the filter of a write by filter
+            deleting[start] = await _rules.stored(step.repository._within(session), step.condition).ids()
         writes = [write for _, _, write in planned[start:end]]
         answered, _, failure = await client._bulk_write(
             [write.request(*write.repository._namespace()) for write in writes],
@@ -650,7 +679,52 @@ async def _write(session: Session, planned: Sequence[_Planned]) -> _Written:
     if errors:
         outcomes.extend((_NOT_SENT, None) for _ in range(len(outcomes), len(planned)))
         raise _canceled(planned, outcomes, errors)
+    if ruled:
+        await _apply_rules(session, planned, outcomes, ruled, deleting, gone)
     return _Written(await _read_updated(session, planned), gone)
+
+
+def _ruled(planned: Sequence[_Planned]) -> set[int]:
+    """The deletes among the writes whose model's documents are referred to by fields with delete rules."""
+    found: set[int] = set()
+    for index, (_, step, write) in enumerate(planned):
+        if step.rules and step.kind in ("delete", "delete_many") and step.repository._delete_rules(write.cls):
+            found.add(index)
+    return found
+
+
+async def _apply_rules(
+    session: Session,
+    planned: Sequence[_Planned],
+    outcomes: Sequence[BulkWriteOutcome],
+    ruled: set[int],
+    deleting: dict[int, list[Any]],
+    gone: set[int],
+) -> None:
+    """Applies the delete rules of the deletes once every write was sent, in the transaction (ADR 0038).
+
+    A ``"deny"`` rule is checked last, so that a document the transaction changes or deletes
+    does not count. A refused delete aborts the transaction as a failed write does.
+
+    Raises:
+        TransactionCanceledError: A ``"deny"`` rule refused a delete, or a cascade goes too deep.
+    """
+    applying = _rules.Applying(session.client, session, "tx.delete", planned[min(ruled)][2].cls)
+    try:
+        for index in sorted(ruled):
+            if index in gone:
+                continue
+            _, step, write = planned[index]
+            if step.kind == "delete":
+                if not _matched_nothing(outcomes[index]):
+                    await applying.plan(write.cls, [write.id_value], method="tx.delete", tag=index)
+            elif deleting.get(index):
+                await applying.plan(write.cls, deleting[index], method="tx.delete_many", tag=index)
+        await applying.write()
+        await applying.check_denies()
+    except ReferencedError as error:
+        failed = applying.refused if isinstance(applying.refused, int) else min(ruled)
+        raise _canceled(planned, outcomes, {failed: ("ConditionalCheckFailed", error)}) from error
 
 
 def _code_name(error: Any) -> str:

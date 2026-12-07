@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, overload, override
 
 from bsonic import _core
+from bsonic import _delete_rules as _rules
 from bsonic._normalize import stored_forms
 from bsonic._schema import epoch_millis, mask_keys, raise_invalid, schema_of, stored_values, subclasses
 from bsonic.aggregation import Aggregation
@@ -404,6 +405,16 @@ def _forget(instance: Any) -> None:
         object.__setattr__(instance, "_bsonic_unresolved", None)
 
 
+async def _remove(collection: Collection, filter: dict[str, Any], returning: bool) -> bytes | bool | None:
+    """Deletes the document ``filter`` matches: its bytes (``findAndModify``), or ``True`` (``deleteOne``).
+
+    ``None`` or ``False``: it matched nothing (gone, or its version or condition does not hold).
+    """
+    if returning:
+        return await collection._find_and_modify_raw(filter)
+    return (await collection.delete_one(filter)).deleted_count > 0
+
+
 @contextlib.contextmanager
 def _sending(write: _Prepared, method: str) -> Generator[None]:
     """Around the request of a write: an instance remembers a write whose outcome is unknown, or that was cancelled.
@@ -618,6 +629,10 @@ class Repository[M: _Persistence]:
         # other than the id, so that they go to one shard.
         self._shard_key: tuple[tuple[str, str, Path[Any]], ...] = shard_key_fields(resolved)
         self._shard = tuple(entry for entry in self._shard_key if entry[1] != "_id")
+        # The delete rules of the references to the model (`field(on_delete=...)`), and the
+        # generation of the model classes they were found at (`_delete_rules`).
+        self._rules: tuple[_rules.Rule, ...] = ()
+        self._rules_at: object = None
 
     @override
     def __repr__(self) -> str:
@@ -790,6 +805,23 @@ class Repository[M: _Persistence]:
             )
             self._kinds[cls] = kind
         return kind
+
+    def _delete_rules(self, cls: type) -> tuple[_rules.Rule, ...]:
+        """The delete rules that a delete of documents of ``cls`` (the model, or a subclass) applies.
+
+        Found again once a model class was created since: a model without them pays a comparison.
+
+        Raises:
+            TypeError: A model that declares a rule cannot be built (its rules cannot be told).
+        """
+        generation = _rules._generation
+        if self._rules_at is not generation:
+            self._rules = _rules.rules_for(self.model_class)
+            self._rules_at = generation
+        found = self._rules
+        if found and cls is not self.model_class:
+            found = tuple(rule for rule in found if _rules.related(rule, cls))
+        return found
 
     def _namespace(self) -> tuple[str, str]:
         """The names of the database and of the collection that the repository writes to."""
@@ -2366,17 +2398,81 @@ class Repository[M: _Persistence]:
 
     # ---- deletes ---------------------------------------------------------------------------------
 
-    async def delete(self, target: Any, /, *, condition: Condition | bool | None = None, **shard_key: Any) -> M | None:
+    @overload
+    async def delete(
+        self,
+        target: Any,
+        /,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[True] = True,
+        **shard_key: Any,
+    ) -> M | None: ...
+    @overload
+    async def delete(
+        self,
+        target: Any,
+        /,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[False],
+        **shard_key: Any,
+    ) -> bool: ...
+    async def delete(
+        self,
+        target: Any,
+        /,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: bool = True,
+        **shard_key: Any,
+    ) -> M | bool | None:
         """Deletes one document and returns it as it was, or ``None`` when it was gone already.
 
         ``target`` is an instance of the model (its version is checked when it was read; it is no
         longer loaded afterwards, so ``save()`` would create it again) or an id, with the values of
         the model's shard key fields as keywords (``delete(order_id, customer_id=...)``), which
-        MongoDB 7.0 needs.
+        MongoDB 7.0 needs unless ``returning=False``. It is ``findAndModify``, which returns the
+        document; ``returning=False`` sends ``deleteOne`` instead, which costs less, and returns
+        whether it deleted the document::
+
+            await users.delete(user_id, returning=False)  # True, or False when it was gone already
+
+        When fields of other models refer to the model and declare a delete rule
+        (``field(on_delete=...)``), the delete applies them in one transaction with it (the
+        session's, when one is in progress): ``"cascade"`` deletes the documents that refer to it
+        (applying their own rules), ``"nullify"`` and ``"pull"`` remove the reference, and
+        ``"deny"`` refuses the delete. A model that no rule refers to deletes as before.
+
+        Args:
+            target: An instance of the model, or an id.
+            condition: The delete happens only if the document meets it.
+            rules: Apply the delete rules of the references to the model (``False``: delete
+                without them, leaving the references dangling).
+            atomic: Apply them in a transaction with the delete. ``False`` applies them without
+                one, for a standalone server: the checks of ``"deny"`` first, then the delete,
+                then the other rules, and a failure part way leaves what was written.
+            returning: ``False`` sends ``deleteOne`` and returns ``True``, or ``False`` when the
+                document was gone already: nothing is read or decoded (no ``after_load`` hooks).
+                Hooks, checks and rules are those of the default.
+            shard_key: The values of the shard key's fields, for a delete by id.
+
+        Returns:
+            The document as it was (an instance that is not loaded), or ``None`` when it was gone
+            already; with ``returning=False``, whether the delete deleted it.
 
         Raises:
             VersionConflictError: Another writer changed the instance's document since it was read.
             ConditionalCheckFailedError: ``condition`` does not hold.
+            ReferencedError: A reference to the document says ``on_delete="deny"``, or a cascade
+                goes deeper than bsonic follows (nothing is deleted).
+            UnsupportedTopologyError: Rules apply, and the server is standalone (say ``atomic=False``).
             DocumentDecodeError: The deleted document does not fit the model (it is deleted).
             ValueError: MongoDB 7.0 would refuse the delete without the shard key.
         """
@@ -2384,23 +2480,38 @@ class Repository[M: _Persistence]:
             planned = self._plan_delete(target, condition, shard_key, "delete")
             instance = planned.instance
             if instance is not None and await self._settle(instance, "delete") == "done":
-                return None
-            write = await self._prepare_delete(planned)
-            assert write.filter is not None
-            await self._check_shard_key(write.filter, "delete", instance=instance is not None)
-            with _sending(write, "delete"):
-                data = await self.collection._find_and_modify_raw(write.filter)
-            if data is None:
+                return None if returning else False
+            # (Inlined: a model that no rule refers to pays two attribute reads, not a call.)
+            ruled = rules and (self._rules or self._rules_at is not _rules._generation)
+            applied = self._delete_rules(planned.cls) if ruled else ()
+            data: bytes | bool | None
+            if applied:
+                data, write = await _rules.delete_one(self, planned, applied, atomic=atomic, returning=returning)
+            else:
+                write = await self._prepare_delete(planned)
+                assert write.filter is not None
+                if returning:
+                    await self._check_shard_key(write.filter, "delete", instance=instance is not None)
+                with _sending(write, "delete"):  # (not through _remove: a coroutine less for each delete)
+                    if returning:
+                        data = await self.collection._find_and_modify_raw(write.filter)
+                    else:
+                        data = (await self.collection.delete_one(write.filter)).deleted_count > 0
+            if not data:
                 if instance is not None and (settled := await self._settle(instance, "delete")) is not None:
                     # Its earlier write was applied since: done, or this one goes on from there.
-                    return None if settled == "done" else await self.delete(instance, condition=condition)
+                    if settled == "done":
+                        return None if returning else False
+                    return await self.delete(
+                        instance, condition=condition, rules=rules, atomic=atomic, returning=returning
+                    )
                 refusal = await write.refusal("delete")
                 if not isinstance(refusal, DocumentNotFoundError):
                     raise refusal
                 if instance is not None:
                     _forget(instance)  # the document is gone, and what was unresolved with it
-                return None
-            deleted = self._deleted(data)
+                return None if returning else False
+            deleted = self._deleted(data) if data is not True else True
             if instance is not None:
                 _forget(instance)
                 object.__setattr__(instance, "_bsonic_raw", None)
@@ -2574,17 +2685,32 @@ class Repository[M: _Persistence]:
                 raise _applied_unread(error, "find_one_and_update()") from error
 
     async def find_one_and_delete(
-        self, filter: Condition | bool, /, *, sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None = None
+        self,
+        filter: Condition | bool,
+        /,
+        *,
+        sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None = None,
+        rules: bool = True,
+        atomic: bool = True,
     ) -> M | None:
         """Deletes the first document that meets ``filter`` (in ``sort`` order) and returns it, or ``None``.
 
+        The delete rules of the references to the model apply with it, as with :meth:`delete`
+        (``rules=False`` and ``atomic=False`` as there).
+
         Raises:
             DocumentDecodeError: The deleted document does not fit the model (it is deleted).
+            ReferencedError: A reference to the document says ``on_delete="deny"`` (nothing is deleted).
+            UnsupportedTopologyError: Rules apply, and the server is standalone (say ``atomic=False``).
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
                 equality on the whole shard key.
         """
         with self.client._model_span(self.model_class, "find_one_and_delete"):
             model = self.model_class
+            applied = self._delete_rules(model) if rules else ()
+            if applied:
+                data = await _rules.find_one_and_delete(self, filter, sort, applied, atomic=atomic)
+                return None if data is None else self._deleted(data)
             query = self._scoped(compile_filter(_condition(filter), model))
             await self._check_shard_key(query, "find_one_and_delete")
             data = await self.collection._find_and_modify_raw(query, sort=_sort(sort, model))
@@ -2690,12 +2816,24 @@ class Repository[M: _Persistence]:
                 raise named from error
             raise
 
-    async def delete_many(self, filter: Condition | bool, /) -> int:
+    async def delete_many(self, filter: Condition | bool, /, *, rules: bool = True, atomic: bool = True) -> int:
         """Deletes every document that meets ``filter`` (no instance hooks) and returns how many.
 
         To delete every document of the model, pass ``bsonic.raw_filter({})``. It is not a
         retryable write.
+
+        When references to the model declare delete rules, it reads the ids of the documents
+        that meet the filter, deletes them and applies the rules to those, in one transaction, as
+        :meth:`delete` does (``rules=False`` and ``atomic=False`` as there).
+
+        Raises:
+            ReferencedError: A reference to a document says ``on_delete="deny"`` (nothing is deleted).
+            UnsupportedTopologyError: Rules apply, and the server is standalone (say ``atomic=False``).
         """
+        applied = self._delete_rules(self.model_class) if rules else ()
+        if applied:
+            with self.client._model_span(self.model_class, "delete_many"):
+                return await _rules.delete_many(self, filter, applied, atomic=atomic, method="delete_many")
         return await self._send_delete_many(self._plan_delete_many(filter))
 
     def _plan_delete_many(self, filter: Condition | bool) -> _Prepared:
@@ -2767,13 +2905,17 @@ class Repository[M: _Persistence]:
         """
         return await self._batch("put", instances, ordered, "batch_put")
 
-    async def batch_delete(self, targets: Iterable[M | Any], /, *, ordered: bool = False) -> BatchWriteResult:
+    async def batch_delete(
+        self, targets: Iterable[M | Any], /, *, ordered: bool = False, rules: bool = True
+    ) -> BatchWriteResult:
         """Deletes many documents in one request, by instance or by id, each as :meth:`delete` deletes it.
 
         An instance's version is checked when it was read (a document another writer changed
         fails with ``VersionConflictError``), its hooks run, and it is no longer loaded
         afterwards. A document that is gone already counts as no delete, and is no error. The
-        batch is not atomic.
+        batch is not atomic, so it cannot apply delete rules: a model that references declare
+        them for is refused before anything is sent, unless ``rules=False`` says to delete
+        without them.
 
         Example::
 
@@ -2786,12 +2928,19 @@ class Repository[M: _Persistence]:
             BatchWriteError: Deletes failed (each in ``.failed`` with its error) or were not sent
                 (``.unsent``); the others were made.
             TypeError: An item is an instance of another model.
-            ValueError: An instance is given twice.
+            ValueError: An instance is given twice, or references to the model declare delete
+                rules (``field(on_delete=...)``) and ``rules=False`` is not said.
         """
-        return await self._batch("delete", targets, ordered, "batch_delete")
+        return await self._batch("delete", targets, ordered, "batch_delete", rules=rules)
 
     async def _batch(
-        self, kind: Literal["create", "put", "delete"], targets: Iterable[Any], ordered: bool, method: str
+        self,
+        kind: Literal["create", "put", "delete"],
+        targets: Iterable[Any],
+        ordered: bool,
+        method: str,
+        *,
+        rules: bool = True,
     ) -> BatchWriteResult:
         with self.client._model_span(self.model_class, method):
             from bsonic.batch import Queued, note_done, prepare, requests, settle, write_batch
@@ -2810,7 +2959,11 @@ class Repository[M: _Persistence]:
             seen: set[int] = set()
             for target in targets:
                 if kind == "delete":
-                    queued.append(Queued(kind, self, target, plan=self._plan_delete(target, None, {}, method)))
+                    plan = self._plan_delete(target, None, {}, method)
+                    ruled = rules and (self._rules or self._rules_at is not _rules._generation)
+                    if ruled and (applied := self._delete_rules(plan.cls)):
+                        _rules.refuse_batch(plan.cls, applied, method)
+                    queued.append(Queued(kind, self, target, plan=plan))
                     if not isinstance(target, _Persistence):
                         continue  # an id
                 else:

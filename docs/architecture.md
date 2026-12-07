@@ -26,6 +26,7 @@ recorded in [docs/adr](adr/README.md).
 │  indexes.py    ShardKey, the indexes a model declares, ensure_indexes()      │
 │  codecs.py     Codec, UUIDCodec: types bsonic does not store itself          │
 │  refs.py       Ref's checks, fetch(), fetch_refs(), its pydantic schema      │
+│  _delete_rules.py on_delete= of references: checked, found, applied          │
 │  client.py     Client: settings, lazy connection, event pump, metrics; the   │
 │                path of every operation (_call): middleware, spans, records;  │
 │                use(), set_default_client(): the default client of models     │
@@ -386,6 +387,12 @@ repository an instance is bound to.
   collections' by `client.ensure_indexes()`. Writes turn duplicate key errors into
   `UniqueConstraintError`s that name the declared fields, and filter writes of an instance on its
   shard key ([ADR 0015](adr/0015-indexes-declared-on-models.md)).
+* **Delete rules** (`_delete_rules.py`) are checked when the schema of the class that declares
+  them is built, and found by walking the model classes that exist (the registry of
+  `declared_models()`), again once a model class was created. A delete whose model they refer to
+  (the repository's, a query's, a transaction's) plans them by reading what they reach and sends
+  their writes through the repositories of the models that hold the references, in a transaction
+  with the delete; batches refuse them ([ADR 0038](adr/0038-delete-rules-of-references.md)).
 * **Batches and transactions** (`batch.py`, `transactions.py`) take the same prepared writes
   (`_Prepared`: the request and what its answer means) and send many in one `bulk_write`: a
   batch outside any session, each write with its outcome; a transaction in its session, where
@@ -539,6 +546,7 @@ These are relied upon across layers; tests cover each of them.
 | Aggregations of models | `python/bsonic/aggregation.py` |
 | Change streams of models | `python/bsonic/changes.py`, `crates/bsonic-py/src/change.rs` |
 | Indexes and shard keys of models | `python/bsonic/indexes.py` |
+| Delete rules of references | `python/bsonic/_delete_rules.py` |
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |
 | The in-memory MongoDB | `crates/bsonic-core/src/backend/memory/`, `crates/bsonic-py/src/memory.rs`, `python/bsonic/testing/` |

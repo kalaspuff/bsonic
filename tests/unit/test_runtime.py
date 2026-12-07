@@ -105,28 +105,49 @@ async def test_calls_after_close_are_refused() -> None:
 @pytest.mark.parametrize("setting", [None, "3"])
 def test_the_runtime_has_one_worker_while_the_gil_is_enabled(setting: str | None) -> None:
     """With the GIL, the runtime has one worker thread: with more, Tokio wakes another idle worker
-    for each call that comes from an event loop, which cost every command 4 to 7 µs of CPU (#138).
+    for each call that comes from an event loop, which cost every command 6 to 10 µs of CPU (#138).
     Free-threaded Python without the GIL gets the number of CPUs, from 2 to 4; ``BSONIC_WORKER_THREADS``
     sets the number."""
     import subprocess
     import textwrap
 
     source = """
-        import asyncio, os, sys
+        import asyncio, os, sys, time
         from bsonic import _core
 
         async def first_call():  # starts the runtime
             await _core.cancelled_writes_ended()
 
+        def workers():
+            names = []
+            for task in os.listdir("/proc/self/task"):
+                try:
+                    with open(f"/proc/self/task/{task}/comm") as file:
+                        names.append(file.read().strip())
+                except FileNotFoundError:  # a thread that ended
+                    pass
+            return names.count("bsonic-worker")
+
         asyncio.run(first_call())
-        names = [open(f"/proc/self/task/{task}/comm").read().strip() for task in os.listdir("/proc/self/task")]
-        print(getattr(sys, "_is_gil_enabled", lambda: True)(), names.count("bsonic-worker"))
+        gil = getattr(sys, "_is_gil_enabled", lambda: True)()
+        expected = int(os.environ.get("BSONIC_WORKER_THREADS") or (1 if gil else 2))
+        # A thread takes its name once it runs: wait for the expected ones, and a little for more.
+        deadline = time.monotonic() + 30
+        while workers() < expected and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)
+        print(gil, workers())
     """
     env = {name: value for name, value in os.environ.items() if name != "BSONIC_WORKER_THREADS"}
     if setting is not None:
         env["BSONIC_WORKER_THREADS"] = setting
     completed = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(source)], env=env, capture_output=True, text=True, timeout=60, check=False
+        [sys.executable, "-c", textwrap.dedent(source)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
     gil, workers = completed.stdout.split()
