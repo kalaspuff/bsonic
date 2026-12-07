@@ -865,10 +865,10 @@ fn read_order(
     if let Some(hint) = hint {
         return hinted(collection, namespace, hint);
     }
-    if find.is_id_lookup()
-        && let Ok(Some(id)) = filter.get("_id")
-        && let Ok(id) = Bson::try_from(id)
-    {
+    // `_id` is unique: with `{_id: <value>}` or `{_id: {$eq: <value>}}` at the top level (the
+    // filter of a model write by id, with its version or condition next to it), the index of
+    // `_id` holds the only document that can match, whatever order the server would read in.
+    if let Some(id) = find.id_candidate(filter) {
         return Ok(ReadOrder::Lookup(id));
     }
     if find.reads_id_index() {
@@ -2346,5 +2346,40 @@ mod tests {
             refused.message,
             "insert document must be within 16777216 bytes, but document provided is 16777217 bytes"
         );
+    }
+
+    /// A write by id (`{_id: {$eq: id}}`, with the instance's version beside it) reads the one
+    /// document through the index of `_id`, however many the collection holds: the time of a
+    /// model write by id does not grow with the collection.
+    #[test]
+    fn a_write_by_id_reads_one_document_of_a_large_collection() {
+        let namespace = Namespace::new("test", "items");
+        let mut state = State::default();
+        for number in 0..2000_i32 {
+            let document = Arc::new(bson::rawdoc! {"_id": number, "version": 1});
+            state.write(&namespace, None, Some(document), Writer::Direct).expect("insert");
+        }
+        let options = mql::Options::new(mql::Version::V8_0);
+        let read = |filter: bson::Document| {
+            let raw = RawDocumentBuf::try_from(&filter).expect("raw");
+            let find = parse_write_find(&raw, None, None, false, &options).expect("parses");
+            let collection = state.collection(&namespace).expect("collection");
+            let order = read_order(collection, &namespace, &find, &raw, None).expect("order");
+            let documents = MemoryBackend::documents(collection, Reader::Latest, &order);
+            (matches!(order, ReadOrder::Lookup(_)), documents.len())
+        };
+        for filter in [
+            bson::doc! {"_id": 1500},
+            bson::doc! {"_id": {"$eq": 1500}},
+            bson::doc! {"_id": {"$eq": 1500}, "version": 1},
+            bson::doc! {"version": 1, "_id": {"$eq": 1500}},
+            bson::doc! {"_id": {"$eq": 1500.0}},
+        ] {
+            assert_eq!(read(filter.clone()), (true, 1), "{filter}");
+        }
+        assert_eq!(read(bson::doc! {"_id": {"$eq": 99_999}}), (true, 0));
+        // Not an equality of one value: the whole collection is read, in the order of `_id`.
+        assert_eq!(read(bson::doc! {"_id": {"$gt": 1500}}), (false, 2000));
+        assert_eq!(read(bson::doc! {"version": 1}), (false, 2000));
     }
 }
