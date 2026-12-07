@@ -48,6 +48,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     ├── InvalidResponseError        a reply bsonic cannot read
     ├── ShutdownError               the client is closed or the interpreter is exiting
     ├── UnsupportedFeatureError     (also a NotImplementedError) what the in-memory MongoDB does not implement
+    ├── InvalidCursorError          (also a ValueError) a cursor that after() refuses: not a page's, or of another order
     ├── FieldNotLoadedError         (also an AttributeError) a field that a partial read left out
     └── RefNotFetchedError          (also a LookupError) the value of a reference nothing fetched
 
@@ -120,6 +121,7 @@ __all__ = [
     "GridFSCorruptFileError",
     "GridFSFileNotFoundError",
     "IndexConflictError",
+    "InvalidCursorError",
     "InvalidDocumentError",
     "InvalidResponseError",
     "MissingIndexError",
