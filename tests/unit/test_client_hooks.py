@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import threading
 from typing import Any
 
@@ -139,7 +140,16 @@ def test_a_hook_that_cannot_take_the_instance_and_the_context_is_refused_when_it
     client.hook("after_save", Animal, variadic)
     client.hook("after_save", Animal, Callable(), name="callable")
     client.hook("after_save", Animal, print)  # a builtin whose signature Python may not tell
-    assert len(client._hooks.hooks) == 4
+
+    def one(instance: Any) -> None:
+        pass
+
+    @functools.wraps(one)
+    def wrapper(instance: Any, context: HookContext) -> None:  # what is called is the wrapper
+        one(instance)
+
+    client.hook("after_save", Animal, wrapper)
+    assert len(client._hooks.hooks) == 5
 
 
 def test_the_model_and_the_hook_may_be_given_by_keyword() -> None:

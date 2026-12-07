@@ -205,7 +205,7 @@ def check_hook(point: HookPoint, model: type | None, function: object, name: str
                 "without_hooks() knows it by: client.hook(..., name='audit')"
             )
     try:
-        signature = inspect.signature(function)
+        signature = inspect.signature(function, follow_wrapped=False)  # what is called, not what it wraps
     except (TypeError, ValueError):  # a callable whose signature Python cannot tell: called as it is
         signature = None
     if signature is not None:
