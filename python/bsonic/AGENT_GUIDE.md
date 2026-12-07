@@ -1360,7 +1360,12 @@ on type TaskType cannot be both private and a strawberry.field`); `strawberry.au
 **one per request** (in the context), and its `convert` is any function from the document to what
 the resolver returns (`ProjectType.from_pydantic` for a pydantic model, your own for a native one).
 `bsonic.collect()` counts what a block sent: assert the number of reads in a test, so that an N+1
-cannot come back.
+cannot come back. Leave `from __future__ import annotations` out of the module that declares such
+a type (Strawberry's pydantic integration reads the annotations as they are: with strings the
+private field fails with that same `PrivateStrawberryFieldError`). Name the private field like the
+model's field (`project`, as below) so that `from_pydantic()` fills it; under another name
+(`project_ref`) it is a required argument, and `from_pydantic(task, extra={"project_ref": task.project})`
+gives it.
 
 <!-- check: alone -->
 ```python
@@ -1421,6 +1426,24 @@ with bsonic.collect() as usage:
 assert result.errors is None and result.data is not None
 assert [row["project"]["name"] for row in result.data["tasks"]] == ["Inbox"] * 5
 assert [record.command for record in usage.records] == ["find", "find"]  # the tasks, then their projects
+```
+
+Mounting it in FastAPI (`strawberry-graphql[fastapi]`): the context getter builds the loader for
+each request, and its `request` parameter is typed `Request`, or FastAPI takes it for a query
+parameter (every request then answers 422):
+
+```python
+from fastapi import FastAPI, Request
+from strawberry.fastapi import GraphQLRouter
+
+
+async def get_context(request: Request) -> dict[str, object]:
+    client: bsonic.Client = request.app.state.client
+    return {"client": client, "projects": bsonic_strawberry.ref_loader(project_type, client=client)}
+
+
+app = FastAPI()
+app.include_router(GraphQLRouter(schema, context_getter=get_context), prefix="/graphql")
 ```
 
 ## 19. Limits of this release
