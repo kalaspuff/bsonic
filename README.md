@@ -92,10 +92,14 @@ asyncio.run(main())
   inserting dicts, and less than PyMongo with dataclasses ([numbers](#performance)).
 - **No required dependencies.** pydantic and OpenTelemetry are optional extras.
 
-Also covered: typed aggregations, transactions of models and of functions, sessions, change
-streams of models, batches with an outcome for each write, keyset pages, polymorphic models, read
-preference and concerns, collections of plain dicts, and files in GridFS buckets, streamed in the
-Rust core and shared with every driver's GridFS ([files](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/gridfs.md)).
+Also covered: references between models, loaded with the read (`fetch()`, `join()`) and declaring
+what a delete does to what refers to it (`on_delete=`); typed aggregations, transactions of models
+and of functions, sessions, change streams of models, batches with an outcome for each write,
+keyset pages, polymorphic models, lifecycle hooks of models and of the client, a repository class
+per model, codecs for types bsonic does not know, `bsonic.schema_of()`, Strawberry GraphQL types,
+read preference and concerns, collections of plain dicts, and files in GridFS buckets, streamed in
+the Rust core and shared with every driver's GridFS ([files](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/gridfs.md)).
+The guides ship in the package: `bsonic guide --list`.
 
 ## Already using pydantic?
 
