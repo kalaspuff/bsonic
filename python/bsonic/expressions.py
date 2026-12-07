@@ -335,18 +335,21 @@ _NEVER_PATTERNS: Final = frozenset(
 )
 
 
-def _no_encoded_pattern(path: Path[Any], value: Any, encoded: Any) -> Any:
+def _no_encoded_pattern(path: Path[Any], value: Any, encoded: Any, spec: TypeSpec | None) -> Any:
     """``encoded``, refused when a codec made a regular expression of ``value``.
 
     ``$in``, ``$nin``, ``$all`` and ``$pull``'s ``$in`` match a regular expression among their values
     as a pattern, so a value whose codec stores it as one would match every string its pattern
-    matches: such a value is refused, as a regular expression given there is.
+    matches: such a value is refused, as a regular expression given there is. ``spec`` is the type
+    the value is encoded by (a field's own codec applies to any value).
     """
-    if type(value) not in _NEVER_PATTERNS and isinstance(encoded.decode(), Regex):
+    if type(value) in _NEVER_PATTERNS and (spec is None or spec.form != "codec"):
+        return encoded
+    if isinstance(encoded.decode(), Regex):
         raise _refuse(
             path,
             f"a {type(value).__name__} is stored as a regular expression, which $in, $nin, $all and $pull match "
-            "as a pattern: compare it with == (one value each, or_() of them)",
+            "as a pattern: compare such values one at a time, with == or contains() (or_() of them)",
         )
     return encoded
 
@@ -514,6 +517,11 @@ class Path[T]:
             raise _invalid(self, error, value) from None
         return spec.encode(checked, self)
 
+    def _element_type(self) -> TypeSpec | None:
+        """The type of the elements of this array path (``None``: any value)."""
+        base = _unwrap(self._type())
+        return _unwrap(base.element) if base is not None and base.form in _ARRAYS else None
+
     def _encode_element(self, value: Any, what: str) -> EncodedValue:
         spec = _unwrap(self._type())
         if spec is None or spec.form == "any":
@@ -654,7 +662,10 @@ class Path[T]:
         base = _unwrap(self._type())
         if base is not None and base.form in _SETS:
             checked = self._check(other)
-            elements = [self._element()._encode(item) for item in checked]
+            element = self._element()
+            elements = [
+                _no_encoded_pattern(self, item, element._encode(item), _unwrap(element._type())) for item in checked
+            ]
             if not elements:
                 return _Field(self, (("$size", 0),))
             # $size counts what the field stores: every element, though several NaNs, which MongoDB
@@ -763,8 +774,9 @@ class Path[T]:
                 f"{self!r} is {base.name}: a set's stored order is not its own, so {what}() of sets cannot match; "
                 "compare with ==, contains_all() or contains_any()"
             )
+        spec = _unwrap(self._type())
         return [
-            None if value is None else _no_encoded_pattern(self, value, self._encode(value))
+            None if value is None else _no_encoded_pattern(self, value, self._encode(value), spec)
             for value in _values(self, values, what)
         ]
 
@@ -789,7 +801,7 @@ class Path[T]:
         """``{path: {"$all": [...]}}``: the array has every one of ``values``."""
         path = _path(self)
         items = [
-            _no_encoded_pattern(path, value, path._encode_element(value, "contains_all"))
+            _no_encoded_pattern(path, value, path._encode_element(value, "contains_all"), path._element_type())
             for value in _values(path, values, "contains_all")
         ]
         if not items:
@@ -802,7 +814,7 @@ class Path[T]:
         """``{path: {"$in": [...]}}`` on an array: some element equals one of ``values``."""
         path = _path(self)
         items = [
-            _no_encoded_pattern(path, value, path._encode_element(value, "contains_any"))
+            _no_encoded_pattern(path, value, path._encode_element(value, "contains_any"), path._element_type())
             for value in _values(path, values, "contains_any")
         ]
         return _Field(path, (("$in", items),))
@@ -1028,7 +1040,7 @@ class Path[T]:
         path._writable("discard")
         path._shrinkable("discard")
         items = [
-            _no_encoded_pattern(path, value, path._encode_element(value, "discard"))
+            _no_encoded_pattern(path, value, path._encode_element(value, "discard"), path._element_type())
             for value in _values(path, values, "discard")
         ]
         return UpdateAction("$pull", path, {"$in": items}, path._parent_guard())

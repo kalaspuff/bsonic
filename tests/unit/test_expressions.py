@@ -938,6 +938,11 @@ def test_rename_refuses_keys_that_are_operators_paths_or_other_fields() -> None:
         User.id.rename_to("x")
     with pytest.raises(TypeError, match="bsonic sets updated_at"):
         User.updated.rename_to("x")
+    with pytest.raises(ValidationError, match="the field is required"):
+        User.email.rename_to("mail")
+    with pytest.raises(TypeError, match="through an array"):
+        User.lines.parts.rename_to("x")  # type: ignore[attr-defined]
+    assert updated(User.email.rename_from("mail")) == {"$rename": {"mail": "email"}}
 
 
 class RenamedPet(bsonic.Model, collection="unit_renamed_pets", type_attribute="kind"):
@@ -956,11 +961,6 @@ def test_rename_refuses_the_type_attribute_of_a_polymorphic_model() -> None:
         RenamedPet.nick.rename_from("kind")
     renamed = compile_update([RenamedPet.nick.rename_from("_type")], RenamedPet)  # not this model's
     assert renamed.update == {"$rename": {"_type": "nick"}}
-    with pytest.raises(ValidationError, match="the field is required"):
-        User.email.rename_to("mail")
-    with pytest.raises(TypeError, match="through an array"):
-        User.lines.parts.rename_to("x")  # type: ignore[attr-defined]
-    assert updated(User.email.rename_from("mail")) == {"$rename": {"mail": "email"}}
 
 
 class Town(bsonic.Document):
