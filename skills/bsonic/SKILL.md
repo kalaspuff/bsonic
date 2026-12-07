@@ -11,7 +11,10 @@ Before writing code, read the full usage guide that ships with the installed ver
 uv run bsonic guide        # or: python -m bsonic guide
 ```
 
-It is authoritative for the installed version; this skill only summarizes it.
+It is authoritative for the installed version; this skill only summarizes it. Its section 18 has the
+recipes of a web application (FastAPI, soft delete, versions from a client, filters and pages from
+query parameters, a job claim, GridFS, GraphQL, tests); the repository's `docs/` pages are not in
+the package.
 
 ## Non-negotiables
 
@@ -40,7 +43,9 @@ It is authoritative for the installed version; this skill only summarizes it.
    `get_or_create` for find-or-insert on a unique key. `condition=` for business rules (rules across
    fields, `@bsonic.validator`, guard `create`/`save`/`put` and an instance's `update()` of
    `set()`/`remove()` actions only, not increments and other actions or writes by id or filter).
-5. Conditions are typed paths (`User.age >= 18`, `&`, `|`, `~`), never dicts built from input.
+5. On a `PydanticModel` a class attribute is a plain value to type checkers: write
+   `bsonic.attr(Task.status) == "done"` and `bsonic.Ref(Project, project_id)` (a bare id runs and
+   pyright refuses it). Conditions are typed paths (`User.age >= 18`, `&`, `|`, `~`), never dicts built from input.
    Values from requests go into typed conditions and actions, which check them by the field and
    compare with `$eq`; with collections of dicts, `{"$eq": value}` and `{"$literal": value}`.
    Sort or filter keys chosen by API clients go through `bsonic.path(Model, name, allow=(...))`.
@@ -56,6 +61,7 @@ It is authoritative for the installed version; this skill only summarizes it.
 9. Catch specific errors: `DocumentNotFoundError`, `DocumentAlreadyExistsError`,
    `UniqueConstraintError` (`.field`, `.value`), `VersionConflictError` (refresh and retry),
    `ConditionalCheckFailedError`, `TransactionCanceledError`, `BatchWriteError` (`.failed`),
+   `InvalidCursorError` (a cursor from a request),
    `ValidationError` (`.errors`), and `WriteOutcomeUnknownError` for a write that may have been
    applied: read back before writing again, never repeat an increment blindly.
 10. Never log document contents; use events (`client.on(...)`), `bsonic.collect()`, middleware
@@ -114,6 +120,7 @@ pytest_plugins = ["bsonic.testing.pytest"]
 # pyproject.toml
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 bsonic_use = true                        # every test runs inside bsonic.use(its client)
 bsonic_index_modules = ["myapp.models"]  # their indexes are ensured for each test
 ```

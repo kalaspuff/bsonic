@@ -684,6 +684,33 @@ makes the server walk ten million documents. Cap `page * per_page` or choose key
 See [Reading and writing models](repositories.md#pages) for what a page reads and [Queries and
 updates](queries.md#values-from-user-input) for why values never become operators.
 
+## Testing the application
+
+The plugin's `bsonic_client` is a fresh in-memory MongoDB for each test, so the test builds the app
+around it and calls it with `httpx.ASGITransport`, which does **not** run the lifespan: put the client on `app.state` yourself,
+or have `create_app(client)` do it. The handlers then run in the test's own task, where `bsonic_use`
+is active: a test passes even where the application forgot to pass or set a client, so the
+application passes it explicitly (or sets the default client in the lifespan) as above:
+
+```python
+import httpx
+import pytest
+
+import bsonic
+
+
+@pytest.fixture
+async def api(bsonic_client: bsonic.Client) -> AsyncIterator[httpx.AsyncClient]:
+    app = create_app()
+    app.state.client = bsonic_client  # ASGITransport does not run the lifespan
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        yield http
+```
+
+In GraphQL, give a type that resolves a reference to its object a private field for the
+reference and a resolver with another Python name (`name="author"` on `author_object` above): a
+resolver called like the private field fails with `PrivateStrawberryFieldError`.
+
 ## Checklist
 
 - One client per process, in the lifespan; `set_default_client()` there (cleared at shutdown) or a

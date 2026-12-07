@@ -8,8 +8,12 @@ the package, so it always matches the installed version:
 bsonic guide            # or: python -m bsonic guide
 ```
 
-The full guides are in the repository's [docs](https://github.com/kalaspuff/bsonic/blob/main/docs/index.md).
+Section 18 holds the recipes of a web application (FastAPI, soft delete, versions from a client,
+filters and pages from query parameters, a job claim, GridFS, GraphQL, tests): everything this guide
+says is enough to build one without the pages below, which are in the repository, not in the
+package, and need a browser.
 
+The full guides are in the repository's [docs](https://github.com/kalaspuff/bsonic/blob/main/docs/index.md).
 For real applications, read the [web applications](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/web-applications.md),
 [patterns](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/patterns.md),
 [constraints and concurrency](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/constraints-and-concurrency.md),
@@ -19,7 +23,7 @@ For real applications, read the [web applications](https://github.com/kalaspuff/
 Contents: rules of thumb · a complete program · modeling · queries and paths · reading · writing ·
 unique values and versions · batches · transactions and sessions · aggregations · change streams ·
 collections of dicts and files (GridFS) · read preference and concerns · configuration · errors · observability ·
-testing · limits of this release.
+testing · recipes of a web application · limits of this release.
 
 ## 1. Rules of thumb
 
@@ -227,7 +231,9 @@ class Booking(bsonic.Model, collection="bookings"):
   read, for collections other programs write too.
 - `class X(bsonic.Model, collection=..., repository=XRepository)`: `client.model(X)`, `X.find()`, `X.get()`,
   `X.create()` and instances build that `Repository` subclass (inherited by subclasses of the model;
-  type checkers still infer `Repository[X]`: `cast("XRepository", client.model(X))`).
+  type checkers still infer `Repository[X]`: `cast("XRepository", client.model(X))`). The repository
+  is written before the model, so it names it as a string: `class XRepository(bsonic.Repository["X"])`.
+  Override `find()` and `get(self, id, /, **shard_key)` for a soft delete (section 18).
 - `on_decode_error="skip"` (class keyword, or `query.on_decode_error(...)`) leaves out documents
   that do not fit, with a `document.skipped` event; `"raise"` (default) raises
   `DocumentDecodeError`; a function returns a replacement or `None`. It applies to the reads of
@@ -676,7 +682,9 @@ async with client.transaction() as tx:  # sent when the block ends; a block that
 ```
 
 - A failed write raises `TransactionCanceledError` (`.errors`, `.cancellation_reasons`); nothing
-  is applied. Conflicts are retried by sending the same writes again, up to `timeout=` (120 s),
+  is applied. That includes a stale instance (`tx.update(task, ...)` of one that was written since
+  it was read: `refresh()` it, or answer 409), where a lone `save()` raises `VersionConflictError`. On
+  commit the instance of `tx.update()` is refreshed in place (no `refresh()` needed). Conflicts are retried by sending the same writes again, up to `timeout=` (120 s),
   then `TransactionConflictError`. `tx.check()` needs a versioned model.
 - `await client.run_transaction(fn, timeout=30)` runs `async def fn(session)` in a transaction and
   runs it again after `TransientTransactionError`; it never runs it again after a commit whose
@@ -799,8 +807,9 @@ file_id = await avatars.upload("ada.png", data, metadata={"user": user_id})  # b
 async for chunk in avatars.download(file_id):  # streamed, about 8 MiB per batch
     ...
 image = await avatars.read(file_id, start=0, end=1024)  # or the whole file
-async with avatars.download(file_id) as download:
+async with avatars.download(file_id) as download:  # opens it, closes it at the end of the block
     download.file.length  # GridFSFile: id, filename, length, chunk_size, upload_date, metadata
+    # or: file = await download.open(), then iterate, close() in a finally (a streamed response)
 latest = await avatars.read_by_name("ada.png", revision=-1)
 files = await avatars.find({"metadata.user": {"$eq": user_id}}, sort={"uploadDate": -1}).to_list()
 await avatars.rename(file_id, "ada-2.png")
@@ -910,6 +919,8 @@ def slow(event: bsonic.Event) -> None:
 with bsonic.collect() as usage:  # every operation in the block and the tasks it starts
     await handle_request()
 logger.info("mongodb usage", extra=usage.summary())
+# usage.records: one OperationRecord each (.operation, .command, .collection, .model, .documents_read,
+# .duration): a test asserts the reads of a request, so that an N+1 cannot come back (section 18).
 
 
 async def guard(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
@@ -934,6 +945,7 @@ anyio and pytest-xdist, and replaces the fixtures every application writes.
 # pyproject.toml
 [tool.pytest.ini_options]
 asyncio_mode = "auto"                    # pytest-asyncio
+asyncio_default_fixture_loop_scope = "function"  # without it pytest-asyncio warns on every run
 bsonic_use = true                        # every test runs inside bsonic.use(its client)
 bsonic_index_modules = ["myapp.models"]  # ensure these models' indexes for each test ("*": all)
 # bsonic_server_version = "7.0" / bsonic_topology = "standalone" choose what memory answers as
@@ -1020,7 +1032,388 @@ async def client():
   updates and projections, and stages, accumulators and expression operators it does not
   implement yet. Time does not pass, and TTL deletes only at `purge_expired()`.
 
-## 18. Limits of this release
+## 18. Recipes: a web application
+
+The parts a service built on FastAPI (or another ASGI framework) needs, in the order an
+application meets them. The bsonic code of the blocks is run by CI on the in-memory MongoDB; the
+FastAPI and Strawberry glue around it is shown as the shape to follow.
+
+### Native model or `PydanticModel`
+
+| | `bsonic.Model` | `bsonic.PydanticModel` |
+| --- | --- | --- |
+| Fields | `name: Attr[str] = field(min_length=1)` | `name: str = Field(min_length=1)`; bsonic's options are markers in `Annotated[...]`: `bsonic.Unique()`, `Indexed()`, `CreatedAt()`, `UpdatedAt()`, `Version()`, `OnDelete("cascade")` |
+| Paths in queries and updates | `User.age > 18`, `User.visits.increment()` | `bsonic.attr(User.age) > 18`: a class attribute is a plain `int` to type checkers, and `User.deleted_at == None` is a `bool` |
+| References | `Attr[bsonic.Ref[Org]]` with `field(on_delete="cascade")` | `bsonic.Ref[Org]` with `OnDelete("cascade")` |
+| Server-set fields | `Attr[datetime] = bsonic.created_at()` | `Annotated[datetime \| None, bsonic.CreatedAt()] = None` (`None` until the first write) |
+| In an API | convert by hand (`{"id": str(user.id), ...}`) | a response model and request body as it is; `model_dump_json()` writes a `Ref` as its id |
+
+Both kinds take the same repository calls, queries, transactions and delete rules, and can refer
+to each other. Choose pydantic where the model crosses the API and needs validation of input;
+native models where the fastest reads and the typed paths matter more.
+
+For type checkers: write `bsonic.Ref(Project, project_id)` or `bsonic.Ref(project)` where a field
+holds a reference (a bare id runs, and pyright refuses it); `client.model(Task)` is typed
+`Repository[Task]` even when `repository=` names a subclass, so a helper does the `cast` once;
+`pyright` needs `[tool.pyright] venvPath = "."`, `venv = ".venv"` in `pyproject.toml` when it does not
+find the project's environment (without it every bsonic type is unknown).
+
+### Soft delete, versions from the client, a move, and a delete rule
+
+A `repository=` class is where "tasks that are not deleted" lives, so that `Task.find()`,
+`Task.get()` and `client.model(Task)` all leave deleted ones out. Override `find()` and `get()`
+with the base class's signatures (`get` takes `**shard_key`, or pyright refuses the override;
+`get_or_raise()`, `batch_get()` and `Query` reads go through them, `exists()` and `refresh()` do
+not). Delete rules and bsonic's own bookkeeping read through the base class, so a cascade deletes
+soft-deleted documents too; `Repository[Task].find(repo, ...)` is how your own code does that.
+
+A client that edits a document sends the `version` it read. `update()` with a `condition` applies
+the change only if that version is still the stored one, in one write: no read-modify-write, no
+race. The condition failing raises `ConditionalCheckFailedError` (a stale version, answer 409), a
+missing document `DocumentNotFoundError` (404). (`task.save()` does the same check for an instance
+you read yourself; both change `version`.) A change of several documents is a transaction: `tx`
+writes are sent at the end, and the instances are refreshed when it commits; one that was written
+by someone else since you read it makes the transaction raise `TransactionCanceledError`.
+
+<!-- check: alone -->
+```python
+from datetime import UTC, datetime
+from typing import Annotated, Any, cast, override
+
+import bsonic
+from pydantic import Field
+
+
+class Project(bsonic.PydanticModel, collection="projects"):
+    name: str = Field(min_length=1)
+
+
+class TaskRepository(bsonic.Repository["Task"]):
+    """Soft delete: reads leave out the tasks that have a deleted_at."""
+
+    @override
+    def find(self, *conditions: bsonic.Condition | bool) -> "bsonic.Query[Task]":
+        return super().find(bsonic.attr(Task.deleted_at) == None, *conditions)  # noqa: E711
+
+    @override
+    async def get(self, id: Any, /, **shard_key: Any) -> "Task | None":
+        task = await super().get(id, **shard_key)
+        return None if task is not None and task.deleted_at is not None else task
+
+    def with_deleted(self, *conditions: bsonic.Condition | bool) -> "bsonic.Query[Task]":
+        return bsonic.Repository[Task].find(self, *conditions)  # the base class's find: every stored task
+
+
+class Task(bsonic.PydanticModel, collection="tasks", repository=TaskRepository):
+    title: str = Field(min_length=1)
+    project: Annotated[bsonic.Ref[Project], bsonic.OnDelete("cascade"), bsonic.Indexed()]
+    deleted_at: datetime | None = None
+    updated_at: Annotated[datetime | None, bsonic.UpdatedAt()] = None
+    version: Annotated[str | None, bsonic.Version()] = None
+
+
+def tasks_of(client: bsonic.Client) -> TaskRepository:
+    return cast("TaskRepository", client.model(Task))  # type checkers see Repository[Task]
+
+
+async def rename(client: bsonic.Client, task_id: bsonic.ObjectId, title: str, seen_version: str) -> Task:
+    """Only if nobody wrote the task since the client read it: the 409 is ConditionalCheckFailedError."""
+    updated = await tasks_of(client).update(
+        task_id, bsonic.attr(Task.title).set(title), condition=bsonic.attr(Task.version) == seen_version
+    )
+    assert updated is not None
+    return updated
+
+
+async def move(client: bsonic.Client, task: Task, target: Project) -> None:
+    async with client.transaction() as tx:  # a replica set (the in-memory MongoDB is one)
+        tx.update(task, bsonic.attr(Task.project).set(bsonic.Ref(target)))  # task is refreshed on commit
+
+
+await client.ensure_indexes(Project, Task)
+inbox = await Project.create(client, name="Inbox")
+archive = await Project.create(client, name="Archive")
+task = await Task.create(client, title="Write docs", project=bsonic.Ref(inbox))
+
+seen = task.version
+assert seen is not None
+task = await rename(client, task.id, "Write the docs", seen)
+try:
+    await rename(client, task.id, "Too late", seen)  # the client's copy is stale
+except bsonic.ConditionalCheckFailedError:
+    pass  # HTTP 409
+
+await move(client, task, archive)
+assert task.project == bsonic.Ref(archive)
+
+await tasks_of(client).update(task, bsonic.attr(Task.deleted_at).set(datetime.now(UTC)))  # the soft delete
+assert await Task.get(client, task.id) is None and await Task.find(client).count() == 0
+assert await tasks_of(client).with_deleted().count() == 1
+
+await client.model(Project).delete(archive.id)  # the delete rule: the project's tasks go, deleted or not
+assert await tasks_of(client).with_deleted().count() == 0
+```
+
+### Filters from query parameters, pages, and a job claim
+
+A request value reaches MongoDB only through a typed path: it is compared with `$eq` or escaped
+(`contains_text()` matches the text, never a regular expression), and a dict is refused. So
+`?status[$ne]=x` is a validation error, and `?q=.*` finds titles that contain `.*`. Declare each
+parameter's type in the handler (a `Literal` for status, `bsonic.ObjectId` for an id, a maximum
+length for the text): FastAPI refuses the rest before bsonic sees it. A cursor that came in a
+request is input too: `after()` raises `bsonic.InvalidCursorError` (a `ValueError`) for one that is
+not a page's, and the cursor can move the page but never change the filter.
+
+`find_one_and_update()` with a `sort` claims the next job atomically: two workers never get the
+same one.
+
+<!-- check: alone -->
+```python
+from datetime import UTC, datetime
+from typing import Literal
+
+import bsonic
+from bsonic import Attr, field
+
+type Status = Literal["todo", "doing", "done"]
+
+
+class Task(bsonic.Model, collection="tasks"):
+    title: Attr[str] = field(min_length=1)
+    status: Attr[Status] = field(default="todo")
+    assignee: Attr[bsonic.ObjectId | None] = field(default=None)
+    created_at: Attr[datetime] = bsonic.created_at()
+
+
+def conditions(status: Status | None, assignee: bsonic.ObjectId | None, q: str | None) -> list[bsonic.Condition]:
+    found: list[bsonic.Condition] = []
+    if status is not None:
+        found.append(Task.status == status)
+    if assignee is not None:
+        found.append(Task.assignee == assignee)
+    if q:
+        found.append(Task.title.contains_text(q, ignore_case=True))  # text, never a regex
+    return found
+
+
+async def list_tasks(
+    client: bsonic.Client, status: Status | None, assignee: bsonic.ObjectId | None, q: str | None, cursor: str | None
+) -> tuple[list[Task], str | None]:
+    query = Task.find(client, *conditions(status, assignee, q)).sort(Task.created_at.asc()).page_size(20)
+    try:
+        page = await query.after(cursor).page()  # after(None) starts from the first page
+    except bsonic.InvalidCursorError:
+        raise LookupError("bad cursor") from None  # in FastAPI: raise HTTPException(400, "bad cursor")
+    return page.items, page.cursor  # the _id is added to the sort as a tie-break: the order is total
+
+
+class Job(bsonic.Model, collection="jobs"):
+    kind: Attr[str]
+    state: Attr[Literal["queued", "running", "done"]] = field(default="queued", index=True)
+    queued_at: Attr[datetime] = field(default_factory=lambda: datetime.now(UTC))
+    worker: Attr[str | None] = field(default=None)
+
+
+async def claim(client: bsonic.Client, worker: str) -> Job | None:
+    return await client.model(Job).find_one_and_update(
+        Job.state == "queued", Job.state.set("running"), Job.worker.set(worker), sort=Job.queued_at.asc()
+    )
+
+
+await client.ensure_indexes(Task, Job)
+for title in ("Write docs", "Fix the build", "Plan the release"):
+    await Task.create(client, title=title)
+items, cursor = await list_tasks(client, None, None, "THE", None)  # case-insensitive text search
+assert [item.title for item in items] == ["Fix the build", "Plan the release"] and cursor is None
+assert await list_tasks(client, "todo", None, ".*", None) == ([], None)  # a regex is text
+try:
+    await list_tasks(client, None, None, None, "not-a-cursor")
+except LookupError:
+    pass
+
+await Job.create(client, kind="email")
+await Job.create(client, kind="report")
+first, second, third = await claim(client, "a"), await claim(client, "b"), await claim(client, "c")
+assert first is not None and second is not None and third is None and first.id != second.id
+```
+
+### GridFS in a request handler
+
+`bucket.upload(name, data, metadata=...)` stores a file (bytes, a file object or an async
+iterable) and returns its id. A download is streamed and opens lazily: `async with
+bucket.download(id) as download` opens it and closes it at the end of the block, so read the body
+inside the block, or call `await download.open()` (it returns the `GridFSFile`: filename, length,
+metadata) and iterate it yourself where the response streams, closing it in a `finally`. A missing file
+raises `bsonic.GridFSFileNotFoundError` (a `DocumentNotFoundError`: answer 404).
+
+<!-- check: alone -->
+```python
+import bsonic
+
+
+async def attach(client: bsonic.Client, task_id: bsonic.ObjectId, name: str, data: bytes) -> bsonic.ObjectId:
+    return await client.gridfs("attachments").upload(name, data, metadata={"task": task_id})
+
+
+async def read_attachment(client: bsonic.Client, task_id: bsonic.ObjectId, file_id: bsonic.ObjectId) -> bytes:
+    try:
+        async with client.gridfs("attachments").download(file_id) as download:
+            if (download.file.metadata or {}).get("task") != task_id:  # a file of another task: not found
+                raise bsonic.GridFSFileNotFoundError("no such attachment")
+            return await download.read()
+    except bsonic.GridFSFileNotFoundError:
+        raise LookupError("no such attachment") from None  # in FastAPI: raise HTTPException(404, ...)
+
+
+task_id = bsonic.ObjectId()
+file_id = await attach(client, task_id, "notes.txt", b"hello")
+assert await read_attachment(client, task_id, file_id) == b"hello"
+```
+
+### FastAPI: the client, and tests that need no server
+
+One `bsonic.Client` for the process, created in the lifespan and handed to handlers by a
+dependency; `app.state` holds it. A `with bsonic.use(client):` block around the lifespan's `yield`
+does **not** reach the handlers (each request runs in a task of its own): pass the client, or call
+`bsonic.set_default_client(client)` in the lifespan and `set_default_client(None)` before it closes.
+
+```python
+import os
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+
+import bsonic
+
+
+def create_app(client: bsonic.Client | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+        if client is not None:  # tests: the plugin's in-memory client, which it closes
+            yield
+            return
+        async with bsonic.Client(os.environ["MONGODB_URI"]) as own:
+            await own.ensure_indexes()  # every model declared; or run it as a deployment step
+            app.state.client = own
+            yield
+
+    app = FastAPI(lifespan=lifespan)
+    if client is not None:
+        app.state.client = client  # at once: httpx's ASGITransport does not run the lifespan
+
+    def get_client(request: Request) -> bsonic.Client:
+        found: bsonic.Client = request.app.state.client
+        return found
+
+    @app.get("/tasks/{task_id}")
+    async def read_task(task_id: bsonic.ObjectId, db: Annotated[bsonic.Client, Depends(get_client)]) -> Task:
+        task = await Task.get(db, task_id)
+        if task is None:
+            raise HTTPException(404, "no such task")
+        return task
+
+    return app
+```
+
+A test builds the app around the plugin's client. `httpx.ASGITransport` does not run the
+lifespan (hence `create_app(client)` sets the client at once); the handlers then run in the test's
+own task, where `bsonic_use` is active, so a test passes even where the application forgot to pass
+or set a client: the application passes it explicitly, as above.
+
+```python
+import httpx
+import pytest
+
+import bsonic
+
+
+@pytest.fixture
+async def api(bsonic_client: bsonic.Client) -> AsyncGenerator[httpx.AsyncClient]:
+    transport = httpx.ASGITransport(app=create_app(bsonic_client))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        yield http
+
+
+async def test_missing_task_is_404(api: httpx.AsyncClient) -> None:
+    assert (await api.get(f"/tasks/{bsonic.ObjectId()}")).status_code == 404
+```
+
+### GraphQL: tasks with their projects, one query for all of the projects
+
+In Strawberry, give the type the reference as a private field and a resolver under another name
+(a resolver called like the private field fails with `PrivateStrawberryFieldError: Field project
+on type TaskType cannot be both private and a strawberry.field`); `strawberry.auto` fails on a
+`Ref` on Strawberry's own decorator, and `bsonic.strawberry.type()` makes it an `ID`.
+`bsonic.strawberry.ref_loader(convert, client=client)` is a DataLoader over `fetch_refs()`: build
+**one per request** (in the context), and its `convert` is any function from the document to what
+the resolver returns (`ProjectType.from_pydantic` for a pydantic model, your own for a native one).
+`bsonic.collect()` counts what a block sent: assert the number of reads in a test, so that an N+1
+cannot come back.
+
+<!-- check: alone -->
+```python
+import strawberry
+from pydantic import Field
+
+import bsonic
+import bsonic.strawberry as bsonic_strawberry
+
+
+class Project(bsonic.Model, collection="projects"):
+    name: bsonic.Attr[str]
+
+
+class Task(bsonic.PydanticModel, collection="tasks"):
+    title: str = Field(min_length=1)
+    project: bsonic.Ref[Project]
+
+
+@strawberry.type
+class ProjectType:
+    id: strawberry.ID
+    name: str
+
+
+def project_type(project: Project) -> ProjectType:
+    return ProjectType(id=strawberry.ID(str(project.id)), name=project.name)
+
+
+@bsonic_strawberry.type(model=Task)
+class TaskType:
+    id: strawberry.auto
+    title: strawberry.auto
+    project: strawberry.Private[bsonic.Ref[Project]]  # kept for the resolver, not in the schema
+
+    @strawberry.field(name="project")  # another Python name than the private field's
+    async def project_object(self, info: strawberry.Info) -> ProjectType | None:
+        return await info.context["projects"].load(self.project)  # batched: one query for the request
+
+
+@strawberry.type
+class Query:
+    @strawberry.field
+    async def tasks(self, info: strawberry.Info) -> list[TaskType]:
+        found = await Task.find(info.context["client"]).limit(100).all()
+        return [TaskType.from_pydantic(task) for task in found]  # type: ignore[attr-defined]
+
+
+schema = strawberry.Schema(Query)
+
+inbox = await Project.create(client, name="Inbox")
+for number in range(5):
+    await Task.create(client, title=f"Task {number}", project=bsonic.Ref(inbox))
+
+context = {"client": client, "projects": bsonic_strawberry.ref_loader(project_type, client=client)}  # per request
+with bsonic.collect() as usage:
+    result = await schema.execute("{ tasks { title project { name } } }", context_value=context)
+assert result.errors is None and result.data is not None
+assert [row["project"]["name"] for row in result.data["tasks"]] == ["Inbox"] * 5
+assert [record.command for record in usage.records] == ["find", "find"]  # the tasks, then their projects
+```
+
+## 19. Limits of this release
 
 - Alpha: the API may change in minor versions (0.x); breaking changes are listed in the changelog.
 - MongoDB 7.0 and later; CPython 3.12 to 3.15. Free-threaded 3.14t and 3.15t are supported and
