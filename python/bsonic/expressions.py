@@ -170,6 +170,32 @@ def _documents_of(spec: TypeSpec | None) -> tuple[type, ...]:
     return ()
 
 
+def _ref_target(spec: TypeSpec | None) -> type | None:
+    """The model that references of ``spec`` point to (a reference, or a list, tuple or set of them; else ``None``)."""
+    if spec is not None and spec.form in _ARRAYS:
+        spec = _unwrap(spec.element)
+    if spec is None or spec.form != "ref":
+        return None
+    return cast("type", spec.kind[3])  # ("ref", name, the id's kind, the model)
+
+
+def _through_reference(path: Path[Any], shown: str, target: type, name: str, many: bool) -> str:
+    """What ``House.owner.name`` says: a path of references has no fields, and how to reach the target's."""
+    owner = path._model.__name__ if path._model is not None else "Model"
+    instance = f"{owner[:1].lower()}{owner[1:]}.{path._python}{'[i]' if many else ''}.value.{name}"
+    held = (
+        f"the ids of the {target.__name__} documents it points to"
+        if many
+        else f"the id of the {target.__name__} document it points to"
+    )
+    return (
+        f"{path!r} is {shown}, which has no fields: it holds {held}. "
+        f"Filter by the {target.__name__}'s fields with {owner}.find(...).join({path!r}, {target.__name__}.{name} == "
+        f"...), load {target.__name__} documents with .fetch({path!r}) and read {instance}, or use an "
+        f"aggregation's lookup({path!r}, into=...)"
+    )
+
+
 def _secret_inside(spec: TypeSpec | None) -> str | None:
     """A ``secret=True`` field of the embedded documents that values of ``spec`` hold, at any depth.
 
@@ -492,6 +518,9 @@ class Path[T]:
         if not classes:
             close = difflib.get_close_matches(name, _METHODS, n=1)
             hint = f"; did you mean {close[0]}()?" if close else ""
+            target = _ref_target(base)
+            if target is not None:
+                raise AttributeError(_through_reference(self, spec.name, target, name, base.form in _ARRAYS))
             raise AttributeError(f"{self!r} is {spec.name}, which has no fields{hint}")
         found = []
         for cls in classes:

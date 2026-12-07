@@ -168,6 +168,7 @@ def test_batch_decoding_raises_a_typed_error_or_names_each_document(documents: l
         return
     _typed(batch.decode)
     _typed(batch.raw_documents)
+    _typed(lambda: batch.split("value", ["_type", "a.b"]))
     errors: list[tuple[int, BaseException]] = []
     decoded = _typed(lambda: _core.decode_models(schema_of(cls).plan, batch, errors=errors))
     if decoded is not None:

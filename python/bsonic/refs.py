@@ -32,7 +32,7 @@ from bsonic._core import Ref
 from bsonic.errors import RefNotFetchedError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from bsonic.client import Client
     from bsonic.expressions import Path
@@ -341,11 +341,21 @@ async def fetch_refs(
                 )
     else:
         refs = _refs_at(items, path)
+    models = dict.fromkeys(ref.model for ref in refs)
+    source = next((ref._source for ref in refs if ref._source is not None), None)
+    repositories = {model: _repository(model, client, source, "fetch_refs()") for model in models}
+    return await _load(refs, repositories)
+
+
+async def _load(refs: list[Ref[Any]], repositories: Mapping[type, Repository[Any]]) -> dict[Ref[Any], Any]:
+    """Reads the documents ``refs`` point to, one ``batch_get()`` per model, through ``repositories`` (by model).
+
+    Each reference keeps what was found as its value (``None``: no document); returns the
+    references whose document exists, and it.
+    """
     by_model: dict[type, list[Ref[Any]]] = {}
     for ref in refs:
         by_model.setdefault(ref.model, []).append(ref)
-    source = next((ref._source for ref in refs if ref._source is not None), None)
-    repositories = {model: _repository(model, client, source, "fetch_refs()") for model in by_model}
     found: dict[Ref[Any], Any] = {}
     for model, group in by_model.items():
         repository = repositories[model]
@@ -379,32 +389,25 @@ def _target(path: Path[Any], call: str) -> type[_Persistence]:
 
 
 def _refs_at(instances: Iterable[Any], path: Path[Any]) -> list[Ref[Any]]:
-    """The references that the field ``path`` of each instance holds.
+    """The references that the field ``path`` of each instance holds (through embedded documents and lists of them).
 
     Raises:
         TypeError: ``path`` is not a field of references of a model, or an instance is not of its model.
     """
+    from bsonic._joins import reference
     from bsonic.expressions import Path
 
-    if not isinstance(path, Path) or path._model is None or len(path._stored) != 1 or path._root != 0:
+    if not isinstance(path, Path) or path._model is None:
         raise TypeError(
             "fetch_refs() takes the field of the model that holds the references (fetch_refs(orders, Order.customer)), "
             f"got {path!r}"
         )
-    _target(path, "fetch_refs()")
-    model = path._model
-    name = path._python
-    refs: list[Ref[Any]] = []
-    for instance in instances:
+    found = reference(path._model, path, "fetch_refs")
+    model = found.model
+    items = list(instances)
+    for instance in items:
         if not isinstance(instance, model):
             raise TypeError(
                 f"fetch_refs(..., {path!r}) takes instances of {model.__name__}, got {type(instance).__name__}"
             )
-        value = getattr(instance, name)
-        if value is None:
-            continue
-        if type(value) is Ref:
-            refs.append(value)
-        else:
-            refs.extend(item for item in value if item is not None)
-    return refs
+    return found.refs(items)
