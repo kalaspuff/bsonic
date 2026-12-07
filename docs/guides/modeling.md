@@ -165,7 +165,8 @@ What it does:
   model the field also needs `= None`, since pydantic requires `str | None` without a default.
 * Unique and partial indexes need nothing: bsonic's unique index of an optional field already
   leaves out documents with no value (a `$type` partial filter), a missing key is that.
-  A partial filter you write yourself with `$exists: true` stops matching a `None`.
+  A partial filter of your own that selects the nulls of such a field (`{"$type": "null"}`) would
+  index nothing, so the class is refused; `{"$exists": true}` selects the documents that have a value.
 
 ### Types
 

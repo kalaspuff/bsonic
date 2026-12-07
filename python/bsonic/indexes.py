@@ -606,6 +606,7 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
         given = _core.decode(_core.encode(compile_filter(given, cls)))  # plain values, as listIndexes returns them
     if given is not None:
         _check_partial(given, where)
+        _check_null_filter(cls, given, where)
     parts: list[dict[str, Any]] = [dict(part) for part in (given, partial, scope) if part]
     merged: dict[str, Any] | None = None
     if len(parts) == 1:
@@ -645,6 +646,28 @@ def _name(
         return base
     options = _core.encode({"partialFilterExpression": partial, "collation": collation})
     return f"{base}_{hashlib.blake2b(options, digest_size=4).hexdigest()}"
+
+
+def _check_null_filter(cls: type, filter: Mapping[str, Any], where: str) -> None:
+    """Refuses a partial filter that selects the nulls of a field that leaves ``None`` out (``store_none=False``).
+
+    ``{"$type": "null"}`` matches a stored null, never a missing key, so the index would hold none of
+    the documents it is meant for.
+    """
+    from bsonic._schema import schema_of
+
+    for key, value in filter.items():
+        if key == "$and":
+            for part in value:
+                _check_null_filter(cls, part, where)
+        elif isinstance(value, Mapping) and value.get("$type") in ("null", 10, ["null"], [10]):
+            spec = schema_of(cls).by_stored.get(key)
+            if spec is not None and spec.omit_none:
+                raise TypeError(
+                    f"{where}: the partial filter selects the nulls of {key}, which leaves None out of documents "
+                    "(store_none=False) and so has none: index the documents that have a value "
+                    f'({{"{key}": {{"$exists": True}}}}), or keep the nulls with field(store_none=True)'
+                )
 
 
 def _check_partial(filter: Mapping[str, Any], where: str, depth: int = 0) -> None:

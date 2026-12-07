@@ -33,8 +33,9 @@ shape that is read back by a query on `null`, so it has to be a choice.
 * **Queries.** `field == None` stays `{"$eq": null}`, which MongoDB matches against a null and a missing
   key, so it finds both; the guides say `exists()` differs. Unique indexes of optional fields already carry a
   partial `$type` filter that leaves out documents without a value, so a missing key needs no change, and the
-  index checks reject nothing new. A hand-written partial filter with `$exists: true` stops matching a
-  `None`; this is documented rather than refused.
+  index checks reject nothing new. A hand-written partial filter that selects nulls
+  (`$type: "null"`) of such a field would index nothing, so the class is refused when it is created
+  (`indexes._check_null_filter`); `$exists: true` is the filter for "has a value".
 * **`schema_of()`** shows `store_none` on the model and on each field (the field's is resolved).
 
 ## Consequences

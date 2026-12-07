@@ -114,3 +114,26 @@ async def test_a_delete_rule_that_nullifies_unsets_the_reference(models: bsonic.
     document = await raw(models, "store_none_pets", rex.id)
     assert "owner" not in document
     assert (await pets.get_or_raise(rex.id)).owner is None
+
+
+async def test_batches_and_transactions_leave_none_out_too(models: bsonic.Client) -> None:
+    contacts = models.model(Contact)
+    made = [Contact(name="A"), Contact(name="B", phone="1")]
+    await contacts.batch_create(made)
+    put = Contact(name="C")
+    await contacts.batch_put([put])
+    for contact in (*made, put):
+        document = await raw(models, "store_none_contacts", contact.id)
+        assert ("phone" in document) is (contact.phone is not None)
+    made[1].phone = None
+    batch = models.batch_writer()
+    batch.save(made[1])
+    batch.update(made[0], Contact.phone.set("2"))
+    await batch.flush()
+    assert "phone" not in await raw(models, "store_none_contacts", made[1].id)
+    assert (await raw(models, "store_none_contacts", made[0].id))["phone"] == "2"
+    async with models.transaction() as tx:
+        tx.update(made[0].id, Contact.phone.set(None), model=Contact)
+        tx.create(Contact(name="D"))
+    assert "phone" not in await raw(models, "store_none_contacts", made[0].id)
+    assert await contacts.find(Contact.phone == None).count() == 4  # noqa: E711

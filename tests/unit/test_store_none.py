@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, ClassVar
 
 import pydantic
 import pytest
@@ -10,6 +10,7 @@ import pytest
 import bsonic
 from bsonic import Attr, ObjectId, field
 from bsonic.expressions import compile_update
+from bsonic.indexes import model_indexes
 
 
 class Profile(bsonic.Model, collection="profiles", store_none=False):
@@ -148,3 +149,19 @@ def test_the_schema_shows_what_each_field_stores() -> None:
     assert fields["nickname"].store_none is False
     assert fields["bio"].store_none is True
     assert fields["name"].store_none is True
+
+
+def test_a_partial_filter_for_the_nulls_of_a_field_that_has_none_is_refused() -> None:
+    with pytest.raises(TypeError, match=r"selects the nulls of phone"):
+
+        class Nulls(bsonic.Model, collection="nulls", store_none=False):
+            name: Attr[str]
+            phone: Attr[str | None] = field(default=None)
+            nulls: ClassVar = bsonic.Index("name", partial_filter={"phone": {"$type": "null"}})
+
+    class Kept(bsonic.Model, collection="kept", store_none=False):
+        name: Attr[str]
+        phone: Attr[str | None] = field(default=None, store_none=True)
+        nulls: ClassVar = bsonic.Index("name", partial_filter={"phone": {"$type": "null"}})
+
+    assert model_indexes(Kept)
