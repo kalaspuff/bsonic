@@ -71,7 +71,12 @@ process never imported is skipped without a word.
   ids of what it deletes when those have rules of their own, else it deletes by the reference's
   filter); then `"deny"` is checked last, in the transaction, so that what the transaction itself
   deletes or changes does not count. A refusal, or any failing step, aborts the transaction: nothing
-  was deleted. On a standalone server, which has no transactions, the delete raises
+  was deleted. In a transaction of the application's (a session's, already in progress), bsonic
+  does not own the transaction, and an application that catches the `ReferencedError` would commit
+  whatever the delete had sent: there, the rules are planned with reads in the transaction (which
+  see its earlier writes), reading the ids of every cascade, and `"deny"` and the depth are checked
+  before the root delete or any rule's write is sent, leaving out what the delete deletes, as with
+  `atomic=False`; a refusal sends nothing, so the transaction is as it was. On a standalone server, which has no transactions, the delete raises
   `UnsupportedTopologyError` naming the opt-outs before any hook runs: `atomic=False` applies the
   rules without a transaction (the `"deny"` checks first, leaving out what the delete deletes, then
   the delete, then the other rules; a failure part way leaves what was written), and `rules=False`.

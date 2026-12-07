@@ -425,23 +425,29 @@ class _Deny:
 class Applying:
     """The rules that a delete applies: planned by reading what they reach, then written.
 
-    In a transaction (``session.in_transaction``), :meth:`plan` reads the ids that a cascade
+    In a transaction that bsonic opened for the delete, :meth:`plan` reads the ids that a cascade
     needs to follow further, :meth:`write` sends the rules' writes, and :meth:`check_denies`
     then looks for a document that still refers to what was deleted (the transaction's reads see
-    its writes). Without one (``atomic=False``), :meth:`plan` reads the ids of everything a
-    cascade deletes, and :meth:`check_denies` runs before anything is written, leaving out the
-    documents the delete deletes; the delete and :meth:`write` follow.
+    its writes). Without one (``atomic=False``), or in a transaction of the application's
+    (``ahead=True``), which a refusal must leave as it was since the application may catch the
+    error and commit, :meth:`plan` reads the ids of everything a cascade deletes, and
+    :meth:`check_denies` runs before anything is written, leaving out the documents the delete
+    deletes; the delete and :meth:`write` follow.
 
     Every command goes through the ``Collection`` of a repository (of the session, when there is
     one), so that middleware, events, spans and ``collect()`` see it.
     """
 
-    def __init__(self, client: Client, session: Session | None, method: str, model: type) -> None:
+    def __init__(
+        self, client: Client, session: Session | None, method: str, model: type, *, ahead: bool = False
+    ) -> None:
         self.client = client
         self.session = session
         self.method = method
         self.model = model
         self.transaction = session is not None and session.in_transaction
+        #: The ``"deny"`` rules are checked before anything is written (see the class's docstring).
+        self.ahead = ahead or not self.transaction
         #: What the delete deletes, by the class that declares the collection: each id by its
         #: encoded form (the cycle check), with its value.
         self.deleted: dict[type, dict[bytes, Any]] = {}
@@ -521,8 +527,8 @@ class Applying:
                 self._update(repository, condition, path.set(None))
             elif rule.action == "pull":
                 self._update(repository, condition, path.pull(lambda element, part=part: element.is_in(part)))
-            elif self.transaction and depth < MAX_DEPTH and not rules_for(holder):
-                self._delete(repository, condition)  # nothing to follow: the filter deletes them
+            elif not self.ahead and depth < MAX_DEPTH and not rules_for(holder):
+                self._delete(repository, condition)  # nothing to follow, nor to leave out of the denies
             else:
                 found = await self._ids(repository, condition)
                 new = self.deleting(holder, found)
@@ -567,8 +573,9 @@ class Applying:
     async def check_denies(self) -> None:
         """Refuses the delete while a document holds a reference whose field says ``"deny"``.
 
-        In a transaction after the writes, which its reads see (what the delete deletes is gone);
-        otherwise before them, leaving out what the delete deletes.
+        In a transaction that bsonic opened, after the writes, which its reads see (what the delete
+        deletes is gone); otherwise (:attr:`ahead`) before anything is written, leaving out what
+        the delete deletes.
 
         Raises:
             ReferencedError: A document refers to what the delete deletes.
@@ -579,10 +586,11 @@ class Applying:
         for deny in self.denies:
             rule, repository, condition = deny.rule, deny.repository, deny.condition
             query = stored(repository, condition)
-            if not self.transaction:
+            if self.ahead:
                 excluded = self.deleted.get(collection_root(repository.model_class))
                 if excluded:
                     query = stored(repository, and_(condition, repository._id_path.not_in(list(excluded.values()))))
+            if not self.transaction:
                 query = query.read_preference("primary")
             if await query.exists():
                 via = "it" if deny.depth == 0 else f"a {deny.deleted.__name__} that it deletes in cascade"
@@ -680,10 +688,22 @@ async def delete_one(
         return data
 
     session = repository.session
-    if session is not None and session.in_transaction:
+    if session is not None and session.in_transaction:  # the application's: checked before anything is sent
         write = await prepare()
+        assert write.filter is not None
+        applying = Applying(client, session, "delete", write.cls, ahead=True)
+        try:
+            await applying.plan(write.cls, [write.id_value])
+            await applying.check_denies()
+        except ReferencedError:
+            if await repository.collection._find_one_raw(write.filter, projection={"_id": 1}) is None:
+                return (None if returning else False), write  # gone, or its condition does not hold
+            raise
         with _sending(write, "delete"):
-            return await attempt(session), write
+            data = await _remove(repository.collection, write.filter, returning)
+        if data:
+            await applying.write()
+        return data, write
     if not atomic:
         write = await prepare()
         assert write.filter is not None
@@ -761,8 +781,18 @@ async def delete_many(
         return count
 
     session = repository.session
-    if session is not None and session.in_transaction:
-        return await attempt(session)
+    if session is not None and session.in_transaction:  # the application's: checked before anything is sent
+        ids = await query(repository, filter).ids()
+        if not ids:
+            return 0
+        applying = Applying(client, session, method, model, ahead=True)
+        await applying.plan(model, ids)
+        await applying.check_denies()
+        count = await repository._send_delete_many(
+            repository._plan_delete_many(filter), hint=hint, collation=collation, comment=comment
+        )
+        await applying.write()
+        return count
     if atomic:
         return await _transaction(repository, method, model, rules, attempt)
     ids = await query(repository, filter).read_preference("primary").ids()
@@ -817,24 +847,26 @@ async def find_one_and_delete(
         return data
 
     session = repository.session
-    if session is not None and session.in_transaction:
-        return await attempt(session)
-    if atomic:
+    users = session is not None and session.in_transaction  # the application's: checked before anything is sent
+    if atomic and not users:
         return await _transaction(repository, method, model, rules, attempt)
     first = await repository.collection._find_one_raw(
-        compiled(repository, filter), projection={"_id": 1}, sort=order, read_preference="primary"
+        compiled(repository, filter), projection={"_id": 1}, sort=order, read_preference=repository._primary()
     )
     if first is None:
         return None
     found = _id_of(repository, first)
-    applying = Applying(client, session, method, model)
+    applying = Applying(client, session, method, model, ahead=users)
     await applying.plan(model, [found])
     await applying.check_denies()
     data = await repository.collection._find_and_modify_raw(
         compiled(repository, and_(filter, repository._id_path == found)), sort=order
     )
     if data is not None:  # (None: changed since it was read, and no longer meets the filter)
-        await _write_after(applying, f"the {model.__name__} document was deleted")
+        if users:
+            await applying.write()
+        else:
+            await _write_after(applying, f"the {model.__name__} document was deleted")
     return data
 
 
