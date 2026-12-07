@@ -63,9 +63,10 @@ client's codec options), and ODMs built on it inherit that.
   `__bsonic_codec__` and `register_codec()`), so registering after it cannot change one. A
   pydantic model stores such a field as pydantic dumps it, so `register_codec()` refuses a class
   that a model class created before it stores in another way (as pydantic dumps it, or with the
-  codec of a base of the class), naming the fields: `register_codec()` walks the model classes that
-  exist ([ADR 0035](0035-a-pytest-plugin-and-a-registry-of-models.md)) and their embedded documents,
-  whose plans keep the class a field resolved by its type. The fix is to register as the
+  codec of a base of the class), naming the fields: `register_codec()` walks every class whose
+  schema is built (models, embedded documents, and plain pydantic models that bsonic planned, by a
+  model or a projection), whose plans keep the class a field resolved by its type. A parameterized
+  generic class (`Box[int]`) takes the codec of its class (`Box`). The fix is to register as the
   application starts, in a module that the models' modules import. A model class whose schema is
   not built yet (an annotation names a class defined later) takes the codec when it is.
 * **Fields of the type use it at any depth.** `resolve_type` looks the codec of a class up (its own

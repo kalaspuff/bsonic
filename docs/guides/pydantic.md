@@ -161,7 +161,8 @@ The class keywords are the native models' (`collection=`, `database=`, `abstract
 - **Types with a codec of their own** (`__bsonic_codec__` on the class, or
   `bsonic.register_codec(cls, codec)`: [codecs of types](modeling.md#codecs-of-types)) are stored
   by it in every field that holds them, at any depth, without `bsonic.UseCodec(...)`, and before
-  pydantic's JSON form: a field's own `UseCodec` still wins. Pydantic validates the values as
+  pydantic's JSON form: a field's own `UseCodec` still wins. A parameterized generic class
+  (`Box[int]`) takes the codec of its class (`Box`). Pydantic validates the values as
   their type says, so a class pydantic does not know needs `arbitrary_types_allowed=True` in the
   model's configuration (or a `__get_pydantic_core_schema__` of its own).
 - **A trap: a class of your own with a JSON form of its own and no codec** (a timestamp class
