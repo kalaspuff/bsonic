@@ -678,7 +678,7 @@ async def test_an_upsert_whose_default_reads_what_the_filter_fixes_says_what_it_
 
 class Keyed(bsonic.Model, collection="keyed"):
     id: Attr[str] = bsonic.id_field(default_factory=lambda values: values["code"])
-    note: Attr[str] = "x"
+    note: Attr[str] = field(default="x")
 
 
 async def test_an_upsert_by_filter_whose_id_default_reads_a_value_says_what_it_does_not_give(
