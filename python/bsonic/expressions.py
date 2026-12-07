@@ -18,8 +18,10 @@ against the document's class. A path's own methods come first: a field named lik
 
 from __future__ import annotations
 
+import datetime as _datetime
 import difflib
 import re
+import uuid as _uuid
 from collections.abc import Callable, Iterable, Mapping, MutableSequence, MutableSet, Sequence
 from decimal import Decimal
 from typing import (
@@ -326,6 +328,32 @@ def _no_pattern(path: Path[Any], value: Any) -> None:
         )
 
 
+#: Types whose encoding is never a regular expression (no codec of their type can apply): the
+#: values of ``$in`` and the like that need no check of what they encode to.
+_NEVER_PATTERNS: Final = frozenset(
+    {str, int, float, bool, bytes, Decimal, ObjectId, _datetime.datetime, _uuid.UUID, type(None)}
+)
+
+
+def _no_encoded_pattern(path: Path[Any], value: Any, encoded: Any, spec: TypeSpec | None) -> Any:
+    """``encoded``, refused when a codec made a regular expression of ``value``.
+
+    ``$in``, ``$nin``, ``$all`` and ``$pull``'s ``$in`` match a regular expression among their values
+    as a pattern, so a value whose codec stores it as one would match every string its pattern
+    matches: such a value is refused, as a regular expression given there is. ``spec`` is the type
+    the value is encoded by (a field's own codec applies to any value).
+    """
+    if type(value) in _NEVER_PATTERNS and (spec is None or spec.form != "codec"):
+        return encoded
+    if isinstance(encoded.decode(), Regex):
+        raise _refuse(
+            path,
+            f"a {type(value).__name__} is stored as a regular expression, which $in, $nin, $all and $pull match "
+            "as a pattern: compare such values one at a time, with == or contains() (or_() of them)",
+        )
+    return encoded
+
+
 def _values(path: Path[Any], values: Iterable[Any], what: str) -> list[Any]:
     if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Iterable):
         raise TypeError(f"{path!r}.{what}() takes an iterable of values, got {type(values).__name__}")
@@ -489,6 +517,11 @@ class Path[T]:
             raise _invalid(self, error, value) from None
         return spec.encode(checked, self)
 
+    def _element_type(self) -> TypeSpec | None:
+        """The type of the elements of this array path (``None``: any value)."""
+        base = _unwrap(self._type())
+        return _unwrap(base.element) if base is not None and base.form in _ARRAYS else None
+
     def _encode_element(self, value: Any, what: str) -> EncodedValue:
         spec = _unwrap(self._type())
         if spec is None or spec.form == "any":
@@ -629,7 +662,10 @@ class Path[T]:
         base = _unwrap(self._type())
         if base is not None and base.form in _SETS:
             checked = self._check(other)
-            elements = [self._element()._encode(item) for item in checked]
+            element = self._element()
+            elements = [
+                _no_encoded_pattern(self, item, element._encode(item), _unwrap(element._type())) for item in checked
+            ]
             if not elements:
                 return _Field(self, (("$size", 0),))
             # $size counts what the field stores: every element, though several NaNs, which MongoDB
@@ -738,7 +774,11 @@ class Path[T]:
                 f"{self!r} is {base.name}: a set's stored order is not its own, so {what}() of sets cannot match; "
                 "compare with ==, contains_all() or contains_any()"
             )
-        return [None if value is None else self._encode(value) for value in _values(self, values, what)]
+        spec = _unwrap(self._type())
+        return [
+            None if value is None else _no_encoded_pattern(self, value, self._encode(value), spec)
+            for value in _values(self, values, what)
+        ]
 
     def exists(self) -> Condition:
         """``{path: {"$exists": true}}``: the document has the field (even null)."""
@@ -760,7 +800,10 @@ class Path[T]:
     def contains_all[E](self: _Elements[E], values: Iterable[E]) -> Condition:
         """``{path: {"$all": [...]}}``: the array has every one of ``values``."""
         path = _path(self)
-        items = [path._encode_element(value, "contains_all") for value in _values(path, values, "contains_all")]
+        items = [
+            _no_encoded_pattern(path, value, path._encode_element(value, "contains_all"), path._element_type())
+            for value in _values(path, values, "contains_all")
+        ]
         if not items:
             raise ValueError(
                 f"{path!r}.contains_all() needs at least one value (MongoDB's $all of none matches nothing)"
@@ -770,7 +813,10 @@ class Path[T]:
     def contains_any[E](self: _Elements[E], values: Iterable[E]) -> Condition:
         """``{path: {"$in": [...]}}`` on an array: some element equals one of ``values``."""
         path = _path(self)
-        items = [path._encode_element(value, "contains_any") for value in _values(path, values, "contains_any")]
+        items = [
+            _no_encoded_pattern(path, value, path._encode_element(value, "contains_any"), path._element_type())
+            for value in _values(path, values, "contains_any")
+        ]
         return _Field(path, (("$in", items),))
 
     def size(self: _Elements[Any]) -> Size:
@@ -993,7 +1039,10 @@ class Path[T]:
         path = _path(self)
         path._writable("discard")
         path._shrinkable("discard")
-        items = [path._encode_element(value, "discard") for value in _values(path, values, "discard")]
+        items = [
+            _no_encoded_pattern(path, value, path._encode_element(value, "discard"), path._element_type())
+            for value in _values(path, values, "discard")
+        ]
         return UpdateAction("$pull", path, {"$in": items}, path._parent_guard())
 
     @overload
@@ -1162,6 +1211,14 @@ class Path[T]:
                     owner = "the id" if declared is None else f"the stored name of {cls.__name__}.{declared.name}"
                     raise ValueError(
                         f"{self!r}.{what}({key!r}): {key!r} is {owner}; rename to or from a key no field declares"
+                    )
+            if len(stored) == 1:
+                from bsonic.aggregation import _entity_key
+
+                if key == _entity_key(self._model):
+                    raise ValueError(
+                        f"{self!r}.{what}({key!r}): {key!r} is the type attribute of {self._model.__name__}'s "
+                        "documents, which says the class each is read as; rename to or from a key no field declares"
                     )
         return key
 

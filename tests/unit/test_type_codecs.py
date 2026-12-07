@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import enum
 from datetime import timedelta
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any, ClassVar, override
 
 import pytest
 
@@ -573,3 +573,76 @@ def test_a_pydantic_model_with_a_codec_of_its_type_is_refused_in_documents_witho
     for value in (Point(x=1), Sub(x=1)):
         with pytest.raises(InvalidDocumentError, match="bsonic stores document values itself"):
             _core.encode({"v": value})
+
+
+class Pattern:
+    """A value whose codec stores it as a regular expression."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec[Pattern]]
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class PatternCodec(bsonic.Codec[Pattern]):
+    @override
+    def validate(self, value: Any) -> Pattern:
+        return value
+
+    @override
+    def encode(self, value: Pattern) -> Any:
+        return bsonic.Regex(value.text, "")
+
+    @override
+    def decode(self, value: Any) -> Pattern:
+        return Pattern(value.pattern)
+
+
+Pattern.__bsonic_codec__ = PatternCodec()
+
+
+class TextAsPattern(bsonic.Codec[str]):
+    """A field's own codec that stores text as a regular expression."""
+
+    @override
+    def validate(self, value: Any) -> str:
+        return value
+
+    @override
+    def encode(self, value: str) -> Any:
+        return bsonic.Regex(value, "")
+
+    @override
+    def decode(self, value: Any) -> str:
+        return value.pattern
+
+
+class Patterned(bsonic.Model, collection="type_codec_patterned"):
+    one: Attr[Pattern | None] = field(default=None)
+    anything: Attr[Any] = field(default=None)
+    many: Attr[list[Any]] = field(default_factory=list)
+    text: Attr[str] = field(default="", codec=TextAsPattern())
+    kept: Attr[set[Pattern]] = field(default_factory=set)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: Patterned.anything.is_in([Pattern(".*")]),
+        lambda: Patterned.anything.not_in(["a", Pattern(".*")]),
+        lambda: Patterned.one.is_in([Pattern(".*")]),
+        lambda: Patterned.many.contains_any([Pattern(".*")]),
+        lambda: Patterned.many.contains_all([Pattern(".*")]),
+        lambda: Patterned.text.is_in([".*"]),  # a str, stored by the field's own codec
+        lambda: Patterned.kept == {Pattern(".*")},  # a set's == sends $all
+        lambda: Patterned.kept.discard([Pattern(".*")]),
+    ],
+)
+def test_a_value_a_codec_stores_as_a_regular_expression_is_refused_where_it_would_match_as_a_pattern(
+    build: Any,
+) -> None:
+    # $in, $nin and $all read a regular expression among their values as a pattern: Pattern(".*") from a
+    # request would match every string.
+    with pytest.raises(bsonic.ValidationError, match=r"is stored as a regular expression, which \$in, \$nin"):
+        build()
+    assert (Patterned.anything == Pattern(".*")).to_filter() == {"anything": {"$eq": bsonic.Regex(".*", "")}}

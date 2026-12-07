@@ -132,7 +132,9 @@ The query becomes one `aggregate`: its own filter, a `$lookup` of the documents 
 point to, and a `$match` of the conditions on them with `$elemMatch`, so that for a list of
 references one document meets all the conditions of a `join()` (several `join()`s must each hold).
 The conditions are built and checked as `find()`'s are, values never operators, and must be on the
-target model: a path of another model raises `TypeError` when `join()` is called. The references
+target model: a path of another model raises `TypeError` when `join()` is called, and so does a
+condition that becomes `$expr` (a `size() >=` or `<=` bound of a list of documents, a raw filter
+with `$expr`), which MongoDB does not apply inside `$elemMatch`. The references
 at the path are loaded by the same read (`house.owner.value`, `None` for a deleted owner), and
 `client.collect()` shows the one `aggregate`.
 
@@ -165,6 +167,10 @@ is the usual way.
   `TypeError`. A function gets the element's path: `User.tags.elem_match(lambda tag: tag > "a")`.
 * **Conditions on an element itself** (`lambda tag: ...`) combine with `&` only, since MongoDB
   has no `$or` there: use `is_in()` for one of several values.
+* **A value stored as a regular expression is compared one at a time.** `$in`, `$nin`, `$all` and
+  `$pull` read a regular expression among their values as a pattern, so `is_in()`, `not_in()`,
+  `contains_all()`, `contains_any()`, `discard()` and `==` of a set refuse a value that is one, or
+  that a codec stores as one (`ValidationError`); `==` and `contains()` compare it as a value.
 
 ### Sizes
 
@@ -268,7 +274,9 @@ when the action is built, before any I/O:
   key is (not empty, no `$` first, no `.`, no NUL: a name never becomes an operator or a path),
   next to the field's own key (so `User.address.city.rename_from("town")` renames
   `address.town`); they refuse the id, a key that another field declares (its data would be
-  overwritten or taken: also inside an embedded document), `rename_to()` of a required field
+  overwritten or taken: also inside an embedded document), the type attribute of a polymorphic
+  model (`_type`, or its `type_attribute=`: the documents would read as another class),
+  `rename_to()` of a required field
   (documents without it could not be read), a field of an array element (`lines[0].qty`,
   `each()`, `where()`: MongoDB cannot rename those), and `upsert=True` (an upsert may insert a
   document, which has nothing to rename and gets the field's default). `rename_from()` does not check the moved value against the field: a read that finds the
