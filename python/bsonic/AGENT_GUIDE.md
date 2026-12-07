@@ -1066,11 +1066,15 @@ with the base class's signatures (`get` takes `**shard_key`, or pyright refuses 
 `get_or_raise()`, `batch_get()` and `Query` reads go through them, `exists()` and `refresh()` do
 not). Delete rules and bsonic's own bookkeeping read through the base class, so a cascade deletes
 soft-deleted documents too; `Repository[Task].find(repo, ...)` is how your own code does that.
+Writes by id (`update(task_id, ...)`, `delete(task_id)`), `update_many()`, `delete_many()` and
+aggregations do **not** have the filter: an edit of a deleted task by id succeeds. Read it first
+with `get()`, which answers `None` for a deleted one (404), as `rename()` below does.
 
 A client that edits a document sends the `version` it read. `update()` with a `condition` applies
 the change only if that version is still the stored one, in one write: no read-modify-write, no
 race. The condition failing raises `ConditionalCheckFailedError` (a stale version, answer 409), a
-missing document `DocumentNotFoundError` (404). (`task.save()` does the same check for an instance
+missing document `DocumentNotFoundError` (404). A soft delete changes the version too, so an edit
+that raced with it is a 409. (`task.save()` does the same check for an instance
 you read yourself; both change `version`.) A change of several documents is a transaction: `tx`
 writes are sent at the end, and the instances are refreshed when it commits; one that was written
 by someone else since you read it makes the transaction raise `TransactionCanceledError`.
@@ -1118,6 +1122,8 @@ def tasks_of(client: bsonic.Client) -> TaskRepository:
 
 async def rename(client: bsonic.Client, task_id: bsonic.ObjectId, title: str, seen_version: str) -> Task:
     """Only if nobody wrote the task since the client read it: the 409 is ConditionalCheckFailedError."""
+    if await tasks_of(client).get(task_id) is None:  # a write by id has no soft-delete filter: ask first
+        raise LookupError("no such task")  # in FastAPI: HTTPException(404)
     updated = await tasks_of(client).update(
         task_id, bsonic.attr(Task.title).set(title), condition=bsonic.attr(Task.version) == seen_version
     )
@@ -1149,6 +1155,10 @@ assert task.project == bsonic.Ref(archive)
 await tasks_of(client).update(task, bsonic.attr(Task.deleted_at).set(datetime.now(UTC)))  # the soft delete
 assert await Task.get(client, task.id) is None and await Task.find(client).count() == 0
 assert await tasks_of(client).with_deleted().count() == 1
+try:
+    await rename(client, task.id, "Edit of a deleted task", task.version or "")
+except LookupError:
+    pass  # HTTP 404
 
 await client.model(Project).delete(archive.id)  # the delete rule: the project's tasks go, deleted or not
 assert await tasks_of(client).with_deleted().count() == 0

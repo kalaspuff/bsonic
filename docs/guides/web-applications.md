@@ -443,6 +443,11 @@ assert result.data is not None
 assert [c["author"]["name"] for c in result.data["comments"]] == ["Writer of comments"] * 3
 ```
 
+Name the resolver differently from the private field and give it the GraphQL name with
+`name="author"`, as `author_object` does: a resolver with the same Python name as the private field
+fails with `PrivateStrawberryFieldError: Field author on type CommentType cannot be both private and
+a strawberry.field`.
+
 Without the object, a `strawberry.auto` field of the reference is the id alone (`author:
 strawberry.auto` is `author: ID!`), and an input type (`bsonic_strawberry.input(model=Comment)`)
 takes the id from a client, which `to_pydantic()` validates as it validates one in a request body.
@@ -686,30 +691,28 @@ updates](queries.md#values-from-user-input) for why values never become operator
 
 ## Testing the application
 
-The plugin's `bsonic_client` is a fresh in-memory MongoDB for each test, so the test builds the app
-around it and calls it with `httpx.ASGITransport`, which does **not** run the lifespan: put the client on `app.state` yourself,
-or have `create_app(client)` do it. The handlers then run in the test's own task, where `bsonic_use`
+The plugin's `bsonic_client` is a fresh in-memory MongoDB for each test, so the test points the app at it
+around it and calls the app with `httpx.ASGITransport`, which does **not** run the lifespan: put the client on `app.state` yourself
+(the `app` of "One client per process" above, imported from your module). The handlers then run in the test's own task, where `bsonic_use`
 is active: a test passes even where the application forgot to pass or set a client, so the
 application passes it explicitly (or sets the default client in the lifespan) as above:
 
 ```python
+from collections.abc import AsyncIterator
+
 import httpx
 import pytest
 
 import bsonic
+from myapp.main import app  # the FastAPI object of the section above
 
 
 @pytest.fixture
 async def api(bsonic_client: bsonic.Client) -> AsyncIterator[httpx.AsyncClient]:
-    app = create_app()
     app.state.client = bsonic_client  # ASGITransport does not run the lifespan
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
         yield http
 ```
-
-In GraphQL, give a type that resolves a reference to its object a private field for the
-reference and a resolver with another Python name (`name="author"` on `author_object` above): a
-resolver called like the private field fails with `PrivateStrawberryFieldError`.
 
 ## Checklist
 
