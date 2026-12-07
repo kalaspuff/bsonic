@@ -152,6 +152,7 @@ async def queries(client: bsonic.Client) -> None:
     assert_type(page, Page[User])
     assert_type(page.items, list[User])
     assert_type(page.cursor, str | None)
+    assert_type(page.has_more, bool)
     async for each in query.pages():
         assert_type(each, Page[User])
     assert_type(query.pages(), AsyncGenerator[Page[User]])

@@ -458,7 +458,7 @@ page before, so documents written meanwhile are neither skipped nor repeated.
 recent = users.find(User.age >= 18).sort(User.created_at.desc()).page_size(50)
 page = await recent.page()
 page.items  # up to 50 users (a Page iterates them too)
-page.cursor  # opaque text for the next page; None on the last page
+page.cursor  # opaque text for the next page; None on the last page (page.has_more: False)
 next_page = await recent.after(page.cursor).page()
 ```
 

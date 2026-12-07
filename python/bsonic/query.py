@@ -103,6 +103,15 @@ class Page[M]:
     def __len__(self) -> int:
         return len(self.items)
 
+    @property
+    def has_more(self) -> bool:
+        """Whether documents follow this page: ``cursor`` is not ``None`` (as dynamoxy's ``Page.has_more``).
+
+        Under ``limit()`` it says what ``cursor`` says: on the page the limit cut, it is ``True``
+        when documents follow beyond the limit, though ``pages()`` yields no page after it.
+        """
+        return self.cursor is not None
+
 
 class Query[M: _Persistence]:
     """The documents of a model that a filter finds, in an order; immutable, read on demand.
