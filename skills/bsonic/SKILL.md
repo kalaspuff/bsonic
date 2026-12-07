@@ -61,6 +61,11 @@ It is authoritative for the installed version; this skill only summarizes it.
 10. Never log document contents; use events (`client.on(...)`), `bsonic.collect()`, middleware
     and OpenTelemetry for observability. Error messages leave values out, so logging `str(error)`
     is safe.
+11. Files stored in MongoDB go in a GridFS bucket (`client.gridfs("avatars")`): upload a file or an
+    async iterator of its bytes (`await bucket.upload(name, source)`) and stream downloads
+    (`async for chunk in bucket.download(file_id)`) rather than holding whole files; a model keeps
+    the id in an `Attr[bsonic.ObjectId]` field, and the code that deletes the document deletes the
+    file too (nothing cascades).
 
 ## Skeleton
 

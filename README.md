@@ -94,7 +94,8 @@ asyncio.run(main())
 
 Also covered: typed aggregations, transactions of models and of functions, sessions, change
 streams of models, batches with an outcome for each write, keyset pages, polymorphic models, read
-preference and concerns, and collections of plain dicts.
+preference and concerns, collections of plain dicts, and files in GridFS buckets, streamed in the
+Rust core and shared with every driver's GridFS ([files](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/gridfs.md)).
 
 ## Already using pydantic?
 

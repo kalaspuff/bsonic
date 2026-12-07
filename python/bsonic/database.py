@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, override
+from typing import TYPE_CHECKING, Any, overload, override
 
 from bsonic.change_stream import (
     ChangeStream,
@@ -13,7 +13,9 @@ from bsonic.change_stream import (
 )
 from bsonic.collection import Collection, _native
 from bsonic.concerns import NONE, scoped_core
+from bsonic.gridfs import DEFAULT_CHUNK_SIZE, GridFSBucket
 from bsonic.telemetry import command_name
+from bsonic.types import ObjectId
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -163,6 +165,69 @@ class Database:
 
     def __getitem__(self, name: str) -> Collection:
         return Collection(self, name)
+
+    @overload
+    def gridfs(
+        self,
+        name: str = "fs",
+        *,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> GridFSBucket[ObjectId]: ...
+    @overload
+    def gridfs[I](
+        self,
+        name: str = "fs",
+        *,
+        id_type: type[I],
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> GridFSBucket[I]: ...
+    def gridfs(
+        self,
+        name: str = "fs",
+        *,
+        id_type: type[Any] = ObjectId,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        read_preference: ReadPreference | ReadPreferenceMode | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+    ) -> GridFSBucket[Any]:
+        """The GridFS bucket ``name`` of the database (``"fs"``, the drivers' default): files stored in chunks.
+
+        Nothing is sent. Its collections are ``<name>.files`` and ``<name>.chunks``; see
+        :class:`~bsonic.GridFSBucket`.
+
+        Example::
+
+            media = client.database("media").gridfs()
+            file_id = await media.upload("intro.mp4", source)
+
+        Args:
+            name: The bucket's name.
+            id_type: The type of its files' ids: :class:`~bsonic.ObjectId` (the default), ``str``,
+                ``int``, ``uuid.UUID``, or ``object`` for any value BSON stores.
+            chunk_size: The size of the chunks of the files it uploads, in bytes (255 KiB by
+                default, as the drivers').
+            read_preference: Which members serve its reads (default: the database's).
+            read_concern: The read concern level of its reads (default: the database's).
+            write_concern: How its writes are acknowledged (default: the database's).
+
+        Raises:
+            TypeError: An ``id_type`` other than those, or a setting of the wrong type.
+            ValueError: An invalid name, chunk size or setting.
+        """
+        return GridFSBucket(
+            self,
+            name,
+            id_type=id_type,
+            chunk_size=chunk_size,
+            concerns=self._concerns.replaced(read_preference, read_concern, write_concern),
+        )
 
     async def command(self, command: Mapping[str, Any], *, session: Session | None = None) -> dict[str, Any]:
         """Runs a database command and returns the server's reply.

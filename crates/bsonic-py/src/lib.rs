@@ -117,6 +117,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<client::PyCoreChangeStream>()?;
     m.add_class::<gridfs::PyGridFSUpload>()?;
     m.add_class::<gridfs::PyGridFSDownload>()?;
+    m.add_class::<gridfs::PyGridFSChunks>()?;
     m.add_class::<memory::PyMemoryStore>()?;
     m.add_class::<raw::PyRawBatch>()?;
     m.add_class::<plan::DocumentPlan>()?;

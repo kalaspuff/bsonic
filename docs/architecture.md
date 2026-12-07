@@ -33,6 +33,7 @@ recorded in [docs/adr](adr/README.md).
 │  database.py   Database: collections, commands                               │
 │  collection.py Collection: reads, writes, indexes; Index                     │
 │  cursor.py     Cursor, RawBatchCursor: batches read on demand                │
+│  gridfs.py     GridFSBucket: files in chunks, uploads, downloads, records    │
 │  session.py    Session: transactions and their retries                       │
 │  concerns.py   ReadPreference, WriteConcern: settings per level and call     │
 │  change_stream.py ChangeStream, RawBatchChangeStream: changes as they happen │
@@ -284,6 +285,23 @@ or `operation.failed` ([ADR 0016](adr/0016-observability.md)).
    value kinds the key and the updated fields, by stored path (`decoder.rs`, `decode_fields`).
    Fragments of a split event are joined before the change is handed out, and the resume token
    moves only past whole changes ([ADR 0022](adr/0022-model-change-streams.md)).
+
+### A GridFS upload and download (`bucket.upload(name, data)`, `bucket.download(id)`)
+
+1. `upload()` (`python/bsonic/gridfs.py`) reads the source a piece of 1 MiB at a time and hands
+   each to `CoreGridFSUpload.take`, which cuts it into chunks whose documents the core builds
+   straight into BSON (`bsonic_core::gridfs::Upload`). Once about 8 MiB of them are ready,
+   `flush()` writes them (`insert_many`, ordered), and at the end `insert_file()` writes the files
+   document, which makes the file visible. Each write runs in a task of the core's own, so that a
+   cancelled caller leaves it running and the upload knows what it stored: an abort (a
+   cancellation, or a source that raised) waits for it, then deletes the chunks and a files
+   document that may have been written. Before a bucket's first write in the process, the bucket
+   creates its indexes when its files collection is empty.
+2. `download()` reads the files document, then `CoreGridFSDownload.open` sends a `find` of the
+   chunks it needs, in batches of about 8 MiB; each batch is checked against the files document
+   (each chunk's `n` and size) and handed to Python as a list of `bytes`, sliced from the batch
+   the server sent. Outside a session, the next batch is read (`getMore`) while the caller handles
+   one ([ADR 0039](adr/0039-gridfs-buckets.md)).
 
 ### Conversion
 
@@ -549,7 +567,7 @@ These are relied upon across layers; tests cover each of them.
 | Change streams of models | `python/bsonic/changes.py`, `crates/bsonic-py/src/change.rs` |
 | Indexes and shard keys of models | `python/bsonic/indexes.py` |
 | Delete rules of references | `python/bsonic/_delete_rules.py` |
-| GridFS buckets | `crates/bsonic-py/src/gridfs.rs`, `crates/bsonic-core/src/gridfs/` |
+| GridFS buckets | `python/bsonic/gridfs.py`, `crates/bsonic-py/src/gridfs.rs`, `crates/bsonic-core/src/gridfs/` |
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |
 | The query engine and its parity | `crates/bsonic-core/src/mql/`, `crates/bsonic-core/tests/mql_differential/`, `docs/parity/` |
 | The in-memory MongoDB | `crates/bsonic-core/src/backend/memory/`, `crates/bsonic-py/src/memory.rs`, `python/bsonic/testing/` |
