@@ -26,13 +26,13 @@ Example::
 from __future__ import annotations
 
 import typing
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Final, overload
 
 from bsonic._core import Ref
 from bsonic.errors import RefNotFetchedError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable, Mapping
 
     from bsonic.client import Client
     from bsonic.expressions import Path
@@ -341,24 +341,61 @@ async def fetch_refs(
                 )
     else:
         refs = _refs_at(items, path)
+    models = dict.fromkeys(ref.model for ref in refs)
+    source = next((ref._source for ref in refs if ref._source is not None), None)
+    repositories = {model: _repository(model, client, source, "fetch_refs()") for model in models}
+    return await _load(refs, repositories)
+
+
+async def _load(refs: list[Ref[Any]], repositories: Mapping[type, Repository[Any]]) -> dict[Ref[Any], Any]:
+    """Reads the documents ``refs`` point to, one read per model (a ``$in`` for every thousand ids).
+
+    Each reference keeps what was found as its value (``None``: no document); returns the
+    references whose document exists, and it. ``repositories`` reads each model.
+    """
+    from bsonic.expressions import raw_filter
+    from bsonic.repository import _BATCH_GET_CHUNK
+
     by_model: dict[type, list[Ref[Any]]] = {}
     for ref in refs:
         by_model.setdefault(ref.model, []).append(ref)
-    source = next((ref._source for ref in refs if ref._source is not None), None)
-    repositories = {model: _repository(model, client, source, "fetch_refs()") for model in by_model}
     found: dict[Ref[Any], Any] = {}
     for model, group in by_model.items():
         repository = repositories[model]
+        key = id_key(repository)
+        keys = [key(ref.id) for ref in group]
+        unique = list(dict.fromkeys(keys))
         encode = repository._id_path._encode
-        keys = [encode(ref.id) for ref in group]
-        read = await repository.batch_get(dict.fromkeys(ref.id for ref in group))
-        by_key = {encode(getattr(instance, repository._id_name)): instance for instance in read}
-        for ref, key in zip(group, keys, strict=True):
-            instance = by_key.get(key)
+        name = repository._id_name
+        by_key: dict[Any, Any] = {}
+        with repository.client._model_span(model, "batch_get"):
+            for start in range(0, len(unique), _BATCH_GET_CHUNK):
+                chunk = unique[start : start + _BATCH_GET_CHUNK]
+                ids = chunk if key is encode else [encode(value) for value in chunk]
+                async for instance in repository.find().filter(raw_filter({"_id": {"$in": ids}})):
+                    by_key[key(getattr(instance, name))] = instance
+        for ref, wanted in zip(group, keys, strict=True):
+            instance = by_key.get(wanted)
             ref._set_value(instance)
             if instance is not None:
                 found[ref] = instance
     return found
+
+
+#: The kinds of ids that are equal in Python exactly when their stored values are.
+_PLAIN_IDS: Final = frozenset({"objectid", "str", "int", "uuid"})
+
+
+def id_key(repository: Repository[Any]) -> Callable[[Any], Any]:
+    """What tells the ids of the repository's model apart: the id itself, or its stored form (a ``Decimal``'s, ...)."""
+    spec = repository._id_path._type()
+    if spec is not None and spec.kind in _PLAIN_IDS:
+        return _same
+    return repository._id_path._encode
+
+
+def _same(value: Any) -> Any:
+    return value
 
 
 def _target(path: Path[Any], call: str) -> type[_Persistence]:
@@ -379,32 +416,25 @@ def _target(path: Path[Any], call: str) -> type[_Persistence]:
 
 
 def _refs_at(instances: Iterable[Any], path: Path[Any]) -> list[Ref[Any]]:
-    """The references that the field ``path`` of each instance holds.
+    """The references that the field ``path`` of each instance holds (through embedded documents and lists of them).
 
     Raises:
         TypeError: ``path`` is not a field of references of a model, or an instance is not of its model.
     """
+    from bsonic._joins import reference
     from bsonic.expressions import Path
 
-    if not isinstance(path, Path) or path._model is None or len(path._stored) != 1 or path._root != 0:
+    if not isinstance(path, Path) or path._model is None:
         raise TypeError(
             "fetch_refs() takes the field of the model that holds the references (fetch_refs(orders, Order.customer)), "
             f"got {path!r}"
         )
-    _target(path, "fetch_refs()")
-    model = path._model
-    name = path._python
-    refs: list[Ref[Any]] = []
-    for instance in instances:
+    found = reference(path._model, path, "fetch_refs")
+    model = found.model
+    items = list(instances)
+    for instance in items:
         if not isinstance(instance, model):
             raise TypeError(
                 f"fetch_refs(..., {path!r}) takes instances of {model.__name__}, got {type(instance).__name__}"
             )
-        value = getattr(instance, name)
-        if value is None:
-            continue
-        if type(value) is Ref:
-            refs.append(value)
-        else:
-            refs.extend(item for item in value if item is not None)
-    return refs
+    return found.refs(items)

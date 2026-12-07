@@ -87,7 +87,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | A driver's type registry (PyMongo's `TypeRegistry` of `TypeEncoder`/`TypeDecoder`s, a codec option of the client), or one value type converted by hand before every dict filter and raw call | A codec of the type, declared once: `__bsonic_codec__` on a class of your own, `bsonic.register_codec(cls, codec)` for one you do not own, before the models that hold it are created. Fields at any depth, conditions, updates, `bsonic.raw_filter()`, `client.collection(...)` calls and pipelines use it; documents without a model read back the stored form, never the class ([codecs of types](modeling.md#codecs-of-types)). A pydantic field of a class with a JSON form of its own and no codec is stored as that text ([the trap](pydantic.md#types-and-how-they-are-stored)) |
 | Timestamps stored as integers of epoch milliseconds | `datetime` fields with `bsonic.EpochMillisCodec()`, for `created_at`/`updated_at` too ([below](#timestamps-stored-as-milliseconds)) |
 | A union of embedded models without a discriminator, each with a `Literal` tag of its own | The same union: the tag field is the discriminator ([below](#unions-of-embedded-models)) |
-| A reference field that loads its document on every read (a `$lookup` each time), saves or deletes in cascade, or a field of ids resolved one at a time | `bsonic.Ref[Customer]` (`Attr[bsonic.Ref[Customer]]` on native models), stored as the id; `await invoice.customer.fetch()` for one, `bsonic.fetch_refs(invoices, ...)` for a list, `lookup(bsonic.attr(Invoice.customer), ...)` in aggregations ([below](#references-that-loaded-themselves)); deletes in cascade are a [delete rule](modeling.md#delete-rules) on the field, `field(on_delete="cascade")` |
+| A reference field that loads its document on every read (a `$lookup` each time), a filter on a field of the referenced document, saves or deletes in cascade, or a field of ids resolved one at a time | `bsonic.Ref[Customer]` (`Attr[bsonic.Ref[Customer]]` on native models), stored as the id; the query that reads says what to load, `Invoice.find(client).fetch(Invoice.customer)`, and filters through it with `.join(Invoice.customer, Customer.name == "Ada")`, both typed (`invoice.customer.value` is the `Customer`); `await invoice.customer.fetch()` for an instance read before, `bsonic.fetch_refs(invoices, ...)` for a list of them ([below](#references-that-loaded-themselves)); deletes in cascade are a [delete rule](modeling.md#delete-rules) on the field, `field(on_delete="cascade")` |
 | `async with session.start_transaction()` around every save | Nothing: a write of one document is atomic ([below](#a-transaction-per-save-becomes-an-atomic-write)); `client.transaction()` for several |
 | A mongod in Docker for the tests | `bsonic.testing.memory_client()` |
 | A hash of `model_dump_json()` | A hash of a pinned set of fields ([below](#hashes-of-a-models-json)) |
@@ -480,20 +480,30 @@ class Invoice(bsonic.PydanticModel, collection="invoices"):
         return document
 
 
-invoices = await Invoice.find(client).sort(bsonic.attr(Invoice.number)).all()
-customer = await invoices[0].customer.fetch()  # one read: Customer | None (None: it was deleted)
-await bsonic.fetch_refs(invoices, bsonic.attr(Invoice.customer))  # every invoice's customer, one query
+number, customer_of = bsonic.attr(Invoice.number), bsonic.attr(Invoice.customer)
+invoices = await Invoice.find(client).sort(number).fetch(customer_of).all()  # the customers: one more query
 names = [invoice.customer.value.name for invoice in invoices if invoice.customer.value is not None]
-assert names == ["Ada", "Ada", "Ada"]
+assert names == ["Ada", "Ada", "Ada"]  # Customer | None, typed: no cast()
+adas = await Invoice.find(client).join(customer_of, bsonic.attr(Customer.name) == "Ada").all()  # one aggregate
+assert len(adas) == 2  # a $lookup compares stored values: invoice 3 still stores a DBRef (see below)
+customer = await invoices[0].customer.fetch()  # one instance read before: Customer | None (None: deleted)
+await bsonic.fetch_refs(invoices, customer_of)  # the customers of a list read before: one query
 ```
 
 What the old ODM did implicitly becomes one explicit call:
 
-- **Loading on read** becomes `fetch()` where one document needs its target, and one
-  `bsonic.fetch_refs()` for a list (one query for each target model, however long the list), or
-  `lookup(bsonic.attr(Invoice.customer), into="customer")` in an aggregation
-  ([Aggregations](aggregation.md#references)). Resolvers that read references one at a time
-  become a DataLoader over `fetch_refs()` ([Web applications](web-applications.md#with-references)).
+- **Loading on read** becomes a `fetch()` of the fields the code reads through, on the query that
+  reads (`.fetch(Invoice.customer, Invoice.lines.product)`: one more query for each target model
+  per batch, or none for `first()` and `one()`, which read with one `aggregate`), and each dotted
+  read `invoice.customer.name` becomes `invoice.customer.value.name`
+  ([Reading and writing](repositories.md#references-loaded-with-the-read)). For instances read
+  before, `await ref.fetch()` reads one, and `bsonic.fetch_refs()` a list. Resolvers that read
+  references one at a time become a DataLoader over `fetch_refs()`
+  ([Web applications](web-applications.md#with-references)).
+- **A filter on the referenced document** (`Invoice.customer.name == "Ada"`, which raises
+  `AttributeError` here, saying this) becomes `.join(Invoice.customer, Customer.name == "Ada")`:
+  one `aggregate` that returns typed invoices with their customers loaded
+  ([Queries](queries.md#through-a-reference)), rather than an aggregation that returns dicts.
 - **Saving in cascade** becomes a `save()` of each changed instance, in `client.transaction()` when
   they must change together.
 - **Deleting in cascade** becomes a [delete rule](modeling.md#delete-rules) on the field that
@@ -511,7 +521,9 @@ an id (an export that embedded it) is refused by validation, with a message that
 
 A reference stored as the plain id (what most ODMs and drivers store) reads as it is. A DBRef
 (`{"$ref": ..., "$id": ...}`) does not: an upgrade keeps its id, as above, and the next `save()`
-of the document stores the id alone.
+of the document stores the id alone. Until then `join()` does not find it, since its `$lookup`
+compares stored values on the server: store the ids of such documents (a `save()` of each, or a
+migration) before a `join()` through them is relied on.
 
 ## A transaction per save becomes an atomic write
 
@@ -730,6 +742,48 @@ else:
     raise AssertionError("a second document with a unique name was stored")
 ```
 
+### `join()` looks up what a `repository=` class's `find()` hides
+
+A model whose `repository=` class leaves documents out of its `find()` (the soft-delete pattern:
+archived documents read as missing) hides them from `fetch()`, `await ref.fetch()` and
+`fetch_refs()`, which read through that class: an archived owner loads as `None`. `join()` reads
+the target's collection with a `$lookup`, which no Python method can change, so an archived owner
+meets its conditions and loads as the owner, and the same house reads differently with `fetch()`
+and with `join()`. Put the class's condition in the join:
+
+<!-- check: alone -->
+```python
+from typing import override
+
+import bsonic
+from bsonic import Attr, field
+
+
+class OwnerRepository(bsonic.Repository["Owner"]):
+    @override
+    def find(self, *conditions: bsonic.Condition | bool) -> "bsonic.Query[Owner]":
+        return super().find(Owner.archived == False, *conditions)  # noqa: E712
+
+
+class Owner(bsonic.Model, collection="owners", repository=OwnerRepository):
+    name: Attr[str]
+    archived: Attr[bool] = field(default=False)
+
+
+class House(bsonic.Model, collection="houses"):
+    owner: Attr[bsonic.Ref[Owner]]
+
+
+ann = await Owner.create(client, name="Ann", archived=True)
+await House.create(client, owner=bsonic.Ref(ann))
+fetched = await House.find(client).fetch(House.owner).one()
+assert fetched.owner.value is None  # through OwnerRepository.find(): archived reads as missing
+joined = await House.find(client).join(House.owner, Owner.name == "Ann").all()
+assert joined[0].owner.value == ann  # the $lookup found the archived owner
+active = House.find(client).join(House.owner, Owner.name == "Ann", Owner.archived == False)  # noqa: E712
+assert await active.count() == 0
+```
+
 ### Cascading saves become explicit saves, and saving the holder loses the changes of what it refers to
 
 An ODM that saved through references (`save(link_rule=WriteRules.WRITE)`, a cascading
@@ -767,7 +821,7 @@ and queries with keyword lookups (`age__gte=18`). The plan above applies with th
 | `DynamicDocument` | A `PydanticModel` with `model_config = ConfigDict(extra="allow")`; on a native model, undeclared keys are kept and written back as they were (`bsonic.undeclared(instance)`) |
 | `StringField(regex=, max_length=)`, `IntField(min_value=)`, `ListField(max_length=)` | `field(pattern=, max_length=, ge=, le=)`; the same keywords check list lengths. `EmailField` and `URLField` are pydantic's `EmailStr` and `HttpUrl` |
 | `DecimalField`, `DateTimeField`, `UUIDField` | `Decimal` (stored as Decimal128, **not** as a string or a double), `datetime` (always timezone-aware, stored in UTC to the millisecond), `UUID` (binary subtype 4): [what to check in stored data](#what-differs-in-stored-data-from-mongoengine) |
-| `ReferenceField(User)`, `LazyReferenceField` | `Attr[bsonic.Ref[User]]`, stored as the id; read with `await post.author.fetch()` or `bsonic.fetch_refs()` ([below](#references-and-reverse_delete_rule)) |
+| `ReferenceField(User)`, `LazyReferenceField`, `select_related()` | `Attr[bsonic.Ref[User]]`, stored as the id; loaded by the query that reads, `Post.find(client).fetch(Post.author)`, or with `await post.author.fetch()` and `bsonic.fetch_refs()`; a filter on a field of the author is `.join(Post.author, User.name == ...)` ([below](#references-and-reverse_delete_rule)) |
 | `reverse_delete_rule=CASCADE` (`NULLIFY`, `PULL`, `DENY`, `DO_NOTHING`) | `field(on_delete="cascade")` (`"nullify"`, `"pull"`, `"deny"`, `"ignore"`), applied in one transaction with every delete ([below](#references-and-reverse_delete_rule)) |
 | `GenericReferenceField` | None. Store the kind next to the id in an embedded document |
 | `unique=True`, `unique_with=`, `sparse=True`, `indexes` in `meta` | `field(unique=True)`, `bsonic.Index("a", "b", unique=True)`, `field(index=True)`; an optional unique field takes any number of nulls |
@@ -955,7 +1009,7 @@ Beanie is pydantic-based and async, so its models carry over closely: a Beanie `
 | `await user.save()` (upsert), `replace()` | `await repo.put(user)` for the same upsert; `await user.save()` of a read instance sends what changed |
 | `use_state_management`, `is_changed`, `get_changes()`, `save_changes()` | Always on: `bsonic.changed(user)` names the changed fields, `await user.save()` is `save_changes()`. `rollback()` is `await user.refresh()`; `previous_changes` has no counterpart |
 | `use_revision`, `revision_id`, `ReplaceError` | `bsonic.version()` field, `VersionConflictError` from `save()`, `delete()` and `update()` of a stale instance; `put()` does not check it (as `ignore_revision=True`) |
-| `Link[T]`, `fetch_links=True`, `nesting_depth`, `WriteRules`, `DeleteRules`, `BackLink` | `Ref[T]` stored as the id: `await ref.fetch()`, `bsonic.fetch_refs()`, `lookup()`; saves are explicit, and deletes in cascade a [delete rule](modeling.md#delete-rules) on the field that refers ([below](#links-fetch_links-and-cascades)) |
+| `Link[T]`, `fetch_links=True`, `nesting_depth`, `WriteRules`, `DeleteRules`, `BackLink` | `Ref[T]` stored as the id: `fetch_links=True` is `.fetch(House.owner)` on the query (or `.join(House.owner, Owner.name == ...)` to filter by the linked document), `await ref.fetch()`, `bsonic.fetch_refs()`, `lookup()`; saves are explicit, and deletes in cascade a [delete rule](modeling.md#delete-rules) on the field that refers ([below](#links-fetch_links-and-cascades)) |
 | `update(Set({User.age: 3}))`, `Inc`, `Push`, `AddToSet`, `Pull`, `Unset`, `CurrentDate`, `Rename` | `await user.update(User.age.set(3), User.n.increment())`: `set`, `remove`, `increment`, `append`, `prepend`, `pull`, `add` (on `set[...]` fields), `add_to_set` (on lists), `set_now` (`$currentDate`), `rename_from` and `rename_to` (`$rename`), `min`, `max`, `mul`. `$bit` and the other operators stay `bsonic.raw_update({...})` |
 | `find(...).update_many(...)`, `.delete()` | `User.find(client, cond).update(...)`, `.delete()` (or `client.model(User).update_many(cond, ...)`, `.delete_many(cond)`); `tx.update_many(cond, ...)` and `tx.delete_many(cond)` in `client.transaction()` |
 | `before_event(Insert)`, `after_event(Save, Update)`, `skip_actions` | `@bsonic.before_save` (create, put, save: `self.is_loaded` is False on insert), `before_update`, `before_delete`, `after_*`, `after_load`. Writes by id or filter run no instance hooks; `skip_actions` is `repo.without_hooks()` (all) or `repo.without_hooks("name", ...)` ([Writes without hooks](repositories.md#writes-without-hooks)) |
@@ -1005,9 +1059,11 @@ assert len(await Vehicle.find(client).all()) == 2
 Beanie stores a `Link` as a DBRef (`{"$ref": "owners", "$id": ...}`) and `fetch_links=True` joins it
 with a `$lookup` on every query. In bsonic a field of `Ref[Owner]` is stored as the plain id:
 the [DBRef upgrade](#references-that-loaded-themselves) reads documents that hold DBRefs, and the next
-`save()` of each stores the id. A condition on the linked document (`House.owner.name == "Ann"`)
-becomes an aggregation with a `lookup()` and a `match()`; `bsonic.fetch_refs(houses, House.owner)`
-loads the owners of a list in one query. `WriteRules.WRITE` is a `save()` of each document, in
+`save()` of each stores the id. `House.find(House.owner.name == "Ann", fetch_links=True)` becomes
+`House.find(client).join(House.owner, Owner.name == "Ann")`, one `aggregate` that returns typed
+houses with their owners loaded; `fetch_links=True` alone becomes `.fetch(House.owner)` (each
+`house.owner.value` is the `Owner`, `None` for a deleted one), and
+`bsonic.fetch_refs(houses, House.owner)` loads the owners of a list read before in one query. `WriteRules.WRITE` is a `save()` of each document, in
 `client.transaction()` when they go together. `DeleteRules.DELETE_LINKS` (a delete of the house
 deletes the owners it links to) runs the other way in bsonic: a [delete rule](modeling.md#delete-rules)
 is declared on the field that refers, and applies when what it refers to is deleted, so the owner's

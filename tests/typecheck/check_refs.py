@@ -96,6 +96,26 @@ def lookups(client: bsonic.Client, loans: bsonic.Aggregation[dict[str, Any]]) ->
     orders.lookup(Customer, into="customer")  # type: ignore[call-overload]
 
 
+async def loaded_with_the_read(client: bsonic.Client, loans: bsonic.Query[Loan]) -> None:
+    # fetch() and join() keep the query's type; the loaded reference's value is typed by the field.
+    orders = Order.find(client).fetch(Order.customer, Order.product, Order.tags)
+    assert_type(orders, bsonic.Query[Order])
+    assert_type(await orders.all(), list[Order])
+    first = await orders.first()
+    assert_type(first, Order | None)
+    if first is not None:
+        assert_type(first.customer.value, Customer | None)
+        assert_type([tag.value for tag in first.tags], list[Tag | None])
+    async for order in client.model(Order).find().join(Order.customer, Customer.name == "Ada"):
+        assert_type(order, Order)
+    page = await Order.find(client).join(Order.tags, Tag.id == 1).fetch(Order.customer).page()
+    assert_type(page, bsonic.Page[Order])
+    assert_type(loans.fetch(bsonic.attr(Loan.person)).join(bsonic.attr(Loan.person)), bsonic.Query[Loan])
+    Order.find(client).fetch(Customer.name)  # type: ignore[arg-type]
+    Order.find(client).join(Order.customer, "name")  # type: ignore[arg-type]
+    Order.find(client).join(Customer.name, Customer.name == "Ada")  # type: ignore[arg-type]
+
+
 def not_fetched(error: bsonic.RefNotFetchedError) -> tuple[LookupError, bsonic.BsonicError]:
     return error, error
 

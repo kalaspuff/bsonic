@@ -90,6 +90,66 @@ instance of another model, a reference to one, or an id of another type than the
 `ValidationError` there, before anything is sent. Type checkers take the model's instances,
 references and ids in `==`, `!=`, `is_in()` and `not_in()`, and refuse another model's.
 
+### Through a reference
+
+A reference stores an id, so `House.owner.name` is no path (its `AttributeError` says what to do
+instead). To find the documents whose reference points to a document that meets conditions, give
+the query a `join()`: the path of the references, then conditions on the model they point to.
+
+<!-- check: alone -->
+```python
+import bsonic
+from bsonic import Attr, field
+
+
+class Owner(bsonic.Model, collection="owners"):
+    name: Attr[str]
+    age: Attr[int] = field(default=0)
+
+
+class Tag(bsonic.Model, collection="tags"):
+    label: Attr[str]
+
+
+class House(bsonic.Model, collection="houses"):
+    city: Attr[str]
+    owner: Attr[bsonic.Ref[Owner]]
+    tags: Attr[list[bsonic.Ref[Tag]]] = field(default_factory=list)
+
+
+ann = await Owner.create(client, name="Ann", age=41)
+garden = await Tag.create(client, label="garden")
+await House.create(client, city="Oslo", owner=bsonic.Ref(ann), tags=[bsonic.Ref(garden)])
+
+anns = await House.find(client, House.city == "Oslo").join(House.owner, Owner.name == "Ann").all()
+assert anns[0].owner.value == ann  # loaded by the same read: no fetch()
+with_garden = House.find(client).join(House.tags, Tag.label == "garden")  # any tag of the list
+both = House.find(client).join(House.owner, Owner.age >= 40).join(House.tags, Tag.label == "garden")
+assert await both.count() == 1
+```
+
+The query becomes one `aggregate`: its own filter, a `$lookup` of the documents the references
+point to, and a `$match` of the conditions on them with `$elemMatch`, so that for a list of
+references one document meets all the conditions of a `join()` (several `join()`s must each hold).
+The conditions are built and checked as `find()`'s are, values never operators, and must be on the
+target model: a path of another model raises `TypeError` when `join()` is called. The references
+at the path are loaded by the same read (`house.owner.value`, `None` for a deleted owner), and
+`client.collect()` shows the one `aggregate`.
+
+Order, `skip()`, `limit()`, `page()` and `pages()` take the query's own fields and come after the
+conditions, so a page holds `page_size()` documents that meet them; `count()`, `exists()` and
+`ids()` count those documents. An order by the referenced document's fields (`sort(Owner.name)`)
+is refused: sort in Python after the read, or write an [aggregation](aggregation.md#references).
+`distinct()`, `explain()`, `update()` and `delete()` refuse a join's conditions (read the `ids()`,
+then write by id). A deleted target meets no condition, and `join(House.owner, Owner.id.exists())`
+keeps the documents whose owner exists. A `collation()` of the query applies to the conditions on
+the referenced documents too (and to the ids it compares, for string ids). The target must be in
+the query's database, which
+`$lookup` reads; a `repository=` class's `find()` of the target does not apply to the lookup (a
+soft-deleted owner still matches: say `Owner.archived == False` in the conditions). To load
+references without conditions on them, [`fetch()`](repositories.md#references-loaded-with-the-read)
+is the usual way.
+
 ## Embedded documents and arrays
 
 * **Nested paths** (`User.address.city`) are checked against the embedded document's class when

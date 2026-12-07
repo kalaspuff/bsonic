@@ -1,0 +1,334 @@
+"""References loaded with the read that finds their documents, and conditions on what they refer to.
+
+What :meth:`bsonic.Query.fetch` and :meth:`bsonic.Query.join` build (ADR 0042). A query with
+``fetch()`` reads as it does without, then the references of each batch with one ``batch_get()`` per
+model they refer to (as :func:`bsonic.fetch_refs` reads them); its ``first()`` and ``one()`` read the
+document and its references with one ``aggregate`` instead, which saves a round trip. A query with
+``join()`` is one ``aggregate``: the query's ``$match`` and ``$sort``, then each document wrapped as
+``{"d": <document>}``, a ``$lookup`` of each joined path into ``j0``, ``j1``, ... and a ``$match``
+of the conditions on them (``$elemMatch``: one referenced document meets all of a join's
+conditions), the ``$skip`` and ``$limit``, the lookups of the fetched paths, and the projection.
+``RawBatch.split()`` takes each result apart in Rust: the documents of the model, and the
+documents each lookup found, each ``_id`` once, which are decoded once and given to every
+reference to them.
+"""
+
+from __future__ import annotations
+
+import typing
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final
+
+from bsonic._core import Ref
+from bsonic.expressions import _ABSOLUTE, Condition, Path, _compile, _Context, and_
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
+    from bsonic._core import RawBatch
+    from bsonic.query import DecodeErrorPolicy, Query
+    from bsonic.repository import Repository
+
+#: The key of the document of the model in each result of a joined read.
+DOCUMENT: Final = "d"
+
+
+@dataclass(frozen=True, slots=True)
+class Reference:
+    """A path of references of the query's model: where they are, and what they point to.
+
+    Attributes:
+        path: The path (``House.owner``, ``House.address.landlord``, ``Post.comments.author``).
+        names: The attributes from the instance to the references (``("address", "landlord")``).
+        key: The stored path (``"address.landlord_id"``).
+        target: The model the references point to.
+        model: The model that declares the path's first field (the query's model, a base or a
+            subclass): instances of other classes of the hierarchy hold none.
+    """
+
+    path: Path[Any]
+    names: tuple[str, ...]
+    key: str
+    target: type
+    model: type
+
+    def refs(self, instances: Iterable[Any]) -> list[Ref[Any]]:
+        """The references the path holds in each instance (an instance of another class holds none)."""
+        found: list[Ref[Any]] = []
+        names = self.names
+        model = self.model
+        for instance in instances:
+            if isinstance(instance, model):
+                _collect(instance, names, 0, found)
+        return found
+
+
+def _collect(value: Any, names: tuple[str, ...], at: int, found: list[Ref[Any]]) -> None:
+    """Adds the references at ``names[at:]`` inside ``value`` to ``found``, through lists, tuples and sets."""
+    while True:
+        if value is None:
+            return
+        kind = type(value)
+        if kind is Ref:
+            found.append(value)
+            return
+        if kind in (list, tuple, set, frozenset):
+            for item in value:
+                _collect(item, names, at, found)
+            return
+        if at == len(names):
+            return
+        value = getattr(value, names[at], None)
+        at += 1
+
+
+def reference(model: type, path: object, method: str) -> Reference:
+    """The path of references ``path`` of a query of ``model``, checked.
+
+    Raises:
+        TypeError: ``path`` is not a path of ``model`` (a base or a subclass) that holds references
+            (one, optional, or lists, tuples and sets of them), through embedded documents and
+            lists of them; or it names elements or keys (``Post.tags[0]``).
+    """
+    from bsonic.refs import _target
+
+    name = model.__name__
+    if not isinstance(path, Path):
+        raise TypeError(f"{method}() takes a path of references of {name} ({name}.field), got {type(path).__name__}")
+    typed = typing.cast("Path[Any]", path)
+    if typed._root != _ABSOLUTE or typed._positional() or "[" in typed._python or typed._model is None:
+        raise TypeError(
+            f"{method}() takes a path of references of {name}, by its fields and those of embedded documents and lists "
+            f"of them ({name}.field, {name}.items.field), not {typed!r}, which names elements or keys"
+        )
+    key = _Context(model).key(typed)  # a path of this model, a base or a subclass
+    target = _target(typed, f"{method}()")
+    names = tuple(typed._python.split("."))
+    return Reference(typed, names, key, target, typed._model)
+
+
+@dataclass(frozen=True, slots=True)
+class Join:
+    """A path of references joined with the read, and the conditions on the documents they point to."""
+
+    reference: Reference
+    conditions: tuple[Condition, ...]
+
+
+def compile_join(join: Join) -> dict[str, Any] | None:
+    """The conditions of a join, as the filter of one of the documents it looked up (``None``: none)."""
+    if not join.conditions:
+        return None
+    return _compile(and_(*join.conditions), _Context(join.reference.target))
+
+
+def check_conditions(target: type, conditions: Sequence[object], shown: str) -> tuple[Condition, ...]:
+    """The conditions given to ``join()``, checked against the model the references point to.
+
+    Raises:
+        TypeError: A condition is not one, or names a path of another model.
+    """
+    if not conditions:
+        return ()
+    condition = and_(*typing.cast("tuple[Condition | bool, ...]", tuple(conditions)))
+    try:
+        _compile(condition, _Context(target))
+    except TypeError as error:
+        raise TypeError(
+            f"join({shown}, ...): the conditions are on the {target.__name__} documents the references point to "
+            f"({target.__name__}.field == value): {error}"
+        ) from None
+    return (condition,)
+
+
+# ---- reading ----------------------------------------------------------------------------------
+
+
+def target_repository(query: Query[Any], target: type) -> Repository[Any]:
+    """The repository that reads the documents of ``target``: through the query's session or client, read preference."""
+    from bsonic.refs import _repository
+
+    source = query._repository
+    repository = _repository(typing.cast("Any", target), None, source, "fetch()")
+    preference = query._read_preference
+    if preference is not None:
+        repository = repository.with_options(read_preference=preference)
+    return repository
+
+
+def joinable(query: Query[Any], references: Iterable[Reference]) -> bool:
+    """Whether a ``$lookup`` can read the targets of ``references``: their collections are in the query's database."""
+    database = query._repository.collection.database.name
+    return all(
+        query._repository.client.model(typing.cast("Any", reference.target)).collection.database.name == database
+        for reference in references
+    )
+
+
+def finds_all(query: Query[Any], references: Iterable[Reference]) -> bool:
+    """Whether the repositories of the targets read every document by id (no ``repository=`` class changes ``find()``).
+
+    A ``$lookup`` reads the target's collection as it is, so a read that must go through such a
+    class's ``find()`` (the soft-delete pattern) fetches with ``batch_get()`` instead.
+    """
+    from bsonic.repository import Repository
+
+    return all(type(target_repository(query, reference.target)).find is Repository.find for reference in references)
+
+
+async def fetch(query: Query[Any], instances: list[Any], references: Sequence[Reference]) -> None:
+    """Loads the references at ``references`` in ``instances``: one ``batch_get()`` per model they point to."""
+    refs: list[Ref[Any]] = []
+    for reference in references:
+        refs.extend(reference.refs(instances))
+    if not refs:
+        return
+    from bsonic.refs import _load
+
+    repositories: dict[type, Repository[Any]] = {}
+    for ref in refs:
+        model = ref.model
+        if model not in repositories:
+            repositories[model] = target_repository(query, model)
+    await _load(refs, repositories)
+
+
+def lookups(query: Query[Any], references: Sequence[Reference], first: int) -> list[dict[str, Any]]:
+    """The stages that look up the targets of ``references`` into ``j<first>``, ``j<first + 1>``, ..."""
+    stages: list[dict[str, Any]] = []
+    for position, reference in enumerate(references, start=first):
+        other = target_repository(query, reference.target)
+        into = f"j{position}"
+        stages.append(
+            {
+                "$lookup": {
+                    "from": other.collection.name,
+                    "localField": f"{DOCUMENT}.{reference.key}",
+                    "foreignField": "_id",
+                    "as": into,
+                }
+            }
+        )
+        scope = other._scope
+        if scope is not None:  # a subclass of a polymorphic model: its own entities
+            ((attribute, condition),) = scope.items()
+            matching = {"$in": [f"$$found.{attribute}", {"$literal": list(condition["$in"])}]}
+            stages.append({"$set": {into: {"$filter": {"input": f"${into}", "as": "found", "cond": matching}}}})
+    return stages
+
+
+def pipeline(
+    query: Query[Any],
+    *,
+    limit: int | None,
+    keyset: bool = False,
+    projection: dict[str, Any] | None = None,
+    load: bool = True,
+    sort: bool = True,
+) -> list[dict[str, Any]]:
+    """The ``aggregate`` pipeline of a read of a query with joins (or of ``first()`` with fetches).
+
+    ``load``: the documents the references point to are read too (``False`` for ``ids()``,
+    ``count()`` and ``exists()``, which need only the joins' conditions); ``projection``: in place
+    of the query's (stored keys of the model's documents).
+    """
+    joins = query._joins
+    stages: list[dict[str, Any]] = [{"$match": query._filter()}]
+    order = query._sort_document(keyset=keyset) if sort else None
+    if order:
+        stages.append({"$sort": order})
+    filtering = [join for join in joins if join.conditions]
+    loading = [join.reference for join in joins if not join.conditions]
+    if load:
+        loading.extend(fetched(query))
+    window: list[dict[str, Any]] = []
+    if query._skip:
+        window.append({"$skip": query._skip})
+    if limit is not None:
+        window.append({"$limit": limit})
+    if not filtering:  # the documents are chosen before any lookup (a $sort and its $limit go together)
+        stages.extend(window)
+    stages.append({"$replaceWith": {DOCUMENT: "$$ROOT"}})
+    stages.extend(lookups(query, [join.reference for join in filtering], 0))
+    for position, join in enumerate(filtering):
+        compiled = compile_join(join)
+        assert compiled is not None
+        stages.append({"$match": {f"j{position}": {"$elemMatch": compiled}}})
+    if filtering:
+        stages.extend(window)
+    if load:
+        stages.extend(lookups(query, loading, len(filtering)))
+    shown = projection if projection is not None else query._projection(keyset=keyset)
+    looked_up = len(filtering) + len(loading) if load else 0
+    if shown is not None:
+        if any(shown.values()):  # an inclusion (of the wrapped document's fields only), and the lookups' arrays
+            fields = {f"{DOCUMENT}.{key}": 1 for key, value in shown.items() if value}
+            fields.update({f"j{position}": 1 for position in range(looked_up)})
+        else:
+            fields = {f"{DOCUMENT}.{key}": 0 for key in shown}
+        stages.append({"$project": fields})
+    elif not load and filtering:
+        stages.append({"$project": {f"j{position}": 0 for position in range(len(filtering))}})
+    return stages
+
+
+def loaded_references(query: Query[Any]) -> list[Reference]:
+    """The references a joined read loads, in the order of the lookups' arrays (``j0``, ``j1``, ...)."""
+    joins = query._joins
+    return [
+        *(join.reference for join in joins if join.conditions),
+        *(join.reference for join in joins if not join.conditions),
+        *fetched(query),
+    ]
+
+
+def fetched(query: Query[Any]) -> list[Reference]:
+    """The paths of ``fetch()`` that an aggregate of the query looks up: those no ``join()`` loads already.
+
+    A path whose target is in another database, or whose repository's ``find()`` leaves documents
+    out, is read after each batch instead (:func:`fetched_apart`), as ``fetch()`` alone reads it.
+    """
+    joined = {join.reference.key for join in query._joins}
+    return [reference for reference in query._fetch if reference.key not in joined and looked_up(query, reference)]
+
+
+def fetched_apart(query: Query[Any]) -> tuple[Reference, ...]:
+    """The paths of ``fetch()`` that an aggregate of the query cannot look up, read with ``batch_get()`` after it."""
+    joined = {join.reference.key for join in query._joins}
+    return tuple(
+        reference for reference in query._fetch if reference.key not in joined and not looked_up(query, reference)
+    )
+
+
+def looked_up(query: Query[Any], reference: Reference) -> bool:
+    """Whether a ``$lookup`` reads what ``fetch()`` would read for ``reference``."""
+    return joinable(query, (reference,)) and finds_all(query, (reference,))
+
+
+def decode(query: Query[Any], batch: RawBatch, policy: DecodeErrorPolicy) -> list[Any]:
+    """The results of a joined read as instances of the model, their references loaded."""
+    references = loaded_references(query)
+    documents, found = batch.split(DOCUMENT, [f"j{position}" for position in range(len(references))])
+    instances = query._load_batch(documents, policy)
+    by_model: dict[type, dict[Any, Any]] = {}
+    from bsonic.refs import id_key
+
+    for reference, targets in zip(references, found, strict=True):
+        repository = target_repository(query, reference.target)
+        known = by_model.setdefault(reference.target, {})
+        key = id_key(repository)
+        if len(targets):
+            name = repository._id_name
+            for target in repository._load_batch(targets, repository._on_decode_error):
+                known[key(getattr(target, name))] = target
+        for ref in reference.refs(instances):
+            ref._set_value(known.get(key(ref.id)))
+    return instances
+
+
+def unwrapped(data: bytes) -> bytes:
+    """The document of the model in one result of a joined read (its first element, ``d``)."""
+    from bsonic import _core
+
+    documents, _ = _core.RawBatch.from_documents([data]).split(DOCUMENT, [])
+    return documents.documents()[0]

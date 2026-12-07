@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, overload, override
 
-from bsonic import _core
+from bsonic import _core, _joins
 from bsonic._schema import epoch_millis, is_pydantic, schema_of, subclasses
 from bsonic._utils import count, seconds
 from bsonic.concerns import read_preference_argument
@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 
     from bsonic._core import RawBatch, RawDocument, ValueKind
     from bsonic._schema import TypeSpec
+    from bsonic.aggregation import _RefPath
     from bsonic.concerns import ReadPreference, ReadPreferenceMode
     from bsonic.cursor import RawBatchCursor
     from bsonic.expressions import UpdateAction
@@ -132,11 +133,14 @@ class Query[M: _Persistence]:
         "_collation",
         "_comment",
         "_conditions",
+        "_fetch",
         "_fields",
         "_given",
         "_hint",
         "_into",
+        "_joins",
         "_limit",
+        "_lookup",
         "_max_time",
         "_on_decode_error",
         "_page_size",
@@ -172,6 +176,11 @@ class Query[M: _Persistence]:
         self._read_only = False
         #: What the documents are read as, when not the model: a class (project()) or _RAW (raw()).
         self._into: Any = None
+        #: The paths of references fetch() loads, and the joins of join().
+        self._fetch: tuple[_joins.Reference, ...] = ()
+        self._joins: tuple[_joins.Join, ...] = ()
+        #: Whether the reads send one aggregate (join(), or first() and one() of fetch()).
+        self._lookup = False
 
     def _replace(self, **changes: Any) -> Self:
         query = object.__new__(type(self))
@@ -186,6 +195,12 @@ class Query[M: _Persistence]:
             # Compiled again from the conditions, with the values of secret fields hidden.
             context = _Context(model, lenient=True)
             shown = repr(_plain(self._filter([_compile(condition, context) for condition in self._given])))
+            for join in self._joins:
+                target = _Context(join.reference.target, lenient=True)
+                conditions = [_plain(_compile(condition, target)) for condition in join.conditions]
+                shown += f" join({join.reference.path!r}{''.join(f', {item!r}' for item in conditions)})"
+            if self._fetch:
+                shown += f" fetch({', '.join(repr(reference.path) for reference in self._fetch)})"
         except Exception as error:  # noqa: BLE001 - a repr never raises
             shown = f"<{error}>"
         return f"<bsonic.Query {model.__name__} {shown}>"
@@ -212,7 +227,22 @@ class Query[M: _Persistence]:
             ValueError: A path is given twice.
         """
         normalized = tuple(key if isinstance(key, SortKey) else SortKey(key, 1) for key in keys)
-        compile_sort(normalized, self._repository.model_class)
+        model = self._repository.model_class
+        try:
+            compile_sort(normalized, model)
+        except TypeError as error:
+            others = [
+                key.path._model
+                for key in normalized
+                if isinstance(key.path, Path) and key.path._root == _ABSOLUTE and key.path._model is not None
+            ]
+            if any(not (issubclass(other, model) or issubclass(model, other)) for other in others):
+                raise TypeError(
+                    f"{error}: a query orders (and pages) by the fields of {model.__name__}; to order by the fields "
+                    "of the documents its references point to, sort in Python after fetch() or join(), or use an "
+                    "aggregation (aggregate().lookup(...).unwind(...).sort(...))"
+                ) from None
+            raise
         return self._replace(_sort=normalized)
 
     def limit(self, limit: int | None) -> Self:
@@ -388,7 +418,9 @@ class Query[M: _Persistence]:
                 ``User.address``, or read the fields into a smaller class with :meth:`project`),
                 or the model is a pydantic model, whose instances are whole.
         """
-        return self._replace(_fields=(True, self._stored_keys(paths, "only")))
+        fields = (True, self._stored_keys(paths, "only"))
+        self._check_fields(fields)
+        return self._replace(_fields=fields)
 
     def exclude(self, *paths: Path[Any]) -> Self:
         """The query reading every field but these, as partial instances (replacing ``only()`` or ``exclude()``).
@@ -415,6 +447,7 @@ class Query[M: _Persistence]:
                 "version, the shard key and the type attribute, so that save() checks the version and targets one "
                 "shard"
             )
+        self._check_fields((False, keys))
         return self._replace(_fields=(False, keys))
 
     def read_only(self) -> Self:
@@ -459,6 +492,7 @@ class Query[M: _Persistence]:
         """
         if self._fields is not None:
             raise ValueError("project() reads the fields of its class: remove only() and exclude()")
+        self._check_projected("project")
         return ProjectedQuery(self._replace(_into=_projected_class(cls, self._repository.model_class)))
 
     def raw(self) -> ProjectedQuery[RawDocument]:
@@ -473,7 +507,127 @@ class Query[M: _Persistence]:
         and proxies that pass documents through. ``only()`` and ``exclude()`` apply; the documents
         are as stored (stored names, undeclared keys), and :meth:`on_decode_error` does not apply.
         """
+        self._check_projected("raw")
         return ProjectedQuery(self._replace(_into=_RAW))
+
+    def _check_projected(self, method: str) -> None:
+        """Refuses ``project()`` or ``raw()`` of a query that loads references, which their documents do not hold."""
+        if self._fetch or any(not join.conditions for join in self._joins):
+            raise ValueError(
+                f"{method}() reads documents that are not instances of the model, whose references fetch() and join() "
+                "cannot load: remove fetch() (and join() without conditions), or read the instances"
+            )
+
+    def fetch(self, *paths: _RefPath) -> Self:
+        """The query loading the references at these paths with each read: ``ref.value`` is then the document.
+
+        Example::
+
+            houses = await House.find(client, House.city == "Oslo").fetch(House.owner, House.tags).all()
+            for house in houses:
+                owner = house.owner.value  # Owner | None (None: the owner was deleted), no I/O
+                tags = [tag.value for tag in house.tags]
+
+        A path is a field of references of the model (one, optional, or lists, tuples and sets of
+        them), or one inside embedded documents and lists of them (``House.address.landlord``,
+        ``Post.comments.author``). After each batch of documents the query reads the references
+        it holds with one ``batch_get()`` per model they point to, as :func:`bsonic.fetch_refs`
+        does (through the query's session or client, with its read preference), and
+        :meth:`first` and :meth:`one` read the document and its references with one ``aggregate``
+        (a ``$lookup`` of each path). A reference whose document does not exist has the value
+        ``None``; a polymorphic target is read as the subclass its document is. Instances that
+        point to the same document share its instance. Order, pages, cursors, projections and
+        every other setting apply as without ``fetch()``; counts, ids and distinct values
+        ignore it.
+
+        Raises:
+            TypeError: A path is not a field of references of the model, or names elements
+                (``House.tags[0]``); or :meth:`only` or :meth:`exclude` leaves out its field.
+            ValueError: The query reads another class (:meth:`project`, :meth:`raw`).
+        """
+        model = self._repository.model_class
+        if not paths:
+            raise TypeError(f"fetch() takes the fields of references to load ({model.__name__}.owner, ...)")
+        if self._into is not None:
+            raise ValueError("fetch() loads the references of the model's instances: call it before project() or raw()")
+        fetched = list(self._fetch)
+        for path in paths:
+            found = _joins.reference(model, path, "fetch")
+            if not any(known.key == found.key for known in fetched):
+                fetched.append(found)
+        query = self._replace(_fetch=tuple(fetched))
+        query._check_fields(query._fields)
+        return query
+
+    def join(self, path: _RefPath, /, *conditions: Condition | bool) -> Self:
+        """The query of the documents whose references at ``path`` point to a document meeting ``conditions``.
+
+        Example::
+
+            houses = await House.find(client, House.city == "Oslo").join(House.owner, Owner.name == "Ann").all()
+            houses[0].owner.value  # the Owner, loaded by the same read
+            tagged = House.find(client).join(House.tags, Tag.label == "garden")  # any of the tags
+
+        The query is then one ``aggregate``: its filter, a ``$lookup`` of the documents the
+        references point to (as :meth:`bsonic.Aggregation.lookup` adds them), and a ``$match``
+        of the conditions on them (with ``$elemMatch``: for a list of references, one document
+        meets every condition). The conditions are on the target model (``Owner.name == "Ann"``),
+        checked as ``find()``'s are, values never operators. The references at ``path`` are
+        loaded by the same read (as :meth:`fetch` loads them, ``None`` for a document that does
+        not exist); without conditions, ``join()`` loads them and keeps every document.
+        ``join(House.owner, Owner.id.exists())`` keeps those whose owner exists.
+
+        Order, ``skip()``, ``limit()``, pages and cursors follow the model's own fields: they come
+        after the conditions, so a page holds ``page_size()`` documents that meet them. Counts,
+        ids and ``exists()`` count the documents that meet them; ``distinct()``, ``explain()``,
+        ``update()`` and ``delete()`` refuse a join's conditions. Join several paths with one
+        call each; their conditions must all hold.
+
+        Raises:
+            TypeError: ``path`` is not a field of references of the model (as :meth:`fetch`), its
+                target is in another database (``$lookup`` reads the query's database), a
+                condition is not on the target model, or the path is joined already.
+            ValueError: The query reads another class (:meth:`project`, :meth:`raw`).
+        """
+        model = self._repository.model_class
+        found = _joins.reference(model, path, "join")
+        if any(known.reference.key == found.key for known in self._joins):
+            raise TypeError(
+                f"join({found.path!r}) is given twice: give the conditions in one call "
+                f"(join({found.path!r}, first, second)), which one document must meet together"
+            )
+        if not _joins.joinable(self, (found,)):
+            database = self._repository.collection.database.name
+            raise TypeError(
+                f"join({found.path!r}): {found.target.__name__} is stored in another database than "
+                f"{database!r}, and $lookup reads collections of {database!r} only: fetch() its references instead"
+            )
+        checked = _joins.check_conditions(found.target, conditions, repr(found.path))
+        if self._into is not None and not checked:
+            raise ValueError("join() loads the references of the model's instances: call it before project() or raw()")
+        query = self._replace(_joins=(*self._joins, _joins.Join(found, checked)), _lookup=True)
+        query._check_fields(query._fields)
+        return query
+
+    def _check_fields(self, fields: tuple[bool, frozenset[str]] | None) -> None:
+        """Refuses ``only()`` or ``exclude()`` that leaves out the field of a path that the query loads.
+
+        Raises:
+            TypeError: A path of :meth:`fetch` (or of :meth:`join` without conditions) is in a field
+                the projection leaves out.
+        """
+        if fields is None:
+            return
+        include, keys = fields
+        loaded = [*self._fetch, *(join.reference for join in self._joins if not join.conditions)]
+        for reference in loaded:
+            top = reference.key.split(".", 1)[0]
+            if (top in keys) != include:
+                how = "only() does not read" if include else "exclude() leaves out"
+                raise TypeError(
+                    f"fetch() and join() load {reference.path!r}, and {how} its field: read the field, or load "
+                    "the references without the projection"
+                )
 
     def _stored_keys(self, paths: tuple[Path[Any], ...], method: str) -> frozenset[str]:
         """The stored keys of top-level fields given to ``only()`` or ``exclude()``, checked."""
@@ -567,8 +721,41 @@ class Query[M: _Persistence]:
 
         return _decode_batch(self._repository, into, batch, policy, result=False)
 
+    def _decode(self, batch: RawBatch, policy: DecodeErrorPolicy) -> list[Any]:
+        """A batch of the query's cursor as what the query reads (the references of its joins loaded)."""
+        if not self._lookup:
+            return self._load_batch(batch, policy)
+        if self._into is not None:
+            documents, _ = batch.split(_joins.DOCUMENT, [])
+            return self._load_batch(documents, policy)
+        return _joins.decode(self, batch, policy)
+
+    def _fetches(self) -> tuple[_joins.Reference, ...]:
+        """The paths whose references are read after each batch: fetch()'s, but those an aggregate reads."""
+        if not self._fetch:
+            return ()
+        if self._lookup:  # one aggregate: the paths its $lookup cannot read as fetch() does
+            return _joins.fetched_apart(self)
+        return self._fetch
+
+    async def _complete(self, instances: list[Any]) -> list[Any]:
+        """``instances`` with the references of :meth:`fetch` loaded (one read per model they point to)."""
+        fetches = self._fetches()
+        if fetches and instances:
+            await _joins.fetch(self, instances, fetches)
+        return instances
+
+    def _one_read(self) -> Self:
+        """A read of one or two documents: with ``fetch()``, one aggregate that loads the references too."""
+        fetch = self._fetch
+        if fetch and not self._lookup and not _joins.fetched_apart(self):
+            return self._replace(_lookup=True)
+        return self
+
     def _load_one(self, data: bytes) -> Any:
         """One document as what the query reads (``DocumentDecodeError`` when it does not fit)."""
+        if self._lookup:
+            return self._decode(_core.RawBatch.from_documents([data]), "raise")[0]
         if self._into is None and not self._read():
             try:
                 return self._repository._load(data)
@@ -631,6 +818,17 @@ class Query[M: _Persistence]:
         keyset: bool = False,
         projection: dict[str, Any] | None = None,
     ) -> RawBatchCursor:
+        if self._lookup:
+            return self._aggregate_cursor(
+                _joins.pipeline(
+                    self,
+                    limit=limit if limit is not None else self._limit,
+                    keyset=keyset,
+                    projection=projection,
+                    load=projection is None and self._into is None,
+                ),
+                batch_size=batch_size if batch_size is not None else self._batch_size,
+            )
         return self._repository.collection.find_raw_batches(
             self._filter(),
             projection=projection if projection is not None else self._projection(keyset=keyset),
@@ -645,6 +843,36 @@ class Query[M: _Persistence]:
             comment=self._comment,
             read_preference=self._read_preference,
         )
+
+    def _aggregate_cursor(self, pipeline: list[dict[str, Any]], *, batch_size: int | None = None) -> RawBatchCursor:
+        """The cursor of a read that :meth:`join` (or :meth:`fetch`'s ``first()``) sends as one aggregate."""
+        return self._repository.collection.aggregate_raw_batches(
+            pipeline,
+            batch_size=batch_size,
+            max_time=self._max_time,
+            allow_disk_use=self._allow_disk_use,
+            hint=self._hint,
+            collation=self._collation,
+            comment=self._comment,
+            read_preference=self._read_preference,
+        )
+
+    def _filtering(self) -> bool:
+        """Whether a join's conditions decide which documents the query finds."""
+        return any(join.conditions for join in self._joins)
+
+    def _refuse_joins(self, method: str) -> None:
+        """Refuses a read that cannot follow the conditions of :meth:`join`.
+
+        Raises:
+            ValueError: The query has a join with conditions.
+        """
+        if self._filtering():
+            raise ValueError(
+                f"{method}() cannot follow the conditions of join(), on the documents the references point to: read "
+                "the ids of the documents that meet them with ids(), and find(Model.id.is_in(ids)), or use an "
+                "aggregation (aggregate().lookup(...))"
+            )
 
     # ---- reading ----------------------------------------------------------------------------
 
@@ -676,30 +904,46 @@ class Query[M: _Persistence]:
         """
         if self._empty():
             return None
-        repository = self._repository
-        data = await repository.collection._find_one_raw(
-            self._filter(),
-            projection=self._projection(),
-            sort=self._sort_document(),
-            skip=self._skip,
-            hint=self._hint,
-            max_time=self._max_time,
-            collation=self._collation,
-            comment=self._comment,
-            read_preference=self._read_preference,
-        )
+        query = self._one_read()
+        if query._lookup:
+            documents = await query._documents(1)
+            data = documents[0] if documents else None
+        else:
+            data = await query._repository.collection._find_one_raw(
+                query._filter(),
+                projection=query._projection(),
+                sort=query._sort_document(),
+                skip=query._skip,
+                hint=query._hint,
+                max_time=query._max_time,
+                collation=query._collation,
+                comment=query._comment,
+                read_preference=query._read_preference,
+            )
         if data is None:
             return None
         try:
-            return self._load_one(data)
+            instance = query._load_one(data)
         except DocumentDecodeError:
-            if self._policy() == "raise":
+            if query._policy() == "raise":
                 raise
+        else:
+            return (await query._complete([instance]))[0]
         # The first document does not fit: read on, as all() would, with the policy deciding.
-        async with self._replace(_prefetch=0).cursor() as cursor:
+        async with query._replace(_prefetch=0).cursor() as cursor:
             async for instance in cursor:
                 return instance
         return None
+
+    async def _documents(self, limit: int) -> list[bytes]:
+        """The first ``limit`` documents the query reads, as BSON."""
+        documents: list[bytes] = []
+        async with self._raw_cursor(limit=limit, batch_size=limit) as raw:
+            async for batch in raw:
+                documents.extend(batch.documents())
+                if len(documents) >= limit:  # an aggregate's cursor stays open after a full batch
+                    break
+        return documents[:limit]
 
     async def one(self) -> M:
         """The only instance the query finds (documents that :meth:`on_decode_error` leaves out do not count).
@@ -712,24 +956,25 @@ class Query[M: _Persistence]:
         model = repository.model_class
         if self._empty():
             raise DocumentNotFoundError(f"no {model.__name__} matches the query: its limit is 0", model=model)
+        query = self._one_read()
         with repository.client._model_span(model, "find"):
-            documents: list[bytes] = []
-            async with self._raw_cursor(limit=2, batch_size=2) as raw:
-                async for batch in raw:
-                    documents.extend(batch.documents())
+            documents = await query._documents(2)
             try:
-                found = self._load_batch(_core.RawBatch.from_documents(documents), "raise") if documents else []
+                found = query._decode(_core.RawBatch.from_documents(documents), "raise") if documents else []
             except DocumentDecodeError:
-                if self._policy() == "raise":
+                if query._policy() == "raise":
                     raise
                 # One does not fit: read again without the limit, as all() would, the policy
                 # deciding on each document once, until it kept two.
                 found = []
-                async with self._replace(_limit=None, _prefetch=0).cursor() as cursor:
+                async with query._replace(_limit=None, _prefetch=0).cursor() as cursor:
                     async for instance in cursor:
                         found.append(instance)
                         if len(found) > 1:
                             break
+            else:
+                if len(found) == 1:
+                    await query._complete(found)
         if not found:
             raise DocumentNotFoundError(f"no {model.__name__} matches the query", model=model)
         if len(found) > 1:
@@ -753,6 +998,13 @@ class Query[M: _Persistence]:
         if self._empty():
             return 0
         repository = self._repository
+        if self._filtering():
+            pipeline = _joins.pipeline(self, limit=self._limit, projection={"_id": 1}, load=False, sort=False)
+            async with self._aggregate_cursor([*pipeline, {"$count": "n"}]) as raw:
+                async for batch in raw:
+                    for document in batch.raw_documents():
+                        return int(document["n"])
+            return 0
         return await repository.collection.count_documents(
             self._filter(),
             skip=self._skip,
@@ -789,6 +1041,8 @@ class Query[M: _Persistence]:
                 ("only() or exclude()", self._fields is not None),
                 ("read_only()", self._read_only),
                 ("on_decode_error()", self._on_decode_error is not None),
+                ("fetch()", bool(self._fetch)),
+                ("join()", bool(self._joins)),
             )
             if used
         ]
@@ -930,6 +1184,7 @@ class Query[M: _Persistence]:
         if typed._positional():
             raise TypeError(f"distinct() takes a path to a field, not {typed!r}, which names elements of an update")
         key = _Context(model).key(typed)
+        self._refuse_joins("distinct")
         if self._empty():
             return []
         if self._skip is not None or self._limit is not None:
@@ -983,7 +1238,7 @@ class Query[M: _Persistence]:
             TypeError: ``id`` is not the path of the model's id.
             DocumentDecodeError: A stored ``_id`` does not fit the model's id type.
         """
-        query = self
+        query = self if self._filtering() else self._replace(_lookup=False)
         repository = query._repository
         model = repository.model_class
         if id is not None:
@@ -995,7 +1250,8 @@ class Query[M: _Persistence]:
         errors: list[tuple[str, str]] = []
         with repository.client._model_span(model, "ids"):
             async with query._raw_cursor(projection={"_id": 1}) as raw:
-                async for batch in raw:
+                async for read in raw:
+                    batch = read.split(_joins.DOCUMENT, [])[0] if query._lookup else read
                     for data in batch.documents():
                         found = _core.decode_fields(data, lambda _: kind, errors)
                         if errors:
@@ -1008,6 +1264,13 @@ class Query[M: _Persistence]:
     async def exists(self) -> bool:
         """Whether any document matches (``False`` for ``limit(0)``, without a request)."""
         if self._empty():
+            return False
+        if self._filtering():
+            pipeline = _joins.pipeline(self, limit=1, projection={"_id": 1}, load=False, sort=False)
+            async with self._aggregate_cursor(pipeline, batch_size=1) as raw:
+                async for batch in raw:
+                    if len(batch):
+                        return True
             return False
         data = await self._repository.collection._find_one_raw(
             self._filter(),
@@ -1056,6 +1319,11 @@ class Query[M: _Persistence]:
         """
         if self._empty():
             raise ValueError("explain() of a query with limit(0): it reads nothing, so there is no plan to show")
+        if self._joins:
+            raise ValueError(
+                "explain() shows the plan of a find, and a query with join() sends an aggregate: explain the "
+                "aggregation (Model.aggregate(client).match(...).lookup(...)) with Database.command()"
+            )
         return await self._repository.collection.explain(
             self._filter(),
             projection=self._projection(),
@@ -1096,9 +1364,13 @@ class Query[M: _Persistence]:
                 documents.extend(batch.documents())
         more = len(documents) > size
         documents = documents[:size]
-        items = self._load_batch(_core.RawBatch.from_documents(documents), self._policy()) if documents else []
-        cursor = _encode_cursor(keys, documents[-1], self._collation) if more else None
-        return Page(items, cursor)
+        items = self._decode(_core.RawBatch.from_documents(documents), self._policy()) if documents else []
+        cursor = _encode_cursor(keys, self._stored(documents[-1]), self._collation) if more else None
+        return Page(await self._complete(items), cursor)
+
+    def _stored(self, data: bytes) -> bytes:
+        """The document of the model in a document the query's cursor read (a joined read wraps it)."""
+        return _joins.unwrapped(data) if self._lookup else data
 
     def _check_pages(self) -> list[tuple[str, int, Path[Any] | None]]:
         """The order of pages, after the checks that :meth:`page` and :meth:`pages` make before any request."""
@@ -1169,8 +1441,9 @@ class Query[M: _Persistence]:
                 count = size if remaining is None else min(size, remaining)
                 documents = [waiting.popleft() for _ in range(min(count, len(waiting)))]
                 more = bool(waiting)  # a document follows (beyond the limit too)
-                items = self._load_batch(_core.RawBatch.from_documents(documents), self._policy()) if documents else []
-                yield Page(items, _encode_cursor(keys, documents[-1], self._collation) if more else None)
+                items = self._decode(_core.RawBatch.from_documents(documents), self._policy()) if documents else []
+                cursor = _encode_cursor(keys, self._stored(documents[-1]), self._collation) if more else None
+                yield Page(await self._complete(items), cursor)
                 if remaining is not None:
                     remaining -= len(documents)
                 if not more or remaining == 0:
@@ -1261,7 +1534,7 @@ class QueryCursor[M]:
     stays open, and the next read goes on with the batch that was on its way.
     """
 
-    __slots__ = ("_ahead", "_buffer", "_closed", "_query", "_raw")
+    __slots__ = ("_ahead", "_buffer", "_closed", "_pending", "_query", "_raw")
 
     def __init__(self, query: Query[Any]) -> None:
         self._query = query
@@ -1269,18 +1542,29 @@ class QueryCursor[M]:
         self._ahead: _ReadAhead | None = None
         self._buffer: deque[M] = deque()
         self._closed = False
+        # A batch decoded whose references fetch() is still reading (kept when that read is cancelled).
+        self._pending: list[M] | None = None
 
     def __aiter__(self) -> Self:
         return self
 
     async def __anext__(self) -> M:
         buffer = self._buffer
+        query = self._query
         while not buffer:
-            batch = await self._next_batch()
-            if batch is None:
-                raise StopAsyncIteration
-            query = self._query
-            buffer.extend(query._load_batch(batch, query._policy()))
+            pending = self._pending
+            if pending is None:
+                batch = await self._next_batch()
+                if batch is None:
+                    raise StopAsyncIteration
+                pending = query._decode(batch, query._policy())
+                if not query._fetches():
+                    buffer.extend(pending)
+                    continue
+                self._pending = pending
+            await query._complete(pending)
+            self._pending = None
+            buffer.extend(pending)
         return buffer.popleft()
 
     async def _next_batch(self) -> RawBatch | None:

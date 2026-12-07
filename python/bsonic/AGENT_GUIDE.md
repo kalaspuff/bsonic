@@ -85,7 +85,8 @@ testing · recipes of a web application · limits of this release.
     `client.ensure_indexes()` (and `verify_indexes()` at start-up checks it ran); saving never
     cascades, so save each changed instance, in `client.transaction()` when they must change
     together (saving the document that holds a reference loses the changes made to the document it
-    refers to).
+    refers to); `join()` looks up targets a `repository=` class's `find()` hides (soft deletes), so
+    put its condition in the join (`Owner.archived == False`).
 
 ## 2. A complete program
 
@@ -304,11 +305,19 @@ order.customer.id  # the id (typed Any)
 orders = await Order.find(client, Order.customer == ada).all()  # conditions take an instance, ref or id
 await bsonic.fetch_refs(orders, Order.tags)  # one read for all their tags
 orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)
+loaded = await Order.find(client).fetch(Order.customer, Order.tags).all()  # loaded with the read
+name = loaded[0].customer.value.name if loaded[0].customer.value else None  # typed: Customer | None
+adas = await Order.find(client).join(Order.customer, Customer.name == "Ada").all()  # filter by the customer
 ```
 
-- Nothing loads or saves through a reference: `fetch()` one, `fetch_refs()` many (list
-  endpoints, GraphQL DataLoaders: never `fetch()` in a loop), `lookup(Order.customer, into=...)` in
-  aggregations, and save each instance.
+- A reference loads only when asked, and the query that reads asks best: `.fetch(Order.customer,
+  Order.lines.product)` loads the paths (one `$in` per target model per batch; `first()`/`one()`
+  one aggregate), then `order.customer.value` is the `Customer` (no cast). `Order.customer.name`
+  is no path: filter with `.join(Order.customer, Customer.name == "Ada")` (one aggregate, typed
+  results, references loaded; sort and pages by `Order`'s fields only). For instances read
+  before: `fetch()` one, `fetch_refs()` many (list endpoints, GraphQL DataLoaders: never `fetch()`
+  in a loop). `lookup(Order.customer, into=...)` in aggregations (groups, sorts by the target's
+  fields). Saves never cascade: save each instance.
 - Deletes follow a reference only by a delete rule on the field that refers:
   `field(on_delete="cascade")` (`"nullify"` for `Ref[M] | None`, `"pull"` for lists, `"deny"`;
   `bsonic.OnDelete(...)` in pydantic `Annotated`), with `index=True`. Every delete of the referenced
