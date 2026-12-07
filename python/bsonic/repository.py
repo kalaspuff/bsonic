@@ -1432,7 +1432,8 @@ class Repository[M: _Persistence]:
                 raise await self._duplicate(write.cls, write.id_value, error) from error
             _forget(instance)
             self._written(instance, write.document, write.stamps)
-            await _run_hooks(instance, write.info.schema, "after_save", write, skip=self._skip, repository=self)
+            if "after_save" in write.info.schema.hooks or "after_save" in self._hooks.points:
+                await _run_hooks(instance, write.info.schema, "after_save", write, skip=self._skip, repository=self)
             return instance
 
     async def _prepare_put(self, instance: Any, method: str, queued: Container[int] | None = None) -> _Prepared:
@@ -1511,7 +1512,8 @@ class Repository[M: _Persistence]:
                 raise await write.refusal("save")
             _forget(instance)
             self._written(instance, write.document, write.stamps)
-            await _run_hooks(instance, write.info.schema, "after_save", write, skip=self._skip, repository=self)
+            if "after_save" in write.info.schema.hooks or "after_save" in self._hooks.points:
+                await _run_hooks(instance, write.info.schema, "after_save", write, skip=self._skip, repository=self)
             return instance
 
     def _check_save(self, instance: Any, condition: Condition | bool | None, method: str) -> None:
@@ -1535,7 +1537,8 @@ class Repository[M: _Persistence]:
             return await self._prepare_create(instance, method, queued)
         kind = self._kind(cls)
         schema = kind.schema
-        await _run_hooks(instance, schema, "before_save", skip=self._skip, repository=self, operation="save")
+        if "before_save" in schema.hooks or "before_save" in self._hooks.points:
+            await _run_hooks(instance, schema, "before_save", skip=self._skip, repository=self, operation="save")
         if schema.validators:
             _run_validators(instance, schema)
         check_written(instance, schema, queued)
@@ -1966,7 +1969,9 @@ class Repository[M: _Persistence]:
             if instance is not None:
                 _forget(instance)
             if data is None:  # returning=False: the instance is left as it was
-                if instance is not None:
+                if instance is not None and (
+                    "after_update" in write.info.schema.hooks or "after_update" in self._hooks.points
+                ):
                     await _run_hooks(
                         instance, write.info.schema, "after_update", write, skip=self._skip, repository=self
                     )
@@ -1979,7 +1984,8 @@ class Repository[M: _Persistence]:
                 raise _applied_unread(error, "update()") from error
             if self._loads or "after_load" in self._hooks.points:
                 _after_load(instance, self)
-            await _run_hooks(instance, write.info.schema, "after_update", write, skip=self._skip, repository=self)
+            if "after_update" in write.info.schema.hooks or "after_update" in self._hooks.points:
+                await _run_hooks(instance, write.info.schema, "after_update", write, skip=self._skip, repository=self)
             return instance
 
     def _plan_update(
@@ -2037,9 +2043,10 @@ class Repository[M: _Persistence]:
             self._check_unwritten(write, queued)
         if instance is not None:
             _refuse_read_only(instance, "update")
-            await _run_hooks(
-                instance, kind.schema, "before_update", skip=self._skip, repository=self, operation="update"
-            )
+            if "before_update" in kind.schema.hooks or "before_update" in self._hooks.points:
+                await _run_hooks(
+                    instance, kind.schema, "before_update", skip=self._skip, repository=self, operation="update"
+                )
             raw = _get(instance, "_bsonic_raw")
             loaded = raw is not MISSING and raw is not None
             if loaded:
@@ -2548,7 +2555,10 @@ class Repository[M: _Persistence]:
             if instance is not None:
                 _forget(instance)
                 object.__setattr__(instance, "_bsonic_raw", None)
-                await _run_hooks(instance, write.info.schema, "after_delete", write, skip=self._skip, repository=self)
+                if "after_delete" in write.info.schema.hooks or "after_delete" in self._hooks.points:
+                    await _run_hooks(
+                        instance, write.info.schema, "after_delete", write, skip=self._skip, repository=self
+                    )
             return deleted
 
     def _plan_delete(
@@ -2634,9 +2644,10 @@ class Repository[M: _Persistence]:
         instance = write.instance
         if instance is not None:
             kind = write.info
-            await _run_hooks(
-                instance, kind.schema, "before_delete", skip=self._skip, repository=self, operation="delete"
-            )
+            if "before_delete" in kind.schema.hooks or "before_delete" in self._hooks.points:
+                await _run_hooks(
+                    instance, kind.schema, "before_delete", skip=self._skip, repository=self, operation="delete"
+                )
             write.id_value = _get(instance, self._id_name)
             write.expected = _version_of(instance, kind) if _was_read(instance) else _UNCHECKED
             write.shard = self._shard_of(instance)
