@@ -1304,6 +1304,14 @@ class GridFSDownload[I]:
             while buffer or await self._fill():
                 parts.extend(buffer)
                 buffer.clear()
+        except BaseException:
+            # Cancelled while it waited for a batch: what it took from the buffer goes back, so that the next
+            # read() (or iteration) starts where this one did, as "the bytes left to read" promises. A download
+            # that was closed meanwhile, or whose read failed (its core is gone), keeps nothing: there is no
+            # next read to give it to.
+            if not self._closed and self._core is not None:
+                buffer.extendleft(reversed(parts))
+            raise
         finally:
             self._joined = False
             self._reading = False
