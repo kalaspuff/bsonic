@@ -117,14 +117,14 @@ def _declaring(model: type, name: str) -> type:
     """
     from bsonic._schema import schema_of
 
-    own = schema_of(model).fields.get(name)
-    if own is None:  # a stored property, which the class that the path names computes
+    own = schema_of(model).declared.get(name)  # a field, or a stored property
+    if own is None:
         return model
     kind = own.type.kind
     for klass in reversed(model.__mro__):
         if "__bsonic_infos__" not in type.__getattribute__(klass, "__dict__"):
             continue
-        field = schema_of(klass).fields.get(name)
+        field = schema_of(klass).declared.get(name)
         if field is not None and field.type.kind == kind:
             return klass
     return model

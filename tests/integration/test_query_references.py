@@ -457,9 +457,17 @@ class Lease(bsonic.Model, collection="qr_leases"):
         return self.tenant
 
 
+class SubLease(Lease, entity="sub"):
+    note: Attr[str] = field(default="")
+
+
 async def test_a_stored_property_of_a_reference_is_joined(models: bsonic.Client) -> None:
     ann = await Owner.create(models, name="Ann")
     await Lease.create(models, tenant=Ref(ann))
     (lease,) = await Lease.find(models).join(Lease.payer, Owner.name == "Ann").all()
     assert lease.tenant.id == ann.id
     assert await Lease.find(models).join(Lease.payer, Owner.name == "Bo").count() == 0
+    # Inherited, and reached through a subclass: the base's documents get theirs too.
+    await SubLease.create(models, tenant=Ref(ann))
+    leases = await Lease.find(models).fetch(SubLease.payer).all()
+    assert [lease.payer.value for lease in leases] == [ann, ann]
