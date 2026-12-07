@@ -14,7 +14,7 @@ import re
 import pytest
 
 import bsonic
-from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over
+from tests.integration.conftest import FailPoints, cancel_once_answered, cancel_once_handed_over, cancel_once_held
 
 
 async def test_command_errors_keep_the_servers_code(collection: bsonic.Collection, fail_points: FailPoints) -> None:
@@ -304,9 +304,7 @@ async def test_a_cancelled_write_that_was_sent_finishes_and_reports_its_outcome(
         client.on("operation.cancelled", reported.put_nowait)
         collection = client[database.name]["items"]
         async with fail_points.fail(["insert"], blockConnection=True, blockTimeMS=400):
-            with pytest.raises(TimeoutError):
-                async with asyncio.timeout(0.1):
-                    await collection.insert_one({"_id": 1})
+            await cancel_once_held(collection.insert_one({"_id": 1}), fail_points)
             event = await asyncio.wait_for(reported.get(), 10)
         assert event.fields["outcome"] == "applied"
         assert (event.fields["operation"], event.fields["database"]) == ("insert_one", database.name)
@@ -353,7 +351,7 @@ async def test_a_cancelled_write_not_sent_yet_is_never_sent(
         async with fail_points.fail(["find"], blockConnection=True, blockTimeMS=400):
             # The find holds the only connection: the insert waits for it, and is cancelled first.
             reading = asyncio.create_task(collection.find_one({}))
-            await asyncio.sleep(0.05)
+            await fail_points.entered()
             with pytest.raises(TimeoutError):
                 async with asyncio.timeout(0.1):
                     await collection.insert_one({"_id": 1})

@@ -85,7 +85,8 @@ testing · recipes of a web application · limits of this release.
     `client.ensure_indexes()` (and `verify_indexes()` at start-up checks it ran); saving never
     cascades, so save each changed instance, in `client.transaction()` when they must change
     together (saving the document that holds a reference loses the changes made to the document it
-    refers to).
+    refers to); `join()` looks up targets a `repository=` class's `find()` hides (soft deletes), so
+    put its condition in the join (`Owner.archived == False`).
 
 ## 2. A complete program
 
@@ -305,11 +306,19 @@ order.customer.id  # the id (typed Any)
 orders = await Order.find(client, Order.customer == ada).all()  # conditions take an instance, ref or id
 await bsonic.fetch_refs(orders, Order.tags)  # one read for all their tags
 orders[0].tags[0].value  # what was fetched, no I/O (None: deleted)
+loaded = await Order.find(client).fetch(Order.customer, Order.tags).all()  # loaded with the read
+name = loaded[0].customer.value.name if loaded[0].customer.value else None  # typed: Customer | None
+adas = await Order.find(client).join(Order.customer, Customer.name == "Ada").all()  # filter by the customer
 ```
 
-- Nothing loads or saves through a reference: `fetch()` one, `fetch_refs()` many (list
-  endpoints, GraphQL DataLoaders: never `fetch()` in a loop), `lookup(Order.customer, into=...)` in
-  aggregations, and save each instance.
+- A reference loads only when asked, and the query that reads asks best: `.fetch(Order.customer,
+  Order.lines.product)` loads the paths (one `$in` per target model per batch; `first()`/`one()`
+  one aggregate), then `order.customer.value` is the `Customer` (no cast). `Order.customer.name`
+  is no path: filter with `.join(Order.customer, Customer.name == "Ada")` (one aggregate, typed
+  results, references loaded; sort and pages by `Order`'s fields only). For instances read
+  before: `fetch()` one, `fetch_refs()` many (list endpoints, GraphQL DataLoaders: never `fetch()`
+  in a loop). `lookup(Order.customer, into=...)` in aggregations (groups, sorts by the target's
+  fields). Saves never cascade: save each instance.
 - Deletes follow a reference only by a delete rule on the field that refers:
   `field(on_delete="cascade")` (`"nullify"` for `Ref[M] | None`, `"pull"` for lists, `"deny"`;
   `bsonic.OnDelete(...)` in pydantic `Annotated`), with `index=True`. Every delete of the referenced
@@ -582,7 +591,7 @@ bsonic.set_default_client(None)  # clears it
 | `users.create(user)`, `User.create(client, **values)`, `user.create(client)` (the client optional) | `insertOne` | `DocumentAlreadyExistsError`, `UniqueConstraintError` |
 | `users.put(user)` | `replaceOne` with upsert, by id | `UniqueConstraintError` |
 | `users.save(user)` / `user.save()` | new: `create()`; loaded: `updateOne` of what changed, filtered on id and version read | `DocumentNotFoundError`, `VersionConflictError` |
-| `users.update(user or id, *actions)` / `user.update(...)` | `findOneAndUpdate`, returns the stored result | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard) |
+| `users.update(user or id, *actions)` / `user.update(...)` | `findOneAndUpdate`, returns the stored result | `DocumentNotFoundError`, `VersionConflictError` (a stale instance), `ConditionalCheckFailedError` (a `condition=` that does not hold, a version you compare included), `ValidationError` (a guard) |
 | `users.delete(user or id)` / `user.delete()` | `findOneAndDelete`, returns what it deleted or `None` (`returning=False`: `deleteOne`, returns whether it deleted) | `VersionConflictError` |
 
 - `save()`, `update()` and `delete()` take `condition=` (`ConditionalCheckFailedError`, with the
@@ -1049,7 +1058,9 @@ async def client():
   one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text`,
   geospatial and bitwise operators, text, geospatial and wildcard indexes, positional (`$`)
   updates and projections, and stages, accumulators and expression operators it does not
-  implement yet. Time does not pass, and TTL deletes only at `purge_expired()`.
+  implement yet. Its clock is the real one (`created_at` and `updated_at` are real timestamps, so two
+  writes in one millisecond can share one: a test that needs `updated_at` to move waits a few
+  milliseconds); what does not happen by itself is a TTL delete, which waits for `purge_expired()`.
 
 ## 18. Recipes: a web application
 
@@ -1189,7 +1200,7 @@ assert await tasks_of(client).with_deleted().count() == 0
 
 A request value reaches MongoDB only through a typed path: it is compared with `$eq` or escaped
 (`contains_text()` matches the text, never a regular expression), and a dict is refused. So
-`?status[$ne]=x` is a validation error, and `?q=.*` finds titles that contain `.*`. Declare each
+`?status[$ne]=x` names a parameter the handler does not declare, which FastAPI ignores (the filter is not applied, and no operator is built), a dict as the value of `status` is a 422, and `?q=.*` finds titles that contain `.*`. Declare each
 parameter's type in the handler (a `Literal` for status, `bsonic.ObjectId` for an id, a maximum
 length for the text): FastAPI refuses the rest before bsonic sees it. A cursor that came in a
 request is input too: `after()` raises `bsonic.InvalidCursorError` (a `ValueError`) for one that is
@@ -1275,7 +1286,9 @@ iterable) and returns its id. A download is streamed and opens lazily: `async wi
 bucket.download(id) as download` opens it and closes it at the end of the block, so read the body
 inside the block, or call `await download.open()` (it returns the `GridFSFile`: filename, length,
 metadata) and iterate it yourself where the response streams, closing it in a `finally`. A missing file
-raises `bsonic.GridFSFileNotFoundError` (a `DocumentNotFoundError`: answer 404).
+raises `bsonic.GridFSFileNotFoundError` (a `DocumentNotFoundError`: answer 404). A handler that
+receives the file as `UploadFile` needs `python-multipart` installed (FastAPI fails at start-up
+without it); `await request.body()` with the name in the query string needs nothing.
 
 <!-- check: alone -->
 ```python
@@ -1347,6 +1360,11 @@ def create_app(client: bsonic.Client | None = None) -> FastAPI:
 
     return app
 ```
+
+Write `Annotated[bsonic.Client, Depends(get_client)]` in each signature as above, or alias it with a
+module-level `type Db = Annotated[bsonic.Client, Depends(get_client)]`, which needs `get_client` at
+module level too (take the client from `request.app.state`, as above). An alias made inside
+`create_app` is refused by pyright: `Variable not allowed in type expression`.
 
 A test builds the app around the plugin's client. `httpx.ASGITransport` does not run the
 lifespan (hence `create_app(client)` sets the client at once); the handlers then run in the test's

@@ -23,6 +23,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a function that removes it, and `without_hooks()` skips them with the model's, by the function's
   name or `name=` ([#124](https://github.com/kalaspuff/bsonic/issues/124)).
 
+- **References loaded with the read, and filters through them**: `Query.fetch(*paths)` loads the
+  references at the paths with the query that reads them (`House.find(client).fetch(House.owner,
+  House.tags).all()`), so that `house.owner.value` is the `Owner`, typed, without another await
+  (`None` for a deleted owner). Paths may be inside embedded documents and lists of them. Each
+  batch's references are read with one `$in` per target model, and `first()` and `one()` read the
+  document and its references with one `aggregate`; order, pages and cursors, projections and
+  every other setting work as before. `Query.join(path, *conditions)` keeps the documents whose
+  references point to a document that meets typed conditions on the target model
+  (`House.find(client).join(House.owner, Owner.name == "Ann")`): one `aggregate` with a `$lookup`
+  and an `$elemMatch`, returning typed instances with those references loaded; order, `skip()`,
+  `limit()`, pages, `count()`, `exists()` and `ids()` follow its conditions, and an order by the
+  target's fields, `distinct()`, `explain()`, `update()` and `delete()` refuse them. `House.owner.name`
+  now says how to filter or load through the reference. `bsonic.fetch_refs()` takes paths inside
+  embedded documents, and reads with about a quarter less client CPU (each id is encoded once).
+  `scripts/benchmark_references.py` measures the ways
+  ([ADR 0042](docs/adr/0042-references-loaded-with-the-read.md),
+  [#150](https://github.com/kalaspuff/bsonic/issues/150)).
+
 - **Codecs declared once per type**: a class of the application's own declares its codec on
   itself (`__bsonic_codec__: ClassVar[bsonic.Codec[Millis]]`, assigned a `MillisCodec()`), and a
   class it does not own is registered once with `bsonic.register_codec(cls, codec)`, as the

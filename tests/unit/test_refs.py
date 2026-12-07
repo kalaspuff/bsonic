@@ -390,13 +390,25 @@ async def test_fetch_refs_reads_once_per_model(client: bsonic.Client) -> None:
     assert not calls.records
 
 
+async def test_fetch_refs_takes_paths_through_embedded_documents(client: bsonic.Client) -> None:
+    lamp = await Product.create(client, sku="lamp")
+    order = await Order.create(  # type: ignore[call-overload]
+        client, customer=ObjectId(), lines=[Line(product=Ref(lamp)), Line(product=Ref(Product, "gone"))]
+    )
+    with bsonic.collect() as calls:
+        found = await bsonic.fetch_refs([order], Order.lines.product)
+    assert len(calls.records) == 1
+    assert found == {Ref(lamp): lamp}
+    assert [line.product.value for line in order.lines] == [lamp, None]
+
+
 async def test_fetch_refs_refuses_misuse_before_any_io(client: bsonic.Client) -> None:
     orders = [Order(customer=ObjectId())]  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="holds int, not references"):
         await bsonic.fetch_refs([Tag(id=1)], Tag.id)  # type: ignore[call-overload]
     with pytest.raises(TypeError, match="takes instances of Order, got Tag"):
         await bsonic.fetch_refs([Tag(id=1)], Order.customer)
-    with pytest.raises(TypeError, match="takes the field of the model"):
+    with pytest.raises(TypeError, match=r"takes a path of references of Order.*names elements"):
         await bsonic.fetch_refs(orders, Order.lines.each().product)  # type: ignore[call-overload]
     with pytest.raises(TypeError, match="takes references"):
         await bsonic.fetch_refs([ObjectId()])  # type: ignore[list-item]
