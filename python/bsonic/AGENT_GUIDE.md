@@ -564,7 +564,7 @@ bsonic.set_default_client(None)  # clears it
 | `users.create(user)`, `User.create(client, **values)`, `user.create(client)` (the client optional) | `insertOne` | `DocumentAlreadyExistsError`, `UniqueConstraintError` |
 | `users.put(user)` | `replaceOne` with upsert, by id | `UniqueConstraintError` |
 | `users.save(user)` / `user.save()` | new: `create()`; loaded: `updateOne` of what changed, filtered on id and version read | `DocumentNotFoundError`, `VersionConflictError` |
-| `users.update(user or id, *actions)` / `user.update(...)` | `findOneAndUpdate`, returns the stored result | `DocumentNotFoundError`, `VersionConflictError`, `ValidationError` (a guard) |
+| `users.update(user or id, *actions)` / `user.update(...)` | `findOneAndUpdate`, returns the stored result | `DocumentNotFoundError`, `VersionConflictError` (a stale instance), `ConditionalCheckFailedError` (a `condition=` that does not hold, a version you compare included), `ValidationError` (a guard) |
 | `users.delete(user or id)` / `user.delete()` | `findOneAndDelete`, returns what it deleted or `None` (`returning=False`: `deleteOne`, returns whether it deleted) | `VersionConflictError` |
 
 - `save()`, `update()` and `delete()` take `condition=` (`ConditionalCheckFailedError`, with the
@@ -1030,7 +1030,9 @@ async def client():
   one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text`,
   geospatial and bitwise operators, text, geospatial and wildcard indexes, positional (`$`)
   updates and projections, and stages, accumulators and expression operators it does not
-  implement yet. Time does not pass, and TTL deletes only at `purge_expired()`.
+  implement yet. Its clock is the real one (`created_at` and `updated_at` are real timestamps, so two
+  writes in one millisecond can share one: a test that needs `updated_at` to move waits a few
+  milliseconds); what does not happen by itself is a TTL delete, which waits for `purge_expired()`.
 
 ## 18. Recipes: a web application
 
@@ -1170,7 +1172,7 @@ assert await tasks_of(client).with_deleted().count() == 0
 
 A request value reaches MongoDB only through a typed path: it is compared with `$eq` or escaped
 (`contains_text()` matches the text, never a regular expression), and a dict is refused. So
-`?status[$ne]=x` is a validation error, and `?q=.*` finds titles that contain `.*`. Declare each
+`?status[$ne]=x` names a parameter the handler does not declare, which FastAPI ignores (the filter is not applied, and no operator is built), a dict as the value of `status` is a 422, and `?q=.*` finds titles that contain `.*`. Declare each
 parameter's type in the handler (a `Literal` for status, `bsonic.ObjectId` for an id, a maximum
 length for the text): FastAPI refuses the rest before bsonic sees it. A cursor that came in a
 request is input too: `after()` raises `bsonic.InvalidCursorError` (a `ValueError`) for one that is
@@ -1256,7 +1258,9 @@ iterable) and returns its id. A download is streamed and opens lazily: `async wi
 bucket.download(id) as download` opens it and closes it at the end of the block, so read the body
 inside the block, or call `await download.open()` (it returns the `GridFSFile`: filename, length,
 metadata) and iterate it yourself where the response streams, closing it in a `finally`. A missing file
-raises `bsonic.GridFSFileNotFoundError` (a `DocumentNotFoundError`: answer 404).
+raises `bsonic.GridFSFileNotFoundError` (a `DocumentNotFoundError`: answer 404). A handler that
+receives the file as `UploadFile` needs `python-multipart` installed (FastAPI fails at start-up
+without it); `await request.body()` with the name in the query string needs nothing.
 
 <!-- check: alone -->
 ```python
@@ -1328,6 +1332,10 @@ def create_app(client: bsonic.Client | None = None) -> FastAPI:
 
     return app
 ```
+
+Write `Annotated[bsonic.Client, Depends(get_client)]` in each signature as above, or alias it with a
+module-level `type Db = Annotated[...]` (an alias made inside `create_app` is refused by pyright:
+`Variable not allowed in type expression`).
 
 A test builds the app around the plugin's client. `httpx.ASGITransport` does not run the
 lifespan (hence `create_app(client)` sets the client at once); the handlers then run in the test's
