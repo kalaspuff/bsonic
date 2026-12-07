@@ -110,8 +110,8 @@ class MoneyCodec(bsonic.Codec[Money]):
         return {"cents": value.cents, "currency": value.currency}
 
     def decode(self, value: object) -> Money:
-        if not isinstance(value, dict):
-            raise ValueError("expected a document")
+        if not isinstance(value, dict) or list(value) != ["cents", "currency"]:
+            raise ValueError("expected a document of cents and currency")
         return Money(value["cents"], value["currency"])
 
 
@@ -164,9 +164,12 @@ class FractionCodec(bsonic.Codec[Fraction]):
         return [str(value.numerator), str(value.denominator)]  # as text: numerators beyond 64 bits
 
     def decode(self, value: object) -> Fraction:
-        if not isinstance(value, list) or len(value) != 2:
+        if not isinstance(value, list) or len(value) != 2 or not all(isinstance(part, str) for part in value):
             raise ValueError("expected [numerator, denominator]")
-        return Fraction2(int(value[0]), int(value[1]))
+        numerator, denominator = int(value[0]), int(value[1])  # ValueError for text that is not a number
+        if denominator == 0:
+            raise ValueError("a denominator of 0")
+        return Fraction2(numerator, denominator)
 
 
 class Fraction2(Fraction):
