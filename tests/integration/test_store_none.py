@@ -129,6 +129,26 @@ async def test_an_upsert_leaves_a_none_out(models: bsonic.Client) -> None:
     assert document["note"] is None
 
 
+async def test_an_upsert_by_a_filter_that_compares_with_none_leaves_the_key_out(models: bsonic.Client) -> None:
+    contacts = models.model(Contact)
+    no_phone = Contact.phone == None  # noqa: E711
+    result = await contacts.update_many((Contact.name == "Ada") & no_phone, Contact.group.set("a"), upsert=True)
+    assert result.upserted_id is not None
+    document = await raw(models, "store_none_contacts", result.upserted_id)
+    assert ("phone" in document, document["group"]) == (False, "a")
+    # A document that matches is updated, and a field that an action sets keeps its value.
+    result = await contacts.update_many((Contact.name == "Ada") & no_phone, Contact.group.set("b"), upsert=True)
+    assert (result.matched_count, result.upserted_id) == (1, None)
+    result = await contacts.update_many((Contact.name == "Bo") & no_phone, Contact.phone.set("1"), upsert=True)
+    assert result.upserted_id is not None
+    assert (await raw(models, "store_none_contacts", result.upserted_id))["phone"] == "1"
+    # A field that keeps its nulls keeps the filter's null.
+    no_note = Contact.note == None  # noqa: E711
+    result = await contacts.update_many((Contact.name == "Cy") & no_note, Contact.group.set("c"), upsert=True)
+    assert result.upserted_id is not None
+    assert (await raw(models, "store_none_contacts", result.upserted_id))["note"] is None
+
+
 async def test_a_delete_rule_that_nullifies_unsets_the_reference(models: bsonic.Client, replicated: None) -> None:
     owners, pets = models.model(Owner), models.model(Pet)
     for repository in (owners, pets):
