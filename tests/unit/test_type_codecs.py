@@ -575,6 +575,51 @@ def test_a_pydantic_model_with_a_codec_of_its_type_is_refused_in_documents_witho
             _core.encode({"v": value})
 
 
+class Late:
+    """A class a pydantic model stores as its JSON form (text) while no codec is registered."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+        from pydantic_core import core_schema
+
+        return core_schema.no_info_plain_validator_function(
+            lambda value: value, serialization=core_schema.plain_serializer_function_ser_schema(str)
+        )
+
+
+def test_a_registration_waits_for_a_schema_being_built_and_sees_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    pytest.importorskip("pydantic")
+    from bsonic import _pydantic
+
+    building = threading.Event()
+    resolve = _pydantic.resolve_type
+
+    def slow(annotation: Any, *args: Any, **kwargs: Any) -> Any:
+        spec = resolve(annotation, *args, **kwargs)
+        if annotation is Late:
+            building.set()
+            time.sleep(0.3)  # between resolving the field and keeping the schema: a registration comes now
+        return spec
+
+    monkeypatch.setattr(_pydantic, "resolve_type", slow)
+
+    def define() -> None:
+        class HoldsLate(bsonic.PydanticModel, collection="type_codec_holds_late"):
+            late: Late
+
+    thread = threading.Thread(target=define)
+    thread.start()
+    assert building.wait(5)
+    # The registration waits for the class, then sees that it stores Late as text: refused, never
+    # taken while the class resolved the type without it.
+    with pytest.raises(TypeError, match=r"HoldsLate.late stores Late values in another way"):
+        bsonic.register_codec(Late, FOREIGN)  # type: ignore[arg-type]
+    thread.join()
+
+
 class Pattern:
     """A value whose codec stores it as a regular expression."""
 

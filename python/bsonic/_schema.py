@@ -18,6 +18,7 @@ import copy
 import datetime as _dt
 import enum
 import functools
+import os
 import re
 import sys
 import threading
@@ -1708,6 +1709,30 @@ _BUILDING: set[type] = set()
 #: Held while schemas are built (by one thread at a time: a plan is defined once), re-entered for
 #: the schemas of the documents a schema embeds.
 _BUILD_LOCK: Final = threading.RLock()
+
+
+def _hold_for_fork() -> None:
+    """Takes the locks of the codecs' registry and of schema builds before ``fork()``.
+
+    In that order, as ``register_codec()`` takes them, so that no other thread holds them as the child
+    is made: the child's first registration or schema build would wait for them forever
+    (docs/architecture.md, invariant 9).
+    """
+    from bsonic import codecs
+
+    codecs._REGISTERING.acquire()
+    _BUILD_LOCK.acquire()
+
+
+def _release_after_fork() -> None:
+    from bsonic import codecs
+
+    _BUILD_LOCK.release()
+    codecs._REGISTERING.release()
+
+
+if hasattr(os, "register_at_fork"):  # (Windows has no fork())
+    os.register_at_fork(before=_hold_for_fork, after_in_parent=_release_after_fork, after_in_child=_release_after_fork)
 
 
 def schema_of(cls: type) -> Schema:
