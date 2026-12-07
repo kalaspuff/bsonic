@@ -2636,9 +2636,17 @@ class Repository[M: _Persistence]:
         cls = type(instance)
         if not self._delete_rules(cls):
             return
+        deleted = f"the {cls.__name__} document was deleted by an earlier delete whose outcome was unknown"
         applying = _rules.Applying(self.client, self.session, "delete", cls)
-        await applying.plan(cls, [_get(instance, self._id_name)])
-        await applying.write()
+        try:
+            await applying.plan(cls, [_get(instance, self._id_name)])
+        except Exception as error:
+            error.add_note(
+                f"atomic=False: {deleted}, and its delete rules were not applied (the references to it may "
+                "remain); apply them by hand, or delete with atomic=True on a replica set"
+            )
+            raise
+        await _rules._write_after(applying, deleted)
 
     def _plan_delete(
         self, target: Any, condition: Condition | bool | None, shard_key: Mapping[str, Any], method: str

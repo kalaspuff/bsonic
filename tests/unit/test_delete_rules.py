@@ -577,3 +577,21 @@ async def test_a_find_one_and_delete_without_a_transaction_whose_rule_fails_says
     with pytest.raises(bsonic.CommandError) as raised:
         await writers.find_one_and_delete(Writer.name == "Ada", atomic=False)
     assert any("the Writer document was deleted, and its delete rules" in note for note in raised.value.__notes__)
+
+
+async def test_a_rule_that_fails_on_a_settled_delete_says_the_document_was_deleted() -> None:
+    async with memory_client() as client:
+        writers = client.model(Writer)
+        ada = await writers.create(Writer(name="Ada"))
+        await client.model(Note).create(Note(writer=Ref(ada)))
+        bsonic.testing.inject_fault(client, commands="delete", lose_response=True, times=None)
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await writers.delete(ada, atomic=False, returning=False)
+        bsonic.testing.clear_faults(client)
+        bsonic.testing.inject_fault(client, commands="update", error=2)  # the nullify of the note
+        with pytest.raises(bsonic.CommandError) as raised:
+            await writers.delete(ada, atomic=False, returning=False)
+        assert any(
+            "deleted by an earlier delete whose outcome was unknown, and its delete rules" in note
+            for note in raised.value.__notes__
+        )
