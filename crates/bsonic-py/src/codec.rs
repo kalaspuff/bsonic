@@ -79,7 +79,7 @@ pub(crate) struct Types {
     pub(crate) code: Py<PyType>,
     pub(crate) min_key: Py<PyType>,
     pub(crate) max_key: Py<PyType>,
-    /// `bsonic.codecs.type_codec`: the codec of a class (`__bsonic_codec__`, `register_codec()`).
+    /// `bsonic.codecs.encoding_codec`: the codec of a class (`__bsonic_codec__`, `register_codec()`).
     pub(crate) type_codec: Py<PyAny>,
 }
 
@@ -111,7 +111,7 @@ pub(crate) fn types(py: Python<'_>) -> PyResult<&'static Types> {
             code: class("Code")?,
             min_key: class("MinKey")?,
             max_key: class("MaxKey")?,
-            type_codec: py.import("bsonic.codecs")?.getattr("type_codec")?.unbind(),
+            type_codec: py.import("bsonic.codecs")?.getattr("encoding_codec")?.unbind(),
         })
     })
 }

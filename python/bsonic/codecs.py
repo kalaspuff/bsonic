@@ -36,6 +36,7 @@ application does not own, with :func:`register_codec` (ADR 0040).
 from __future__ import annotations
 
 import datetime as _dt
+import enum
 import threading
 import uuid
 from collections.abc import Mapping
@@ -260,26 +261,30 @@ _REGISTERING: Final = threading.Lock()
 _MISSING: Final = object()
 
 
+def _lookup(cls: type) -> Codec[Any] | None:
+    """The codec of the class ``cls`` as declared: its own or registered one, else its nearest base's."""
+    registered = _registered
+    for klass in type.__getattribute__(cls, "__mro__"):
+        own = type.__getattribute__(klass, "__dict__").get("__bsonic_codec__", _MISSING)
+        if own is not _MISSING:
+            return own
+        codec = registered.get(klass)
+        if codec is not None:
+            return codec
+    return None
+
+
 def type_codec(cls: type) -> Codec[Any] | None:
     """The codec of the class ``cls``: its own ``__bsonic_codec__`` or registered one, else its nearest base's.
 
     A class that declares ``__bsonic_codec__ = None`` has none (nor its subclasses, unless they
-    declare one). The Rust encoder calls this for a value that it would otherwise refuse.
+    declare one). Model classes call this as they resolve their fields.
 
     Raises:
         TypeError: The class is one that bsonic stores itself (a ``str`` subclass, an ``Enum``, a
             document class, ...), which a codec of its type would store in two ways.
     """
-    registered = _registered
-    codec: Any = None
-    for klass in type.__getattribute__(cls, "__mro__"):
-        own = type.__getattribute__(klass, "__dict__").get("__bsonic_codec__", _MISSING)
-        if own is not _MISSING:
-            codec = own
-            break
-        codec = registered.get(klass)
-        if codec is not None:
-            break
+    codec = _lookup(cls)
     if codec is None:
         return None
     stored = _stored_by_bsonic(cls)
@@ -289,6 +294,26 @@ def type_codec(cls: type) -> Codec[Any] | None:
             f"in two ways (as {stored} in documents without a model); drop its __bsonic_codec__, and give the fields "
             "that need another form field(codec=...)"
         )
+    return codec
+
+
+#: Of the classes bsonic stores itself, those whose values reach :func:`encoding_codec`: the Rust
+#: encoder stores (or refuses with a message of its own) every other one before it asks.
+_REACHING: Final = (enum.Enum, _dt.timedelta)
+
+
+def encoding_codec(cls: type) -> Codec[Any] | None:
+    """:func:`type_codec` for the Rust encoder, which calls it for each value it would otherwise refuse.
+
+    It runs once per value (a bulk insert, a long ``$in`` list), so it checks only the classes
+    bsonic stores itself that the encoder has not stored already.
+
+    Raises:
+        TypeError: As :func:`type_codec`.
+    """
+    codec = _lookup(cls)
+    if codec is not None and issubclass(cls, _REACHING):
+        return type_codec(cls)  # raises, naming what bsonic stores it as
     return codec
 
 
@@ -360,7 +385,6 @@ def register_codec[T](cls: type[T], codec: Codec[T]) -> None:
 def _stored_by_bsonic(cls: type) -> str | None:
     """What bsonic stores the values of ``cls`` as without a codec (``"str"``), or ``None`` for other classes."""
     import decimal
-    import enum
     import re
 
     from bsonic._core import EncodedValue, RawDocument, Ref
@@ -407,6 +431,17 @@ def _resolved_elsewhere(cls: type) -> list[str]:
     seen: set[type] = set()
     for model in _model_classes():
         for owner, field, held in kind_classes(model, seen):
-            if issubclass(held, cls):
+            if issubclass(held, cls) and not _keeps_its_codec(held, cls):
                 found.append(f"{owner.__name__}.{field}")
     return found
+
+
+def _keeps_its_codec(held: type, cls: type) -> bool:
+    """Whether a subclass ``held`` of ``cls`` has a codec (its own or a closer base's) that wins over one of ``cls``."""
+    registered = _registered
+    for klass in type.__getattribute__(held, "__mro__"):
+        if klass is cls:
+            return False
+        if "__bsonic_codec__" in type.__getattribute__(klass, "__dict__") or klass in registered:
+            return True  # (``__bsonic_codec__ = None`` too: the class keeps having none)
+    return False

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+from datetime import timedelta
 from typing import Annotated, Any, ClassVar
 
 import pytest
@@ -525,3 +526,35 @@ def test_register_codec_after_a_pydantic_model_stored_the_type_as_pydantic_dumps
     assert schema_of(Tagged).fields["inside"].type.name == "Inside | None"
     with pytest.raises(TypeError, match=r"Inside\.tags stores Tag values in another way, since its class was created"):
         bsonic.register_codec(Tag, bsonic.Codec())
+
+
+def test_register_codec_of_a_base_leaves_alone_the_subclasses_that_keep_their_own_codec() -> None:
+    class Base:
+        pass
+
+    class Registered(Base):
+        pass
+
+    class Declared(Base):
+        __bsonic_codec__ = bsonic.Codec()
+
+    class Plain(Base):
+        pass
+
+    bsonic.register_codec(Registered, bsonic.Codec())
+
+    class Holds(bsonic.Model, collection="type_codec_holds"):
+        registered: Attr[Registered]
+        declared: Attr[list[Declared]]
+
+    bsonic.register_codec(Base, bsonic.Codec())  # neither field changes: each keeps its own codec
+    assert type_codec(Plain) is type_codec(Base)
+    assert schema_of(Holds).fields["registered"].type.kind[3] is type_codec(Registered)
+
+
+def test_a_timedelta_with_a_codec_of_its_type_is_refused_in_documents_without_a_model() -> None:
+    class Span(timedelta):
+        __bsonic_codec__ = FOREIGN
+
+    with pytest.raises(InvalidDocumentError, match="bsonic stores timedelta values itself"):
+        _core.encode({"span": Span(seconds=1)})

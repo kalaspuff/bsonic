@@ -75,7 +75,7 @@ client's codec options), and ODMs built on it inherit that.
 * **Documents without a model encode instances through it.** The Rust encoder of plain values
   (`client.collection(...)`'s documents, filters and updates, `bsonic.raw_filter()`,
   `bsonic.raw_update()`, pipeline stages, `bsonic.F(...)` paths and `Any` fields) calls
-  `codecs.type_codec(type(value))` only for a value it would otherwise refuse, after every type it
+  `codecs.encoding_codec(type(value))` only for a value it would otherwise refuse, after every type it
   stores itself: values of other types pay nothing, and a value of a class with no codec is refused
   as before, never stringified. It runs the codec's `validate()` then `encode()`, and writes what
   `encode()` returns. Reads of plain documents stay plain BSON: nothing guesses a class from a

@@ -327,7 +327,7 @@ defaults, and the plans of the documents it embeds ([ADR 0010](adr/0010-models-i
 * **Codecs of types** (`__bsonic_codec__` on a class, `bsonic.register_codec()`;
   [ADR 0040](adr/0040-codecs-declared-once-per-type.md)): the schema gives a field of such a
   class, at any depth, the spec that a field's own codec makes, so the plans encode and decode it
-  and typed conditions encode their values through it. `codec.rs` calls `codecs.type_codec()` for
+  and typed conditions encode their values through it. `codec.rs` calls `codecs.encoding_codec()` for
   a value that it would otherwise refuse (documents without a model, `Any` values), and encodes
   what the codec returns with keys checked. The registry (`_registered` in `codecs.py`) is the
   third piece of module state bsonic keeps on purpose, after the default client and the delete
