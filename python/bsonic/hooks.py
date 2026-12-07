@@ -189,8 +189,8 @@ def check_hook(point: HookPoint, model: type | None, function: object, name: str
     """The hook :meth:`Client.hook` registers, checked (its point, model and name too: :func:`check_target`).
 
     Raises:
-        TypeError: ``function`` is not callable or has no name to take, or an ``after_load`` hook
-            is a coroutine function.
+        TypeError: ``function`` is not callable, cannot be called with ``(instance, context)`` or
+            has no name to take, or an ``after_load`` hook is a coroutine function.
     """
     check_target(point, model, name)
     if not callable(function):
@@ -204,6 +204,19 @@ def check_hook(point: HookPoint, model: type | None, function: object, name: str
                 f"client.hook({point!r}, ...): {function!r} has no __name__; give it the name that "
                 "without_hooks() knows it by: client.hook(..., name='audit')"
             )
+    try:
+        signature = inspect.signature(function, follow_wrapped=False)  # what is called, not what it wraps
+    except (TypeError, ValueError):  # a callable whose signature Python cannot tell: called as it is
+        signature = None
+    if signature is not None:
+        try:
+            signature.bind(None, None)
+        except TypeError:
+            raise TypeError(
+                f"client.hook({point!r}, ...): {name} takes {signature}, and a client hook is called with "
+                "(instance, context): add the context parameter (def hook(instance, context: bsonic.HookContext)), "
+                "or give it a default"
+            ) from None
     if point == "after_load" and inspect.iscoroutinefunction(function):
         raise TypeError(
             f"client.hook('after_load', ...): {name} is async, and after_load hooks are synchronous (they run as "
