@@ -65,6 +65,10 @@ class Int64(int):
 class Binary:
     """Binary data with a BSON subtype other than 0 (``bytes``) and 4 (``uuid.UUID``).
 
+    Documents without a model read any other subtype as one. A model field of this type
+    (``Attr[bsonic.Binary]``) stores and reads every subtype, 0 and 4 included, with
+    ``field(subtype=..., min_length=..., max_length=...)`` to constrain them.
+
     Attributes:
         data: The bytes.
         subtype: The BSON binary subtype (0-255; 3 is the legacy UUID representation, 5 MD5,

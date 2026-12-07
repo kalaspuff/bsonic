@@ -363,6 +363,15 @@ impl<'py> Encoder<'py> {
                 Ok(bytes) => self.binary(bytes.as_bytes(), 0),
                 Err(_) => Err(expected(kind, value)),
             },
+            Kind::Binary if value.is_instance(types.binary.bind(py)).map_err(python)? => {
+                let data = value.getattr(intern!(py, "data")).map_err(python)?;
+                let data = data.cast::<PyBytes>().map_err(|_| refuse("Binary.data must be bytes"))?;
+                let subtype = value
+                    .getattr(intern!(py, "subtype"))
+                    .and_then(|subtype| subtype.extract::<u8>())
+                    .map_err(|_| refuse("Binary.subtype must be an int from 0 to 255"))?;
+                self.binary(data.as_bytes(), subtype)
+            }
             Kind::DateTime if value.is_instance_of::<PyDateTime>() => self.datetime(value),
             Kind::Date if value.is_instance_of::<PyDate>() && !value.is_instance_of::<PyDateTime>() => {
                 let date = value.cast::<PyDate>().map_err(|error| python(error.into()))?;
@@ -529,6 +538,7 @@ fn accepts(py: Python<'_>, kind: &Kind, value: &Bound<'_, PyAny>, strict: bool) 
         Kind::Decimal => value.is_instance(types.decimal.bind(py))? || (!strict && is_int(value)),
         Kind::Bool => value.is_instance_of::<PyBool>(),
         Kind::Bytes => value.is_instance_of::<PyBytes>(),
+        Kind::Binary => value.is_instance(types.binary.bind(py))?,
         Kind::DateTime => value.is_instance_of::<PyDateTime>(),
         Kind::Date => value.is_instance_of::<PyDate>() && !value.is_instance_of::<PyDateTime>(),
         Kind::Uuid => value.is_instance(types.uuid.bind(py))?,

@@ -128,6 +128,21 @@ async def ids_of_other_names(client: bsonic.Client, item: Item, member: Member) 
     Item(sku=1, name="Lamp")  # type: ignore[arg-type]
 
 
+# ---- binary data with a subtype -------------------------------------------------------------------
+
+
+class Attachment(bsonic.PydanticModel, collection="attachments"):
+    data: bsonic.Binary
+    digest: Annotated[bsonic.Binary | None, bsonic.BinaryOptions(subtype=5, max_length=16)] = None
+
+
+def binary(attachment: Attachment) -> None:
+    assert_type(attachment.data, bsonic.Binary)
+    assert_type(attachment.digest, bsonic.Binary | None)
+    assert_type(Attachment(data=bsonic.Binary(b"x", 5)), Attachment)
+    bsonic.BinaryOptions(subtype="5")  # type: ignore[arg-type]
+
+
 # ---- datetimes stored as epoch milliseconds ------------------------------------------------------
 
 

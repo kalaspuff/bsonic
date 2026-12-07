@@ -815,3 +815,109 @@ def test_the_path_of_an_error_in_a_deeply_nested_document_is_cut_in_the_middle()
     assert "more levels)…" in str(unread.value)
     assert len(str(unread.value)) < 200
     assert len(unread.value.errors[0].path) > 200  # the attribute keeps the whole path
+
+
+class Blobs(bsonic.Document):
+    """Binary fields: any subtype, one subtype, a few, and with lengths."""
+
+    any_data: Attr[Binary] = field(default=Binary(b""))
+    digest: Attr[Binary] = field(default=Binary(b"\x00" * 16, 5), subtype=5, min_length=16, max_length=16)
+    custom: Attr[Binary | None] = field(default=None, subtype=(0, 128, 255))
+    many: Attr[list[Binary]] = field(default_factory=list)
+    unique: Attr[set[Binary]] = field(default_factory=set)
+
+
+@pytest.mark.parametrize("subtype", [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 0x80, 0xFF])
+@pytest.mark.parametrize("data", [b"", b"x", b"\x00" * 16, b"\xff" * 300])
+def test_binary_fields_keep_the_subtype_and_the_data(subtype: int, data: bytes) -> None:
+    value = Binary(data, subtype)
+    blobs = Blobs(any_data=value, many=[value], unique={value})
+    back = round_trip(blobs)
+    assert back.any_data == value
+    assert type(back.any_data) is Binary
+    assert back.many == [value]
+    assert back.unique == {value}
+
+
+def test_a_binary_field_reads_subtypes_that_bytes_and_uuids_would_refuse() -> None:
+    document = _core.encode({"any_data": Binary(b"abc", 0), "many": [Binary(b"", 4), Binary(b"\x00" * 16, 4)]})
+    read_back = read(Blobs, document)
+    assert read_back.any_data == Binary(b"abc", 0)  # a Binary, not bytes: the field's type says what a read gives
+    assert read_back.many == [Binary(b"", 4), Binary(b"\x00" * 16, 4)]  # not UUIDs
+
+
+def test_binary_is_stored_as_binary_data_of_its_subtype() -> None:
+    encoded = bytes(_core.encode_model(Blobs.__bsonic_plan__, Blobs(any_data=Binary(b"abc", 128))))
+    assert b"\x05any_data\x00\x03\x00\x00\x00\x80abc" in encoded
+    old = bytes(_core.encode_model(Blobs.__bsonic_plan__, Blobs(any_data=Binary(b"abc", 2))))
+    assert b"\x05any_data\x00\x07\x00\x00\x00\x02\x03\x00\x00\x00abc" in old  # the old subtype repeats its length
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("any_data", b"abc", r"expected Binary, got bytes: wrap it as bsonic\.Binary\(data, subtype\)"),
+        ("any_data", bytearray(b"abc"), r"expected Binary, got bytearray"),
+        ("any_data", "abc", "expected Binary, got str"),
+        ("any_data", None, "expected Binary, got None"),
+        ("any_data", uuid.UUID(int=1), "expected Binary, got UUID"),
+        ("digest", Binary(b"\x00" * 16, 4), "must have the binary subtype 5, got subtype 4"),
+        ("digest", Binary(b"\x00" * 15, 5), "must have a length of at least 16"),
+        ("digest", Binary(b"\x00" * 17, 5), "must have a length of at most 16"),
+        ("custom", Binary(b"", 5), "must have the binary subtype 0 or 128 or 255, got subtype 5"),
+        ("many", [b"abc"], "expected Binary, got bytes"),
+    ],
+)
+def test_binary_assignment_refuses_other_types_subtypes_and_lengths(name: str, value: Any, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        Blobs(**{name: value})
+    blobs = Blobs()
+    with pytest.raises(ValidationError, match=message):
+        setattr(blobs, name, value)
+
+
+def test_binary_accepts_what_its_options_allow() -> None:
+    blobs = Blobs(digest=Binary(b"\x01" * 16, 5), custom=Binary(b"x", 128))
+    assert round_trip(blobs) == blobs
+    assert Blobs(custom=None).custom is None
+
+
+def test_the_subtype_option_is_for_binary_fields_and_takes_subtypes() -> None:
+    with pytest.raises(TypeError, match=r"subtype= is for bsonic\.Binary fields"):
+
+        class Wrong(bsonic.Document):
+            data: Attr[bytes] = field(subtype=5)
+
+    for bad in (256, -1, "5", (), True, [5, 300]):
+        with pytest.raises(TypeError, match="subtype must be an int from 0 to 255"):
+            field(subtype=bad)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="max_length must be"):
+        bsonic.BinaryOptions(max_length=-1)
+
+
+def test_reads_do_not_check_subtypes_or_lengths_as_they_do_not_check_other_constraints() -> None:
+    document = _core.encode({"digest": Binary(b"\x00", 7)})
+    assert read(Blobs, document).digest == Binary(b"\x00", 7)
+
+
+def test_reads_refuse_binary_fields_that_hold_other_bson_types() -> None:
+    for stored_value in ("abc", 5, None):
+        with pytest.raises(DocumentDecodeError, match="any_data: expected Binary"):
+            decode(Blobs, {"any_data": stored_value})
+
+
+class BlobModel(bsonic.Model, collection="blob_models"):
+    data: Attr[Binary]
+
+
+def test_conditions_and_updates_on_binary_fields_compare_binary_values() -> None:
+    def stored_form(value: Any) -> Any:
+        return _core.decode(_core.encode(value))
+
+    assert stored_form(compile_filter(BlobModel.data == Binary(b"abc", 5), BlobModel)) == {
+        "data": {"$eq": Binary(b"abc", 5)}
+    }
+    with pytest.raises(ValidationError, match="expected Binary, got bytes"):
+        _ = BlobModel.data == b"abc"  # type: ignore[comparison-overlap]
+    update = compile_update([BlobModel.data.set(Binary(b"x", 128))], BlobModel).update
+    assert stored_form(update) == {"$set": {"data": Binary(b"x", 128)}}

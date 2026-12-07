@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, overload
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
     from datetime import datetime
 
     from bsonic.codecs import Codec
@@ -78,6 +78,22 @@ type OnDeleteRule = Literal["ignore", "cascade", "nullify", "deny", "pull"]
 ON_DELETE: Final = ("ignore", "cascade", "nullify", "deny", "pull")
 
 
+def check_subtype(subtype: int | Iterable[int] | None) -> tuple[int, ...] | None:
+    """The binary subtypes of ``subtype=``, as a tuple (``None``: any).
+
+    Raises:
+        TypeError: Not an int from 0 to 255, or several of them.
+    """
+    if subtype is None:
+        return None
+    items = (subtype,) if isinstance(subtype, int) else tuple(subtype) if not isinstance(subtype, str) else ()
+    if not items or not all(
+        isinstance(item, int) and not isinstance(item, bool) and 0 <= item <= 255 for item in items
+    ):
+        raise TypeError(f"subtype must be an int from 0 to 255, or several of them, got {subtype!r}")
+    return items
+
+
 def check_on_delete(value: object, where: str) -> OnDeleteRule:
     """``value`` as a delete rule, or ``TypeError`` naming ``where`` (``field()``, ``bsonic.OnDelete()``)."""
     if not isinstance(value, str) or value not in ON_DELETE:
@@ -118,6 +134,7 @@ class FieldInfo:
         "role",
         "secret",
         "stored_name",
+        "subtype",
         "unique",
         "validators",
     )
@@ -134,6 +151,7 @@ class FieldInfo:
         index: bool = False,
         min_length: int | None = None,
         max_length: int | None = None,
+        subtype: int | Iterable[int] | None = None,
         pattern: str | None = None,
         ge: Any = None,
         gt: Any = None,
@@ -173,6 +191,7 @@ class FieldInfo:
         self.index = index
         self.min_length = min_length
         self.max_length = max_length
+        self.subtype = check_subtype(subtype)
         self.pattern = pattern
         self.ge = ge
         self.gt = gt
@@ -213,6 +232,7 @@ def field(
     index: bool = False,
     min_length: int | None = None,
     max_length: int | None = None,
+    subtype: int | Iterable[int] | None = None,
     pattern: str | None = None,
     ge: Any = None,
     gt: Any = None,
@@ -242,8 +262,12 @@ def field(
         unique: No two documents may have the same value (a unique index, created by
             ``client.ensure_indexes()``).
         index: Index the field (``ensure_indexes()`` creates it).
-        min_length: The least length of strings, bytes, lists, sets and dicts.
+        min_length: The least length of strings, bytes, lists, sets and dicts (of a
+            :class:`bsonic.Binary`: its data).
         max_length: The greatest length.
+        subtype: For a :class:`bsonic.Binary` field: the binary subtype it accepts (``5`` for MD5
+            digests, ``128`` and up for your own), or several (``subtype=(0, 128)``). Reads do not
+            check it, as they do not check lengths.
         pattern: A regular expression that strings must match as a whole.
         ge: Values must be greater than or equal to this.
         gt: Values must be greater than this.
@@ -282,6 +306,7 @@ def field(
         index=index,
         min_length=min_length,
         max_length=max_length,
+        subtype=subtype,
         pattern=pattern,
         ge=ge,
         gt=gt,
@@ -629,6 +654,62 @@ class Version:
 @dataclass(frozen=True, slots=True)
 class TTL:
     """Marks the ``datetime`` (or ``datetime | None``) that expires a pydantic model's document (:func:`ttl`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class BinaryOptions:
+    """The subtype and the length of the data that a :class:`bsonic.Binary` field of a pydantic model accepts.
+
+    The marker of ``field(subtype=..., min_length=..., max_length=...)`` for a field of
+    ``bsonic.Binary`` (or ``bsonic.Binary | None``): pydantic validates values with it, and
+    ``bsonic.path()`` conditions and updates guard them::
+
+        class Document(bsonic.PydanticModel, collection="documents"):
+            digest: Annotated[bsonic.Binary, bsonic.BinaryOptions(subtype=5, min_length=16, max_length=16)]
+
+    Attributes:
+        subtype: The binary subtype (0-255), or several of them (``None``: any).
+        min_length: The least length of the data.
+        max_length: The greatest length of the data.
+    """
+
+    subtype: int | Iterable[int] | None = None
+    min_length: int | None = None
+    max_length: int | None = None
+
+    def __post_init__(self) -> None:
+        check_subtype(self.subtype)
+        for name in ("min_length", "max_length"):
+            bound = getattr(self, name)
+            if bound is not None and (not isinstance(bound, int) or isinstance(bound, bool) or bound < 0):
+                raise TypeError(f"{name} must be a non-negative int, got {bound!r}")
+
+    @property
+    def subtypes(self) -> tuple[int, ...] | None:
+        """The subtypes as a tuple."""
+        return check_subtype(self.subtype)
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> Any:
+        """Pydantic's schema of the field: its type's, then a check of the subtype and the length."""
+        from pydantic_core import core_schema
+
+        from bsonic.types import Binary
+
+        subtypes, least, most = self.subtypes, self.min_length, self.max_length
+
+        def check(value: Any) -> Any:
+            if not isinstance(value, Binary):
+                return value
+            if subtypes is not None and value.subtype not in subtypes:
+                shown = " or ".join(str(subtype) for subtype in subtypes)
+                raise ValueError(f"must have the binary subtype {shown}, got subtype {value.subtype}")
+            if least is not None and len(value.data) < least:
+                raise ValueError(f"must have a length of at least {least}")
+            if most is not None and len(value.data) > most:
+                raise ValueError(f"must have a length of at most {most}")
+            return value
+
+        return core_schema.no_info_after_validator_function(check, handler(source))
 
 
 @dataclass(frozen=True, slots=True)

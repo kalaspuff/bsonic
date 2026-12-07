@@ -363,6 +363,38 @@ async def test_a_uuid_is_found_by_its_text_and_decimals_sort_by_value(models: bs
     assert [token.amount for token in ordered] == [Decimal(-1), Decimal("9.5"), Decimal(10)]  # not "10" < "9.5"
 
 
+class Attachment(bsonic.Model, collection="attachments"):
+    name: Attr[str]
+    data: Attr[bsonic.Binary]
+    digest: Attr[bsonic.Binary | None] = field(default=None, subtype=5, min_length=16, max_length=16)
+
+
+async def test_binary_fields_keep_their_subtypes_on_the_server(models: bsonic.Client) -> None:
+    repository = models.model(Attachment)
+    first = await repository.create(
+        Attachment(name="a", data=bsonic.Binary(b"abc", 0x80), digest=bsonic.Binary(b"\x01" * 16, 5))
+    )
+    await repository.create(Attachment(name="b", data=bsonic.Binary(b"abc", 0)))
+    await repository.create(Attachment(name="c", data=bsonic.Binary(b"\x00" * 16, 4)))
+    stored = await repository.get_or_raise(first.id)
+    assert stored.data == bsonic.Binary(b"abc", 0x80)
+    assert stored.digest == bsonic.Binary(b"\x01" * 16, 5)
+    # The subtype is part of the value: the same bytes of another subtype are another value.
+    found = await repository.find(Attachment.data == bsonic.Binary(b"abc", 0x80)).all()
+    assert [attachment.name for attachment in found] == ["a"]
+    found = await repository.find(Attachment.data == bsonic.Binary(b"abc", 0)).all()
+    assert [attachment.name for attachment in found] == ["b"]
+    # save() sends the change of a subtype, which keeps the data.
+    stored.data = bsonic.Binary(b"abc", 0x81)
+    await stored.save()
+    assert (await repository.get_or_raise(first.id)).data == bsonic.Binary(b"abc", 0x81)
+    raw = await models.collection("attachments").find_one({"name": "c"})
+    assert raw is not None
+    assert raw["data"] == bsonic.Binary(b"\x00" * 16, 4) or raw["data"] == uuid.UUID(
+        int=0
+    )  # as documents without a model read it
+
+
 class Nested(bsonic.Model, collection="nested_hosts"):
     name: Attr[str] = field(default="")
     extra: Attr[dict[str, object]] = field(default_factory=dict)

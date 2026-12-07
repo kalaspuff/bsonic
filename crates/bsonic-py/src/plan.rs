@@ -169,6 +169,8 @@ pub enum Kind {
     Bool,
     /// `bytes`: binary data of subtype 0.
     Bytes,
+    /// `bsonic.Binary`: binary data of any subtype, read with its subtype.
+    Binary,
     /// `datetime`: a date, read as an aware datetime in UTC.
     DateTime,
     /// `date`: a date at midnight UTC.
@@ -221,6 +223,7 @@ impl Kind {
                 "float" => Self::Float,
                 "bool" => Self::Bool,
                 "bytes" => Self::Bytes,
+                "binary" => Self::Binary,
                 "datetime" => Self::DateTime,
                 "date" => Self::Date,
                 "timedelta" => Self::TimeDelta,
@@ -319,7 +322,7 @@ impl Kind {
             Self::Float => vec![DOUBLE],
             Self::Decimal => vec![DECIMAL128],
             Self::Bool => vec![BOOLEAN],
-            Self::Bytes | Self::Uuid => vec![BINARY],
+            Self::Bytes | Self::Binary | Self::Uuid => vec![BINARY],
             Self::DateTime | Self::Date => vec![DATETIME],
             Self::ObjectId => vec![OBJECT_ID],
             Self::Enum(choices) | Self::Literal(choices) => {
@@ -351,6 +354,7 @@ impl Kind {
             Self::Float => "float".to_owned(),
             Self::Bool => "bool".to_owned(),
             Self::Bytes => "bytes".to_owned(),
+            Self::Binary => "Binary".to_owned(),
             Self::DateTime => "datetime".to_owned(),
             Self::Date => "date".to_owned(),
             Self::TimeDelta => "timedelta".to_owned(),
@@ -510,6 +514,7 @@ impl Kind {
             | Self::Float
             | Self::Bool
             | Self::Bytes
+            | Self::Binary
             | Self::DateTime
             | Self::Date
             | Self::TimeDelta

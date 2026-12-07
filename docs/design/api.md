@@ -300,6 +300,7 @@ The annotation decides the BSON type ([BSON types][bson-types]):
 | `Decimal` | decimal128 (34 digits; more are refused) | int32, int64 |
 | `bool` | boolean | |
 | `bytes` | binary, subtype 0 | |
+| `bsonic.Binary` | binary, the value's subtype | any subtype |
 | `datetime` | date: milliseconds since 1970, UTC. Naive datetimes are refused, and values are truncated to the millisecond. | read back aware, in UTC |
 | `date` | date at midnight UTC | |
 | `timedelta` | int64 milliseconds | int32 |

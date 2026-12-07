@@ -154,6 +154,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 | `datetime` | UTC datetime, to the millisecond; naive datetimes are refused |
 | `date`, `timedelta` | UTC datetime at midnight, 64-bit integer of milliseconds |
 | `UUID`, `bsonic.ObjectId` | binary (subtype 4), ObjectId |
+| `bsonic.Binary(data, subtype)` | binary of that subtype, read back with it (`field(subtype=5, max_length=16)` constrains it; pydantic: `bsonic.BinaryOptions(...)`) |
 | `Enum` of `str`/`int`/`bool` values, `Literal[...]` | the value |
 | `list[T]`, `tuple[T, ...]`, `set[T]`, `frozenset[T]` | array (list and tuple fields take lists and tuples; set fields take any of the four) |
 | `dict[str, T]` | document (keys may not be empty, start with `$` or contain `.`) |

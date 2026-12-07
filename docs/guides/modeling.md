@@ -55,7 +55,8 @@ Annotate each field `Attr[T]`, and give it options with `field()`:
 | `default=`, `default_factory=` | The value when the constructor gets none, and when a stored document lacks the field. A mutable default (a list, a dict, a document) is copied for each instance. |
 | `stored_name=` | The key the field is stored under (default: its name). It cannot be empty, start with `$` or contain `.`. |
 | `read_names=` | Keys the field was stored under before a rename (see [Changing shapes](#changing-shapes)). |
-| `min_length=`, `max_length=` | Lengths of strings, bytes, lists, sets and dicts. |
+| `min_length=`, `max_length=` | Lengths of strings, bytes, lists, sets and dicts (of a `Binary`: its data). |
+| `subtype=` | For a `bsonic.Binary` field: the binary subtype it accepts, one (`subtype=5`) or several (`subtype=(0, 128)`). |
 | `pattern=` | A regular expression that strings must match as a whole. |
 | `ge=`, `gt=`, `le=`, `lt=` | Bounds of numbers, dates and other ordered values. |
 | `validators=` | Callables `value -> value` that check, and may normalize, a value; they raise `ValueError`. |
@@ -90,6 +91,7 @@ A field's annotation decides how its values are stored:
 | `Decimal` | decimal128 | `int` |
 | `bool` | boolean | |
 | `bytes` | binary (subtype 0) | `bytearray`, `memoryview` |
+| `bsonic.Binary` | binary of the value's subtype (0 to 255), read back as a `Binary` with the subtype it was stored with | |
 | `datetime` | UTC datetime | aware datetimes in any time zone (converted to UTC) |
 | `date` | UTC datetime at midnight | |
 | `timedelta` | 64-bit integer of milliseconds | |

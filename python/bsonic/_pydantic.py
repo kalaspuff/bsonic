@@ -109,6 +109,7 @@ from bsonic._schema import (
 from bsonic.attributes import (
     MISSING,
     TTL,
+    BinaryOptions,
     CreatedAt,
     FieldInfo,
     Id,
@@ -355,6 +356,8 @@ def _field_info(model: type, name: str, field: PydanticFieldInfo, *, is_model: b
             options["codec"] = marker.codec
         elif isinstance(marker, OnDelete):
             options["on_delete"] = marker.rule
+        elif isinstance(marker, BinaryOptions):
+            options["subtype"] = marker.subtype
         elif isinstance(marker, _MARKERS):
             marked = _ROLES[type(marker)]
             if role is not None and role != marked:
@@ -393,6 +396,10 @@ def _bounds(metadata: list[Any]) -> dict[str, Any]:
                 items.append(annotated_types.MaxLen(item.max_length))
         elif isinstance(item, annotated_types.GroupedMetadata):
             items = list(item)
+        elif isinstance(item, BinaryOptions):
+            items = [annotated_types.MinLen(item.min_length or 0)]
+            if item.max_length is not None:
+                items.append(annotated_types.MaxLen(item.max_length))
         else:
             items = [item]
         for constraint in items:
@@ -569,7 +576,7 @@ def _metadata_problem(item: object) -> str | None:
     and constraints, which are checked when values are set (as native models' are) rather than
     on reads.
     """
-    if item is None or isinstance(item, (*_MARKERS, *_INERT)):
+    if item is None or isinstance(item, (*_MARKERS, *_INERT, BinaryOptions)):
         return None
     if isinstance(item, StringConstraints):
         changes = [name for name in _TRANSFORMS if getattr(item, name, None)]

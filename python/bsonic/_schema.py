@@ -33,6 +33,7 @@ from bsonic._delete_rules import check_fields
 from bsonic.attributes import MISSING, FieldInfo, Role
 from bsonic.codecs import EpochMillisCodec, type_codec
 from bsonic.errors import FieldError, problem_text, validation_error
+from bsonic.types import Binary
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -286,6 +287,14 @@ def _check_bytes(value: Any) -> bytes:
     raise ValueError(f"expected bytes, got {_got(value)}")
 
 
+def _check_binary(value: Any) -> Binary:
+    if isinstance(value, Binary):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raise ValueError(f"expected Binary, got {_got(value)}: wrap it as bsonic.Binary(data, subtype)")
+    raise ValueError(f"expected Binary, got {_got(value)}")
+
+
 def _check_datetime(value: Any) -> _dt.datetime:
     if not isinstance(value, _dt.datetime):
         raise ValueError(f"expected datetime, got {_got(value)}")
@@ -368,6 +377,8 @@ def exact_test(spec: TypeSpec, value: str, bind: Callable[[Any], str]) -> str | 
         return f"({value} is True or {value} is False)"
     if check is _check_bytes:
         return f"{of} is {bind(bytes)}"
+    if check is _check_binary:
+        return f"{of} is {bind(Binary)}"
     if check is _check_object_id:
         return f"{of} is {bind(ObjectId)}"
     if check is _check_datetime:
@@ -406,6 +417,9 @@ _PRIMITIVES: Final[dict[Any, TypeSpec]] = {
         lambda value: isinstance(value, (bytes, bytearray, memoryview)),
         frozenset({"binData"}),
         sized=True,
+    ),
+    Binary: TypeSpec(
+        "Binary", "binary", _check_binary, lambda value: isinstance(value, Binary), frozenset({"binData"}), sized=True
     ),
     _dt.datetime: TypeSpec(
         "datetime", "datetime", _check_datetime, lambda value: isinstance(value, _dt.datetime), frozenset({"date"})
@@ -1326,6 +1340,7 @@ _IMMUTABLE_DEFAULTS: Final = (
     float,
     bool,
     bytes,
+    Binary,
     Decimal,
     _dt.datetime,
     _dt.date,
@@ -1407,6 +1422,13 @@ class FieldSpec:
         return f"FieldSpec({self.name}: {self.type.name})"
 
 
+def _is_binary(spec: TypeSpec) -> bool:
+    """Whether the type is ``Binary`` or ``Binary | None``."""
+    if spec.form == "optional" and spec.inner is not None:
+        spec = spec.inner
+    return spec.kind == "binary"
+
+
 def _constrained(spec: TypeSpec, info: FieldInfo, where: str) -> Callable[[Any], Any]:
     """The field's check: its type's, then its constraints and validators (``None`` passes them)."""
     checks: list[Callable[[Any], Any]] = []
@@ -1416,7 +1438,7 @@ def _constrained(spec: TypeSpec, info: FieldInfo, where: str) -> Callable[[Any],
         least, most = info.min_length, info.max_length
 
         def lengths(value: Any) -> Any:
-            length = len(value)
+            length = len(value.data) if type(value) is Binary else len(value)
             if least is not None and length < least:
                 raise ValueError(f"must have a length of at least {least}")
             if most is not None and length > most:
@@ -1424,6 +1446,18 @@ def _constrained(spec: TypeSpec, info: FieldInfo, where: str) -> Callable[[Any],
             return value
 
         checks.append(lengths)
+    if info.subtype is not None:
+        if not _is_binary(spec):
+            raise TypeError(f"{where}: subtype= is for bsonic.Binary fields")
+        allowed = info.subtype
+
+        def subtypes(value: Binary) -> Binary:
+            if value.subtype not in allowed:
+                shown = " or ".join(str(subtype) for subtype in allowed)
+                raise ValueError(f"must have the binary subtype {shown}, got subtype {value.subtype}")
+            return value
+
+        checks.append(subtypes)
     if info.pattern is not None:
         if spec.name not in ("str", "str | None"):
             raise TypeError(f"{where}: pattern= is for str fields")
