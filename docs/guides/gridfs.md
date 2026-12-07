@@ -123,12 +123,15 @@ async with avatars.download(file_id) as download:
 image = await avatars.read(file_id)                    # the whole file, in memory
 ```
 
-A download reads the files document, then the chunks about 8 MiB at a time, and checks each
-against the files document: a chunk that is missing, or not the size the file's length and chunk
-size give it, raises `GridFSCorruptFileError` (with the file's `.id` and the chunk's `.n`). Outside
-a session, it reads the next batch while the caller handles one. A download that is not read to
-its end is closed on the server at the end of `async with`, by `await download.close()`, or when it
-is garbage collected. A missing file raises `GridFSFileNotFoundError`, a `DocumentNotFoundError`.
+A download reads the files document, then the chunks about 8 MiB at a time, and checks each against
+the files document: a chunk that is missing, or not the size the file's length and chunk size give
+it, raises `GridFSCorruptFileError` (with the file's `.id` and the chunk's `.n`). Outside a
+session, it reads the next batch while the caller handles one. One task reads a download at a time:
+a read that another task starts while one is in progress raises `RuntimeError`, as an async
+generator's does, rather than share out the chunks; give each task a download of its own. A
+download that is not read to its end is closed on the server at the end of `async with`, by `await
+download.close()`, or when it is garbage collected. A missing file raises
+`GridFSFileNotFoundError`, a `DocumentNotFoundError`.
 
 In a web application, a generator of the chunks is the body of a streaming response (FastAPI's
 and Starlette's `StreamingResponse` take one):
