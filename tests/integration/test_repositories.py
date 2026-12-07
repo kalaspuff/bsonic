@@ -1810,7 +1810,7 @@ async def test_a_cancelled_delete_that_was_applied_returns_none_once_settled(
     assert await users.get(ada.id) is None
 
 
-async def test_a_cancelled_delete_without_returning_that_was_applied_returns_false_once_settled(
+async def test_a_cancelled_delete_without_returning_that_was_applied_returns_true_once_settled(
     models: bsonic.Client, fail_points: FailPoints
 ) -> None:
     users = models.model(User)
@@ -1818,7 +1818,8 @@ async def test_a_cancelled_delete_without_returning_that_was_applied_returns_fal
     event = await cancelled_after_sending(models, fail_points, "delete", lambda: users.delete(ada, returning=False))
     assert event.fields["outcome"] == "applied"
     assert ada.is_loaded
-    assert await users.delete(ada, returning=False) is False  # its earlier delete deleted it
+    # Its earlier delete deleted it: the call returns as if it had (ADR 0027), as batch_delete() counts it.
+    assert await users.delete(ada, returning=False) is True
     assert not ada.is_loaded
     assert await users.get(ada.id) is None
 
