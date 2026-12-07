@@ -465,8 +465,9 @@ class GridFSBucket[I]:
         """Stores a file and returns its id.
 
         The bytes are read from ``data`` a piece at a time and written as chunks, about 8 MiB per
-        ``insert_many``, then the files document, which makes the file visible: the upload holds
-        about 9 MiB of the file at most, whatever its size. An upload whose source raises, or that
+        ``insert_many``, then the files document, which makes the file visible: whatever the size
+        of the file, the process's memory rises by about 30 MiB at most (a batch of chunks, and
+        the driver's copy of it as it is sent). An upload whose source raises, or that
         is cancelled, deletes the chunks it wrote (in a task of its own, which a second
         cancellation leaves running) and raises the source's error; a write that fails raises its
         error and leaves its chunks, which no download finds without a files document, as the

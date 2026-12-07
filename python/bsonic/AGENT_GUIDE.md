@@ -780,8 +780,9 @@ reports = client.gridfs("reports", id_type=str)  # ids of another type: given to
 ```
 
 Files are stored as every driver's GridFS stores them (PyMongo reads them, and the other way
-round). An upload holds about 9 MiB of a file, writes its files document last (a partial file is
-never visible), and deletes its chunks when it is cancelled or its source raises. A model refers to
+round). Memory stays flat whatever the file's size (an upload adds about 30 MiB at its peak, a
+download about 14 MiB); an upload writes its files document last (a partial file is never
+visible), and deletes its chunks when it is cancelled or its source raises. A model refers to
 a file with an `ObjectId` field; deleting the document does not delete the file. The first write of
 an empty bucket creates its indexes; `await bucket.ensure_indexes()` as a deployment step.
 

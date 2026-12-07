@@ -18,8 +18,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   bucket.download(id)` streams a file (or the bytes `start` to `end` of it), `read()` returns it,
   and `download_by_name()`/`read_by_name()` read a revision; `get()` and `find()` return
   `bsonic.GridFSFile` records, and `delete()`, `rename()`, their `_by_name` forms and `drop()`
-  change them. Uploads and downloads stream in the Rust core, about 8 MiB of chunks per command,
-  holding about 9 MiB of an upload and two batches of a download whatever the file's size. The files
+  change them. Uploads and downloads stream in the Rust core, about 8 MiB of chunks per command:
+  whatever the file's size, an upload raises the process's memory by about 30 MiB at its peak and a
+  download by about 14 MiB (PyMongo's: 135 MiB and 28 MiB), at less client CPU per MB. The files
   document is written last, so a partial file is never visible; an upload that is cancelled or
   whose source raises deletes its chunks, and a write that fails leaves them invisible, as the
   specification asks. Ids are `ObjectId` unless the bucket is opened with `id_type=` (`str`, `int`,
