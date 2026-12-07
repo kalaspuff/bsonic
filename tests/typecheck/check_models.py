@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import enum
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, ClassVar, Literal, assert_type
 
@@ -74,6 +74,25 @@ def binaries(blob: Blob) -> None:
     assert_type(blob.digest, bsonic.Binary)
     assert_type(blob.extra, bsonic.Binary | None)
     assert_type(Blob.digest, Attr[bsonic.Binary])
+
+
+class Lease(bsonic.Model, collection="leases"):
+    start: Attr[datetime]
+    days: Attr[int] = field(default=30)
+    end: Attr[datetime] = field(default_factory=lambda values: values["start"] + timedelta(days=values["days"]))
+    renewed: Attr[datetime | None] = bsonic.ttl(default_factory=lambda values: values["end"])
+    reference: Attr[str] = field(default_factory=lambda: "none")
+    token: Attr[uuid.UUID] = field(default_factory=uuid.uuid4)
+    names: Attr[list[str]] = field(default_factory=list)
+    mapping: Attr[dict[str, int]] = field(default_factory=lambda values: dict.fromkeys(values, 1))
+
+
+def defaults() -> None:
+    Lease(start=datetime.now(UTC))
+    assert_type(Lease(start=datetime.now(UTC)).end, datetime)
+    field(default_factory=lambda: 1)
+    field(default_factory=lambda values: values["a"])
+    field(default_factory=lambda values, other: values)  # type: ignore[arg-type]
 
 
 def construction() -> None:

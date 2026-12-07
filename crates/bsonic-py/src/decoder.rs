@@ -815,6 +815,16 @@ impl<'py> Decoder<'py> {
                     Missing::Empty | Missing::Computed => {}
                     Missing::Value(value) => self.values[slot] = Some(value.bind(py).clone()),
                     Missing::Factory(factory) => self.values[slot] = Some(factory.bind(py).call0()?),
+                    Missing::FactoryValues(factory) => {
+                        // The values of the fields before this one, as they read (defaults included).
+                        let earlier = PyDict::new(py);
+                        for (before, other) in fields[..position].iter().enumerate() {
+                            if let Some(value) = &self.values[base + before] {
+                                earlier.set_item(other.name.bind(py), value)?;
+                            }
+                        }
+                        self.values[slot] = Some(factory.bind(py).call1((earlier,))?);
+                    }
                 }
             }
             Ok(())

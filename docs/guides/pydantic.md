@@ -71,7 +71,8 @@ field are markers in its `Annotated[...]`, which pydantic ignores:
 | `bsonic.OnDelete("cascade")` | On a field of references (`bsonic.Ref[Author]`, optional, or a list of them): what a delete of the document it refers to does to the documents that hold it, `"cascade"`, `"nullify"`, `"pull"`, `"deny"` or `"ignore"` ([delete rules](modeling.md#delete-rules), `on_delete=`). |
 | `bsonic.Id()` | The id, stored as `_id` (`id_field()`): the field `id` by default, or the field it marks. |
 
-Pydantic's own options mean what they do for native fields: `default` and `default_factory`,
+Pydantic's own options mean what they do for native fields: `default` and `default_factory` (a factory
+that takes the validated data, `lambda data: ...`, is what native `field(default_factory=...)` takes too),
 `Field(frozen=True)` (pydantic refuses to assign the field, stored or not, with a `ValidationError`
 of type `frozen_field`, and `save()` refuses with a `ValueError` a changed value that arrives
 otherwise, through `model_copy(update=...)` say), `Field(discriminator=...)`, `description`, and
