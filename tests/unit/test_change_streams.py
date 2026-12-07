@@ -238,3 +238,15 @@ async def test_an_event_that_does_not_start_with_its_token_leaves_the_token_wher
     with pytest.raises(bsonic.InvalidResponseError, match=r"its token could not be read"):
         await anext(stream)
     assert stream.resume_token == {"_data": "event-1"}
+
+
+async def test_an_event_whose_token_is_badly_framed_fails_its_own_read_only() -> None:
+    bad = bytearray(unreadable(2))
+    bad[9:13] = (10_000).to_bytes(4, "little")  # the token's length disagrees with the bytes
+    stream = raw_scripted(([encoded(1), bytes(bad), encoded(3)], {"_data": "after-3"}))
+    await stream.start()
+    await anext(stream)
+    with pytest.raises(bsonic.BsonicError):
+        await anext(stream)
+    assert (await anext(stream))["documentKey"] == {"_id": 3}
+    assert stream.resume_token == {"_data": "after-3"}

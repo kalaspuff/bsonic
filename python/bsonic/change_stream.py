@@ -338,7 +338,7 @@ def _event_token(data: bytes) -> ResumeToken | None:
     size = int.from_bytes(data[9:13], "little")
     try:
         return _token(_core.decode(data[9 : 9 + size]))
-    except InvalidResponseError:
+    except BsonicError:  # a length that disagrees with the bytes is refused as another kind of error
         return None
 
 
@@ -350,13 +350,13 @@ def _readable(batch: RawBatch) -> list[Document | _Unreadable]:
     """
     try:
         return list(batch.decode())
-    except InvalidResponseError:
+    except BsonicError:
         pass
     events: list[Document | _Unreadable] = []
     for data in batch.documents():
         try:
             events.append(_core.decode(data))
-        except InvalidResponseError as error:
+        except BsonicError as error:
             token = _event_token(data)
             past = ", and its resume_token is past it" if token is not None else " (its token could not be read)"
             problem = InvalidResponseError(
