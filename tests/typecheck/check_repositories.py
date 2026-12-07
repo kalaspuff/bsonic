@@ -47,6 +47,26 @@ class Card(bsonic.Document):
     age: Attr[int | None] = field(default=None)
 
 
+class SoftRepository(Repository["Soft"]):
+    """Written before its model, which it names as a string."""
+
+    def live(self) -> Query[Soft]:
+        return self.find(Soft.deleted == False)  # noqa: E712
+
+
+class Soft(bsonic.Model, collection="soft", repository=SoftRepository):
+    name: Attr[str]
+    deleted: Attr[bool] = field(default=False)
+
+
+class AnyRepository[M: bsonic.Model](Repository[M]):
+    pass
+
+
+class Shared(bsonic.Model, abstract=True, repository=AnyRepository):
+    name: Attr[str]
+
+
 class UserRepository(Repository[User]):
     async def by_email(self, email: str) -> User | None:
         return await self.find(User.email == email).first()
@@ -85,6 +105,11 @@ async def repositories(client: bsonic.Client, user_id: bsonic.ObjectId) -> None:
     assert_type(users.without_hooks("send_welcome", "audit"), Repository[User])
     assert_type(await UserRepository(client).without_hooks().by_email("a@example.com"), User | None)
     users.without_hooks(1)  # type: ignore[arg-type]
+    # Type checkers cannot tell which repository class a class keyword names: the model's own
+    # repository is seen as the plain one, and its methods are reached through a repository made as such.
+    assert_type(client.model(Soft), Repository[Soft])
+    assert_type(SoftRepository(client, Soft).live(), Query[Soft])
+    assert_type(await Soft.find(client).first(), Soft | None)
     assert_type(await UserRepository(client).by_email("a@example.com"), User | None)
     await users.create(Note(title="a"))  # type: ignore[arg-type]
     await users.save(Note(title="a"))  # type: ignore[arg-type]

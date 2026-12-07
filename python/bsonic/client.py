@@ -833,8 +833,10 @@ class Client:
         """The typed operations of a model on this client: a :class:`~bsonic.Repository`.
 
         ``client.model(User)`` reads, finds and writes ``User`` documents. The client builds it on
-        first use, without I/O, and returns the same one afterwards. ``User.get(client, ...)``,
-        ``User.find(client, ...)`` and ``User.create(client, ...)`` go through it.
+        first use, without I/O, and returns the same one afterwards (an instance of the model's
+        ``repository=`` class when it declares one: type checkers still see a ``Repository[User]``).
+        ``User.get(client, ...)``, ``User.find(client, ...)`` and ``User.create(client, ...)`` go
+        through it.
 
         Example::
 
@@ -852,9 +854,9 @@ class Client:
             return self._repositories[model]
         except (KeyError, TypeError):  # not built yet, or not a class (instances are unhashable)
             pass
-        from bsonic.repository import Repository
+        from bsonic.repository import _repository_class
 
-        built = Repository(self, model)
+        built = _repository_class(model)(self, model)
         with self._lock:
             return self._repositories.setdefault(model, built)
 

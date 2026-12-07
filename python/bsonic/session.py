@@ -207,9 +207,9 @@ class Session:
             return self._repositories[model]
         except (KeyError, TypeError):  # not built yet, or not a class
             pass
-        from bsonic.repository import Repository
+        from bsonic.repository import _repository_class
 
-        built = Repository(self, model)
+        built = _repository_class(model)(self, model)
         return self._repositories.setdefault(model, built)
 
     def _leave(self, fetch: asyncio.Task[Any] | None) -> None:

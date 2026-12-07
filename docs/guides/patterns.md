@@ -12,7 +12,7 @@ appear.
 <!-- check -->
 ```python
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import bsonic
 from bsonic import Attr, field
@@ -179,12 +179,35 @@ before it ends. Things to design for:
 ## Soft deletes
 
 A soft delete marks a document as deleted instead of removing it, so that it can come back or be
-audited. Declare the marker, put the filter that leaves out deleted documents in one place (a
-repository of your own), and make deleting a write of that marker:
+audited. Declare the marker, and put the filter that leaves out deleted documents in one place: a
+repository of your own that the model names with `repository=`, so that `Account.find()`,
+`Account.get()` and `client.model(Account)` all use it, and no call site has to remember to:
 
 <!-- check -->
 ```python
-class Account(bsonic.Model, collection="accounts"):
+from typing import override
+
+
+class AccountRepository(bsonic.Repository["Account"]):
+    """Every read of an account leaves out the soft-deleted ones."""
+
+    @override
+    def find(self, *conditions: bsonic.Condition | bool) -> "bsonic.Query[Account]":
+        return super().find(Account.deleted == False, *conditions)  # noqa: E712
+
+    @override
+    async def get(self, id: Any, /, **shard_key: Any) -> "Account | None":
+        account = await super().get(id, **shard_key)
+        return None if account is not None and account.deleted else account
+
+    async def soft_delete(self, account: "Account") -> "Account":
+        return await self.update(account, Account.deleted.set(True), Account.deleted_at.set(datetime.now(UTC)))
+
+    async def restore(self, account: "Account") -> "Account":
+        return await self.update(account, Account.deleted.set(False), Account.deleted_at.set(None))
+
+
+class Account(bsonic.Model, collection="accounts", repository=AccountRepository):
     email: Attr[str]
     deleted_at: Attr[datetime | None] = field(default=None)
     deleted: Attr[bool] = field(default=False)  # the index below filters on it
@@ -193,32 +216,27 @@ class Account(bsonic.Model, collection="accounts"):
     email_of_live = bsonic.Index("email", unique=True, partial_filter=bsonic.F("deleted") == False)  # noqa: E712
 
 
-class AccountRepository(bsonic.Repository[Account]):
-    def live(self, *conditions: bsonic.Condition) -> bsonic.Query[Account]:
-        return self.find(Account.deleted == False, *conditions)  # noqa: E712
-
-    async def get_live(self, account_id: bsonic.ObjectId) -> Account | None:
-        return await self.live(Account.id == account_id).first()
-
-    async def soft_delete(self, account: Account) -> Account:
-        return await self.update(account, Account.deleted.set(True), Account.deleted_at.set(datetime.now(UTC)))
-
-    async def restore(self, account: Account) -> Account:
-        return await self.update(account, Account.deleted.set(False), Account.deleted_at.set(None))
-
-
 await client.ensure_indexes(Account)
-accounts = AccountRepository(client)
-ada = await accounts.create(Account(email="ada@example.com"))
-await accounts.soft_delete(ada)
-assert await accounts.get_live(ada.id) is None
-again = await accounts.create(Account(email="ada@example.com"))  # the deleted one does not hold the email
+ada = await Account.create(client, email="ada@example.com")
+accounts = client.model(Account)  # an AccountRepository at run time (type checkers see Repository[Account])
+await cast("AccountRepository", accounts).soft_delete(ada)
+assert await Account.get(client, ada.id) is None  # the model's own calls leave it out
+assert await Account.find(client).count() == 0
+again = await Account.create(client, email="ada@example.com")  # the deleted one does not hold the email
 ```
 
-- `get(id)` of the repository returns deleted documents too (it reads by id): the application's
-  reads go through `live()` and `get_live()`, which is why they are one place. A rule in code that
-  every query must remember is a rule that one query forgets; keep the soft-deleted model's reads
-  behind the repository, and review `find()` calls on it.
+The repository is written before the model, so it names the model as a string
+(`Repository["Account"]`, and quoted annotations unless the module has `from __future__ import
+annotations`); `repository=` takes the class, which the model's subclasses inherit unless they give
+their own.
+
+- A rule in code that every query must remember is a rule that one query forgets: with
+  `repository=`, the reads of the model are behind the repository's `find()` and `get()`. Reads
+  that do not go through them do not have the filter: `Account.aggregate()`, `find_one_and_update()`,
+  `update_many()`, `delete_many()` and writes by id; read those on purpose.
+- Type checkers infer `Repository[Account]` for `client.model(Account)`, not the subclass (a class
+  keyword cannot tell them which repository it names); use `cast("AccountRepository", ...)`, or
+  `AccountRepository(client, Account)`, for the methods of your own.
 - A unique index counts deleted documents, so a soft-deleted account's email stays taken. The
   partial index above scopes uniqueness to the live ones (a partial filter takes equality on a
   stored value, which is why `deleted` is a boolean next to `deleted_at`).
@@ -288,7 +306,8 @@ assert await bo_notes.mine(Note.text.contains_text("note")).all() == []
 ```
 
 - Build the repository per request, from the authenticated caller, never from the request's own
-  fields. The tenant id is set by `add()`, not read from a body.
+  fields (it holds the caller, so it is not a `repository=` class, which the client builds once
+  per model). The tenant id is set by `add()`, not read from a body.
 - **Reads by id are not filtered.** `get(id)` returns whatever has that id. For documents of a
   tenant, read with `find(Note.id == id, ...)` with the caller's filter and `.first()`, as `get_visible()` does, and an id
   of another tenant is simply not found (a 404, not a 403 that confirms it exists).

@@ -137,9 +137,21 @@ def _model_of_class(cls: type) -> type | None:
             origin = typing.get_origin(base)
             arguments = typing.get_args(base)
             generic = isinstance(origin, type) and issubclass(origin, Repository) and len(arguments) == 1
-            if generic and isinstance(arguments[0], type):
+            if generic and isinstance(arguments[0], type) and arguments[0] is not typing.Any:
                 return arguments[0]
     return None
+
+
+def _repository_class(model: Any) -> type[Repository[Any]]:
+    """The repository class of a model: its ``repository=`` class keyword (inherited), else ``Repository``."""
+    if isinstance(model, type):
+        try:
+            options = type.__getattribute__(model, "__bsonic_options__")
+        except AttributeError:
+            return Repository
+        if options.repository is not None:
+            return options.repository  # type: ignore[no-any-return]
+    return Repository
 
 
 def _subclasses(cls: type) -> list[type]:

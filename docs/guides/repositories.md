@@ -41,7 +41,7 @@ adults = await users.find(User.age >= 18).sort(User.name).limit(50).all()
 | `User.get(client, id)`, `User.find(client, ...)`, `User.create(client, **values)` | `client.model(User).get(id)`, `.find(...)`, `.create(User(**values))`: the client comes first, so a field can be named `client` |
 | `instance.create(client)` | Inserts an instance built elsewhere and binds it |
 | `client.model(User).with_options(read_preference=..., ...)` | The repository with other settings for its collection |
-| `class UserRepository(bsonic.Repository[User])` | A repository of your own, for the queries of an aggregate: `UserRepository(client)` |
+| `class UserRepository(bsonic.Repository[User])` | A repository of your own, for the queries of an aggregate: `UserRepository(client)`, or for every call of the model with `repository=` ([a repository of your own](#a-repository-of-your-own)) |
 | `session.model(User)`, `User.get(session, id)` | The repository of `User` in a session, and in its transaction: a session goes wherever a client goes ([transactions of a function](transactions-and-sessions.md#transactions-of-a-function)) |
 | `User.get(id)`, `User.find(...)`, `User.aggregate()`, `User.create(**values)`, `instance.create()` | The same calls without the client: the current client, of the innermost `bsonic.use(client)` block, else `bsonic.set_default_client(client)` ([without passing the client](#without-passing-the-client)) |
 
@@ -51,6 +51,56 @@ default database: `Client(default_database="app")`, or the connection string's
 collection name, and `collection_names={"users": "users_v2"}` maps a name to another (which takes
 no prefix), to keep environments that share a deployment apart. `client.collection("audit")` is a
 collection of dicts under the same rules, for data without a model.
+
+### A repository of your own
+
+A subclass of `Repository` collects the queries of a model under domain names, and may change what
+the standard ones do (a soft delete's `find()` leaves out deleted documents). Make one explicitly
+(`UserRepository(client)`), or name it with the class keyword `repository=`, so that
+`client.model(User)`, `session.model(User)` and the model's own calls (`User.find()`,
+`User.get()`, `User.create()`, instances' `save()` and `update()`, `bsonic.use()`) build it instead
+of `Repository`:
+
+<!-- check -->
+```python
+from typing import cast
+
+
+class ArticleRepository(bsonic.Repository["Article"]):  # a string: the model comes after
+    def published(self) -> bsonic.Query["Article"]:
+        return self.find(Article.published == True).sort(Article.title)  # noqa: E712
+
+
+class Article(bsonic.Model, collection="articles", repository=ArticleRepository):
+    title: Attr[str]
+    published: Attr[bool] = field(default=False)
+
+
+await Article.create(client, title="Hello", published=True)
+await Article.create(client, title="Draft")
+articles = cast("ArticleRepository", client.model(Article))  # an ArticleRepository at run time
+published = await articles.published().all()
+assert [article.title for article in published] == ["Hello"]
+assert type(client.model(Article)) is ArticleRepository
+```
+
+- The class is checked when the model is created: `repository=` takes a subclass of
+  `bsonic.Repository` (`TypeError` otherwise), and one that names its model (`Repository[Article]`)
+  must name that model or a base of it. A repository written before its model names it as a string
+  (`Repository["Article"]`), or is generic (`class AnyRepository[M: Base](bsonic.Repository[M])`),
+  which suits an abstract base: `class Base(bsonic.Model, abstract=True, repository=AnyRepository)`.
+- Subclasses of the model, polymorphic ones too, inherit it unless they give their own `repository=`;
+  `client.model(Subclass)` builds it for the subclass. The client builds it as
+  `ArticleRepository(client, Article)`, so a subclass that overrides `__init__` keeps that signature.
+- Sessions and transactions use it: `session.model(Article)` builds it in the session, and the
+  instances it reads or writes write through it. A transaction or a batch prepares its writes with
+  the repository's internal steps, so an override of `create()`, `save()` or `delete()` runs for calls
+  of the repository, not for `tx.create()` or `batch.save()`; the hooks and validators of the model
+  run in all of them.
+- Type checkers cannot know which class a keyword names: `client.model(Article)` is a
+  `Repository[Article]` to them, so reach your own methods with `typing.cast("ArticleRepository",
+  client.model(Article))` or `ArticleRepository(client, Article)`. The standard methods you override
+  keep their types for every caller.
 
 ### Without passing the client
 

@@ -10,6 +10,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **`repository=` class keyword**: `class Account(bsonic.Model, collection="accounts",
+  repository=AccountRepository)` makes `client.model(Account)`, `session.model(Account)` and the
+  model's own calls (`Account.find()`, `Account.get()`, `Account.create()`, instances' `save()`,
+  `bsonic.use()`) build that `Repository` subclass, so the soft-delete and domain-query patterns
+  no longer depend on every call site using it. Subclasses of the model, polymorphic ones too,
+  inherit it unless they give their own; it is checked when the class is created (a `Repository`
+  subclass, of this model or a base of it), and a repository written before its model names it as a
+  string (`Repository["Account"]`). Type checkers cannot tell which class a keyword names, so they
+  still infer `Repository[Account]` for `client.model(Account)` (the guide shows
+  `typing.cast`) ([#147](https://github.com/kalaspuff/bsonic/issues/147)).
+
 - **`repo.without_hooks()`**: a repository whose writes of instances skip the `before_*` and
   `after_*` hooks (`create`, `put`, `save`, `update`, `delete` and the `batch_*` methods), or only
   the hook methods it names (`repo.without_hooks("send_welcome")`), for backfills, imports and

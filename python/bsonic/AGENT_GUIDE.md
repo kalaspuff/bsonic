@@ -213,6 +213,9 @@ class Booking(bsonic.Model, collection="bookings"):
   `undeclared="forbid"` makes such documents fail to read.
 - Reads do not run validators; `validate_reads=True` (a class keyword) validates each document
   read, for collections other programs write too.
+- `class X(bsonic.Model, collection=..., repository=XRepository)`: `client.model(X)`, `X.find()`, `X.get()`,
+  `X.create()` and instances build that `Repository` subclass (inherited by subclasses of the model;
+  type checkers still infer `Repository[X]`: `cast("XRepository", client.model(X))`).
 - `on_decode_error="skip"` (class keyword, or `query.on_decode_error(...)`) leaves out documents
   that do not fit, with a `document.skipped` event; `"raise"` (default) raises
   `DocumentDecodeError`; a function returns a replacement or `None`. It applies to the reads of
