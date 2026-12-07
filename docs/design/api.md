@@ -1895,6 +1895,7 @@ report = await client.ensure_indexes(User, Order)  # creates missing collections
 report.created  # indexes it built
 report.undeclared  # indexes on the collection that no model declares: left alone
 plan = await client.plan_indexes(User, Order)  # the same comparison, without changing anything
+schema = bsonic.schema_of(User)  # what the class declares: fields, stored names, indexes (read-only, no I/O)
 ```
 
 - `ensure_indexes()` creates missing collections, with the model's options (default collation,

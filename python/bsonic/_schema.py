@@ -134,6 +134,7 @@ class TypeSpec:
         documents: The embedded document classes it refers to (their plans must be defined).
         literal: The values of a ``Literal`` (``None`` for other types).
         sized: Whether values have a length (``min_length=`` and ``max_length=`` apply).
+        members: The types of a union's members.
         form: What the type is: the first item of ``kind`` (``"list"``, ``"optional"``, ...), or
             ``kind`` itself (``"str"``).
         element: The type of the elements of a list, tuple or set, or of a dict's values.
@@ -151,6 +152,7 @@ class TypeSpec:
         "inner",
         "kind",
         "literal",
+        "members",
         "name",
         "nullable",
         "sized",
@@ -171,6 +173,7 @@ class TypeSpec:
         sized: bool = False,
         element: TypeSpec | None = None,
         inner: TypeSpec | None = None,
+        members: tuple[TypeSpec, ...] = (),
     ) -> None:
         self.name = name
         self.kind = kind
@@ -184,6 +187,7 @@ class TypeSpec:
         self.form: str = kind if isinstance(kind, str) else kind[0]
         self.element = element
         self.inner = inner
+        self.members = members
         self.value_kind: ValueKind | None = None
         self._refs: bool | None = None
 
@@ -700,6 +704,7 @@ def _union_spec(members: list[TypeSpec], where: str, *, pydantic: bool = False) 
         lambda value: any(member.accepts(value) for member in members),
         frozenset().union(*(member.bson for member in members)),
         documents=tuple(cls for member in members for cls in member.documents),
+        members=tuple(members),
     )
 
 

@@ -56,6 +56,7 @@ from bsonic import query as query
 from bsonic import refs as refs
 from bsonic import repository as repository
 from bsonic import results as results
+from bsonic import schema as schema
 from bsonic import session as session
 from bsonic import telemetry as telemetry
 from bsonic import testing as testing
@@ -226,6 +227,7 @@ from bsonic.results import (
     ServerVersion,
     UpdateResult,
 )
+from bsonic.schema import FieldSchema, IndexSchema, ModelSchema, ShardKeySchema, TypeSchema, schema_of
 from bsonic.session import Session, TransactionReadConcern
 from bsonic.telemetry import Collector, Telemetry, collect
 from bsonic.transactions import Transaction
@@ -288,6 +290,7 @@ __all__ = [
     "FailedWrite",
     "FieldError",
     "FieldNotLoadedError",
+    "FieldSchema",
     "Filter",
     "FullDocument",
     "FullDocumentBeforeChange",
@@ -306,6 +309,7 @@ __all__ = [
     "IndexKeys",
     "IndexLint",
     "IndexReport",
+    "IndexSchema",
     "IndexWarning",
     "Indexed",
     "InsertManyResult",
@@ -323,6 +327,7 @@ __all__ = [
     "MissingIndexError",
     "Model",
     "ModelChangeStream",
+    "ModelSchema",
     "NetworkError",
     "ObjectId",
     "OnDelete",
@@ -359,6 +364,7 @@ __all__ = [
     "ServerVersion",
     "Session",
     "ShardKey",
+    "ShardKeySchema",
     "ShutdownError",
     "Sort",
     "SortKey",
@@ -370,6 +376,7 @@ __all__ = [
     "TransactionCanceledError",
     "TransactionConflictError",
     "TransactionReadConcern",
+    "TypeSchema",
     "UUIDCodec",
     "Unique",
     "UniqueConstraintError",
@@ -421,6 +428,7 @@ __all__ = [
     "raw_pipeline",
     "raw_update",
     "register_codec",
+    "schema_of",
     "set_default_client",
     "stored",
     "ttl",

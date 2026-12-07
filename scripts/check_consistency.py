@@ -40,6 +40,7 @@ CONFIGURATION: dict[str, Any] = {
     "`Client.ensure_indexes(...)`": bsonic.Client.ensure_indexes,
     "`bsonic.declared_models(...)`": bsonic.declared_models,
     "`bsonic.import_models(...)`": bsonic.import_models,
+    "`bsonic.schema_of(model)`": bsonic.schema_of,
     "`Collection.find(...)`": bsonic.Collection.find,
     "`Collection.aggregate(...)`": bsonic.Collection.aggregate,
     "`Aggregation` options": (
