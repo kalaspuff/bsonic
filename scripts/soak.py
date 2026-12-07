@@ -13,8 +13,9 @@ does not.
     uv run python scripts/soak.py
     # On a replica set (change streams and transactions too):
     python scripts/mongodb.py run --topology replset -- uv run python scripts/soak.py
-    # A short run, as CI does:
-    uv run python scripts/soak.py --operations 30000
+    # Short runs, as CI does (on the in-memory MongoDB, and on a replica set):
+    uv run python scripts/soak.py --operations 50000 --checkpoints 10
+    python scripts/mongodb.py run --topology replset -- uv run python scripts/soak.py --operations 20000 --checkpoints 8
 
 The deployment is ``--uri``, else ``BSONIC_TEST_URI`` (which ``scripts/mongodb.py run`` sets),
 else the in-memory MongoDB. The script writes to a database of its own (``bsonic_soak_<pid>``) and
@@ -91,12 +92,13 @@ class Sample:
 
 
 def _rss_mib() -> float:
-    for line in Path("/proc/self/status").read_text().splitlines():
+    for line in Path("/proc/self/status").read_text().splitlines() if Path("/proc/self/status").exists() else ():
         if line.startswith("VmRSS:"):
             return int(line.split()[1]) / 1024
-    import resource  # not Linux: the peak, which only grows
+    import resource  # not Linux: the peak, which only grows (bytes on macOS, KiB elsewhere)
 
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024
 
 
 def _fds() -> int:
@@ -233,7 +235,8 @@ class Workload:
                 tx.delete(first)
                 tx.delete(second)
         except bsonic.TransactionConflictError:
-            self.errors["transaction conflict"] = self.errors.get("transaction conflict", 0) + 1
+            key = "transaction: TransactionConflictError"
+            self.errors[key] = self.errors.get(key, 0) + 1
         return None
 
     async def gridfs(self) -> None:
@@ -315,8 +318,10 @@ def _check(samples: list[Sample], warmup: int, bounds: Bounds) -> list[str]:
             problems.append(f"{at}: RSS grew by {sample.rss_mib - base.rss_mib:.1f} MiB")
         if sample.objects - base.objects > bounds.objects:
             problems.append(f"{at}: {sample.objects - base.objects:,} more Python objects")
-        if sample.fds - base.fds > bounds.fds:
-            problems.append(f"{at}: {sample.fds - base.fds} more open file descriptors")
+        # Connections come and go with the pool's size: the descriptors that are not theirs stay.
+        grown = (sample.fds - sample.connections) - (base.fds - base.connections)
+        if grown > bounds.fds:
+            problems.append(f"{at}: {grown} more open file descriptors (besides the pool's connections)")
         if sample.threads - base.threads > bounds.threads:
             problems.append(f"{at}: {sample.threads - base.threads} more threads")
         if sample.tasks - base.tasks > bounds.tasks:
@@ -368,30 +373,33 @@ async def run(arguments: argparse.Namespace) -> int:
             f"change streams {change_streams}",
             flush=True,
         )
-        budget = [0]
-        step = asyncio.Event()
-        started = time.monotonic()
-        samples = [await _sample(client, 0, started)]
-        per_checkpoint = max(1, arguments.operations // arguments.checkpoints)
-        done = 0
-        for _ in range(arguments.checkpoints):
-            budget[0] = per_checkpoint
-            step.clear()
-            await asyncio.gather(*(_worker(workload, budget, step) for _ in range(arguments.tasks)))
-            done += per_checkpoint
-            samples.append(await _sample(client, done, started))
-            if arguments.verbose:
-                _print(samples[-1:])
-        for known in workload.ids:
-            with contextlib.suppress(bsonic.BsonicError):
-                await client.model(Order).delete(known)
-        if uri:
-            await client.drop_database(database)
+        try:
+            budget = [0]
+            step = asyncio.Event()
+            started = time.monotonic()
+            samples = [await _sample(client, 0, started)]
+            per_checkpoint = max(1, arguments.operations // arguments.checkpoints)
+            done = 0
+            for _ in range(arguments.checkpoints):
+                budget[0] = per_checkpoint
+                step.clear()
+                await asyncio.gather(*(_worker(workload, budget, step) for _ in range(arguments.tasks)))
+                done += per_checkpoint
+                samples.append(await _sample(client, done, started))
+                if arguments.verbose:
+                    _print(samples[-1:])
+            for known in workload.ids:
+                with contextlib.suppress(bsonic.BsonicError):
+                    await client.model(Order).delete(known)
+        finally:  # the data goes, whatever ended the run
+            if uri:
+                with contextlib.suppress(bsonic.BsonicError):
+                    await client.drop_database(database)
     _print(samples)
     print("operations:", ", ".join(f"{name} {count:,}" for name, count in sorted(workload.counts.items())))
     if workload.errors:
         print("errors (expected under contention):", workload.errors)
-    unexpected = {name: count for name, count in workload.errors.items() if "Conflict" not in name}
+    unexpected = {name: count for name, count in workload.errors.items() if not name.endswith("ConflictError")}
     problems = _check(samples, min(arguments.warmup, len(samples) - 2), Bounds())
     if unexpected:
         problems.append(f"operations failed: {unexpected}")

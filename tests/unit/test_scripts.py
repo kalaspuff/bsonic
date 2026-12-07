@@ -565,9 +565,14 @@ def test_the_guides_check_builds_a_program_of_each_page() -> None:
 def test_the_soak_test_tells_a_steady_state_from_a_leak() -> None:
     soak = load("soak")
 
-    def samples(objects: list[int], rss: list[float], in_flight: int = 0) -> list[object]:
+    def samples(
+        objects: list[int], rss: list[float], in_flight: int = 0, connections: list[int] | None = None
+    ) -> list[object]:
+        pool = connections or [1] * len(objects)
         return [
-            soak.Sample(index * 1000, float(index), rss[index], count, 10, 4, 1, in_flight, 0, 1)
+            soak.Sample(
+                index * 1000, float(index), rss[index], count, 10 + pool[index], 4, 1, in_flight, 0, pool[index]
+            )
             for index, count in enumerate(objects)
         ]
 
@@ -578,5 +583,8 @@ def test_the_soak_test_tells_a_steady_state_from_a_leak() -> None:
     assert any("grew at every checkpoint" in problem for problem in soak._check(growing, 1, bounds))
     swelling = samples([40_000, 44_000, 44_000, 44_000], [50, 60, 90, 200])
     assert any("RSS grew by" in problem for problem in soak._check(swelling, 1, bounds))
+    # Sockets of the pool's connections come and go with its size.
+    pooled = samples([40_000, 44_000, 44_000, 44_000], [50, 60, 60, 60], connections=[1, 17, 40, 21])
+    assert soak._check(pooled, 1, bounds) == []
     stuck = samples([40_000, 44_000, 44_000], [50, 60, 60], in_flight=2)
     assert any("calls in flight" in problem for problem in soak._check(stuck, 1, bounds))
