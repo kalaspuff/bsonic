@@ -26,6 +26,10 @@ arguments as Strawberry's and give such fields the GraphQL ``ID``::
         text: strawberry.auto
         author: strawberry.auto  # ID: the id of the referenced author
 
+The module may have ``from __future__ import annotations``: the classes' annotations are
+evaluated first (Strawberry's pydantic integration reads ``strawberry.auto`` and
+``strawberry.Private`` as they are), so those names must exist when the class is created.
+
 A reference is exposed as the id of what it refers to, as it is in JSON; the object itself is a
 resolver that reads it in one query for all the references a request asks for
 (:func:`ref_loader`, over :func:`bsonic.fetch_refs`).
@@ -33,9 +37,11 @@ resolver that reads it in one query for all the references a request asks for
 
 from __future__ import annotations
 
+import ast
 import collections.abc
 import functools
 import operator
+import sys
 import types
 import typing
 from typing import TYPE_CHECKING, Any, Union
@@ -109,6 +115,47 @@ def _ids(value: Any) -> Any:
     return value
 
 
+def _names_auto_or_private(annotation: str) -> bool:
+    """Whether the annotation text names ``auto`` or ``Private`` (as a name or an attribute, not inside a string)."""
+    try:
+        tree = ast.parse(annotation, mode="eval")
+    except SyntaxError:
+        return False
+    return any(
+        (isinstance(node, ast.Name) and node.id in {"auto", "Private"})
+        or (isinstance(node, ast.Attribute) and node.attr in {"auto", "Private"})
+        for node in ast.walk(tree)
+    )
+
+
+def _resolve_strings(cls: builtins.type[Any], annotations: dict[str, Any], scope: dict[str, Any]) -> None:
+    """Evaluates the string annotations of ``cls`` (``from __future__ import annotations``), in place.
+
+    Strawberry's pydantic integration decides which fields are ``strawberry.auto`` or private by
+    looking at the annotations as they are, where a module with the future import has text. Names
+    resolve in the scope that declares the class (a function's variables), then the module of the
+    class, then the class body, as ``typing.get_type_hints`` finds them. Text that cannot be
+    evaluated yet (a type declared further down the module) stays text for Strawberry to resolve,
+    unless it names ``auto`` or ``Private``, which must be read now.
+    """
+    module = sys.modules.get(cls.__module__)
+    namespace = {**vars(cls), **(vars(module) if module is not None else {}), **scope}
+    for name, annotation in list(annotations.items()):
+        if not isinstance(annotation, str):
+            continue
+        try:
+            annotations[name] = eval(annotation, namespace)  # noqa: S307 - a class's annotation, as typing.get_type_hints does
+        except Exception as error:
+            if _names_auto_or_private(annotation):
+                raise TypeError(
+                    f"bsonic.strawberry cannot read the annotation {annotation!r} of {cls.__qualname__}.{name} "
+                    f"({error.__class__.__name__}: {error}). Strawberry's pydantic integration reads strawberry.auto "
+                    "and strawberry.Private when the class is created, so the names they use must exist then: "
+                    "import them at the top of the module (not under TYPE_CHECKING) and declare what a Private "
+                    "annotation names before the class."
+                ) from error
+
+
 def _decorate(
     wrap: Callable[..., Any],
     model: builtins.type[Any],
@@ -119,6 +166,7 @@ def _decorate(
 
     def decorate(cls: builtins.type[Any]) -> builtins.type[Any]:
         annotations = cls.__annotations__  # the dict Strawberry reads: edited in place
+        _resolve_strings(cls, annotations, sys._getframe(1).f_locals)  # the scope of the class statement
         fields = getattr(model, "model_fields", None)
         if fields is None:
             raise TypeError(f"bsonic.strawberry takes a bsonic.PydanticModel, got {model!r}")

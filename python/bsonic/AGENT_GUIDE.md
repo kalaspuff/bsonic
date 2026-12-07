@@ -1390,9 +1390,10 @@ on type TaskType cannot be both private and a strawberry.field`); `strawberry.au
 **one per request** (in the context), and its `convert` is any function from the document to what
 the resolver returns (`ProjectType.from_pydantic` for a pydantic model, your own for a native one).
 `bsonic.collect()` counts what a block sent: assert the number of reads in a test, so that an N+1
-cannot come back. Leave `from __future__ import annotations` out of the module that declares such
-a type (Strawberry's pydantic integration reads the annotations as they are: with strings the
-private field fails with that same `PrivateStrawberryFieldError`). Name the private field like the
+cannot come back. `from __future__ import annotations` is fine in the module that declares such
+a type: `bsonic.strawberry.type()` evaluates the annotations (so `strawberry.auto` and
+`strawberry.Private[...]` must be importable at the top of the module, not under `TYPE_CHECKING`;
+Strawberry's own pydantic decorator would fail with that same `PrivateStrawberryFieldError`). Name the private field like the
 model's field (`project`, as below) so that `from_pydantic()` fills it; under another name
 (`project_ref`) it is a required argument, and `from_pydantic(task, extra={"project_ref": task.project})`
 gives it.
