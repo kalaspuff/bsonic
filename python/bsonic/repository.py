@@ -258,6 +258,8 @@ class _Prepared:
     #: References that the actions of an update hold to instances never written, as ``(path, instance)``
     #: (checked again when the write is prepared: a batch or a transaction may write them by then).
     unwritten: list[tuple[str, Any]] = dataclasses.field(default_factory=list)
+    #: A delete whose rules are written after it, without a transaction (``atomic=False``).
+    rules_after: bool = False
 
     def request(self, database: str, name: str) -> BulkWriteSpec:
         """The write as ``CoreClient.bulk_write`` takes it, to the collection ``name`` of ``database``.
@@ -341,6 +343,8 @@ class _Unresolved:
     cancelled: bool = False
     #: The hooks the write skipped (:meth:`Repository.without_hooks`): settling it runs the others' ``after_*``.
     skip: HookSkips = None
+    #: A delete that writes its rules after it (``atomic=False``): found applied, its rules are written then.
+    rules_after: bool = False
 
 
 @dataclass(slots=True)
@@ -401,6 +405,7 @@ def _remember(write: _Prepared, *, cancelled: bool = False) -> None:
         bool(write.conditions or write.guards),
         cancelled,
         write.repository._skip,
+        write.rules_after,
     )
     object.__setattr__(instance, "_bsonic_unresolved", unresolved)
 
@@ -1798,7 +1803,13 @@ class Repository[M: _Persistence]:
         return "applied"
 
     async def _settled_hooks(self, instance: Any, settling: _Settling) -> None:
-        """Runs the ``after_*`` hooks of the instance's earlier write, which :meth:`_settled` found applied."""
+        """Runs the ``after_*`` hooks of the instance's earlier write, which :meth:`_settled` found applied.
+
+        A delete that writes its rules after it (``atomic=False``) and whose outcome was unknown
+        wrote none: they are written first, as that delete would have before its hooks.
+        """
+        if settling.unresolved.rules_after:
+            await self._settled_rules(instance)
         await _run_hooks(
             instance,
             settling.info.schema,
@@ -2572,7 +2583,6 @@ class Repository[M: _Persistence]:
             planned = self._plan_delete(target, condition, shard_key, "delete")
             instance = planned.instance
             if instance is not None and await self._settle(instance, "delete") == "done":
-                await self._settled_rules(instance, rules)
                 return None if returning else True  # its earlier delete deleted it
             # (Inlined: a model that no rule refers to pays two attribute reads, not a call.)
             ruled = rules and (self._rules or self._rules_at is not _rules._generation)
@@ -2594,7 +2604,6 @@ class Repository[M: _Persistence]:
                 if instance is not None and (settled := await self._settle(instance, "delete")) is not None:
                     # Its earlier write was applied since: done, or this one goes on from there.
                     if settled == "done":
-                        await self._settled_rules(instance, rules)
                         return None if returning else True  # its earlier delete deleted it
                     return await self.delete(
                         instance, condition=condition, rules=rules, atomic=atomic, returning=returning
@@ -2617,16 +2626,12 @@ class Repository[M: _Persistence]:
                     )
             return deleted
 
-    async def _settled_rules(self, instance: Any, rules: bool) -> None:
-        """Applies the delete rules of ``instance``, whose earlier delete was found applied.
+    async def _settled_rules(self, instance: Any) -> None:
+        """Applies the delete rules of ``instance``, whose earlier ``atomic=False`` delete was found applied.
 
-        A delete sent without a transaction (``atomic=False``) writes its rules after the delete,
-        so one whose outcome was unknown wrote none. They are writes by the deleted id (cascades,
-        nullify, pull), which find nothing left to do where a transaction applied them already.
-        Its ``"deny"`` rules are past: the document is gone.
+        Such a delete writes its rules after the delete, so one whose outcome was unknown wrote
+        none. Its ``"deny"`` rules were checked before it: the document is gone.
         """
-        if not rules:
-            return
         cls = type(instance)
         if not self._delete_rules(cls):
             return

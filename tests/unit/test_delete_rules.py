@@ -458,3 +458,33 @@ async def test_an_atomic_false_delete_whose_answer_was_lost_applies_its_rules_on
         assert await writers.delete(ada, atomic=False, returning=False) is True
         assert await novels.get(novel.id) is None
         assert (await notes.get_or_raise(note.id)).writer is None
+
+
+async def test_a_delete_found_applied_writes_its_rules_before_its_hooks_and_only_those_it_asked_for() -> None:
+    async with memory_client() as client:
+        writers, novels = client.model(Writer), client.model(Novel)
+
+        def fails(instance: Any, context: bsonic.HookContext) -> None:
+            raise RuntimeError("the cache is down")
+
+        client.hook("after_delete", Writer, fails)
+        ada = await writers.create(Writer(name="Ada"))
+        novel = await novels.create(Novel(writer=Ref(ada)))
+        bsonic.testing.inject_fault(client, commands="delete", lose_response=True, times=None)
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await writers.delete(ada, atomic=False, returning=False)
+        bsonic.testing.clear_faults(client)
+        with pytest.raises(RuntimeError, match="the cache is down"):
+            await writers.delete(ada, atomic=False, returning=False)
+        assert await novels.get(novel.id) is None  # written before the hook that raised
+
+        # A delete without its rules (rules=False) leaves them unwritten, whatever the next call says.
+        grace = await writers.create(Writer(name="Grace"))
+        kept = await novels.create(Novel(writer=Ref(grace)))
+        bsonic.testing.inject_fault(client, commands="delete", lose_response=True, times=None)
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await writers.delete(grace, rules=False, returning=False)
+        bsonic.testing.clear_faults(client)
+        with pytest.raises(RuntimeError, match="the cache is down"):
+            await writers.delete(grace, atomic=False, returning=False)
+        assert await novels.get(kept.id) is not None

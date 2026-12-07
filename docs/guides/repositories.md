@@ -728,10 +728,10 @@ primary, and settles it:
 | `delete()` | is gone | returns `None` (`returning=False`: `True`, the earlier attempt deleted it) |
 
 A write that was applied leaves the instance as it would have (bound, with its automatic fields, or
-with the document an update returned), and its `after_*` hooks run then, once. A delete found
-applied applies its model's [delete rules](modeling.md#delete-rules) then (with `rules=True`, the
-default): one sent with `atomic=False` writes them after the delete, so a lost answer left them
-unwritten, and where a transaction applied them they find nothing left to do. Fields changed on the
+with the document an update returned), and its `after_*` hooks run then, once. A delete sent with
+`atomic=False` writes its [delete rules](modeling.md#delete-rules) after the delete, so one whose
+answer was lost wrote none: found applied, it writes them then, before its `after_delete` hooks (a
+delete in a transaction wrote them with it, and one with `rules=False` writes none). Fields changed on the
 instance since an update that was applied stay changed, for the call to write; when the update
 changed one of them too, the call raises `ValueError` rather than lose either value, and
 `refresh()` makes the instance what is stored. A write that was not applied (no document for a
