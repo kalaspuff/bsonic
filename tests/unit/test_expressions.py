@@ -855,35 +855,38 @@ def test_raw_updates_and_pipelines() -> None:
 
 
 def test_add_to_set_adds_the_values_a_list_lacks() -> None:
-    assert updated(User.tags.add_to_set("a")) == {"$addToSet": {"tags": {"$each": ["a"]}}}
-    assert updated(User.tags.add_to_set("a", "b")) == {"$addToSet": {"tags": {"$each": ["a", "b"]}}}
-    assert updated(User.lines.add_to_set(Line(sku="x"))) == {
+    assert updated(User.tags.add_to_set(["a"])) == {"$addToSet": {"tags": {"$each": ["a"]}}}
+    assert updated(User.tags.add_to_set(["a", "b"])) == {"$addToSet": {"tags": {"$each": ["a", "b"]}}}
+    assert updated(User.lines.add_to_set([Line(sku="x")])) == {
         "$addToSet": {"lines": {"$each": [{"sku": "x", "qty": 1, "parts": []}]}}
     }
-    assert updated(User.lines[0].parts.add_to_set(3)) == {"$addToSet": {"lines.0.parts": {"$each": [3]}}}
+    assert updated(User.lines[0].parts.add_to_set([3])) == {"$addToSet": {"lines.0.parts": {"$each": [3]}}}
     # The value is encoded as a value, whatever it holds.
     with pytest.raises(InvalidDocumentError):
-        User.meta.add_to_set({"$where": "1"})
-    assert updated(User.meta.add_to_set("$where")) == {"$addToSet": {"meta": {"$each": ["$where"]}}}
+        User.meta.add_to_set([{"$where": "1"}])
+    assert updated(User.meta.add_to_set(["$where"])) == {"$addToSet": {"meta": {"$each": ["$where"]}}}
 
 
 def test_add_to_set_refuses_what_is_not_a_list_or_a_value_of_its_elements() -> None:
-    with pytest.raises(TypeError, match="takes at least one value"):
-        User.tags.add_to_set()
+    # One iterable, as append() and a set's add() take: a str or a document is not one.
+    with pytest.raises(TypeError, match=r"add_to_set\(\) takes an iterable of values, got str"):
+        User.tags.add_to_set("a")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"takes an iterable of values, got dict"):
+        User.meta.add_to_set({"a": 1})
     with pytest.raises(TypeError, match=r"use add\(\) and discard\(\) on sets"):
-        User.roles.add_to_set("x")  # type: ignore[arg-type]
+        User.roles.add_to_set(["x"])  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="add_to_set\\(\\) is for lists"):
-        User.name.add_to_set("x")  # type: ignore[arg-type]
+        User.name.add_to_set(["x"])  # type: ignore[arg-type]
     with pytest.raises(ValidationError, match="tags"):
-        User.tags.add_to_set(3)  # type: ignore[arg-type]
+        User.tags.add_to_set([3])  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="through an array"):
-        User.lines.parts.add_to_set(1)  # type: ignore[attr-defined]
+        User.lines.parts.add_to_set([1])  # type: ignore[attr-defined]
     with pytest.raises(TypeError, match="bsonic sets"):
-        User.updated.add_to_set(1)  # type: ignore[arg-type]
-    compiled = compile_update([User.tags.add_to_set("a", "b")], User)
+        User.updated.add_to_set([1])  # type: ignore[arg-type]
+    compiled = compile_update([User.tags.add_to_set(["a", "b"])], User)
     assert [error.message for _, error in compiled.guards] == ["would have more elements than max_length=5"]
     with pytest.raises(ValidationError, match="exceeds max_length=5"):
-        User.tags.add_to_set(*"abcdef")
+        User.tags.add_to_set(list("abcdef"))
 
 
 def test_set_now_sets_the_servers_time() -> None:
@@ -943,6 +946,24 @@ def test_rename_refuses_keys_that_are_operators_paths_or_other_fields() -> None:
     with pytest.raises(TypeError, match="through an array"):
         User.lines.parts.rename_to("x")  # type: ignore[attr-defined]
     assert updated(User.email.rename_from("mail")) == {"$rename": {"mail": "email"}}
+
+
+class RenamedPet(bsonic.Model, collection="unit_renamed_pets", type_attribute="kind"):
+    nick: Attr[str]
+
+
+class RenamedDog(RenamedPet, entity="dog"):
+    pass
+
+
+def test_rename_refuses_the_type_attribute_of_a_polymorphic_model() -> None:
+    # Renaming a value into the type attribute would make a document read as another class (or none).
+    with pytest.raises(ValueError, match=r"'kind' is the type attribute of RenamedDog's documents"):
+        RenamedDog.nick.rename_to("kind")
+    with pytest.raises(ValueError, match=r"'kind' is the type attribute of RenamedPet's documents"):
+        RenamedPet.nick.rename_from("kind")
+    renamed = compile_update([RenamedPet.nick.rename_from("_type")], RenamedPet)  # not this model's
+    assert renamed.update == {"$rename": {"_type": "nick"}}
 
 
 class Town(bsonic.Document):

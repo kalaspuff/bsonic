@@ -38,6 +38,7 @@ __all__ = [
     "Indexed",
     "OnDelete",
     "OnDeleteRule",
+    "StoreNone",
     "Stored",
     "StoredName",
     "Unique",
@@ -176,6 +177,7 @@ class FieldInfo:
         "repr",
         "role",
         "secret",
+        "store_none",
         "stored_name",
         "subtype",
         "unique",
@@ -209,7 +211,10 @@ class FieldInfo:
         role: Role | None = None,
         init: bool = True,
         on_delete: OnDeleteRule = "ignore",
+        store_none: bool | None = None,
     ) -> None:
+        if store_none is not None and not isinstance(store_none, bool):
+            raise TypeError(f"store_none must be a bool, got {store_none!r}")
         if default is not MISSING and default_factory is not None:
             raise TypeError("a field takes default= or default_factory=, not both")
         if default_factory is not None and not callable(default_factory):
@@ -251,6 +256,8 @@ class FieldInfo:
         self.role: Role | None = role
         self.init = init
         self.on_delete: OnDeleteRule = check_on_delete(on_delete, "on_delete=")
+        #: ``False``: a ``None`` leaves the key out; ``True``: stored as null; ``None``: the class's choice.
+        self.store_none = store_none
 
     @property
     def has_default(self) -> bool:
@@ -290,6 +297,7 @@ def field(
     description: str | None = None,
     repr: bool = True,
     on_delete: OnDeleteRule = "ignore",
+    store_none: bool | None = None,
 ) -> Any:
     """Declares a field of a model or an embedded document.
 
@@ -342,6 +350,11 @@ def field(
             reference); ``"pull"`` removes the reference from the list; ``"deny"`` refuses the
             delete while one holds it (:class:`bsonic.ReferencedError`). Deletes apply the rules in
             a transaction with the delete (see the modeling guide).
+        store_none: ``False`` leaves the key out of the stored document while the value is
+            ``None`` (an optional field with no default, or ``None`` as its default): ``save()``
+            and ``update()`` remove the key, and reads give ``None`` for it. ``True`` stores a
+            null, as a class's ``store_none=False`` would otherwise leave out (the default,
+            ``None``, takes the class's choice).
 
     Returns:
         The declaration (type checkers see the field's type).
@@ -369,6 +382,7 @@ def field(
         description=description,
         repr=repr,
         on_delete=on_delete,
+        store_none=store_none,
     )
 
 
@@ -781,6 +795,27 @@ class OnDelete:
 
     def __post_init__(self) -> None:
         check_on_delete(self.rule, "bsonic.OnDelete()")
+
+
+@dataclass(frozen=True, slots=True)
+class StoreNone:
+    """Whether a pydantic model's optional field stores ``None`` as a null, or leaves its key out.
+
+    The marker of ``field(store_none=...)``, which overrides the class's ``store_none=``::
+
+        class Profile(bsonic.PydanticModel, collection="profiles", store_none=False):
+            nickname: str | None = None  # no key while None
+            bio: Annotated[str | None, bsonic.StoreNone(True)] = None  # stored as null
+
+    Attributes:
+        store: ``False`` leaves the key out while the value is ``None``; ``True`` stores a null.
+    """
+
+    store: bool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.store, bool):
+            raise TypeError(f"bsonic.StoreNone() takes True or False, got {self.store!r}")
 
 
 @dataclass(frozen=True, slots=True)

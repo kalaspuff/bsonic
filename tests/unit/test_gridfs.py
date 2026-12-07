@@ -114,9 +114,11 @@ def test_ids_of_the_wrong_type_are_refused(client: bsonic.Client) -> None:
     assert keyed.open_upload("x", id=uuid.UUID(int=1)).id == uuid.UUID(int=1)
     anything = client.gridfs("o", id_type=object)
     assert isinstance(anything.open_upload("x").id, bsonic.ObjectId)
-    for refused in (bsonic.Regex("a"), bsonic.MinKey(), None):
+    for refused in (bsonic.Regex("a"), bsonic.MinKey(), None, [7, 8], (7,)):
         with pytest.raises(TypeError, match="cannot be"):
             anything.download(refused)
+    with pytest.raises(TypeError, match="MongoDB stores no array as an _id"):
+        anything.open_upload("x", id=[7, 8])  # its chunks would hold files_id 7 and 8 for good
     with pytest.raises(ValueError, match="cannot hold keys that start with"):
         anything.download({"a": [{"b": {"$where": "1"}}]})
     assert anything.open_upload("x", id={"user": 1, "n": [1, 2]}).id == {"user": 1, "n": [1, 2]}

@@ -104,7 +104,10 @@ impl<'py> Encoder<'py> {
                 None => get_field(instance, name).map_err(python)?,
             };
             // An empty slot: a field that a partial read left out (and that a write leaves alone).
-            if let Some(value) = value {
+            // `store_none=False`: a `None` writes no key (an `$unset` of a field that became `None`).
+            if let Some(value) = value
+                && !(field.omit_none && value.is_none())
+            {
                 let tag_at = self.buffer.len();
                 self.buffer.push(0);
                 self.buffer.extend_from_slice(&field.key);

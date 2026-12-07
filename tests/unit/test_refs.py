@@ -733,10 +733,10 @@ class Crowd(bsonic.Model, collection="crowds"):
 async def test_add_to_set_of_references_refuses_instances_never_written(client: bsonic.Client) -> None:
     crowd = await Crowd.create(client)
     ada = await Customer.create(client, name="Ada")
-    await client.model(Crowd).update(crowd.id, Crowd.members.add_to_set(Ref(ada), Ref(ada)))
+    await client.model(Crowd).update(crowd.id, Crowd.members.add_to_set([Ref(ada), Ref(ada)]))
     assert (await Crowd.get(client, crowd.id)).members == [Ref(ada)]  # type: ignore[union-attr]
     with pytest.raises(ValidationError, match=NEVER):
-        await client.model(Crowd).update(crowd.id, Crowd.members.add_to_set(Ref(Customer(name="x"))))
+        await client.model(Crowd).update(crowd.id, Crowd.members.add_to_set([Ref(Customer(name="x"))]))
 
 
 def test_a_reference_takes_the_model_of_its_collection_not_another_that_shares_its_shape() -> None:

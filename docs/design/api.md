@@ -189,6 +189,7 @@ Class keywords:
 | `database` | A logical database name, when not the client's default. |
 | `abstract` | A base class with shared fields and no collection. |
 | `entity`, `type_attribute` | Polymorphic models ([section 3.13](#313-polymorphic-models)). |
+| `store_none` | `False` leaves a `None` out of stored documents (`field(store_none=...)` per field; [ADR 0045](../adr/0045-leave-none-out-of-stored-documents.md)). |
 | `undeclared` | `"keep"` (the default) or `"forbid"` ([section 3.8](#38-undeclared-keys-and-changing-shapes)). |
 | `on_decode_error` | `"raise"` (the default), `"skip"` or a function ([section 3.8](#38-undeclared-keys-and-changing-shapes)). |
 | `collation` | The collection's default collation, applied when bsonic creates the collection. |
@@ -1267,7 +1268,7 @@ constraints, before any I/O:
 | `User.tags.prepend(["a"])` | `$push` with `$each` and `$position: 0` |
 | `User.tags.push("new", slice=-100, sort=None)` | `$push` with `$each`, `$slice`, `$sort` |
 | `User.roles.add({"admin"})` on set fields | `$addToSet` with `$each` |
-| `User.tags.add_to_set("a", "b")` on list fields | `$addToSet` with `$each` |
+| `User.tags.add_to_set(["a", "b"])` on list fields | `$addToSet` with `$each` |
 | `User.roles.discard({"admin"})` on set fields | `$pull` with `$in` |
 | `User.tags.pull("x")`, `Order.lines.pull(Line.qty == 0)` | `$pull` of the elements equal to a value (`{"$eq": value}`, also for a document, which `$pull` would otherwise read as a query of its fields), or of the elements matching a condition |
 | `User.tags.pop_first()`, `.pop_last()` | `$pop` |

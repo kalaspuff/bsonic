@@ -375,13 +375,13 @@ async def test_guards_hold_bounds_on_the_server(collection: bsonic.Collection) -
 
 async def test_add_to_set_adds_each_value_a_list_lacks(collection: bsonic.Collection) -> None:
     await store(collection, raw("a", tags=["x"], lines=[]))
-    document = await apply(collection, "a", Item.tags.add_to_set("x", "y", "y"))
+    document = await apply(collection, "a", Item.tags.add_to_set(["x", "y", "y"]))
     assert document["tags"] == ["x", "y"]
-    document = await apply(collection, "a", Item.tags.add_to_set("z"), Item.lines.add_to_set(Line(sku="s")))
+    document = await apply(collection, "a", Item.tags.add_to_set(["z"]), Item.lines.add_to_set([Line(sku="s")]))
     assert document["tags"] == ["x", "y", "z"]
     assert [line["sku"] for line in document["lines"]] == ["s"]
     # A value that looks like an operator is stored as a value.
-    document = await apply(collection, "a", Item.tags.add_to_set("$where"))
+    document = await apply(collection, "a", Item.tags.add_to_set(["$where"]))
     assert document["tags"][-1] == "$where"
 
 

@@ -69,6 +69,7 @@ field are markers in its `Annotated[...]`, which pydantic ignores:
 | `bsonic.UseCodec(codec)` | How a type is stored, with a [codec](modeling.md#codecs) (`codec=`). |
 | `bsonic.BinaryOptions(subtype=5, max_length=16)` | On a `bsonic.Binary` field: the binary subtype it accepts and the length of its data (`subtype=`, `min_length=`, `max_length=`; pydantic validates them). |
 | `bsonic.OnDelete("cascade")` | On a field of references (`bsonic.Ref[Author]`, optional, or a list of them): what a delete of the document it refers to does to the documents that hold it, `"cascade"`, `"nullify"`, `"pull"`, `"deny"` or `"ignore"` ([delete rules](modeling.md#delete-rules), `on_delete=`). |
+| `bsonic.StoreNone(False)` | Leaves the key out while an optional field is `None` (`True` stores the null, where the class has `store_none=False`; `field(store_none=...)`, [leaving None out](modeling.md#leaving-none-out-of-stored-documents)). |
 | `bsonic.Id()` | The id, stored as `_id` (`id_field()`): the field `id` by default, or the field it marks. |
 
 Pydantic's own options mean what they do for native fields: `default` and `default_factory` (a factory
