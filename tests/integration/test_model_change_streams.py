@@ -291,3 +291,18 @@ async def test_events_over_16_mib_are_joined(ready: bsonic.Client) -> None:
     assert change.update is not None
     assert change.update.touches(Order.blob)
     assert stream.resume_token == change.resume_token or stream.resume_token is not None
+
+
+async def test_a_change_whose_string_is_not_valid_utf8_raises_for_it_alone(ready: bsonic.Client) -> None:
+    notes = ready.model(Note)
+    marker = "MARKER"
+    stored = bytes(bsonic._core.encode({"_id": bsonic.ObjectId(), "text": marker}))
+    async with notes.watch(max_await_time=0.1) as stream:
+        before = await notes.create(Note(text="before"))
+        await notes.collection.insert_one(bsonic.RawDocument(stored.replace(marker.encode(), b"ab\xff\xfe!!")))
+        after = await notes.create(Note(text="after"))
+        assert (await take(stream, 1))[0].id == before.id
+        with pytest.raises(bsonic.ChangeDecodeError) as caught:
+            await anext(stream)
+        assert caught.value.resume_token is not None
+        assert (await take(stream, 1))[0].id == after.id

@@ -162,6 +162,42 @@ async def test_database_and_deployment_streams(items: bsonic.Collection) -> None
         }
 
 
+def invalid_utf8(id: int) -> bsonic.RawDocument:
+    """A document with a string that is not valid UTF-8, as another writer's driver may store one."""
+    data = bytes(bsonic._core.encode({"_id": id, "title": "MARKER"}))
+    return bsonic.RawDocument(data.replace(b"MARKER", b"ab\xff\xfe!!"))
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_an_event_that_is_not_valid_utf8_fails_its_own_read_in_every_stream(items: bsonic.Collection) -> None:
+    database, client = items.database, items.database.client
+    ours = [{"$match": {"ns.db": database.name}}]
+    streams = [
+        items.watch(max_await_time=WAIT),
+        database.watch(max_await_time=WAIT),
+        client.watch(ours, max_await_time=WAIT),
+    ]
+    for stream in streams:
+        await stream.start()
+    await items.insert_many([{"_id": 1}])
+    await items.insert_one(invalid_utf8(2))
+    await items.insert_one({"_id": 3})
+    try:
+        for stream in streams:
+            seen: list[Any] = []
+            async with asyncio.timeout(10):
+                while len(seen) < 3:
+                    try:
+                        seen.append((await anext(stream))["documentKey"]["_id"])
+                    except bsonic.InvalidResponseError:
+                        seen.append("unreadable")
+            assert seen == [1, "unreadable", 3], stream  # the events around it are read, whatever the batches
+            assert stream.alive
+    finally:
+        for stream in streams:
+            await stream.close()
+
+
 @pytest.mark.usefixtures("replicated")
 async def test_raw_batches_and_their_resume_token(items: bsonic.Collection) -> None:
     async with items.watch_raw_batches(max_await_time=WAIT) as stream:

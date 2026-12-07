@@ -24,6 +24,7 @@ from bsonic import _core
 from bsonic._core import BsonicError, RawBatch
 from bsonic._utils import FetchLostError, InFlight, count, seconds
 from bsonic.concerns import NONE, Concerns, scoped_core
+from bsonic.errors import InvalidResponseError
 from bsonic.types import Timestamp
 
 if TYPE_CHECKING:
@@ -316,7 +317,56 @@ class _Stream[T]:
         await self.close()
 
 
-class ChangeStream(_Stream[list[Document]]):
+class _Unreadable:
+    """A change event of a stream that bsonic cannot read, until the read that reaches it raises its error."""
+
+    __slots__ = ("error", "token")
+
+    def __init__(self, error: InvalidResponseError, token: ResumeToken | None) -> None:
+        self.error = error
+        self.token = token
+
+
+def _event_token(data: bytes) -> ResumeToken | None:
+    """The resume token (``_id``) of an event that does not decode as a whole, read from its bytes.
+
+    The server writes ``_id`` first, as a document of a hex string: that is read without the rest of
+    the event, whatever is wrong with it. ``None`` when the event does not start with one.
+    """
+    if data[4:9] != b"\x03_id\x00" or len(data) < 13:
+        return None
+    size = int.from_bytes(data[9:13], "little")
+    try:
+        return _token(_core.decode(data[9 : 9 + size]))
+    except BsonicError:  # a length that disagrees with the bytes is refused as another kind of error
+        return None
+
+
+def _readable(batch: RawBatch) -> list[Document | _Unreadable]:
+    """The events of a batch, decoded; one that cannot be (a string that is not valid UTF-8) is left to its own read.
+
+    The events are decoded together, and one by one only when that fails, so that a valid batch pays
+    nothing for it.
+    """
+    try:
+        return list(batch.decode())
+    except BsonicError:
+        pass
+    events: list[Document | _Unreadable] = []
+    for data in batch.documents():
+        try:
+            events.append(_core.decode(data))
+        except BsonicError as error:
+            token = _event_token(data)
+            past = ", and its resume_token is past it" if token is not None else " (its token could not be read)"
+            problem = InvalidResponseError(
+                f"a change event cannot be read ({error}); the stream goes on after it{past}"
+            )
+            events.append(_Unreadable(problem, token))
+    return events
+
+
+class ChangeStream(_Stream[RawBatch]):
     """The changes to a collection, a database or the deployment, as change events (dicts).
 
     Each event is MongoDB's change event: ``operationType`` (``"insert"``, ``"update"``,
@@ -336,15 +386,20 @@ class ChangeStream(_Stream[list[Document]]):
     without losing or repeating changes. An invalidation (the collection or database dropped or
     renamed) is the stream's last event; iteration then ends. Other errors end it too: open a new
     one with ``resume_after=stream.resume_token``.
+
+    An event that contains a string that is not valid UTF-8 (a document that another writer's driver
+    stored) raises :class:`~bsonic.errors.InvalidResponseError` when the read reaches it, and the
+    stream goes on after it: the events around it are read, and ``resume_token`` is past it. A model's
+    change stream raises :class:`~bsonic.errors.ChangeDecodeError` for such an event.
     """
 
     __slots__ = ("_batch_token", "_buffer")
 
     def __init__(
-        self, client: Client, open_stream: Open[list[Document]], target: Database | Collection | None = None
+        self, client: Client, open_stream: Open[RawBatch], target: Database | Collection | None = None
     ) -> None:
         super().__init__(client, open_stream, target)
-        self._buffer: deque[Document] = deque()
+        self._buffer: deque[Document | _Unreadable] = deque()
         self._batch_token: ResumeToken | None = None
 
     @override
@@ -360,15 +415,16 @@ class ChangeStream(_Stream[list[Document]]):
         return not self._closed and (bool(self._buffer) or self._open is not None or self._core is not None)
 
     def _take(self) -> Document:
-        """The next buffered change; the resume token moves past it."""
+        """The next buffered change; the resume token moves past it (also when it raises: the stream goes on)."""
         buffer = self._buffer
         change = buffer.popleft()
-        if buffer:
-            token = _token(change.get("_id"))
-            if token is not None:
-                self._resume_token = token
-        else:
+        token = change.token if isinstance(change, _Unreadable) else _token(change.get("_id"))
+        if not buffer:
             self._resume_token = self._batch_token
+        elif token is not None:
+            self._resume_token = token
+        if isinstance(change, _Unreadable):
+            raise change.error
         return change
 
     async def _fill(self) -> bool:
@@ -384,8 +440,8 @@ class ChangeStream(_Stream[list[Document]]):
         changes, token = fetched
         if token is not None:
             self._batch_token = token
-        if changes:
-            self._buffer.extend(changes)
+        if len(changes):
+            self._buffer.extend(_readable(changes))
         elif token is not None:
             self._resume_token = token
         return True
@@ -530,17 +586,7 @@ def change_stream(
 
     It reads with the read preference and read concern of ``concerns``, else the client's.
     """
-    database, collection = _names(target)
-
-    async def open_stream() -> CoreChangeStream[list[Document]]:
-        core = await scoped_core(client, concerns)
-        return await client._call(
-            "watch",
-            target,
-            lambda stats: core.watch(database, collection, pipeline, raw=False, stats=stats, **options),
-        )
-
-    return ChangeStream(client, open_stream, target)
+    return ChangeStream(client, raw_opener(client, target, pipeline, options, concerns), target)
 
 
 def raw_opener(
