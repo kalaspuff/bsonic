@@ -9,6 +9,7 @@
 //! - [`backend`]: the port to a deployment ([`backend::Backend`]), its implementation on the
 //!   official MongoDB driver, and the in-memory MongoDB of tests ([`backend::memory`]).
 //! - [`error`]: the small, typed set of errors that the Python layer maps to exceptions.
+//! - [`gridfs`]: GridFS buckets: files stored as chunks, uploaded and downloaded in batches.
 //! - [`mql`]: the in-memory query engine (filters, updates, sorts, projections and aggregation
 //!   pipelines) that answers like a real mongod, and refuses what it does not implement.
 //! - [`config`], [`datetime`], [`events`], [`metrics`], [`oid`] (fork-safe ObjectIds) and [`validate`].
@@ -23,6 +24,7 @@ pub mod datetime;
 pub mod error;
 pub mod events;
 pub mod fork;
+pub mod gridfs;
 pub mod metrics;
 pub mod mql;
 pub mod oid;

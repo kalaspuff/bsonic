@@ -10,6 +10,7 @@ mod codec;
 mod decoder;
 mod encoder;
 mod errors;
+mod gridfs;
 mod instance;
 mod memory;
 mod once;
@@ -114,6 +115,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<client::PyCoreCursor>()?;
     m.add_class::<client::PyCoreSession>()?;
     m.add_class::<client::PyCoreChangeStream>()?;
+    m.add_class::<gridfs::PyGridFSUpload>()?;
+    m.add_class::<gridfs::PyGridFSDownload>()?;
     m.add_class::<memory::PyMemoryStore>()?;
     m.add_class::<raw::PyRawBatch>()?;
     m.add_class::<plan::DocumentPlan>()?;
