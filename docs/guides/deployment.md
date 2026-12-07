@@ -72,6 +72,17 @@ One event loop per process runs the application's I/O, and the client is used fr
 scale by processes (one per core) rather than by a client per thread. bsonic has no blocking API;
 a synchronous program runs it in an event loop of its own (`asyncio.run()`).
 
+The I/O itself runs on a thread of bsonic's, in Rust (`bsonic-worker`): one per process while the
+GIL is enabled, which is what a command costs the least CPU with, and the number of CPUs (from 2 to
+4) on free-threaded Python, where event loops on several threads run side by side.
+`BSONIC_WORKER_THREADS=2` (or more), set before the first call, gives it more. They help a process
+that has several CPUs to itself and keeps hundreds of small commands in flight: 200 `find_one()`
+calls at a time ran 18 to 20% more per second with two workers than with one (on four CPUs that
+the server shared, and with two event loops in two threads alike), each costing 3 to 9% more CPU.
+They make no difference to large reads, and a command made alone then costs 6 to 10 µs more of
+CPU. Processes that share the machine's cores, one per core, are limited by the CPU each command
+takes, which one worker keeps the lowest.
+
 ### Models and their modules
 
 A model is known to bsonic once its class exists, that is once its module was imported. The

@@ -198,6 +198,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ([#98](https://github.com/kalaspuff/bsonic/issues/98)). A client keeps the models it was used with
   for as long as it lives, and a polymorphic model keeps its subclasses' entities.
 
+### Performance
+
+- **One runtime thread by default while the GIL is enabled**: every command costs the client
+  6 to 10 µs less CPU (of about 80 µs on the benchmark's machine), its time unchanged. With two
+  worker threads or more, Tokio woke a second idle worker for each call that came from an event
+  loop, and again as the driver finished the command; with the GIL, the event loops of a process
+  take turns, and one thread keeps up with them. A call answered without a round trip (a cached
+  `server_version()`) costs about 8 µs more. Free-threaded Python without the GIL keeps 2 to 4
+  workers, and `BSONIC_WORKER_THREADS` still sets the number: two raise the peak rate of a process
+  that keeps hundreds of small commands in flight on CPUs of its own by 18 to 20%
+  ([#138](https://github.com/kalaspuff/bsonic/issues/138)).
+
 ### Documentation
 
 - **Sequences** (the "Sequences" section of the patterns guide): a counter document and one atomic

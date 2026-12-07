@@ -76,12 +76,37 @@ static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 /// How long [`shutdown`] waits for running tasks (they stop at their next await point).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn worker_threads() -> usize {
+/// The runtime's worker threads: `BSONIC_WORKER_THREADS`, or by default one while the GIL is
+/// enabled, and the number of CPUs (from 2 to 4) on free-threaded Python without it.
+///
+/// A command costs the least CPU with one worker. A call made on an event loop's thread reaches
+/// the runtime from outside it, and with two workers or more, Tokio's work-stealing scheduler
+/// wakes a second idle worker to look for more work as the first one takes the call, and again
+/// when the call's task wakes two others at once (the driver does as it checks its connection in
+/// and drops its implicit session or cursor): waking an idle thread is the costliest part of a
+/// command, and one worker saves 6 to 10 µs of CPU on each (#138). With the GIL, the event loops
+/// of a process take turns anyway, and one worker keeps up with them, using the least CPU per
+/// command under load too; more workers raise the peak rate of a process that keeps hundreds of
+/// small commands in flight on CPUs of its own (by 18 to 20% with two). Free-threaded event loops
+/// run side by side, and get more workers.
+fn worker_threads(gil_enabled: bool) -> usize {
     std::env::var("BSONIC_WORKER_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|threads| *threads > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4)))
+        .unwrap_or_else(|| {
+            if gil_enabled { 1 } else { std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4)) }
+        })
+}
+
+/// Whether the interpreter runs with the GIL (`sys._is_gil_enabled()`, Python 3.13 and later; the
+/// GIL is always enabled before). Called by a thread attached to Python, without [`RUNTIME`]'s
+/// lock: Python code may let other threads run, and they may be waiting for it.
+fn gil_enabled() -> bool {
+    Python::attach(|py| {
+        let enabled = py.import("sys").and_then(|sys| sys.getattr("_is_gil_enabled")).and_then(|check| check.call0());
+        enabled.and_then(|enabled| enabled.is_truthy()).unwrap_or(true)
+    })
 }
 
 /// A handle to the current process's runtime (created on first use).
@@ -92,12 +117,29 @@ pub fn handle() -> Handle {
     handle_for(std::process::id())
 }
 
+/// The current process's runtime, if it was created.
+fn running(pid: u32) -> Option<Handle> {
+    let guard = RUNTIME.lock();
+    guard.as_ref().filter(|(owner, _)| *owner == pid).map(|(_, runtime)| runtime.handle().clone())
+}
+
 /// [`handle`] for a caller that knows the current process id (saving a system call).
 fn handle_for(pid: u32) -> Handle {
+    if let Some(handle) = running(pid) {
+        return handle;
+    }
+    if SHUT_DOWN.load(Ordering::Acquire)
+        && let Some(stopped) = STOPPED.lock().clone()
+    {
+        return stopped;
+    }
+    // Asked before the lock is taken: another thread that waits for the lock may hold the GIL.
+    let gil = gil_enabled();
     let mut guard = RUNTIME.lock();
     if let Some((owner, runtime)) = guard.as_ref()
         && *owner == pid
     {
+        // Another thread created it meanwhile.
         return runtime.handle().clone();
     }
     if let Some((_, inherited)) = guard.take() {
@@ -111,7 +153,7 @@ fn handle_for(pid: u32) -> Handle {
     }
     let runtime = Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(worker_threads())
+        .worker_threads(worker_threads(gil))
         .thread_name("bsonic-worker")
         .build()
         .expect("failed to start the bsonic Tokio runtime");
