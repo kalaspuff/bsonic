@@ -16,6 +16,7 @@ from typing import Annotated, Any
 import pytest
 
 import bsonic
+import bsonic.testing
 from bsonic import Attr, Ref, field
 from bsonic._delete_rules import rules_for
 from bsonic.testing import MemoryStore, memory_client
@@ -434,3 +435,26 @@ def test_import_models_imports_a_package_with_its_submodules(tmp_path: Path, mon
     finally:
         for name in [name for name in sys.modules if name == "dr_shop" or name.startswith("dr_shop.")]:
             del sys.modules[name]
+
+
+# ---- a delete found applied -----------------------------------------------------------------------
+
+
+async def test_an_atomic_false_delete_whose_answer_was_lost_applies_its_rules_once_found_applied() -> None:
+    async with memory_client() as client:
+        writers, novels, notes = client.model(Writer), client.model(Novel), client.model(Note)
+        ada = await writers.create(Writer(name="Ada"))
+        novel = await novels.create(Novel(writer=Ref(ada)))
+        note = await notes.create(Note(writer=Ref(ada)))
+        # The delete is applied and its answer lost (every retry's too): the rules, which an
+        # atomic=False delete writes after it, never ran.
+        bsonic.testing.inject_fault(client, commands="delete", lose_response=True, times=None)
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await writers.delete(ada, atomic=False, returning=False)
+        bsonic.testing.clear_faults(client)
+        assert await writers.get(ada.id) is None
+        assert await novels.get(novel.id) is not None
+        # The instance's next delete finds it applied, and applies its rules then.
+        assert await writers.delete(ada, atomic=False, returning=False) is True
+        assert await novels.get(novel.id) is None
+        assert (await notes.get_or_raise(note.id)).writer is None

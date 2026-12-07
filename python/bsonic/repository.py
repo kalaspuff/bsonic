@@ -2572,6 +2572,7 @@ class Repository[M: _Persistence]:
             planned = self._plan_delete(target, condition, shard_key, "delete")
             instance = planned.instance
             if instance is not None and await self._settle(instance, "delete") == "done":
+                await self._settled_rules(instance, rules)
                 return None if returning else True  # its earlier delete deleted it
             # (Inlined: a model that no rule refers to pays two attribute reads, not a call.)
             ruled = rules and (self._rules or self._rules_at is not _rules._generation)
@@ -2593,6 +2594,7 @@ class Repository[M: _Persistence]:
                 if instance is not None and (settled := await self._settle(instance, "delete")) is not None:
                     # Its earlier write was applied since: done, or this one goes on from there.
                     if settled == "done":
+                        await self._settled_rules(instance, rules)
                         return None if returning else True  # its earlier delete deleted it
                     return await self.delete(
                         instance, condition=condition, rules=rules, atomic=atomic, returning=returning
@@ -2614,6 +2616,23 @@ class Repository[M: _Persistence]:
                         instance, write.info.schema, "after_delete", write, skip=self._skip, repository=self
                     )
             return deleted
+
+    async def _settled_rules(self, instance: Any, rules: bool) -> None:
+        """Applies the delete rules of ``instance``, whose earlier delete was found applied.
+
+        A delete sent without a transaction (``atomic=False``) writes its rules after the delete,
+        so one whose outcome was unknown wrote none. They are writes by the deleted id (cascades,
+        nullify, pull), which find nothing left to do where a transaction applied them already.
+        Its ``"deny"`` rules are past: the document is gone.
+        """
+        if not rules:
+            return
+        cls = type(instance)
+        if not self._delete_rules(cls):
+            return
+        applying = _rules.Applying(self.client, self.session, "delete", cls)
+        await applying.plan(cls, [_get(instance, self._id_name)])
+        await applying.write()
 
     def _plan_delete(
         self, target: Any, condition: Condition | bool | None, shard_key: Mapping[str, Any], method: str
