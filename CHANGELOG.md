@@ -17,7 +17,11 @@ what the earlier releases promised, and found the bugs fixed below.
 
 **Upgrading from 0.2.0.** Nothing in the API was removed or renamed. Check these (details below,
 under "Changes in behaviour" and "Bug fixes"): a `PydanticModel` refuses a naive datetime where it
-is given (it was refused when written); a document over 16 MiB raises `DocumentTooLargeError`, a
+is given (it was refused when written), and a value for `created_at`, `updated_at` or `version` in
+`model_validate()` or the constructor (assign it on the instance instead);
+`delete(instance, returning=False)` returns `True` when the instance's earlier delete, whose outcome
+was unknown, is found applied (it returned `False`); every `after_*` hook runs when one of them
+raises (the ones after it were skipped); a document over 16 MiB raises `DocumentTooLargeError`, a
 `ValidationError`, where it raised `WriteError` or `CommandError` for some writes;
 `PydanticModel.model_validate({"_id": ...})` raises rather than ignore the key; a write of a model
 that holds a `Ref` to an instance never written is refused; a `float` field refuses an `int` a
@@ -240,13 +244,31 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
   usage guide ([ADR 0044](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0044-the-documentation-ships-in-the-package.md),
   [#211](https://github.com/kalaspuff/bsonic/issues/211)).
 
-- **A deprecation policy**: an API that is renamed or retired keeps working for one minor version,
-  with a `DeprecationWarning` that names its replacement and the version that removes it (type
-  checkers flag it too), and the changelog lists it under "Deprecated". Nothing is deprecated in
-  this release.
+- **How APIs change**: until bsonic's first production user, a rename or removal may break
+  without a deprecation period; it is marked as breaking and its upgrade is in these notes. After
+  that, an API that is renamed or retired keeps working for one minor version, with a
+  `DeprecationWarning` that names its replacement and the version that removes it (type checkers
+  flag it too), and the changelog lists it under "Deprecated". Nothing is deprecated in this
+  release.
+- **`Page.has_more`** (whether documents follow a page, as dynamoxy names it) and
+  **`instance.update(..., returning=False)`**, which sends `updateOne` and reads nothing back, as
+  the repository's `update()` does.
 
 ### Changes in behaviour
 
+- **The fields bsonic sets are not input of a `PydanticModel`'s validation**: `model_validate()`,
+  `model_validate_json()`, the constructor and nested models refuse a value other than `None` for
+  a field marked `bsonic.CreatedAt()`, `UpdatedAt()` or `Version()` (by its name or alias), as they
+  refuse `_id`, so a request body validated into the model cannot set `created_at`, which `put()`
+  keeps. Assignments in code set them, as an import or a migration does, and `from_document()`
+  reads a stored document.
+- **`delete(instance, returning=False)` returns `True` when its earlier delete is found applied**:
+  a delete whose outcome was unknown, settled by the instance's next delete, counts as that
+  delete's, as `batch_delete()` counts it and ADR 0027 says (it returned `False`, "gone already").
+- **An `after_*` hook that raises no longer skips the others**: every `after_save`,
+  `after_update` and `after_delete` hook of the model and the client runs, and the first error is
+  raised after them with a note that the write was applied (not undone) and which other hooks
+  raised. A `before_*` hook that raises still aborts the write.
 - **A `PydanticModel` refuses a naive datetime where it comes in**: its plain `datetime` fields
   (also `datetime | None`, and in lists, sets, tuples and dicts) are declared `AwareDatetime` for
   pydantic, so `Model(at=datetime(2026, 1, 1))` and `model.at = naive` raise pydantic's
@@ -368,6 +390,14 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
   filter of every model write by id, read the whole collection, so deletes, updates and saves by id
   in tests took time in proportion to the collection's size; they take the one candidate from the
   index, as `{_id: id}` did.
+
+### Known limitations
+
+- **Reads that pydantic validates cost more than in 0.2.0**: about 0.6 µs per document, for the
+  model validator that refuses `_id` (and now the fields bsonic sets) as input, which pydantic
+  calls for every document too (`find 100,000` with `validate_reads=True`: 616 ms of client CPU,
+  against 468 ms in 0.2.0's tables). Exact models, which bsonic builds without pydantic's
+  validation, are not affected ([#244](https://github.com/kalaspuff/bsonic/issues/244)).
 
 ### Documentation
 
