@@ -1919,8 +1919,8 @@ class Visit(bsonic.Model, collection="visits"):
 async def test_add_to_set_set_now_and_rename_through_update_of_ids_and_instances(models: bsonic.Client) -> None:
     visits = models.model(Visit)
     id = ObjectId()
-    await visits.update(id, Visit.seen.set_now(), Visit.tags.add_to_set("a"), upsert=True)  # inserts the document
-    await visits.update(id, Visit.tags.add_to_set("a", "b"))
+    await visits.update(id, Visit.seen.set_now(), Visit.tags.add_to_set(["a"]), upsert=True)  # inserts the document
+    await visits.update(id, Visit.tags.add_to_set(["a", "b"]))
     stored = await models.collection("visits").find_one({"_id": id})
     assert stored is not None
     assert stored["tags"] == ["a", "b"]

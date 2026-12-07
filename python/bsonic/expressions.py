@@ -1025,23 +1025,21 @@ class Path[T]:
             )
         return self._increment(values, negate=False, what="add")
 
-    def add_to_set[E](self: _Sequence[E], *values: E) -> UpdateAction:
-        """``$addToSet`` with ``$each``: adds each value that the list lacks (those it has stay as they are).
+    def add_to_set[E](self: _Sequence[E], values: Iterable[E], /) -> UpdateAction:
+        """``$addToSet`` with ``$each``: adds each of ``values`` that the list lacks (those it has stay as they are).
 
-        ``User.tags.add_to_set("a", "b")``: a list that stays free of duplicates without a read.
-        Each value is checked by the element's type, as ``push()`` checks it. Set fields take
-        ``add()``.
+        ``User.tags.add_to_set(["a", "b"])``: a list that stays free of duplicates without a read.
+        It takes an iterable, as ``append()`` and a set's ``add()`` do; each value is checked by the
+        element's type, as ``push()`` checks it. Set fields take ``add()``.
         """
         path = _path(self)
-        if not values:
-            raise TypeError(f"{path!r}.add_to_set() takes at least one value")
         path._writable("add_to_set")
         base = _unwrap(path._type())
         if base is not None and base.form in _SETS:
             raise TypeError(f"{path!r} is {base.name}: use add() and discard() on sets")
         if base is not None and base.form not in ("list", "tuple", "any"):
             raise TypeError(f"{path!r} is {base.name}: add_to_set() is for lists")
-        given = list(values)
+        given = _values(path, values, "add_to_set")
         items = path._new_elements(given, "add_to_set")
         return UpdateAction(
             "$addToSet",
