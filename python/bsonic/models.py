@@ -760,10 +760,10 @@ class ModelMeta(type):
         }
         for attr, table in tables.items():
             table[cls] = paths_of_class[attr]
+        if repository is not None:  # before the class counts as built: a refused one is no subclass of its base
+            check_repository_model(cls, repository)
         type.__setattr__(cls, "__bsonic_infos__", infos)
         type.__setattr__(cls, "__bsonic_options__", options)
-        if repository is not None:
-            check_repository_model(cls, repository)
         type.__setattr__(cls, "__bsonic_paths__", paths_of_class)
         type.__setattr__(cls, "__bsonic_schema__", None)
         type.__setattr__(cls, "__bsonic_globalns__", globalns)

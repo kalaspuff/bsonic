@@ -232,8 +232,8 @@ their own.
 
 - A rule in code that every query must remember is a rule that one query forgets: with
   `repository=`, the reads of the model are behind the repository's `find()` and `get()`. Reads
-  that do not go through them do not have the filter: `Account.aggregate()`, `find_one_and_update()`,
-  `update_many()`, `delete_many()` and writes by id; read those on purpose.
+  that do not go through them do not have the filter: `Account.aggregate()`, `exists(id)`, `refresh()`,
+  `find_one_and_update()`, `update_many()`, `delete_many()` and writes by id; use those on purpose.
 - Type checkers infer `Repository[Account]` for `client.model(Account)`, not the subclass (a class
   keyword cannot tell them which repository it names); use `cast("AccountRepository", ...)`, or
   `AccountRepository(client, Account)`, for the methods of your own.

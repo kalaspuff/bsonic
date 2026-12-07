@@ -121,3 +121,37 @@ def test_a_repository_of_another_model_is_refused() -> None:
         pass
 
     assert type(bsonic.Client(URI).model(Sub)) is PlainRepository
+
+
+def test_a_subclass_refused_for_its_repository_is_no_subclass_of_its_base(client: bsonic.Client) -> None:
+    class PlainRepository(bsonic.Repository[Plain]):
+        pass
+
+    with pytest.raises(TypeError, match="does not extend") as caught:  # holds the refused class
+
+        class Refused(Soft, entity="refused", repository=PlainRepository):
+            pass
+
+    assert caught.value is not None
+    from bsonic._schema import subclasses
+
+    assert {klass.__name__ for klass in subclasses(Soft)} == {"Child", "Grandchild"}
+    assert "refused" not in str(client.model(Soft)._scope)
+
+
+def test_a_refused_pydantic_subclass_is_no_subclass_of_its_base() -> None:
+    class Base(bsonic.PydanticModel, collection="pbase", type_attribute="kind"):
+        name: str
+
+    class PlainRepository(bsonic.Repository[Plain]):
+        pass
+
+    with pytest.raises(TypeError, match="does not extend") as caught:
+
+        class Refused(Base, entity="refused", repository=PlainRepository):
+            pass
+
+    assert caught.value is not None
+    from bsonic._schema import subclasses
+
+    assert subclasses(Base) == []
