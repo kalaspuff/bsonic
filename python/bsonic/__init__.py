@@ -47,6 +47,7 @@ from bsonic import database as database
 from bsonic import errors as errors
 from bsonic import events as events
 from bsonic import expressions as expressions
+from bsonic import gridfs as gridfs
 from bsonic import indexes as indexes
 from bsonic import middleware as middleware
 from bsonic import models as models
@@ -134,6 +135,8 @@ from bsonic.errors import (
     FailedWrite,
     FieldError,
     FieldNotLoadedError,
+    GridFSCorruptFileError,
+    GridFSFileNotFoundError,
     IndexConflictError,
     InvalidDocumentError,
     InvalidResponseError,
@@ -174,6 +177,7 @@ from bsonic.expressions import (
     raw_pipeline,
     raw_update,
 )
+from bsonic.gridfs import GridFSBucket, GridFSCursor, GridFSDownload, GridFSFile, GridFSUpload
 from bsonic.indexes import (
     IndexEntry,
     IndexLint,
@@ -281,6 +285,13 @@ __all__ = [
     "Filter",
     "FullDocument",
     "FullDocumentBeforeChange",
+    "GridFSBucket",
+    "GridFSCorruptFileError",
+    "GridFSCursor",
+    "GridFSDownload",
+    "GridFSFile",
+    "GridFSFileNotFoundError",
+    "GridFSUpload",
     "Id",
     "Index",
     "IndexConflictError",

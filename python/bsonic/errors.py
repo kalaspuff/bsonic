@@ -22,6 +22,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     │   └── DocumentDecodeError     a stored document that does not fit its model (.model, .id)
     │       └── ChangeDecodeError   a change of a model's change stream that does not decode (.resume_token)
     ├── DocumentNotFoundError       no document of the model has the id (.model, .id)
+    │   └── GridFSFileNotFoundError no file of a GridFS bucket has the id or the name (.bucket, .id, .filename)
     ├── ServerError                 MongoDB refused the operation
     │   ├── ConditionalCheckFailedError a write of one document whose condition did not hold (.document)
     │   │   ├── DocumentAlreadyExistsError create() of an id that is taken
@@ -41,6 +42,7 @@ labels such as ``"RetryableWriteError"``) and ``.details`` (the server's ``errIn
     ├── OperationTimeoutError       the server's time limit or the client's timeout
     ├── BatchWriteError             writes of a batch failed, each with its error (.failed, .unsent, .result)
     ├── ChangeStreamInvalidatedError a model's change stream ended: its collection was dropped (.resume_token)
+    ├── GridFSCorruptFileError      a GridFS file whose chunks do not fit its files document (.id, .n)
     ├── WriteOutcomeUnknownError    a write or a commit whose outcome is unknown (not retryable)
     ├── AuthenticationError         the server refused the credentials
     ├── InvalidResponseError        a reply bsonic cannot read
@@ -115,6 +117,8 @@ __all__ = [
     "FailedWrite",
     "FieldError",
     "FieldNotLoadedError",
+    "GridFSCorruptFileError",
+    "GridFSFileNotFoundError",
     "IndexConflictError",
     "InvalidDocumentError",
     "InvalidResponseError",
@@ -309,6 +313,53 @@ class DocumentNotFoundError(BsonicError):
         self.message = message
         self.model = model
         self.id = id
+
+
+class GridFSFileNotFoundError(DocumentNotFoundError):
+    """No file of a GridFS bucket has the id, or the name (and revision), a call looked for.
+
+    It is a :class:`DocumentNotFoundError`: the files document is not found. The message names the
+    bucket, never the id or the name.
+
+    Attributes:
+        bucket: The bucket's name.
+        id: The id looked for (``None``: a name was).
+        filename: The name looked for (``None``: an id was).
+        revision: The revision looked for (``None``: every revision of the name, or an id).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        bucket: str | None = None,
+        id: Any = None,
+        filename: str | None = None,
+        revision: int | None = None,
+    ) -> None:
+        super().__init__(message, id=id)
+        self.bucket = bucket
+        self.filename = filename
+        self.revision = revision
+
+
+class GridFSCorruptFileError(BsonicError):
+    """A stored GridFS file that cannot be read: its chunks do not fit its files document.
+
+    A chunk is missing, comes out of order, or is not the size the files document's ``length``
+    and ``chunkSize`` give it, or the files document itself cannot be read. The message says which
+    chunk and what is wrong, never what it holds.
+
+    Attributes:
+        id: The file's id.
+        n: The number of the chunk (from 0; ``None``: the files document).
+    """
+
+    def __init__(self, message: str, *, id: Any = None, n: int | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.id = id
+        self.n = n
 
 
 class ConditionalCheckFailedError(ServerError):

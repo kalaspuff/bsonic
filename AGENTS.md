@@ -20,7 +20,8 @@ tests/typecheck/                 Typing suite: what pyright, mypy and pyrefly in
 examples/                        Runnable examples
 docs/                            Architecture, ADRs, guides, reference
 .claude/skills/                  Skills for agents developing bsonic (this repository)
-scripts/                         benchmark.py (against PyMongo), benchmark_telemetry.py, check_consistency.py,
+scripts/                         benchmark.py (against PyMongo), benchmark_gridfs.py (GridFS against PyMongo),
+                                 benchmark_telemetry.py, check_consistency.py,
                                  check_dist.py (what wheels and the sdist hold), check_guides.py (the
                                  guides' code), check_typing.py,
                                  generate_reference.py, mongodb.py (test deployments), release.py,

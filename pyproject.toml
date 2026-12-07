@@ -68,6 +68,8 @@ test = [
     "uvloop>=0.21; sys_platform != 'win32'",
     # bsonic.PydanticModel (the pydantic extra).
     "pydantic>=2.11",
+    # GridFS files written by bsonic are read by PyMongo's GridFSBucket, and the other way round.
+    "pymongo>=4.13",
 ]
 lint = [
     "ruff>=0.17",
