@@ -119,6 +119,7 @@ jobs:
         run: |
           interpreters=()
           for python in $PYTHONS; do interpreters+=("python$python"); done
+          uv run --no-project python scripts/stage_docs.py  # the pages `bsonic guide` prints, into the package
           uvx --from "maturin==$MATURIN_VERSION" --with "ziglang==$ZIG_VERSION" maturin build --locked --profile dist --zig --target ${{ matrix.target }} --compatibility ${{ matrix.compatibility }} --out dist -i "${interpreters[@]}"
       - name: A wheel for each interpreter
         shell: bash
@@ -162,6 +163,7 @@ jobs:
             case $python in *t) request=$python ;; *) request=$python+gil ;; esac
             interpreters+=("$(uv python find --system "$request")")
           done
+          uv run --no-project python scripts/stage_docs.py  # the pages `bsonic guide` prints, into the package
           uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --target ${{ matrix.target }} --out dist -i "${interpreters[@]}"
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -200,6 +202,7 @@ jobs:
             case $python in *t) request=$python ;; *) request=$python+gil ;; esac
             interpreters+=("$(uv python find --system "$request")")
           done
+          uv run --no-project python scripts/stage_docs.py  # the pages `bsonic guide` prints, into the package
           uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist -i "${interpreters[@]}"
       - name: A wheel for each interpreter
         shell: bash
@@ -239,6 +242,7 @@ jobs:
             case $python in *t) request=$python ;; *) request=$python+gil ;; esac
             interpreters+=("$(uv python find --system "$request")")
           done
+          uv run --no-project python scripts/stage_docs.py  # the pages `bsonic guide` prints, into the package
           uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist -i "${interpreters[@]}"
       - name: Install each wheel and run the smoke test
         shell: bash
@@ -267,7 +271,9 @@ jobs:
           ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v10.4.0
-      - run: uvx --from "maturin==$MATURIN_VERSION" maturin sdist --out dist
+      - run: |
+          uv run --no-project python scripts/stage_docs.py  # the pages `bsonic guide` prints, into the package
+          uvx --from "maturin==$MATURIN_VERSION" maturin sdist --out dist
       - name: Build and smoke-test a wheel from the sdist
         run: |
           uv venv --python 3.12 smoke

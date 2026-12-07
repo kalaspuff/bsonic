@@ -99,7 +99,13 @@ cache-keys = [
 manifest-path = "crates/bsonic-py/Cargo.toml"
 python-source = "python"
 module-name = "bsonic._core"
-include = [{ path = "LICENSE", format = "sdist" }]
+# The pages of the documentation that scripts/stage_docs.py copies into python/bsonic/_docs/ (git
+# ignores them, so they are named here): `bsonic guide <page>` prints them.
+include = [
+    { path = "LICENSE", format = "sdist" },
+    { path = "python/bsonic/_docs/*.md", format = "sdist" },
+    { path = "python/bsonic/_docs/*.md", format = "wheel" },
+]
 
 [tool.ruff]
 line-length = 120

@@ -14,6 +14,8 @@ layers and the invariants you must preserve.
 crates/bsonic-core/src/          Rust core (no Python)
 crates/bsonic-py/src/            PyO3 binding: the native module bsonic._core
 python/bsonic/                   Python API
+python/bsonic/_docs.py, _docs/  `bsonic guide <page>`: the guides, reference, skill and llms.txt ship in the package;
+                                 _docs/ is staged at build time by scripts/stage_docs.py (git ignores it; ADR 0044)
 python/bsonic/_core.pyi          Type stubs of the native module - keep in sync with crates/bsonic-py
 tests/unit|integration|e2e       pytest suites
 tests/typecheck/                 Typing suite: what pyright, mypy and pyrefly infer and refuse (scripts/check_typing.py)
@@ -22,7 +24,7 @@ docs/                            Architecture, ADRs, guides, reference
 .claude/skills/                  Skills for agents developing bsonic (this repository)
 scripts/                         benchmark.py (against PyMongo), benchmark_gridfs.py (GridFS against PyMongo),
                                  benchmark_references.py (fetch() and join()), benchmark_telemetry.py, check_consistency.py,
-                                 check_dist.py (what wheels and the sdist hold), check_guides.py (the
+                                 check_dist.py (what wheels and the sdist hold), stage_docs.py (the pages `bsonic guide` prints), check_guides.py (the
                                  guides' code), check_typing.py,
                                  generate_reference.py, mongodb.py (test deployments), release.py,
                                  release_notes.py, smoke_test.py, soak.py (a million mixed operations,
@@ -57,6 +59,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Lint/format Rust | `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings` |
 | Docs drift checks | `uv run python scripts/check_consistency.py` |
 | The guides' code: run on the in-memory MongoDB, and type-checked with pyright and mypy | `uv run python scripts/check_guides.py` (pages as arguments check only them; `--keep DIR` keeps the programs it builds; `python scripts/mongodb.py run --topology replset -- uv run python scripts/check_guides.py --server` runs the blocks that need a server) |
+| Stage the documentation that wheels and the sdist ship (`python/bsonic/_docs/`; the release workflows and `make wheels`/`make sdist` do it before `maturin build`/`sdist`) | `python3 scripts/stage_docs.py` |
 | Release wheels for all Linux targets | `make wheels` (`make sdist check-dist` adds the sdist and checks what they hold, as the release does) |
 | Soak test: about a million mixed operations, then RSS, objects, fds and the client's gauges hold steady | `uv run python scripts/soak.py` (the in-memory MongoDB, ~2 minutes; `python scripts/mongodb.py run --topology replset -- uv run python scripts/soak.py` on a replica set; CI runs `--operations 50000 --checkpoints 10` in memory and `--operations 20000 --checkpoints 8` on a replica set) |
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
@@ -240,7 +243,7 @@ after a colon: `<!-- check: alone -->` (a module of its own, where names would c
 page's other blocks), `script` (a complete program), `raises TypeError` (the statement the
 `# TypeError: ...` comment names raises it; add `# type: ignore[code]` where type checkers refuse it
 too), `types` (type-checked, never run: a change stream loop) and `server` (needs what the in-memory
-MongoDB refuses: run by CI's replica set jobs with `check_guides.py --server`). A setup too long for a page that is printed as it is (`bsonic guide`) goes in
+MongoDB refuses: run by CI's replica set jobs with `check_guides.py --server`). A setup too long for a page that is printed as it is (`bsonic guide usage`) goes in
 `scripts/guide_setups/` as `<!-- check-setup-file: PATH -->`. Leave a block
 unmarked only when it needs what the checks cannot have (FastAPI, an OpenTelemetry exporter, the
 application's own modules), and say so in the pull request. The README stays short, honest about

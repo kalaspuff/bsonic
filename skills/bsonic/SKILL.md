@@ -9,12 +9,14 @@ Before writing code, read the full usage guide that ships with the installed ver
 
 ```bash
 uv run bsonic guide        # or: python -m bsonic guide
+uv run bsonic guide --list # the other pages that ship with the package
 ```
 
 It is authoritative for the installed version; this skill only summarizes it. Its section 18 has the
 recipes of a web application (FastAPI, soft delete, versions from a client, filters and pages from
-query parameters, a job claim, GridFS, GraphQL, tests); the repository's `docs/` pages are not in
-the package.
+query parameters, a job claim, GridFS, GraphQL, tests). The guides, the reference and this skill
+ship in the package too: `bsonic guide patterns`, `bsonic guide errors`, and
+`bsonic guide patterns#soft-deletes` for one section.
 
 ## Non-negotiables
 
