@@ -283,9 +283,26 @@ def loaded_references(query: Query[Any]) -> list[Reference]:
 
 
 def fetched(query: Query[Any]) -> list[Reference]:
-    """The paths of ``fetch()`` that no ``join()`` loads already."""
+    """The paths of ``fetch()`` that an aggregate of the query looks up: those no ``join()`` loads already.
+
+    A path whose target is in another database, or whose repository's ``find()`` leaves documents
+    out, is read after each batch instead (:func:`fetched_apart`), as ``fetch()`` alone reads it.
+    """
     joined = {join.reference.key for join in query._joins}
-    return [reference for reference in query._fetch if reference.key not in joined]
+    return [reference for reference in query._fetch if reference.key not in joined and looked_up(query, reference)]
+
+
+def fetched_apart(query: Query[Any]) -> tuple[Reference, ...]:
+    """The paths of ``fetch()`` that an aggregate of the query cannot look up, read with ``batch_get()`` after it."""
+    joined = {join.reference.key for join in query._joins}
+    return tuple(
+        reference for reference in query._fetch if reference.key not in joined and not looked_up(query, reference)
+    )
+
+
+def looked_up(query: Query[Any], reference: Reference) -> bool:
+    """Whether a ``$lookup`` reads what ``fetch()`` would read for ``reference``."""
+    return joinable(query, (reference,)) and finds_all(query, (reference,))
 
 
 def decode(query: Query[Any], batch: RawBatch, policy: DecodeErrorPolicy) -> list[Any]:

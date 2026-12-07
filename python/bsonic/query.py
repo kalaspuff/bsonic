@@ -731,9 +731,11 @@ class Query[M: _Persistence]:
         return _joins.decode(self, batch, policy)
 
     def _fetches(self) -> tuple[_joins.Reference, ...]:
-        """The paths whose references are read after each batch: those of fetch(), unless one aggregate read them."""
-        if self._lookup or not self._fetch:
+        """The paths whose references are read after each batch: fetch()'s, but those an aggregate reads."""
+        if not self._fetch:
             return ()
+        if self._lookup:  # one aggregate: the paths its $lookup cannot read as fetch() does
+            return _joins.fetched_apart(self)
         return self._fetch
 
     async def _complete(self, instances: list[Any]) -> list[Any]:
@@ -746,7 +748,7 @@ class Query[M: _Persistence]:
     def _one_read(self) -> Self:
         """A read of one or two documents: with ``fetch()``, one aggregate that loads the references too."""
         fetch = self._fetch
-        if fetch and not self._lookup and _joins.joinable(self, fetch) and _joins.finds_all(self, fetch):
+        if fetch and not self._lookup and not _joins.fetched_apart(self):
             return self._replace(_lookup=True)
         return self
 

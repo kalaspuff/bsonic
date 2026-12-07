@@ -34,9 +34,10 @@ the obvious one, without giving up what 0034 decided: no hidden queries on attri
   `read_only()`, collations and every other setting work as without it. A cancelled read of a
   batch's references keeps the batch, as a cancelled read of a cursor does. `first()` and
   `one()` read the document and its references with one `aggregate` instead (a `$lookup` for
-  each path), which saves a round trip; they keep the two reads when a target is in another
-  database, or when its `repository=` class changes `find()` (soft deletes), which a `$lookup`
-  cannot follow.
+  each path), which saves a round trip. A query with `join()` looks up its `fetch()` paths in
+  the same `aggregate`. A path whose target is in another database, or whose `repository=` class
+  changes `find()` (soft deletes), which a `$lookup` cannot follow, is read with `batch_get()`
+  after the read in every case, so that a path loads the same whichever read it goes with.
 * **Conditions on the referenced document: `Query.join(path, *conditions)`.**
   `House.find(client).join(House.owner, Owner.name == "Ann")` finds the houses whose owner is named
   Ann, with their owners loaded. The query is then one `aggregate`: the query's `$match` and

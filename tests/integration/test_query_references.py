@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Annotated, override
 
 import pydantic
@@ -351,3 +352,38 @@ async def test_writes_and_explain_refuse_joins(models: bsonic.Client) -> None:
         await query.distinct(House.number)
     with pytest.raises(ValueError, match=r"explain\(\) shows the plan of a find"):
         await query.explain()
+
+
+async def test_join_with_fetch_reads_other_databases_and_hiding_repositories_as_fetch_does(
+    models: bsonic.Client, client: bsonic.Client
+) -> None:
+    name = f"qr_{uuid.uuid4().hex[:12]}"
+
+    class Country(bsonic.Model, collection="qr_countries", database=name):
+        id: Attr[str] = bsonic.id_field()
+        name: Attr[str] = field(default="")
+
+    class Listing(bsonic.Model, collection="qr_listings"):
+        owner: Attr[Ref[Owner]]
+        country: Attr[Ref[Country]]
+        board: Attr[Ref[Board]]
+
+    try:
+        ann = await Owner.create(models, name="Ann")
+        sweden = await Country.create(models, id="se", name="Sweden")
+        old = await Board.create(models, name="old", archived=True)
+        await models.collection("qr_countries").insert_one({"_id": "se", "name": "decoy"})  # same name, this database
+        await Listing.create(models, owner=Ref(ann), country=Ref(sweden), board=Ref(old))
+        for query in (
+            Listing.find(models).join(Listing.owner, Owner.name == "Ann").fetch(Listing.country, Listing.board),
+            Listing.find(models).fetch(Listing.country, Listing.board).join(Listing.owner),
+        ):
+            for read in (await query.all(), [await query.first()], [await query.one()], (await query.page()).items):
+                (listing,) = read
+                assert listing is not None
+                assert listing.owner.value == ann
+                assert listing.country.value == sweden  # read in its own database
+                assert listing.board.fetched
+                assert listing.board.value is None  # through BoardRepository.find(), as fetch() alone reads it
+    finally:
+        await client[name].drop()

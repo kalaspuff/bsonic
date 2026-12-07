@@ -431,8 +431,8 @@ checkers see the instances as the query's model, and `house.owner.value` as `Own
   `distinct()` ignore it, and `update()`, `delete()`, `project()` and `raw()` refuse it.
 - **Where the targets are.** A target in another database is read there. A target whose
   `repository=` class leaves documents out of its `find()` (soft deletes) is read through it, so
-  such a document loads as `None`; its `first()` then reads with `find`s rather than an
-  `aggregate`.
+  such a document loads as `None`; these paths are read with `find`s after the read, also in
+  `first()`, `one()` and a query with `join()`, which look up the others with their `aggregate`.
 - **Filtering by the referenced document** is `join()`: `House.find(client).join(House.owner,
   Owner.name == "Ann")` finds the houses whose owner is named Ann, and loads their owners, in one
   `aggregate` ([Queries](queries.md#through-a-reference)). `join(House.owner)` without conditions
