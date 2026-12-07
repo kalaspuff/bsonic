@@ -1096,7 +1096,10 @@ A client that edits a document sends the `version` it read. `update()` with a `c
 the change only if that version is still the stored one, in one write: no read-modify-write, no
 race. The condition failing raises `ConditionalCheckFailedError` (a stale version, answer 409), a
 missing document `DocumentNotFoundError` (404). A soft delete changes the version too, so an edit
-that raced with it is a 409. (`task.save()` does the same check for an instance
+that raced with it is a 409. When the condition also names the soft-delete marker (edit only a
+live task, restore only a deleted one), `ConditionalCheckFailedError` does not say which part
+failed: its `.document` is the stored task, so the handler reads `deleted_at` from it and answers
+404, 409 or "not deleted" as it should. (`task.save()` does the same check for an instance
 you read yourself; both change `version`.) A change of several documents is a transaction: `tx`
 writes are sent at the end, and the instances are refreshed when it commits; one that was written
 by someone else since you read it makes the transaction raise `TransactionCanceledError`.
@@ -1199,7 +1202,9 @@ request is input too: `after()` raises `bsonic.InvalidCursorError` (a `ValueErro
 not a page's, and the cursor can move the page but never change the filter.
 
 `find_one_and_update()` with a `sort` claims the next job atomically: two workers never get the
-same one.
+same one. It is a write by filter, so a soft-delete `repository=` does not filter it: put the
+marker in the claim's condition (`attr(Task.deleted_at) == None`), or the queue hands out deleted
+tasks.
 
 <!-- check: alone -->
 ```python
