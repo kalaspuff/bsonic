@@ -938,6 +938,24 @@ def test_rename_refuses_keys_that_are_operators_paths_or_other_fields() -> None:
         User.id.rename_to("x")
     with pytest.raises(TypeError, match="bsonic sets updated_at"):
         User.updated.rename_to("x")
+
+
+class RenamedPet(bsonic.Model, collection="unit_renamed_pets", type_attribute="kind"):
+    nick: Attr[str]
+
+
+class RenamedDog(RenamedPet, entity="dog"):
+    pass
+
+
+def test_rename_refuses_the_type_attribute_of_a_polymorphic_model() -> None:
+    # Renaming a value into the type attribute would make a document read as another class (or none).
+    with pytest.raises(ValueError, match=r"'kind' is the type attribute of RenamedDog's documents"):
+        RenamedDog.nick.rename_to("kind")
+    with pytest.raises(ValueError, match=r"'kind' is the type attribute of RenamedPet's documents"):
+        RenamedPet.nick.rename_from("kind")
+    renamed = compile_update([RenamedPet.nick.rename_from("_type")], RenamedPet)  # not this model's
+    assert renamed.update == {"$rename": {"_type": "nick"}}
     with pytest.raises(ValidationError, match="the field is required"):
         User.email.rename_to("mail")
     with pytest.raises(TypeError, match="through an array"):

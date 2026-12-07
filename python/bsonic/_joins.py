@@ -132,13 +132,29 @@ def check_conditions(target: type, conditions: Sequence[object], shown: str) -> 
         return ()
     condition = and_(*typing.cast("tuple[Condition | bool, ...]", tuple(conditions)))
     try:
-        _compile(condition, _Context(target))
+        compiled = _compile(condition, _Context(target))
     except TypeError as error:
         raise TypeError(
             f"join({shown}, ...): the conditions are on the {target.__name__} documents the references point to "
             f"({target.__name__}.field == value): {error}"
         ) from None
+    if _has_expr(compiled):
+        # The conditions go in an $elemMatch of the looked-up documents, where MongoDB refuses $expr.
+        raise TypeError(
+            f"join({shown}, ...): a condition compiles to $expr (a size() bound of a list of documents, or a raw "
+            "filter with $expr), which MongoDB applies at the top of a filter only and not to the documents a "
+            "join looks up; compare the size with == or !=, or use an aggregation (aggregate().lookup(...))"
+        )
     return (condition,)
+
+
+def _has_expr(value: object) -> bool:
+    """Whether a compiled filter holds ``$expr`` anywhere."""
+    if isinstance(value, dict):
+        return any(key == "$expr" or _has_expr(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_has_expr(item) for item in value)
+    return False
 
 
 # ---- reading ----------------------------------------------------------------------------------
