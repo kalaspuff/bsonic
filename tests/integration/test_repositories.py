@@ -369,6 +369,16 @@ async def test_update_by_id_returns_the_stored_document(models: bsonic.Client) -
         await users.update(ObjectId(), User.name.set("Nobody"), returning=False)
 
 
+async def test_an_instance_updates_without_reading_back_with_returning_false(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    assert await ada.update(User.visits.increment(), returning=False) is None
+    assert ada.visits == 0  # left as it was: nothing was read back
+    assert (await stored(models, User, ada.id))["visits"] == 1
+    assert await ada.refresh() is ada
+    assert ada.visits == 1
+
+
 async def test_update_explains_what_did_not_hold(models: bsonic.Client) -> None:
     users = models.model(User)
     ada = await users.create(User(email="ada@example.com", name="Ada", visits=9))
