@@ -79,7 +79,8 @@ testing · limits of this release.
     these" changes when a field is added (`include=` the fields); indexes exist only after
     `client.ensure_indexes()` (and `verify_indexes()` at start-up checks it ran); saving never
     cascades, so save each changed instance, in `client.transaction()` when they must change
-    together, and saving only the child loses the parent's changes.
+    together (saving the document that holds a reference loses the changes made to the document it
+    refers to).
 
 ## 2. A complete program
 

@@ -726,7 +726,7 @@ else:
     raise AssertionError("a second document with a unique name was stored")
 ```
 
-### Cascading saves become explicit saves, and saving the child loses the parent's changes
+### Cascading saves become explicit saves, and saving the holder loses the changes of what it refers to
 
 An ODM that saved through references (`save(link_rule=WriteRules.WRITE)`, a cascading
 `reference.save()`) wrote the referenced documents too. `save()` of an instance in bsonic writes
