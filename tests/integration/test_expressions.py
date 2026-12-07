@@ -130,6 +130,20 @@ async def test_sets_compare_in_any_order(collection: bsonic.Collection) -> None:
     assert await names(collection, Item.roles.contains("c")) == ["abc"]
 
 
+class Samples(bsonic.Model, collection="samples"):
+    values: Attr[set[float]] = field(default_factory=set)
+
+
+async def test_a_set_equals_itself_with_several_nans(models: bsonic.Client) -> None:
+    # Python's NaNs are never equal, so a set holds each; MongoDB's are, and the stored array keeps
+    # every one: the condition counts the elements the field stores (#203).
+    nans = {float("nan"), float("nan"), 1.5}
+    samples = await Samples.create(models, values=nans)
+    assert len((await models.model(Samples).get_or_raise(samples.id)).values) == 3
+    assert await Samples.find(models, Samples.values == nans).count() == 1
+    assert await Samples.find(models, Samples.values == {float("nan"), 1.5}).count() == 0
+
+
 async def test_array_conditions(collection: bsonic.Collection) -> None:
     await store(
         collection,

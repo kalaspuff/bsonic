@@ -26,6 +26,32 @@ from typing import Any
 import pytest
 
 EVENT_LOOPS = ("asyncio", "uvloop")
+
+
+def _hypothesis_profiles() -> None:
+    """Hypothesis's profiles: ``ci`` (the default, bounded), ``long`` (local runs), ``BSONIC_HYPOTHESIS_EXAMPLES``.
+
+    ``BSONIC_HYPOTHESIS_EXAMPLES=5000 uv run pytest tests/unit/test_property_round_trips.py`` runs
+    each property with that many examples; ``--hypothesis-profile=long`` with 2,000.
+    """
+    from hypothesis import HealthCheck, settings
+
+    # Integration properties take the function-scoped client fixtures: each example writes
+    # documents of its own, so sharing the fixture between examples is what they mean to do.
+    checks = [HealthCheck.function_scoped_fixture, HealthCheck.too_slow, HealthCheck.data_too_large]
+    settings.register_profile("ci", max_examples=60, deadline=None, suppress_health_check=checks, print_blob=True)
+    settings.register_profile("long", max_examples=2000, deadline=None, suppress_health_check=checks, print_blob=True)
+    examples = os.environ.get("BSONIC_HYPOTHESIS_EXAMPLES")
+    if examples:
+        settings.register_profile(
+            "examples", max_examples=int(examples), deadline=None, suppress_health_check=checks, print_blob=True
+        )
+        settings.load_profile("examples")
+    else:
+        settings.load_profile("ci")
+
+
+_hypothesis_profiles()
 BACKENDS = ("mongodb", "memory")
 ROOT = Path(__file__).resolve().parents[1]
 #: Suites that need a MongoDB deployment.

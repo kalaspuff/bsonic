@@ -201,6 +201,64 @@ def test_assignment_refuses_other_types(name: str, value: Any, message: str) -> 
         setattr(Everything(), name, value)
 
 
+def test_floats_refuse_integers_that_a_double_cannot_hold_exactly() -> None:
+    # A double holds every integer up to 2**53, and some beyond: the others would be rounded (#200).
+    for exact in (2**53, -(2**53), 2**60, 2**1023):
+        assert Everything(ratio=exact).ratio == float(exact)
+    for inexact in (2**53 + 1, -(2**53) - 1, 2**63 - 1):
+        with pytest.raises(ValidationError, match="ratio: the integer cannot be stored exactly as a float"):
+            Everything(ratio=inexact)
+        with pytest.raises(ValidationError, match="the integer cannot be stored exactly as a float"):
+            compile_filter(Floats.values.contains(inexact))
+    with pytest.raises(ValidationError, match="values\\[1\\]: the integer cannot be stored exactly as a float"):
+        Floats(values=[1, 2**53 + 1])
+    # A list edited in place skips assignment: its write refuses the integer, rather than round it.
+    floats = Floats(values=[1.5])
+    floats.values.append(2**53 + 1)
+    with pytest.raises(InvalidDocumentError, match=r"values\[1\]: the integer cannot be stored exactly as a float"):
+        floats.to_document()
+    floats.values[1] = 2**60
+    assert floats.to_document()["values"] == [1.5, 2.0**60]
+
+
+def test_enums_take_values_of_the_type_of_their_members_values() -> None:
+    # Python's Enum(value) compares with ==: True would find Level.LOW, 1 Switch.ON (#201).
+    for name, value in (("level", True), ("level", 1.0), ("level", "1"), ("switch", 1), ("color", b"red")):
+        values: dict[str, Any] = {name: value}
+        with pytest.raises(ValidationError, match=f"{name}: expected"):
+            Flags(**values)
+        with pytest.raises(ValidationError, match="expected"):
+            compile_filter(getattr(Flags, name) == value)
+    flags = Flags(level=2, switch=False, color="blue")  # type: ignore[arg-type]
+    assert (flags.level, flags.switch, flags.color) == (Level.HIGH, Switch.OFF, Color.BLUE)
+    assert Flags(level=Level.LOW, switch=Switch.ON, color=Color.RED).switch is Switch.ON
+    subclasses = Flags(level=Other.ONE, switch=True, color=Text("red"))  # type: ignore[arg-type]
+    assert subclasses.level is Level.LOW  # int and str subclasses
+
+
+class Switch(enum.Enum):
+    ON = True
+    OFF = False
+
+
+class Other(enum.IntEnum):
+    ONE = 1
+
+
+class Text(str):
+    __slots__ = ()
+
+
+class Flags(bsonic.Document):
+    level: Attr[Level] = field(default=Level.LOW)
+    switch: Attr[Switch] = field(default=Switch.OFF)
+    color: Attr[Color] = field(default=Color.RED)
+
+
+class Floats(bsonic.Document):
+    values: Attr[list[float]] = field(default_factory=list)
+
+
 def test_problems_inside_values_name_their_paths_and_mask_keys() -> None:
     with pytest.raises(ValidationError) as caught:
         Everything(labels={"secret-key": 1, "ok": "x"}, names=["a", 1])  # type: ignore[dict-item, list-item]
@@ -476,6 +534,17 @@ def test_epoch_millis_refuse_what_they_cannot_hold_exactly() -> None:
     ):
         with pytest.raises(DocumentDecodeError, match=f"at: datetime \\(epoch milliseconds\\) cannot read .*{message}"):
             Reading.from_document({**document, "at": stored})
+
+
+def test_epoch_millis_check_the_milliseconds_of_the_time_in_utc() -> None:
+    # Time zones may have offsets of microseconds: whole milliseconds there are not in UTC (#202).
+    odd = timezone(timedelta(microseconds=1))
+    with pytest.raises(ValidationError, match="has microseconds that milliseconds cannot hold"):
+        Reading(at=datetime(1970, 1, 1, tzinfo=odd))
+    with pytest.raises(ValueError, match="has microseconds"):
+        MILLIS.encode(datetime(2024, 1, 1, tzinfo=odd))
+    whole = timezone(timedelta(hours=1, milliseconds=5))
+    assert Reading(at=datetime(2024, 1, 1, 1, 0, 0, 5000, tzinfo=whole)).at == datetime(2024, 1, 1, tzinfo=UTC)
 
 
 def test_epoch_millis_read_the_numbers_other_writers_store() -> None:

@@ -86,7 +86,7 @@ A field's annotation decides how its values are stored:
 | --- | --- | --- |
 | `str` | string | `str` subclasses (`StrEnum` members), stored as `str` |
 | `int` | 32- or 64-bit integer | `IntEnum` members (as `int`) |
-| `float` | double | `int` |
+| `float` | double | `int` (when a double holds it exactly: every integer up to 2**53) |
 | `Decimal` | decimal128 | `int` |
 | `bool` | boolean | |
 | `bytes` | binary (subtype 0) | `bytearray`, `memoryview` |
@@ -95,7 +95,7 @@ A field's annotation decides how its values are stored:
 | `timedelta` | 64-bit integer of milliseconds | |
 | `UUID` | binary (subtype 4) | its text |
 | `bsonic.ObjectId` | ObjectId | its 24 hexadecimal digits |
-| an `Enum` of `str`, `int` or `bool` values | the member's value | the value |
+| an `Enum` of `str`, `int` or `bool` values | the member's value | the value (of its type: `True` is not `1`) |
 | `Literal["a", "b"]` | the value | |
 | `list[T]`, `tuple[T, ...]` | array | lists and tuples |
 | `set[T]`, `frozenset[T]` | array | lists, tuples, sets and frozensets (sets refuse duplicates when read) |

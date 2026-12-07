@@ -171,6 +171,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Bug fixes
 
+- **Values that a native model's field changed or could not write as it took them** (found by the
+  property tests of the model layer): a `float` field rounded an `int` that a double cannot hold
+  exactly (`2**53 + 1` became `9007199254740992.0`), and now refuses it, naming `int` and `Decimal`
+  ([#200](https://github.com/kalaspuff/bsonic/issues/200)); an `Enum` field took `True` for a
+  member whose value is `1`, `1` for `True` and `1.0` for `1`, which a read of the field refuses,
+  and now takes values of the type of its members' values only
+  ([#201](https://github.com/kalaspuff/bsonic/issues/201)); `bsonic.EpochMillisCodec` took a
+  datetime of whole milliseconds in a time zone whose offset has microseconds, then refused to
+  write it, and now checks the milliseconds of the time in UTC
+  ([#202](https://github.com/kalaspuff/bsonic/issues/202)); and `==` on a `set[float]` field
+  missed a stored set of several NaNs, since it counted them as one element
+  ([#203](https://github.com/kalaspuff/bsonic/issues/203)).
+
 - **A change event with a string that is not valid UTF-8 lost its whole batch in a change stream of
   dicts**: `collection.watch()`, `database.watch()` and `client.watch()` raised
   `InvalidResponseError` for the batch, and the other events in it were dropped without a sign.

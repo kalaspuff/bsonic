@@ -52,6 +52,10 @@ pub(crate) fn plan_of<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'
     }
 }
 
+/// Why an `int` in a `float` field is refused: a double would round it.
+const INEXACT_FLOAT: &str = "the integer cannot be stored exactly as a float (a double holds every integer up to 2**53): store it as int or \
+     Decimal, or pass a float";
+
 fn expected(kind: &Kind, value: &Bound<'_, PyAny>) -> Box<crate::codec::EncodeError> {
     refuse(format!("expected {}, got {}", kind.describe(), type_name(value)))
 }
@@ -327,6 +331,11 @@ impl<'py> Encoder<'py> {
                     Ok(reader::DOUBLE)
                 } else if is_int(value) {
                     let number: f64 = value.extract().map_err(python)?;
+                    // Python compares an int and a float exactly: beyond 2**53, a double holds only
+                    // some integers, and the others are refused rather than rounded.
+                    if !value.eq(PyFloat::new(py, number)).map_err(python)? {
+                        return Err(refuse(INEXACT_FLOAT));
+                    }
                     self.buffer.extend_from_slice(&number.to_le_bytes());
                     Ok(reader::DOUBLE)
                 } else {

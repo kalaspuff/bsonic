@@ -159,6 +159,14 @@ request.
 ## Testing guidance
 
 * Rust unit tests live next to the code (`#[tokio::test(start_paused = true)]` for timing).
+* Property tests (Hypothesis) generate the values of every field kind (`tests/properties.py`: the
+  kinds, their strategies and an exact comparison) and check that each value round-trips exactly
+  or is refused with a `ValidationError`: through encoding and decoding
+  (`tests/unit/test_property_round_trips.py`), and through a write, a read, a `save()` and `==` on
+  the deployment (`tests/integration/test_property_round_trips.py`). A new field type or kind gets a
+  `Kind` there. CI runs 60 examples of each; `BSONIC_HYPOTHESIS_EXAMPLES=5000` (or
+  `--hypothesis-profile=long`) runs more locally. A failure prints the value and a
+  `@reproduce_failure(...)` line: turn what it finds into an example-based test next to the code.
 * CI runs pytest in parallel (`-n auto --dist worksteal`, pytest-xdist): a test must not depend
   on another having run before it or in the same process, and wall-clock bounds must leave room
   for a loaded machine.
