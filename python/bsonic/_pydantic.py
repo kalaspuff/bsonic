@@ -829,7 +829,9 @@ class _Fallback:
             if isinstance(base, type) and typing.get_origin(base) is None
             else (lambda _: False)
         )
-        return TypeSpec(name, ("codec", name, inner, form), form.validate, accepts, bson)
+        held = base if isinstance(base, type) and typing.get_origin(base) is None else None
+        # The class last: bsonic.register_codec() refuses a class that a model stores as pydantic dumps it.
+        return TypeSpec(name, ("codec", name, inner, form, held), form.validate, accepts, bson)
 
 
 # ---- validation outside pydantic's own calls -----------------------------------------------------

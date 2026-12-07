@@ -260,8 +260,10 @@ what exists, and links to the docs.
   `client.py`, [ADR 0026](docs/adr/0026-a-default-client-for-model-calls.md)) and the cache of the
   delete rules that model classes declare (`_generation` and `_found` in `_delete_rules.py`,
   [ADR 0038](docs/adr/0038-delete-rules-of-references.md)), which holds what the classes that exist
-  declare and which no application sets; add no other, and keep each a single reference that an
-  assignment replaces.
+  declare and which no application sets, and the codecs of types that `bsonic.register_codec()`
+  registers (`_registered` in `codecs.py`, [ADR 0040](docs/adr/0040-codecs-declared-once-per-type.md)),
+  which an application sets once as it starts; add no other, and keep each a single reference that
+  an assignment replaces.
 * Logging document contents or key values (they may contain personal data).
 * Weakening validation to make a test pass.
 * Committing MongoDB binaries, or anything under `spikes/` into the build, lint or CI.

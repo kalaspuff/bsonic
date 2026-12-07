@@ -6,7 +6,7 @@ import enum
 import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any, Literal, assert_type
+from typing import Any, ClassVar, Literal, assert_type
 
 import bsonic
 from bsonic import Attr, ObjectId, field
@@ -176,6 +176,55 @@ def codecs(invoice: Invoice) -> None:
     assert_type(MoneyCodec().validate(1), Money)
     assert_type(bsonic.UUIDCodec(legacy="java").decode(b""), uuid.UUID)
     bsonic.UUIDCodec(legacy="ruby")  # type: ignore[arg-type]
+
+
+class Stamp:
+    """A type of the application's own, with its codec declared once on the class."""
+
+    __bsonic_codec__: ClassVar[bsonic.Codec[Stamp]]
+
+    def __init__(self, ms: int) -> None:
+        self.ms = ms
+
+
+class StampCodec(bsonic.Codec[Stamp]):
+    def encode(self, value: Stamp) -> int:
+        return value.ms
+
+    def decode(self, value: object) -> Stamp:
+        assert isinstance(value, int)
+        return Stamp(value)
+
+
+Stamp.__bsonic_codec__ = StampCodec()
+
+
+class Foreign:
+    """A type the application does not own: its codec is registered."""
+
+
+class ForeignCodec(bsonic.Codec[Foreign]):
+    pass
+
+
+bsonic.register_codec(Foreign, ForeignCodec())
+
+
+class Visit(bsonic.Model, collection="visits"):
+    at: Attr[Stamp]
+    seen: Attr[list[Stamp]] = field(default_factory=list)
+    origin: Attr[Foreign | None] = field(default=None)
+
+
+def type_codecs(visit: Visit) -> None:
+    assert_type(visit.at, Stamp)
+    assert_type(visit.seen, list[Stamp])
+    assert_type(Visit.at >= Stamp(5), bsonic.Condition)
+    assert_type(Visit.seen.append([Stamp(6)]), bsonic.UpdateAction)
+    assert_type(bsonic.register_codec(Stamp, StampCodec()), None)
+    bsonic.register_codec(Foreign, StampCodec())  # type: ignore[misc]
+    Stamp.__bsonic_codec__ = ForeignCodec()  # type: ignore[assignment]
+    Visit(at=5)  # type: ignore[arg-type]
 
 
 class Product(bsonic.Model, collection="products"):
