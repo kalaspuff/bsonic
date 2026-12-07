@@ -610,7 +610,7 @@ class Repository[M: _Persistence]:
         # The delete rules of the references to the model (`field(on_delete=...)`), and the
         # generation of the model classes they were found at (`_delete_rules`).
         self._rules: tuple[_rules.Rule, ...] = ()
-        self._rules_at = -1
+        self._rules_at: object = None
 
     @override
     def __repr__(self) -> str:
@@ -793,7 +793,7 @@ class Repository[M: _Persistence]:
             TypeError: A model that declares a rule cannot be built (its rules cannot be told).
         """
         generation = _rules._generation
-        if self._rules_at != generation:
+        if self._rules_at is not generation:
             self._rules = _rules.rules_for(self.model_class)
             self._rules_at = generation
         found = self._rules
@@ -2424,7 +2424,7 @@ class Repository[M: _Persistence]:
             if instance is not None and await self._settle(instance, "delete") == "done":
                 return None
             # (Inlined: a model that no rule refers to pays two attribute reads, not a call.)
-            ruled = rules and (self._rules or self._rules_at != _rules._generation)
+            ruled = rules and (self._rules or self._rules_at is not _rules._generation)
             applied = self._delete_rules(planned.cls) if ruled else ()
             if applied:
                 data, write = await _rules.delete_one(self, planned, applied, atomic=atomic)
@@ -2895,7 +2895,7 @@ class Repository[M: _Persistence]:
             for target in targets:
                 if kind == "delete":
                     plan = self._plan_delete(target, None, {}, method)
-                    ruled = rules and (self._rules or self._rules_at != _rules._generation)
+                    ruled = rules and (self._rules or self._rules_at is not _rules._generation)
                     if ruled and (applied := self._delete_rules(plan.cls)):
                         _rules.refuse_batch(plan.cls, applied, method)
                     queued.append(Queued(kind, self, target, plan=plan))

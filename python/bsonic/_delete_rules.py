@@ -47,19 +47,16 @@ _CHUNK: Final = 1000
 #: The forms of the fields that hold several references.
 _MANY: Final = frozenset({"list", "tuple", "set", "frozenset"})
 
-#: Bumped when a model class is created: the rules are found again on the next delete.
-_generation = 0
+#: A token of the model classes that exist, replaced by a new one when a model class is created:
+#: the rules are found again on the next delete. A new object each time, never a counter, so that
+#: two classes created at once (threads without the GIL) cannot leave it as one of them found it.
+_generation: object = object()
 
 
 def model_created() -> None:
     """Notes that a model class was created (its rules, or a class that its rules refer to)."""
-    global _generation
-    _generation += 1
-
-
-def generation() -> int:
-    """The current generation of the model classes (see :func:`model_created`)."""
-    return _generation
+    global _generation  # a cache's token, not application state
+    _generation = object()
 
 
 # ---- declarations ------------------------------------------------------------------------------
@@ -216,15 +213,15 @@ class Rule:
 
 #: The rules found, by the class that declares the collection of their targets, and the generation
 #: of the model classes they were found at.
-_found: tuple[int, weakref.WeakKeyDictionary[type, tuple[Rule, ...]]] | None = None
+_found: tuple[object, weakref.WeakKeyDictionary[type, tuple[Rule, ...]]] | None = None
 
 
 def _index() -> weakref.WeakKeyDictionary[type, tuple[Rule, ...]]:
     """The rules of the model classes that exist, found again once a model class was created since."""
-    global _found
+    global _found  # a cache of what the classes declare
     current = _generation  # read first: a class created while they are found makes them stale
     found = _found
-    if found is not None and found[0] == current:
+    if found is not None and found[0] is current:
         return found[1]
     index = _find()
     _found = (current, index)
