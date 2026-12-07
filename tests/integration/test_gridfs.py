@@ -640,6 +640,7 @@ async def test_reads_join_whole_batches_after_any_chunks_already_read(
     assert await bucket.read(file_id) == content
     assert await bucket.read(file_id, start=3, end=17 * MIB) == content[3 : 17 * MIB]
     async with bucket.download(file_id) as download:
+        assert download._ahead is not None  # opening started reading the second batch ahead
         first = await anext(download)  # the first batch came as chunks
         assert first + await download.read() == content
         assert await download.read() == b""
@@ -648,6 +649,7 @@ async def test_reads_join_whole_batches_after_any_chunks_already_read(
     async with client.start_session() as session, bucket.download(file_id, session=session) as download:
         core = download._core
         assert core is not None
+        assert download._ahead is None
         handed = [piece for piece in download._buffer if isinstance(piece, bytes)]
         assert len(handed) == len(download._buffer)  # the first batch, as chunks
         start = sum(map(len, handed))

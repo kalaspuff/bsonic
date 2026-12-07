@@ -228,6 +228,7 @@ from bsonic.transactions import Transaction
 from bsonic.types import Binary, Code, Int64, JsonValue, MaxKey, MinKey, ObjectId, Regex, Timestamp
 
 if TYPE_CHECKING:
+    from bsonic import strawberry as strawberry
     from bsonic._pydantic import PydanticModel
 
 __all__ = [
@@ -441,4 +442,7 @@ if not TYPE_CHECKING:
             except ImportError as error:  # pragma: no cover - depends on the environment
                 raise ImportError("bsonic.PydanticModel needs pydantic: uv add 'bsonic[pydantic]'") from error
             return PydanticModel
+        # bsonic.strawberry imports Strawberry: loaded when used (uv add 'bsonic[strawberry]').
+        if name == "strawberry":
+            return importlib.import_module("bsonic.strawberry")
         raise AttributeError(f"module 'bsonic' has no attribute {name!r}")

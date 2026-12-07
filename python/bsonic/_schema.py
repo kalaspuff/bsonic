@@ -905,6 +905,12 @@ def _ref_spec(annotation: Any, where: str) -> TypeSpec:
         try:
             checked = id_check(value)
         except (ValueError, Invalid):
+            if isinstance(value, Mapping) and not id_spec.documents:
+                raise ValueError(
+                    f"expected {name}: a {target.__name__}, or its id ({id_spec.name}), got a document: a reference "
+                    "holds the id alone, and a document in its place is never read (a request body could name any "
+                    "document); take its id first (document['_id'])"
+                ) from None
             raise ValueError(
                 f"expected {name}: a {target.__name__}, or its id ({id_spec.name}), got {_got(value)}"
             ) from None
