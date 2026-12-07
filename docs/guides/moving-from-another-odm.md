@@ -77,6 +77,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | `aggregate([...])` with dict stages | `User.aggregate(client).match(...).group(...)`, raw stages as `bsonic.raw_pipeline([...])` |
 | Collection and index settings in a model's `Config` or `model_config` | Class keywords (`collection="users"`) and `bsonic.Index(...)` class attributes; `await client.ensure_indexes(User)` as a deployment step |
 | A primary field with a Python name other than `id` | The same name, declared the id: `bsonic.Id()`, `bsonic.id_field()` or the stored name `_id` ([below](#a-primary-field-with-another-name)) |
+| A subclass of a model that names its own collection (the same fields in a second collection) | An abstract base with the shared part, and a model of each collection deriving from it; `class Draft(Article, collection=...)` is refused ([below](#a-subclass-with-its-own-collection)) |
 | `Field(alias=...)` that is also the stored key (`fullName`) | `field(stored_name=...)`, `bsonic.StoredName("fullName")`, and `read_names=` for the keys before a rename. bsonic stores a field under its name, **never its alias**: an aliased model that keeps its aliases writes `full_name`, and cannot read documents that hold `fullName` (`full_name: a required field is missing`) ([aliases](pydantic.md#field-names-aliases-and-stored-names)) |
 | pydantic validators, constraints | The same ones on `bsonic.PydanticModel`; `field(min_length=..., validators=...)` on native models |
 | `pre_save`, `post_save`, `pre_delete`... | `@bsonic.before_save`, `after_save`, `before_update`, `after_update`, `before_delete`, `after_delete` |
@@ -90,6 +91,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | `async with session.start_transaction()` around every save | Nothing: a write of one document is atomic ([below](#a-transaction-per-save-becomes-an-atomic-write)); `client.transaction()` for several |
 | A mongod in Docker for the tests | `bsonic.testing.memory_client()` |
 | A hash of `model_dump_json()` | A hash of a pinned set of fields ([below](#hashes-of-a-models-json)) |
+| Code that depends on `ref.id` being the application's id, on a `Ref` or a model comparing by id, on a reference dumping as its document, on indexes created on first use, or on a save cascading | Each runs and returns something else, with no error: [the traps](#traps-that-change-data-or-results-without-an-error), with the bsonic way of each |
 
 ## A plan, step by step
 
@@ -177,6 +179,18 @@ report = await client.ensure_indexes(Product)  # explicit: nothing creates index
 Indexes are created by `ensure_indexes()` and nothing else: reads and writes never create them. If
 the old library created them at start-up, that call becomes a step of the deployment. The
 [indexes](modeling.md#indexes) section has the options and the rules.
+
+## A subclass with its own collection
+
+Some ODMs let a subclass of a model name another collection (`Settings.name = "drafts"` on a
+subclass, `collection` in a subclass's config): the same fields in a second collection, without
+repeating them. In bsonic a subclass of a stored model is a member of the base's collection, so
+`class Draft(Article, collection="drafts")` is refused when the class is created, and the error says
+what to do: move the shared fields, validators, hooks and indexes to an abstract base and derive a
+model of each collection from it ([the same shape in two collections](modeling.md#the-same-shape-in-two-collections)).
+Both keep their names and ids, and `Draft` stops being an `Article`: code that relied on
+`isinstance(draft, Article)` (a function that accepts both, a `Ref[Article]` that was given a draft)
+takes the base's type (or a `Protocol`) where it means both, and one of them where it means one.
 
 ## A primary field with another name
 
@@ -573,6 +587,166 @@ from changing the hash. Compare the hash of a document written by the old code w
 computed here before relying on it: the old hash covered the old JSON (field order, spacing,
 how datetimes and ids were written), so hashes that must stay the same as stored ones need the same
 serialization, or a one-time recompute of the stored hashes (a [rewrite](patterns.md#evolving-data)).
+
+## Traps that change data or results without an error
+
+Most of what a port gets wrong is refused by a type checker or raises when the class is created.
+These do neither: the code runs, and returns something other than it did. Each has the bsonic way
+beside it, and the blocks run on the in-memory MongoDB, so what they say holds.
+
+### `ref.id` is the stored `_id`, also when the target has a field named `id`
+
+A reference holds the `_id` of the document it refers to. When the target declares another field as
+its `_id` and an ordinary field named `id` (the [application id](#a-primary-field-with-another-name)
+of `Account` above), `order.account.id` is the `_id`, not the field called `id`: old code that read
+`order.account.id` as the application's id gets an `ObjectId`, and nothing fails until it is
+compared or sent somewhere. Read the field through the document (`await ref.fetch()`, or
+`fetch_refs()` for a list), and use `ref.id` only where the `_id` is meant, in a `get()` for one:
+
+<!-- check -->
+```python
+class AccountOrder(bsonic.PydanticModel, collection="account_orders"):
+    account: bsonic.Ref[Account]
+
+
+order = await AccountOrder.create(client, account=bsonic.Ref(account))
+assert order.account.id == account.internal_id  # the stored _id (an ObjectId)
+assert order.account.id != account.id  # not the field called id: "acc-7f3k"
+fetched = await order.account.fetch()
+assert fetched is not None and fetched.id == "acc-7f3k"  # the application's id: through the document
+```
+
+### A `Ref` is not the instance it refers to, and models compare field by field
+
+`order.account == account` is `False` (a reference is a reference, `bsonic.Ref(account)` is what
+equals it), and two instances of the same document are equal only while **every field** is equal:
+a stale copy is not equal to the fresh one, and a model with eq by fields has no `__hash__`, so it
+is no key of a `dict` or member of a `set`. An ODM that compared and hashed by id made code like
+`customer in customers` or `{invoice.customer: ...}` work; here it quietly finds nothing:
+
+<!-- check -->
+```python
+assert order.account != account  # Ref[Account] is not an Account
+assert order.account == bsonic.Ref(account)
+changed = ada.model_copy(update={"name": "Ada L."})
+assert changed != ada  # the same document, other fields
+assert [c for c in [changed] if c == ada] == []  # a membership test finds nothing
+```
+
+If the application relied on identity by id, say it once, in a base class that its models derive
+from, and keep `bsonic.Ref` for references (references compare and hash by model and id already,
+which is what keys of a `dict` and `fetch_refs()` results use):
+
+<!-- check -->
+```python
+from typing import override
+
+
+class ById(bsonic.PydanticModel, abstract=True):
+    @override
+    def __eq__(self, other: object) -> bool:
+        return type(self) is type(other) and self.id == getattr(other, "id", None)
+
+    @override
+    def __hash__(self) -> int:
+        return hash((type(self), self.id))
+
+
+class Label(ById, collection="trap_labels"):
+    text: str
+
+
+label = await Label.create(client, text="urgent")
+stale = label.model_copy(update={"text": "changed"})
+assert stale == label  # the same id: equal, whatever else differs
+assert hash(label) == hash(stale)  # so a set (or a dict key) holds one of them
+```
+
+That has a price. Two copies that **differ** (a stale read, a failed update, a test's expected
+value) compare equal, so an `assert saved == expected` no longer checks the fields (compare
+`model_dump()`s there), and a set keeps only the first. It also rests on `id`, which a model that
+declares another field its `_id` does not have: write `self.internal_id` in that base class (or put
+the property that names the `_id` in it). Hashing by id is safe, as the id never changes, but
+`__hash__` has to come with `__eq__` or the class is unhashable again.
+
+### `model_dump_json()` gives a `Ref` as its id
+
+A reference dumps as the id (`"customer": "<24 hexadecimal digits>"`) in JSON and in
+`model_dump()` (the `ObjectId`), never as the nested document, whether or not it was fetched. Code
+that returned a loaded reference's whole document to a client, or hashed it, now returns the id;
+and validating the nested form back fails (a document is not an id: the error says to take its
+`_id`). Load what the response shows and put it in a response model of its own
+([Web applications](web-applications.md#with-references)):
+
+<!-- check -->
+```python
+invoice = await Invoice.find(client).first()
+assert invoice is not None
+await invoice.customer.fetch()  # fetched: its value is on the reference
+assert json.loads(invoice.model_dump_json())["customer"] == str(ada.id)  # the id, not {"name": "Ada", ...}
+```
+
+### Hashes of "every field but these" change when a field is added
+
+A content hash over `model_dump_json(exclude={...})` covers every field that is not listed, so a
+field added by the port (`version`, `created_at`) or by the next feature changes every hash. List
+the fields the hash **includes** instead: [Hashes of a model's JSON](#hashes-of-a-models-json).
+
+### Indexes exist only after `ensure_indexes()`
+
+Declaring `Unique()` or `field(unique=True)` creates nothing. Until `client.ensure_indexes(...)`
+runs (a deployment step, never a side effect of using a model), nothing enforces the unique value,
+and two documents with the same value are both stored; ODMs that created indexes on first use hid
+this. Make the application check at start-up that the step ran (`verify_indexes()` raises
+`MissingIndexError` for a unique or TTL index that is missing, without changing anything), and
+a unique index cannot be built over a collection that already holds duplicates (the server refuses it), so remove them first:
+
+<!-- check -->
+```python
+class Handle(bsonic.PydanticModel, collection="trap_handles"):
+    name: Annotated[str, bsonic.Unique()]
+
+
+await Handle.create(client, name="ada")
+await Handle.create(client, name="ada")  # no error: no unique index exists yet
+try:
+    await client.verify_indexes(Handle)  # at start-up
+except bsonic.MissingIndexError:
+    pass  # the deployment step did not run: the unique name is not enforced
+else:
+    raise AssertionError("verify_indexes() found the index of a model whose indexes were never created")
+await client.model(Handle).delete_many(bsonic.attr(Handle.name) == "ada")  # duplicates go before the index
+await client.ensure_indexes(Handle)
+await Handle.create(client, name="ada")
+try:
+    await Handle.create(client, name="ada")
+except bsonic.UniqueConstraintError:
+    pass  # enforced from here on
+else:
+    raise AssertionError("a second document with a unique name was stored")
+```
+
+### Cascading saves become explicit saves, and saving the holder loses the changes of what it refers to
+
+An ODM that saved through references (`save(link_rule=WriteRules.WRITE)`, a cascading
+`reference.save()`) wrote the referenced documents too. `save()` of an instance in bsonic writes
+that document alone: a change made to `invoice.customer.value` is not written by saving the
+invoice, and nothing says so. Save each changed instance, in a transaction when they must change
+together:
+
+<!-- check -->
+```python
+await invoice.customer.fetch()
+referred = invoice.customer.value
+assert referred is not None
+referred.name = "Ada Lovelace"
+await invoice.save()  # the invoice alone
+assert (await client.model(Customer).get_or_raise(ada.id)).name == "Ada"  # the customer's change was not written
+async with client.transaction() as tx:  # both, or neither
+    tx.save(referred)
+    tx.save(invoice)
+assert (await client.model(Customer).get_or_raise(ada.id)).name == "Ada Lovelace"
+```
 
 ## From MongoEngine
 

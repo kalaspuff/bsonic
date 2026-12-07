@@ -631,30 +631,65 @@ async def test_a_closed_download_reads_nothing_more(bucket: bsonic.GridFSBucket[
         await unopened.open()
 
 
-async def test_reads_join_whole_batches_after_any_chunks_already_read(bucket: bsonic.GridFSBucket[Any]) -> None:
+async def test_reads_join_whole_batches_after_any_chunks_already_read(
+    client: bsonic.Client, database: bsonic.Database
+) -> None:
+    bucket = client.database(database.name).gridfs("joined")
     content = data(20 * MIB + 5)
     file_id = await bucket.upload("big", content, chunk_size=MIB)
     assert await bucket.read(file_id) == content
     assert await bucket.read(file_id, start=3, end=17 * MIB) == content[3 : 17 * MIB]
     async with bucket.download(file_id) as download:
+        assert download._ahead is not None  # opening started reading the second batch ahead
         first = await anext(download)  # the first batch came as chunks
         assert first + await download.read() == content
         assert await download.read() == b""
-    # The batches read() asks for are copied once, into the bytes it returns, and only once.
-    async with bucket.download(file_id, session=None) as download:
+    # The batches read() asks for are copied once, into the bytes it returns, and only once. In a
+    # session no batch is read ahead: this read of the native download is the only one.
+    async with client.start_session() as session, bucket.download(file_id, session=session) as download:
         core = download._core
         assert core is not None
-        # Opening started the read ahead of the second batch (8 MiB): wait for it, or it races this read.
-        assert download._ahead is not None
-        await download._ahead
+        assert download._ahead is None
+        handed = [piece for piece in download._buffer if isinstance(piece, bytes)]
+        assert len(handed) == len(download._buffer)  # the first batch, as chunks
+        start = sum(map(len, handed))
         batch = await core.next_chunks(joined=True)
         assert isinstance(batch, bsonic._core.CoreGridFSChunks)
-        assert batch.nbytes == 4 * MIB + 5
-        assert bsonic._core.CoreGridFSChunks.join([b"<", batch, b">"]) == b"<" + content[16 * MIB :] + b">"
+        # Whatever a server puts in a batch, never more than the 8 MiB of chunks bsonic asks for.
+        size = batch.nbytes
+        assert 0 < size <= 8 * MIB
+        joined = bsonic._core.CoreGridFSChunks.join([b"<", batch, b">"])
+        assert joined == b"<" + content[start : start + size] + b">"
+        assert batch.nbytes == 0  # joined: its chunks were taken
         with pytest.raises(ValueError, match="joined already"):
             bsonic._core.CoreGridFSChunks.join([batch])
         assert batch.to_list() == []
     assert bsonic._core.CoreGridFSChunks.join([]) == b""
+
+
+async def test_a_download_is_read_by_one_task_at_a_time(bucket: bsonic.GridFSBucket[Any]) -> None:
+    content = b"".join(n.to_bytes(4, "big") * (MIB // 4) for n in range(20))  # chunk n holds n
+    file_id = await bucket.upload("big", content, chunk_size=MIB)
+    download = bucket.download(file_id)
+
+    async def chunks() -> list[int]:
+        return [int.from_bytes(chunk[:4], "big") async for chunk in download]
+
+    first, second = await asyncio.gather(chunks(), chunks(), return_exceptions=True)
+    # The second task's read is refused rather than sharing the chunks out (or opening the
+    # download twice): the first reads every chunk, once and in order.
+    assert first == list(range(20))
+    assert isinstance(second, RuntimeError)
+    assert "being read by another task" in str(second)
+    download = bucket.download(file_id)
+    reading = asyncio.ensure_future(download.read())
+    await asyncio.sleep(0)
+    with pytest.raises(RuntimeError, match="being read by another task"):
+        await anext(download)
+    with pytest.raises(RuntimeError, match="being read by another task"):
+        await download.open()
+    assert await reading == content
+    assert [chunk async for chunk in download] == []  # read to its end: one at a time is fine
 
 
 async def test_a_cancelled_read_leaves_chunks_to_iterate(

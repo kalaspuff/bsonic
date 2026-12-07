@@ -176,7 +176,13 @@ def resolve_options(
     if collection is not None:
         _check_name(collection, "collection", where)
         if base_collection is not None:
-            raise TypeError(f"{where}: a subclass keeps its base's collection ({base_collection!r})")
+            raise TypeError(
+                f"{where}: a subclass keeps its base's collection ({base_collection!r}): its documents are the "
+                "base's, told apart by entity=. For the same fields in another collection (drafts, an archive), "
+                "declare them on an abstract base (class Shared(bsonic.Model, abstract=True)) and derive each "
+                "collection's model from it (docs/guides/modeling.md#the-same-shape-in-two-collections, "
+                "docs/adr/0041-a-subclass-keeps-its-bases-collection.md)"
+            )
     if database is not None:
         _check_name(database, "database", where)
         if base_database is not None:

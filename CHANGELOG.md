@@ -44,7 +44,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   document is written last, so a partial file is never visible; an upload that is cancelled or
   whose source raises, or that is refused because the id is taken, deletes its chunks, and a write
   that fails otherwise leaves them invisible, as the specification asks. Ids are `ObjectId` unless the bucket is opened with `id_type=` (`str`, `int`,
-  `uuid.UUID`, `object`), and are matched with `$eq`; `metadata` is encoded strictly. The first
+  `uuid.UUID`, `object`), and are matched with `$eq`; `metadata` is encoded strictly. One task
+  reads a download at a time (a read another task starts meanwhile raises `RuntimeError`). The first
   write of an empty bucket creates its two indexes, as the drivers do (`ensure_indexes()` as a
   deployment step). Every command goes through the client's operations (telemetry, `collect()`,
   middleware, the in-memory MongoDB), with sessions and transactions. New errors:

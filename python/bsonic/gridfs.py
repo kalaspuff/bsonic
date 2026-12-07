@@ -1064,7 +1064,9 @@ class GridFSDownload[I]:
     opens it (reads the files document: :attr:`file`) and closes it at the end of the block; an
     iteration opens it on its first read, and closes it at its end. A download that is not read
     to its end is closed on the server when it is garbage collected, or at once with
-    :meth:`close`.
+    :meth:`close`. One task reads it at a time: a read that another task starts while one is in
+    progress raises ``RuntimeError`` (as an async generator's does), rather than share out its
+    chunks; give each task a download of its own.
     """
 
     __slots__ = (
@@ -1078,6 +1080,7 @@ class GridFSDownload[I]:
         "_filename",
         "_id",
         "_joined",
+        "_reading",
         "_revision",
         "_session",
         "_start",
@@ -1109,6 +1112,8 @@ class GridFSDownload[I]:
         # Chunks as bytes; and the batches read() asks for whole, which it joins in one copy.
         self._buffer: deque[bytes | CoreGridFSChunks] = deque()
         self._joined = False
+        # A read (open, the next chunks, read()) is in progress: another one is refused.
+        self._reading = False
         # The next batch, read while the caller handles one (outside a session).
         self._ahead: asyncio.Task[list[bytes] | CoreGridFSChunks | None] | None = None
         self._closed = False
@@ -1141,6 +1146,24 @@ class GridFSDownload[I]:
             GridFSFileNotFoundError: No file has the id (or the name and revision).
             ShutdownError: The download was closed.
         """
+        if self._file is not None:
+            return self._file
+        self._claim()
+        try:
+            return await self._open()
+        finally:
+            self._reading = False
+
+    def _claim(self) -> None:
+        """Marks a read in progress, refusing one that another task started."""
+        if self._reading:
+            raise RuntimeError(
+                "the download is being read by another task: one task reads a download at a time "
+                "(give each task a download of its own)"
+            )
+        self._reading = True
+
+    async def _open(self) -> GridFSFile[I]:
         if self._file is not None:
             return self._file
         if self._closed:
@@ -1220,7 +1243,7 @@ class GridFSDownload[I]:
     async def _fill(self) -> bool:
         """Reads the next batch into the buffer; ``False`` once every chunk was read."""
         if self._file is None:
-            await self.open()
+            await self._open()
             if self._buffer:
                 return True
         while self._core is not None:
@@ -1254,11 +1277,19 @@ class GridFSDownload[I]:
 
     async def __anext__(self) -> bytes:
         buffer = self._buffer
-        while buffer or await self._fill():
-            piece = buffer.popleft()
-            if isinstance(piece, bytes):
-                return piece
-            buffer.extendleft(reversed(piece.to_list()))  # a batch of a read() that was cancelled
+        while True:
+            while buffer:
+                piece = buffer.popleft()
+                if isinstance(piece, bytes):
+                    return piece
+                buffer.extendleft(reversed(piece.to_list()))  # a batch of a read() that was cancelled
+            self._claim()
+            try:
+                more = await self._fill()
+            finally:
+                self._reading = False
+            if not more:
+                break
         await self.close()
         raise StopAsyncIteration
 
@@ -1266,6 +1297,7 @@ class GridFSDownload[I]:
         """The bytes left to read, all at once (it holds them all)."""
         parts: list[bytes | CoreGridFSChunks] = []
         buffer = self._buffer
+        self._claim()
         # Its batches come whole, and their chunks are copied once, into the bytes it returns.
         self._joined = True
         try:
@@ -1274,6 +1306,7 @@ class GridFSDownload[I]:
                 buffer.clear()
         finally:
             self._joined = False
+            self._reading = False
         return _core.CoreGridFSChunks.join(parts)
 
     async def close(self) -> None:
