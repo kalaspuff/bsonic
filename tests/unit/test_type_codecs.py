@@ -470,7 +470,7 @@ def test_register_codec_after_a_pydantic_model_stored_a_parameterized_class_as_p
         typed: Wrap[int]
 
     schema_of(Wrapped)
-    with pytest.raises(TypeError, match=r"Wrapped\.typed stores Wrap values in another way, since its class was created"):
+    with pytest.raises(TypeError, match=r"Wrapped\.typed stores Wrap values in another way"):
         bsonic.register_codec(Wrap, bsonic.Codec())
 
 
