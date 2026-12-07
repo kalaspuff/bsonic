@@ -122,7 +122,7 @@ def _decorate(
         fields = getattr(model, "model_fields", None)
         if fields is None:
             raise TypeError(f"bsonic.strawberry takes a bsonic.PydanticModel, got {model!r}")
-        changed: list[str] = []
+        changed: dict[str, Any] = {}
         for name, info in fields.items():
             current = annotations.get(name, _MISSING)
             if current is _MISSING:
@@ -134,10 +134,11 @@ def _decorate(
             if replaced is _MISSING:
                 continue
             annotations[name] = replaced
-            changed.append(name)
+            changed[name] = info.annotation
         built = wrap(model=model, all_fields=all_fields, **options)(cls)
         if changed:
-            _convert_references(built, changed)
+            _convert_references(built, list(changed))
+            _convert_ids(built, changed)
         return built
 
     return decorate
@@ -157,6 +158,51 @@ def _convert_references(cls: builtins.type[Any], names: list[str]) -> None:
         return built
 
     cls.from_pydantic = staticmethod(from_pydantic)
+
+
+def _from_id(annotation: Any, value: Any) -> Any:
+    """The value of a field for the ``ID`` a client sent: text, where a reference's id may be a number."""
+    if value is None:
+        return None
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if origin is Ref:
+        if isinstance(value, str):
+            (target,) = arguments
+            try:
+                return Ref(target, value)
+            except ValueError:
+                try:
+                    return Ref(target, int(value))
+                except ValueError:
+                    return value  # not an id of the target: validation says so
+        return value
+    if origin is typing.Annotated:
+        return _from_id(arguments[0], value)
+    if origin is Union or origin is types.UnionType:
+        for argument in arguments:
+            if typing.get_origin(argument) is Ref or typing.get_origin(argument) in (list, set, frozenset, tuple):
+                return _from_id(argument, value)
+        return value
+    if (origin in _SEQUENCES or origin is tuple) and arguments and isinstance(value, list | tuple | set | frozenset):
+        return [_from_id(arguments[0], item) for item in value]
+    return value
+
+
+def _convert_ids(cls: builtins.type[Any], annotations: dict[str, Any]) -> None:
+    """Has ``cls.to_pydantic()`` (an input type's) turn the ``ID`` of a reference into the target's id type.
+
+    GraphQL delivers every ``ID`` as text, and a model whose id is an ``int`` takes the number.
+    """
+    original = cls.to_pydantic
+
+    def to_pydantic(self: Any, **kwargs: Any) -> Any:
+        for name, annotation in annotations.items():
+            if name not in kwargs and hasattr(self, name):
+                kwargs[name] = _from_id(annotation, getattr(self, name))
+        return original(self, **kwargs)
+
+    cls.to_pydantic = to_pydantic
 
 
 def type[M: PydanticModel](

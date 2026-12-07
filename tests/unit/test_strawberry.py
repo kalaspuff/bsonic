@@ -4,6 +4,11 @@
 Without ``from __future__ import annotations``: Strawberry reads ``Private`` and ``auto`` from real annotations.
 """
 
+import functools
+import inspect
+import typing
+from typing import Any
+
 import pytest
 
 strawberry = pytest.importorskip("strawberry")
@@ -81,6 +86,19 @@ class Mutation:
 schema = strawberry.Schema(Query, mutation=Mutation)
 
 
+def in_memory_client(test: Any) -> Any:
+    """Runs an async test with a client of the in-memory MongoDB as its scope (no default client is left set)."""
+
+    @functools.wraps(test)
+    async def run() -> None:
+        client = memory_client()
+        with bsonic.use(client):
+            await test(client)
+
+    run.__signature__ = inspect.Signature()  # type: ignore[attr-defined]  # no fixtures: the client is made here
+    return run
+
+
 def test_a_reference_or_an_object_id_is_an_id_in_the_schema() -> None:
     printed = str(schema)
     assert "type NoteIds {\n  writer: ID!\n}" in printed
@@ -89,9 +107,10 @@ def test_a_reference_or_an_object_id_is_an_id_in_the_schema() -> None:
     assert "type WriterType {\n  id: ID!\n  name: String!\n}" in printed
 
 
-async def test_ids_and_references_are_the_ids_of_documents_and_loaded_documents_share_a_query() -> None:
-    client = memory_client()
-    bsonic.set_default_client(client)
+@in_memory_client
+async def test_ids_and_references_are_the_ids_of_documents_and_loaded_documents_share_a_query(
+    client: bsonic.Client,
+) -> None:
     ada = await Writer.create(name="Ada")
     grace = await Writer.create(name="Grace")
     tag = bsonic.ObjectId()
@@ -121,9 +140,10 @@ async def test_ids_and_references_are_the_ids_of_documents_and_loaded_documents_
     assert usage.calls == 3
 
 
-async def test_a_reference_to_a_deleted_document_loads_none_and_input_ids_become_references() -> None:
-    client = memory_client()
-    bsonic.set_default_client(client)
+@in_memory_client
+async def test_a_reference_to_a_deleted_document_loads_none_and_input_ids_become_references(
+    client: bsonic.Client,
+) -> None:
     gone = bsonic.ObjectId()
     loader = bsonic_strawberry.ref_loader(WriterType.from_pydantic, client=client)
     kept = await Writer.create(name="Kept")
@@ -143,9 +163,8 @@ async def test_a_reference_to_a_deleted_document_loads_none_and_input_ids_become
     assert stored.editors == [bsonic.Ref(Writer, kept.id)]
 
 
-async def test_an_id_that_is_not_the_targets_is_refused_before_anything_is_stored() -> None:
-    client = memory_client()
-    bsonic.set_default_client(client)
+@in_memory_client
+async def test_an_id_that_is_not_the_targets_is_refused_before_anything_is_stored(client: bsonic.Client) -> None:
     loader = bsonic_strawberry.ref_loader(WriterType.from_pydantic, client=client)
     mutation = 'mutation { addNote(data: {text: "t", writer: "not an id", editors: []}) { id } }'
     result = await schema.execute(mutation, context_value={"writers": loader})
@@ -196,3 +215,31 @@ def test_the_decorators_refuse_what_is_not_a_pydantic_model() -> None:
 
 def test_the_module_loads_when_it_is_used() -> None:
     assert bsonic.strawberry is bsonic_strawberry
+
+
+class Label(bsonic.PydanticModel, collection="gql_labels"):
+    id: typing.Annotated[int, bsonic.Id()]
+    name: str
+
+
+class Sticker(bsonic.PydanticModel, collection="gql_stickers"):
+    label: bsonic.Ref[Label]
+    more: list[bsonic.Ref[Label]] = pydantic.Field(default_factory=list)
+    maybe: bsonic.Ref[Label] | None = None
+
+
+@bsonic_strawberry.input(model=Sticker)
+class StickerIn:
+    label: strawberry.auto
+    more: strawberry.auto
+    maybe: strawberry.auto
+
+
+def test_the_id_of_a_reference_to_a_model_with_an_int_id_is_the_number() -> None:
+    sticker = StickerIn(label=strawberry.ID("5"), more=[strawberry.ID("6")], maybe=strawberry.ID("7")).to_pydantic()
+    assert sticker.label == bsonic.Ref(Label, 5)
+    assert sticker.more == [bsonic.Ref(Label, 6)]
+    assert sticker.maybe == bsonic.Ref(Label, 7)
+    assert StickerIn(label=strawberry.ID("5"), more=[], maybe=None).to_pydantic().maybe is None
+    with pytest.raises(pydantic.ValidationError, match="Label"):
+        StickerIn(label=strawberry.ID("five"), more=[], maybe=None).to_pydantic()
