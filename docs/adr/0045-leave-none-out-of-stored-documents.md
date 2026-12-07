@@ -1,4 +1,4 @@
-# 0044: `store_none=False` leaves `None` out of stored documents
+# 0045: `store_none=False` leaves `None` out of stored documents
 
 Status: Accepted
 

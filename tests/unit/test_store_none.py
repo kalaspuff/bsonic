@@ -1,4 +1,4 @@
-"""``store_none=False``: a ``None`` leaves its key out of the stored document (ADR 0044)."""
+"""``store_none=False``: a ``None`` leaves its key out of the stored document (ADR 0045)."""
 
 from __future__ import annotations
 

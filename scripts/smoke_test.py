@@ -163,10 +163,31 @@ def main(argv: list[str]) -> None:
     assert command.is_file(), f"the wheel did not install the bsonic command ({command})"
     version = subprocess.run([command, "version"], capture_output=True, text=True, check=True).stdout
     assert version.startswith(f"bsonic {bsonic.__version__} "), version
-    guide = subprocess.run(
-        [sys.executable, "-I", "-m", "bsonic", "guide"], capture_output=True, encoding="utf-8", check=True
-    ).stdout
-    assert guide == package.joinpath("AGENT_GUIDE.md").read_text(encoding="utf-8"), guide[:200]
+
+    def guide_page(*arguments: str) -> str:
+        return subprocess.run(
+            [sys.executable, "-I", "-m", "bsonic", "guide", *arguments],
+            capture_output=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout
+
+    usage = package.joinpath("AGENT_GUIDE.md").read_text(encoding="utf-8")
+    assert guide_page("usage") == usage
+    assert guide_page().endswith(usage), "a bare `bsonic guide` prints the usage guide, as 0.2.0 did"
+    # The guides, the reference, the skill and the maps ship too, and `bsonic guide` lists and prints them.
+    pages = guide_page("--list")
+    for name, heading in (
+        ("patterns", "# Application patterns"),
+        ("errors", "# Errors"),
+        ("skill", "---\nname: bsonic"),
+        ("llms", "# bsonic"),
+        ("index", "# bsonic documentation"),
+    ):
+        assert f"\n  {name} " in pages, pages
+        assert guide_page(name).startswith(heading), (name, guide_page(name)[:100])
+    assert guide_page("patterns#soft-deletes").startswith("## Soft deletes"), guide_page("patterns#soft-deletes")[:100]
+    assert "](../" not in guide_page("modeling"), "a link of a shipped page still leads to the repository's files"
     asyncio.run(models())
     asyncio.run(features())
     if free_threaded and sys.version_info >= (3, 13):

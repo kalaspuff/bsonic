@@ -2,11 +2,11 @@
 
 > A typed, async MongoDB ODM for Python (3.12+) with a Rust core on the official MongoDB driver: models with `Attr[T]` fields or pydantic, repositories, typed queries (distinct values, ids, partial and projected reads) and update actions, keyset pages, saves with version checks, unique fields and indexes declared on models, batches, transactions, change streams, typed aggregations, OpenTelemetry, and an in-memory MongoDB for tests.
 
-Read the usage guide first; it ships with the package (`bsonic guide`) and always matches the installed version.
+Read the usage guide first; it ships with the package (`bsonic guide`) and always matches the installed version. So do the guides, the reference, the skill and this map: `bsonic guide --list` lists the pages, `bsonic guide <page>` prints one and `bsonic guide <page>#<section>` a section of it, so an agent offline needs no GitHub.
 
 ## Usage
 
-- [Usage guide (AGENT_GUIDE.md)](python/bsonic/AGENT_GUIDE.md): rules of thumb, a complete program, modeling, queries, reads, writes, batches, transactions, aggregations, change streams, configuration, errors, observability, testing, recipes of a web application (FastAPI, soft delete, versions, filters and pages, job claim, GridFS, GraphQL; it ships with the package, the pages of docs/ do not), limits
+- [Usage guide (AGENT_GUIDE.md)](python/bsonic/AGENT_GUIDE.md): rules of thumb, a complete program, modeling, queries, reads, writes, batches, transactions, aggregations, change streams, configuration, errors, observability, testing, recipes of a web application (FastAPI, soft delete, versions, filters and pages, job claim, GridFS, GraphQL), limits
 - [Skill for application repositories](skills/bsonic/SKILL.md): non-negotiable rules and a skeleton
 - [A default client](docs/guides/getting-started.md#without-passing-the-client): model calls without a client use `bsonic.use(client)` (a scope) or `bsonic.set_default_client(client)` (process-wide)
 - [Stored properties](docs/guides/modeling.md#stored-properties) and [what changed](docs/guides/repositories.md#what-changed): `@bsonic.stored` stores a computed value on every write for queries and indexes; `bsonic.changed(instance)` lists the fields `save()` would write
