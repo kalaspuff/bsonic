@@ -469,9 +469,9 @@ class GridFSBucket[I]:
         of the file, the process's memory rises by about 30 MiB at most (a batch of chunks, and
         the driver's copy of it as it is sent). An upload whose source raises, or that
         is cancelled, deletes the chunks it wrote (in a task of its own, which a second
-        cancellation leaves running) and raises the source's error; a write that fails raises its
-        error and leaves its chunks, which no download finds without a files document, as the
-        specification asks.
+        cancellation leaves running) and raises the source's error, as does one refused because
+        the id is taken; a write that fails otherwise raises its error and leaves its chunks,
+        which no download finds without a files document, as the specification asks.
 
         Example::
 
@@ -500,7 +500,8 @@ class GridFSBucket[I]:
             TypeError: ``data`` or an argument of the wrong type, or an id of another type than
                 the bucket's.
             DocumentAlreadyExistsError: The bucket has a file with this id (or the chunks of one
-                that a failed upload left: :meth:`delete` removes them).
+                that a failed upload left: :meth:`delete` removes them). The upload deleted the
+                chunks it wrote.
             InvalidDocumentError: ``metadata`` holds a key or a value BSON cannot store.
         """
         upload = self.open_upload(filename, id=id, metadata=metadata, chunk_size=chunk_size, session=session)
@@ -894,12 +895,21 @@ class GridFSUpload[I]:
         return core
 
     async def _send(self, operation: str, collection: Collection, perform: Any) -> Any:
-        """One write of the upload, through the client's operations; a failure ends the upload."""
+        """One write of the upload, through the client's operations; a failure ends the upload.
+
+        A write refused because a file of the bucket has the id aborts the upload: nothing of it
+        became a file, and the chunks it stored are its own (deleted by their ``_id``s, never
+        those of the other file, which they would corrupt in a bucket without the unique index
+        of the chunks). Any other failure leaves them, as the specification asks.
+        """
         try:
             return await self._bucket._client._call(operation, collection, perform, session=self._session)
         except BsonicError as error:
             self._failed = True
-            raise self._exists(error) from error
+            refused = self._exists(error)
+            if refused is not error:
+                await self._abort_noted(refused)
+            raise refused from error
 
     def _exists(self, error: BsonicError) -> BsonicError:
         """The error of a write refused because the id is taken: :class:`DocumentAlreadyExistsError`."""
@@ -1001,6 +1011,10 @@ class GridFSUpload[I]:
             if self._core is not None:
                 self._core.discard()
             return
+        await self._abort_noted(error)
+
+    async def _abort_noted(self, error: BaseException) -> None:
+        """Aborts the upload in a task of its own (a cancellation leaves it running), noting a failure on ``error``."""
         task = asyncio.get_running_loop().create_task(self.abort(), name="bsonic-gridfs-abort")
         task.add_done_callback(_retrieve)
         await asyncio.wait((task,))

@@ -60,8 +60,10 @@ A file may be far larger than memory, and an upload may be cancelled (a client t
   abort knows what they stored; it waits for one still running, and runs in a task of its own that
   a second cancellation leaves running. A write that fails is not cleaned up, as the specification
   asks (the failure that stopped it would likely stop the cleanup too): its chunks stay, orphaned,
-  which no download finds without a files document, and `delete(id)` removes them. An abort that
-  fails adds a note to the error the upload raises.
+  which no download finds without a files document, and `delete(id)` removes them. A write refused
+  because the id is taken is not a failure of that kind: the upload is aborted, since its chunks
+  are its own and, in a bucket without the unique index of the chunks, would sit beside the other
+  file's and make it unreadable. An abort that fails adds a note to the error the upload raises.
 * **Indexes as the specification asks, once per process.** Before a bucket's first write in the
   process, bsonic reads one files document from the primary; when there is none it creates the two
   indexes that are missing (compared by their keys, numbers by value). The check runs outside any
@@ -74,7 +76,7 @@ A file may be far larger than memory, and an upload may be cancelled (a client t
   matched with `$eq` (an id that is a document with operator keys, which MongoDB stores as no
   `_id`, is refused before it is sent). Names are `str`, matched with `$eq`; `metadata` is encoded
   strictly, as a model's `dict` field is (no key that starts with `$` or holds a `.`). A taken id
-  raises `DocumentAlreadyExistsError`.
+  raises `DocumentAlreadyExistsError`, once the upload deleted what it wrote.
 * **Sessions and transactions where MongoDB allows them.** Every operation takes `session=`, and
   runs in its transaction. A sharded `fs.chunks` collection (shard key `{files_id: 1, n: 1}`)
   works as any other.

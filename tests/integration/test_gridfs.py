@@ -370,6 +370,32 @@ async def test_an_id_that_is_taken_is_refused(database: bsonic.Database) -> None
         assert (caught.value.id, caught.value.code) == (file_id, 11000)
     assert await bucket.read("full") == full
     assert await bucket.read("empty") == b""
+    # The refused upload beside the empty file deleted the chunks it had stored.
+    assert await counts(bucket) == (2, 3)
+
+
+async def test_a_taken_id_in_a_bucket_without_indexes_leaves_the_other_file_whole(
+    client: bsonic.Client, database: bsonic.Database
+) -> None:
+    # A file another tool stored, in a bucket without the unique index of the chunks: the upload's
+    # chunks are stored beside it, and its files document is refused.
+    bucket = client.database(database.name).gridfs("unindexed")
+    content = data(3 * CHUNK)
+    file_id = bsonic.ObjectId()
+    await bucket.files.insert_one(
+        {"_id": file_id, "length": len(content), "chunkSize": CHUNK, "uploadDate": datetime.now(UTC)}
+    )
+    await bucket.chunks.insert_many(
+        [{"files_id": file_id, "n": n, "data": content[n * CHUNK : (n + 1) * CHUNK]} for n in range(3)]
+    )
+    with pytest.raises(bsonic.DocumentAlreadyExistsError, match="has a file with this id"):
+        await bucket.upload("again", data(2 * CHUNK), id=file_id)
+    upload = bucket.open_upload("again", id=file_id)
+    await upload.write(data(9 * MIB))  # a batch of chunks, stored
+    with pytest.raises(bsonic.DocumentAlreadyExistsError):
+        await upload.close()
+    assert await counts(bucket) == (1, 3)
+    assert await bucket.read(file_id) == content
 
 
 # ---- what a cancelled or failed upload leaves -------------------------------------------------

@@ -228,11 +228,12 @@ acknowledged: no download ever finds a file whose chunks are not all there.
   cancellation came runs to its end first, so nothing it stored is missed; the deletion runs in a
   task of its own, which a second cancellation leaves running. If the deletion fails, the error
   the upload raises says so in a note.
-* An upload whose write fails (a network error, a timeout, a refused write) raises that error and
-  leaves the chunks it wrote, as the GridFS specification asks: the failure that stopped it would
-  likely stop a cleanup too. Without a files document no download finds them; `delete(id)` with
-  the upload's id (`upload.id`) removes them.
-* An id that a file of the bucket has already is refused with `DocumentAlreadyExistsError`.
+* An upload whose write fails (a network error, a timeout, a write the server refused) raises that
+  error and leaves the chunks it wrote, as the GridFS specification asks: the failure that stopped
+  it would likely stop a cleanup too. Without a files document no download finds them;
+  `delete(id)` with the upload's id (`upload.id`) removes them.
+* An id that a file of the bucket has already is refused with `DocumentAlreadyExistsError`, and
+  the upload deletes the chunks it wrote (by their `_id`s: the other file's stay as they are).
 
 ## Indexes
 
