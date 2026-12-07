@@ -2097,11 +2097,13 @@ class Repository[M: _Persistence]:
         if write.upsert:
             given: set[str] = {"_id"}
             partial: dict[str, str] = {}
+            nulls: set[str] = set()
             for part in (*write.conditions, write.shard or {}):
-                whole, parts = _equalities(part, kind)
+                whole, parts, empty = _equalities(part, kind)
                 given |= whole
                 partial.update(parts)
-            self._complete(write.update, write.cls, kind, instance, frozenset(given), partial)
+                nulls |= empty
+            self._complete(write.update, write.cls, kind, instance, frozenset(given), partial, frozenset(nulls))
         return write
 
     def _check_unwritten(self, write: _Prepared, queued: Container[int] | None) -> None:
@@ -2257,6 +2259,7 @@ class Repository[M: _Persistence]:
         instance: Any,
         given: frozenset[str],
         partial: Mapping[str, str] | None = None,
+        nulls: frozenset[str] = frozenset(),
     ) -> None:
         """Completes an upsert's update: what an insert needs and the actions leave alone, by ``$setOnInsert``.
 
@@ -2281,6 +2284,9 @@ class Repository[M: _Persistence]:
         touched: set[str] = set(given)
         set_whole: set[str] = set()
         schema = kind.schema
+        # MongoDB copies an equality with None into the insert as a null: a field that leaves None
+        # out has no key then (and documents that match keep none).
+        removed = [key for key in sorted(nulls) if not any(key in fields for fields in update.values())]
         for operator, fields in update.items():
             for key in fields:
                 top, dot, rest = key.partition(".")
@@ -2304,6 +2310,8 @@ class Repository[M: _Persistence]:
                     f"the condition on {key} would create {top} as part of its value; set {top} whole with an "
                     "action, put an equality on the whole field in the filter, or create the document first"
                 )
+        if removed:
+            update.setdefault("$unset", {}).update(dict.fromkeys(removed, ""))
         inserts: dict[str, Any] = {}
         known: dict[str, Any] = {}  # the values of the fields before this one, for defaults that take them
         for spec in schema.fields.values():
@@ -2429,8 +2437,8 @@ class Repository[M: _Persistence]:
             for spec, value in ((kind.created_at, now), (kind.updated_at, now), (kind.version, None)):
                 if spec is not None:
                     inserts[spec.stored] = _token() if value is None else _stamp(spec, value)
-            given, partial = _equalities(document, kind)
-            self._complete(update, model, kind, None, given, partial)
+            given, partial, nulls = _equalities(document, kind)
+            self._complete(update, model, kind, None, given, partial, nulls)
             query = self._scoped(document)
             await self._check_shard_key(query, "get_or_create")
             try:
@@ -2762,8 +2770,8 @@ class Repository[M: _Persistence]:
             guard_filters = [compile_filter(guard, model) for guard, _ in guards]
             query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
             if upsert:
-                given, partial = _equalities(document, kind)
-                self._complete(update, model, kind, None, given, partial)
+                given, partial, nulls = _equalities(document, kind)
+                self._complete(update, model, kind, None, given, partial, nulls)
             await self._check_shard_key(query, "find_one_and_update")
             try:
                 data = await self.collection._find_and_modify_raw(
@@ -2876,8 +2884,8 @@ class Repository[M: _Persistence]:
         guard_filters = [compile_filter(guard, model) for guard, _ in guards]
         query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
         if upsert:
-            given, partial = _equalities(document, kind)
-            self._complete(update, model, kind, None, given, partial)
+            given, partial, nulls = _equalities(document, kind)
+            self._complete(update, model, kind, None, given, partial, nulls)
         return _Prepared(
             "update",
             self,
@@ -3844,28 +3852,33 @@ def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Reposito
     )
 
 
-def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], dict[str, str]]:
+def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], dict[str, str], frozenset[str]]:
     """What an upsert's insert takes from a filter's equalities (``$eq``), which MongoDB copies into it.
 
     Returns:
-        The top-level fields it takes whole, and those it would make of part of their value,
-        with the key that would: a path into an embedded document (``address.city``), or one
-        element of an array field (``tags.contains("x")`` is ``{"tags": {"$eq": "x"}}``). A
-        key of a dict field makes a dict of one key, which is whole.
+        The top-level fields it takes whole, those it would make of part of their value, with
+        the key that would: a path into an embedded document (``address.city``), or one element
+        of an array field (``tags.contains("x")`` is ``{"tags": {"$eq": "x"}}``), and the fields
+        that leave ``None`` out (``store_none=False``) that it would take as nulls. A key of a
+        dict field makes a dict of one key, which is whole.
     """
     whole: set[str] = set()
     partial: dict[str, str] = {}
+    nulls: set[str] = set()
     for key, value in document.items():
         if key == "$and" and isinstance(value, list):
             for part in value:
                 if isinstance(part, dict):
-                    found, parts = _equalities(part, kind)
+                    found, parts, empty = _equalities(part, kind)
                     whole |= found
                     partial.update(parts)
+                    nulls |= empty
         elif not key.startswith("$") and isinstance(value, dict) and "$eq" in value:
             top, dot, rest = key.partition(".")
             spec = kind.schema.by_stored.get(top)
             base = _unwrap(spec.type) if spec is not None else None
+            if not dot and value["$eq"] is None and spec is not None and spec.omit_none:
+                nulls.add(top)
             if dot:
                 if base is not None and base.form == "dict" and "." not in rest:
                     whole.add(top)
@@ -3875,7 +3888,7 @@ def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], 
                 partial.setdefault(top, key)  # an element: MongoDB would store it as the whole array
             else:
                 whole.add(top)
-    return frozenset(whole), partial
+    return frozenset(whole), partial, frozenset(nulls)
 
 
 def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str, Any] | None:
