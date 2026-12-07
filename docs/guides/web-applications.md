@@ -692,7 +692,7 @@ updates](queries.md#values-from-user-input) for why values never become operator
 ## Testing the application
 
 The plugin's `bsonic_client` is a fresh in-memory MongoDB for each test, so the test points the app at it
-around it and calls the app with `httpx.ASGITransport`, which does **not** run the lifespan: put the client on `app.state` yourself
+and calls the app with `httpx.ASGITransport`, which does **not** run the lifespan: put the client on `app.state` yourself
 (the `app` of "One client per process" above, imported from your module). The handlers then run in the test's own task, where `bsonic_use`
 is active: a test passes even where the application forgot to pass or set a client, so the
 application passes it explicitly (or sets the default client in the lifespan) as above:
