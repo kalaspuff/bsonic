@@ -233,7 +233,8 @@ acknowledged: no download ever finds a file whose chunks are not all there.
   it would likely stop a cleanup too. Without a files document no download finds them;
   `delete(id)` with the upload's id (`upload.id`) removes them.
 * An id that a file of the bucket has already is refused with `DocumentAlreadyExistsError`, and
-  the upload deletes the chunks it wrote (by their `_id`s: the other file's stay as they are).
+  the upload deletes the chunks it wrote (by their `_id`s: the other file's stay as they are). In
+  a transaction, the refusal aborts the transaction, which takes them back.
 
 ## Indexes
 

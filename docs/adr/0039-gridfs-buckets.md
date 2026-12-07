@@ -63,7 +63,8 @@ A file may be far larger than memory, and an upload may be cancelled (a client t
   which no download finds without a files document, and `delete(id)` removes them. A write refused
   because the id is taken is not a failure of that kind: the upload is aborted, since its chunks
   are its own and, in a bucket without the unique index of the chunks, would sit beside the other
-  file's and make it unreadable. An abort that fails adds a note to the error the upload raises.
+  file's and make it unreadable (in a transaction, the refusal aborted the transaction, which took
+  them back). An abort that fails adds a note to the error the upload raises.
 * **Indexes as the specification asks, once per process.** Before a bucket's first write in the
   process, bsonic reads one files document from the primary; when there is none it creates the two
   indexes that are missing (compared by their keys, numbers by value). The check runs outside any

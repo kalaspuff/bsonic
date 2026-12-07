@@ -493,7 +493,7 @@ async def test_an_abort_that_fails_is_noted_on_the_error(
     async with fail_points.fail(["delete"], errorCode=2):
         with pytest.raises(ValueError, match="the source failed") as caught:
             await bucket.upload("noted", source())
-    assert "could not delete what the GridFS upload wrote" in caught.value.__notes__[0]
+    assert "could not delete the chunks the GridFS upload wrote" in caught.value.__notes__[0]
     assert await bucket.files.count_documents({}) == 0
 
 
@@ -749,6 +749,24 @@ async def test_uploads_and_downloads_in_a_transaction(client: bsonic.Client, dat
 
     file_id = await client.run_transaction(store)
     assert await bucket.read(file_id) == content
+
+
+@pytest.mark.usefixtures("replicated")
+async def test_an_upload_refused_in_a_transaction_leaves_it_to_the_transaction(
+    client: bsonic.Client, database: bsonic.Database
+) -> None:
+    bucket = client.database(database.name).gridfs("tx_taken", id_type=str)
+    await bucket.upload("empty", b"", id="empty")  # the indexes too
+    async with client.start_session() as session:
+        await session.start_transaction()
+        with pytest.raises(bsonic.DocumentAlreadyExistsError) as caught:
+            await bucket.upload("again", data(2 * CHUNK), id="empty", session=session)
+        # The refusal aborted the transaction on the server, which took back the chunks: nothing
+        # deletes them in it, and no note sends the caller to delete the other file's id.
+        assert not getattr(caught.value, "__notes__", None)
+        await session.abort_transaction()
+    assert await counts(bucket) == (1, 0)
+    assert await bucket.read("empty") == b""
 
 
 async def test_downloads_in_a_session_read_each_batch_when_it_is_needed(

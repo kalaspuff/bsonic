@@ -900,15 +900,24 @@ class GridFSUpload[I]:
         A write refused because a file of the bucket has the id aborts the upload: nothing of it
         became a file, and the chunks it stored are its own (deleted by their ``_id``s, never
         those of the other file, which they would corrupt in a bucket without the unique index
-        of the chunks). Any other failure leaves them, as the specification asks.
+        of the chunks). In a transaction, the refusal aborted the transaction, which took back
+        what the upload wrote. Any other failure leaves them, as the specification asks.
         """
+        session = self._session
         try:
-            return await self._bucket._client._call(operation, collection, perform, session=self._session)
+            return await self._bucket._client._call(operation, collection, perform, session=session)
         except BsonicError as error:
             self._failed = True
             refused = self._exists(error)
             if refused is not error:
-                await self._abort_noted(refused)
+                if session is not None and session.in_transaction:
+                    if self._core is not None:
+                        self._core.discard()
+                else:
+                    await self._abort_noted(
+                        refused,
+                        "they have the id of the file that refused it, so delete(id) would delete that file too",
+                    )
             raise refused from error
 
     def _exists(self, error: BsonicError) -> BsonicError:
@@ -1011,17 +1020,19 @@ class GridFSUpload[I]:
             if self._core is not None:
                 self._core.discard()
             return
-        await self._abort_noted(error)
+        await self._abort_noted(
+            error, "delete(id) with the upload's id removes them, unless another file of the bucket has that id"
+        )
 
-    async def _abort_noted(self, error: BaseException) -> None:
+    async def _abort_noted(self, error: BaseException, advice: str) -> None:
         """Aborts the upload in a task of its own (a cancellation leaves it running), noting a failure on ``error``."""
         task = asyncio.get_running_loop().create_task(self.abort(), name="bsonic-gridfs-abort")
         task.add_done_callback(_retrieve)
         await asyncio.wait((task,))
         if not task.cancelled() and (failure := task.exception()) is not None:
             error.add_note(
-                f"bsonic could not delete what the GridFS upload wrote ({type(failure).__name__}: {failure}): "
-                "delete the file's id to remove its chunks"
+                f"bsonic could not delete the chunks the GridFS upload wrote ({type(failure).__name__}: {failure}): "
+                + advice
             )
 
     async def __aenter__(self) -> Self:
