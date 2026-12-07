@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import enum
+import sys
 import threading
 import uuid
 from collections.abc import Mapping
@@ -298,8 +299,17 @@ def type_codec(cls: type) -> Codec[Any] | None:
 
 
 #: Of the classes bsonic stores itself, those whose values reach :func:`encoding_codec`: the Rust
-#: encoder stores (or refuses with a message of its own) every other one before it asks.
+#: encoder stores (or refuses with a message of its own) every other one before it asks, except
+#: pydantic models, which :func:`_reaching` adds (pydantic may not be imported).
 _REACHING: Final = (enum.Enum, _dt.timedelta)
+
+
+def _reaching(cls: type) -> bool:
+    """Whether ``cls`` is one of the classes bsonic stores itself that the Rust encoder asks about."""
+    if issubclass(cls, _REACHING):
+        return True
+    pydantic = sys.modules.get("pydantic")
+    return pydantic is not None and issubclass(cls, pydantic.BaseModel)  # an embedded document, without a plan
 
 
 def encoding_codec(cls: type) -> Codec[Any] | None:
@@ -312,7 +322,7 @@ def encoding_codec(cls: type) -> Codec[Any] | None:
         TypeError: As :func:`type_codec`.
     """
     codec = _lookup(cls)
-    if codec is not None and issubclass(cls, _REACHING):
+    if codec is not None and _reaching(cls):
         return type_codec(cls)  # raises, naming what bsonic stores it as
     return codec
 

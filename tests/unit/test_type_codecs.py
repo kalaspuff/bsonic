@@ -558,3 +558,18 @@ def test_a_timedelta_with_a_codec_of_its_type_is_refused_in_documents_without_a_
 
     with pytest.raises(InvalidDocumentError, match="bsonic stores timedelta values itself"):
         _core.encode({"span": Span(seconds=1)})
+
+
+def test_a_pydantic_model_with_a_codec_of_its_type_is_refused_in_documents_without_a_model() -> None:
+    import pydantic
+
+    class Point(pydantic.BaseModel):
+        x: int
+        __bsonic_codec__: ClassVar[bsonic.Codec[Any]] = FOREIGN  # type: ignore[assignment]
+
+    class Sub(pydantic.BaseModel, Foreign):  # takes Foreign's registered codec
+        x: int
+
+    for value in (Point(x=1), Sub(x=1)):
+        with pytest.raises(InvalidDocumentError, match="bsonic stores document values itself"):
+            _core.encode({"v": value})
