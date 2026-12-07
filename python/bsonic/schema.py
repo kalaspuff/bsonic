@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from bsonic._schema import COPY, DEFAULT, FACTORY, REQUIRED, FieldSpec, TypeSpec
+from bsonic._schema import COPY, DEFAULT, FACTORY, FACTORY_VALUES, REQUIRED, FieldSpec, TypeSpec
 from bsonic._schema import schema_of as _schema_of
 
 if TYPE_CHECKING:
@@ -125,6 +125,7 @@ class FieldSchema:
         has_default: Whether it has a default or a default factory.
         default: The default (checked, as the field stores it), or ``None`` without one.
         default_factory: The callable that makes the default, or ``None``.
+        factory_takes_values: Whether it takes a dict of the values of the fields before this one.
         role: ``"id"``, ``"created_at"``, ``"updated_at"``, ``"version"``, ``"ttl"``,
             ``"computed"`` (a stored property) or ``None``.
         min_length: The least length (of a ``Binary``: its data).
@@ -158,7 +159,8 @@ class FieldSchema:
     init: bool = True
     has_default: bool = False
     default: Any = None
-    default_factory: Callable[[], Any] | None = None
+    default_factory: Callable[..., Any] | None = None
+    factory_takes_values: bool = False
     role: Role | None = None
     min_length: int | None = None
     max_length: int | None = None
@@ -419,9 +421,9 @@ def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
     declared = infos.get(spec.name)
     owner = getattr(declared, "owner", None)
     how, payload = spec.step[2], spec.step[3]
-    has_default = how in (DEFAULT, COPY, FACTORY)
+    has_default = how in (DEFAULT, COPY, FACTORY, FACTORY_VALUES)
     default = (copy.deepcopy(payload) if how == COPY else payload) if how in (DEFAULT, COPY) else None
-    factory = payload if how == FACTORY else None
+    factory = payload if how in (FACTORY, FACTORY_VALUES) else None
     type_schema = _type(spec.type)
     return FieldSchema(
         name=spec.name,
@@ -433,6 +435,7 @@ def _field(spec: FieldSpec, infos: Mapping[str, Any], cls: type) -> FieldSchema:
         has_default=has_default,
         default=default,
         default_factory=factory,
+        factory_takes_values=how == FACTORY_VALUES,
         role=spec.role,
         min_length=info.min_length,
         max_length=info.max_length,

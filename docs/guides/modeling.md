@@ -52,7 +52,7 @@ Annotate each field `Attr[T]`, and give it options with `field()`:
 
 | Option | Meaning |
 | --- | --- |
-| `default=`, `default_factory=` | The value when the constructor gets none, and when a stored document lacks the field. A mutable default (a list, a dict, a document) is copied for each instance. |
+| `default=`, `default_factory=` | The value when the constructor gets none, and when a stored document lacks the field. A mutable default (a list, a dict, a document) is copied for each instance. A factory of one parameter gets the validated values of the fields before it (see [Defaults that depend on other fields](#defaults-that-depend-on-other-fields)). |
 | `stored_name=` | The key the field is stored under (default: its name). It cannot be empty, start with `$` or contain `.`. |
 | `read_names=` | Keys the field was stored under before a rename (see [Changing shapes](#changing-shapes)). |
 | `min_length=`, `max_length=` | Lengths of strings, bytes, lists, sets and dicts (of a `Binary`: its data). |
@@ -73,6 +73,43 @@ Defaults go in `field(default=...)`: a bare `= 0` works at runtime, but type che
 it. A field without a default is required. `X | None` makes `None` a value, not a default:
 `age: Attr[int | None]` is required (pass `None`), and a stored document without it reads as
 `None`.
+
+### Defaults that depend on other fields
+
+A `default_factory` with one parameter gets a dict of the validated values of the fields declared
+before it, as pydantic's `default_factory=lambda data: ...` does. `field()`, `bsonic.id_field()` and
+`bsonic.ttl()` take both forms; a factory with more required parameters is refused when the field
+is declared:
+
+<!-- check: alone -->
+```python
+from datetime import UTC, datetime, timedelta
+
+import bsonic
+from bsonic import Attr
+
+
+class Subscription(bsonic.Model, collection="subscriptions"):
+    starts_at: Attr[datetime]
+    months: Attr[int] = bsonic.field(default=1)
+    ends_at: Attr[datetime] = bsonic.field(
+        default_factory=lambda values: values["starts_at"] + timedelta(days=30 * values["months"])
+    )
+    expires_at: Attr[datetime] = bsonic.ttl(default_factory=lambda values: values["ends_at"] + timedelta(days=60))
+
+
+plan = Subscription(starts_at=datetime(2026, 1, 1, tzinfo=UTC), months=3)
+assert plan.ends_at == datetime(2026, 4, 1, tzinfo=UTC)
+assert Subscription(starts_at=plan.starts_at, ends_at=plan.starts_at).months == 1  # a given value wins
+```
+
+The factory runs when the constructor gets no value for the field; its result is validated like a
+given value (the field's constraints and validators apply). It is not called when an earlier field is
+invalid (that field's errors are reported, as pydantic does), and its dict holds the fields declared
+before it that the constructor takes, the id first (not the fields that bsonic sets on writes). A stored document that lacks the field reads it from the
+factory too, with the values the document holds (a default of an earlier field included); a field
+the document has is read as stored. Copies (`copy.copy()`, `copy.replace()`) keep the values as they
+are and run no factory, so changing `months` does not move `ends_at`.
 
 Every other annotation in a model's body is refused, since type checkers would take it for a
 constructor argument: class attributes are `ClassVar[...]`, and other instance attributes need a
@@ -1331,7 +1368,7 @@ print(schema)  # a table of the fields, the indexes, the shard key and the entit
 | Part | What it holds |
 | --- | --- |
 | `ModelSchema` | `cls`, `kind` (`"model"` or `"document"`), `collection`, `database`, `id`, `fields`, `properties` (stored properties), `indexes`, `shard_key`, `entity`, `type_attribute`, `entities` and the class options |
-| `FieldSchema` | `name`, `stored_name`, `type`, `declared_in`, `required`, `default` / `default_factory`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt`, `subtype`, `validators`), `unique`, `index`, `immutable`, `secret`, `read_names`, `on_delete`, `reference`, `description` |
+| `FieldSchema` | `name`, `stored_name`, `type`, `declared_in`, `required`, `default` / `default_factory` / `factory_takes_values`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt`, `subtype`, `validators`), `unique`, `index`, `immutable`, `secret`, `read_names`, `on_delete`, `reference`, `description` |
 | `TypeSchema` | `kind` (`"str"`, `"list"`, `"document"`, `"union"`, `"enum"`, `"ref"`, `"codec"`, ...), `name`, `nullable`, `bson` (the BSON types it is stored as), and by kind `element`, `members`, `classes`, `model`, `enum`, `values`, `codec` |
 | `IndexSchema`, `ShardKeySchema` | The indexes `ensure_indexes()` creates (stored keys, unique, TTL, partial filter, who declares them) and the shard key |
 

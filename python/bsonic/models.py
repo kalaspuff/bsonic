@@ -29,6 +29,7 @@ from bsonic._schema import (
     COPY,
     DEFAULT,
     FACTORY,
+    FACTORY_VALUES,
     REQUIRED,
     Declared,
     Invalid,
@@ -594,7 +595,7 @@ def _constructor_signature(cls: type) -> inspect.Signature | None:
         _, _, how, payload = spec.step
         if how == REQUIRED:
             default = inspect.Parameter.empty
-        elif how == FACTORY:
+        elif how in (FACTORY, FACTORY_VALUES):
             default = _FACTORY
         else:  # a copy of a mutable default, which each instance gets a copy of
             default = _copy.deepcopy(payload) if how == COPY else payload
@@ -985,6 +986,16 @@ def _read_problems(instance: Any, prefix: tuple[str | int, ...], problems: list[
                     raise
 
 
+def _earlier_values(instance: Any, schema: Schema, name: str) -> dict[str, Any]:
+    """The values of the fields that the constructor sets before ``name``: what a factory of one parameter gets."""
+    values: dict[str, Any] = {}
+    for earlier, _, _, _ in schema.init_steps:
+        if earlier == name:
+            break
+        values[earlier] = getattr(instance, earlier)
+    return values
+
+
 def _unexpected(cls: type, schema: Schema, values: Mapping[str, Any]) -> typing.NoReturn:
     """Raises the ``TypeError`` of the keyword arguments of a constructor that take no field."""
     unknown = next(iter(values))
@@ -1028,6 +1039,7 @@ def _compile_init(cls: type, schema: Schema, generic: Callable[..., None]) -> Ca
         "_field_errors": field_errors,
         "_raise_invalid": raise_invalid,
         "_deepcopy": _copy.deepcopy,
+        "_getattr": getattr,
         "_unexpected": _unexpected,
         "_run_validators": _run_validators,
     }
@@ -1056,11 +1068,33 @@ def _compile_init(cls: type, schema: Schema, generic: Callable[..., None]) -> Ca
         lines.append("    _set(_self, '_bsonic_unresolved', None)")  # no write of it whose outcome is unknown
         lines.append("    _set(_self, '_bsonic_read', None)")  # not read
     lines.append("    _errors = None")
-    for name, check, how, payload in steps:
+    for position, (name, check, how, payload) in enumerate(steps):
         spec = schema.fields[name]
         key = repr(name)
         # A field with constraints or validators runs its check on every value.
         test = exact_test(spec.type, name, bind) if check is spec.type.check else None
+        if how == FACTORY_VALUES:
+            # Called with the values of the earlier fields, which are set: unless one was invalid.
+            earlier = ", ".join(f"{step[0]!r}: _getattr(_self, {step[0]!r})" for step in steps[:position])
+            lines += [
+                f"    if {name} is _M and _errors is None:",
+                f"        {name} = {bind(payload)}({{{earlier}}})",
+                f"    if {name} is not _M:",
+            ]
+            tail = [f"if {test}:", f"    _set(_self, {key}, {name})", "else:"] if test is not None else []
+            margin = "    " if test is not None else ""
+            tail += [
+                f"{margin}try:",
+                f"{margin}    {name} = {bind(check)}({name})",
+                f"{margin}except (_ValueError, _Invalid) as _error:",
+                f"{margin}    if _errors is None:",
+                f"{margin}        _errors = []",
+                f"{margin}    _errors.extend(_field_errors({key}, _error, {name}))",
+                f"{margin}else:",
+                f"{margin}    _set(_self, {key}, {name})",
+            ]
+            lines += [f"        {line}" for line in tail]
+            continue
         lines.append(f"    if {name} is _M:")
         if how == DEFAULT:  # checked when the class was created
             lines.append(f"        _set(_self, {key}, {bind(payload)})")
@@ -1202,7 +1236,12 @@ class Document(metaclass=ModelMeta, abstract=True):
                             errors = []
                         errors.append(FieldError(name, "is required"))
                         continue
-                    value = payload()
+                    if how == FACTORY_VALUES:
+                        if errors is not None:
+                            continue  # an earlier field is invalid: the factory is not called (as pydantic's)
+                        value = payload(_earlier_values(self, schema, name))
+                    else:
+                        value = payload()
                 try:
                     value = check(value)
                 except (ValueError, Invalid) as error:

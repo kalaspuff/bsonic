@@ -1369,6 +1369,7 @@ REQUIRED: Final = 0
 DEFAULT: Final = 1
 COPY: Final = 2
 FACTORY: Final = 3
+FACTORY_VALUES: Final = 4
 
 
 class FieldSpec:
@@ -1387,7 +1388,8 @@ class FieldSpec:
             signature.
         step: What the constructor does without a value: ``(name, check, how, payload)``, with
             ``how`` one of :data:`REQUIRED`, :data:`DEFAULT` (``payload`` is the checked
-            default, immutable), :data:`COPY` (a mutable default, copied) and :data:`FACTORY`.
+            default, immutable), :data:`COPY` (a mutable default, copied), :data:`FACTORY` and
+            :data:`FACTORY_VALUES` (a factory that gets the values of the earlier fields).
     """
 
     __slots__ = ("annotation", "check", "info", "init", "missing", "name", "role", "step", "stored", "type")
@@ -1414,7 +1416,7 @@ class FieldSpec:
         self.init = info.init
         step: tuple[str, Callable[[Any], Any], int, Any]
         if info.default_factory is not None:
-            step = (name, check, FACTORY, info.default_factory)
+            step = (name, check, FACTORY_VALUES if info.factory_values else FACTORY, info.default_factory)
         elif info.default is MISSING:
             step = (name, check, REQUIRED, None)
         elif _is_immutable(info.default):
@@ -1930,7 +1932,7 @@ def _build_fields(cls: type, models: Any) -> Schema:
                 ("value", default) if _is_immutable(default) else ("factory", functools.partial(copy.deepcopy, default))
             )
         elif info.default_factory is not None:
-            missing = ("factory", info.default_factory)
+            missing = ("factory_values" if info.factory_values else "factory", info.default_factory)
         elif spec.nullable:
             missing = ("value", None)
         else:

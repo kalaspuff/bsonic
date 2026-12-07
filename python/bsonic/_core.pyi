@@ -755,7 +755,8 @@ class RawBatch:
 #: (``"str"``) or a tuple whose first item says what it is (``("list", kind)``, ...).
 type Kind = str | tuple[Any, ...]
 
-#: What a missing key reads as: ``("required",)``, ``("empty",)``, ``("value", v)``, ``("factory", f)``.
+#: What a missing key reads as: ``("required",)``, ``("empty",)``, ``("value", v)``, ``("factory", f)``
+#: or ``("factory_values", f)`` (``f`` gets a dict of the earlier fields' values).
 type Missing = tuple[str] | tuple[str, Any]
 #: A problem a check of an instance read found: the path (field names and positions, outermost
 #: first) and what is wrong.

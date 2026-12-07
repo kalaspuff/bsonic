@@ -25,7 +25,7 @@ what the project commits to:
   `validate_reads`, `on_decode_error`, `change_stream_images` and `repository`;
   `by_stored_name(key)`.
 * **`FieldSchema`**: `name`, `stored_name`, `type`, `declared_in`, `required`, `init`, `has_default`,
-  `default`, `default_factory`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`,
+  `default`, `default_factory`, `factory_takes_values`, `role`, the constraints (`min_length`, `max_length`, `pattern`, `ge`,
   `gt`, `le`, `lt`, `subtype`, `validators`), the options (`unique`, `index`, `immutable`, `secret`,
   `repr`, `read_names`, `discriminator`, `on_delete`, `description`) and `reference` (the model a
   field of references points to).

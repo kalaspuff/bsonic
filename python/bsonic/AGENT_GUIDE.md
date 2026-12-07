@@ -168,7 +168,7 @@ A model is a class with `collection=`; fields are annotated `Attr[T]` and declar
 
 | `field()` option | Meaning |
 | --- | --- |
-| `default=`, `default_factory=` | Value when none is given, and when a stored document lacks the key (mutable defaults are copied) |
+| `default=`, `default_factory=` | Value when none is given, and when a stored document lacks the key (mutable defaults are copied). A factory of one parameter gets a dict of the validated values of the earlier fields (`default_factory=lambda values: values["start"] + timedelta(days=1)`), as pydantic's; refused with more required parameters |
 | `stored_name=`, `read_names=` | The stored key, and older keys read after a rename |
 | `min_length`, `max_length`, `pattern`, `ge`, `gt`, `le`, `lt` | Constraints, checked on construction, assignment and in update actions |
 | `validators=(f, ...)` | `value -> value` callables that check (raise `ValueError`) or normalize |

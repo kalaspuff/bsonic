@@ -1155,3 +1155,178 @@ def test_an_abstract_base_gives_the_same_shape_to_two_collections() -> None:
     assert Pending.__bsonic_options__.collection == "shared_pending"  # pyright: ignore[reportAttributeAccessIssue]
     with pytest.raises(bsonic.ValidationError, match="give it a title"):
         Pending(title="untitled", slug="u")
+
+
+# ---- default factories that take the values of the fields before them --------------------------------
+
+
+class Stay(bsonic.Model, collection="stays"):
+    start: Attr[datetime]
+    days: Attr[int] = field(default=2, ge=1)
+    end: Attr[datetime] = field(default_factory=lambda values: values["start"] + timedelta(days=values["days"]))
+    label: Attr[str] = field(default_factory=lambda values: f"{values['days']} days", max_length=20)
+    notes: Attr[list[str]] = field(default_factory=list)  # a factory without a parameter, as before
+    expires_at: Attr[datetime | None] = bsonic.ttl(
+        default_factory=lambda values: values["end"] + timedelta(days=60) if values["days"] else None
+    )
+
+
+class LongStay(Stay, entity="long"):
+    days: Attr[int] = field(default=14, ge=1)
+
+
+JAN_1 = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def test_a_factory_of_one_parameter_gets_the_validated_values_of_the_fields_before_it() -> None:
+    booking = Stay(start=JAN_1)
+    assert booking.end == JAN_1 + timedelta(days=2)
+    assert booking.label == "2 days"
+    assert booking.expires_at == JAN_1 + timedelta(days=62)
+    assert booking.notes == []
+    seen: dict[str, Any] = {}
+
+    class Order(bsonic.Document):
+        name: Attr[str]
+        count: Attr[int] = field(default=1)
+        code: Attr[str] = field(default_factory=lambda values: seen.update(values) or "x")
+
+    # The values are checked ones, in the order of the fields: what a constructor sets.
+    Order(name="a", count=5)
+    assert list(seen) == ["name", "count"]
+
+
+def test_an_explicit_value_is_used_and_the_factory_is_not_called() -> None:
+    calls: list[dict[str, Any]] = []
+
+    class Rule(bsonic.Document):
+        a: Attr[int]
+        b: Attr[int] = field(default_factory=lambda values: calls.append(values) or values["a"] + 1)
+
+    assert Rule(a=1, b=7).b == 7
+    assert calls == []
+    assert Rule(a=1).b == 2
+    assert len(calls) == 1
+
+
+def test_the_result_is_validated_like_a_given_value() -> None:
+    class Rule(bsonic.Document):
+        a: Attr[int]
+        b: Attr[int] = field(default_factory=lambda values: str(values["a"]), ge=0)  # type: ignore[arg-type, return-value]
+
+    with pytest.raises(ValidationError, match="b: expected int, got str"):
+        Rule(a=1)
+
+    class Bounded(bsonic.Document):
+        a: Attr[int]
+        b: Attr[int] = field(default_factory=lambda values: values["a"] - 10, ge=0)
+
+    with pytest.raises(ValidationError, match="b: must be >= 0"):
+        Bounded(a=1)
+    assert Bounded(a=10).b == 0
+
+
+def test_the_factory_is_not_called_when_an_earlier_field_is_invalid() -> None:
+    calls: list[int] = []
+
+    class Rule(bsonic.Document):
+        a: Attr[int]
+        b: Attr[int] = field(default_factory=lambda values: calls.append(1) or values["a"])
+
+    with pytest.raises(ValidationError) as error:
+        Rule(a="x")  # type: ignore[arg-type]
+    assert [problem.path for problem in error.value.errors] == ["a"]
+    with pytest.raises(ValidationError, match="a: is required"):
+        Rule()  # type: ignore[call-arg]
+    assert calls == []
+
+
+def test_a_factory_after_an_invalid_earlier_field_still_checks_a_value_given_for_it() -> None:
+    class Rule(bsonic.Document):
+        a: Attr[int]
+        b: Attr[int] = field(default_factory=lambda values: values["a"])
+
+    with pytest.raises(ValidationError) as error:
+        Rule(a="x", b="y")  # type: ignore[arg-type]
+    assert sorted(problem.path for problem in error.value.errors) == ["a", "b"]
+
+
+def test_a_document_that_does_not_fit_reports_its_problems_not_the_factorys_key_error() -> None:
+    # `start` is missing and `days` is of the wrong type: the factories that read them do not run.
+    with pytest.raises(bsonic.DocumentDecodeError) as error:
+        Stay.from_document({"_id": ObjectId(), "days": "many"})
+    assert "start" in str(error.value)
+    assert not isinstance(error.value.__cause__, KeyError)
+
+
+def test_a_subclass_that_redeclares_a_field_gives_the_factory_its_values() -> None:
+    booking = LongStay(start=JAN_1)
+    assert booking.days == 14
+    assert booking.end == JAN_1 + timedelta(days=14)
+    assert booking.label == "14 days"
+
+
+def test_the_signature_shows_the_factory_as_a_default() -> None:
+    parameters = inspect.signature(Stay).parameters
+    assert repr(parameters["end"].default) == "<factory>"
+    assert parameters["start"].default is inspect.Parameter.empty
+
+
+def test_a_stored_document_without_the_field_gets_the_factory_run_with_its_stored_values() -> None:
+    booking = Stay.from_document({"_id": ObjectId(), "start": JAN_1, "days": 5})
+    assert booking.end == JAN_1 + timedelta(days=5)
+    assert booking.label == "5 days"
+    # Defaults of fields that the document lacks are values the factory sees, as when constructing.
+    assert Stay.from_document({"_id": ObjectId(), "start": JAN_1}).end == JAN_1 + timedelta(days=2)
+    # A field that the document holds is read as it is stored, whatever the factory would say.
+    stored = datetime(2030, 1, 1, tzinfo=UTC)
+    assert Stay.from_document({"_id": ObjectId(), "start": JAN_1, "end": stored}).end == stored
+
+
+def test_copies_keep_the_values_and_do_not_run_factories_again() -> None:
+    booking = Stay(start=JAN_1, days=3)
+    assert copy.copy(booking).end == booking.end
+    assert copy.deepcopy(booking).label == "3 days"
+    changed = booking.__replace__(days=10)  # the other fields stay as they are, as pydantic's model_copy
+    assert (changed.days, changed.end) == (10, booking.end)
+
+
+def test_a_class_with_an_init_of_its_own_calls_the_factory_the_same_way() -> None:
+    class Custom(bsonic.Document):
+        a: Attr[int]
+        b: Attr[int] = field(default_factory=lambda values: values["a"] * 3)
+
+        def __init__(self, a: int) -> None:
+            super().__init__(a=a)  # pyrefly: ignore[unexpected-keyword]
+
+    assert Custom(4).b == 12
+
+
+def test_factories_with_more_than_one_required_parameter_are_refused() -> None:
+    with pytest.raises(TypeError, match=r"default_factory takes no parameters, or one .* requires a, b"):
+        field(default_factory=lambda a, b: a)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="requires only"):
+        field(default_factory=lambda *, only: only)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="requires a, b"):
+        bsonic.ttl(default_factory=lambda a, b: a)  # type: ignore[arg-type]
+
+
+def test_factories_with_optional_parameters_and_builtins_are_called_without_arguments() -> None:
+    class Defaults(bsonic.Document):
+        stamp: Attr[datetime] = field(default_factory=lambda: JAN_1)
+        tz_now: Attr[datetime] = field(default_factory=functools.partial(datetime.now, UTC))
+        ids: Attr[set[int]] = field(default_factory=set)
+        mapping: Attr[dict[str, int]] = field(default_factory=dict)
+        key: Attr[ObjectId] = field(default_factory=ObjectId)
+        optional: Attr[int] = field(default_factory=lambda extra=5: extra)
+
+    made = Defaults()
+    assert made.optional == 5
+    assert made.ids == set()
+
+
+def test_the_schema_says_a_factory_takes_values() -> None:
+    fields = bsonic.schema_of(Stay).fields
+    assert fields["end"].factory_takes_values
+    assert not fields["notes"].factory_takes_values
+    assert fields["end"].default_factory is not None

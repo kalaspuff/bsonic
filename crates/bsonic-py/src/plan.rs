@@ -388,6 +388,9 @@ pub enum Missing {
     Value(Py<PyAny>),
     /// The result of calling this (`default_factory=`, or a copy of a mutable default).
     Factory(Py<PyAny>),
+    /// The result of calling this with a dict of the values of the fields declared before this one
+    /// (`default_factory=` of one parameter, as pydantic's).
+    FactoryValues(Py<PyAny>),
     /// A stored computed field: written from the value the caller computes (the encoder's
     /// overrides), never read. Its key is a field's, not an undeclared one, and a read skips it:
     /// the instance's property computes the value again.
@@ -552,7 +555,7 @@ impl Body {
             visit.call(&field.name)?;
             visit.call(&field.key_str)?;
             field.kind.traverse(visit)?;
-            if let Missing::Value(value) | Missing::Factory(value) = &field.missing {
+            if let Missing::Value(value) | Missing::Factory(value) | Missing::FactoryValues(value) = &field.missing {
                 visit.call(value)?;
             }
         }
@@ -610,6 +613,7 @@ fn parse_missing(spec: &Bound<'_, PyAny>) -> PyResult<Missing> {
         "empty" => Missing::Empty,
         "value" => Missing::Value(tuple.get_item(1)?.unbind()),
         "factory" => Missing::Factory(tuple.get_item(1)?.unbind()),
+        "factory_values" => Missing::FactoryValues(tuple.get_item(1)?.unbind()),
         "computed" => Missing::Computed,
         other => return Err(PyValueError::new_err(format!("unknown default {other:?}"))),
     })
@@ -627,7 +631,7 @@ impl DocumentPlan {
     ///
     /// `fields`: `(attribute, stored key, kind, missing, read_names)` tuples, in declaration
     /// order; `missing` is `("required",)`, `("empty",)`, `("value", value)`, `("factory",
-    /// callable)` or `("computed",)` ([`Missing::Computed`]).
+    /// callable)`, `("factory_values", callable)` or `("computed",)` ([`Missing::Computed`]).
     /// `entities`: `(type attribute, {entity: plan}, fallback)` for a polymorphic model;
     /// `entity`: `(type attribute, value)` that the class writes. `pydantic`: `(exact, validate,
     /// inputs, extra_allow, error, problems)` for a pydantic model ([`Pydantic`]); `check`: a
