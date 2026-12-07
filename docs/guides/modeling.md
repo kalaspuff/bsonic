@@ -736,6 +736,56 @@ Payment.from_document(document)  # a Card or an Invoice, as the document's "kind
 A document whose entity no class declares reads as the base, keeping its type attribute with
 the undeclared keys; when the base is `abstract=True`, such a document cannot be read.
 
+## The same shape in two collections
+
+A subclass of a stored model is one of its polymorphic members: it keeps the base's collection
+(naming another is refused when the class is created), its documents are the base's, and
+`Article.find()` reads them. For the same fields in a second collection (drafts next to published
+articles, an archive, a staging copy), declare the shared part on an **abstract base** and derive
+each collection's model from it. Abstract classes have no collection and no instances; the fields,
+validators, hooks, indexes, `repository=` and options of the base are inherited by every model that
+derives from it, and each model creates its own indexes in its own collection:
+
+<!-- check-setup
+from bsonic import Attr, field
+-->
+<!-- check: alone -->
+```python
+class ArticleBase(bsonic.Model, abstract=True):  # the shape both collections share
+    title: Attr[str] = field(min_length=1)
+    slug: Attr[str] = field(unique=True)
+
+    by_title = bsonic.Index("title")
+
+    @bsonic.before_save
+    def tidy(self) -> None:
+        self.title = self.title.strip()
+
+
+class Article(ArticleBase, collection="articles"):
+    published: Attr[bool] = field(default=True)
+
+
+class Draft(ArticleBase, collection="drafts"):
+    note: Attr[str] = field(default="")
+
+
+await client.ensure_indexes(Article, Draft)  # a unique slug in each collection, and a title index
+draft = await Draft.create(client, title=" A draft ", slug="a-draft", note="to review")
+article = await Article.create(client, title=draft.title, slug=draft.slug)  # publish: a model of the other collection
+assert draft.title == "A draft"  # the base's hook ran for both
+assert not isinstance(draft, Article)  # a Draft is not an Article: queries, references and
+assert await Article.find(client).count() == 1  # delete rules of one never see the other
+assert await Draft.find(client).count() == 1
+```
+
+That a `Draft` is not an `Article` is the point of the pattern: a reference `Ref[Article]` refuses a
+`Draft` (their ids are different documents of different collections), a function that takes an
+`Article` does not take a `Draft`, and a delete rule on `Ref[Article]` never applies to one.
+Shared behaviour that does not need a collection (a method, a validator, a Protocol) goes on the
+abstract base too. A pydantic model does the same with `bsonic.PydanticModel` and `abstract=True`.
+Polymorphic subclasses of either model (`entity=`) stay in the collection of the model they extend. [ADR 0041](../adr/0041-a-subclass-keeps-its-bases-collection.md) has the reasons for not letting a subclass name another collection.
+
 ## Indexes
 
 A model declares the indexes of its collection: `field(unique=True)`, `field(index=True)` and

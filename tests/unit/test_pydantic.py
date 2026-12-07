@@ -1352,3 +1352,27 @@ def test_a_mapping_that_is_not_a_dict_is_checked_too() -> None:
             Plain.model_validate(data)
     assert Plain.model_validate(OrderedDict(email="a", id=oid)).id == ObjectId(oid)
     assert Plain.model_validate(MappingProxyType({"email": "a"})).email == "a"
+
+
+def test_a_subclass_cannot_name_a_collection_and_an_abstract_base_gives_two_collections_one_shape() -> None:
+    class Account(bsonic.PydanticModel, collection="accounts_shape"):
+        name: str
+
+    with pytest.raises(TypeError, match=r"abstract base .*abstract=True"):
+
+        class Archived(Account, collection="accounts_archive"):
+            pass
+
+    class Shape(bsonic.PydanticModel, abstract=True):
+        name: Annotated[str, bsonic.Unique()]
+
+    class Live(Shape, collection="shape_live"):
+        pass
+
+    class Old(Shape, collection="shape_old"):
+        pass
+
+    for model, collection in ((Live, "shape_live"), (Old, "shape_old")):
+        assert model.__bsonic_options__.collection == collection  # pyright: ignore[reportAttributeAccessIssue]
+        assert [index.name for index in model_indexes(model)] == ["name_1"]
+    assert not isinstance(Old(name="x"), Live)

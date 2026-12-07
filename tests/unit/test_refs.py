@@ -725,3 +725,22 @@ async def test_add_to_set_of_references_refuses_instances_never_written(client: 
     assert (await Crowd.get(client, crowd.id)).members == [Ref(ada)]  # type: ignore[union-attr]
     with pytest.raises(ValidationError, match=NEVER):
         await client.model(Crowd).update(crowd.id, Crowd.members.add_to_set(Ref(Customer(name="x"))))
+
+
+def test_a_reference_takes_the_model_of_its_collection_not_another_that_shares_its_shape() -> None:
+    class Shape(bsonic.Model, abstract=True):
+        label: Attr[str]
+
+    class Current(Shape, collection="ref_shape_current"):
+        pass
+
+    class Archive(Shape, collection="ref_shape_archive"):
+        pass
+
+    class Holder(bsonic.Model, collection="ref_shape_holders"):
+        target: Attr[Ref[Current]]
+
+    current = Current(label="a")
+    assert Holder(target=current).target == Ref(current)  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]
+    with pytest.raises(bsonic.ValidationError, match=r"expected Ref\[Current\] \(a Current or its id\), got Archive"):
+        Holder(target=Archive(label="a"))  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]
