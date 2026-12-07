@@ -1,0 +1,75 @@
+bsonic 0.2.0, pymongo 4.20.2, pydantic 2.14.4; Python 3.15.0 on Linux aarch64; MongoDB 9.0.8
+5 CPUs, load average 1.12
+get one by id            bsonic models               81.1 µs CPU     140.6 µs per call
+get one by id            bsonic + pydantic           80.8 µs CPU     140.2 µs per call
+get one by id            bsonic + pydantic, validated      85.3 µs CPU     144.2 µs per call
+get one by id            bsonic dicts                76.5 µs CPU     135.0 µs per call
+get one by id            PyMongo dicts              136.7 µs CPU     184.2 µs per call
+get one by id            PyMongo + dataclasses      139.1 µs CPU     187.0 µs per call
+get one by id            PyMongo + pydantic         142.5 µs CPU     190.6 µs per call
+find 100                 bsonic models              264.3 µs CPU     345.6 µs per call
+find 100                 bsonic + pydantic          294.9 µs CPU     376.5 µs per call
+find 100                 bsonic + pydantic, validated     426.1 µs CPU     509.4 µs per call
+find 100                 bsonic dicts               242.2 µs CPU     323.3 µs per call
+find 100                 PyMongo dicts              332.3 µs CPU     400.4 µs per call
+find 100                 PyMongo + dataclasses      452.4 µs CPU     519.8 µs per call
+find 100                 PyMongo + pydantic         513.7 µs CPU     581.0 µs per call
+find 10,000              bsonic models              20.56 ms CPU     22.50 ms per call
+find 10,000              bsonic + pydantic          29.67 ms CPU     31.65 ms per call
+find 10,000              bsonic + pydantic, validated     46.99 ms CPU     48.93 ms per call
+find 10,000              bsonic dicts               19.45 ms CPU     21.34 ms per call
+find 10,000              PyMongo dicts              24.85 ms CPU     26.74 ms per call
+find 10,000              PyMongo + dataclasses      40.36 ms CPU     42.25 ms per call
+find 10,000              PyMongo + pydantic         59.15 ms CPU     61.01 ms per call
+find 100,000             bsonic models             237.23 ms CPU    256.09 ms per call
+find 100,000             bsonic + pydantic         363.13 ms CPU    381.31 ms per call
+find 100,000             bsonic + pydantic, validated    613.25 ms CPU    631.80 ms per call
+find 100,000             bsonic dicts              226.76 ms CPU    245.42 ms per call
+find 100,000             PyMongo dicts             320.90 ms CPU    339.08 ms per call
+find 100,000             PyMongo + dataclasses     483.21 ms CPU    501.90 ms per call
+find 100,000             PyMongo + pydantic        986.06 ms CPU   1004.34 ms per call
+insert one               bsonic models               82.7 µs CPU     146.4 µs per call
+insert one               bsonic + pydantic           86.8 µs CPU     149.4 µs per call
+insert one               bsonic dicts                70.8 µs CPU     133.3 µs per call
+insert one               PyMongo dicts              126.6 µs CPU     177.3 µs per call
+insert one               PyMongo + dataclasses      143.8 µs CPU     193.3 µs per call
+insert one               PyMongo + pydantic         136.9 µs CPU     187.3 µs per call
+insert 1,000 in one call bsonic models               6.74 ms CPU      8.47 ms per call
+insert 1,000 in one call bsonic + pydantic           8.36 ms CPU     10.10 ms per call
+insert 1,000 in one call bsonic dicts                1.39 ms CPU      3.14 ms per call
+insert 1,000 in one call PyMongo dicts               3.83 ms CPU      5.44 ms per call
+insert 1,000 in one call PyMongo + dataclasses      11.84 ms CPU     13.34 ms per call
+insert 1,000 in one call PyMongo + pydantic          7.54 ms CPU      9.08 ms per call
+
+Client CPU per call, in the README's format:
+
+| | bsonic models | bsonic + pydantic | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| get one by id | 81 µs | 81 µs | 137 µs | 139 µs | 142 µs |
+| find 100 | 264 µs | 295 µs | 332 µs | 452 µs | 514 µs |
+| find 10,000 | 20.6 ms | 29.7 ms | 24.9 ms | 40.4 ms | 59.1 ms |
+| find 100,000 | 237 ms | 363 ms | 321 ms | 483 ms | 986 ms |
+| insert one | 83 µs | 87 µs | 127 µs | 144 µs | 137 µs |
+| insert 1,000 in one call | 6.7 ms | 8.4 ms | 3.8 ms | 11.8 ms | 7.5 ms |
+
+Every variant, CPU per call:
+
+| | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | bsonic dicts | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| get one by id | 81 µs | 81 µs | 85 µs | 76 µs | 137 µs | 139 µs | 142 µs |
+| find 100 | 264 µs | 295 µs | 426 µs | 242 µs | 332 µs | 452 µs | 514 µs |
+| find 10,000 | 20.6 ms | 29.7 ms | 47.0 ms | 19.4 ms | 24.9 ms | 40.4 ms | 59.1 ms |
+| find 100,000 | 237 ms | 363 ms | 613 ms | 227 ms | 321 ms | 483 ms | 986 ms |
+| insert one | 83 µs | 87 µs |  | 71 µs | 127 µs | 144 µs | 137 µs |
+| insert 1,000 in one call | 6.7 ms | 8.4 ms |  | 1.4 ms | 3.8 ms | 11.8 ms | 7.5 ms |
+
+Every variant, time per call (round trips included):
+
+| | bsonic models | bsonic + pydantic | bsonic + pydantic, validated | bsonic dicts | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| get one by id | 141 µs | 140 µs | 144 µs | 135 µs | 184 µs | 187 µs | 191 µs |
+| find 100 | 346 µs | 377 µs | 509 µs | 323 µs | 400 µs | 520 µs | 581 µs |
+| find 10,000 | 22.5 ms | 31.7 ms | 48.9 ms | 21.3 ms | 26.7 ms | 42.2 ms | 61.0 ms |
+| find 100,000 | 256 ms | 381 ms | 632 ms | 245 ms | 339 ms | 502 ms | 1,004 ms |
+| insert one | 146 µs | 149 µs |  | 133 µs | 177 µs | 193 µs | 187 µs |
+| insert 1,000 in one call | 8.5 ms | 10.1 ms |  | 3.1 ms | 5.4 ms | 13.3 ms | 9.1 ms |
