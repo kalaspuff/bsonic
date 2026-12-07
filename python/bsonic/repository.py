@@ -634,10 +634,10 @@ class Repository[M: _Persistence]:
         # other than the id, so that they go to one shard.
         self._shard_key: tuple[tuple[str, str, Path[Any]], ...] = shard_key_fields(resolved)
         self._shard = tuple(entry for entry in self._shard_key if entry[1] != "_id")
-        # The delete rules of the references to the model (`field(on_delete=...)`), and the
-        # generation of the model classes they were found at (`_delete_rules`).
-        self._rules: tuple[_rules.Rule, ...] = ()
-        self._rules_at: object = None
+        # The generation of the model classes (`_delete_rules`) and the delete rules of the references
+        # to the model found then (`field(on_delete=...)`): one reference, replaced whole, so that a thread
+        # never pairs one generation with the rules of another.
+        self._rules: tuple[object, tuple[_rules.Rule, ...]] = (None, ())
 
     @override
     def __repr__(self) -> str:
@@ -845,10 +845,10 @@ class Repository[M: _Persistence]:
             TypeError: A model that declares a rule cannot be built (its rules cannot be told).
         """
         generation = _rules._generation
-        if self._rules_at is not generation:
-            self._rules = _rules.rules_for(self.model_class)
-            self._rules_at = generation
-        found = self._rules
+        at, found = self._rules
+        if at is not generation:
+            found = _rules.rules_for(self.model_class)
+            self._rules = (generation, found)
         if found and cls is not self.model_class:
             found = tuple(rule for rule in found if _rules.related(rule, cls))
         return found
@@ -2544,7 +2544,7 @@ class Repository[M: _Persistence]:
             if instance is not None and await self._settle(instance, "delete") == "done":
                 return None if returning else False
             # (Inlined: a model that no rule refers to pays two attribute reads, not a call.)
-            ruled = rules and (self._rules or self._rules_at is not _rules._generation)
+            ruled = rules and (self._rules[1] or self._rules[0] is not _rules._generation)
             applied = self._delete_rules(planned.cls) if ruled else ()
             data: bytes | bool | None
             if applied:
@@ -3032,7 +3032,7 @@ class Repository[M: _Persistence]:
             for target in targets:
                 if kind == "delete":
                     plan = self._plan_delete(target, None, {}, method)
-                    ruled = rules and (self._rules or self._rules_at is not _rules._generation)
+                    ruled = rules and (self._rules[1] or self._rules[0] is not _rules._generation)
                     if ruled and (applied := self._delete_rules(plan.cls)):
                         _rules.refuse_batch(plan.cls, applied, method)
                     queued.append(Queued(kind, self, target, plan=plan))

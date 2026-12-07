@@ -276,6 +276,41 @@ def test_a_model_that_names_a_class_not_defined_refuses_deletes_while_its_rules_
     assert "deleted: True" in done.stdout
 
 
+def test_a_model_whose_annotations_resolve_to_a_type_without_a_codec_refuses_deletes() -> None:
+    # The annotation names a class defined later, which then has no codec: the schema fails with a
+    # TypeError rather than a NameError, and the "deny" rule must not be skipped for it.
+    script = textwrap.dedent(
+        """
+        import asyncio
+        import bsonic
+        from bsonic import Attr, Ref, field
+        from bsonic.testing import memory_client
+
+        class Owner(bsonic.Model, collection="owners"):
+            name: Attr[str] = field(default="")
+
+        class Holder(bsonic.Model, collection="holders"):
+            owner: Attr[Ref[Owner]] = field(on_delete="deny")
+            price: Attr["Money"]
+
+        class Money:
+            pass
+
+        async def main():
+            client = memory_client()
+            owner = await client.model(Owner).create(Owner())
+            try:
+                await client.model(Owner).delete(owner)
+            except TypeError as error:
+                print("refused:", error)
+
+        asyncio.run(main())
+        """
+    )
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, timeout=120)
+    assert "refused: Holder.owner declares on_delete='deny', and the schema of Holder cannot be built" in done.stdout
+
+
 def test_a_model_class_that_bsonic_refused_is_no_rule() -> None:
     with pytest.raises(TypeError):
 
@@ -434,3 +469,18 @@ def test_import_models_imports_a_package_with_its_submodules(tmp_path: Path, mon
     finally:
         for name in [name for name in sys.modules if name == "dr_shop" or name.startswith("dr_shop.")]:
             del sys.modules[name]
+
+
+async def test_a_rule_that_fails_after_a_delete_without_a_transaction_says_the_document_was_deleted() -> None:
+    client = memory_client(store=MemoryStore(topology="standalone"))
+    writers = client.model(Writer)
+    ada = await writers.create(Writer(name="Ada"))
+    await client.model(Note).create(Note(writer=Ref(ada)))
+    bsonic.testing.inject_fault(client, commands="update", error=2)  # the nullify of the note
+    with pytest.raises(bsonic.CommandError) as raised:
+        await writers.delete(ada, atomic=False)
+    assert any(
+        "the Writer document was deleted, and its delete rules were not all applied" in note
+        for note in raised.value.__notes__
+    )
+    assert await writers.get(ada.id) is None  # a delete again finds nothing to apply the rules of

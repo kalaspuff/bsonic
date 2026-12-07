@@ -1541,7 +1541,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         super().__pydantic_init_subclass__(**kwargs)
         _drop_default_id(cls)
         _install(cls)
-        model_created()  # the delete rules of references are found again (bsonic._delete_rules)
+        model_created(cls)  # the delete rules of references are found again (bsonic._delete_rules)
 
     def to_document(self) -> dict[str, Any]:
         """The document as bsonic stores it: stored names, and values as stored (see :meth:`bsonic.Model.to_document`).
