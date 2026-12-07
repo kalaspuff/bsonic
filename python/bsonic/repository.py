@@ -139,33 +139,58 @@ def _unknown_value(cls: type, name: str, error: KeyError) -> str:
     )
 
 
-def _read_defaults(instance: Any, fields: tuple[bool, frozenset[str]]) -> None:
-    """Gives the fields that a projection read and the document lacks their defaults, as a whole read does.
+def _read_defaults(instances: list[Any], fields: tuple[bool, frozenset[str]]) -> None:
+    """Gives the fields that a projection read and the documents lack their defaults, as a whole read does.
 
-    A partial decode leaves every field the document lacks empty (not read); those the projection
+    A partial decode leaves every field a document lacks empty (not read); those the projection
     asked for are absent from the document itself (a ``None`` that ``store_none=False`` left out,
     a document written before the field existed). A default that reads the earlier fields gets those
-    the instance has, and the field stays unread when it needs one the projection left out.
+    the instance has, and the field stays unread when it needs one the projection left out. The
+    stored values of the defaults join the bytes the instance read, so that writes compare with
+    them as with what a whole read decodes, and leave them out.
     """
     include, keys = fields
-    earlier: dict[str, Any] = {}
-    for spec in _schema(instance).fields.values():
-        value = _get(instance, spec.name)
-        if value is MISSING and ((spec.stored in keys) == include) and spec.role not in ("computed", "id"):
-            how, *payload = spec.missing
-            try:
-                if how == "value":
-                    value = payload[0]
-                elif how == "factory":
-                    value = payload[0]()
-                elif how == "factory_values":
-                    value = payload[0](dict(earlier))
-            except KeyError:  # the default reads a field that the projection left out
-                value = MISSING
-            if value is not MISSING:
-                object.__setattr__(instance, spec.name, value)
-        if value is not MISSING:
-            earlier[spec.name] = value
+    found: dict[type, list[tuple[Any, tuple[str, ...]]]] = {}
+    for instance in instances:
+        cls = type(instance)
+        defaults = found.get(cls)
+        if defaults is None:
+            # The read fields with a default, once per class, each with the names of the fields before it.
+            defaults = found[cls] = []
+            names: list[str] = []
+            for spec in _schema(instance).fields.values():
+                if (
+                    (spec.stored in keys) == include
+                    and spec.role not in ("computed", "id")
+                    and spec.missing[0] in ("value", "factory", "factory_values")
+                ):
+                    defaults.append((spec, tuple(names)))
+                names.append(spec.name)
+        if not defaults:
+            continue
+        added: dict[str, Any] = {}
+        for spec, before in defaults:
+            if _get(instance, spec.name) is not MISSING:
+                continue
+            how, payload = spec.missing
+            if how == "value":
+                value = payload
+            elif how == "factory":
+                value = payload()
+            else:
+                earlier = {name: value for name in before if (value := _get(instance, name)) is not MISSING}
+                try:
+                    value = payload(earlier)
+                except KeyError:  # the default reads a field that the projection left out
+                    continue
+            object.__setattr__(instance, spec.name, value)
+            if value is not None or not spec.omit_none:
+                added[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}")
+        raw = _get(instance, "_bsonic_raw")
+        if added and isinstance(raw, bytes):
+            elements = bytes(_core.encode(added))[4:-1]
+            body = raw[4:-1] + elements
+            object.__setattr__(instance, "_bsonic_raw", (len(body) + 5).to_bytes(4, "little") + body + b"\x00")
 
 
 def _model_of_class(cls: type) -> type | None:
@@ -1100,8 +1125,7 @@ class Repository[M: _Persistence]:
             if failures:
                 instances = self._recover(batch, instances, dict(failures), policy, read)
         if fields is not None and read & _PARTIAL:
-            for instance in instances:
-                _read_defaults(instance, fields)
+            _read_defaults(instances, fields)
         if self._loading():
             _after_loads(instances, self)
         return instances

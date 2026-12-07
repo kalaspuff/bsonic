@@ -672,6 +672,20 @@ async def test_a_partial_read_of_a_field_the_document_lacks_gives_its_default(mo
     assert read.months == 1
     with pytest.raises(bsonic.FieldNotLoadedError):
         _ = read.ends_at
+    # The defaults count as read: writes of the partial instance leave them out, as after a whole read.
+    collection = models.collection("plans")
+    await repository.save(read)
+    stored = await collection.find_one({"_id": made.id})
+    assert stored is not None
+    assert "months" not in stored
+    await repository.update(read, Plan.starts_at.set(datetime(2026, 2, 1, tzinfo=UTC)))
+    assert read.months == 1
+    (read,) = await repository.find().only(Plan.months).all()
+    read.months = 4
+    await repository.save(read)
+    stored = await collection.find_one({"_id": made.id})
+    assert stored is not None
+    assert stored["months"] == 4
 
 
 async def test_an_upsert_whose_default_reads_a_field_it_does_not_know_says_so(models: bsonic.Client) -> None:
