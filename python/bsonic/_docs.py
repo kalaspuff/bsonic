@@ -18,7 +18,7 @@ import re
 import textwrap
 from pathlib import Path
 
-__all__ = ["Docs", "Page", "problems", "render", "slug", "source_pages"]
+__all__ = ["Docs", "problems", "render", "slug", "source_pages"]
 
 #: Where the pages that do not ship are read online.
 REPOSITORY = "https://github.com/kalaspuff/bsonic"
@@ -45,18 +45,6 @@ _LINK_END = re.compile(r"\]\(([^()\s]*)(?:\s+\"[^\"]*\")?\)")
 _ROW = re.compile(r"^\| (?P<title>.+?) \(`bsonic guide (?P<page>[a-z0-9-]+)`\) \| (?P<covers>.+) \|$", re.MULTILINE)
 _HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 _MENTION = re.compile(r"`bsonic guide ([a-z][a-z0-9-]*)(#[A-Za-z0-9_-]+)?`")
-
-
-class Page:
-    """A page of the documentation: its id (what ``bsonic guide`` takes), its source and its text."""
-
-    __slots__ = ("covers", "id", "source", "title")
-
-    def __init__(self, id: str, source: str, title: str = "", covers: str = "") -> None:
-        self.id = id
-        self.source = source
-        self.title = title
-        self.covers = covers
 
 
 def source_pages(root: Path) -> dict[str, str]:
