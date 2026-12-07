@@ -163,6 +163,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ([#98](https://github.com/kalaspuff/bsonic/issues/98)). A client keeps the models it was used with
   for as long as it lives, and a polymorphic model keeps its subclasses' entities.
 
+### Documentation
+
+- **Sequences** (the "Sequences" section of the patterns guide): a counter document and one atomic
+  `find_one_and_update(..., upsert=True, return_document="after")` as the replacement of
+  MongoEngine's `SequenceField`, a start value with `set_on_insert`, why numbers have gaps and are not
+  in commit order, and transactions for gap-free ones. Native models get no `to_json()` or
+  `from_json()`: the moving guide shows `to_dict()` with `json` and points to pydantic's JSON for
+  `PydanticModel` ([#159](https://github.com/kalaspuff/bsonic/issues/159)).
+
 ## [0.2.0] - 2026-12-06
 
 bsonic 0.2.0 models more of what applications store, and reads less of it: references between

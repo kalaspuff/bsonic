@@ -594,7 +594,9 @@ and queries with keyword lookups (`age__gte=18`). The plan above applies with th
 | `push__tags=`, `pull__tags=`, `add_to_set__tags=`, positional `set__items__S__qty=` | `User.tags.push(x)`, `.pull(x)`, `.add({x})` on a `set[str]` field, `Order.items.where(Item.sku == "a").qty.set(5)` |
 | `pre_save`, `post_save`, `pre_delete`, `post_delete`, `clean()` | `@bsonic.before_save`, `after_save`, `before_delete`, `after_delete` on the model; `@bsonic.validator` for `clean()`. No `pre_init` and `post_init` |
 | `save()` after changing a list in place | The same: bsonic tracks in-place changes of lists, dicts and embedded documents, and `save()` sends them |
-| `queryset_manager`, `queryset_class` | A subclass of `bsonic.Repository` used where the application needs it ([Repositories](repositories.md)); it is not what `Model.find()` uses |
+| `queryset_manager`, `queryset_class` | A subclass of `bsonic.Repository`, named by the model with `repository=` so that `Model.find()` and `client.model(Model)` build it ([a repository of your own](repositories.md#a-repository-of-your-own); soft deletes: [patterns](patterns.md#soft-deletes)) |
+| `SequenceField` | A counter document and one atomic `find_one_and_update(..., Counter.value.increment(1), upsert=True, return_document="after")`; transactions for numbers without gaps ([Sequences](patterns.md#sequences)) |
+| `to_json()`, `from_json()` | Native models have none: `json.dumps(user.to_dict(), default=str)` for a response (ids and datetimes as text), and `User.model_validate_json(...)` on pydantic models; see [JSON of models](#json-of-models) |
 | `switch_collection()`, `switch_db()` | A second client (`collection_prefix=`, `collection_names=` on the client name collections per environment) |
 | `run_in_transaction()` | `client.transaction()` or `client.run_transaction(fn)` ([Transactions](transactions-and-sessions.md)) |
 | `query_counter()` | `with client.collect() as seen:` |
@@ -697,6 +699,40 @@ What differs from MongoEngine:
 Reading a book whose author was deleted gives a `Ref` whose `fetch()` returns `None`; MongoEngine
 raised `DoesNotExist` on access. Decide for each reference whether a dangling id is a state of the
 data (the usual answer for soft ties) or a bug that the delete above prevents.
+
+### JSON of models
+
+MongoEngine's `to_json()` and `from_json()` write and read MongoDB extended JSON (`{"$oid": ...}`,
+`{"$date": ...}`). Native models have neither: what an application sends to a client is its API's
+shape, not the stored one, and extended JSON in a response leaks MongoDB's types into it.
+`to_dict()` gives the values by field name (embedded documents as dicts, sets as lists), and the
+JSON of your API is a line away:
+
+<!-- check -->
+```python
+from datetime import UTC
+
+
+class Receipt(bsonic.Model, collection="receipts"):
+    number: Attr[int]
+    paid_at: Attr[datetime]
+
+
+def jsonable(value: object) -> object:
+    return value.isoformat() if isinstance(value, datetime) else str(value)  # ids, decimals, UUIDs as text
+
+
+receipt = await Receipt.create(client, number=7, paid_at=datetime(2026, 12, 7, 9, 30, tzinfo=UTC))
+body = json.dumps(receipt.to_dict(), default=jsonable)
+assert json.loads(body) == {"id": str(receipt.id), "number": 7, "paid_at": "2026-12-07T09:30:00+00:00"}
+```
+
+For input, parse the body with the tool of your web framework (a pydantic model of the request) and
+pass its values to the constructor or `create()`, which validate them: never build a stored document
+from a request. `Model.from_document()` is for documents as stored, from MongoDB, a cache or an
+export of `to_document()`. A `PydanticModel` has `model_dump_json()` and `model_validate_json()` of
+pydantic, which a framework such as FastAPI uses as it is ([web applications](web-applications.md)).
+bsonic has no writer of MongoDB extended JSON: an export for `mongoimport` is a job for `mongoexport`.
 
 ### What differs in stored data from MongoEngine
 
