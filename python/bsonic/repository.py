@@ -139,6 +139,35 @@ def _unknown_value(cls: type, name: str, error: KeyError) -> str:
     )
 
 
+def _read_defaults(instance: Any, fields: tuple[bool, frozenset[str]]) -> None:
+    """Gives the fields that a projection read and the document lacks their defaults, as a whole read does.
+
+    A partial decode leaves every field the document lacks empty (not read); those the projection
+    asked for are absent from the document itself (a ``None`` that ``store_none=False`` left out,
+    a document written before the field existed). A default that reads the earlier fields gets those
+    the instance has, and the field stays unread when it needs one the projection left out.
+    """
+    include, keys = fields
+    earlier: dict[str, Any] = {}
+    for spec in _schema(instance).fields.values():
+        value = _get(instance, spec.name)
+        if value is MISSING and ((spec.stored in keys) == include) and spec.role not in ("computed", "id"):
+            how, *payload = spec.missing
+            try:
+                if how == "value":
+                    value = payload[0]
+                elif how == "factory":
+                    value = payload[0]()
+                elif how == "factory_values":
+                    value = payload[0](dict(earlier))
+            except KeyError:  # the default reads a field that the projection left out
+                value = MISSING
+            if value is not MISSING:
+                object.__setattr__(instance, spec.name, value)
+        if value is not MISSING:
+            earlier[spec.name] = value
+
+
 def _model_of_class(cls: type) -> type | None:
     """The model of a repository class: its ``model``, or ``M`` of a ``Repository[M]`` base."""
     for klass in cls.__mro__:
@@ -1038,12 +1067,19 @@ class Repository[M: _Persistence]:
         object.__setattr__(instance, "_bsonic_raw", None if read & _READ_ONLY else data)
         return instance
 
-    def _load_batch(self, batch: RawBatch, policy: DecodeErrorPolicy, read: int = 0) -> list[M]:
+    def _load_batch(
+        self,
+        batch: RawBatch,
+        policy: DecodeErrorPolicy,
+        read: int = 0,
+        fields: tuple[bool, frozenset[str]] | None = None,
+    ) -> list[M]:
         """The documents of a batch as bound instances, those that do not fit handled by ``policy``.
 
         ``read``: how the query read them (``_PARTIAL``: a projection left fields out, which stay
         empty; ``_READ_ONLY``: the instances keep no copy of their bytes), kept in their
-        ``_bsonic_read`` slot.
+        ``_bsonic_read`` slot. ``fields``: the projection of a partial read (``Query._fields``), whose
+        fields a document lacks read as their defaults, as a whole read gives them.
         """
         if read:
             options: dict[str, Any] = {
@@ -1063,6 +1099,9 @@ class Repository[M: _Persistence]:
             instances = _core.decode_models(self._plan, batch, errors=failures, **options)
             if failures:
                 instances = self._recover(batch, instances, dict(failures), policy, read)
+        if fields is not None and read & _PARTIAL:
+            for instance in instances:
+                _read_defaults(instance, fields)
         if self._loading():
             _after_loads(instances, self)
         return instances

@@ -91,6 +91,23 @@ async def test_none_conditions_match_documents_without_the_key(models: bsonic.Cl
     assert [c.id for c in await contacts.find(Contact.phone.not_exists()).all()] == [ada.id]
 
 
+async def test_partial_reads_give_none_for_a_none_left_out(models: bsonic.Client) -> None:
+    contacts = models.model(Contact)
+    ada = await contacts.create(Contact(name="Ada", group="a"))
+    (read,) = await contacts.find(Contact.id == ada.id).only(Contact.phone, Contact.email).all()
+    assert (read.phone, read.email) == (None, None)
+    with pytest.raises(bsonic.FieldNotLoadedError):
+        _ = read.name
+    (read,) = await contacts.find(Contact.id == ada.id).exclude(Contact.name).all()
+    assert (read.phone, read.email, read.group) == (None, None, "a")
+    with pytest.raises(bsonic.FieldNotLoadedError):
+        _ = read.name
+    read.phone = "1"
+    await contacts.save(read)
+    document = await raw(models, "store_none_contacts", ada.id)
+    assert (document["name"], document["phone"], "email" in document) == ("Ada", "1", False)
+
+
 async def test_unique_fields_allow_many_documents_without_a_value(models: bsonic.Client) -> None:
     contacts = models.model(Contact)
     await models.ensure_indexes(Contact)

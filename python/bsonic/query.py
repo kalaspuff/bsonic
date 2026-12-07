@@ -723,7 +723,7 @@ class Query[M: _Persistence]:
         """The documents of a batch as what the query reads: instances of the model or of its class, or raw."""
         into = self._into
         if into is None:
-            return self._repository._load_batch(batch, policy, self._read())
+            return self._repository._load_batch(batch, policy, self._read(), self._fields)
         if into is _RAW:
             return batch.raw_documents()
         from bsonic.aggregation import _decode_batch
