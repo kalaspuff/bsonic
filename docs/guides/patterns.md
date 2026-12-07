@@ -1,7 +1,7 @@
 # Application patterns
 
 Patterns that real applications build on bsonic: migrations that run once, a job queue in a
-collection, soft deletes, filters of the caller and tenants, counters and read models, caches, and
+collection, soft deletes, filters of the caller and tenants, sequences, counters and read models, caches, and
 data that changes shape. Each one is a few lines of the operations in the other guides; the
 reasons are the point of this page: what makes the pattern safe when several processes run it at
 once.
@@ -325,6 +325,85 @@ assert await bo_notes.mine(Note.text.contains_text("note")).all() == []
 - When tenants must be strictly apart (regulation, noisy neighbours), give each its own database:
   `Client(collection_prefix=...)`, or a model's `database=`, or one client per tenant for
   separate deployments (`bsonic.use(client)` per request chooses it).
+
+## Sequences
+
+A sequence hands out numbers one after another (invoice numbers, ticket numbers: MongoEngine's
+`SequenceField`). MongoDB has no sequence object, and `max(number) + 1` hands the same number to two
+writers. A document per sequence and one atomic update do it: `$inc` on the document returns the number
+this writer, and only this writer, got.
+
+<!-- check -->
+```python
+class Sequence(bsonic.Model, collection="sequences"):
+    id: Attr[str] = bsonic.id_field()  # the sequence's name
+    value: Attr[int] = field(default=0)  # the last number handed out
+
+
+class Invoice(bsonic.Model, collection="invoices"):
+    number: Attr[int] = field(unique=True)
+    customer: Attr[str]
+
+
+async def next_number(client: bsonic.Client, name: str) -> int:
+    counter = await client.model(Sequence).find_one_and_update(
+        Sequence.id == name, Sequence.value.increment(1), upsert=True, return_document="after"
+    )
+    assert counter is not None  # an upsert always returns the document
+    return counter.value
+
+
+await client.ensure_indexes(Invoice)
+assert [await next_number(client, "invoice") for _ in range(3)] == [1, 2, 3]  # the first call creates the counter
+await Invoice.create(client, number=await next_number(client, "invoice"), customer="ada")  # number 4
+```
+
+`return_document="after"` is what makes the number the caller's: the document after the update,
+whatever other writers did meanwhile. The first call finds no counter and the upsert inserts it with
+the default `value` of 0, then increments it to 1. To start elsewhere, seed the counter once, when
+the sequence is created: `$setOnInsert` only applies when the upsert inserts, so running it again
+leaves the counter alone (a start value cannot ride in `next_number()` itself: `$inc` and
+`$setOnInsert` of one field conflict).
+
+<!-- check -->
+```python
+await client.model(Sequence).update_many(
+    Sequence.id == "ticket", Sequence.value.set_on_insert(999), upsert=True
+)  # the next number is 1000
+await client.model(Sequence).update_many(
+    Sequence.id == "ticket", Sequence.value.set_on_insert(5), upsert=True
+)  # already there: nothing changes
+assert await next_number(client, "ticket") == 1000
+```
+
+Numbers can have **gaps**: the counter is incremented before the document that uses the number is
+written, and nothing gives the number back if that write fails (a validation error, a crash, a
+unique conflict), so a failed insert wastes one. They are also **not in commit order**: a writer
+that took 7 may commit after one that took 8. For identifiers this is fine; for numbers that must
+be consecutive (invoice numbers some tax rules ask for) take the number and write the document in
+one **transaction**, so that an aborted transaction undoes the increment as well:
+
+<!-- check -->
+```python
+async def place(session: bsonic.Session) -> Invoice:
+    counter = await session.model(Sequence).find_one_and_update(
+        Sequence.id == "invoice", Sequence.value.increment(1), upsert=True, return_document="after"
+    )
+    assert counter is not None
+    return await Invoice.create(session, number=counter.value, customer="bo")
+
+
+invoice = await client.run_transaction(place)
+assert invoice.number == 5
+```
+
+The price is that transactions that take numbers from one counter conflict on its document, so
+they run one after another (`run_transaction` retries the loser: [errors and
+retries](errors-and-retries.md)): fine for invoices, too slow for a counter that every request
+touches. A transaction needs a replica set or a sharded cluster. Keep one counter document per
+sequence (one per tenant, if each has its own numbers: `Sequence.id == f"invoice:{tenant}"`), and
+give the number a unique index (`field(unique=True)`, as above) so that a bug that reuses one fails
+instead of passing.
 
 ## Read models and counters
 
