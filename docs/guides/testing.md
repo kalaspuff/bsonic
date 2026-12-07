@@ -18,6 +18,7 @@ and configure it in `pyproject.toml` (or `pytest.ini`):
 ```toml
 [tool.pytest.ini_options]
 asyncio_mode = "auto"                      # pytest-asyncio: see "Async tests" below
+asyncio_default_fixture_loop_scope = "function"  # without it pytest-asyncio warns on every run
 bsonic_use = true                          # run every test inside bsonic.use(its client)
 bsonic_index_modules = ["myapp.models"]    # ensure the indexes of these models for each test
 ```
