@@ -853,8 +853,8 @@ async def _settle(planned: Sequence[_Planned], written: _Written) -> None:
                     repository._refill(instance, data)
                 except DocumentDecodeError as error:
                     raise _applied_unread(error, "update() in a transaction") from error
-                if repository._loads:
-                    _after_load(instance)
+                if repository._loading():
+                    _after_load(instance, repository)
         else:
             assert write.document is not None
             repository._written(instance, write.document, write.stamps)
@@ -863,7 +863,12 @@ async def _settle(planned: Sequence[_Planned], written: _Written) -> None:
     for write in done:  # every instance is final before the first hook runs
         try:
             await _run_hooks(
-                write.instance, write.info.schema, _AFTER_HOOKS[write.kind], write, skip=write.repository._skip
+                write.instance,
+                write.info.schema,
+                _AFTER_HOOKS[write.kind],
+                write,
+                skip=write.repository._skip,
+                repository=write.repository,
             )
         except Exception as problem:  # noqa: BLE001 - raised once every hook ran
             hook_errors.append(problem)

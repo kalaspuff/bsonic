@@ -160,7 +160,8 @@ class Booking(bsonic.Model, collection="bookings"):
 ```
 
 Methods that run around writes and after reads, rather than check rules, are hooks
-(`@bsonic.before_save`, `after_update`, `after_load`, ...; [Hooks](repositories.md#hooks)). A
+(`@bsonic.before_save`, `after_update`, `after_load`, ...; [Hooks](repositories.md#hooks); a
+client's hooks for many models are [hooks of the client](repositories.md#hooks-of-the-client)). A
 method may carry several hook decorators, and runs for each event they name; a validator is a
 validator only.
 

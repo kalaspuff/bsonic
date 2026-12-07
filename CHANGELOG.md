@@ -10,6 +10,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **Hooks of the client**: `@client.hook("after_save", User)` registers a lifecycle hook for a
+  model and its subclasses, and `@client.hook("after_delete")` one for every model, without
+  touching the model classes: for auditing, cache eviction, outbox writes and metrics per model.
+  The points are those of the model decorators; a hook is a function of the instance and a
+  `bsonic.HookContext` (`operation`, `model`, `client`, `session`), sync or async (`after_load`
+  sync). Hooks of the client run after the model's own, at the same points: the writes of
+  instances (`create`, `put`, `save`, `update`, `delete`, batches, transactions) and every
+  instance a read builds or refills; writes by id or filter run none, and a `before_*` hook that
+  raises aborts the write. Every repository of the client runs them (`session.model()`,
+  `with_options()`, `bsonic.use()`), and no other client. `client.hook(point, User, hook)` returns
+  a function that removes it, and `without_hooks()` skips them with the model's, by the function's
+  name or `name=` ([#124](https://github.com/kalaspuff/bsonic/issues/124)).
+
 - **Codecs declared once per type**: a class of the application's own declares its codec on
   itself (`__bsonic_codec__: ClassVar[bsonic.Codec[Millis]]`, assigned a `MillisCodec()`), and a
   class it does not own is registered once with `bsonic.register_codec(cls, codec)`, as the

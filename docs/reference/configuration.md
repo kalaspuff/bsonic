@@ -336,6 +336,31 @@ models](../guides/transactions-and-sessions.md#transactions-of-models).
 | `write_concern` | `None` (the client's, else the server's: `"majority"`) | A `WriteConcern` for the commit; `w=0` is refused |
 | `max_commit_time` | `None` | The server's time limit for each commit (seconds or a `timedelta`) |
 
+## `Client.hook(...)`
+
+Registers a lifecycle hook of the client, which runs after the model's own hooks at the same
+points, in every repository of the client. As a decorator (`@client.hook("after_save", User)`), or
+given the hook, when it returns a function that removes it. See [hooks of the
+client](../guides/repositories.md#hooks-of-the-client).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `point` | required | `"before_save"`, `"after_save"`, `"before_update"`, `"after_update"`, `"before_delete"`, `"after_delete"` or `"after_load"`, positional |
+| `model` | `None` (every model) | The model class whose instances (and its subclasses') the hook runs for, positional |
+| `hook` | `None` (a decorator) | A function of `(instance, context)`, sync or async (`after_load`: sync), positional |
+| `name` | `None` (the function's `__name__`) | The name `without_hooks()` skips it by |
+
+## `HookContext`
+
+What a hook of the client is told, as its second argument (frozen).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `operation` | required | What the write does: `"create"` (also `save()` of a new instance), `"put"`, `"save"`, `"update"`, `"delete"`, the same in batches and transactions; `"load"` for `after_load` |
+| `model` | required | The model class of the repository that runs the operation (for `after_load` on an aggregation's results `into()` another model, that model) |
+| `client` | required | The client |
+| `session` | `None` | The session of a repository from `session.model()`, in which the hook can write; `None` outside one, and for batch writers and `client.transaction()` blocks |
+
 ## `Collection.watch(...)`
 
 A change stream of the collection: a `ChangeStream` of change events (dicts).
