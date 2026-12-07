@@ -477,8 +477,12 @@ These are relied upon across layers; tests cover each of them.
 ## Concurrency model
 
 * One Tokio runtime per process (`runtime.rs`), created on first use, with
-  `BSONIC_WORKER_THREADS` worker threads (default: the number of CPUs, from 2 to 4). Clients share
-  it; each client has the driver's connection pool (100 connections per server by default).
+  `BSONIC_WORKER_THREADS` worker threads: by default one while the GIL is enabled, and the number of
+  CPUs (from 2 to 4) on free-threaded Python without it. With more than one, Tokio wakes another idle
+  worker for each call that comes from an event loop, which costs every command more CPU than a
+  second worker saves when the event loops take turns
+  ([#138](https://github.com/kalaspuff/bsonic/issues/138)). Clients share it; each client has the
+  driver's connection pool (100 connections per server by default).
 * Runtime threads never attach to Python. Results are built on the event loop's thread
   ([ADR 0004](adr/0004-asyncio-bridge.md)), for about 5 ms at a time.
 * A client is used from any number of tasks and event loops (one per thread, say): asyncio
