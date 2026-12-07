@@ -381,7 +381,9 @@ class GridFSBucket[I]:
             if document is None:
                 raise self._not_found(id)
             return document
-        sort = {"uploadDate": -1 if revision < 0 else 1}
+        # The _id breaks ties of uploadDate, so that revision k and revision k - count name the same file.
+        direction = -1 if revision < 0 else 1
+        sort = {"uploadDate": direction, "_id": direction}
         skip = -revision - 1 if revision < 0 else revision
         cursor = self._files.find({"filename": {"$eq": filename}}, sort=sort, skip=skip, limit=1, session=session)
         found = await cursor.to_list()
@@ -1080,11 +1082,14 @@ class GridFSDownload[I]:
         "_closed",
         "_core",
         "_end",
+        "_expected",
+        "_failure",
         "_file",
         "_filename",
         "_id",
         "_joined",
         "_reading",
+        "_received",
         "_revision",
         "_session",
         "_start",
@@ -1121,6 +1126,11 @@ class GridFSDownload[I]:
         # The next batch, read while the caller handles one (outside a session).
         self._ahead: asyncio.Task[list[bytes] | CoreGridFSChunks | None] | None = None
         self._closed = False
+        # The bytes of the range, and those the batches brought so far: a download that ends short raises.
+        self._expected = 0
+        self._received = 0
+        # The error a read failed with: later reads raise it again rather than end as if the file had.
+        self._failure: BaseException | None = None
 
     @override
     def __repr__(self) -> str:
@@ -1211,8 +1221,11 @@ class GridFSDownload[I]:
                 rest.close()
             raise _core.ShutdownError("the download was closed")
         self._file = file
+        self._expected = end - start
         self._take(first)
         self._core = rest
+        if rest is None:
+            self._check_received()
         self._read_ahead()
         return file
 
@@ -1238,14 +1251,43 @@ class GridFSDownload[I]:
     def _take(self, batch: list[bytes] | CoreGridFSChunks) -> None:
         """Puts a batch in the buffer: as it is for read(), else as its chunks."""
         if isinstance(batch, list):
+            self._received += sum(map(len, batch))
             self._buffer.extend(batch)
         elif self._joined:
+            self._received += batch.nbytes
             self._buffer.append(batch)
         else:  # read ahead for a read() that was cancelled
+            self._received += batch.nbytes
             self._buffer.extend(batch.to_list())
+
+    def _check_received(self) -> None:
+        """At the end of the download: raises unless its batches brought every byte of the range, once.
+
+        The native download checks each chunk; this catches batches that never reached the download, such as
+        those of a ``get_more`` that a middleware sent again (the first answer is lost) or retried after a
+        failure (which closed the native download, whose next read then says it has ended).
+        """
+        if self._received == self._expected or self._closed:
+            return
+        error = GridFSCorruptFileError(
+            f"the download of a file of bucket {self._bucket._name} ended after {self._received} of the "
+            f"{self._expected} bytes it reads: a batch of chunks was lost (a middleware that sends a get_more "
+            "again, or retries one, loses batches of a download); open a new download",
+            id=self.file.id,
+        )
+        self._failed(error)
+        raise error
+
+    def _failed(self, error: BaseException) -> None:
+        """Ends the download with ``error``, which later reads raise again."""
+        self._failure = error
+        self._core = None
+        self._buffer.clear()
 
     async def _fill(self) -> bool:
         """Reads the next batch into the buffer; ``False`` once every chunk was read."""
+        if self._failure is not None:
+            raise self._failure
         if self._file is None:
             await self._open()
             if self._buffer:
@@ -1262,15 +1304,17 @@ class GridFSDownload[I]:
                 raise _core.ShutdownError("the download was closed")
             try:
                 batch = task.result()
-            except BaseException:
-                self._core = None
+            except BaseException as error:
+                self._failed(error)
                 raise
             if batch is None:
                 self._core = None
+                self._check_received()
                 return bool(self._buffer)
             self._take(batch)
             if self._core is not None and self._core.exhausted:
                 self._core = None
+                self._check_received()
             self._read_ahead()
             if self._buffer:
                 return True

@@ -204,6 +204,18 @@ async def test_files_of_the_same_name_are_its_revisions(bucket: bsonic.GridFSBuc
         await bucket.read_by_name("missing.txt", revision=0)
 
 
+async def test_revisions_of_the_same_upload_date_are_ordered_by_id(database: bsonic.Database) -> None:
+    bucket = database.gridfs("same_date", id_type=str)
+    when = datetime(2026, 1, 1, tzinfo=UTC)
+    for name in ("b", "c", "a"):
+        await bucket.files.insert_one({"_id": name, "length": 1, "chunkSize": 1, "uploadDate": when, "filename": "f"})
+        await bucket.chunks.insert_one({"files_id": name, "n": 0, "data": name.encode()})
+    forward = [await bucket.read_by_name("f", revision=revision) for revision in (0, 1, 2)]
+    backward = [await bucket.read_by_name("f", revision=revision) for revision in (-3, -2, -1)]
+    # Each revision names one file: revision k and revision k - 3 are the same.
+    assert forward == backward == [b"a", b"b", b"c"]
+
+
 async def test_find_get_rename_and_delete(bucket: bsonic.GridFSBucket[bsonic.ObjectId]) -> None:
     ada = await bucket.upload("ada.png", b"a" * 10, metadata={"user": "ada"})
     bob = await bucket.upload("bob.png", b"b" * 20, metadata={"user": "bob"})
@@ -603,6 +615,33 @@ async def test_a_corrupt_file_fails_its_download(bucket: bsonic.GridFSBucket[Any
     assert caught.value.n is None
 
 
+@pytest.mark.parametrize("how", ["read", "iterate"])
+async def test_a_read_after_a_failed_read_raises_again(bucket: bsonic.GridFSBucket[Any], how: str) -> None:
+    content = data(20 * MIB)
+    file_id = await bucket.upload("corrupt", content, chunk_size=MIB)
+    await bucket.chunks.delete_one({"files_id": file_id, "n": 12})
+    download = bucket.download(file_id)
+    pieces: list[bytes] = []
+
+    async def consume() -> None:
+        if how == "read":
+            await download.read()
+        else:
+            pieces.extend([piece async for piece in download])
+
+    with pytest.raises(GridFSCorruptFileError, match="chunk 12 of 20 is missing") as caught:
+        await consume()
+    assert b"".join(pieces) == content[: len(b"".join(pieces))]
+    # The download does not end as if the file had: every later read raises the error again.
+    for _ in range(2):
+        with pytest.raises(GridFSCorruptFileError) as again:
+            await download.read()
+        assert again.value is caught.value
+        with pytest.raises(GridFSCorruptFileError):
+            await anext(download)
+    await download.close()
+
+
 async def test_a_cancelled_read_leaves_its_batch_to_the_next(bucket: bsonic.GridFSBucket[Any]) -> None:
     content = data(20 * MIB)
     file_id = await bucket.upload("big", content, chunk_size=MIB)
@@ -795,6 +834,62 @@ async def test_every_command_is_an_operation_the_client_records(database: bsonic
     ]
     assert [record.documents_read for record in usage.records] == [1, 32, 5]
     assert sum(record.bytes_read for record in usage.records[1:]) > len(content)
+
+
+@pytest.mark.parametrize("how", ["read", "iterate"])
+async def test_a_middleware_that_sends_a_get_more_twice_fails_the_download(
+    client: bsonic.Client, database: bsonic.Database, how: str
+) -> None:
+    bucket = client.database(database.name).gridfs("twice")
+    content = data(30 * MIB)
+    file_id = await bucket.upload("big", content, chunk_size=MIB)
+
+    async def twice(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
+        if request.operation == "get_more" and request.collection == "twice.chunks":
+            await call_next(request)  # its batch of chunks is lost
+        return await call_next(request)
+
+    async def consume() -> None:
+        if how == "read":
+            await bucket.read(file_id)
+        else:
+            async for _ in bucket.download(file_id):
+                pass
+
+    remove = client.use(twice)
+    try:
+        # The download counts the bytes it was given: one that lost batches raises, never returns a part of the file.
+        with pytest.raises(GridFSCorruptFileError, match=r"ended after \d+ of the 31457280 bytes") as caught:
+            await consume()
+        assert caught.value.id == file_id
+    finally:
+        remove()
+    assert await bucket.read(file_id) == content
+
+
+async def test_a_middleware_that_retries_a_failed_get_more_fails_the_download(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("retried")
+    content = data(30 * MIB)
+    file_id = await bucket.upload("big", content, chunk_size=MIB)
+
+    async def retry(request: bsonic.Request, call_next: bsonic.CallNext) -> bsonic.Response:
+        try:
+            return await call_next(request)
+        except bsonic.ServerError:
+            if request.operation != "get_more":
+                raise
+            return await call_next(request)  # the failed read closed the native download: it says it has ended
+
+    remove = client.use(retry)
+    try:
+        async with fail_points.fail(["getMore"], errorCode=2):
+            with pytest.raises(GridFSCorruptFileError, match=r"ended after \d+ of the 31457280 bytes"):
+                await bucket.read(file_id)
+    finally:
+        remove()
+    assert await bucket.read(file_id) == content
 
 
 @pytest.fixture
