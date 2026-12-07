@@ -725,7 +725,7 @@ primary, and settles it:
 | `create()` | has the version it set, or (no version) is the document it sent | returns without writing |
 | `save()` or `put()` of a versioned model | has the version it set | `save()` writes what changed since, if anything |
 | `update()` of a versioned model | has the version it set | returns the document read, without writing, when its actions are the same |
-| `delete()` | is gone | returns `None` (`returning=False`: `False`) |
+| `delete()` | is gone | returns `None` (`returning=False`: `True`, the earlier attempt deleted it) |
 
 A write that was applied leaves the instance as it would have (bound, with its automatic fields, or
 with the document an update returned), and its `after_*` hooks run then, once. Fields changed on the

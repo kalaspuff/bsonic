@@ -2550,6 +2550,8 @@ class Repository[M: _Persistence]:
                 then the other rules, and a failure part way leaves what was written.
             returning: ``False`` sends ``deleteOne`` and returns ``True``, or ``False`` when the
                 document was gone already: nothing is read or decoded (no ``after_load`` hooks).
+                An earlier delete of the instance whose outcome was unknown, found applied,
+                counts as this one's: ``True``, as ``batch_delete()`` counts it.
                 Hooks, checks and rules are those of the default.
             shard_key: The values of the shard key's fields, for a delete by id.
 
@@ -2570,7 +2572,7 @@ class Repository[M: _Persistence]:
             planned = self._plan_delete(target, condition, shard_key, "delete")
             instance = planned.instance
             if instance is not None and await self._settle(instance, "delete") == "done":
-                return None if returning else False
+                return None if returning else True  # its earlier delete deleted it
             # (Inlined: a model that no rule refers to pays two attribute reads, not a call.)
             ruled = rules and (self._rules or self._rules_at is not _rules._generation)
             applied = self._delete_rules(planned.cls) if ruled else ()
@@ -2591,7 +2593,7 @@ class Repository[M: _Persistence]:
                 if instance is not None and (settled := await self._settle(instance, "delete")) is not None:
                     # Its earlier write was applied since: done, or this one goes on from there.
                     if settled == "done":
-                        return None if returning else False
+                        return None if returning else True  # its earlier delete deleted it
                     return await self.delete(
                         instance, condition=condition, rules=rules, atomic=atomic, returning=returning
                     )
