@@ -54,9 +54,15 @@ _MANY: Final = frozenset({"list", "tuple", "set", "frozenset"})
 _generation: object = object()
 
 
-def model_created() -> None:
-    """Notes that a model class was created (its rules, or a class that its rules refer to)."""
+def model_created(cls: type | None = None) -> None:
+    """Notes that a model class was created (its rules, or a class that its rules refer to).
+
+    The class is marked as created: a class whose definition raised has no mark, and its schema
+    failing again later does not make every delete raise (:func:`_schema`).
+    """
     global _generation  # a cache's token, not application state (AGENTS.md, ADR 0038)
+    if cls is not None:
+        type.__setattr__(cls, "__bsonic_created__", True)
     _generation = object()
 
 
@@ -271,7 +277,8 @@ def _schema(cls: type) -> Schema | None:
     application can use it), and for one that names a class not defined yet and declares no rule.
 
     Raises:
-        TypeError: The class declares a rule and names a class not defined yet.
+        TypeError: The class declares a rule and names a class not defined yet, or its schema
+            cannot be built for another reason now (a class it names has no codec).
     """
     from bsonic._schema import schema_of
 
@@ -280,8 +287,14 @@ def _schema(cls: type) -> Schema | None:
         return schema
     try:
         return schema_of(cls)
-    except NameError as error:  # an annotation names a class not defined (yet): its schema waits for it
-        infos = type.__getattribute__(cls, "__dict__").get("__bsonic_infos__") or {}
+    except Exception as error:
+        # An annotation that names a class not defined (yet), or one that resolved to what the field
+        # cannot hold: a model that declares a rule makes every delete raise rather than skip it. A
+        # class whose definition raised (no __bsonic_created__) is one no application can use.
+        own = type.__getattribute__(cls, "__dict__")
+        if not isinstance(error, NameError) and not own.get("__bsonic_created__"):
+            return None
+        infos = own.get("__bsonic_infos__") or {}
         ruled = [
             (name, declared.info.on_delete) for name, declared in infos.items() if declared.info.on_delete != "ignore"
         ]
@@ -291,10 +304,9 @@ def _schema(cls: type) -> Schema | None:
         raise TypeError(
             f"{cls.__name__}.{name} declares on_delete={rule!r}, and the schema of {cls.__name__} cannot be built "
             f"({type(error).__name__}: {error}), so the rules of its references cannot be told and no delete of a "
-            "model may skip them: fix the model (define what its annotations name), or delete with rules=False"
+            "model may skip them: fix the model (define what its annotations name, give a type a codec), or "
+            "delete with rules=False"
         ) from error
-    except Exception:  # noqa: BLE001 - refused when it was created, as it is again now
-        return None
 
 
 def _holder(cls: type, spec: FieldSpec) -> type:
@@ -682,7 +694,7 @@ async def delete_one(
         with _sending(write, "delete"):
             data = await _remove(repository.collection, write.filter, returning)
         if data:
-            await applying.write()
+            await _write_after(applying, f"the {write.cls.__name__} document was deleted")
         return data, write
     sent = False  # the attempt sent everything, and its commit may have been sent
 
@@ -763,8 +775,17 @@ async def delete_many(
     count = 0
     for part in _chunks(ids):  # what was read, and still meets the filter
         write = repository._plan_delete_many(and_(filter, repository._id_path.is_in(part)))
-        count += await repository._send_delete_many(write, hint=hint, collation=collation, comment=comment)
-    await applying.write()
+        try:
+            count += await repository._send_delete_many(write, hint=hint, collation=collation, comment=comment)
+        except Exception as error:
+            if count:
+                error.add_note(
+                    f"atomic=False: {count} {model.__name__} documents were deleted before this failed, and the delete "
+                    "rules of their references were not applied: the references to them remain (a delete again with "
+                    "the same filter deletes the rest only, and applies the rules of those)"
+                )
+            raise
+    await _write_after(applying, f"{count} {model.__name__} documents were deleted")
     return count
 
 
@@ -814,8 +835,24 @@ async def find_one_and_delete(
         compiled(repository, and_(filter, repository._id_path == found)), sort=order
     )
     if data is not None:  # (None: changed since it was read, and no longer meets the filter)
-        await applying.write()
+        await _write_after(applying, f"the {model.__name__} document was deleted")
     return data
+
+
+async def _write_after(applying: Applying, deleted: str) -> None:
+    """Applies the rules of a delete sent without a transaction (``atomic=False``), after it.
+
+    A rule's write that fails then leaves the documents deleted and the rules partly applied: its
+    error says so, since a delete sent again finds nothing to delete (or apply the rules of).
+    """
+    try:
+        await applying.write()
+    except Exception as error:
+        error.add_note(
+            f"atomic=False: {deleted}, and its delete rules were not all applied (the references to it may "
+            "remain); apply what is left by hand, or delete with atomic=True on a replica set"
+        )
+        raise
 
 
 def _id_of(repository: Repository[Any], data: bytes) -> Any:

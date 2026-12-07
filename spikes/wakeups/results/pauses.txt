@@ -1,0 +1,12 @@
+== main 1
+find  10,000: read   26.9 ms, longest pause  17.5 ms (runs 12.6-17.7), 99th percentile 17.5 ms
+find 100,000: read  279.5 ms, longest pause  28.5 ms (runs 27.8-50.9), 99th percentile 28.5 ms
+== loop 1
+find  10,000: read   23.6 ms, longest pause  18.1 ms (runs 17.8-18.3), 99th percentile 18.1 ms
+find 100,000: read  309.7 ms, longest pause  29.7 ms (runs 28.4-84.0), 99th percentile 29.7 ms
+== main 2
+find  10,000: read   23.1 ms, longest pause  16.9 ms (runs 16.7-17.8), 99th percentile 16.9 ms
+find 100,000: read  271.4 ms, longest pause  28.7 ms (runs 27.5-68.3), 99th percentile 28.7 ms
+== loop 2
+find  10,000: read   23.4 ms, longest pause  18.4 ms (runs 18.1-18.5), 99th percentile 18.4 ms
+find 100,000: read  270.1 ms, longest pause  28.2 ms (runs 27.1-63.4), 99th percentile 28.2 ms

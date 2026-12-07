@@ -1,0 +1,351 @@
+diff --git a/crates/bsonic-py/src/runtime.rs b/crates/bsonic-py/src/runtime.rs
+index b93e2c8..cd1ac47 100644
+--- a/crates/bsonic-py/src/runtime.rs
++++ b/crates/bsonic-py/src/runtime.rs
+@@ -33,7 +33,7 @@
+ //! Cancelling the asyncio future aborts the Rust task: it is dropped at its next await point.
+ 
+ use std::any::Any;
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+ use std::collections::{HashMap, VecDeque};
+ use std::future::Future;
+ #[cfg(unix)]
+@@ -46,7 +46,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
+ use std::pin::Pin;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, OnceLock, Weak};
+-use std::task::{Context, Poll};
++use std::task::{Context, Poll, Waker};
+ use std::time::{Duration, Instant};
+ 
+ use crate::once::Cache;
+@@ -67,6 +67,210 @@ use tokio::task::JoinHandle;
+ 
+ use crate::errors::{BsonicError, ShutdownError};
+ 
++
++// ---- SPIKE: how the runtime is driven (BSONIC_SPIKE_MODE) -----------------------------------------
++
++/// How the spike drives the runtime: `threaded` (main: a multi-thread runtime), `spin:N` (the same
++/// with one worker that spins up to N µs before it parks after finishing a call), `current` (a
++/// current-thread runtime on a thread of its own) or `loop` (a current-thread runtime driven by the
++/// event loop's thread: its epoll fd is watched with `add_reader`, and calls are spawned and run
++/// at once, on the loop's thread).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Mode {
++    Threaded,
++    Spin(u64),
++    Current,
++    Loop,
++}
++
++fn mode() -> Mode {
++    static MODE: OnceLock<Mode> = OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("BSONIC_SPIKE_MODE").as_deref() {
++        Ok("current") => Mode::Current,
++        Ok("loop") => Mode::Loop,
++        Ok(value) if value.starts_with("spin:") => Mode::Spin(value[5..].parse().unwrap_or(20)),
++        _ => Mode::Threaded,
++    })
++}
++
++/// Calls spawned from event loops (spin mode watches it).
++static SPAWNED: AtomicU64 = AtomicU64::new(0);
++/// A call finished since the worker last parked (spin mode spins only then).
++static FINISHED: AtomicBool = AtomicBool::new(false);
++
++fn spin(micros: u64) {
++    if !FINISHED.swap(false, Ordering::AcqRel) {
++        return;
++    }
++    let seen = SPAWNED.load(Ordering::Acquire);
++    let until = Instant::now() + Duration::from_micros(micros);
++    while SPAWNED.load(Ordering::Acquire) == seen && Instant::now() < until {
++        std::hint::spin_loop();
++    }
++}
++
++/// The loop-driven runtime of `loop` mode, and its I/O driver's epoll fd (or the current-thread
++/// runtime of `current` mode, which a thread of its own drives).
++struct Driven {
++    pid: u32,
++    runtime: &'static Runtime,
++    epfd: i32,
++}
++
++static DRIVEN: Mutex<Option<Driven>> = Mutex::new(None);
++
++fn eventpoll_fds() -> std::collections::HashSet<i32> {
++    let mut fds = std::collections::HashSet::new();
++    if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
++        for entry in entries.flatten() {
++            if let Ok(target) = std::fs::read_link(entry.path())
++                && target.to_string_lossy() == "anon_inode:[eventpoll]"
++                && let Some(fd) = entry.file_name().to_str().and_then(|name| name.parse().ok())
++            {
++                fds.insert(fd);
++            }
++        }
++    }
++    fds
++}
++
++fn driven(pid: u32) -> (&'static Runtime, i32) {
++    let mut guard = DRIVEN.lock();
++    if let Some(driven) = guard.as_ref()
++        && driven.pid == pid
++    {
++        return (driven.runtime, driven.epfd);
++    }
++    let before = eventpoll_fds();
++    let mut builder = Builder::new_current_thread();
++    builder.enable_all();
++    if mode() == Mode::Loop {
++        builder.on_thread_park(before_park);
++    }
++    let runtime: &'static Runtime = Box::leak(Box::new(builder.build().expect("failed to start the runtime")));
++    let after = eventpoll_fds();
++    // mio keeps two descriptors of the one epoll instance (its registry is a dup()).
++    let epfd = after.difference(&before).copied().min().unwrap_or(-1);
++    if std::env::var_os("BSONIC_SPIKE_DEBUG").is_some() {
++        eprintln!("spike: before {before:?} after {after:?} epfd {epfd}");
++    }
++    if mode() == Mode::Current {
++        std::thread::Builder::new()
++            .name("bsonic-worker".into())
++            .spawn(move || runtime.block_on(std::future::pending::<()>()))
++            .expect("failed to start the runtime's thread");
++    }
++    *guard = Some(Driven { pid, runtime, epfd });
++    (runtime, epfd)
++}
++
++thread_local! {
++    /// The waker of the turn in progress on this thread, taken by [`before_park`].
++    static TURN_WAKER: RefCell<Option<Waker>> = const { RefCell::new(None) };
++    /// The I/O driver's count of readiness events when [`before_park`] last ran.
++    static TURN_MARK: Cell<Option<u64>> = const { Cell::new(None) };
++    /// The port whose loop turns the runtime on this thread now (its calls finish without a wake).
++    static TURNING: Cell<*const Shared> = const { Cell::new(std::ptr::null()) };
++}
++
++fn io_ready_count() -> u64 {
++    Handle::current().metrics().io_driver_ready_count()
++}
++
++/// Runs when the runtime has no task to run and would block: ends the turn after one more poll of
++/// the driver without blocking, unless that poll finds I/O (then the woken tasks run first).
++fn before_park() {
++    if let Some(waker) = TURN_WAKER.with_borrow_mut(Option::take) {
++        TURN_MARK.with(|mark| mark.set(Some(io_ready_count())));
++        waker.wake();
++    }
++}
++
++type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
++
++/// One turn of the loop-driven runtime: spawns `spawn`, runs every task that is ready, polls I/O
++/// and timers without blocking, until a poll of the driver finds nothing new.
++struct Turn {
++    spawn: Option<Task>,
++    spawned: Option<JoinHandle<()>>,
++    batch: Vec<(Task, Py<Canceller>)>,
++}
++
++impl Future for Turn {
++    type Output = Option<JoinHandle<()>>;
++
++    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++        let this = self.get_mut();
++        if let Some(task) = this.spawn.take() {
++            this.spawned = Some(tokio::spawn(task));
++        }
++        for (task, canceller) in this.batch.drain(..) {
++            *canceller.get().task.lock() = Some(tokio::spawn(task));
++        }
++        if let Some(mark) = TURN_MARK.with(Cell::take)
++            && io_ready_count() == mark
++        {
++            return Poll::Ready(this.spawned.take());
++        }
++        TURN_WAKER.with_borrow_mut(|waker| *waker = Some(cx.waker().clone()));
++        Poll::Pending
++    }
++}
++
++/// Turns the loop-driven runtime on the loop's thread (with the GIL), spawning `spawn` in it first,
++/// then builds the outcomes of `port`'s calls that finished meanwhile.
++fn turn(port: &Bound<'_, Port>, spawn: Option<Task>) -> PyResult<Option<JoinHandle<()>>> {
++    let state = port.get();
++    let (runtime, _) = driven(state.pid);
++    if !TURNING.with(Cell::get).is_null() {
++        // Re-entered (Python code that a task's drop ran): spawn it for a later turn.
++        return Ok(spawn.map(|task| runtime.handle().spawn(task)));
++    }
++    TURNING.with(|turning| turning.set(Arc::as_ptr(&state.shared)));
++    let batch = {
++        let mut pending = state.pending.lock();
++        pending.1 = false;
++        std::mem::take(&mut pending.0)
++    };
++    let spawned = if std::env::var_os("BSONIC_SPIKE_DETACH").is_some() {
++        port.py().detach(|| runtime.block_on(Turn { spawn, spawned: None, batch }))
++    } else {
++        runtime.block_on(Turn { spawn, spawned: None, batch })
++    };
++    TURNING.with(|turning| turning.set(std::ptr::null()));
++    let finished = !state.shared.finished.lock().is_empty();
++    if finished {
++        Port::drain(port)?;
++    }
++    Ok(spawned)
++}
++
++/// The reader callback of the loop-driven runtime's epoll fd, and its timer tick.
++#[pyclass(frozen, module = "bsonic._core")]
++pub struct Turner {
++    port: Py<Port>,
++    tick: bool,
++}
++
++/// How often the loop turns the runtime for its timers (Tokio does not say when the next is due).
++const TICK: f64 = 0.01;
++
++#[pymethods]
++impl Turner {
++    fn __call__(slf: &Bound<'_, Self>) -> PyResult<()> {
++        let py = slf.py();
++        let this = slf.get();
++        turn(this.port.bind(py), None)?;
++        if this.tick
++            && let Some(event_loop) = this.port.get().event_loop.bind(py).upgrade()
++            && !event_loop.call_method0(intern!(py, "is_closed"))?.is_truthy()?
++        {
++            event_loop.call_method1(intern!(py, "call_later"), (TICK, slf))?;
++        }
++        Ok(())
++    }
++}
++
+ /// The runtime and the process that created it. Locked only by threads attached to Python (see
+ /// the module's documentation on fork()).
+ static RUNTIME: Mutex<Option<(u32, Runtime)>> = Mutex::new(None);
+@@ -125,6 +329,9 @@ fn running(pid: u32) -> Option<Handle> {
+ 
+ /// [`handle`] for a caller that knows the current process id (saving a system call).
+ fn handle_for(pid: u32) -> Handle {
++    if matches!(mode(), Mode::Current | Mode::Loop) {
++        return driven(pid).0.handle().clone();
++    }
+     if let Some(handle) = running(pid) {
+         return handle;
+     }
+@@ -151,12 +358,12 @@ fn handle_for(pid: u32) -> Handle {
+     {
+         return stopped;
+     }
+-    let runtime = Builder::new_multi_thread()
+-        .enable_all()
+-        .worker_threads(worker_threads(gil))
+-        .thread_name("bsonic-worker")
+-        .build()
+-        .expect("failed to start the bsonic Tokio runtime");
++    let mut builder = Builder::new_multi_thread();
++    builder.enable_all().worker_threads(worker_threads(gil)).thread_name("bsonic-worker");
++    if let Mode::Spin(micros) = mode() {
++        builder.worker_threads(1).on_thread_park(move || spin(micros));
++    }
++    let runtime = builder.build().expect("failed to start the bsonic Tokio runtime");
+     let handle = runtime.handle().clone();
+     *guard = Some((pid, runtime));
+     handle
+@@ -328,7 +535,8 @@ impl Shared {
+             queue.push((id, finished));
+             queue.len() == 1
+         };
+-        if first {
++        FINISHED.store(true, Ordering::Release);
++        if first && !std::ptr::eq(TURNING.with(Cell::get), Arc::as_ptr(self)) {
+             self.wake();
+         }
+     }
+@@ -406,6 +614,11 @@ pub struct Port {
+     /// The thread that last registered the loop's port: the one that runs the loop
+     /// ([`release_closed`]).
+     owner: Mutex<Weak<()>>,
++    /// SPIKE (loop mode): calls made while others were in flight, spawned by the next turn, and
++    /// whether that turn is scheduled.
++    pending: Mutex<(Vec<(Task, Py<Canceller>)>, bool)>,
++    /// SPIKE (loop mode): the turner that `call_soon` schedules for them.
++    turner: OnceLock<Py<Turner>>,
+ }
+ 
+ /// The callback of a loop's reader (`loop.add_reader`) on its port's pipe: drains the port.
+@@ -725,6 +938,8 @@ fn create_port<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<
+             event_loop: PyWeakrefReference::new(event_loop)?.unbind(),
+             pid,
+             owner: Mutex::new(THREAD.with(Arc::downgrade)),
++            pending: Mutex::new((Vec::new(), false)),
++            turner: OnceLock::new(),
+         },
+     )?;
+     #[cfg(unix)]
+@@ -734,6 +949,14 @@ fn create_port<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<
+         match event_loop.call_method1(intern!(py, "add_reader"), (fd, callback)) {
+             Ok(_) => {
+                 let _ = shared.wake.set(Wake::Pipe(Mutex::new(Some(Pipe { reader, writer }))));
++                if mode() == Mode::Loop {
++                    let (_, epfd) = driven(pid);
++                    let turner = Bound::new(py, Turner { port: port.clone().unbind(), tick: false })?;
++                    event_loop.call_method1(intern!(py, "add_reader"), (epfd, &turner))?;
++                    let _ = port.get().turner.set(turner.unbind());
++                    let ticker = Bound::new(py, Turner { port: port.clone().unbind(), tick: true })?;
++                    event_loop.call_method1(intern!(py, "call_later"), (TICK, ticker))?;
++                }
+                 return Ok(port);
+             }
+             Err(error) if error.is_instance_of::<PyNotImplementedError>(py) => {}
+@@ -765,10 +988,40 @@ where
+     let state = port.get();
+     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
+     let shared = Arc::clone(&state.shared);
+-    let task = handle_for(state.pid).spawn(async move {
++    SPAWNED.fetch_add(1, Ordering::Release);
++    let task = async move {
+         let finished = CatchUnwind(fut).await;
+         shared.finish(id, finished);
+-    });
++    };
++    if mode() == Mode::Loop {
++        // Registered before the task runs: the turn may finish it, and build its outcome, at once.
++        let canceller = Py::new(py, Canceller { id, task: Mutex::new(None), calls: Arc::downgrade(&state.calls), pid: state.pid })?;
++        future.call_method1(intern!(py, "add_done_callback"), (canceller.clone_ref(py),))?;
++        let in_flight = {
++            let mut futures = state.calls.futures.lock();
++            futures.insert(id, (future.clone().unbind(), canceller.clone_ref(py)));
++            futures.len()
++        };
++        if in_flight > 1 && std::env::var_os("BSONIC_SPIKE_BATCH").is_some() {
++            // Others are in flight: spawned by one turn later in this iteration of the loop.
++            let schedule = {
++                let mut pending = state.pending.lock();
++                pending.0.push((Box::pin(task), canceller));
++                !std::mem::replace(&mut pending.1, true)
++            };
++            if schedule
++                && let Some(turner) = state.turner.get()
++                && let Some(event_loop) = state.event_loop.bind(py).upgrade()
++            {
++                event_loop.call_method1(intern!(py, "call_soon"), (turner.clone_ref(py),))?;
++            }
++            return Ok(future);
++        }
++        let spawned = turn(port, Some(Box::pin(task)))?;
++        *canceller.get().task.lock() = spawned;
++        return Ok(future);
++    }
++    let task = handle_for(state.pid).spawn(task);
+     let abort = task.abort_handle();
+     let canceller = Canceller { id, task: Mutex::new(Some(task)), calls: Arc::downgrade(&state.calls), pid: state.pid };
+     let registered = Py::new(py, canceller).and_then(|canceller| {

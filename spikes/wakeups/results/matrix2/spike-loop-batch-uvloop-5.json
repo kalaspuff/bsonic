@@ -1,0 +1,56 @@
+{
+ "label": "spike-loop-batch-uvloop",
+ "steal": 0.0,
+ "results": {
+  "find_one": {
+   "cpu": 5.440617973657549e-05,
+   "wall": 0.00010108466727456957,
+   "loop_cpu": 5.471124620060791e-05,
+   "other_cpu": 0.0,
+   "loop_switches": 1.0,
+   "other_switches": 0.0,
+   "cpu_min": 5.3910684093211715e-05,
+   "cpu_max": 5.5078451063829825e-05
+  },
+  "insert_one": {
+   "cpu": 4.812034231136612e-05,
+   "wall": 9.601574345750925e-05,
+   "loop_cpu": 4.775549188156638e-05,
+   "other_cpu": 0.0,
+   "loop_switches": 1.0,
+   "other_switches": 0.0,
+   "cpu_min": 4.768237287488068e-05,
+   "cpu_max": 5.116991614135635e-05
+  },
+  "find 100": {
+   "cpu": 0.00020397232918918962,
+   "wall": 0.00027569405405424854,
+   "loop_cpu": 0.00020540540540540584,
+   "other_cpu": 0.0,
+   "loop_switches": 1.0,
+   "other_switches": 0.0,
+   "cpu_min": 0.00020290110216216234,
+   "cpu_max": 0.0002079468151351353
+  },
+  "find 10,000": {
+   "cpu": 0.01863174969565219,
+   "wall": 0.020417371391312885,
+   "loop_cpu": 0.01869565217391303,
+   "other_cpu": 0.0,
+   "loop_switches": 2.0,
+   "other_switches": 1.0,
+   "cpu_min": 0.01835257965217394,
+   "cpu_max": 0.02044719565217392
+  },
+  "200 find_one at once": {
+   "cpu": 2.0993906163793115e-05,
+   "wall": 2.099458331895613e-05,
+   "loop_cpu": 2.1551724137931033e-05,
+   "other_cpu": 0.0,
+   "loop_switches": 0.0,
+   "other_switches": 0.0,
+   "cpu_min": 2.053765073275861e-05,
+   "cpu_max": 2.2564726896551776e-05
+  }
+ }
+}

@@ -648,10 +648,10 @@ class Repository[M: _Persistence]:
         # other than the id, so that they go to one shard.
         self._shard_key: tuple[tuple[str, str, Path[Any]], ...] = shard_key_fields(resolved)
         self._shard = tuple(entry for entry in self._shard_key if entry[1] != "_id")
-        # The delete rules of the references to the model (`field(on_delete=...)`), and the
-        # generation of the model classes they were found at (`_delete_rules`).
-        self._rules: tuple[_rules.Rule, ...] = ()
-        self._rules_at: object = None
+        # The generation of the model classes (`_delete_rules`) and the delete rules of the references
+        # to the model found then (`field(on_delete=...)`): one reference, replaced whole, so that a thread
+        # never pairs one generation with the rules of another.
+        self._rules: tuple[object, tuple[_rules.Rule, ...]] = (None, ())
 
     @override
     def __repr__(self) -> str:
@@ -859,10 +859,10 @@ class Repository[M: _Persistence]:
             TypeError: A model that declares a rule cannot be built (its rules cannot be told).
         """
         generation = _rules._generation
-        if self._rules_at is not generation:
-            self._rules = _rules.rules_for(self.model_class)
-            self._rules_at = generation
-        found = self._rules
+        at, found = self._rules
+        if at is not generation:
+            found = _rules.rules_for(self.model_class)
+            self._rules = (generation, found)
         if found and cls is not self.model_class:
             found = tuple(rule for rule in found if _rules.related(rule, cls))
         return found
@@ -2584,8 +2584,9 @@ class Repository[M: _Persistence]:
             instance = planned.instance
             if instance is not None and await self._settle(instance, "delete") == "done":
                 return None if returning else True  # its earlier delete deleted it
-            # (Inlined: a model that no rule refers to pays two attribute reads, not a call.)
-            ruled = rules and (self._rules or self._rules_at is not _rules._generation)
+            # (Inlined: a model that no rule refers to pays an attribute read, not a call.)
+            known_at, known = self._rules  # one read: the pair stays together
+            ruled = rules and (known or known_at is not _rules._generation)
             applied = self._delete_rules(planned.cls) if ruled else ()
             data: bytes | bool | None
             if applied:
@@ -3086,7 +3087,8 @@ class Repository[M: _Persistence]:
             for target in targets:
                 if kind == "delete":
                     plan = self._plan_delete(target, None, {}, method)
-                    ruled = rules and (self._rules or self._rules_at is not _rules._generation)
+                    known_at, known = self._rules  # one read: the pair stays together
+                    ruled = rules and (known or known_at is not _rules._generation)
                     if ruled and (applied := self._delete_rules(plan.cls)):
                         _rules.refuse_batch(plan.cls, applied, method)
                     queued.append(Queued(kind, self, target, plan=plan))
@@ -3359,23 +3361,51 @@ async def _run_hooks(
             return
     # In after_save hooks, changed() answers what the write sent (the instance matches it now).
     token = _JUST_SAVED.set((instance, write)) if write is not None and kind == "after_save" else None
+    # A before_* hook that raises stops the write and the hooks after it. An after_* hook runs once
+    # the write was applied: one that raises does not keep the others (an audit after a cache
+    # eviction) from running, and the first error is raised after them, saying so.
+    after = kind.startswith("after_")
+    failed: list[tuple[str, Exception]] = []
     try:
         for hook in hooks:
-            result = hook(instance)
-            if inspect.isawaitable(result):
-                await result
+            try:
+                result = hook(instance)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as error:
+                if not after:
+                    raise
+                failed.append((hook.__name__, error))
         if client:
             if operation is None:
                 assert write is not None
                 operation = write.kind
             context = repository._hook_context(operation)
             for entry in client:
-                result = entry.function(instance, context)
-                if inspect.isawaitable(result):
-                    await result
+                try:
+                    result = entry.function(instance, context)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as error:
+                    if not after:
+                        raise
+                    failed.append((entry.name, error))
     finally:
         if token is not None:
             _JUST_SAVED.reset(token)
+    if failed:
+        (name, error), others = failed[0], failed[1:]
+        error.add_note(
+            f"{kind} hook {name} of {type(instance).__name__} raised after the write was applied (it is not undone): "
+            f"the {kind} hooks after it ran"
+            + (
+                f", and {len(others)} other(s) raised too: "
+                + ", ".join(f"{other} ({type(problem).__name__}: {problem})" for other, problem in others)
+                if others
+                else ""
+            )
+        )
+        raise error
 
 
 #: The instance whose after_save hooks run, and its write (:func:`changed`).

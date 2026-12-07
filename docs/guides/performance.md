@@ -226,6 +226,31 @@ per MB (PyMongo's 0.65 ms), and with `MALLOC_MMAP_THRESHOLD_` set it takes about
 [docs/design/performance.md](../design/performance.md) has the measurements behind these
 choices: the decoders, the encoders, the GIL and free-threaded Python, and the garbage collector.
 
+## Where a command's CPU goes
+
+A command made alone, such as the get by id of the first table, spends about 40% of its client
+CPU on the event loop's thread and 60% on the runtime's thread
+([concurrency model](../architecture.md#concurrency-model)):
+
+- **The event loop's thread**: bsonic's Python around the call (about 1.5 µs), the native call,
+  which encodes the filter and queues the call's task (about 3 µs), asyncio's own loop (its polls
+  and callbacks), and building the result from the reply.
+- **The runtime's thread**: the driver's work for the command (selecting the server, checking a
+  connection out and back in, the implicit session, writing the command and reading the reply,
+  about 16 µs), Tokio's scheduler and I/O driver, bsonic's core (about 3 µs), and the kernel's side
+  of the socket.
+- **Waking threads**: the loop wakes the runtime's thread to send the command, the reply wakes it
+  again, and it wakes the loop with the result. Each wakes a thread that sleeps on another CPU,
+  which costs the most in a VM. Confined to one CPU (`taskset -c 2`), the same command costs about
+  a fifth less: that fifth is these wake-ups, and the cold caches after them.
+
+When many calls are in flight, no thread sleeps between them: 200 `find_one` calls at once cost
+about 30 µs each, under half of one made alone. A thread that spins instead of sleeping, or
+another Tokio scheduler, does not make a command made alone cheaper; running the driver's I/O on
+the event loop's thread, as PyMongo's async client does, would save about a quarter of its CPU,
+at costs that [#241](https://github.com/kalaspuff/bsonic/issues/241) weighs (with the
+measurements, from `spikes/wakeups`).
+
 ## Reading less
 
 When a read needs no model, a collection reads dicts (`client["app"]["users"].find(...)`), and
