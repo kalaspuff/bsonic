@@ -108,15 +108,21 @@ def reference(model: type, path: object, method: str) -> Reference:
 
 
 def _declaring(model: type, name: str) -> type:
-    """The class that declares the field ``name`` of ``model``: its most basic class that has it.
+    """The class that declares the field ``name`` of ``model``: its most basic class that has it as ``model`` does.
 
     A path reached through a subclass (``Bird.vet`` of a field that ``Animal`` declares) holds
-    references in the documents of every class that has the field, which a join matches on.
+    references in the documents of every class that has the field, which a join matches on. A
+    subclass that declares the field again with another type (``Ref[Dog]`` where its base has
+    ``Ref[Pet]``) declares a field of its own.
     """
     from bsonic._schema import schema_of
 
+    kind = schema_of(model).fields[name].type.kind
     for klass in reversed(model.__mro__):
-        if "__bsonic_infos__" in type.__getattribute__(klass, "__dict__") and name in schema_of(klass).fields:
+        if "__bsonic_infos__" not in type.__getattribute__(klass, "__dict__"):
+            continue
+        field = schema_of(klass).fields.get(name)
+        if field is not None and field.type.kind == kind:
             return klass
     return model
 

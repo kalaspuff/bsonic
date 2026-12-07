@@ -431,3 +431,19 @@ async def test_a_path_through_a_subclass_loads_the_references_of_every_class_tha
         animals = await query.all()
         assert [type(animal) for animal in animals] == [Animal, Bird]
         assert [animal.vet.value if animal.vet is not None else None for animal in animals] == [ann, ann]
+
+
+class DogVisit(Visit, entity="dog_visit"):
+    pet: Attr[Ref[Dog]]  # pyrefly: ignore[bad-override]
+
+
+async def test_a_subclass_that_declares_the_field_again_loads_only_its_own_references(models: bsonic.Client) -> None:
+    rex = await Dog.create(models, name="Rex")
+    tom = await Cat.create(models, name="Tom")
+    await Visit.create(models, pet=Ref(Pet, tom.id))
+    await DogVisit.create(models, pet=Ref(rex))
+    visits = await Visit.find(models).fetch(DogVisit.pet).all()
+    assert [type(visit) for visit in visits] == [Visit, DogVisit]
+    assert visits[1].pet.value == rex
+    with pytest.raises(bsonic.RefNotFetchedError):
+        _ = visits[0].pet.value  # a reference to a Pet, which the Dog scope of DogVisit.pet does not read
