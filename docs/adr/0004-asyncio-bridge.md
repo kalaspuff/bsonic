@@ -16,10 +16,11 @@ bsonic has the same needs, and documents larger than DynamoDB's items.
 * `crates/bsonic-py/src/runtime.rs` is dynamoxy's bridge: runtime threads never attach to
   Python; a call's future produces a `Deferred` (a closure that builds the Python result or
   exception), queued on the event loop's `Port`.
-* A `Port` per event loop owns the completion queue and a socket pair whose read end the loop
-  watches (`loop.add_reader`); loops without `add_reader` (the Windows proactor loop) are woken
-  with `call_soon_threadsafe` from a blocking thread instead. The socket pair belongs to the
-  reader callback the loop holds (`Reader`), and closes when the loop lets go of it: as it
+* A `Port` per event loop owns the completion queue and a pipe whose read end the loop watches
+  (`loop.add_reader`; a socket pair until [#138](https://github.com/kalaspuff/bsonic/issues/138),
+  which cost each wake-up about 1 µs more CPU); loops without `add_reader` (the Windows proactor
+  loop) are woken with `call_soon_threadsafe` from a blocking thread instead. The pipe belongs to
+  the reader callback the loop holds (`Reader`), and closes when the loop lets go of it: as it
   closes, on its own thread, or when it is freed. A loop says it is closed as its `close()`
   starts (uvloop before it stops polling), so no other thread may close it, nor free the futures
   of a closed loop, whose tasks could then call the loop while it closes: a thread releases the

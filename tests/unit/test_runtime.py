@@ -1,6 +1,6 @@
 """The asyncio bridge (``crates/bsonic-py/src/runtime.rs``): how native calls resolve on event loops.
 
-Native calls run on the runtime's threads and are delivered through the loop's port (a socket
+Native calls run on the runtime's threads and are delivered through the loop's port (a pipe
 the loop watches, or ``call_soon_threadsafe`` for loops without ``add_reader``). These tests need
 no server: they wait for events (``wait_events``) and for a server that does not exist.
 """
@@ -241,22 +241,22 @@ def _settled_descriptors(since: int) -> int:
     return _open_descriptors()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the proactor loop is woken threadsafe, without sockets")
-def test_closed_loops_that_stay_alive_keep_no_sockets(new_loop: Callable[[], asyncio.AbstractEventLoop]) -> None:
+@pytest.mark.skipif(sys.platform == "win32", reason="the proactor loop is woken threadsafe, without a pipe")
+def test_closed_loops_that_stay_alive_keep_no_pipes(new_loop: Callable[[], asyncio.AbstractEventLoop]) -> None:
     # A framework may keep a reference to every loop it ran (a test client may run one per
-    # test): each such loop must not keep its port's socket pair open, which closes as the loop
-    # closes and lets go of its reader.
+    # test): each such loop must not keep its port's pipe open, which closes as the loop closes and
+    # lets go of its reader.
     async def call() -> None:
         core = await core_client()
         await core.wait_events(0.001)
         await core.close()
 
-    class NoReaders(asyncio.SelectorEventLoop):  # woken threadsafe: its port has no socket pair
+    class NoReaders(asyncio.SelectorEventLoop):  # woken threadsafe: its port has no pipe
         def add_reader(self, *args: Any, **kwargs: Any) -> None:
             raise NotImplementedError
 
     kept: list[asyncio.AbstractEventLoop] = []
-    warm = NoReaders()  # the runtime's and the driver's descriptors, without a socket pair left open
+    warm = NoReaders()  # the runtime's and the driver's descriptors, without a pipe left open
     warm.run_until_complete(call())
     warm.close()
     new_loop().close()  # what the loop's implementation opens once per process (libuv's signal pipe)
@@ -276,10 +276,10 @@ def test_uvloop() -> None:
     assert uvloop.run(scenario()) == EXPECTED
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the proactor loop is woken threadsafe, without sockets")
-def test_a_loop_closing_on_its_thread_keeps_its_socket_while_another_thread_registers() -> None:
+@pytest.mark.skipif(sys.platform == "win32", reason="the proactor loop is woken threadsafe, without a pipe")
+def test_a_loop_closing_on_its_thread_keeps_its_pipe_while_another_thread_registers() -> None:
     """A loop says it is closed as its close() starts (uvloop, before it stops polling): another
-    thread that registers a loop then must not close the socket the closing loop still watches (#65)."""
+    thread that registers a loop then must not close the pipe the closing loop still watches (#65)."""
     closing = threading.Event()
     registered = threading.Event()
 
@@ -301,9 +301,9 @@ def test_a_loop_closing_on_its_thread_keeps_its_socket_while_another_thread_regi
             self.closing = True
             closing.set()
             assert registered.wait(30)
-            for fd, device, inode in self.watched:  # still the sockets it watches
+            for fd, device, inode in self.watched:  # still the pipes it watches
                 stat = os.fstat(fd)
-                assert (stat.st_dev, stat.st_ino) == (device, inode), "another thread closed a watched socket"
+                assert (stat.st_dev, stat.st_ino) == (device, inode), "another thread closed a watched pipe"
             self.closing = False  # else close() returns at once
             super().close()
 

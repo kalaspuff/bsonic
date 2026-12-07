@@ -22,7 +22,7 @@
 //! Runtime threads never attach to Python. A call returns an `asyncio.Future` of the running
 //! event loop, and its Rust future runs on the runtime. When it finishes, its outcome (a
 //! [`Deferred`] that builds the Python result) is queued on the loop's [`Port`]; the first
-//! completion after a drain wakes the loop by writing one byte to a socket the loop watches
+//! completion after a drain wakes the loop by writing one byte to a pipe the loop watches
 //! (`loop.add_reader`). The loop's thread then builds the Python results of the queued calls
 //! and resolves their futures: no thread waits for the GIL, and conversions run where the GIL
 //! is held anyway. A drain builds results for about [`STEP_BUDGET`] and then schedules itself
@@ -37,11 +37,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 #[cfg(unix)]
+use std::io::{PipeReader, PipeWriter};
+#[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -292,23 +292,25 @@ impl<F: Future> Future for CatchUnwind<F> {
 
 /// How the runtime's threads wake an event loop.
 enum Wake {
-    /// Write one byte to a socket pair whose other end the loop watches with `add_reader`. Both
-    /// ends are closed together, under the lock that writes take, when the loop lets go of its
-    /// [`Reader`] (as it closes, on its own thread, or when it is freed): no write ever meets a
-    /// closed peer, a closed loop that something keeps alive keeps no file descriptors open, and
-    /// no other thread closes a socket that the loop may still poll.
+    /// Write one byte to a pipe whose read end the loop watches with `add_reader`. Both ends are
+    /// closed together, under the lock that writes take, when the loop lets go of its [`Reader`]
+    /// (as it closes, on its own thread, or when it is freed): no write ever meets a closed read
+    /// end (which would raise `SIGPIPE`), a closed loop that something keeps alive keeps no file
+    /// descriptors open, and no other thread closes a pipe that the loop may still poll.
+    ///
+    /// A pipe rather than a socket pair: waking a loop through one costs less CPU (#138).
     #[cfg(unix)]
-    Socket(Mutex<Option<Sockets>>),
+    Pipe(Mutex<Option<Pipe>>),
     /// `loop.call_soon_threadsafe(port.drain)` from a blocking thread (needs the GIL). Weak
     /// references, so that pending calls keep neither the loop nor the port alive.
     Threadsafe { event_loop: Py<PyWeakrefReference>, port: Py<PyWeakrefReference> },
 }
 
-/// The socket pair of a [`Wake::Socket`].
+/// The two ends of a [`Wake::Pipe`], both non-blocking.
 #[cfg(unix)]
-struct Sockets {
-    reader: UnixStream,
-    writer: UnixStream,
+struct Pipe {
+    reader: PipeReader,
+    writer: PipeWriter,
 }
 
 /// What the runtime's threads share with one event loop: finished calls and how to wake it.
@@ -333,9 +335,9 @@ impl Shared {
     fn wake(self: &Arc<Self>) {
         match self.wake.get() {
             #[cfg(unix)]
-            Some(Wake::Socket(sockets)) => {
+            Some(Wake::Pipe(pipe)) => {
                 // Closed: the loop is closed, and nobody waits for its calls any more.
-                let written = sockets.lock().as_ref().is_none_or(|sockets| write_wakeup(&mut &sockets.writer));
+                let written = pipe.lock().as_ref().is_none_or(|pipe| write_wakeup(&mut &pipe.writer));
                 if !written {
                     // No byte is pending (ENOBUFS, ENOMEM, ...): the calls finishing later would
                     // not write one either, so write it again until it is.
@@ -344,9 +346,9 @@ impl Shared {
                         let mut delay = std::time::Duration::from_millis(1);
                         loop {
                             tokio::time::sleep(delay).await;
-                            let Some(Wake::Socket(sockets)) = shared.wake.get() else { return };
+                            let Some(Wake::Pipe(pipe)) = shared.wake.get() else { return };
                             let done = is_shut_down()
-                                || sockets.lock().as_ref().is_none_or(|sockets| write_wakeup(&mut &sockets.writer));
+                                || pipe.lock().as_ref().is_none_or(|pipe| write_wakeup(&mut &pipe.writer));
                             if done {
                                 return;
                             }
@@ -405,13 +407,13 @@ pub struct Port {
     owner: Mutex<Weak<()>>,
 }
 
-/// The callback of a loop's reader (`loop.add_reader`) on its port's socket: drains the port.
+/// The callback of a loop's reader (`loop.add_reader`) on its port's pipe: drains the port.
 ///
-/// The loop holds it for as long as it watches the socket, and lets go of it as it closes (on the
+/// The loop holds it for as long as it watches the pipe, and lets go of it as it closes (on the
 /// loop's thread: uvloop as it stops the reader's poll handle, asyncio's selector loops once their
-/// selector is closed) or when it is freed: then the socket pair is closed. Closing it any earlier,
-/// or on another thread, could close a socket that the loop still polls: uvloop says it is closed
-/// before it stops its handles, and without the GIL another thread runs in between (#65).
+/// selector is closed) or when it is freed: then the pipe is closed. Closing it any earlier, or on
+/// another thread, could close a pipe that the loop still polls: uvloop says it is closed before
+/// it stops its handles, and without the GIL another thread runs in between (#65).
 #[cfg(unix)]
 #[pyclass(frozen, module = "bsonic._core")]
 pub struct Reader {
@@ -429,9 +431,9 @@ impl Reader {
 #[cfg(unix)]
 impl Drop for Reader {
     fn drop(&mut self) {
-        if let Some(Wake::Socket(sockets)) = self.port.get().shared.wake.get() {
-            let pair = sockets.lock().take();
-            drop(pair);
+        if let Some(Wake::Pipe(pipe)) = self.port.get().shared.wake.get() {
+            let ends = pipe.lock().take();
+            drop(ends);
         }
     }
 }
@@ -446,12 +448,12 @@ impl Port {
         // Read the wake-up bytes before taking the queue: a byte read here was written after a
         // call was queued, so that call is taken below. Bytes written later wake the loop again.
         #[cfg(unix)]
-        if let Some(Wake::Socket(sockets)) = port.shared.wake.get()
-            && let Some(sockets) = sockets.lock().as_ref()
+        if let Some(Wake::Pipe(pipe)) = port.shared.wake.get()
+            && let Some(pipe) = pipe.lock().as_ref()
         {
             let mut buffer = [0u8; 256];
             // A short read took every byte; bytes left over only cause another (empty) drain.
-            while matches!((&sockets.reader).read(&mut buffer), Ok(count) if count == buffer.len()) {}
+            while matches!((&pipe.reader).read(&mut buffer), Ok(count) if count == buffer.len()) {}
         }
         {
             let mut converting = port.calls.converting.lock();
@@ -646,7 +648,7 @@ fn port_for<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<'py
 /// can await any more and would keep the loop (and, through the registry, the port) alive for
 /// good (asyncio drops the callbacks of a closed loop too; their tasks finish on their own), and
 /// the outcomes of calls that finished meanwhile. The ports leave the registry. It runs when a
-/// loop registers its port. (Their socket pairs closed as the loops let go of their [`Reader`].)
+/// loop registers its port. (Their pipes closed as the loops let go of their [`Reader`].)
 ///
 /// Only the ports of the loops this thread ran, or whose thread exited: a loop says it is closed
 /// as its `close()` starts, and the futures of another thread's loop, freed here, could free its
@@ -703,9 +705,11 @@ fn create_port<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<
     let shared = Arc::new(Shared { finished: Mutex::new(Vec::new()), wake: OnceLock::new() });
     #[cfg(unix)]
     let (reader, writer) = {
-        let (reader, writer) = UnixStream::pair()?;
-        reader.set_nonblocking(true)?;
-        writer.set_nonblocking(true)?;
+        let (reader, writer) = std::io::pipe()?;
+        // std has no safe way to make a pipe non-blocking; Python's `os` does it.
+        let set_blocking = py.import("os")?.getattr("set_blocking")?;
+        set_blocking.call1((reader.as_raw_fd(), false))?;
+        set_blocking.call1((writer.as_raw_fd(), false))?;
         (reader, writer)
     };
     let port = Bound::new(
@@ -728,7 +732,7 @@ fn create_port<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<
         let callback = Reader { port: port.clone().unbind() };
         match event_loop.call_method1(intern!(py, "add_reader"), (fd, callback)) {
             Ok(_) => {
-                let _ = shared.wake.set(Wake::Socket(Mutex::new(Some(Sockets { reader, writer }))));
+                let _ = shared.wake.set(Wake::Pipe(Mutex::new(Some(Pipe { reader, writer }))));
                 return Ok(port);
             }
             Err(error) if error.is_instance_of::<PyNotImplementedError>(py) => {}
