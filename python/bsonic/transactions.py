@@ -33,6 +33,7 @@ instances.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Self, override
@@ -72,14 +73,16 @@ from bsonic.repository import (
     _applied_unread,
     _compiled,
     _forget,
+    _merge_skips,
     _remember,
     _run_hooks,
+    _union_skips,
     _WrittenIds,
 )
 from bsonic.session import _TRANSACTION_READ_CONCERNS, _TRANSIENT, DEFAULT_TRANSACTION_TIMEOUT
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Container, Sequence
+    from collections.abc import Awaitable, Container, Iterator, Sequence
     from datetime import timedelta
     from types import TracebackType
 
@@ -87,7 +90,7 @@ if TYPE_CHECKING:
     from bsonic.client import Client
     from bsonic.concerns import WriteConcern
     from bsonic.expressions import Condition, RawPipeline, UpdateAction
-    from bsonic.repository import _Prepared
+    from bsonic.repository import HookSkips, _Prepared
     from bsonic.session import Session, TransactionReadConcern
 
 __all__ = ["Transaction"]
@@ -198,6 +201,9 @@ class Transaction:
         self._steps: list[_Step] = []
         self._instances: set[int] = set()
         self._state: Literal["open", "committing", "done"] = "open"
+        # The hooks that the writes registered now skip (see `without_hooks`), and the repositories made for them.
+        self._skip: HookSkips = None
+        self._hookless: dict[Repository[Any], Repository[Any]] = {}
 
     def __len__(self) -> int:
         return len(self._steps)
@@ -237,7 +243,40 @@ class Transaction:
         else:
             repository = self.client.model(type(instance))
         repository._own(instance, method)
+        if self._skip is not None:
+            skipping = self._hookless.get(repository)
+            if skipping is None:
+                skipping = self._hookless[repository] = repository._with_skip(
+                    _union_skips(repository._skip, self._skip)
+                )
+            return skipping
         return repository
+
+    @contextlib.contextmanager
+    def without_hooks(self, *names: str) -> Iterator[None]:
+        """The writes registered in the block skip their instances' hooks: all of them, or those named.
+
+        As :meth:`Repository.without_hooks <bsonic.Repository.without_hooks>` does for the
+        repository's writes: the ``before_*`` and ``after_*`` hooks do not run as the transaction
+        commits, and validators, automatic fields, checks and errors still apply. The block is for
+        the writes of many models, so a name that a model has no hook of skips nothing for it. Blocks
+        nest and add up; writes registered outside the block run their hooks.
+
+        Example::
+
+            async with client.transaction() as tx:
+                tx.create(order)  # its hooks run
+                with tx.without_hooks():
+                    tx.update(account, Account.balance.decrement(10))  # none do
+        """
+        if not all(isinstance(name, str) for name in names):
+            raise TypeError("without_hooks() takes the names of hook methods (strings), or none for every hook")
+        previous, hookless = self._skip, self._hookless
+        self._skip, self._hookless = _merge_skips(previous, names), {}
+        try:
+            yield
+        finally:
+            self._skip, self._hookless = previous, hookless
 
     def _target(self, target: Any, model: type[_Persistence] | None, method: str) -> Repository[Any]:
         """The repository that writes ``target``: an instance's, or that of ``model`` for an id."""
@@ -749,7 +788,9 @@ async def _settle(planned: Sequence[_Planned], written: _Written) -> None:
     hook_errors: list[Exception] = []
     for write in done:  # every instance is final before the first hook runs
         try:
-            await _run_hooks(write.instance, write.info.schema, _AFTER_HOOKS[write.kind], write)
+            await _run_hooks(
+                write.instance, write.info.schema, _AFTER_HOOKS[write.kind], write, skip=write.repository._skip
+            )
         except Exception as problem:  # noqa: BLE001 - raised once every hook ran
             hook_errors.append(problem)
     if hook_errors:
