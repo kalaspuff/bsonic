@@ -67,7 +67,7 @@ class HookContext:
         client: The client.
         session: The session the operation runs in: that of a repository from
             ``session.model(User)``, so that a hook can write in the same session (and in its
-            transaction). ``None`` outside one, and for the writes of a batch or of a
+            transaction). ``None`` outside one, and for the writes of a batch writer or of a
             ``client.transaction()`` block, whose hooks run before and after it sends them.
     """
 

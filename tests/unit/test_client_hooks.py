@@ -1,0 +1,95 @@
+"""The registry of a client's lifecycle hooks (``client.hook()``), without I/O."""
+
+from __future__ import annotations
+
+import dataclasses
+import threading
+from typing import Any
+
+import pytest
+
+import bsonic
+from bsonic import Attr
+from bsonic.hooks import HookContext
+
+
+class Animal(bsonic.Model, collection="unit_hook_animals"):
+    name: Attr[str]
+
+
+class Dog(Animal, entity="dog"):
+    pass
+
+
+class Card(bsonic.Document):
+    name: Attr[str]
+
+
+def nothing(instance: Any, context: HookContext) -> None:
+    pass
+
+
+def other(instance: Any, context: HookContext) -> None:
+    pass
+
+
+def test_the_hooks_of_a_class_are_found_again_after_a_hook_is_added_or_removed() -> None:
+    client = bsonic.Client()
+    hooks = client._hooks
+    assert hooks.points == frozenset()
+    assert hooks.matching("after_save", Dog) == ()
+    remove = client.hook("after_save", Animal, nothing)
+    assert hooks.points == {"after_save"}
+    assert [hook.function for hook in hooks.matching("after_save", Dog)] == [nothing]
+    assert hooks.matching("after_save", Dog) is hooks.matching("after_save", Dog)  # found once
+    client.hook("after_save", None, other)
+    assert [hook.function for hook in hooks.matching("after_save", Dog)] == [nothing, other]
+    assert [hook.function for hook in hooks.matching("after_save", Card)] == []  # no model: not every model
+    remove()
+    assert [hook.function for hook in hooks.matching("after_save", Dog)] == [other]
+    assert hooks.matching("before_save", Dog) == ()
+    assert bsonic.Client()._hooks.matching("after_save", Dog) == ()  # another client's
+
+
+def test_a_decorator_refuses_a_wrong_point_or_model_before_it_takes_the_function() -> None:
+    client = bsonic.Client()
+    with pytest.raises(ValueError, match="unknown hook point"):
+        client.hook("before_insert")  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="model takes a model class"):
+        client.hook("after_save", Card)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="name takes a non-empty string"):
+        client.hook("after_save", None, name=3)  # type: ignore[call-overload]
+    assert client._hooks.hooks == ()
+
+
+def test_the_context_is_frozen() -> None:
+    client = bsonic.Client()
+    context = HookContext("create", Animal, client)
+    assert context.session is None
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        context.operation = "save"  # type: ignore[misc]
+
+
+def test_hooks_added_and_removed_from_threads_leave_the_registry_whole() -> None:
+    client = bsonic.Client()
+    hooks = client._hooks
+    errors: list[BaseException] = []
+
+    def churn() -> None:
+        try:
+            for _ in range(300):
+                remove = client.hook("after_save", Animal, nothing)
+                hooks.matching("after_save", Dog)
+                remove()
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=churn) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert hooks.hooks == ()
+    assert hooks.points == frozenset()
+    assert hooks.matching("after_save", Dog) == ()

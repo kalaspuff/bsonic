@@ -887,7 +887,9 @@ Methods marked `@bsonic.before_save`, `after_save`, `before_update`, `after_upda
 hook that raises aborts the write, an `after_*` one raises after it. Writes by filter and by id run
 no instance hooks, and [`without_hooks()`](#writes-without-hooks) skips them in writes of instances. `@bsonic.after_load` methods (sync) run on every instance built or refilled from
 a stored document: those that reads and queries return, an instance that `refresh()` or `update()`
-refilled, and the documents that deletes and writes by filter return.
+refilled, and the documents that deletes and writes by filter return. [Hooks of the
+client](#hooks-of-the-client) run at the same points, after the model's, for one model or for every
+model.
 
 The decorators stack: a method marked with several runs for each event they name, so one method
 can invalidate a cache after every write:
@@ -1014,7 +1016,7 @@ assert evicted == [grace.id]
 | `operation` | What the write does: `"create"` (also a `save()` of a new instance, which creates it), `"put"`, `"save"`, `"update"` or `"delete"`, the same in a batch or a transaction; `"load"` for `after_load` |
 | `model` | The model of the repository that runs it: `type(instance)` is the instance's own class, a subclass for a [polymorphic model](#polymorphic-models) |
 | `client` | The client |
-| `session` | The session of a repository from `session.model(User)`, so that the hook writes in the same session and its transaction; `None` outside one, and for batches and `client.transaction()` blocks, whose hooks run before and after their writes are sent |
+| `session` | The session of a repository from `session.model(User)`, so that the hook writes in the same session and its transaction; `None` outside one, and for batch writers and `client.transaction()` blocks, whose hooks run before and after their writes are sent |
 
 An outbox is a hook that writes in the session of the write, so that the event and the document
 it tells of commit or abort together:

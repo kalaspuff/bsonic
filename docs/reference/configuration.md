@@ -359,7 +359,7 @@ What a hook of the client is told, as its second argument (frozen).
 | `operation` | required | What the write does: `"create"` (also `save()` of a new instance), `"put"`, `"save"`, `"update"`, `"delete"`, the same in batches and transactions; `"load"` for `after_load` |
 | `model` | required | The model class of the repository that runs the operation |
 | `client` | required | The client |
-| `session` | `None` | The session of a repository from `session.model()`, in which the hook can write; `None` outside one, and for batches and `client.transaction()` blocks |
+| `session` | `None` | The session of a repository from `session.model()`, in which the hook can write; `None` outside one, and for batch writers and `client.transaction()` blocks |
 
 ## `Collection.watch(...)`
 
