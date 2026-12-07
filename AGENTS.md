@@ -103,12 +103,16 @@ middleware, spans, metrics and `collect()` see it ([ADR 0016](docs/adr/0016-obse
 
 **New public name**: `python/bsonic/__init__.py` `__all__` (sorted), docs, tests.
 
-**Renamed or retired API**: keep the old one working for one minor version, decorated with
-`@deprecated("... will be removed in bsonic 0.N: use ...")` from `bsonic._utils` (a
-`DeprecationWarning` at runtime, flagged by type checkers), add it to `DEPRECATED` in
-`scripts/check_consistency.py` (the check fails from the removal version on), test that it warns,
-move the docs, examples and tests to the new API, and note it under `### Deprecated` in
-`CHANGELOG.md`. A change to a stored format keeps reading the old one.
+**Renamed or retired API**: until bsonic's first production user (the port of Carl Oscar's
+backend), a rename or removal may break outright, without a deprecation period: mark the commit and
+the pull request title with `!` (`feat!:`, `refactor!:`) and a `BREAKING CHANGE:` paragraph, move
+the docs, examples and tests to the new API, and give the upgrade in the changelog's upgrade note
+(`**Upgrading from 0.N.** ...` at the top of `[Unreleased]`). After that: keep the old one working
+for one minor version, decorated with `@deprecated("... will be removed in bsonic 0.N: use ...")`
+from `bsonic._utils` (a `DeprecationWarning` at runtime, flagged by type checkers), add it to
+`DEPRECATED` in `scripts/check_consistency.py` (the check fails from the removal version on), test
+that it warns, and note it under `### Deprecated` in `CHANGELOG.md`. Either way, a change to a
+stored format keeps reading the old one.
 
 **Bug fix**: reproduce with a failing test first, fix, keep the test.
 
