@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use bson::{RawBson, RawBsonRef, RawDocumentBuf, rawdoc};
 
+use super::upload::DELETE_BATCH_CHUNKS;
 use super::*;
 use crate::backend::memory::{Fault, MemoryOptions, MemoryStore};
 use crate::backend::{DeleteRequest, FindRequest, Update, UpdateRequest};
@@ -382,7 +383,6 @@ async fn an_unknown_outcome_whose_chunks_were_stored_is_deleted_by_the_abort() {
     assert!(matches!(error.kind, ErrorKind::OutcomeUnknown { .. }), "{error:?}");
     assert_eq!(upload.settle().await, (Stored::Maybe, Stored::No));
     assert_eq!(chunks_of(&bucket, &id(1)).await.len(), 3);
-    assert!(upload.owns_chunks().await.unwrap());
     upload.abort().await.unwrap();
     assert!(chunks_of(&bucket, &id(1)).await.is_empty());
 }
@@ -404,10 +404,61 @@ async fn an_unknown_outcome_never_deletes_the_chunks_of_another_file_with_the_id
     let error = upload.flush().await.unwrap_err();
     assert!(matches!(error.kind, ErrorKind::OutcomeUnknown { .. }), "{error:?}");
     assert_eq!(upload.settle().await.0, Stored::Maybe);
-    // Chunk 0 of the id is the other file's: the upload stored none.
-    assert!(!upload.owns_chunks().await.unwrap());
+    // The abort deletes the chunks the upload sent, by their _ids: none of them is stored.
     upload.abort().await.unwrap();
     assert_eq!(download(&bucket, &existing, None).await, data(30));
+}
+
+#[tokio::test]
+async fn an_abort_in_a_bucket_without_the_unique_index_spares_another_file_with_the_id() {
+    let store = store();
+    let bucket = bucket(&store);
+    let existing = upload(&bucket, id(1), &data(30), 10).await;
+    let upload = bucket.upload(id(1), "again".to_owned(), None, 10, None).unwrap();
+    // Without the unique index of the chunks, its chunks are stored beside the other file's.
+    upload.write(&data(25)).await.unwrap();
+    assert!(upload.finish().unwrap());
+    upload.flush().await.unwrap();
+    assert_eq!(chunks_of(&bucket, &id(1)).await.len(), 6);
+    assert_eq!(upload.settle().await, (Stored::Yes, Stored::No));
+    upload.abort().await.unwrap();
+    assert_eq!(chunks_of(&bucket, &id(1)).await.len(), 3);
+    assert_eq!(download(&bucket, &existing, None).await, data(30));
+}
+
+#[tokio::test]
+async fn an_abort_deletes_many_chunks_in_batches() {
+    let store = store();
+    let bucket = bucket(&store);
+    let upload = bucket.upload(id(1), "a".to_owned(), None, 10, None).unwrap();
+    assert_eq!(DELETE_BATCH_CHUNKS, 100_000);
+    upload.set_delete_batch(5);
+    upload.write(&data(120)).await.unwrap();
+    assert!(upload.finish().unwrap());
+    upload.flush().await.unwrap();
+    assert_eq!(upload.settle().await, (Stored::Yes, Stored::No));
+    upload.discard();
+    assert!(upload.delete_chunks().await.unwrap());
+    assert!(upload.delete_chunks().await.unwrap());
+    assert_eq!(chunks_of(&bucket, &id(1)).await.len(), 2);
+    assert!(!upload.delete_chunks().await.unwrap());
+    assert!(chunks_of(&bucket, &id(1)).await.is_empty());
+    assert_eq!(upload.settle().await, (Stored::No, Stored::No));
+}
+
+#[tokio::test]
+async fn a_write_whose_task_ends_unexpectedly_leaves_an_unknown_outcome_and_wakes_the_waiters() {
+    let store = store();
+    let bucket = bucket(&store);
+    let upload = bucket.upload(id(1), "a".to_owned(), None, 10, None).unwrap();
+    upload.take(&data(30)).unwrap();
+    let error = upload.panicking_write().await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Other);
+    let settled = tokio::time::timeout(Duration::from_secs(5), upload.settle()).await;
+    assert_eq!(settled.unwrap(), (Stored::Maybe, Stored::No));
+    assert_eq!(upload.flush().await.unwrap_err().kind, ErrorKind::InvalidArgument);
+    // The abort runs, and deletes the chunks the upload sent.
+    tokio::time::timeout(Duration::from_secs(5), upload.abort()).await.unwrap().unwrap();
 }
 
 #[tokio::test(start_paused = true)]

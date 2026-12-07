@@ -6,6 +6,7 @@
 //! chunk's document, and from a batch's chunk into a Python `bytes`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bsonic_core::bson::{RawBson, RawDocumentBuf};
 use bsonic_core::gridfs::{Bucket, Download, DownloadError, File, Pieces, Stored, Upload};
@@ -201,20 +202,9 @@ impl PyGridFSUpload {
         )
     }
 
-    /// Whether the chunks stored under the file's id are the upload's (awaitable; a `find` of
-    /// chunk 0): ask before deleting them when the chunks may have been stored (`"maybe"`).
-    #[pyo3(signature = (*, stats = None))]
-    fn owns_chunks<'py>(&self, py: Python<'py>, stats: Option<PyRef<'py, PyCallStats>>) -> PyResult<Bound<'py, PyAny>> {
-        check_process(self.pid, "upload")?;
-        let upload = self.upload.clone();
-        future_into_py_in(
-            py,
-            self.pid,
-            observed(stats, async move { finish(upload.owns_chunks().await, |py, owned| owned.into_py_any(py)) }),
-        )
-    }
-
-    /// Deletes the upload's chunks (awaitable; a `delete_many`).
+    /// Deletes the chunks the upload sent, by their `_id`s, up to 100,000 of them (awaitable; a
+    /// `delete_many`), and returns whether some are left for the next call. It never deletes the
+    /// chunks of another file with the same id.
     #[pyo3(signature = (*, stats = None))]
     fn delete_chunks<'py>(
         &self,
@@ -226,7 +216,7 @@ impl PyGridFSUpload {
         future_into_py_in(
             py,
             self.pid,
-            observed(stats, async move { finish(upload.delete_chunks().await, |py, ()| Ok(py.None())) }),
+            observed(stats, async move { finish(upload.delete_chunks().await, |py, left| left.into_py_any(py)) }),
         )
     }
 }
@@ -271,6 +261,8 @@ fn pieces_list(py: Python<'_>, pieces: Pieces) -> PyResult<Py<PyAny>> {
 pub struct PyGridFSDownload {
     /// `None` once it is closed, or a read of it was cancelled or failed (which closes it).
     download: Arc<tokio::sync::Mutex<Option<Download>>>,
+    /// Set by `close()`: a read still running when it came closes the download as it ends.
+    closed: Arc<AtomicBool>,
     id: RawBson,
     pid: u32,
 }
@@ -322,7 +314,8 @@ impl PyGridFSDownload {
                 };
                 let rest = if more {
                     let download = Arc::new(tokio::sync::Mutex::new(Some(download)));
-                    Py::new(py, PyGridFSDownload { download, id, pid })?.into_any()
+                    Py::new(py, PyGridFSDownload { download, closed: Arc::new(AtomicBool::new(false)), id, pid })?
+                        .into_any()
                 } else {
                     drop_elsewhere(download);
                     py.None()
@@ -339,12 +332,22 @@ impl PyGridFSDownload {
     fn next_chunks<'py>(&self, py: Python<'py>, stats: Option<PyRef<'py, PyCallStats>>) -> PyResult<Bound<'py, PyAny>> {
         check_process(self.pid, "download")?;
         let download = Arc::clone(&self.download);
+        let closed = Arc::clone(&self.closed);
         let id = self.id.clone();
         let reading = async move {
             let mut guard = download.lock().await;
             // Taken out while it reads: a read that is cancelled drops it, which closes it.
             let Some(mut current) = guard.take() else { return Deferred::new(|py| Ok(py.None())) };
+            if closed.load(Ordering::Acquire) {
+                drop_elsewhere(current);
+                return Deferred::new(|py| Ok(py.None()));
+            }
             let next = current.next().await;
+            // A close() that came while it read: it closes the download now, and reads nothing more.
+            if closed.load(Ordering::Acquire) {
+                drop_elsewhere(current);
+                return Deferred::new(|py| Ok(py.None()));
+            }
             if next.is_ok() && !current.is_exhausted() {
                 *guard = Some(current);
             } else {
@@ -369,8 +372,9 @@ impl PyGridFSDownload {
     }
 
     /// Closes the download: its cursor is closed on the server (in the background), and later
-    /// reads return `None`.
+    /// reads return `None`. A read still running closes it when it ends, and returns `None`.
     fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         if let Ok(mut guard) = self.download.try_lock()
             && let Some(download) = guard.take()
         {
