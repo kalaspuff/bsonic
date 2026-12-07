@@ -28,7 +28,9 @@ def errors(
     change: bsonic.ChangeDecodeError,
     invalidated: bsonic.ChangeStreamInvalidatedError,
     invalid: bsonic.ValidationError,
+    cursor: bsonic.InvalidCursorError,
 ) -> None:
+    assert isinstance(cursor, ValueError)  # a bad cursor is also a ValueError, for code that caught that
     assert_type(error.retryable, bool)
     assert_type(error.code, int | None)
     assert_type(error.code_name, str | None)

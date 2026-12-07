@@ -661,8 +661,21 @@ async def articles_after(cursor: str | None) -> tuple[list[Article], str | None]
 A cursor is text bsonic wrote that holds the sort values of the page's last document: it can move the
 page, never change the filter, but it is **not signed**: do not use one to authorize anything, and
 do not give one to a client that may not see the sort field's values (it shows them). A cursor that
-bsonic did not write raises `ValueError` (`after(): this is not a page cursor bsonic wrote`), which a
-handler answers with a 422. `page()` also refuses sorts on `secret=True` fields and on fields whose
+bsonic did not write, or one of another order, raises `bsonic.InvalidCursorError` (a `ValueError`; the message never holds the
+cursor), which a handler answers with a 400 or a 422:
+
+<!-- check -->
+```python
+async def articles_after_checked(cursor: str | None) -> tuple[list[Article], str | None]:
+    query = Article.find().sort(Article.created_at.desc()).page_size(20)
+    try:
+        page = await query.after(cursor).page()  # after(None) starts from the first page
+    except bsonic.InvalidCursorError:
+        raise LookupError("bad cursor") from None  # in FastAPI: raise HTTPException(400, "bad cursor")
+    return page.items, page.cursor
+```
+
+`page()` also refuses sorts on `secret=True` fields and on fields whose
 values MongoDB sorts across types (`str | int`, `Any`).
 
 Do not offer `skip()` that a client can set without a bound: `skip=10_000_000` is a request that
