@@ -136,7 +136,8 @@ validates a value once, when it is set.
 a changed field takes 101 µs against MongoEngine's 145 µs, since both are one command and every command costs the client about 70 µs of CPU
 whatever it does ([#138](https://github.com/kalaspuff/bsonic/issues/138)). The delete row sends
 `deleteOne` (`returning=False`), as the others do; `delete()` by default asks the server for the
-deleted document and decodes it, which costs about 4 µs of CPU more ([#141](https://github.com/kalaspuff/bsonic/issues/141)). The gaps are largest where the other ODMs build or
+deleted document and decodes it, which costs more: timed side by side in one process (documents of
+10 fields, the same server), `delete(id)` took 88 µs of CPU and `delete(id, returning=False)` 84 µs ([#141](https://github.com/kalaspuff/bsonic/issues/141)). The gaps are largest where the other ODMs build or
 check many objects: 100,000 documents take bsonic 232 ms, Beanie 1,655 ms and MongoEngine 3,348 ms.
 
 Measured in December 2026 with bsonic 0.2.0 (built with `--profile dist`), PyMongo 4.20.2,
@@ -149,8 +150,9 @@ method are those of the tables above. The update row changes the age of an insta
 read, and saves it (reading is not timed; Beanie's `set()` takes 252 µs of CPU, 306 µs per call,
 against 311 µs and 365 µs of `save_changes()`); the delete row deletes documents that were
 inserted before the round, with `delete(id, returning=False)` in bsonic, and was measured again in
-the same way when that came (three runs that agreed within 2%; `delete(id)` had taken 87 µs of CPU
-and 137 µs per call). Your machine will differ: the ratios are what to compare.
+the same way when that came (three runs that agreed within 2%). Before, it timed `delete(id)`: 87 µs
+of CPU and 137 µs per call, in runs of another day, so the 6 µs between the two rows is not all
+`returning=False`'s; the side-by-side timing above is what it saves. Your machine will differ: the ratios are what to compare.
 
 ```sh
 python scripts/mongodb.py run -- uv run --with pymongo --with pydantic --with mongoengine \
