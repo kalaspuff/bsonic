@@ -946,7 +946,8 @@ class GridFSUpload[I]:
     async def close(self) -> GridFSFile[I]:
         """Writes the last chunks and the files document, which makes the file visible, and returns the file.
 
-        Closing again returns the file.
+        Closing again returns the file. A close that is cancelled leaves what the upload wrote, which
+        :meth:`abort` deletes (``async with`` and :meth:`GridFSBucket.upload` abort it).
         """
         if self._file is not None:
             return self._file
@@ -978,13 +979,10 @@ class GridFSUpload[I]:
                 "delete_one", bucket._files, lambda stats: core.delete_file(stats=stats), session=session
             )
             self._file = None
-        owned = chunks == "yes"
-        if chunks == "maybe":
-            owned = await client._call(
-                "find_one", bucket._chunks, lambda stats: core.owns_chunks(stats=stats), session=session
-            )
-        if owned:
-            await client._call(
+        # The chunks it sent, by their _ids (never another file's), 100,000 per delete.
+        left = chunks != "no"
+        while left:
+            left = await client._call(
                 "delete_many", bucket._chunks, lambda stats: core.delete_chunks(stats=stats), session=session
             )
 
@@ -1014,7 +1012,12 @@ class GridFSUpload[I]:
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
     ) -> None:
         if exc is None:
-            await self.close()
+            try:
+                await self.close()
+            except BaseException as error:
+                # Cancelled while it wrote the last chunks or the files document: it is aborted.
+                await self._abort_after(error)
+                raise
         else:
             await self._abort_after(exc)
 

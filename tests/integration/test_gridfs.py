@@ -508,6 +508,55 @@ async def test_an_upload_closed_by_its_block_or_aborted_by_its_error(bucket: bso
     assert await counts(bucket) == (0, 0)
 
 
+async def test_an_upload_cancelled_while_its_block_closes_it_is_aborted(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("closing")
+    await bucket.ensure_indexes()
+
+    async def block() -> None:
+        async with bucket.open_upload("closing") as upload:
+            await upload.write(data(3 * CHUNK))  # less than a batch: the end of the block writes it
+
+    async with fail_points.fail(["insert"], blockConnection=True, blockTimeMS=500):
+        await cancel_once_held(block(), fail_points)
+    # The abort waited for the insert the server held, and deleted its chunks.
+    assert await counts(bucket) == (0, 0)
+
+
+async def test_an_abort_spares_another_file_of_the_id_in_a_bucket_without_indexes(
+    client: bsonic.Client, database: bsonic.Database
+) -> None:
+    # A file another tool stored, in a bucket without the unique index of the chunks.
+    bucket = client.database(database.name).gridfs("unindexed")
+    content = data(3 * CHUNK)
+    file_id = bsonic.ObjectId()
+    await bucket.files.insert_one(
+        {"_id": file_id, "length": len(content), "chunkSize": CHUNK, "uploadDate": datetime.now(UTC)}
+    )
+    await bucket.chunks.insert_many(
+        [{"files_id": file_id, "n": n, "data": content[n * CHUNK : (n + 1) * CHUNK]} for n in range(3)]
+    )
+    release = asyncio.Event()
+
+    async def source() -> AsyncIterator[bytes]:
+        yield data(9 * MIB)  # stored beside the other file's chunks
+        await release.wait()
+        yield b"never"
+
+    task = asyncio.ensure_future(bucket.upload("again", source(), id=file_id))
+    await wait_for(lambda: _more_chunks_than(bucket, 3))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await counts(bucket) == (1, 3)
+    assert await bucket.read(file_id) == content
+
+
+async def _more_chunks_than(bucket: bsonic.GridFSBucket[Any], count: int) -> bool:
+    return await bucket.chunks.count_documents({}) > count
+
+
 # ---- downloads ------------------------------------------------------------------------------
 
 
@@ -554,6 +603,24 @@ async def test_a_closed_download_reads_nothing_more(bucket: bsonic.GridFSBucket[
     await unopened.close()
     with pytest.raises(bsonic.ShutdownError, match="closed"):
         await unopened.open()
+
+
+async def test_a_download_closed_while_it_reads_reads_nothing_more(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("closed")
+    file_id = await bucket.upload("big", data(20 * MIB), chunk_size=MIB)
+    # In a session, no batch is read ahead: the test reads the next one itself.
+    async with client.start_session() as session, bucket.download(file_id, session=session) as download:
+        core = download._core
+        assert core is not None
+        async with fail_points.fail(["getMore"], blockConnection=True, blockTimeMS=300):
+            reading = asyncio.ensure_future(core.next_chunks())
+            await fail_points.entered()
+            core.close()
+            # The read that was running when it closed ends the download.
+            assert await reading is None
+        assert await core.next_chunks() is None
 
 
 # ---- telemetry, sessions and transactions ----------------------------------------------------

@@ -47,14 +47,15 @@ A file may be far larger than memory, and an upload may be cancelled (a client t
 * **A partial file is never visible, and a cancelled upload removes its chunks.** The files
   document is written last, once every chunk was acknowledged, so a reader never finds a file
   whose chunks are not all there. An upload whose source raises, or that is cancelled, is aborted:
-  its chunks are deleted (`delete_many` by `files_id`, with `$eq`), and its files document if it
-  may have been written (by its id and its `uploadDate`, never another file's). Its writes run in
-  tasks of their own in the core, so a cancellation leaves them running to their end and the abort
-  knows what they stored; it waits for one still running, and runs in a task of its own that a
-  second cancellation leaves running. A chunk write whose outcome is unknown may have been refused
-  because the id is another file's: the abort deletes the chunks only when chunk 0 of the id is the
-  upload's (or there is none), since ordered batches that start at chunk 0 give every chunk of an
-  id to the upload that stored chunk 0. A write that fails is not cleaned up, as the specification
+  the chunks it sent are deleted, by their `_id`s (and `files_id`, with `$eq`), and its files
+  document if it may have been written (by its id and its `uploadDate`). Neither ever deletes what
+  another file of the same id stored: a write refused because the id is taken, a write whose outcome
+  is unknown, or chunks stored beside another file's in a bucket without the unique index of the
+  chunks (made by another tool) leave that file as it was. The upload keeps the `_id`s of the
+  chunks it sent (12 bytes a chunk) for this, and deletes them 100,000 per command. Its writes run
+  in tasks of their own in the core, so a cancellation leaves them running to their end and the
+  abort knows what they stored; it waits for one still running, and runs in a task of its own that
+  a second cancellation leaves running. A write that fails is not cleaned up, as the specification
   asks (the failure that stopped it would likely stop the cleanup too): its chunks stay, orphaned,
   which no download finds without a files document, and `delete(id)` removes them. An abort that
   fails adds a note to the error the upload raises.
