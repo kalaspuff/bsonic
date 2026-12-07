@@ -128,3 +128,13 @@ def test_text_that_only_quotes_auto_is_left_to_strawberry() -> None:
         kind: Literal["auto", "Private"] | Missing = "auto"  # noqa: F821
 
     assert [field.name for field in Quoting.__strawberry_definition__.fields if field.name == "kind"] == ["kind"]
+
+
+def test_a_name_in_the_class_body_does_not_hide_the_modules_type() -> None:
+    @bsonic_strawberry.type(model=Note)
+    class Shadowing:
+        text: strawberry.auto
+        note: Note | None = None  # `Note` is the module's model, not what the class body assigns below
+        Note = None
+
+    assert Shadowing.__annotations__["note"] == (Note | None)

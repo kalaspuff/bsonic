@@ -133,13 +133,13 @@ def _resolve_strings(cls: builtins.type[Any], annotations: dict[str, Any], scope
 
     Strawberry's pydantic integration decides which fields are ``strawberry.auto`` or private by
     looking at the annotations as they are, where a module with the future import has text. Names
-    resolve in the module of the class, then the scope that declares it (a function's variables),
-    then the class body. Text that cannot be evaluated yet (a type declared further down the
-    module) stays text for Strawberry to resolve, unless it mentions ``auto`` or ``Private``, which
-    must be read now.
+    resolve in the scope that declares the class (a function's variables), then the module of the
+    class, then the class body, as ``typing.get_type_hints`` finds them. Text that cannot be
+    evaluated yet (a type declared further down the module) stays text for Strawberry to resolve,
+    unless it names ``auto`` or ``Private``, which must be read now.
     """
     module = sys.modules.get(cls.__module__)
-    namespace = {**(vars(module) if module is not None else {}), **scope, **vars(cls)}
+    namespace = {**vars(cls), **(vars(module) if module is not None else {}), **scope}
     for name, annotation in list(annotations.items()):
         if not isinstance(annotation, str):
             continue
