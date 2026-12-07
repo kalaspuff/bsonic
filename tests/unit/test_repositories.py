@@ -1047,3 +1047,67 @@ async def test_a_page_cursor_is_of_the_collation_its_query_had(client: bsonic.Cl
     late = keys.after(_encode_cursor(plain, bytes(encode({"name": "a", "_id": ObjectId()}))))
     with pytest.raises(ValueError, match=r"call sort\(\) and collation\(\) before after\(\)"):
         late.collation(FOLDED)._filter()
+
+
+class Notified(bsonic.Model, collection="notified"):
+    name: Attr[str]
+
+    @bsonic.before_save
+    @bsonic.after_save
+    def welcome(self) -> None: ...
+
+    @bsonic.after_delete
+    def goodbye(self) -> None: ...
+
+    @bsonic.after_load
+    def loaded(self) -> None: ...
+
+
+class Plain(bsonic.Model, collection="plain"):
+    name: Attr[str]
+
+
+def test_without_hooks_makes_a_repository_that_skips_hooks_and_leaves_the_first_as_it_was(
+    client: bsonic.Client,
+) -> None:
+    notified = client.model(Notified)
+    every = notified.without_hooks()
+    assert every is not notified
+    assert type(every) is type(notified)
+    assert (notified._skip, every._skip) == (None, True)
+    assert every.collection.full_name == notified.collection.full_name
+    assert every.without_hooks() is every  # skipping every hook again changes nothing
+    assert every.without_hooks("welcome") is every  # nor does naming one of them
+    assert repr(every) == f"<Repository Notified @ {every.collection.full_name} without hooks>"
+    named = notified.without_hooks("welcome")
+    assert named._skip == frozenset({"welcome"})
+    assert named.without_hooks("goodbye")._skip == frozenset({"welcome", "goodbye"})
+    assert named.without_hooks()._skip is True
+    assert "without hooks welcome" in repr(named)
+    assert client.model(Notified)._skip is None
+    # The clone writes its instances as its own: they are bound to it.
+    assert every._binding == (("_bsonic_repo", every),)
+
+
+def test_without_hooks_refuses_names_that_are_no_write_hooks(client: bsonic.Client) -> None:
+    notified = client.model(Notified)
+    with pytest.raises(
+        ValueError, match=r"without_hooks\('wellcome'\).*no before_\* or after_\* hook.*goodbye, welcome"
+    ):
+        notified.without_hooks("wellcome")
+    with pytest.raises(ValueError, match=r"loaded is an after_load hook"):
+        notified.without_hooks("loaded")
+    with pytest.raises(ValueError, match="it has no write hooks"):
+        client.model(Plain).without_hooks("welcome")
+    with pytest.raises(ValueError, match="no before_"):
+        notified.without_hooks("welcome", "nothing")
+    with pytest.raises(TypeError, match="names of hook methods"):
+        notified.without_hooks(1)  # type: ignore[arg-type]
+
+
+def test_a_session_repository_and_one_with_options_keep_skipping(client: bsonic.Client) -> None:
+    every = client.model(Notified).without_hooks()
+    assert every.with_options(read_preference="secondary")._skip is True
+    session = client.start_session()
+    assert every._within(session)._skip is True
+    assert every._within(session)._outside()._skip is True

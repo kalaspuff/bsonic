@@ -26,6 +26,10 @@ async def writers(client: bsonic.Client, account: Account, cart: Cart) -> None:
         assert_type(writer, BatchWriter)
         assert_type(writer.create(Cart()), None)
         assert_type(writer.put(cart), None)
+        with writer.without_hooks("audit"):
+            assert_type(writer.delete(cart), None)
+        with writer.without_hooks():
+            writer.create(Cart())
         assert_type(writer.save(account, condition=Account.balance >= 0), None)
         assert_type(writer.update(account, Account.balance.decrement(4), condition=Account.owner == "ada"), None)
         assert_type(writer.update(cart, bsonic.raw_pipeline([{"$set": {"items": []}}]), upsert=True), None)
@@ -67,6 +71,7 @@ async def refused(client: bsonic.Client, account: Account) -> None:
     batch.create("ada")  # type: ignore[arg-type]
     batch.update(account, Account.balance.decrement(1), upsert="yes")  # type: ignore[arg-type]
     client.batch_writer(ordered=1)  # type: ignore[arg-type]
+    batch.without_hooks(1)  # type: ignore[arg-type]
     client.batch_writer(write_concern="majority")  # type: ignore[arg-type]
     accounts = client.model(Account)
     await accounts.batch_create([Cart()])  # type: ignore[list-item]

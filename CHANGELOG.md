@@ -27,6 +27,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ([ADR 0038](docs/adr/0038-delete-rules-of-references.md),
   [#142](https://github.com/kalaspuff/bsonic/issues/142)).
 
+- **`repo.without_hooks()`**: a repository whose writes of instances skip the `before_*` and
+  `after_*` hooks (`create`, `put`, `save`, `update`, `delete` and the `batch_*` methods), or only
+  the hook methods it names (`repo.without_hooks("send_welcome")`), for backfills, imports and
+  repairs that must not send emails or evict caches. Validators, automatic fields, version and
+  unique checks, the rules across the fields of an update and every error still apply, and
+  `after_load` hooks still run. A name that is no write hook of the model raises `ValueError`.
+  Batch writers and transactions have `with batch.without_hooks():` and `with tx.without_hooks():`
+  for the writes queued in the block ([#152](https://github.com/kalaspuff/bsonic/issues/152)).
+
 - **`Query.collation()`, `allow_disk_use()`, `read_preference()` and `await Query.explain()`**
   (and `Collection.explain()`): a model query can use its own collation index
   (`Contact.find(client, Contact.name == "ada").collation({"locale": "en", "strength": 2})` is a
