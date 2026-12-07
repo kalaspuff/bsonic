@@ -30,6 +30,12 @@ use crate::error::{Error, Result};
 const RESUMABLE_CHANGE_STREAM_ERROR: &str = "ResumableChangeStreamError";
 /// The cursor is gone from the server (it was killed, or the server restarted).
 const CURSOR_NOT_FOUND: i32 = 43;
+/// The codes after which the change streams specification resumes a stream whose error has no
+/// label: the server's state changed under the cursor (a failover, a shutdown, a stale shard
+/// version) or the network failed. MongoDB 9.0 answers the `getMore` of a stream on a primary
+/// that stepped down with `InterruptedDueToReplStateChange` (11602) and no label (#209).
+const RESUMABLE_CODES: [i32; 17] =
+    [6, 7, 63, 89, 91, 133, 150, 189, 234, 262, 9001, 10107, 11600, 11602, 13388, 13435, 13436];
 
 /// An open change stream.
 #[derive(Debug)]
@@ -198,13 +204,15 @@ impl ChangeStreamPort for DriverChangeStream {
 
 /// Whether a change stream can be opened again after `error`: one that is not the server's (a
 /// network error, no server to select), the cursor gone from the server, or a server error
-/// labelled as resumable (a failover, a shutdown).
+/// labelled as resumable or of a code the specification resumes after (a failover, a shutdown).
 fn resumable(error: &mongodb::error::Error) -> bool {
     if error.contains_label(RESUMABLE_CHANGE_STREAM_ERROR) {
         return true;
     }
     match error.kind.as_ref() {
-        DriverErrorKind::Command(command) => command.code == CURSOR_NOT_FOUND,
+        DriverErrorKind::Command(command) => {
+            command.code == CURSOR_NOT_FOUND || RESUMABLE_CODES.contains(&command.code)
+        }
         DriverErrorKind::Io(_)
         | DriverErrorKind::ConnectionPoolCleared { .. }
         | DriverErrorKind::ServerSelection { .. } => true,
@@ -368,5 +376,26 @@ mod tests {
         );
         let plain = change_stream_stage(&WatchTarget::Database("app".into()), &WatchRequest::default(), None).unwrap();
         assert_eq!(plain, bson::doc! { "$changeStream": {} });
+    }
+
+    fn server_error(code: i32) -> mongodb::error::Error {
+        let command: mongodb::error::CommandError = bson::deserialize_from_document(bson::doc! {
+            "code": code, "codeName": "Code", "errmsg": "the server's message",
+        })
+        .expect("a command error");
+        mongodb::error::Error::from(DriverErrorKind::Command(command))
+    }
+
+    #[test]
+    fn streams_resume_after_the_errors_of_a_failover_with_or_without_a_label() {
+        // A primary that stepped down answers getMore with 11602 and no label (MongoDB 9.0, #209).
+        assert!(resumable(&server_error(11602)));
+        for code in [10107, 13435, 189, 91, 133, CURSOR_NOT_FOUND] {
+            assert!(resumable(&server_error(code)), "{code}");
+        }
+        // Errors of the request, and of a stream that cannot go on, end it.
+        for code in [2, 9, 13, 280, 286] {
+            assert!(!resumable(&server_error(code)), "{code}");
+        }
     }
 }
