@@ -1279,7 +1279,7 @@ def test_copies_keep_the_values_and_do_not_run_factories_again() -> None:
     booking = Stay(start=JAN_1, days=3)
     assert copy.copy(booking).end == booking.end
     assert copy.deepcopy(booking).label == "3 days"
-    changed = copy.replace(booking, days=10)  # the other fields stay as they are, as pydantic's model_copy
+    changed = booking.__replace__(days=10)  # the other fields stay as they are, as pydantic's model_copy
     assert (changed.days, changed.end) == (10, booking.end)
 
 
@@ -1289,7 +1289,7 @@ def test_a_class_with_an_init_of_its_own_calls_the_factory_the_same_way() -> Non
         b: Attr[int] = field(default_factory=lambda values: values["a"] * 3)
 
         def __init__(self, a: int) -> None:
-            super().__init__(a=a)
+            super().__init__(a=a)  # pyrefly: ignore[unexpected-keyword]
 
     assert Custom(4).b == 12
 

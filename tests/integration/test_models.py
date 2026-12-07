@@ -655,3 +655,13 @@ async def test_a_default_that_takes_the_earlier_values_is_read_from_documents_th
     assert read.ends_at == made.ends_at
     await collection.update_one({"_id": made.id}, {"$set": {"months": 3}})
     assert (await repository.get_or_raise(made.id)).ends_at == datetime(2026, 4, 1, tzinfo=UTC)
+
+
+async def test_an_upsert_whose_default_reads_a_field_it_does_not_know_says_so(models: bsonic.Client) -> None:
+    repository = models.model(Plan)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    with pytest.raises(ValueError, match=r"upsert of Plan: the default of ends_at reads 'starts_at'.*set_on_insert"):
+        await repository.update(bsonic.ObjectId(), Plan.starts_at.set(start), upsert=True)
+    new_id = bsonic.ObjectId()  # naming the field the default derives from lets the upsert insert
+    await repository.update(new_id, Plan.starts_at.set(start), Plan.ends_at.set_on_insert(start), upsert=True)
+    assert (await repository.get_or_raise(new_id)).ends_at == start

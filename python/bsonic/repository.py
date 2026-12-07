@@ -2296,6 +2296,7 @@ class Repository[M: _Persistence]:
                     "action, put an equality on the whole field in the filter, or create the document first"
                 )
         inserts: dict[str, Any] = {}
+        known: dict[str, Any] = {}  # the values of the fields before this one, for defaults that take them
         for spec in schema.fields.values():
             if spec.stored in touched or spec.role in ("updated_at", "version"):
                 continue
@@ -2306,7 +2307,7 @@ class Repository[M: _Persistence]:
             if value is MISSING and spec.role == "id":  # an upsert by filter: a new id, as the constructor makes
                 info = spec.info
                 if info.default_factory is not None:
-                    value = info.default_factory()
+                    value = info.default_factory({}) if info.factory_values else info.default_factory()  # type: ignore[call-arg]
                 elif info.default is not MISSING:
                     value = info.default
                 else:
@@ -2323,7 +2324,20 @@ class Repository[M: _Persistence]:
                     )
                 if how == "empty":
                     continue
-                value = payload[0] if how == "value" else payload[0]()
+                if how == "value":
+                    value = payload[0]
+                elif how == "factory_values":
+                    try:
+                        value = payload[0](dict(known))
+                    except KeyError as error:
+                        raise ValueError(
+                            f"upsert of {cls.__name__}: the default of {spec.name} reads {error}, whose value the "
+                            f"write does not know: give {spec.name} with an action "
+                            f"({cls.__name__}.{spec.name}.set_on_insert(...)) or create the document first"
+                        ) from None
+                else:
+                    value = payload[0]()
+            known[spec.name] = value
             inserts[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}")
         entity = _options(cls).entity
         if entity is not None:
