@@ -70,6 +70,17 @@ testing · limits of this release.
     does not implement it refuses with `UnsupportedFeatureError`: run those tests against a server
     (`--bsonic-uri` or `BSONIC_TEST_URI`, a database of its own per test). Write no fixtures for
     clients or databases, and call nothing "to make sure the collection exists".
+11. **Porting code from another ODM: these differ without an error** (each has its fix and a
+    checked example in the moving guide, "Traps that change data or results without an error"):
+    `ref.id` is the target's stored `_id` even when the target has a field named `id`; a `Ref` never
+    equals the instance it refers to, and models compare field by field (an id-based `__eq__` and
+    `__hash__` go in a base class, at the cost of equal-by-id for stale copies); `model_dump_json()`
+    gives a `Ref` as its id, never the nested document; a content hash over "every field but
+    these" changes when a field is added (`include=` the fields); indexes exist only after
+    `client.ensure_indexes()` (and `verify_indexes()` at start-up checks it ran); saving never
+    cascades, so save each changed instance, in `client.transaction()` when they must change
+    together (saving the document that holds a reference loses the changes made to the document it
+    refers to).
 
 ## 2. A complete program
 

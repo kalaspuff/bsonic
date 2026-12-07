@@ -19,7 +19,7 @@ Read the usage guide first; it ships with the package (`bsonic guide`) and alway
 - [Application patterns](docs/guides/patterns.md): migrations that run once, job queue, soft deletes, tenants, counters, caches, evolving data
 - [Constraints and concurrency](docs/guides/constraints-and-concurrency.md): unique values, versions, conditions, immutable fields, idempotency, transactions
 - [Deployment](docs/guides/deployment.md): clients and forks, pool and timeouts, TLS and Atlas, authentication, limits, production checklist
-- [Moving from another ODM](docs/guides/moving-from-another-odm.md): mapping table and step-by-step plan from PyMongo, Motor or a pydantic-based ODM
+- [Moving from another ODM](docs/guides/moving-from-another-odm.md): mapping table, step-by-step plan and the traps that change results without an error, from PyMongo, Motor or a pydantic-based ODM
 
 ## Reference
 
