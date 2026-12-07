@@ -405,6 +405,16 @@ def _forget(instance: Any) -> None:
         object.__setattr__(instance, "_bsonic_unresolved", None)
 
 
+async def _remove(collection: Collection, filter: dict[str, Any], returning: bool) -> bytes | bool | None:
+    """Deletes the document ``filter`` matches: its bytes (``findAndModify``), or ``True`` (``deleteOne``).
+
+    ``None`` or ``False``: it matched nothing (gone, or its version or condition does not hold).
+    """
+    if returning:
+        return await collection._find_and_modify_raw(filter)
+    return (await collection.delete_one(filter)).deleted_count > 0
+
+
 @contextlib.contextmanager
 def _sending(write: _Prepared, method: str) -> Generator[None]:
     """Around the request of a write: an instance remembers a write whose outcome is unknown, or that was cancelled.
@@ -2388,6 +2398,7 @@ class Repository[M: _Persistence]:
 
     # ---- deletes ---------------------------------------------------------------------------------
 
+    @overload
     async def delete(
         self,
         target: Any,
@@ -2396,14 +2407,42 @@ class Repository[M: _Persistence]:
         condition: Condition | bool | None = None,
         rules: bool = True,
         atomic: bool = True,
+        returning: Literal[True] = True,
         **shard_key: Any,
-    ) -> M | None:
+    ) -> M | None: ...
+    @overload
+    async def delete(
+        self,
+        target: Any,
+        /,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[False],
+        **shard_key: Any,
+    ) -> bool: ...
+    async def delete(
+        self,
+        target: Any,
+        /,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: bool = True,
+        **shard_key: Any,
+    ) -> M | bool | None:
         """Deletes one document and returns it as it was, or ``None`` when it was gone already.
 
         ``target`` is an instance of the model (its version is checked when it was read; it is no
         longer loaded afterwards, so ``save()`` would create it again) or an id, with the values of
         the model's shard key fields as keywords (``delete(order_id, customer_id=...)``), which
-        MongoDB 7.0 needs.
+        MongoDB 7.0 needs unless ``returning=False``. It is ``findAndModify``, which returns the
+        document; ``returning=False`` sends ``deleteOne`` instead, which costs less, and returns
+        whether it deleted the document::
+
+            await users.delete(user_id, returning=False)  # True, or False when it was gone already
 
         When fields of other models refer to the model and declare a delete rule
         (``field(on_delete=...)``), the delete applies them in one transaction with it (the
@@ -2419,7 +2458,14 @@ class Repository[M: _Persistence]:
             atomic: Apply them in a transaction with the delete. ``False`` applies them without
                 one, for a standalone server: the checks of ``"deny"`` first, then the delete,
                 then the other rules, and a failure part way leaves what was written.
+            returning: ``False`` sends ``deleteOne`` and returns ``True``, or ``False`` when the
+                document was gone already: nothing is read or decoded (no ``after_load`` hooks).
+                Hooks, checks and rules are those of the default.
             shard_key: The values of the shard key's fields, for a delete by id.
+
+        Returns:
+            The document as it was (an instance that is not loaded), or ``None`` when it was gone
+            already; with ``returning=False``, whether the delete deleted it.
 
         Raises:
             VersionConflictError: Another writer changed the instance's document since it was read.
@@ -2434,31 +2480,38 @@ class Repository[M: _Persistence]:
             planned = self._plan_delete(target, condition, shard_key, "delete")
             instance = planned.instance
             if instance is not None and await self._settle(instance, "delete") == "done":
-                return None
+                return None if returning else False
             # (Inlined: a model that no rule refers to pays two attribute reads, not a call.)
             ruled = rules and (self._rules or self._rules_at is not _rules._generation)
             applied = self._delete_rules(planned.cls) if ruled else ()
+            data: bytes | bool | None
             if applied:
-                data, write = await _rules.delete_one(self, planned, applied, atomic=atomic)
+                data, write = await _rules.delete_one(self, planned, applied, atomic=atomic, returning=returning)
             else:
                 write = await self._prepare_delete(planned)
                 assert write.filter is not None
-                await self._check_shard_key(write.filter, "delete", instance=instance is not None)
-                with _sending(write, "delete"):
-                    data = await self.collection._find_and_modify_raw(write.filter)
-            if data is None:
+                if returning:
+                    await self._check_shard_key(write.filter, "delete", instance=instance is not None)
+                with _sending(write, "delete"):  # (not through _remove: a coroutine less for each delete)
+                    if returning:
+                        data = await self.collection._find_and_modify_raw(write.filter)
+                    else:
+                        data = (await self.collection.delete_one(write.filter)).deleted_count > 0
+            if not data:
                 if instance is not None and (settled := await self._settle(instance, "delete")) is not None:
                     # Its earlier write was applied since: done, or this one goes on from there.
                     if settled == "done":
-                        return None
-                    return await self.delete(instance, condition=condition, rules=rules, atomic=atomic)
+                        return None if returning else False
+                    return await self.delete(
+                        instance, condition=condition, rules=rules, atomic=atomic, returning=returning
+                    )
                 refusal = await write.refusal("delete")
                 if not isinstance(refusal, DocumentNotFoundError):
                     raise refusal
                 if instance is not None:
                     _forget(instance)  # the document is gone, and what was unresolved with it
-                return None
-            deleted = self._deleted(data)
+                return None if returning else False
+            deleted = self._deleted(data) if data is not True else True
             if instance is not None:
                 _forget(instance)
                 object.__setattr__(instance, "_bsonic_raw", None)

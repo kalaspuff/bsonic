@@ -10,6 +10,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **`delete(..., returning=False)`**: `repo.delete(instance or id, returning=False)` and
+  `instance.delete(returning=False)` send `deleteOne` rather than `findOneAndDelete` and return
+  whether they deleted the document (`False` when it was gone already), for callers that only want
+  it gone. The version check, `condition=`, the `before_delete`/`after_delete` hooks and the delete
+  rules of references are those of `delete()`, whose default of returning the deleted document is
+  unchanged ([#141](https://github.com/kalaspuff/bsonic/issues/141)).
+
 - **Delete rules of references**: `field(on_delete="cascade" | "nullify" | "pull" | "deny")` on a
   field of references (and `bsonic.OnDelete(...)` in a pydantic model's `Annotated`) says what a
   delete of the document it refers to does to the documents that hold it; `"ignore"`, the default,

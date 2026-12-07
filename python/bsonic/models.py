@@ -1814,20 +1814,46 @@ class _Persistence:
         """
         return await _repository_of(self, "save").save(self, condition=condition)
 
+    @overload
     async def delete(
-        self, *, condition: Condition | bool | None = None, rules: bool = True, atomic: bool = True
-    ) -> Self | None:
+        self,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[True] = True,
+    ) -> Self | None: ...
+    @overload
+    async def delete(
+        self,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[False],
+    ) -> bool: ...
+    async def delete(
+        self,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: bool = True,
+    ) -> Self | bool | None:
         """Deletes the document (``repository.delete``) and returns it as it was, or ``None``.
 
         The delete rules of the references to it (``field(on_delete=...)``) apply with it, in a
         transaction: ``rules=False`` deletes it without them, ``atomic=False`` applies them
-        without a transaction (a standalone server).
+        without a transaction (a standalone server). ``returning=False`` sends ``deleteOne``, which
+        costs less, and returns whether it deleted the document.
 
         Raises:
             RuntimeError: No repository read or wrote the instance, and no client is set.
             ReferencedError: A reference to it says ``on_delete="deny"`` (nothing is deleted).
         """
-        return await _repository_of(self, "delete").delete(self, condition=condition, rules=rules, atomic=atomic)
+        return await _repository_of(self, "delete").delete(
+            self, condition=condition, rules=rules, atomic=atomic, returning=returning
+        )
 
     async def update(
         self, *actions: UpdateAction | RawPipeline, condition: Condition | bool | None = None, upsert: bool = False

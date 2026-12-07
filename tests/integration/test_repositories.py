@@ -574,6 +574,31 @@ async def test_delete_returns_the_deleted_document(models: bsonic.Client) -> Non
     assert await users.delete(ada.id) is None
 
 
+async def test_delete_without_returning_sends_delete_and_says_whether_it_deleted(models: bsonic.Client) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    stale = await users.get_or_raise(ada.id)
+    await ada.increment(User.visits)
+    with pytest.raises(bsonic.VersionConflictError):
+        await stale.delete(returning=False)  # the version it was read with is in the filter
+    with pytest.raises(bsonic.ConditionalCheckFailedError):
+        await ada.delete(condition=User.visits == 0, returning=False)
+    with pytest.raises(bsonic.ConditionalCheckFailedError):
+        await users.delete(ada.id, condition=User.visits == 0, returning=False)
+    assert stale.is_loaded
+    with bsonic.collect() as seen:
+        assert await ada.delete(returning=False) is True
+    assert [record.command for record in seen.records] == ["delete"]
+    assert not ada.is_loaded
+    assert await users.get(ada.id) is None
+    assert await ada.delete(returning=False) is False  # gone already
+    await ada.save()  # no longer loaded: creates it again
+    with bsonic.collect() as seen:
+        assert await users.delete(ada.id, returning=False) is True
+    assert [record.command for record in seen.records] == ["delete"]
+    assert await users.delete(ada.id, returning=False) is False
+
+
 # ---- writes by filter ----------------------------------------------------------------------------
 
 
@@ -709,6 +734,12 @@ async def test_one_method_runs_for_each_event_its_stacked_hook_decorators_name(m
         await frozen.delete()
     assert (await stored(models, Cached, frozen.id))["name"] == "x"
     assert frozen.evictions == ["x"]
+    with pytest.raises(ValueError, match="frozen"):
+        await frozen.delete(returning=False)
+    assert (await stored(models, Cached, frozen.id))["name"] == "x"
+    frozen.name = "x"
+    assert await frozen.delete(returning=False) is True
+    assert frozen.evictions == ["x", "x"]  # after_delete runs with the instance, as without returning=False
 
 
 # ---- queries -------------------------------------------------------------------------------------
@@ -1772,6 +1803,19 @@ async def test_a_cancelled_delete_that_was_applied_returns_none_once_settled(
     assert event.fields["outcome"] == "applied"
     assert ada.is_loaded
     assert await users.delete(ada) is None
+    assert not ada.is_loaded
+    assert await users.get(ada.id) is None
+
+
+async def test_a_cancelled_delete_without_returning_that_was_applied_returns_false_once_settled(
+    models: bsonic.Client, fail_points: FailPoints
+) -> None:
+    users = models.model(User)
+    ada = await users.create(User(email="ada@example.com", name="Ada"))
+    event = await cancelled_after_sending(models, fail_points, "delete", lambda: users.delete(ada, returning=False))
+    assert event.fields["outcome"] == "applied"
+    assert ada.is_loaded
+    assert await users.delete(ada, returning=False) is False  # its earlier delete deleted it
     assert not ada.is_loaded
     assert await users.get(ada.id) is None
 

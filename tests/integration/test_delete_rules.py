@@ -208,6 +208,15 @@ async def by_id(client: bsonic.Client, author: Author) -> Any:
     return await client.model(Author).delete(author.id)
 
 
+async def by_instance_not_returning(client: bsonic.Client, author: Author) -> Any:
+    assert await author.delete(returning=False) is True
+    assert await author.delete(returning=False) is False  # gone: its rules applied once
+
+
+async def by_id_not_returning(client: bsonic.Client, author: Author) -> Any:
+    assert await client.model(Author).delete(author.id, returning=False) is True
+
+
 async def by_filter(client: bsonic.Client, author: Author) -> Any:
     return await client.model(Author).delete_many(Author.id == author.id)
 
@@ -246,6 +255,8 @@ async def in_a_session_transaction(client: bsonic.Client, author: Author) -> Any
 DELETES: list[Delete] = [
     by_instance,
     by_id,
+    by_instance_not_returning,
+    by_id_not_returning,
     by_filter,
     by_query,
     by_find_one_and_delete,
@@ -344,6 +355,9 @@ async def test_atomic_false_applies_the_rules_without_a_transaction(ready: bsoni
     await shelved.applied()
     shelved = await Shelved(ready).make()
     assert await ready.model(Author).find(Author.name == "Ada").delete(atomic=False) == 1
+    await shelved.applied()
+    shelved = await Shelved(ready).make()
+    assert await shelved.author.delete(atomic=False, returning=False) is True
     await shelved.applied()
 
 
