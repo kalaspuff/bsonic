@@ -218,6 +218,13 @@ async def test_a_hook_of_a_model_runs_for_it_and_its_subclasses_and_one_without_
         ("all", "Account", "Account"),
         ("all", "Note", "Note"),
     ]
+    # A hook of a subclass runs on its instances that the base's repository reads, and on no other.
+    loaded: list[str] = []
+    models.hook("after_load", Dog, lambda dog, context: loaded.append(dog.name), name="dogs_loaded")
+    assert len(await pets.find().all()) == 4
+    assert sorted(loaded) == ["fido", "rex"]
+    assert await models.model(Cat).find().all()
+    assert sorted(loaded) == ["fido", "rex"]
 
 
 async def test_a_before_hook_that_raises_aborts_the_write(

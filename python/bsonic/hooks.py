@@ -102,7 +102,7 @@ class _ClientHooks:
     change, never part of it.
     """
 
-    __slots__ = ("_lock", "_matches", "hooks", "points")
+    __slots__ = ("_lock", "_matches", "_reaches", "hooks", "points")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -110,6 +110,7 @@ class _ClientHooks:
         #: The points that have at least one hook.
         self.points: frozenset[str] = frozenset()
         self._matches: dict[tuple[str, type], tuple[_Hook, ...]] = {}
+        self._reaches: dict[tuple[str, type], bool] = {}
 
     def add(self, hook: _Hook) -> Callable[[], None]:
         """Registers ``hook``, and returns the function that removes it (removing it twice does nothing)."""
@@ -129,6 +130,7 @@ class _ClientHooks:
         self.hooks = hooks
         self.points = frozenset(hook.point for hook in hooks)
         self._matches = {}
+        self._reaches = {}
 
     def matching(self, point: str, cls: type) -> tuple[_Hook, ...]:
         """The hooks of ``point`` that run for instances of ``cls``, in the order they were registered."""
@@ -144,6 +146,18 @@ class _ClientHooks:
                 hook
                 for hook in self.hooks
                 if hook.point == point and (model if hook.model is None else issubclass(cls, hook.model))
+            )
+        return found
+
+    def reaches(self, point: str, model: type) -> bool:
+        """Whether hooks of ``point`` may run on what a repository of ``model`` reads (it, or its subclasses)."""
+        reaches = self._reaches
+        found = reaches.get((point, model))
+        if found is None:
+            found = reaches[(point, model)] = any(
+                hook.point == point
+                and (hook.model is None or issubclass(model, hook.model) or issubclass(hook.model, model))
+                for hook in self.hooks
             )
         return found
 

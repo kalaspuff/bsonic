@@ -853,7 +853,7 @@ async def _settle(planned: Sequence[_Planned], written: _Written) -> None:
                     repository._refill(instance, data)
                 except DocumentDecodeError as error:
                     raise _applied_unread(error, "update() in a transaction") from error
-                if repository._loads or "after_load" in repository._hooks.points:
+                if repository._loading():
                     _after_load(instance, repository)
         else:
             assert write.document is not None

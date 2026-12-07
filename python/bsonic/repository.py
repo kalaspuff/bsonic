@@ -103,7 +103,7 @@ if TYPE_CHECKING:
     from bsonic.client import Client
     from bsonic.collection import Collection
     from bsonic.concerns import ReadConcern, ReadPreference, ReadPreferenceMode, WriteConcern
-    from bsonic.hooks import HookOperation
+    from bsonic.hooks import HookOperation, _Hook
     from bsonic.results import BatchWriteResult, UpdateResult
     from bsonic.types import Timestamp
 
@@ -799,6 +799,12 @@ class Repository[M: _Persistence]:
                 f"{name!r}, neither a method nor a hook of the client ({hint})"
             )
 
+    def _loading(self) -> bool:
+        """Whether its reads run ``after_load`` hooks: the model's, or the client's for it or a subclass."""
+        return self._loads or (
+            "after_load" in self._hooks.points and self._hooks.reaches("after_load", self.model_class)
+        )
+
     def _hook_context(self, operation: str) -> HookContext:
         """What the client's hooks are told of an operation of this repository (made once per operation)."""
         context = self._contexts.get(operation)
@@ -958,7 +964,7 @@ class Repository[M: _Persistence]:
             instance = _core.decode_model(self._plan, data, bind=self._binding)
         except DocumentDecodeError as error:
             instance = self._upgraded(data, error)
-        if self._loads or "after_load" in self._hooks.points:
+        if self._loading():
             _after_load(instance, self)
         return instance
 
@@ -986,7 +992,7 @@ class Repository[M: _Persistence]:
             instance = self._upgraded(data, error)
             object.__setattr__(instance, "_bsonic_raw", None)
             object.__setattr__(instance, "_bsonic_repo", None)
-        if self._loads or "after_load" in self._hooks.points:
+        if self._loading():
             _after_load(instance, self)
         return instance
 
@@ -1048,9 +1054,8 @@ class Repository[M: _Persistence]:
             instances = _core.decode_models(self._plan, batch, errors=failures, **options)
             if failures:
                 instances = self._recover(batch, instances, dict(failures), policy, read)
-        if self._loads or "after_load" in self._hooks.points:
-            for instance in instances:
-                _after_load(instance, self)
+        if self._loading():
+            _after_loads(instances, self)
         return instances
 
     def _recover(
@@ -1203,7 +1208,7 @@ class Repository[M: _Persistence]:
             )
         self._refill(instance, data)
         _forget(instance)
-        if self._loads or "after_load" in self._hooks.points:
+        if self._loading():
             _after_load(instance, self)
         return instance
 
@@ -1377,7 +1382,9 @@ class Repository[M: _Persistence]:
             raise _partial_refused(instance, method)
         kind = self._kind(cls)
         schema = kind.schema
-        if "before_save" in schema.hooks or "before_save" in self._hooks.points:
+        if "before_save" in schema.hooks or (
+            "before_save" in self._hooks.points and self._hooks.matching("before_save", type(instance))
+        ):
             await _run_hooks(instance, schema, "before_save", skip=self._skip, repository=self, operation="create")
         if schema.validators:
             _run_validators(instance, schema)
@@ -1404,7 +1411,9 @@ class Repository[M: _Persistence]:
             raise await write.duplicate(error, method) from error
         _forget(instance)
         self._written(instance, write.document, write.stamps)
-        if "after_save" in write.info.schema.hooks or "after_save" in self._hooks.points:
+        if "after_save" in write.info.schema.hooks or (
+            "after_save" in self._hooks.points and self._hooks.matching("after_save", type(instance))
+        ):
             await _run_hooks(instance, write.info.schema, "after_save", write, skip=self._skip, repository=self)
         return instance
 
@@ -1432,7 +1441,9 @@ class Repository[M: _Persistence]:
                 raise await self._duplicate(write.cls, write.id_value, error) from error
             _forget(instance)
             self._written(instance, write.document, write.stamps)
-            if "after_save" in write.info.schema.hooks or "after_save" in self._hooks.points:
+            if "after_save" in write.info.schema.hooks or (
+                "after_save" in self._hooks.points and self._hooks.matching("after_save", type(instance))
+            ):
                 await _run_hooks(instance, write.info.schema, "after_save", write, skip=self._skip, repository=self)
             return instance
 
@@ -1441,7 +1452,9 @@ class Repository[M: _Persistence]:
         if _read_as(instance) & _PARTIAL:
             raise _partial_refused(instance, method)
         kind = self._kind(cls)
-        if "before_save" in kind.schema.hooks or "before_save" in self._hooks.points:
+        if "before_save" in kind.schema.hooks or (
+            "before_save" in self._hooks.points and self._hooks.matching("before_save", type(instance))
+        ):
             await _run_hooks(instance, kind.schema, "before_save", skip=self._skip, repository=self, operation="put")
         if kind.schema.validators:
             _run_validators(instance, kind.schema)
@@ -1512,7 +1525,9 @@ class Repository[M: _Persistence]:
                 raise await write.refusal("save")
             _forget(instance)
             self._written(instance, write.document, write.stamps)
-            if "after_save" in write.info.schema.hooks or "after_save" in self._hooks.points:
+            if "after_save" in write.info.schema.hooks or (
+                "after_save" in self._hooks.points and self._hooks.matching("after_save", type(instance))
+            ):
                 await _run_hooks(instance, write.info.schema, "after_save", write, skip=self._skip, repository=self)
             return instance
 
@@ -1537,7 +1552,9 @@ class Repository[M: _Persistence]:
             return await self._prepare_create(instance, method, queued)
         kind = self._kind(cls)
         schema = kind.schema
-        if "before_save" in schema.hooks or "before_save" in self._hooks.points:
+        if "before_save" in schema.hooks or (
+            "before_save" in self._hooks.points and self._hooks.matching("before_save", type(instance))
+        ):
             await _run_hooks(instance, schema, "before_save", skip=self._skip, repository=self, operation="save")
         if schema.validators:
             _run_validators(instance, schema)
@@ -1754,7 +1771,7 @@ class Repository[M: _Persistence]:
             edits = self._edits_since(instance, info, data, method)
             _forget(instance)
             self._refill(instance, data)
-            if self._loads or "after_load" in self._hooks.points:
+            if self._loading():
                 _after_load(instance, self)
             for name, value in edits.items():  # the caller's changes since the update, still to be saved
                 object.__setattr__(instance, name, value)
@@ -1970,7 +1987,8 @@ class Repository[M: _Persistence]:
                 _forget(instance)
             if data is None:  # returning=False: the instance is left as it was
                 if instance is not None and (
-                    "after_update" in write.info.schema.hooks or "after_update" in self._hooks.points
+                    "after_update" in write.info.schema.hooks
+                    or ("after_update" in self._hooks.points and self._hooks.matching("after_update", type(instance)))
                 ):
                     await _run_hooks(
                         instance, write.info.schema, "after_update", write, skip=self._skip, repository=self
@@ -1982,9 +2000,11 @@ class Repository[M: _Persistence]:
                 self._refill(instance, data)
             except DocumentDecodeError as error:
                 raise _applied_unread(error, "update()") from error
-            if self._loads or "after_load" in self._hooks.points:
+            if self._loading():
                 _after_load(instance, self)
-            if "after_update" in write.info.schema.hooks or "after_update" in self._hooks.points:
+            if "after_update" in write.info.schema.hooks or (
+                "after_update" in self._hooks.points and self._hooks.matching("after_update", type(instance))
+            ):
                 await _run_hooks(instance, write.info.schema, "after_update", write, skip=self._skip, repository=self)
             return instance
 
@@ -2043,7 +2063,9 @@ class Repository[M: _Persistence]:
             self._check_unwritten(write, queued)
         if instance is not None:
             _refuse_read_only(instance, "update")
-            if "before_update" in kind.schema.hooks or "before_update" in self._hooks.points:
+            if "before_update" in kind.schema.hooks or (
+                "before_update" in self._hooks.points and self._hooks.matching("before_update", type(instance))
+            ):
                 await _run_hooks(
                     instance, kind.schema, "before_update", skip=self._skip, repository=self, operation="update"
                 )
@@ -2555,7 +2577,9 @@ class Repository[M: _Persistence]:
             if instance is not None:
                 _forget(instance)
                 object.__setattr__(instance, "_bsonic_raw", None)
-                if "after_delete" in write.info.schema.hooks or "after_delete" in self._hooks.points:
+                if "after_delete" in write.info.schema.hooks or (
+                    "after_delete" in self._hooks.points and self._hooks.matching("after_delete", type(instance))
+                ):
                     await _run_hooks(
                         instance, write.info.schema, "after_delete", write, skip=self._skip, repository=self
                     )
@@ -2644,7 +2668,9 @@ class Repository[M: _Persistence]:
         instance = write.instance
         if instance is not None:
             kind = write.info
-            if "before_delete" in kind.schema.hooks or "before_delete" in self._hooks.points:
+            if "before_delete" in kind.schema.hooks or (
+                "before_delete" in self._hooks.points and self._hooks.matching("before_delete", type(instance))
+            ):
                 await _run_hooks(
                     instance, kind.schema, "before_delete", skip=self._skip, repository=self, operation="delete"
                 )
@@ -3180,15 +3206,36 @@ def _decoded(plan: Any, data: bytes) -> Any:
 
 def _after_load(instance: Any, repository: Repository[Any]) -> None:
     """Runs the ``after_load`` hooks of the instance's model, then those of the repository's client."""
-    for hook in _schema(instance).hooks.get("after_load", ()):
-        _loaded(hook(instance), instance, hook.__name__)
-    hooks = repository._hooks
-    if "after_load" in hooks.points:
-        found = hooks.matching("after_load", type(instance))
-        if found:
-            context = repository._hook_context("load")
-            for entry in found:
-                _loaded(entry.function(instance, context), instance, entry.name)
+    _after_loads((instance,), repository)
+
+
+def _after_loads(instances: Iterable[Any], repository: Repository[Any]) -> None:
+    """Runs the ``after_load`` hooks of each instance: its model's, then the client's (found once per class).
+
+    Raises:
+        TypeError: A hook returned an awaitable: ``after_load`` hooks are synchronous.
+    """
+    found: dict[type, tuple[Sequence[Callable[[Any], Any]], tuple[_Hook, ...]]] = {}
+    registry = repository._hooks
+    context: HookContext | None = None
+    for instance in instances:
+        cls = type(instance)
+        hooks = found.get(cls)
+        if hooks is None:
+            client = registry.matching("after_load", cls) if "after_load" in registry.points else ()
+            hooks = found[cls] = (_schema(instance).hooks.get("after_load", ()), client)
+        own, client = hooks
+        for hook in own:
+            result = hook(instance)
+            if result is not None:
+                _loaded(result, instance, hook.__name__)
+        if client:
+            if context is None:
+                context = repository._hook_context("load")
+            for entry in client:
+                result = entry.function(instance, context)
+                if result is not None:
+                    _loaded(result, instance, entry.name)
 
 
 def _loaded(result: Any, instance: Any, name: str) -> None:

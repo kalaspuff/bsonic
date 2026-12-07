@@ -21,6 +21,10 @@ class Dog(Animal, entity="dog"):
     pass
 
 
+class Cat(Animal, entity="cat"):
+    pass
+
+
 class Card(bsonic.Document):
     name: Attr[str]
 
@@ -93,3 +97,15 @@ def test_hooks_added_and_removed_from_threads_leave_the_registry_whole() -> None
     assert hooks.hooks == ()
     assert hooks.points == frozenset()
     assert hooks.matching("after_save", Dog) == ()
+
+
+def test_a_hook_reaches_the_reads_of_its_model_its_bases_and_its_subclasses() -> None:
+    client = bsonic.Client()
+    hooks = client._hooks
+    client.hook("after_load", Dog, nothing)
+    assert hooks.reaches("after_load", Dog)
+    assert hooks.reaches("after_load", Animal)  # a repository of Animal reads dogs
+    assert not hooks.reaches("after_load", Cat)
+    assert not hooks.reaches("after_save", Dog)
+    client.hook("after_load", None, other)
+    assert hooks.reaches("after_load", Cat)

@@ -442,7 +442,13 @@ async def write_batch(
     hook_errors: list[Exception] = []
     for write in done:  # every instance is final before the first hook runs
         point = _AFTER[write.kind]
-        if write.instance is not None and (point in write.info.schema.hooks or point in write.repository._hooks.points):
+        if write.instance is not None and (
+            point in write.info.schema.hooks
+            or (
+                point in write.repository._hooks.points
+                and write.repository._hooks.matching(point, type(write.instance))
+            )
+        ):
             try:
                 await _run_hooks(
                     write.instance,
