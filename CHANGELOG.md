@@ -22,7 +22,9 @@ is given (it was refused when written); a document over 16 MiB raises `DocumentT
 `PydanticModel.model_validate({"_id": ...})` raises rather than ignore the key; a write of a model
 that holds a `Ref` to an instance never written is refused; a `float` field refuses an `int` a
 double cannot hold exactly, and an `Enum` field a value of another type than its members'; and
-`after()` raises `InvalidCursorError`, still a `ValueError`.
+`after()` raises `InvalidCursorError`, still a `ValueError`; a document with a string that is not
+valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, which
+`on_decode_error()` covers) where the read raised `InvalidResponseError`.
 
 ### Features
 
