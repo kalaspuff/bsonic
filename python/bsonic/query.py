@@ -1271,7 +1271,11 @@ class Query[M: _Persistence]:
         return ids
 
     async def exists(self) -> bool:
-        """Whether any document matches (``False`` for ``limit(0)``, without a request)."""
+        """Whether a document matches, after those ``skip()`` passes over (``False`` for ``limit(0)``: no request).
+
+        ``skip()`` applies as it does to :meth:`count`: ``query.skip(n).exists()`` says whether more
+        than ``n`` documents match.
+        """
         if self._empty():
             return False
         if self._filtering():
@@ -1284,6 +1288,7 @@ class Query[M: _Persistence]:
         data = await self._repository.collection._find_one_raw(
             self._filter(),
             projection={"_id": 1},
+            skip=self._skip,  # a document after the skipped ones, as count() counts them
             hint=self._hint,
             max_time=self._max_time,
             collation=self._collation,
