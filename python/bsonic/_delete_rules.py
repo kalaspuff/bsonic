@@ -707,6 +707,7 @@ async def delete_one(
     if not atomic:
         write = await prepare()
         assert write.filter is not None
+        write.rules_after = True  # an unknown outcome leaves them to the delete that finds it applied
         applying = Applying(client, session, "delete", write.cls)
         await applying.plan(write.cls, [write.id_value])
         await applying.check_denies()

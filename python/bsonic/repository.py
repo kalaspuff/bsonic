@@ -312,6 +312,8 @@ class _Prepared:
     #: References that the actions of an update hold to instances never written, as ``(path, instance)``
     #: (checked again when the write is prepared: a batch or a transaction may write them by then).
     unwritten: list[tuple[str, Any]] = dataclasses.field(default_factory=list)
+    #: A delete whose rules are written after it, without a transaction (``atomic=False``).
+    rules_after: bool = False
 
     def request(self, database: str, name: str) -> BulkWriteSpec:
         """The write as ``CoreClient.bulk_write`` takes it, to the collection ``name`` of ``database``.
@@ -395,6 +397,8 @@ class _Unresolved:
     cancelled: bool = False
     #: The hooks the write skipped (:meth:`Repository.without_hooks`): settling it runs the others' ``after_*``.
     skip: HookSkips = None
+    #: A delete that writes its rules after it (``atomic=False``): found applied, its rules are written then.
+    rules_after: bool = False
 
 
 @dataclass(slots=True)
@@ -455,6 +459,7 @@ def _remember(write: _Prepared, *, cancelled: bool = False) -> None:
         bool(write.conditions or write.guards),
         cancelled,
         write.repository._skip,
+        write.rules_after,
     )
     object.__setattr__(instance, "_bsonic_unresolved", unresolved)
 
@@ -1861,7 +1866,13 @@ class Repository[M: _Persistence]:
         return "applied"
 
     async def _settled_hooks(self, instance: Any, settling: _Settling) -> None:
-        """Runs the ``after_*`` hooks of the instance's earlier write, which :meth:`_settled` found applied."""
+        """Runs the ``after_*`` hooks of the instance's earlier write, which :meth:`_settled` found applied.
+
+        A delete that writes its rules after it (``atomic=False``) and whose outcome was unknown
+        wrote none: they are written first, as that delete would have before its hooks.
+        """
+        if settling.unresolved.rules_after:
+            await self._settled_rules(instance)
         await _run_hooks(
             instance,
             settling.info.schema,
@@ -2686,6 +2697,27 @@ class Repository[M: _Persistence]:
                         instance, write.info.schema, "after_delete", write, skip=self._skip, repository=self
                     )
             return deleted
+
+    async def _settled_rules(self, instance: Any) -> None:
+        """Applies the delete rules of ``instance``, whose earlier ``atomic=False`` delete was found applied.
+
+        Such a delete writes its rules after the delete, so one whose outcome was unknown wrote
+        none. Its ``"deny"`` rules were checked before it: the document is gone.
+        """
+        cls = type(instance)
+        if not self._delete_rules(cls):
+            return
+        deleted = f"the {cls.__name__} document was deleted by an earlier delete whose outcome was unknown"
+        applying = _rules.Applying(self.client, self.session, "delete", cls)
+        try:
+            await applying.plan(cls, [_get(instance, self._id_name)])
+        except Exception as error:
+            error.add_note(
+                f"atomic=False: {deleted}, and its delete rules were not applied (the references to it may "
+                "remain); apply them by hand, or delete with atomic=True on a replica set"
+            )
+            raise
+        await _rules._write_after(applying, deleted)
 
     def _plan_delete(
         self, target: Any, condition: Condition | bool | None, shard_key: Mapping[str, Any], method: str

@@ -16,6 +16,7 @@ from typing import Annotated, Any
 import pytest
 
 import bsonic
+import bsonic.testing
 from bsonic import Attr, Ref, field
 from bsonic._delete_rules import rules_for
 from bsonic.testing import MemoryStore, memory_client
@@ -471,6 +472,59 @@ def test_import_models_imports_a_package_with_its_submodules(tmp_path: Path, mon
             del sys.modules[name]
 
 
+# ---- a delete found applied -----------------------------------------------------------------------
+
+
+async def test_an_atomic_false_delete_whose_answer_was_lost_applies_its_rules_once_found_applied() -> None:
+    async with memory_client() as client:
+        writers, novels, notes = client.model(Writer), client.model(Novel), client.model(Note)
+        ada = await writers.create(Writer(name="Ada"))
+        novel = await novels.create(Novel(writer=Ref(ada)))
+        note = await notes.create(Note(writer=Ref(ada)))
+        # The delete is applied and its answer lost (every retry's too): the rules, which an
+        # atomic=False delete writes after it, never ran.
+        bsonic.testing.inject_fault(client, commands="delete", lose_response=True, times=None)
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await writers.delete(ada, atomic=False, returning=False)
+        bsonic.testing.clear_faults(client)
+        assert await writers.get(ada.id) is None
+        assert await novels.get(novel.id) is not None
+        # The instance's next delete finds it applied, and applies its rules then.
+        assert await writers.delete(ada, atomic=False, returning=False) is True
+        assert await novels.get(novel.id) is None
+        assert (await notes.get_or_raise(note.id)).writer is None
+
+
+async def test_a_delete_found_applied_writes_its_rules_before_its_hooks_and_only_those_it_asked_for() -> None:
+    async with memory_client() as client:
+        writers, novels = client.model(Writer), client.model(Novel)
+
+        def fails(instance: Any, context: bsonic.HookContext) -> None:
+            raise RuntimeError("the cache is down")
+
+        client.hook("after_delete", Writer, fails)
+        ada = await writers.create(Writer(name="Ada"))
+        novel = await novels.create(Novel(writer=Ref(ada)))
+        bsonic.testing.inject_fault(client, commands="delete", lose_response=True, times=None)
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await writers.delete(ada, atomic=False, returning=False)
+        bsonic.testing.clear_faults(client)
+        with pytest.raises(RuntimeError, match="the cache is down"):
+            await writers.delete(ada, atomic=False, returning=False)
+        assert await novels.get(novel.id) is None  # written before the hook that raised
+
+        # A delete without its rules (rules=False) leaves them unwritten, whatever the next call says.
+        grace = await writers.create(Writer(name="Grace"))
+        kept = await novels.create(Novel(writer=Ref(grace)))
+        bsonic.testing.inject_fault(client, commands="delete", lose_response=True, times=None)
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await writers.delete(grace, rules=False, returning=False)
+        bsonic.testing.clear_faults(client)
+        with pytest.raises(RuntimeError, match="the cache is down"):
+            await writers.delete(grace, atomic=False, returning=False)
+        assert await novels.get(kept.id) is not None
+
+
 async def test_a_rule_that_fails_after_a_delete_without_a_transaction_says_the_document_was_deleted() -> None:
     client = memory_client(store=MemoryStore(topology="standalone"))
     writers = client.model(Writer)
@@ -553,3 +607,21 @@ async def test_a_find_one_and_delete_without_a_transaction_whose_rule_fails_says
     with pytest.raises(bsonic.CommandError) as raised:
         await writers.find_one_and_delete(Writer.name == "Ada", atomic=False)
     assert any("the Writer document was deleted, and its delete rules" in note for note in raised.value.__notes__)
+
+
+async def test_a_rule_that_fails_on_a_settled_delete_says_the_document_was_deleted() -> None:
+    async with memory_client() as client:
+        writers = client.model(Writer)
+        ada = await writers.create(Writer(name="Ada"))
+        await client.model(Note).create(Note(writer=Ref(ada)))
+        bsonic.testing.inject_fault(client, commands="delete", lose_response=True, times=None)
+        with pytest.raises(bsonic.WriteOutcomeUnknownError):
+            await writers.delete(ada, atomic=False, returning=False)
+        bsonic.testing.clear_faults(client)
+        bsonic.testing.inject_fault(client, commands="update", error=2)  # the nullify of the note
+        with pytest.raises(bsonic.CommandError) as raised:
+            await writers.delete(ada, atomic=False, returning=False)
+        assert any(
+            "deleted by an earlier delete whose outcome was unknown, and its delete rules" in note
+            for note in raised.value.__notes__
+        )
