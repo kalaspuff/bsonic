@@ -857,7 +857,7 @@ async with avatars.download(file_id) as download:  # opens it, closes it at the 
     # or: file = await download.open(), then iterate, close() in a finally (a streamed response)
 latest = await avatars.read_by_name("ada.png", revision=-1)
 files = await avatars.find({"metadata.user": {"$eq": user_id}}, sort={"uploadDate": -1}).to_list()
-newest: bsonic.GridFSFile[bsonic.ObjectId] | None = await avatars.get(file_id)  # typed by the bucket's id type
+record: bsonic.GridFSFile[bsonic.ObjectId] = await avatars.get(file_id)  # GridFSFileNotFoundError when missing
 await avatars.rename(file_id, "ada-2.png")
 await avatars.delete(file_id)
 reports = client.gridfs("reports", id_type=str)  # ids of another type: given to upload(id=...)
