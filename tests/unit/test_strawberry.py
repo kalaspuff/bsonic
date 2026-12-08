@@ -263,6 +263,9 @@ class Task(bsonic.PydanticModel, collection="gql_tasks"):
     several: Statuses = pydantic.Field(default_factory=list)
     annotated: typing.Annotated[Status, "doc"] = "todo"
     options: list[Literal["x", "y"]] = pydantic.Field(default_factory=list)
+    level: Literal[1, 2] = 1
+    flag: Literal[True] = True
+    mixed: Literal["a", 1] = "a"
 
 
 @pytest.mark.parametrize("name", ["status", "plain", "maybe", "several", "annotated", "options"])
@@ -277,6 +280,27 @@ def test_a_literal_field_as_auto_is_refused_with_what_to_write_instead(name: str
     with pytest.raises(TypeError, match=rf"Task\.{name} is a Literal.*declare it `{name}: str`") as caught:
         decorator(model=Task)(Declared)
     assert "enum" in str(caught.value)
+    shown = {"status": "Status", "several": "Statuses", "options": "list[typing.Literal['x', 'y']]"}.get(name)
+    if shown:  # the annotation as written (an alias by its name), not the name of the type that holds it
+        assert f"is a Literal ({shown})" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "advice"),
+    [
+        ("level", "declare it `level: int`"),
+        ("flag", "declare it `flag: bool`"),
+        ("mixed", "declare it with the type of its values"),
+    ],
+)
+def test_the_advice_for_a_literal_of_other_values_is_not_str(name: str, advice: str) -> None:
+    class Declared:
+        __annotations__ = {name: strawberry.auto}
+
+    with pytest.raises(TypeError, match=rf"Task\.{name} is a Literal") as caught:
+        bsonic_strawberry.type(model=Task)(Declared)
+    assert advice in str(caught.value)
+    assert "`str`" not in str(caught.value)
 
 
 def test_all_fields_refuses_a_literal_field_too_and_a_field_declared_by_hand_is_left_alone() -> None:
@@ -295,6 +319,9 @@ def test_all_fields_refuses_a_literal_field_too_and_a_field_declared_by_hand_is_
         several: list[str]
         annotated: str
         options: list[str]
+        level: int
+        flag: bool
+        mixed: str
 
     printed = str(strawberry.Schema(query=_query_of(ByHand)))
     assert "  status: String!\n" in printed

@@ -125,13 +125,20 @@ def _refuse_literal(model: builtins.type[Any], name: str, annotation: Any) -> No
     literal = _literal_in(annotation)
     if literal is None:
         return
-    shown = f"{annotation!r}" if literal is annotation else f"{getattr(annotation, '__name__', annotation)}"
+    values = typing.get_args(literal)
+    kinds = {value.__class__ for value in values}
+    plain = next(iter(kinds)).__name__ if len(kinds) == 1 and kinds <= {str, int, bool} else None
+    declare = (
+        f"declare it `{name}: {plain}` (the same shape with {plain} for an optional or a list; to_pydantic() still "
+        "refuses the values the model does not allow), or "
+        if plain
+        else "declare it with the type of its values, or "
+    )
     raise TypeError(
-        f"bsonic.strawberry: {model.__qualname__}.{name} is a Literal ({shown}), which strawberry.auto cannot give a "
-        "GraphQL type: GraphQL has no Literal, and Strawberry would fail when the schema is built, naming the type "
-        f"it cannot read. In the Strawberry type, declare it `{name}: str` (to_pydantic() still refuses the values "
-        "the model does not allow), or make the model's field an enum.Enum, which Strawberry turns into a "
-        "GraphQL enum."
+        f"bsonic.strawberry: {model.__qualname__}.{name} is a Literal ({annotation!r}), which strawberry.auto cannot "
+        "give a GraphQL type: GraphQL has no Literal, and Strawberry would fail when the schema is built, naming "
+        f"the type it cannot read. In the Strawberry type, {declare}make the model's field an enum.Enum, which "
+        "Strawberry turns into a GraphQL enum."
     )
 
 
