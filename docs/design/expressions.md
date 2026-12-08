@@ -153,13 +153,14 @@ Checked on a prototype that pyright, mypy and pyrefly agree on
 | Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=` of paths and expressions | `$eq`, ..., in `$expr` |
 | Conditions in expressions | `Order.qty >= 100`, `&`, `\|`, `~` inside `expr.cond()` | `$gte`, `$and`, `$or`, `$not` |
 
-Two of them differ from Python's operators, which is why they are not operators of paths:
+Division and the remainder need care that Python's operators do not:
 
 * **A zero divisor is an error of the command**, not of one document: `$divide` by zero fails with
-  code 16608 ("can't $divide by zero") and `$mod` with 16610, so `Order.price / Order.qty > 10` in
-  `find()` or `update_many()` fails as a whole on one document whose `qty` is 0. A constant zero
-  divisor is refused when the expression is built; a divisor that may be zero takes a branch that
-  never divides, which MongoDB does not evaluate:
+  code 2 ("can't $divide by zero"; 4848401 in MongoDB 8.0's slot-based engine) and `$mod` with
+  16610 (5733415 of a `Decimal`), so `Order.price / Order.qty > 10` in `find()` or `update_many()`
+  fails as a whole on one document whose `qty` is 0. A constant zero divisor is refused when the
+  expression is built; a divisor that may be zero takes a branch that never divides, which
+  MongoDB does not evaluate:
   `expr.cond(Order.qty != 0, then=Order.price / Order.qty, otherwise=0.0)`. The guide says so.
 * **`$mod` takes the sign of the dividend** (`-7 mod 3` is `-1`, where Python's `-7 % 3` is `2`), so
   it is `expr.mod()`, documented as MongoDB's remainder, rather than `%` of paths, which would
