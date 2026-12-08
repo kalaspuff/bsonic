@@ -8,9 +8,9 @@ Status: Accepted
 kept for what they refuse and for the order of a hinted one, and only a write by `_id` read its one
 document through the index of `_id`. A `$in` also compared each value of a document with every value
 of its list. A command with a `$in` of 1,000 values against a collection of 100,000 documents cost
-about 100 million comparisons, 870 ms on the release build; an `atomic=False` delete whose cascade
+about 100 million comparisons, 850 to 860 ms on the release build; an `atomic=False` delete whose cascade
 deletes 50,000 documents sends its reads and deletes in chunks of 1,000 ids, which grew with the
-square of the cascade: 10 s, against about 1.2 s on a local `mongod`
+square of the cascade: 10.3 s, against about 1.2 s on a local `mongod` (as the issue measured it)
 ([issue #297](https://github.com/kalaspuff/bsonic/issues/297)). Applications test on the in-memory
 MongoDB, so tests of real-sized data crawled.
 
@@ -53,13 +53,14 @@ field, regular expressions in `$in`, symbols, collations) have to hold exactly.
 
 ## Consequences
 
-* Measured with `scripts/benchmark_memory.py` on the 4-CPU sandbox VM (pinned to two CPUs, the
-  median of three calls, the extension of `uv run` and the `--profile dist` wheel alike): a find,
-  update or delete by a `$in` of 1,000 values takes 1.3 to 5 ms on a collection of 100,000
-  documents when an index (or `_id`) holds the path, and about 20 ms when none does, against
-  780 to 860 ms; the `atomic=False` delete whose cascade deletes 50,000 documents takes 0.16 s
-  rather than 10 s. The same cascade in a transaction (the default) deletes by the cascade's filter
-  alone and took 0.1 s before as after. [Pull request #300](https://github.com/kalaspuff/bsonic/pull/300)
+* Measured with `scripts/benchmark_memory.py` on the 4-CPU sandbox VM, pinned to two CPUs, main
+  against this change: a find, update or delete by a `$in` of 1,000 values on a collection of
+  100,000 documents takes 1.3 to 5.2 ms when an index (or `_id`) holds the path, and 19 to 22 ms
+  when none does, against 850 to 860 ms (the median of three calls; with the release build that
+  `uv run` makes, and 1.3 to 4.9 ms against 770 to 780 ms with the `--profile dist` wheel). The
+  `atomic=False` delete whose cascade deletes 50,000 documents took 0.16 s rather than 10.3 s in
+  one call; the same cascade in a transaction (the default) deletes by the cascade's filter alone
+  and took about 0.1 s before as after. [Pull request #300](https://github.com/kalaspuff/bsonic/pull/300)
   has every figure.
 * Writes keep the entries of every index, not only unique ones: a little more work per write for
   each index a collection has.
