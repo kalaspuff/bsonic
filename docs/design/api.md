@@ -849,9 +849,10 @@ since `and` or `if` with a condition is always a mistake.
 | `User.tags.elem_match(lambda tag: (tag >= "a") & (tag < "b"))` | `{"tags": {"$elemMatch": {"$gte": "a", "$lt": "b"}}}` |
 | `User.name.starts_with(text)`, `.ends_with(text)`, `.contains_text(text)` | `$regex` of the escaped text, anchored at the start, at the end, or not; `ignore_case=True` adds `"$options": "i"` |
 | `User.name.regex("lov", ignore_case=True)` | `{"name": {"$regex": "lov", "$options": "i"}}` |
-| `bsonic.text_search("ada lovelace")` (later) | `{"$text": {"$search": "ada lovelace"}}` |
-| `Place.location.near(bsonic.geo.Point(10.75, 59.91), max_distance=1000)` (later) | `$near` with a `$geometry` |
-| `Place.location.within(area)`, `.intersects(area)` (later) | `$geoWithin`, `$geoIntersects` |
+| `bsonic.text_search("ada lovelace")` | `{"$text": {"$search": "ada lovelace"}}`; `bsonic.text_score()` sorts by its score ([ADR 0048](../adr/0048-text-and-geospatial-indexes-on-models.md)) |
+| `Place.location.near(bsonic.geo.Point(10.75, 59.91), max_distance=1000)` | `$near` with a `$geometry`, in meters |
+| `Place.location.within(area)`, `.intersects(area)` | `$geoWithin`, `$geoIntersects` with a `$geometry` |
+| `Place.location.within_distance(point, 1000)` | `$geoWithin` with a `$centerSphere`, in meters |
 | `a & b` | `{"$and": [a, b]}` |
 | `a \| b` | `{"$or": [a, b]}` |
 | `~(User.age > 3)` | `{"age": {"$not": {"$gt": 3}}}` |

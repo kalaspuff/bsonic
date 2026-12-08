@@ -1009,3 +1009,143 @@ async def test_rename_is_refused_in_an_upsert() -> None:
         id = ObjectId()
         await client.model(Resident).update(id, bsonic.raw_update({"$rename": {"old": "legacy"}}), upsert=True)
         assert await client.model(Resident).get(id) is not None
+
+
+# ---- text search and geospatial conditions (#146) ---------------------------------------------
+
+
+class Stop(bsonic.Document):
+    name: Attr[str] = field(default="")
+    location: Attr[bsonic.geo.Point | None] = field(default=None)
+
+
+class Venue(bsonic.Model, collection="venues"):
+    name: Attr[str]
+    location: Attr[bsonic.geo.Point]
+    area: Attr[bsonic.geo.Geometry | None] = field(default=None)
+    stops: Attr[list[Stop]] = field(default_factory=list)
+    rating: Attr[float] = field(default=0.0)
+
+    search = bsonic.Index(bsonic.text("name"))
+    nearby = bsonic.Index(bsonic.geosphere("location"))
+
+
+SQUARE = bsonic.geo.Polygon([(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)])
+CENTER = bsonic.geo.Point(10.75, 59.91)
+
+
+def test_text_search_compiles_to_text_with_its_options() -> None:
+    assert bsonic.text_search("coffee -decaf").to_filter() == {"$text": {"$search": "coffee -decaf"}}
+    condition = bsonic.text_search('"flat white"', language="fr", case_sensitive=True, diacritic_sensitive=True)
+    assert condition.to_filter() == {
+        "$text": {"$search": '"flat white"', "$language": "fr", "$caseSensitive": True, "$diacriticSensitive": True}
+    }
+    assert (bsonic.text_search("x") & (Venue.rating > 3)).to_filter() == {
+        "$and": [{"$text": {"$search": "x"}}, {"rating": {"$gt": 3.0}}]
+    }
+    # The search is a value: what looks like an operator is text to search for.
+    assert bsonic.text_search('{"$where": "1"}').to_filter() == {"$text": {"$search": '{"$where": "1"}'}}
+
+
+@pytest.mark.parametrize(
+    ("make", "error", "message"),
+    [
+        (lambda: bsonic.text_search(3), TypeError, "takes the text as a str, got int"),  # type: ignore[arg-type]
+        (lambda: bsonic.text_search("a\0b"), ValueError, "cannot hold NUL"),
+        (lambda: bsonic.text_search("a", language="klingon"), ValueError, "must be a language of MongoDB's text"),
+        (lambda: bsonic.text_search("a", case_sensitive=1), TypeError, "case_sensitive= takes a bool, got int"),  # type: ignore[arg-type]
+    ],
+)
+def test_text_search_refuses_what_mongodb_would(make: Any, error: type[Exception], message: str) -> None:
+    with pytest.raises(error, match=re.escape(message)):
+        make()
+
+
+@pytest.mark.parametrize(
+    ("make", "message"),
+    [
+        (lambda: ~bsonic.text_search("a"), "no bsonic.text_search() under ~"),
+        (lambda: bsonic.not_(bsonic.text_search("a") & (Venue.rating > 1)), "no bsonic.text_search() under ~"),
+        (lambda: bsonic.text_search("a") & bsonic.text_search("b"), "a query has one bsonic.text_search()"),
+        (
+            lambda: Venue.stops.elem_match(lambda stop: bsonic.text_search("a")),
+            "cannot be inside elem_match(), pull() or where()",
+        ),
+        (lambda: bsonic.text_search("a") & Venue.location.near(CENTER), "no text_search() and near() in one query"),
+        (
+            lambda: Venue.location.near(CENTER) | (Venue.rating > 1),
+            "within_distance() finds the same documents and goes under |",
+        ),
+        (lambda: ~Venue.location.near(CENTER), "near() cannot be under ~"),
+        (lambda: Venue.location.near(CENTER) & Venue.location.near(CENTER), "a query has one near()"),
+        (
+            lambda: Venue.stops.elem_match(Stop.location.near(CENTER)),
+            "it cannot be inside elem_match(), pull() or where()",
+        ),
+    ],
+)
+def test_searches_are_refused_where_mongodb_refuses_them(make: Any, message: str) -> None:
+    with pytest.raises(TypeError, match=re.escape(message)):
+        compile_filter(make(), Venue)
+
+
+def test_text_search_in_or_is_left_to_mongodb() -> None:
+    # MongoDB takes $text under $or when every clause can use an index.
+    assert (bsonic.text_search("a") | (Venue.id == ObjectId("0" * 24))).to_filter() == {
+        "$or": [{"$text": {"$search": "a"}}, {"_id": {"$eq": ObjectId("0" * 24)}}]
+    }
+
+
+def test_geo_conditions_compile_to_geojson_operands() -> None:
+    point = {"type": "Point", "coordinates": [10.75, 59.91]}
+    assert Venue.location.near(CENTER).to_filter() == {"location": {"$near": {"$geometry": point}}}
+    assert Venue.location.near(CENTER, min_distance=10, max_distance=500.5).to_filter() == {
+        "location": {"$near": {"$geometry": point, "$minDistance": 10.0, "$maxDistance": 500.5}}
+    }
+    assert Venue.area.within(SQUARE).to_filter() == {"area": {"$geoWithin": {"$geometry": SQUARE.to_geojson()}}}
+    within = Venue.location.within_distance(CENTER, 1000).to_filter()
+    assert within == {"location": {"$geoWithin": {"$centerSphere": [[10.75, 59.91], 1000 / bsonic.geo.EARTH_RADIUS]}}}
+    line = bsonic.geo.LineString([(0, 0), (1, 1)])
+    assert Venue.area.intersects(line).to_filter() == {"area": {"$geoIntersects": {"$geometry": line.to_geojson()}}}
+    # Inside elem_match(), on fields of embedded documents, and under ~ (within_distance, within, intersects).
+    assert Venue.stops.elem_match(Stop.location.within(SQUARE)).to_filter() == {
+        "stops": {"$elemMatch": {"location": {"$geoWithin": {"$geometry": SQUARE.to_geojson()}}}}
+    }
+    assert (~Venue.location.within(SQUARE)).to_filter() == {
+        "location": {"$not": {"$geoWithin": {"$geometry": SQUARE.to_geojson()}}}
+    }
+    assert (Venue.location.near(CENTER) & (Venue.rating > 1)).to_filter() == {
+        "$and": [{"location": {"$near": {"$geometry": point}}}, {"rating": {"$gt": 1.0}}]
+    }
+    assert F("where").near(CENTER).to_filter() == {"where": {"$near": {"$geometry": point}}}
+
+
+@pytest.mark.parametrize(
+    ("make", "error", "message"),
+    [
+        (lambda: Venue.name.near(CENTER), TypeError, "Venue.name is str: near() is for fields of bsonic.geo values"),  # type: ignore[misc]
+        (lambda: Venue.rating.within(SQUARE), TypeError, "within() is for fields of bsonic.geo values"),  # type: ignore[misc]
+        (lambda: Venue.location.near((1, 2)), TypeError, "near() takes a geo.Point, got tuple"),  # type: ignore[arg-type]
+        (lambda: Venue.location.within(CENTER), TypeError, "takes a geo.Polygon or a geo.MultiPolygon, got Point"),  # type: ignore[arg-type]
+        (lambda: Venue.location.intersects({"type": "Point"}), TypeError, "takes a bsonic.geo geometry, got dict"),  # type: ignore[arg-type]
+        (lambda: Venue.location.within_distance((1, 2), 5), TypeError, "takes a geo.Point, got tuple"),  # type: ignore[arg-type]
+        (lambda: Venue.location.near(CENTER, max_distance=-1), ValueError, "max_distance= is a distance in meters"),
+        (lambda: Venue.location.near(CENTER, min_distance=float("inf")), ValueError, "0 or more, got inf"),
+        (lambda: Venue.location.near(CENTER, max_distance=True), TypeError, "takes a number of meters, got bool"),
+        (lambda: Venue.location.near(CENTER, min_distance=5, max_distance=1), ValueError, "is above max_distance"),
+        (lambda: Venue.location.within_distance(CENTER, float("nan")), ValueError, "distance= is a distance"),
+    ],
+)
+def test_geo_conditions_refuse_misuse_when_built(make: Any, error: type[Exception], message: str) -> None:
+    with pytest.raises(error, match=re.escape(message)):
+        make()
+
+
+def test_text_score_sorts_best_first() -> None:
+    assert repr(bsonic.text_score()) == "bsonic.text_score()"
+    assert compile_sort([bsonic.text_score(), Venue.name], Venue) == {
+        "_textScore": {"$meta": "textScore"},
+        "name": 1,
+    }
+    with pytest.raises(ValueError, match="text_score\\(\\) is given twice"):
+        compile_sort([bsonic.text_score(), bsonic.text_score()], Venue)

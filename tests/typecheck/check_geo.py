@@ -44,3 +44,27 @@ def fields(place: Place) -> None:
     place.route = geo.LineString([(0, 0), (1, 1)])
     Place(name="x", location=geo.Point(1, 2))
     place.location = geo.LineString([(0, 0), (1, 1)])  # type: ignore[assignment]
+
+
+def conditions(client: bsonic.Client) -> None:
+    center = geo.Point(10.75, 59.91)
+    square = geo.Polygon([(0, 0), (1, 0), (1, 1), (0, 0)])
+    assert_type(Place.location.near(center, max_distance=500), bsonic.Condition)
+    assert_type(Place.location.near(center, min_distance=1, max_distance=2.5), bsonic.Condition)
+    assert_type(Place.area.within(square), bsonic.Condition)
+    assert_type(Place.area.within(geo.MultiPolygon([square])), bsonic.Condition)
+    assert_type(Place.location.within_distance(center, 1000), bsonic.Condition)
+    assert_type(Place.route.intersects(square), bsonic.Condition)
+    assert_type(bsonic.F("where").near(center), bsonic.Condition)
+    assert_type(bsonic.text_search("coffee", language="english", case_sensitive=True), bsonic.Condition)
+    assert_type(bsonic.text_score(), bsonic.TextScore)
+    query = Place.find(client, bsonic.text_search("park")).sort(bsonic.text_score(), Place.name)
+    assert_type(query, bsonic.Query[Place])
+    Place.aggregate(client).match(bsonic.text_search("park")).sort(bsonic.text_score())
+
+    Place.name.near(center)  # type: ignore[misc]
+    Place.location.near((1, 2))  # type: ignore[arg-type]
+    Place.location.within(center)  # type: ignore[arg-type]
+    Place.location.within_distance(center, "far")  # type: ignore[arg-type]
+    Place.location.near(center, max_distance="1 km")  # type: ignore[arg-type]
+    bsonic.text_search(3)  # type: ignore[arg-type]
