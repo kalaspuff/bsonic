@@ -920,7 +920,9 @@ async def delete_one(
         raise _unknown_outcome(prepared, "delete", error) from error
     except asyncio.CancelledError:
         if prepared is not None and sent and instance is not None:
-            _remember(prepared)
+            # Cancelled once its commit may have been sent: the core finishes that commit on its
+            # own, and the read that settles the instance's delete waits for it (as _sending marks it).
+            _remember(prepared, cancelled=True)
         raise
     assert prepared is not None
     return data, prepared

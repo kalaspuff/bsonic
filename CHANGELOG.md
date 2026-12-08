@@ -44,6 +44,12 @@ what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
   them: `bucket.delete(id)`, or a delete of the chunks by `files_id`
   ([#254](https://github.com/kalaspuff/bsonic/issues/254)).
 
+- **A delete with rules, or a `client.transaction()`, cancelled while its commit runs is settled
+  after the commit**: the instances remembered their writes as of unknown outcome but not as
+  cancelled, so their next write could read the document to settle it before the core had
+  finished the commit, which goes on without its caller
+  ([#253](https://github.com/kalaspuff/bsonic/issues/253)).
+
 ### Performance
 
 - **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`
