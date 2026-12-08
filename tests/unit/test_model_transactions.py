@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import pickle
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import pytest
 
 import bsonic
+import bsonic.testing
 from bsonic import Attr, field
 from bsonic._core import decode, encode
 
@@ -251,3 +253,28 @@ def test_an_upsert_by_filter_in_a_transaction_holds_the_defaults_an_insert_needs
     assert "owner" not in inserts  # the filter's equality gives it
     assert "balance" not in inserts  # the update gives it
     assert set(inserts) == {"_id"}
+
+
+async def test_a_transaction_cancelled_while_its_commit_runs_waits_for_the_commit_before_it_settles() -> None:
+    async with bsonic.testing.memory_client() as memory:
+        accounts = memory.model(Account)
+        account = await accounts.create(Account(owner="a"))
+        log = Log(text="opened")
+        # The commit is sent and takes a while; the task is cancelled meanwhile, and the core
+        # finishes the commit on its own.
+        bsonic.testing.inject_fault(memory, commands="commitTransaction", latency=0.5)
+        transaction = memory.transaction().update(account, Account.balance.increment(5)).create(log)
+        task = asyncio.ensure_future(transaction.commit())
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        bsonic.testing.clear_faults(memory)
+        for instance, kind in ((account, "update"), (log, "create")):
+            unresolved = instance._bsonic_unresolved  # pyright: ignore[reportAttributeAccessIssue]
+            assert (unresolved.kind, unresolved.cancelled) == (kind, True)
+        # The next write waits for the commit before the read that settles it: applied, once.
+        await account.update(Account.balance.increment(1))
+        assert account.balance == 6
+        await memory.model(Log).create(log)  # found applied: written once
+        assert await memory.model(Log).find().count() == 1

@@ -554,11 +554,13 @@ class Transaction:
                 write_concern=self._write_concern,
                 max_commit_time=self._max_commit_time,
             )
-        except (WriteOutcomeUnknownError, asyncio.CancelledError):
-            # The commit was sent (and is not sent again): each instance's next write settles it.
+        except (WriteOutcomeUnknownError, asyncio.CancelledError) as error:
+            # The commit was sent (and is not sent again): each instance's next write settles it,
+            # after the core ended the commit that a cancelled call left it to finish.
             if sent and planned is not None:
+                cancelled = isinstance(error, asyncio.CancelledError)
                 for _, _, write in planned:
-                    _remember(write)
+                    _remember(write, cancelled=cancelled)
             raise
         assert planned is not None
         await _settle(planned, written)
