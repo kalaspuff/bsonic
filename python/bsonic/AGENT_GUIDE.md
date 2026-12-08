@@ -411,7 +411,7 @@ class Member(bsonic.Model, collection="members"):
   fields) are declared the same way; `2d` and wildcard indexes are created with
   `Collection.create_indexes()`.
 - GeoJSON values: `from bsonic import geo`, fields of `geo.Point`, `geo.Polygon`, `geo.Geometry`
-  (any), ...; `geo.Point(longitude, latitude)`, `geo.Polygon(exterior, *holes)` with closed rings,
+  (any), ...; `geo.Point(longitude=10.75, latitude=59.91)` (keywords: a swapped pair still validates), `geo.Polygon(exterior, *holes)` with closed rings,
   checked when made (ranges, finite numbers, ring lengths), stored as GeoJSON objects; fields also
   take the GeoJSON mapping. Store several in one field as `geo.MultiPoint`/`geo.MultiPolygon`, not
   a list.

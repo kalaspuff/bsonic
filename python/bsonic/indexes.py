@@ -561,8 +561,10 @@ def model_indexes(cls: type) -> tuple[DeclaredIndex, ...]:
                 declared.append(replace(resolved, source=None))
         bases = [klass] if klass is not root else [klass, *(base for base in klass.__mro__[1:] if _abstract(base))]
         for owner in bases:
+            # The classes whose documents the index holds: this one and its subclasses.
+            indexed = [klass, *(other for other in classes if other is not klass and issubclass(other, klass))]
             for attr, index in _own(owner, Index):
-                declared.append(_resolve(klass, index, f"{owner.__name__}.{attr}", scope))
+                declared.append(_resolve(klass, index, f"{owner.__name__}.{attr}", scope, indexed))
     key = shard_key_of(root)
     if key is not None:
         declared.extend(_shard_key_index(root, key, declared))
@@ -705,7 +707,9 @@ def _base(spec: Any) -> Any:
     return spec
 
 
-def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | None) -> DeclaredIndex:
+def _resolve(
+    cls: type, index: Index, where: str, scope: Mapping[str, Any] | None, indexed: Sequence[type] = ()
+) -> DeclaredIndex:
     from bsonic.expressions import Condition, compile_filter
 
     _check_index(index, where)
@@ -714,6 +718,7 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
     partial: dict[str, Any] = {}
     types: dict[str, Any] = {}
     weights: dict[str, int] = {}
+    text_paths: list[tuple[str, Any]] = []
     for field, kind in index.keys:
         stored, path = _stored(cls, field, where)
         keys.append((stored, kind))
@@ -721,6 +726,7 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
         if kind == "text":
             _check_text_field(cls, field, path, where)
             weights[stored] = (index.weights or {}).get(field, 1)
+            text_paths.append((field, path))
         elif kind == "2dsphere":
             _check_geo_field(cls, field, path, where)
         kinds = _types_when_absent(cls, field) if index.unique else None
@@ -762,7 +768,7 @@ def _resolve(cls: type, index: Index, where: str, scope: Mapping[str, Any] | Non
     expire = None if index.expire_after is None else int(index.expire_after)
     override = None
     if weights:
-        override = _language_override(cls, index, where)
+        override = _language_override(cls, index, where, indexed or (cls,), text_paths)
     return DeclaredIndex(
         name=name,
         keys=tuple(keys),
@@ -823,15 +829,21 @@ def _check_geo_field(cls: type, field: str, path: Any, where: str) -> None:
     )
 
 
-def _language_override(cls: type, index: Index, where: str) -> str | None:
-    """The stored name of a text index's ``language_override=``, checked against the field stored there.
+def _language_override(
+    cls: type, index: Index, where: str, indexed: Sequence[type], text_paths: Sequence[tuple[str, Any]]
+) -> str | None:
+    """The stored name of a text index's ``language_override=``, checked against the fields stored there.
 
-    MongoDB reads each document's language from that field (``"language"`` by default) and refuses
-    to store a document whose value there is not a language it knows, such as ``"en-US"``: a field
-    stored there must hold only such languages (a ``Literal`` of them), or the index needs another
+    MongoDB reads each document's language from that field (``"language"`` by default), and the
+    language of each embedded document on a text key's path from that field of it, and refuses to
+    store a document whose value there is not a language it knows (such as ``"en-US"``, or null):
+    a field stored there, in the classes whose documents the index holds (``indexed``: the class
+    that declares it and its subclasses) and in the embedded documents along each text key's
+    path, must hold only such languages (a ``Literal`` of them), or the index needs another
     ``language_override=``.
     """
     from bsonic._schema import schema_of
+    from bsonic.expressions import _documents_of
 
     given = index.language_override
     stored = given
@@ -839,26 +851,52 @@ def _language_override(cls: type, index: Index, where: str) -> str | None:
         paths: Mapping[str, Any] = type.__getattribute__(cls, "__bsonic_paths__")
         if given in paths:
             stored = str(paths[given])
-    found = schema_of(cls).by_stored.get(stored or "language")
-    if found is None:
-        return stored
+    name = stored or "language"
+    option = "language_override" if given is not None else "language_override (by default 'language')"
+    for model in indexed:
+        found = schema_of(model).by_stored.get(name)
+        if found is not None:
+            _check_language_field(model, found, where, f", the text index's {option}")
+    seen: set[type] = set()
+    for field, _ in text_paths:
+        names = field.split(".")
+        for depth in range(1, len(names)):
+            prefix = ".".join(names[:depth])
+            for model in indexed:
+                try:
+                    _, path = _stored(model, prefix, where)
+                except TypeError:
+                    continue
+                for document in _documents_of(path._type()):
+                    if document in seen:
+                        continue
+                    seen.add(document)
+                    found = schema_of(document).by_stored.get(name)
+                    if found is not None:
+                        what = (
+                            f" in the documents at {str(path)!r}, on the path of the text key {field!r}: the {option}"
+                        )
+                        _check_language_field(document, found, where, what)
+    return stored
+
+
+def _check_language_field(owner: type, found: Any, where: str, what: str) -> None:
+    """Refuses a field where MongoDB reads a document's language that may hold another value."""
     spec = _base(found.type)
     literal = spec.literal
-    option = "language_override" if given is not None else "language_override (by default 'language')"
     if literal is not None and all(isinstance(value, str) and value.lower() in TEXT_LANGUAGES for value in literal):
         if found.type.nullable and not found.omit_none:
             raise TypeError(
-                f"{where}: {cls.__name__}.{found.name} is stored as {found.stored!r}, the text index's {option}, "
-                "where MongoDB reads each document's language: it refuses to store a document whose value there is "
-                "null. Leave None out of stored documents (field(store_none=False)), or declare the field without "
-                "None"
+                f"{where}: {owner.__name__}.{found.name} is stored as {found.stored!r}{what}, where MongoDB reads "
+                "each document's language: it refuses to store a document whose value there is null. Leave None out "
+                "of stored documents (field(store_none=False)), or declare the field without None"
             )
-        return stored
+        return
     raise TypeError(
-        f"{where}: {cls.__name__}.{found.name} is stored as {found.stored!r}, the text index's {option}, where "
-        "MongoDB reads each document's language: it refuses to store a document whose value there is no language it "
-        "stems (such as 'en-US'). Declare the field as a Literal of MongoDB's languages "
-        "(Literal['english', 'french', ...]), or give the index another language_override="
+        f"{where}: {owner.__name__}.{found.name} is stored as {found.stored!r}{what}, where MongoDB reads each "
+        "document's language: it refuses to store a document whose value there is no language it stems (such as "
+        "'en-US'). Declare the field as a Literal of MongoDB's languages (Literal['english', 'french', ...]), or "
+        "give the index another language_override="
     )
 
 
