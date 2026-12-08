@@ -737,13 +737,17 @@ OpenTelemetry as the delete's.
 **On a standalone server**, which has no transactions, a delete that rules apply to raises
 `UnsupportedTopologyError` before anything runs. `atomic=False` applies them without a
 transaction: the `"deny"` rules are checked first, then the document is deleted, then the other
-rules are written, and a failure part way leaves what was written: the error that follows the
-delete has a note saying what was deleted and that its rules were not all applied. A
-`delete_many()` or `find_one_and_delete()` whose delete was applied but not acknowledged
-(`WriteConcernError`) or has an unknown outcome (`WriteOutcomeUnknownError`, or a cancellation once
-it was sent) deleted, or may have deleted, documents whose rules nothing will apply: its error has a
-note saying so (`find_one_and_delete()`'s names the document's id) (an instance's `delete()` applies them
-when a later write finds it applied, [Repositories](repositories.md)). Development servers are best run
+rules are written, level by level. A document that changed after it was read is kept, and so is
+what refers to it: a `delete_many()` deletes only the documents that still meet its filter, and a
+cascade only those that still refer to what it deletes, and the rules below apply to what they
+deleted only (a document that one cascade kept and another deleted gets its rules). A failure part
+way leaves what was written: the error that follows the delete has a note saying what was deleted
+and that its rules were not all applied. A `delete_many()` or `find_one_and_delete()` whose delete
+was applied but not acknowledged (`WriteConcernError`) or has an unknown outcome
+(`WriteOutcomeUnknownError`, or a cancellation once it was sent) deleted, or may have deleted,
+documents whose rules nothing will apply: its error has a note saying so (`find_one_and_delete()`'s
+names the document's id) (an instance's `delete()` applies them when a later write finds it
+applied, [Repositories](repositories.md)). Development servers are best run
 as a single-node replica set ([Deployment](deployment.md)), where deletes behave as in production.
 
 **The rules come from the models that exist.** The rule of `Book.author` is known once the class
