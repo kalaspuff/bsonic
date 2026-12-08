@@ -84,6 +84,8 @@ async def persistence(client: bsonic.Client, customer: Customer, customer_id: bs
     assert_type(await customers.create(Customer(email="a@example.com", name="A")), Customer)
     assert_type(await Customer.create(client, email="a@example.com", name="A"), Customer)
     assert_type(await Customer.get(client, customer_id), Customer | None)
+    assert_type(await Customer.get_or_raise(client, customer_id), Customer)
+    await Customer.delete(client, customer_id)  # type: ignore[call-overload]
     assert_type(Customer.find(client, bsonic.attr(Customer.visits) >= 1), Query[Customer])
     assert_type(await customer.save(), Customer)
     assert_type(await customer.increment(bsonic.attr(Customer.visits), 2), Customer)
