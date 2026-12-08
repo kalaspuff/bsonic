@@ -10,6 +10,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
+- **`bsonic.is_stored_validation(info)`**: tells a pydantic validator whether bsonic validates its own
+  values (a read of a validated model, or the revalidation of an instance before a write) rather
+  than input (construction, `model_validate()`, an assignment). A validator that derives a value
+  from referenced documents, which reads and writes do not fetch, computes it only when this is
+  `False` ([pydantic guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/pydantic.md#validators-that-read-referenced-documents),
+  [#318](https://github.com/kalaspuff/bsonic/issues/318)).
+
 - **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
   bsonic.text("body"), weights={"title": 10})` and `bsonic.Index(bsonic.geosphere("place"))` are created,
   compared and planned by `ensure_indexes()`, `plan_indexes()` and `bsonic ensure-indexes` like other

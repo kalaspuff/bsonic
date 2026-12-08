@@ -11,7 +11,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationInfo, field_validator, model_validator
 
 import bsonic
 from bsonic import ObjectId
@@ -401,3 +401,35 @@ async def test_epoch_millis_store_milliseconds_and_compare_them(models: bsonic.C
     assert await Measurement.find(models, bsonic.attr(Measurement.at) >= at).count() == 1
     assert await Measurement.find(models, bsonic.attr(Measurement.at) > at).count() == 0
     assert (await models.model(Measurement).get_or_raise(made.id)).at == at
+
+
+class Buyer(bsonic.PydanticModel, collection="sv_buyers"):
+    name: str
+
+
+class Purchase(bsonic.PydanticModel, collection="sv_purchases"):
+    buyer: bsonic.Ref[Buyer]
+    label: str = ""
+    qty: int = 1
+
+    @model_validator(mode="after")
+    def derive_label(self, info: ValidationInfo) -> Purchase:
+        if not bsonic.is_stored_validation(info) and not self.label:
+            self.label = f"for {self.buyer.value.name}"  # type: ignore[union-attr]
+        return self
+
+
+async def test_validators_that_read_references_keep_reads_and_writes_working(models: bsonic.Client) -> None:
+    # #318: reads validate before any fetch, and writes revalidate: the predicate keeps the stored label.
+    ada = await Buyer.create(models, name="Ada")
+    purchase = await Purchase(buyer=ada).create(models)  # pyright: ignore[reportArgumentType]
+    assert purchase.label == "for Ada"
+    read = await Purchase.get_or_raise(models, purchase.id)
+    assert read.label == "for Ada"
+    read.qty = 3
+    await read.save()
+    rows = await Purchase.find(models).fetch(bsonic.attr(Purchase.buyer)).all()
+    assert [(row.label, row.qty) for row in rows] == [("for Ada", 3)]
+    assert rows[0].buyer.value == ada
+    await models.model(Purchase).update(read, bsonic.attr(Purchase.qty).set(4))
+    assert (await Purchase.get_or_raise(models, purchase.id)).qty == 4

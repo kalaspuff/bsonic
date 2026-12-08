@@ -455,6 +455,13 @@ a number. A
 `PydanticModel` has every repository operation of a `bsonic.Model`; bsonic imports pydantic only
 when it is used. pydantic 2.11 or later.
 
+A model with validators validates each document it reads, before any reference is fetched, and
+validates an instance again before each write: a validator that derives a value from referenced
+documents (`self.customer.value`) computes it only when `not bsonic.is_stored_validation(info)`
+(construction; `True` for bsonic's reads and revalidations) or `self.customer.fetched`, and only
+while the field is unset (assigning runs the validators again), else reads fail with
+`DocumentDecodeError` and saves with `RefNotFetchedError`.
+
 ### Describing a model
 
 `bsonic.schema_of(Model)` is the way to ask a class what it declares (never read `__bsonic_*`
