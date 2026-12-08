@@ -705,3 +705,136 @@ async def test_find_one_and_delete_in_a_transaction_of_the_application_leaves_it
                 await task
             assert not any("atomic=False" in note for note in getattr(raised.value, "__notes__", []))
         bsonic.testing.clear_faults(client)
+
+
+class Person(bsonic.Model, collection="dr_unit_people"):
+    name: Attr[str] = field(default="")
+
+
+class Pen(bsonic.Model, collection="dr_unit_pens"):
+    owner: Attr[Ref[Person]] = field(on_delete="cascade")
+
+
+class PersonName(bsonic.Model, collection="dr_unit_people"):  # another model of the same documents
+    name: Attr[str] = field(default="")
+
+
+async def test_a_model_sharing_the_collection_of_a_model_with_rules_refuses_deletes_that_would_skip_them() -> None:
+    async with memory_client() as client:
+        ada = await client.model(Person).create(Person(name="Ada"))
+        await client.model(Pen).create(Pen(owner=Ref(ada)))
+        names = client.model(PersonName)
+        message = (
+            r"the deletes of a PersonName: Person is a model of the same collection \(dr_unit_people\), and "
+            r"Pen.owner \(on_delete='cascade'\) refers to its documents.*: delete through Person, or say rules=False"
+        )
+        for delete in (
+            lambda: names.delete_many(PersonName.name == "Ada"),
+            lambda: names.find(PersonName.name == "Ada").delete(),
+            lambda: names.find_one_and_delete(PersonName.name == "Ada"),
+            lambda: names.delete(ada.id),
+        ):
+            with pytest.raises(TypeError, match=message):
+                await delete()
+        assert await client.model(Pen).collection.count_documents({}) == 1  # nothing was deleted
+        assert await names.delete_many(PersonName.name == "Ada", rules=False) == 1  # said: without them
+        ben = await client.model(Person).create(Person(name="Ben"))
+        await client.model(Pen).create(Pen(owner=Ref(ben)))
+        await client.model(Person).delete(ben.id)  # through the model the rules are of: applied
+        assert await client.model(Pen).collection.count_documents({}) == 1
+
+
+class Owner(bsonic.Model, collection="dr_unit_owners"):
+    name: Attr[str] = field(default="")
+
+
+class Bag(bsonic.Model, collection="dr_unit_bags"):
+    owner: Attr[Ref[Owner]] = field(on_delete="cascade")
+
+
+class BagLabel(bsonic.Model, collection="dr_unit_bags"):  # another model of the bags
+    label: Attr[str] = field(default="")
+
+
+class Tag(bsonic.Model, collection="dr_unit_tags"):
+    bag: Attr[Ref[BagLabel]] = field(on_delete="cascade")
+
+
+async def test_a_cascade_to_documents_another_model_of_their_collection_has_rules_for_is_refused() -> None:
+    async with memory_client() as client:
+        ada = await client.model(Owner).create(Owner(name="Ada"))
+        bag = await client.model(Bag).create(Bag(owner=Ref(ada)))
+        await client.model(Tag).create(Tag(bag=Ref(BagLabel, bag.id)))
+        message = (
+            r"delete\(\) of an Owner cascades through Bag.owner to Bag documents: BagLabel is a model of the same "
+            r"collection \(dr_unit_bags\), and Tag.bag \(on_delete='cascade'\) refers to its documents.*: "
+            r"have Tag.bag refer to Bag instead, or delete with rules=False"
+        )
+        for atomic in (True, False):
+            with pytest.raises(TypeError, match=message):
+                await client.model(Owner).delete(ada.id, atomic=atomic)
+        counts = [await client.model(model).collection.count_documents({}) for model in (Owner, Bag, Tag)]
+        assert counts == [1, 1, 1]  # nothing was deleted
+
+
+class Ship(bsonic.Model, collection="dr_unit_ships"):
+    name: Attr[str] = field(default="")
+
+
+class ShipName(bsonic.Model, collection="dr_unit_ships"):  # another model of the ships, which a rule refers to too
+    name: Attr[str] = field(default="")
+
+
+class Crew(bsonic.Model, collection="dr_unit_crews"):
+    ship: Attr[Ref[Ship]] = field(on_delete="cascade")
+
+
+class Flag(bsonic.Model, collection="dr_unit_flags"):
+    ship: Attr[Ref[ShipName]] = field(on_delete="cascade")
+
+
+async def test_when_rules_refer_to_both_models_of_a_collection_the_refusal_names_a_way_out_that_works() -> None:
+    async with memory_client() as client:
+        ship = await client.model(Ship).create(Ship(name="Vasa"))
+        for model, other in ((Ship, "ShipName"), (ShipName, "Ship")):
+            with pytest.raises(TypeError) as raised:
+                await client.model(model).delete(ship.id)
+            message = str(raised.value)
+            assert f"{other} is a model of the same collection (dr_unit_ships)" in message
+            assert message.endswith(
+                f"have Crew.ship, Flag.ship refer to one model of the collection ({other} or {model.__name__}), "
+                "or say rules=False to delete without the rules"
+            )
+            assert "delete through" not in message
+        assert await client.model(Ship).delete(ship.id, rules=False)
+
+
+class Shipper(bsonic.Model, collection="dr_unit_shippers"):
+    name: Attr[str] = field(default="")
+
+
+class Crate(bsonic.Model, collection="dr_unit_crates"):
+    shipper: Attr[Ref[Shipper]] = field(on_delete="cascade")
+
+
+class CrateLabel(bsonic.Model, collection="dr_unit_crates"):  # another model of the crates
+    label: Attr[str] = field(default="")
+
+
+class Lid(bsonic.Model, collection="dr_unit_lids"):  # a rule of the crates' own
+    crate: Attr[Ref[Crate] | None] = field(default=None, on_delete="nullify")
+
+
+class Stamp(bsonic.Model, collection="dr_unit_stamps"):
+    crate: Attr[Ref[CrateLabel]] = field(on_delete="cascade")
+
+
+async def test_a_cascade_into_a_collection_whose_models_both_have_rules_is_told_to_refer_to_its_model() -> None:
+    async with memory_client() as client:
+        shipper = await client.model(Shipper).create(Shipper(name="Ada"))
+        await client.model(Crate).create(Crate(shipper=Ref(shipper)))
+        with pytest.raises(TypeError) as raised:
+            await client.model(Shipper).delete(shipper.id, atomic=False)
+        assert str(raised.value).endswith(
+            "have Stamp.crate refer to Crate instead, or delete with rules=False to delete without the rules"
+        )

@@ -347,6 +347,58 @@ def rules_for(model: type) -> tuple[Rule, ...]:
     return tuple(rule for rule in rules if rule.holder() is not None and related(rule, model))
 
 
+def check_shared(
+    model: type,
+    namespace: tuple[str, str],
+    namespace_of: Callable[[type], tuple[str, str]],
+    cascade: str | None = None,
+) -> None:
+    """Refuses deletes of ``model`` while another model of its collection, of another class hierarchy, has rules.
+
+    The rules are keyed by class: a reference to an ``Author`` follows the deletes of ``Author``
+    and its subclasses. A model of the same documents that is not one of them
+    (``class AuthorName(bsonic.Model, collection="authors")``) would delete them without the
+    rules, whether the delete starts there or a cascade reaches them (``cascade`` names it:
+    ``"delete() of an Author cascades through Book.author"``).
+
+    Raises:
+        TypeError: Another root model of the collection (``namespace_of`` gives the database and
+            collection a model's repository writes to) is the target of rules.
+    """
+    from bsonic.indexes import collection_root
+
+    root = collection_root(model)
+    for other, rules in _index().items():
+        live = [rule for rule in rules if rule.holder() is not None]
+        if other is root or not live:
+            continue
+        try:
+            shared = namespace_of(other) == namespace
+        except Exception:  # noqa: BLE001 - a model this client cannot place is not of its collections
+            shared = False
+        if not shared:
+            continue
+        named = [f"{rule.where} (on_delete={rule.action!r})" for rule in live]
+        subject = f"the deletes of {_a(model)}" if cascade is None else f"{cascade} to {model.__name__} documents"
+        own = [rule for rule in _index().get(root, ()) if rule.holder() is not None]
+        without = f"{'say' if cascade is None else 'delete with'} rules=False to delete without the rules"
+        if own and cascade is None:  # rules refer to both models, so a delete through either would skip the other's
+            refer = ", ".join(sorted({rule.where for rule in (*live, *own)}))
+            one = f"one model of the collection ({other.__name__} or {model.__name__})"
+            way_out = f"have {refer} refer to {one}, or {without}"
+        elif cascade is None:
+            way_out = f"delete through {other.__name__}, or {without}"
+        else:  # a cascade deletes through this model: the other's references must refer to it
+            refer = ", ".join(sorted({rule.where for rule in live}))
+            way_out = f"have {refer} refer to {model.__name__} instead, or {without}"
+        raise TypeError(
+            f"{subject}: {other.__name__} is a model of the same collection ({namespace[1]}), and "
+            f"{', '.join(named)} {'refers' if len(named) == 1 else 'refer'} to its documents, whose rules bsonic "
+            f"keys by class and would not apply to a delete of {model.__name__} documents, so nothing was deleted: "
+            f"{way_out}"
+        )
+
+
 def held_by(root: type) -> tuple[Rule, ...]:
     """The rules of the fields of the models of ``root``'s collection (for the index lint)."""
     from bsonic.indexes import collection_root
@@ -546,6 +598,8 @@ class Applying:
 
         repository = self._repository(holder)
         path = _path(holder, rule.field)
+        if rule.action == "cascade":
+            self._check_cascade(holder, rule)
 
         def referring(part: Sequence[Any]) -> Condition:
             return path.contains_any(part) if rule.many else path.is_in(part)
@@ -609,6 +663,20 @@ class Applying:
         children: tuple[Repository[Any], Sequence[Any]] | None = None,
     ) -> None:
         self.writes.append(_Write(deleted, ids, make, make(ids), children))
+
+    def _check_cascade(self, holder: type, rule: Rule) -> None:
+        """Refuses a cascade to documents that another model of their collection is the target of rules for.
+
+        Raises:
+            TypeError: See :func:`check_shared`.
+        """
+        client = self.client
+        check_shared(
+            holder,
+            self._repository(holder)._namespace(),
+            lambda other: client.model(other)._namespace(),
+            f"{self.method}() of {_a(self.model)} cascades through {rule.where}",
+        )
 
     def _update(
         self, repository: Repository[Any], condition: Condition, action: Any
