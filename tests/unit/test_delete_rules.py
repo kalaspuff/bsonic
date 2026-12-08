@@ -536,6 +536,16 @@ async def test_the_deny_checks_of_a_cascade_past_a_thousand_documents_leave_out_
         assert checked[-1]
         assert await sagas.find().count() == 3 + 7 + 1
 
+        # A document whose _id does not fit the model's id type is none the delete read: it refuses too.
+        await sagas.delete_many(Saga.writer == Ref(bob), rules=False)
+        dee = await writers.create(Writer(name="Dee"))
+        theirs = await _sagas(client, dee, 7)
+        await sagas.collection.insert_one({"_id": "not an ObjectId", "sequel_of": theirs[2].id})
+        with pytest.raises(bsonic.ReferencedError, match=r"Saga.sequel_of refers to a Saga that it deletes in cascade"):
+            await delete(dee)
+        assert await writers.get(dee.id) is not None
+        assert checked[-1]
+
 
 # ---- a delete found applied -----------------------------------------------------------------------
 
