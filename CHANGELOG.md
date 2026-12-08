@@ -8,6 +8,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
 bsonic 0.3.0 loads references with the read and filters through them, applies delete rules that
 references declare, stores files in GridFS buckets, takes a codec once per type, and adds the
 hooks of the client, a repository class per model, `bsonic.schema_of()`, Strawberry GraphQL types
@@ -303,6 +305,13 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
 
 ### Bug fixes
 
+- **A field that `only()` or `exclude()` read, and the document lacks, reads as its default**: a
+  projected field that is absent from the stored document (written before the field existed, or by
+  another writer) raised `FieldNotLoadedError` although the projection asked for it. It now gives
+  the field's default, as a whole read does, and `save()` and `update()` of the partial instance
+  compare with it as after a whole read; a default that needs a field the projection left out
+  leaves the field unread ([#256](https://github.com/kalaspuff/bsonic/pull/256)).
+
 - **A document that holds keys of other writers can be saved**: a stored `dict` or `Any` field with
   a key MongoDB reads as a path or an operator (`"example.com"`, `""`), which other writers store
   (hostnames as keys), could be read, but `save()`, `update()` of the instance and `put()` raised
@@ -445,7 +454,6 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
 - **Soak**: `scripts/soak.py` runs about a million mixed operations and checks that memory, objects,
   file descriptors and the client's gauges hold steady (in CI on the in-memory MongoDB and a replica
   set).
-
 
 ## [0.2.0] - 2026-12-06
 
