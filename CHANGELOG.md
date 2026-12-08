@@ -221,9 +221,11 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
   pydantic models) that write no key for a `None` rather than a null. `save()` of a field that
   became `None` sends an `$unset`, as does `Path.set(None)` (so `on_delete="nullify"` removes the
   key), upserts insert no key for it, and `set_on_insert(None)` is refused; reads give `None` for a
-  missing key, and `== None` matches both. A field that could not read back as `None` (the id, a
-  field that cannot be `None`, one whose default is not `None`) is refused when the class is
-  created, and `bsonic.schema_of()` shows the option. Nulls are still stored by default
+  missing key, and `== None` matches both. The class keyword leaves the id and the fields that
+  cannot be `None` alone; a field that could not read back as `None` is refused when the class is
+  created (`field(store_none=False)` on the id or on a field that cannot be `None`, and an optional
+  field whose default is not `None`, with the class keyword too), and `bsonic.schema_of()` shows
+  the option. Nulls are still stored by default
   ([#154](https://github.com/kalaspuff/bsonic/issues/154)).
 
 - **`bsonic.Binary` fields**: `Attr[bsonic.Binary]` (optional, in lists and sets) stores binary data
