@@ -584,6 +584,27 @@ async def _more_chunks_than(bucket: bsonic.GridFSBucket[Any], count: int) -> boo
     return await bucket.chunks.count_documents({}) > count
 
 
+async def test_closing_again_after_a_close_whose_files_insert_failed_raises_again(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("failed_close")
+    await bucket.ensure_indexes()
+    upload = bucket.open_upload("failed")
+    await upload.write(data(3 * CHUNK))
+    core = upload._core
+    assert core is not None
+    if core.finish():
+        await upload._flush(core)  # the chunks are written: the next insert is the files document's
+    concern = {"code": 64, "codeName": "WriteConcernFailed", "errmsg": "waiting for replication timed out"}
+    async with fail_points.fail(["insert"], writeConcernError=concern):
+        with pytest.raises(bsonic.WriteConcernError):
+            await upload.close()
+    # Applied but not acknowledged: closing again does not turn the failure into a success.
+    with pytest.raises(bsonic.BsonicError, match="a write of this GridFS upload failed"):
+        await upload.close()
+    assert upload.file is None
+
+
 async def test_closing_again_after_a_close_cancelled_once_it_wrote_the_file_returns_the_file(
     client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
 ) -> None:
