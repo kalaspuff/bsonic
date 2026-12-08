@@ -1,6 +1,6 @@
 # 0038: Delete rules of references, applied in a transaction with the delete
 
-Status: Accepted (amends [0034](0034-references-between-models.md), which left cascades out, and
+Status: Accepted, amended by [0046](0046-a-bound-on-the-documents-a-cascade-deletes.md) (amends [0034](0034-references-between-models.md), which left cascades out, and
 the [API design](../design/api.md)'s section 16)
 
 ## Context
@@ -87,7 +87,8 @@ process never imported is skipped without a word.
   transaction that deletes an author and the prize that denies it therefore commits.
 * **Cascades end.** A document is deleted once however many paths lead to it, so cycles end; a
   cascade that would go deeper than 32 levels is refused (`ReferencedError`, nothing deleted)
-  rather than followed without a bound. Hooks run for the document the call deletes, never for
+  rather than followed without a bound, and so are cascades that would delete more documents than
+  the delete's `max_cascade=` ([ADR 0046](0046-a-bound-on-the-documents-a-cascade-deletes.md)). Hooks run for the document the call deletes, never for
   the documents of a cascade (they are deleted by filter, as `delete_many()` deletes).
 * **`bsonic.ReferencedError`**, a `ConditionalCheckFailedError` (a write refused because of what
   is stored), names the model and the field that refer and the model referred to (`.model`,

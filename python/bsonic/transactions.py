@@ -113,6 +113,8 @@ class _Step:
     plan: _Prepared | None = None
     #: A delete applies the delete rules of the references to its documents (ADR 0038).
     rules: bool = True
+    #: How many documents its cascades may delete (``None``: no bound; ADR 0046).
+    max_cascade: int | None = _rules.MAX_CASCADE
 
     @property
     def model(self) -> type:
@@ -372,6 +374,7 @@ class Transaction:
         condition: Condition | bool | None = None,
         model: type[_Persistence] | None = None,
         rules: bool = True,
+        max_cascade: int | None = _rules.MAX_CASCADE,
         **shard_key: Any,
     ) -> Self:
         """Registers the delete of a document, as :meth:`Repository.delete` makes it.
@@ -383,16 +386,19 @@ class Transaction:
         The delete rules of the references to the document (``field(on_delete=...)``) apply in
         the transaction, once its writes are sent: what they cascade to is deleted, references
         are set to ``None`` or pulled, and a ``"deny"`` rule that a document still meets then
-        aborts it (``TransactionCanceledError``, with a ``ReferencedError`` for this write).
-        ``rules=False`` deletes without them.
+        aborts it (``TransactionCanceledError``, with a ``ReferencedError`` for this write), as
+        do cascades that delete more than ``max_cascade`` documents (10,000 by default; ``None``
+        for no bound). ``rules=False`` deletes without them.
 
         Raises:
-            TypeError: The condition is not one, or is of another model; or an id without ``model=``.
-            ValueError: The transaction writes the instance already.
+            TypeError: The condition is not one, or is of another model; or an id without ``model=``;
+                or ``max_cascade`` is not an int or ``None``.
+            ValueError: The transaction writes the instance already, or ``max_cascade`` is negative.
         """
+        _rules.check_max_cascade(max_cascade, "tx.delete")
         repository = self._target(target, model, "delete")
         plan = repository._plan_delete(target, condition, shard_key, "delete")
-        return self._add(_Step("delete", repository, target, condition, plan, rules=rules))
+        return self._add(_Step("delete", repository, target, condition, plan, rules=rules, max_cascade=max_cascade))
 
     def _model_of(
         self, filter: Condition | bool, actions: Sequence[Any], model: type[_Persistence] | None, method: str
@@ -447,7 +453,13 @@ class Transaction:
         return self._add(_Step("update_many", repository, None, plan=plan))
 
     def delete_many(
-        self, filter: Condition | bool, /, *, model: type[_Persistence] | None = None, rules: bool = True
+        self,
+        filter: Condition | bool,
+        /,
+        *,
+        model: type[_Persistence] | None = None,
+        rules: bool = True,
+        max_cascade: int | None = _rules.MAX_CASCADE,
     ) -> Self:
         """Registers the delete of every document that meets ``filter``, as :meth:`Repository.delete_many` makes it.
 
@@ -455,7 +467,7 @@ class Transaction:
         no path (``bsonic.raw_filter({})``, every document of the model). It runs no hooks. When
         references to the model declare delete rules, the ids of the documents it deletes are
         read in the transaction first, and the rules apply as :meth:`delete`'s do (``rules=False``
-        deletes without them).
+        and ``max_cascade`` as there).
 
         Example::
 
@@ -463,11 +475,14 @@ class Transaction:
             tx.delete_many(Post.author == ada.id)
 
         Raises:
-            TypeError: The filter is not one or is of another model, or there is no model to tell.
+            TypeError: The filter is not one or is of another model, or there is no model to tell;
+                or ``max_cascade`` is not an int or ``None``.
+            ValueError: ``max_cascade`` is negative.
         """
+        _rules.check_max_cascade(max_cascade, "tx.delete_many")
         repository = self._model_of(filter, (), model, "delete_many")
         plan = repository._plan_delete_many(filter)
-        return self._add(_Step("delete_many", repository, None, filter, plan, rules=rules))
+        return self._add(_Step("delete_many", repository, None, filter, plan, rules=rules, max_cascade=max_cascade))
 
     def check(
         self,
@@ -709,7 +724,8 @@ async def _apply_rules(
     does not count. A refused delete aborts the transaction as a failed write does.
 
     Raises:
-        TransactionCanceledError: A ``"deny"`` rule refused a delete, or a cascade goes too deep.
+        TransactionCanceledError: A ``"deny"`` rule refused a delete, or a cascade goes too deep or
+            deletes more documents than its delete's ``max_cascade``.
     """
     applying = _rules.Applying(session.client, session, "tx.delete", planned[min(ruled)][2].cls)
     try:
@@ -719,9 +735,13 @@ async def _apply_rules(
             _, step, write = planned[index]
             if step.kind == "delete":
                 if not _matched_nothing(outcomes[index]):
-                    await applying.plan(write.cls, [write.id_value], method="tx.delete", tag=index)
+                    await applying.plan(
+                        write.cls, [write.id_value], method="tx.delete", tag=index, max_cascade=step.max_cascade
+                    )
             elif deleting.get(index):
-                await applying.plan(write.cls, deleting[index], method="tx.delete_many", tag=index)
+                await applying.plan(
+                    write.cls, deleting[index], method="tx.delete_many", tag=index, max_cascade=step.max_cascade
+                )
         await applying.write()
         await applying.check_denies()
     except ReferencedError as error:

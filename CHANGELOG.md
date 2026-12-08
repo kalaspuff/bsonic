@@ -15,7 +15,11 @@ apply), unless it says `rules=False`, and a cascade into such a collection is re
 and `Query.join(path, *conditions)` with a `collation()` other than `simple` raises `ValueError` when
 the target's ids may be text (`$lookup` would compare them with the collation). The messages say
 what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
-[#280](https://github.com/kalaspuff/bsonic/pull/280)).
+[#280](https://github.com/kalaspuff/bsonic/pull/280)). A delete whose cascades would delete more
+than 10,000 documents is now refused (`ReferencedError`, nothing deleted) unless it says
+`max_cascade=` with a larger bound, or `None`; a model's own `delete()` that overrides the instance
+method with its overloads adds `max_cascade: int | None = 10_000` to them
+([#253](https://github.com/kalaspuff/bsonic/issues/253)).
 
 ### Features
 
@@ -33,6 +37,15 @@ what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
   0 when in sync, 1 when something differs and 2 when it cannot run. The deployment guide shows it,
   and the start-up check that catches `(MissingIndexError, IndexConflictError)`
   ([#252](https://github.com/kalaspuff/bsonic/issues/252)).
+
+- **Cascades are bounded in volume**: every delete takes `max_cascade=`, the most documents its
+  cascades may delete at every level together, 10,000 by default (`None`: no bound). A delete whose
+  cascades would delete more raises `ReferencedError`, naming the rule whose cascade reached the
+  bound, and deletes nothing: without a transaction (`atomic=False`) or in a transaction of the
+  application's it is refused before any write, and in the transaction bsonic opens the refusal
+  aborts it. A rule declared by mistake, or a delete of the wrong document, can no longer empty a
+  collection ([ADR 0046](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0046-a-bound-on-the-documents-a-cascade-deletes.md),
+  [#253](https://github.com/kalaspuff/bsonic/issues/253)).
 
 ### Bug fixes
 
