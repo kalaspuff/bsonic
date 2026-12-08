@@ -8,6 +8,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
 bsonic 0.4.0 bounds what a delete rule may delete (`max_cascade=`, 10,000 documents by default), lets
 the hooks of the client attach to a mixin, adds `bsonic ensure-indexes` as the deployment step of
 indexes and `get_or_raise()` on the model class, and refuses calls that would have skipped delete
