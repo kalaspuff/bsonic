@@ -829,3 +829,30 @@ def test_str_len_and_size_are_refused_inside_if_null_and_match(client: bsonic.Cl
     kept.match(bsonic.expr.str_len(Order.lines.sku.if_null("")) > 3)
     kept.match(Order.lines.qty > 3, Order.total > Order.lines.qty)
     client.model(Order).aggregate().unwind(Order.lines).match(bsonic.expr.str_len(Order.lines.sku) > 3)
+
+
+def test_str_len_and_size_are_refused_in_every_part_of_a_condition(client: bsonic.Client) -> None:
+    kept = client.model(Order).aggregate().unwind(Order.lines, preserve_empty=True)
+    failing = bsonic.expr.str_len(Order.lines.sku) > 3
+    defaulted = bsonic.expr.str_len(Order.lines.sku.if_null("")) > 3
+    for condition in (
+        (Order.total > 1, failing),  # several conditions of match(), joined with $and
+        ((Order.total > 1) & failing,),
+        ((Order.total > 1) | failing,),
+        (~failing,),
+        ((Order.total > 1) & ~((Order.total < 0) | failing),),
+    ):
+        with pytest.raises(TypeError, match=r"match\(\): .*\$strLenCP fails"):
+            kept.match(*condition)
+    kept.match(Order.total > 1, defaulted)
+    kept.match((Order.total > 1) | ~defaulted)
+    # A cond() of a projection: the joined user is missing where the order has no user.
+    joined = (
+        client.model(Order)
+        .aggregate()
+        .lookup(User, local=Order.customer_id, foreign=User.id, into="user")
+        .unwind(F("user"), preserve_empty=True)
+    )
+    with pytest.raises(TypeError, match=r"User\.name is missing where .*\$strLenCP fails"):
+        joined.project(Kept, qty=bsonic.expr.cond(bsonic.expr.str_len(User.name) > 3, then=1, otherwise=0))
+    joined.project(Kept, qty=bsonic.expr.cond(bsonic.expr.str_len(User.name.if_null("")) > 3, then=1, otherwise=0))
