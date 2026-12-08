@@ -470,11 +470,24 @@ impl Projected {
         self.rings.iter().flat_map(|ring| ring.windows(2).map(|pair| (pair[0], pair[1])))
     }
 
-    /// Whether two edges that do not share a vertex cross or touch: a sweep along the first
-    /// axis compares only the edges whose spans on it overlap, so that a detailed boundary (a
-    /// coastline of thousands of vertices) parses in about `n log n` rather than `n²` steps.
+    /// Whether two edges that do not share a vertex cross or touch: a sweep along the polygon's
+    /// longer axis compares only the edges whose spans on it overlap, so that a detailed boundary
+    /// (a coastline of thousands of vertices, a country long from north to south) skips most pairs
+    /// rather than compare all `n²` of them.
     fn edges_cross(&self) -> bool {
         let mut edges: Vec<((f64, f64), (f64, f64))> = self.edges().collect();
+        let extent = |axis: fn((f64, f64)) -> f64| {
+            let values = edges.iter().flat_map(|(a, b)| [axis(*a), axis(*b)]);
+            let (low, high) =
+                values.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), value| (low.min(value), high.max(value)));
+            high - low
+        };
+        if extent(|point| point.1) > extent(|point| point.0) {
+            // Crossing and touching do not depend on the order of the axes: sweep along the other.
+            for edge in &mut edges {
+                *edge = ((edge.0.1, edge.0.0), (edge.1.1, edge.1.0));
+            }
+        }
         let low = |edge: &((f64, f64), (f64, f64))| edge.0.0.min(edge.1.0);
         let high = |edge: &((f64, f64), (f64, f64))| edge.0.0.max(edge.1.0);
         edges.sort_by(|a, b| low(a).total_cmp(&low(b)));
@@ -662,6 +675,23 @@ mod tests {
         let region = Region::polygons(&Geometry::Polygon(vec![ring(&points)])).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         assert_eq!(region.side(at(10.0, 59.0)), Side::Inside);
+    }
+
+    #[test]
+    fn rings_long_from_north_to_south_parse_as_fast() {
+        // A thin strip with a wiggly boundary: most of its edges overlap along the east-west axis.
+        let count = 8_000;
+        let side = |index: i32, east: f64| {
+            let lat = 50.0 + 20.0 * f64::from(index) / f64::from(count);
+            (east + 0.01 * f64::from(index % 2), lat)
+        };
+        let mut points: Vec<(f64, f64)> = (0..count).map(|index| side(index, 10.0)).collect();
+        points.extend((0..count).rev().map(|index| side(index, 10.5)));
+        points.push(points[0]);
+        let started = std::time::Instant::now();
+        let region = Region::polygons(&Geometry::Polygon(vec![ring(&points)])).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(region.side(at(10.25, 60.0)), Side::Inside);
     }
 
     #[test]
