@@ -8,19 +8,6 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
-**Upgrading from 0.3.0.** Nothing in the API was removed or renamed. Two calls that did the wrong
-thing are now refused: a delete through a model that shares its collection with another, unrelated
-model that delete rules refer to raises `TypeError` (the rules are keyed by class and would not
-apply), unless it says `rules=False`, and a cascade into such a collection is refused the same way;
-and `Query.join(path, *conditions)` with a `collation()` other than `simple` raises `ValueError` when
-the target's ids may be text (`$lookup` would compare them with the collation). The messages say
-what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
-[#280](https://github.com/kalaspuff/bsonic/pull/280)). A delete whose cascades would delete more
-than 10,000 documents is now refused (`ReferencedError`, nothing deleted) unless it says
-`max_cascade=` with a larger bound, or `None`; a model's own `delete()` that overrides the instance
-method with its overloads adds `max_cascade: int | None = 10_000` to them
-([#253](https://github.com/kalaspuff/bsonic/issues/253)).
-
 ### Features
 
 - **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
@@ -46,12 +33,60 @@ method with its overloads adds `max_cascade: int | None = 10_000` to them
   [modeling guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/modeling.md#text-and-geospatial-indexes),
   [ADR 0048](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0048-text-and-geospatial-indexes-on-models.md),
   [#146](https://github.com/kalaspuff/bsonic/issues/146)).
+
+## [0.4.0] - 2026-12-08
+
+bsonic 0.4.0 bounds what a delete rule may delete (`max_cascade=`, 10,000 documents by default), lets
+the hooks of the client attach to a mixin, adds `bsonic ensure-indexes` as the deployment step of
+indexes and `get_or_raise()` on the model class, and refuses calls that would have skipped delete
+rules or compared references by a collation. Validated reads of pydantic models cost less CPU, large
+cascades and the in-memory MongoDB's lookups by id are much faster, and the 0.3.0 correctness review's
+fixes (codecs, unique indexes, GridFS, `join()`, delete rules without a transaction) are in.
+
+**Upgrading from 0.3.0.** Check these (details below, under "Changes in behaviour"):
+
+- **Deletes are bounded** ([#298](https://github.com/kalaspuff/bsonic/pull/298)): a delete whose
+  cascades would delete more than 10,000 documents, at every level together, now raises
+  `ReferencedError` and deletes nothing, unless it says `max_cascade=` with a larger bound, or
+  `None` for none. A model's own `delete()` that overrides the instance method with its overloads
+  adds `max_cascade: int | None = 10_000` to them (an override that passes `**options` on to
+  `super().delete()` needs nothing).
+- **A model that shares its collection with another model that delete rules refer to** refuses
+  deletes: a delete through a model of a collection that another, unrelated model's rules refer to
+  raises `TypeError` before anything is written (the rules are keyed by class and would not apply),
+  unless it says `rules=False`, and a cascade into such a collection is refused the same way
+  ([#282](https://github.com/kalaspuff/bsonic/pull/282)). Delete through the model the rules refer
+  to instead.
+- **`join()` with a collation**: `Query.join(path, *conditions)` combined with a `collation()` other
+  than `simple` raises `ValueError` when the target's ids may be text (`str` ids, codec or `Any`
+  ids, document ids); `$lookup` would compare them by the collation. Read the target's ids with the
+  collation first and filter by them ([#280](https://github.com/kalaspuff/bsonic/pull/280)).
+- **A `strawberry.auto` field of a `Literal`** (or of a PEP 695 alias of one) raises `TypeError` where
+  the class is declared, with what to write instead (declare `str`, or an `enum.Enum`); Strawberry
+  failed with "Unexpected type" when the schema was built
+  ([#289](https://github.com/kalaspuff/bsonic/pull/289)).
+- **A codec's `decode()` that raises** any exception but `MemoryError` (a `KeyError` of a missing
+  key, say) now makes the read raise `DocumentDecodeError` (a `ValidationError`, which
+  `on_decode_error()` covers) where it raised the exception itself
+  ([#272](https://github.com/kalaspuff/bsonic/pull/272)).
+- **GridFS**: a download of a file whose last chunk is stored twice raises `GridFSCorruptFileError`
+  where it returned one of the two at random ([#275](https://github.com/kalaspuff/bsonic/pull/275)).
+- **Indexes**: `unique=True` on an optional or array field of a codec type or `Any` declares a
+  partial index now, so `ensure_indexes()` creates it next to the old one (named
+  `tag_1_xxxxxxxx`) on an existing deployment, and the old `tag_1` is left for you to drop
+  ([#273](https://github.com/kalaspuff/bsonic/pull/273)).
+- **`Query.exists()` with `skip(n)`** says whether a document follows the skipped ones; it ignored the
+  skip ([#278](https://github.com/kalaspuff/bsonic/pull/278)).
+
+### Features
+
 - **A hook of the client may be a mixin's**: `client.hook(point, Auditable)` takes any class and runs
   for every model that inherits it, as dynamoxy's hooks do, also on what the repository of a
   polymorphic base reads and writes of its subclasses that inherit it. A class that no model can
   inherit (`bool`, a final class that is no model) or that `issubclass()` cannot test (a protocol
   that is not `runtime_checkable`) is refused when the hook is registered
-  ([#251](https://github.com/kalaspuff/bsonic/issues/251)).
+  ([#291](https://github.com/kalaspuff/bsonic/pull/291),
+  [#251](https://github.com/kalaspuff/bsonic/issues/251)).
 - **`bsonic ensure-indexes`, the deployment step of indexes in one line**:
   `bsonic ensure-indexes myapp.models` (or `python -m bsonic ensure-indexes`) imports the modules
   (`bsonic.import_models()`) and creates the indexes their models declare; `--plan` prints what it
@@ -59,8 +94,8 @@ method with its overloads adds `max_cascade: int | None = 10_000` to them
   It takes the connection string from `--uri` or `MONGODB_URI`, never prints its password, and exits
   0 when in sync, 1 when something differs and 2 when it cannot run. The deployment guide shows it,
   and the start-up check that catches `(MissingIndexError, IndexConflictError)`
-  ([#252](https://github.com/kalaspuff/bsonic/issues/252)).
-
+  ([#293](https://github.com/kalaspuff/bsonic/pull/293),
+  [#252](https://github.com/kalaspuff/bsonic/issues/252)).
 - **Cascades are bounded in volume**: every delete takes `max_cascade=`, the most documents its
   cascades may delete at every level together, 10,000 by default (`None`: no bound). A delete whose
   cascades would delete more raises `ReferencedError`, naming the rule whose cascade reached the
@@ -68,48 +103,131 @@ method with its overloads adds `max_cascade: int | None = 10_000` to them
   application's it is refused before any write, and in the transaction bsonic opens the refusal
   aborts it. A rule declared by mistake, or a delete of the wrong document, can no longer empty a
   collection ([ADR 0046](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0046-a-bound-on-the-documents-a-cascade-deletes.md),
+  [#298](https://github.com/kalaspuff/bsonic/pull/298),
   [#253](https://github.com/kalaspuff/bsonic/issues/253)).
+- **`get_or_raise()` on the model class**: `await Document.get_or_raise(client, id)` beside `get()`
+  (`PydanticModel` too), as `client.model(Document).get_or_raise(id)` does; it raised
+  `AttributeError` before ([#286](https://github.com/kalaspuff/bsonic/pull/286),
+  [#284](https://github.com/kalaspuff/bsonic/issues/284)).
+
+### Changes in behaviour
+
+- **A delete cannot skip the rules of a shared collection**: with `Ref[Author]` rules keyed by
+  class, a second, unrelated model of the same collection (`class AuthorName(bsonic.Model,
+  collection="authors")`) deleted the same documents with no rules applied, leaving the books of an
+  author it deleted. Its deletes (and a cascade that reaches the collection through it) now raise
+  `TypeError`, naming the other model and its rules, before anything is written; `rules=False`
+  deletes as before ([#282](https://github.com/kalaspuff/bsonic/pull/282),
+  [#268](https://github.com/kalaspuff/bsonic/issues/268)).
+- **`join()` conditions refuse a collation on targets whose ids may be text**: `$lookup` compares
+  references with their targets' `_id`s by the aggregate's collation, so with a case-insensitive
+  collation a dangling `Ref(Slug, "abc")` met the document `"ABC"`, and the query returned a
+  document whose reference then loaded `None`. The query now raises `ValueError` when it is built,
+  in either call order, saying to find the target's ids with the collation first
+  ([#280](https://github.com/kalaspuff/bsonic/pull/280),
+  [#267](https://github.com/kalaspuff/bsonic/issues/267)).
+- **A codec's `decode()` may raise anything**: any `Exception` but `MemoryError` that `decode()`
+  raises on a stored value (the `KeyError` of a document without `cents`, as the codecs docstring's
+  own example does) is a document that does not fit: `DocumentDecodeError` names the field, the
+  codec and the exception (`total: Money cannot read the stored value: KeyError: 'cents'`), and
+  `on_decode_error("skip")` skips it. It aborted the read with the bare exception before
+  ([#272](https://github.com/kalaspuff/bsonic/pull/272),
+  [#266](https://github.com/kalaspuff/bsonic/issues/266)).
+- **`register_codec()` again with a new instance of the same codec is a no-op**: a module imported
+  twice, or `importlib.reload()`, makes a new codec instance (and class), which raised "has a codec
+  registered already". It is a no-op when the codec equals the registered one or is an instance of
+  a class of the same module and qualified name with the same attributes; another codec for the
+  class is still refused ([#274](https://github.com/kalaspuff/bsonic/pull/274),
+  [#269](https://github.com/kalaspuff/bsonic/issues/269)).
+- **Unique optional fields of codec types and `Any` let any number of documents lack a value**:
+  `unique=True` on an optional or array field whose values a codec stores (except
+  `EpochMillisCodec`), or on an `Any` field, allowed only one document without a value, though the
+  modeling guide promises any number. The index now has a partial filter on every BSON type but
+  null, and equalities on the field add the same `$type` so that the planner keeps using the index.
+  The index definition changes: `ensure_indexes()` creates the new index (named
+  `tag_1_xxxxxxxx`) next to the old `tag_1`, which is left to drop
+  ([#273](https://github.com/kalaspuff/bsonic/pull/273),
+  [#265](https://github.com/kalaspuff/bsonic/issues/265)).
+- **`exists()` follows `skip()`**: `query.skip(n).exists()` said `True` whenever any document
+  matched, while `count()` applied the skip; it now says whether more than `n` documents match
+  ([#278](https://github.com/kalaspuff/bsonic/pull/278),
+  [#267](https://github.com/kalaspuff/bsonic/issues/267)).
+- **A GridFS download refuses a last chunk stored twice**: in a bucket without the unique chunks
+  index (which buckets made by other tools may lack) one of two chunks with the last `n` was
+  returned at random; the download raises `GridFSCorruptFileError` ("chunk N of M is stored
+  twice"), as it did for a duplicate in the middle. A cancelled `write()` of an upload stays
+  partial: `upload.length` counts the bytes it took, and the guide says how to go on from there
+  ([#275](https://github.com/kalaspuff/bsonic/pull/275),
+  [#270](https://github.com/kalaspuff/bsonic/issues/270)).
+- **`first()` and `one()` of a `fetch()` query read the targets as `all()` does when they are
+  large**: the one `$lookup` aggregate that reads a document with its targets failed on a server
+  with `BSONObjectTooLarge` (10334) when the targets took more than 16 MiB. When the server refuses
+  it, they now read the documents and then their targets; small documents keep the single
+  aggregate, and inside a transaction they always take the two reads
+  ([#276](https://github.com/kalaspuff/bsonic/pull/276),
+  [#267](https://github.com/kalaspuff/bsonic/issues/267)).
+- **A `strawberry.auto` field of a `Literal` is refused at the class statement**: GraphQL has no
+  `Literal`, and Strawberry's own error when the schema is built names only the type; `type()` and
+  `input()` raise `TypeError` where the class is declared, saying to declare `str` (or `int`,
+  `bool`, as the values are) or to make the model's field an `enum.Enum`
+  ([#289](https://github.com/kalaspuff/bsonic/pull/289),
+  [#224](https://github.com/kalaspuff/bsonic/issues/224)).
+- **The `TypeError`s of calls by analogy name the call to make**: `Model.delete(client, id)` and
+  `client.model(Model).create(field=value)` raised `TypeError` before too (Python's "takes 1
+  positional argument", "unexpected keyword argument"); the messages now name
+  `await client.model(Model).delete(id)` and `await instance.delete()`, and say that `create()`
+  takes an instance and `Model.create(client, **values)` takes field values. An instance's
+  `delete()` is unchanged, and so is overriding it
+  ([#286](https://github.com/kalaspuff/bsonic/pull/286),
+  [#284](https://github.com/kalaspuff/bsonic/issues/284)).
 
 ### Bug fixes
 
-- **The hooks of a client keep no model class alive**: the classes whose hooks a client looked up
-  stayed alive as long as the client did; a model class made in a function (a test's, a plugin's)
-  is now collected once nothing else holds it.
-- **A GridFS upload whose abort fails says what it left**: the note on the error names the chunks
-  collection and the files id they keep (the id itself when bsonic made it), and how to delete
-  them: `bucket.delete(id)`, or a delete of the chunks by `files_id`
-  ([#254](https://github.com/kalaspuff/bsonic/issues/254)).
-
+- **A delete with `atomic=False` applies the rules of the documents it deleted only**: a cascade
+  without a transaction reads the ids it will delete and deletes those that still refer to what is
+  deleted; a document that stopped referring in between was kept, but the nullify, pull and cascade
+  writes of the level below were still applied to what referred to it. Each planned write now
+  remembers the documents it applies to and sends the writes of a document that a cascade kept only
+  when another cascade deletes it, at every level
+  ([#283](https://github.com/kalaspuff/bsonic/pull/283),
+  [#268](https://github.com/kalaspuff/bsonic/issues/268)).
+- **A delete by filter whose outcome is unknown says its rules were not applied**: when the delete
+  of `delete_many(atomic=False)` or `find_one_and_delete(atomic=False)` raised
+  `WriteOutcomeUnknownError`, was cancelled once sent, or raised `WriteConcernError`, the documents
+  may have been deleted while their cascade, nullify and pull rules never were written, and the
+  error said nothing. It now carries a note saying so, and that a delete again with the same filter
+  finds what is left ([#281](https://github.com/kalaspuff/bsonic/pull/281),
+  [#268](https://github.com/kalaspuff/bsonic/issues/268)).
 - **A delete with rules, or a `client.transaction()`, cancelled while its commit runs is settled
   after the commit**: the instances remembered their writes as of unknown outcome but not as
   cancelled, so their next write could read the document to settle it before the core had
   finished the commit, which goes on without its caller
-  ([#253](https://github.com/kalaspuff/bsonic/issues/253)).
-
+  ([#295](https://github.com/kalaspuff/bsonic/pull/295),
+  [#253](https://github.com/kalaspuff/bsonic/issues/253)).
 - **A model class that bsonic refused is no model of its base's hierarchy**: a subclass refused when
   it was defined (one that changes its base's delete rule, say) stayed among its base's subclasses
   while something held it, such as the traceback of its error, and building the base's repository,
   which a cascade does, raised the refusal again; it is now left out
-  ([#292](https://github.com/kalaspuff/bsonic/issues/292)).
+  ([#299](https://github.com/kalaspuff/bsonic/pull/299),
+  [#292](https://github.com/kalaspuff/bsonic/issues/292)).
+- **A `Decimal` id written with another exponent loads the document it matches**: MongoDB compares
+  `Decimal128` values as numbers, so `Ref(Price, Decimal("1.5"))` met the document with `_id`
+  `Decimal("1.50")`, but `fetch()`, `join()`, `fetch_refs()` and `batch_get()` keyed the found
+  documents by the encoded value and loaded `None` or left it out; they key by the normalized value
+  now ([#277](https://github.com/kalaspuff/bsonic/pull/277),
+  [#267](https://github.com/kalaspuff/bsonic/issues/267)).
+- **The hooks of a client keep no model class alive**: the classes whose hooks a client looked up
+  stayed alive as long as the client did; a model class made in a function (a test's, a plugin's)
+  is now collected once nothing else holds it
+  ([#294](https://github.com/kalaspuff/bsonic/pull/294)).
+- **A GridFS upload whose abort fails says what it left**: the note on the error names the chunks
+  collection and the files id they keep (the id itself when bsonic made it), and how to delete
+  them: `bucket.delete(id)`, or a delete of the chunks by `files_id`
+  ([#294](https://github.com/kalaspuff/bsonic/pull/294),
+  [#254](https://github.com/kalaspuff/bsonic/issues/254)).
 
 ### Performance
 
-- **The `"deny"` checks of a large cascade scale with it**: checked before anything is sent
-  (`atomic=False`, or in a transaction of the application's), each check left out what the delete
-  deletes itself with a `$nin` of every one of those ids, for every thousand ids of every rule and
-  level, so its filters grew with the square of the cascade. Past a thousand ids, a check now reads
-  the ids of the documents that refer until one is not among them. An `atomic=False` delete whose
-  cascade deletes 50,000 documents that a `"deny"` field refers among sends 2.5 MB of filters
-  rather than 49 MB, and takes 1.2 s rather than 3.9 s on a local MongoDB 9.0
-  ([#253](https://github.com/kalaspuff/bsonic/issues/253)).
-
-- **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`
-  that pydantic validates on reads (`validate_reads=True`, or a model with validators) validates
-  them with a validator of its own, without the check that refuses `_id` and the fields bsonic sets
-  as input, which pydantic ran for every document since 0.3.0. Reading 10,000 documents takes
-  42.2 ms of client CPU rather than 49.3 ms, and 100,000 take 499 ms rather than 764 ms; the
-  constructor, `model_validate()`, nested models and request bodies refuse those keys as before
-  (pydantic 2.13 and later; [#244](https://github.com/kalaspuff/bsonic/issues/244)).
 - **The in-memory MongoDB reads through indexes**: a query, update, delete, count, `distinct` or
   aggregate whose filter has an equality or a `$in` on `_id` or on the first field of an index reads
   only the documents the index holds with those values, and a `$in` matches through its values
@@ -120,7 +238,43 @@ method with its overloads adds `max_cascade: int | None = 10_000` to them
   makes; in a transaction, the default, the cascade took 0.1 s already); the answers stay
   MongoDB's, held to 7.0 and 8.0 by the differential tests
   ([ADR 0047](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0047-in-memory-queries-read-through-indexes.md),
+  [#300](https://github.com/kalaspuff/bsonic/pull/300),
   [#297](https://github.com/kalaspuff/bsonic/issues/297)).
+- **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`
+  that pydantic validates on reads (`validate_reads=True`, or a model with validators) validates
+  them with a validator of its own, without the check that refuses `_id` and the fields bsonic sets
+  as input, which pydantic ran for every document since 0.3.0. Reading 10,000 documents takes
+  42.2 ms of client CPU rather than 49.3 ms, and 100,000 take 499 ms rather than 764 ms; the
+  constructor, `model_validate()`, nested models and request bodies refuse those keys as before
+  (pydantic 2.13 and later; [#290](https://github.com/kalaspuff/bsonic/pull/290),
+  [#244](https://github.com/kalaspuff/bsonic/issues/244)).
+- **The `"deny"` checks of a large cascade scale with it**: checked before anything is sent
+  (`atomic=False`, or in a transaction of the application's), each check left out what the delete
+  deletes itself with a `$nin` of every one of those ids, for every thousand ids of every rule and
+  level, so its filters grew with the square of the cascade. Past a thousand ids, a check now reads
+  the ids of the documents that refer until one is not among them. An `atomic=False` delete whose
+  cascade deletes 50,000 documents that a `"deny"` field refers among sends 2.5 MB of filters
+  rather than 49 MB, and takes 1.2 s rather than 3.9 s on a local MongoDB 9.0
+  ([#296](https://github.com/kalaspuff/bsonic/pull/296),
+  [#253](https://github.com/kalaspuff/bsonic/issues/253)).
+
+### Documentation
+
+- The guides say that what a delete rule deletes or changes, and every write by id or filter, runs
+  no hooks (the usage, repositories and migration guides, the skill and `llms.txt`), show an
+  audit-log recipe on `client.hook()`, delete a folder's attachments and their GridFS files
+  correctly, and show codecs that pass pyright's strict mode; the usage guide has a table of what
+  is on the class, a repository and an instance, and says how to override `delete()`
+  ([#285](https://github.com/kalaspuff/bsonic/pull/285),
+  [#286](https://github.com/kalaspuff/bsonic/pull/286),
+  [#284](https://github.com/kalaspuff/bsonic/issues/284)).
+
+### Tests
+
+- The tests that bound a time written by the client (an `ObjectId`'s, GridFS's `uploadDate`,
+  `created_at`) allow a second on either side, for clocks that disagree by their granularity, as
+  Windows' do ([#288](https://github.com/kalaspuff/bsonic/pull/288),
+  [#205](https://github.com/kalaspuff/bsonic/issues/205)).
 
 ## [0.3.0] - 2026-12-08
 
