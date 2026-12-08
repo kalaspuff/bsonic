@@ -349,7 +349,9 @@ async def test_set_stores_none_as_set_of_none_does(stocks: bsonic.Client) -> Non
     b = await stock(stocks, "b")
     assert (b.nick, b.memo) == (None, None)
     await repository.update(b, Stock.nick.set(Stock.note + "!"))  # null, not only missing
-    assert "nick" not in await stocks.model(Stock).collection.find_one({"sku": "b"})
+    document = await stocks.model(Stock).collection.find_one({"sku": "b"})
+    assert document is not None
+    assert "nick" not in document
 
 
 async def test_set_guards_the_bounds_of_the_field(stocks: bsonic.Client) -> None:
