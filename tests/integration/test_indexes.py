@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -336,7 +336,7 @@ async def test_get_or_create_creates_a_document_once_and_then_finds_it(models: b
     await models.ensure_indexes(Member)
     members = models.model(Member)
     org = ObjectId()
-    before = datetime.now(UTC).replace(microsecond=0)
+    before = datetime.now(UTC) - timedelta(seconds=1)  # room for clocks that disagree (#205)
     ada, created = await members.get_or_create(Member.email == "ada@example.com", org_id=org, number=1, name="Ada")
     assert created is True
     assert (ada.email, ada.org_id, ada.number, ada.name, ada.handle) == ("ada@example.com", org, 1, "Ada", None)
