@@ -19,6 +19,10 @@ from bsonic import Attr, Expression, expr, field
 PAID = datetime(2026, 3, 30, 22, 30, tzinfo=UTC)
 
 
+class Address(bsonic.Document):
+    zip: Attr[int] = field(default=0)
+
+
 class Order(bsonic.Model, collection="orders"):
     price: Attr[float]
     qty: Attr[int]
@@ -30,6 +34,8 @@ class Order(bsonic.Model, collection="orders"):
     shipped_at: Attr[datetime | None] = field(default=None)
     window: Attr[timedelta] = field(default=timedelta(0))
     tags: Attr[list[str] | None] = field(default=None)
+    address: Attr[Address | None] = field(default=None)
+    counts: Attr[dict[str, int]] = field(default_factory=dict)
 
 
 async def evaluate(client: bsonic.Client, **expressions: Expression[Any]) -> list[dict[str, Any]]:
@@ -43,7 +49,17 @@ async def evaluate(client: bsonic.Client, **expressions: Expression[Any]) -> lis
 async def orders(models: bsonic.Client) -> bsonic.Client:
     await models.model(Order).batch_create(
         [
-            Order(price=2.5, qty=1, discount=0.5, name="Ada", note=" hi ", balance=Decimal("10.10"), tags=["a"]),
+            Order(
+                price=2.5,
+                qty=1,
+                discount=0.5,
+                name="Ada",
+                note=" hi ",
+                balance=Decimal("10.10"),
+                tags=["a"],
+                address=Address(zip=3),
+                counts={"a": 3},
+            ),
             Order(price=4.0, qty=2, name="$where", shipped_at=PAID + timedelta(hours=3), window=timedelta(hours=1)),
         ],
     )
@@ -130,6 +146,13 @@ async def test_cond_keeps_the_meaning_of_filters(orders: bsonic.Client) -> None:
         lambda: Order.tags.not_exists(),
         lambda: ~((Order.qty > 1) & (Order.discount < 1)),
         lambda: (Order.name == "Ada") | (Order.price >= 4),
+        # a value below a document or dict that may be missing is missing too
+        lambda: Order.address.zip < 5,
+        lambda: Order.address.zip <= 3,
+        lambda: Order.address.zip != 3,
+        lambda: Order.address.zip.is_in([None, 3]),
+        lambda: Order.counts["a"] < 5,
+        lambda: Order.counts["a"] == None,  # noqa: E711
     ],
 )
 async def test_cond_matches_what_the_filter_matches(orders: bsonic.Client, condition: Any) -> None:

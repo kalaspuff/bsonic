@@ -43,6 +43,8 @@ class Order(bsonic.Model, collection="orders"):
     tags: Attr[list[str]] = field(default_factory=list)
     lines: Attr[list[Line]] = field(default_factory=list)
     address: Attr[Address | None] = field(default=None)
+    home: Attr[Address] = field(default_factory=Address)
+    counts: Attr[dict[str, int]] = field(default_factory=dict)
     flag: Attr[bool] = field(default=False)
     token: Attr[str] = field(default="", secret=True)
     seen: Attr[datetime | None] = field(default=None, codec=bsonic.EpochMillisCodec())
@@ -216,6 +218,27 @@ def test_cond_translates_conditions_with_the_meaning_they_have_in_filters() -> N
     }
 
 
+def test_cond_reads_values_below_a_document_or_dict_that_may_be_missing_as_missing() -> None:
+    # address may be None or missing, and counts may lack the key: so may the values below them.
+    assert compiled(expr.cond(Order.address.zip < 5, then=1, otherwise=0))["$cond"]["if"] == {
+        "$and": [{"$gt": ["$address.zip", None]}, {"$lt": ["$address.zip", {"$literal": 5}]}]
+    }
+    assert compiled(expr.cond(Order.counts["a"] <= 5, then=1, otherwise=0))["$cond"]["if"] == {
+        "$and": [{"$gt": ["$counts.a", None]}, {"$lte": ["$counts.a", {"$literal": 5}]}]
+    }
+    assert compiled(expr.cond(Order.address.zip == None, then=1, otherwise=0))["$cond"]["if"] == {  # noqa: E711
+        "$eq": [{"$ifNull": ["$address.zip", None]}, None]
+    }
+    # home is never None: its fields are there
+    assert compiled(expr.cond(Order.home.zip < 5, then=1, otherwise=0))["$cond"]["if"] == {
+        "$lt": ["$home.zip", {"$literal": 5}]
+    }
+    assert (Order.address.zip + 1)._type.name == "int | None"  # type: ignore[union-attr]
+    with pytest.raises(TypeError, match="may be None"):
+        expr.str_len(Order.address.city)
+    assert compiled(expr.str_len(Order.home.city)) == {"$strLenCP": "$home.city"}
+
+
 def test_cond_types_and_encodes_branches_by_each_other() -> None:
     expression = expr.cond(Order.qty > 1, then=Order.window, otherwise=timedelta(seconds=2))
     assert compiled(expression)["$cond"]["else"] == {"$literal": 2000}
@@ -224,6 +247,21 @@ def test_cond_types_and_encodes_branches_by_each_other() -> None:
     assert mixed._type.name == "float"  # type: ignore[union-attr]
     nullable = expr.cond(Order.qty > 1, then=Order.price, otherwise=None)
     assert nullable._type.name == "float | None"  # type: ignore[union-attr]
+    # numbers of different types: the result is the widest, each branch keeps its own values
+    widened = expr.cond(Order.qty > 1, then=Order.qty, otherwise=Order.qty * 1.5)
+    assert widened._type.name == "float"  # type: ignore[union-attr]
+    assert expr.cond(Order.qty > 1, then=Order.qty, otherwise=1.5)._type.name == "float"  # type: ignore[union-attr]
+    assert compiled(expr.cond(Order.qty > 1, then=Order.balance, otherwise=1))["$cond"]["else"] == {"$literal": 1}
+    assert expr.cond(Order.qty > 1, then=Order.balance, otherwise=1)._type.name == "Decimal"  # type: ignore[union-attr]
+    # a str enum beside a str: strings
+    strings = expr.cond(Order.qty > 1, then=Order.status, otherwise=Order.name)
+    assert compiled(strings)["$cond"]["else"] == "$n"
+    assert strings._type.name == "str"  # type: ignore[union-attr]
+    assert compiled(expr.cond(Order.qty > 1, then=Order.status, otherwise="paid"))["$cond"]["else"] == {
+        "$literal": "paid"
+    }
+    with pytest.raises(TypeError, match="does not take"):
+        expr.cond(Order.qty > 1, then=Order.status, otherwise="lost")
     with pytest.raises(TypeError, match="do not mix"):
         expr.cond(Order.qty > 1, then=Order.price, otherwise=Order.name)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="does not take"):

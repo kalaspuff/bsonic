@@ -41,6 +41,7 @@ from bsonic.expressions import (
     _Operand,
     _Or,
     _plain,
+    _type_at,
     _unwrap,
     _Value,
 )
@@ -172,10 +173,33 @@ def _info_of_spec(spec: TypeSpec | None) -> _Info:
     return _Info(form, spec is not base or spec.nullable, spec)
 
 
+def _missing_above(path: Path[Any]) -> bool:
+    """Whether the value of ``path`` may be missing because a document or dict it is in may be.
+
+    ``Order.address.city`` is missing where ``address`` is ``None`` or missing, and ``Order.meta["k"]``
+    where the dict has no key ``k``: an expression reads both as missing, whatever the leaf's type.
+    """
+    stored = path._stored
+    for depth in range(1, len(stored)):
+        parent = _type_at(path, stored[:depth])
+        base = _unwrap(parent)
+        if parent is None or base is None or base.form in ("any", "dict") or parent is not base or parent.nullable:
+            return True
+    return False
+
+
 def _info(value: object) -> _Info | None:
-    """What an operand's values are (``None``: ``value`` is a constant)."""
+    """What an operand's values are (``None``: ``value`` is a constant).
+
+    A path is nullable where its type is ``X | None`` or a document or dict above it may lack it.
+    """
     if isinstance(value, Path):
-        return _info_of_spec(value._type())
+        info = _info_of_spec(value._type())
+        if not info.nullable and _missing_above(value):
+            info.nullable = True
+            if info.form in _TYPES:
+                info.spec = _spec(info.form, True)
+        return info
     if isinstance(value, Expression):
         return _info_of_spec(value._type)
     return None
@@ -444,6 +468,8 @@ def _check_alike(first: _Info, second: _Info, what: str) -> None:
     """Refuses two operands whose values are of different types (numbers are alike)."""
     if "any" in (first.form, second.form) or first.form == second.form:
         return
+    if {first.form, second.form} == {"str", "text"}:  # a str enum or Literal is a string to MongoDB
+        return
     if first.form in _NUMBERS and second.form in _NUMBERS:
         return
     raise TypeError(f"{what}: values of {first.form} and of {second.form} do not mix")
@@ -487,7 +513,9 @@ def _condition_expression(condition: Condition, context: _Context, hide: bool = 
             "expression compares the whole array"
         )
     field = context.operand(path, "a condition in an expression")
-    nullable = _info_of_spec(path._type()).nullable
+    info = _info(path)
+    assert info is not None
+    nullable = info.nullable
     if context.lenient and (hide or _hides(path)):
         hide = True
     parts: list[Any] = []
@@ -548,29 +576,40 @@ def cond(condition: Condition, /, then: Any, otherwise: Any) -> Expression[Any]:
     known = [info for info in infos if info is not None]
     if len(known) == 2:
         _check_alike(known[0], known[1], what)
-    spec = known[0].spec if known else None
+    nullable = any(info.nullable for info in known) or any(branch is None for branch in branches)
+    forms = [
+        info.form if info is not None else _form_of_constant(branch)
+        for branch, info in zip(branches, infos, strict=True)
+        if branch is not None
+    ]
+    by: TypeSpec | None = None  # the type that encodes a constant branch (None: its own)
+    spec: TypeSpec | None = None  # None: values of any type
+    if any(info.form == "any" for info in known):
+        pass
+    elif forms and all(form in _NUMBERS for form in forms):
+        # an int and a float are both numbers: the result is the widest, each branch keeps its own values
+        spec = _spec(functools.reduce(_widest, cast("list[str]", forms)), nullable)
+    elif known:
+        by = known[0].spec
+        if {info.form for info in known} == {"str", "text"}:
+            spec = _spec("str", nullable)  # a str enum or Literal beside a str: strings
+        else:
+            spec = by
+            if nullable and known[0].form in _TYPES:
+                spec = _spec(known[0].form, True)
+    elif forms and None not in forms and len(set(forms)) == 1:
+        spec = _spec(cast("str", forms[0]), nullable)
     built: list[Any] = []
-    nullable = any(info.nullable for info in known)
     for branch, info in zip(branches, infos, strict=True):
         if info is not None:
             built.append(branch)
         elif branch is None:
             built.append(_Literal(_ANY.encode(None, what)))
-            nullable = True
-        elif spec is not None:
-            built.append(_like(branch, spec, what))
+        elif by is not None:
+            built.append(_like(branch, by, what))
         else:
             form = _form_of_constant(branch)
             built.append(_constant(branch, form, what) if form is not None else _like(branch, None, what))
-    if spec is None:
-        forms = [_form_of_constant(branch) for branch in branches if branch is not None]
-        if forms and None not in forms and len(set(forms)) == 1:
-            spec = _spec(cast("str", forms[0]), nullable)
-        elif forms and all(form in _NUMBERS for form in forms):
-            spec = _spec(functools.reduce(_widest, cast("list[str]", forms)), nullable)
-    elif nullable:
-        info = _info_of_spec(spec)
-        spec = _spec(info.form, True) if info.form in _TYPES else spec
     return Expression("$cond", {"if": _Test(test), "then": built[0], "else": built[1]}, spec, "fields")
 
 

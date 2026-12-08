@@ -276,7 +276,9 @@ expr.cond(Order.qty >= 100, then="bulk", otherwise="single").to_expression()
 * **Null spreads, and the type says so.** A null or missing operand makes `$add`, `$subtract` and
   most operators give null, so `Order.price - Order.discount` is an `Expression[float | None]`;
   `if_null()` gives the default instead. `lower()` and `upper()` give `""`, and `str_len()` refuses
-  a string that may be null (give it `if_null("")`).
+  a string that may be null (give it `if_null("")`). A value below a document that may be `None`
+  (`Order.address.zip` of an `Address | None`) or below a dict may be missing, so bsonic counts it
+  as one that may be null.
 * **Type checkers follow the values.** pyright, mypy and pyrefly refuse `Order.name + 1`,
   `Order.name * 2` and `expr.year(Order.name)`; bsonic refuses the same, and arithmetic of bools,
   of `None` and of fields with a codec, when the expression is built. (pyrefly accepts an
