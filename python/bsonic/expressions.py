@@ -931,8 +931,9 @@ class Path[T]:
         ``~``, in ``elem_match()``, beside ``bsonic.text_search()``, in a ``count()`` or a
         ``join()`` (which MongoDB sends as an aggregation, where ``$near`` is refused), or in pages
         without a ``sort()``. On a field of points, :meth:`within_distance` finds the same
-        documents as ``max_distance=``, without the order, and goes in all of those (``~`` of it
-        for ``min_distance=``). On lines and polygons it does not: ``near()`` finds a shape that
+        documents as ``max_distance=``, without the order, and goes in all of those (for
+        ``min_distance=``, ``(path != None) & ~path.within_distance(...)``: ``~`` alone also
+        matches the documents without the field). On lines and polygons it does not: ``near()`` finds a shape that
         comes within the distance, ``within_distance()`` only one that lies entirely inside it;
         count or aggregate those with a ``$geoNear`` stage
         (``aggregate().stage(bsonic.raw_pipeline([{"$geoNear": ...}, ...]))``).
@@ -2355,8 +2356,9 @@ class _Not(Condition):
             )
         if _has(inner, _Near):
             raise TypeError(
-                "near() cannot be under ~ (or not_()): on a field of points, ~path.within_distance(center, meters) "
-                "finds the documents further than the distance"
+                "near() cannot be under ~ (or not_()): on a field of points, "
+                "(path != None) & ~path.within_distance(center, meters) finds the documents further than the "
+                "distance (~ alone also matches the documents without the field)"
             )
         if isinstance(inner, _Or):
             parts = [_compile(part, context) for part in inner.parts]

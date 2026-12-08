@@ -282,8 +282,9 @@ assert [cafe.name for cafe in closest] == ["Coffee lab"] and nearby == 2 and hit
   which refuse `text_search()` too), in an aggregation's `match()`, where MongoDB refuses it, or in
   pages without a `sort()` (which replaces its order). On a field of points,
   `within_distance(center, meters)` finds the same documents as `max_distance=` without the order,
-  and goes everywhere: `count()`, `|`, `~` (`~within_distance(center, meters)` for
-  `min_distance=`) and aggregations. On lines and polygons it does not: `near()` finds a shape that
+  and goes everywhere: `count()`, `|`, `~` and aggregations. For `min_distance=`, use
+  `(Cafe.location != None) & ~Cafe.location.within_distance(center, meters)`: `~` alone also
+  finds the documents without a location, which `near()` never does. On lines and polygons it does not: `near()` finds a shape that
   comes within the distance, `within_distance()` only one that lies entirely inside the circle.
   Count or aggregate those with a `$geoNear` stage first:
   `aggregate().stage(bsonic.raw_pipeline([{"$geoNear": {"near": point.to_geojson(), "key": "area",
