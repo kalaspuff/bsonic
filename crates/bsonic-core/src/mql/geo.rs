@@ -618,6 +618,53 @@ mod tests {
         assert_eq!(parse(Bson::Int32(5)), Err("geo element must be an array or object: loc: 5".to_owned()));
     }
 
+    fn ring(points: &[(f64, f64)]) -> Vec<Point> {
+        points.iter().map(|(lng, lat)| Point { lng: *lng, lat: *lat }).collect()
+    }
+
+    fn at(lng: f64, lat: f64) -> Point {
+        Point { lng, lat }
+    }
+
+    #[test]
+    fn polygons_have_great_circle_edges_and_refuse_their_boundaries() {
+        let square = ring(&[(10.0, 59.0), (11.0, 59.0), (11.0, 60.0), (10.0, 60.0), (10.0, 59.0)]);
+        let region = Region::polygons(&Geometry::Polygon(vec![square.clone()])).unwrap();
+        assert_eq!(region.side(at(10.5, 59.5)), Side::Inside);
+        assert_eq!(region.side(at(12.0, 59.5)), Side::Outside);
+        assert_eq!(region.side(at(-170.0, -59.5)), Side::Outside); // the other hemisphere
+        // The southern edge bulges north of the parallel at 59 degrees.
+        assert_eq!(region.side(at(10.5, 59.0005)), Side::Outside);
+        assert_eq!(region.side(at(10.5, 59.0015)), Side::Inside);
+        assert_eq!(region.side(at(10.0, 59.5)), Side::Boundary);
+        assert_eq!(region.side(at(11.0, 60.0)), Side::Boundary);
+        // Either direction: the smaller region.
+        let reversed: Vec<Point> = square.iter().rev().copied().collect();
+        let region = Region::polygons(&Geometry::Polygon(vec![reversed])).unwrap();
+        assert_eq!(region.side(at(10.5, 59.5)), Side::Inside);
+    }
+
+    #[test]
+    fn caps_compare_angles() {
+        let cap = Region::cap(at(10.0, 59.0), 0.01);
+        assert_eq!(cap.side(at(10.0, 59.0)), Side::Inside);
+        assert_eq!(cap.side(at(10.0, 59.5)), Side::Inside); // 0.0087 radians
+        assert_eq!(cap.side(at(10.0, 59.6)), Side::Outside);
+        assert_eq!(Region::cap(at(10.0, 59.0), 0.0).side(at(10.0, 59.0)), Side::Inside);
+    }
+
+    #[test]
+    fn polygons_the_engine_does_not_answer_are_refused() {
+        let hemisphere = ring(&[(0.0, 0.0), (120.0, 0.0), (-120.0, 0.0), (0.0, 0.0)]);
+        assert!(Region::polygons(&Geometry::Polygon(vec![hemisphere])).is_err());
+        let crossing = ring(&[(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)]);
+        assert!(Region::polygons(&Geometry::Polygon(vec![crossing])).unwrap_err().contains("cross"));
+        let outer = ring(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]);
+        let outside = ring(&[(2.0, 2.0), (3.0, 2.0), (3.0, 3.0), (2.0, 2.0)]);
+        assert!(Region::polygons(&Geometry::Polygon(vec![outer, outside])).unwrap_err().contains("outside"));
+        assert!(Region::polygons(&Geometry::Point(at(1.0, 2.0))).is_err());
+    }
+
     #[test]
     fn lines_and_polygons_need_their_positions() {
         assert_eq!(

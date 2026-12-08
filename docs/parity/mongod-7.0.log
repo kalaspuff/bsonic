@@ -9535,3 +9535,220 @@ documents: [ { _id: 1, a: 1 }, { _id: Long(2), a: 2 }, { _id: 3.0, a: 3 }, { _id
 aggregate: [ { $match: { _id: { $in: [ 4, 3, 2, 1 ] } } }, { $project: { a: 1 } } ]
 answer: [ { _id: 1, a: 1 }, { _id: Long(2), a: 2 }, { _id: 3.0, a: 3 }, { _id: Decimal128('4.00'), a: 4 } ]
 
+## geo
+
+### geo/within/polygon: every point inside
+documents: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } }, { _id: 8 }, { _id: 9, loc: { type: "Point", coordinates: [ 30.0, 61.0 ] } }, { _id: 10, loc: { type: "Point", coordinates: [ 30.0, 64.0 ] } }, { _id: 11, loc: { type: "Point", coordinates: [ -170.0, -80.0 ] } } ]
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } } ]
+
+### geo/within/polygon: every point inside/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } } ]
+
+### geo/within/holes: not in a hole
+documents: as above
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ], [ [ 10.4, 59.4 ], [ 10.6, 59.4 ], [ 10.6, 59.6 ], [ 10.4, 59.6 ], [ 10.4, 59.4 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } } ]
+
+### geo/within/holes: not in a hole/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ], [ [ 10.4, 59.4 ], [ 10.6, 59.4 ], [ 10.6, 59.6 ], [ 10.4, 59.6 ], [ 10.4, 59.4 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } } ]
+
+### geo/within/multipolygon: inside one of them
+documents: as above
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "MultiPolygon", coordinates: [ [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ], [ [ [ 11.5, 59.0 ], [ 12.5, 59.0 ], [ 12.5, 60.0 ], [ 11.5, 59.0 ] ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } } ]
+
+### geo/within/multipolygon: inside one of them/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "MultiPolygon", coordinates: [ [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ], [ [ [ 11.5, 59.0 ], [ 12.5, 59.0 ], [ 12.5, 60.0 ], [ 11.5, 59.0 ] ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } } ]
+
+### geo/within/great circles: edges are not parallels
+documents: as above
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 0.0, 0.0 ], [ 60.0, 0.0 ], [ 60.0, 60.0 ], [ 0.0, 60.0 ], [ 0.0, 0.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } }, { _id: 9, loc: { type: "Point", coordinates: [ 30.0, 61.0 ] } } ]
+
+### geo/within/great circles: edges are not parallels/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 0.0, 0.0 ], [ 60.0, 0.0 ], [ 60.0, 60.0 ], [ 0.0, 60.0 ], [ 0.0, 0.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } }, { _id: 9, loc: { type: "Point", coordinates: [ 30.0, 61.0 ] } } ]
+
+### geo/within/clockwise: the smaller of the two regions
+documents: as above
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 10.0, 60.0 ], [ 11.0, 60.0 ], [ 11.0, 59.0 ], [ 10.0, 59.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } } ]
+
+### geo/within/clockwise: the smaller of the two regions/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 10.0, 60.0 ], [ 11.0, 60.0 ], [ 11.0, 59.0 ], [ 10.0, 59.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } } ]
+
+### geo/within/legacy $within
+documents: as above
+find: { filter: { loc: { $within: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } } ]
+
+### geo/within/legacy $within/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $within: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } } ]
+
+### geo/within/centerSphere: within the angle
+documents: as above
+find: { filter: { loc: { $geoWithin: { $centerSphere: [ [ 10.75, 59.91 ], 0.01 ] } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } } ]
+
+### geo/within/centerSphere: within the angle/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $geoWithin: { $centerSphere: [ [ 10.75, 59.91 ], 0.01 ] } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } } ]
+
+### geo/within/centerSphere: the antimeridian
+documents: as above
+find: { filter: { loc: { $geoWithin: { $centerSphere: [ [ 180.0, -80.0 ], 0.2 ] } } }, sort: { _id: 1 } }
+answer: [ { _id: 11, loc: { type: "Point", coordinates: [ -170.0, -80.0 ] } } ]
+
+### geo/within/centerSphere: the antimeridian/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $geoWithin: { $centerSphere: [ [ 180.0, -80.0 ], 0.2 ] } } }, sort: { _id: 1 } }
+answer: [ { _id: 11, loc: { type: "Point", coordinates: [ -170.0, -80.0 ] } } ]
+
+### geo/within/centerSphere: zero
+documents: as above
+find: { filter: { loc: { $geoWithin: { $centerSphere: [ [ 10.75, 59.91 ], 0.0 ] } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } } ]
+
+### geo/within/centerSphere: zero/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $geoWithin: { $centerSphere: [ [ 10.75, 59.91 ], 0.0 ] } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } } ]
+
+### geo/within/not: the others and documents without
+documents: as above
+find: { filter: { loc: { $not: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } } }, sort: { _id: 1 } }
+answer: [ { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } }, { _id: 8 }, { _id: 9, loc: { type: "Point", coordinates: [ 30.0, 61.0 ] } }, { _id: 10, loc: { type: "Point", coordinates: [ 30.0, 64.0 ] } }, { _id: 11, loc: { type: "Point", coordinates: [ -170.0, -80.0 ] } } ]
+
+### geo/within/not: the others and documents without/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $not: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } } }, sort: { _id: 1 } }
+answer: [ { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } }, { _id: 8 }, { _id: 9, loc: { type: "Point", coordinates: [ 30.0, 61.0 ] } }, { _id: 10, loc: { type: "Point", coordinates: [ 30.0, 64.0 ] } }, { _id: 11, loc: { type: "Point", coordinates: [ -170.0, -80.0 ] } } ]
+
+### geo/within/or: beside other conditions
+documents: as above
+find: { filter: { $or: [ { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, { _id: 3 } ] }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } } ]
+
+### geo/within/or: beside other conditions/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { $or: [ { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, { _id: 3 } ] }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } } ]
+
+### geo/intersects/polygon: one point inside
+documents: as above
+find: { filter: { loc: { $geoIntersects: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } } ]
+
+### geo/intersects/polygon: one point inside/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $geoIntersects: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } } ]
+
+### geo/intersects/holes
+documents: as above
+find: { filter: { loc: { $geoIntersects: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ], [ [ 10.4, 59.4 ], [ 10.6, 59.4 ], [ 10.6, 59.6 ], [ 10.4, 59.6 ], [ 10.4, 59.4 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } } ]
+
+### geo/intersects/holes/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $geoIntersects: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ], [ [ 10.4, 59.4 ], [ 10.6, 59.4 ], [ 10.6, 59.6 ], [ 10.4, 59.6 ], [ 10.4, 59.4 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } } ]
+
+### geo/within/values: no geometry matches nothing
+documents: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: "10.75,59.91" }, { _id: 3, loc: 5 }, { _id: 4, loc: null }, { _id: 5, loc: { type: "Point", coordinates: [ 200.0, 59.0 ] } }, { _id: 6, loc: [ 200.0, 59.0 ] }, { _id: 7, loc: { type: "Pt", coordinates: [ 10.5, 59.2 ] } }, { _id: 8, loc: [ { type: "Point", coordinates: [ 10.5, 59.2 ] }, { type: "Point", coordinates: [ 20.0, 20.0 ] } ] }, { _id: 9, loc: [ [ 10.5, 59.2 ], [ 20.0, 20.0 ] ] }, { _id: 10, loc: [ { type: "Point", coordinates: [ 20.0, 20.0 ] } ] }, { _id: 11, loc: [] }, { _id: 12, loc: {} }, { _id: 13, stops: [ { loc: { type: "Point", coordinates: [ 10.5, 59.2 ] } }, { loc: { type: "Point", coordinates: [ 20.0, 20.0 ] } } ] }, { _id: 14, loc: [ 10.5 ] } ]
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 8, loc: [ { type: "Point", coordinates: [ 10.5, 59.2 ] }, { type: "Point", coordinates: [ 20.0, 20.0 ] } ] }, { _id: 9, loc: [ [ 10.5, 59.2 ], [ 20.0, 20.0 ] ] } ]
+
+### geo/within/values: centerSphere
+documents: as above
+find: { filter: { loc: { $geoWithin: { $centerSphere: [ [ 10.5, 59.2 ], 0.001 ] } } }, sort: { _id: 1 } }
+answer: [ { _id: 8, loc: [ { type: "Point", coordinates: [ 10.5, 59.2 ] }, { type: "Point", coordinates: [ 20.0, 20.0 ] } ] }, { _id: 9, loc: [ [ 10.5, 59.2 ], [ 20.0, 20.0 ] ] } ]
+
+### geo/within/paths: through arrays of documents
+documents: as above
+find: { filter: { "stops.loc": { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } } }
+answer: [ { _id: 13, stops: [ { loc: { type: "Point", coordinates: [ 10.5, 59.2 ] } }, { loc: { type: "Point", coordinates: [ 20.0, 20.0 ] } } ] } ]
+
+### geo/within/elemMatch
+documents: as above
+find: { filter: { stops: { $elemMatch: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } } } } }
+answer: [ { _id: 13, stops: [ { loc: { type: "Point", coordinates: [ 10.5, 59.2 ] } }, { loc: { type: "Point", coordinates: [ 20.0, 20.0 ] } } ] } ]
+
+### geo/within/match
+documents: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } }, { _id: 8 }, { _id: 9, loc: { type: "Point", coordinates: [ 30.0, 61.0 ] } }, { _id: 10, loc: { type: "Point", coordinates: [ 30.0, 64.0 ] } }, { _id: 11, loc: { type: "Point", coordinates: [ -170.0, -80.0 ] } } ]
+aggregate: [ { $match: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } } }, { $sort: { _id: 1 } } ]
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } } ]
+
+### geo/within/update
+documents: as above
+update: { q: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, u: { $set: { in: true } }, multi: true }
+answer: matched 5, modified 5; documents: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] }, in: true }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] }, in: true }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ], in: true }, { _id: 5, loc: { x: 10.3, y: 59.3 }, in: true }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] }, in: true }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } }, { _id: 8 }, { _id: 9, loc: { type: "Point", coordinates: [ 30.0, 61.0 ] } }, { _id: 10, loc: { type: "Point", coordinates: [ 30.0, 64.0 ] } }, { _id: 11, loc: { type: "Point", coordinates: [ -170.0, -80.0 ] } } ]
+
+### geo/within/near an edge: the great circle, not the parallel
+documents: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.5, 59.0005 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.0015 ] } } ]
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.0015 ] } } ]
+
+### geo/within/near an edge: the great circle, not the parallel/indexed
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } }, sort: { _id: 1 } }
+answer: [ { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.0015 ] } } ]
+
+### geo/refused/a stored line
+documents: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } }, { _id: 8 }, { _id: 9, loc: { type: "Point", coordinates: [ 30.0, 61.0 ] } }, { _id: 10, loc: { type: "Point", coordinates: [ 30.0, 64.0 ] } }, { _id: 11, loc: { type: "Point", coordinates: [ -170.0, -80.0 ] } }, { _id: 20, loc: { type: "LineString", coordinates: [ [ 10.1, 59.1 ], [ 10.2, 59.2 ] ] } } ]
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.0, 59.0 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.0, 60.0 ], [ 10.0, 59.0 ] ] ] } } } } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 20, loc: { type: "LineString", coordinates: [ [ 10.1, 59.1 ], [ 10.2, 59.2 ] ] } } ]
+the engine refuses this on purpose
+
+### geo/refused/a point on an edge
+documents: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } }, { _id: 8 }, { _id: 9, loc: { type: "Point", coordinates: [ 30.0, 61.0 ] } }, { _id: 10, loc: { type: "Point", coordinates: [ 30.0, 64.0 ] } }, { _id: 11, loc: { type: "Point", coordinates: [ -170.0, -80.0 ] } } ]
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 10.75, 59.91 ], [ 11.0, 59.0 ], [ 11.0, 60.0 ], [ 10.75, 59.91 ] ] ] } } } } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } } ]
+the engine refuses this on purpose
+
+### geo/refused/$box
+documents: as above
+find: { filter: { loc: { $geoWithin: { $box: [ [ 10, 59 ], [ 11, 60 ] ] } } } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } } ]
+the engine refuses this on purpose
+
+### geo/refused/$near
+documents: as above
+index: { key: { loc: "2dsphere" }, name: "loc_\"2dsphere\"" }
+find: { filter: { loc: { $near: { $geometry: { type: "Point", coordinates: [ 10.0, 59.0 ] } } } } }
+answer: [ { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 9, loc: { type: "Point", coordinates: [ 30.0, 61.0 ] } }, { _id: 10, loc: { type: "Point", coordinates: [ 30.0, 64.0 ] } }, { _id: 11, loc: { type: "Point", coordinates: [ -170.0, -80.0 ] } } ]
+the engine refuses this on purpose
+
+### geo/refused/a hemisphere or more
+documents: as above
+find: { filter: { loc: { $geoWithin: { $geometry: { type: "Polygon", coordinates: [ [ [ 0.0, 0.0 ], [ 120.0, 0.0 ], [ -120.0, 0.0 ], [ 0.0, 0.0 ] ] ] } } } } }
+answer: [ { _id: 1, loc: { type: "Point", coordinates: [ 10.75, 59.91 ] } }, { _id: 2, loc: { type: "Point", coordinates: [ 10.5, 59.5 ] } }, { _id: 3, loc: { type: "Point", coordinates: [ 12.0, 59.5 ] } }, { _id: 4, loc: [ 10.2, 59.2 ] }, { _id: 5, loc: { x: 10.3, y: 59.3 } }, { _id: 6, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 10.9, 59.9 ] ] } }, { _id: 7, loc: { type: "MultiPoint", coordinates: [ [ 10.1, 59.1 ], [ 12.0, 59.1 ] ] } }, { _id: 9, loc: { type: "Point", coordinates: [ 30.0, 61.0 ] } }, { _id: 10, loc: { type: "Point", coordinates: [ 30.0, 64.0 ] } } ]
+the engine refuses this on purpose
+

@@ -286,8 +286,9 @@ assert [cafe.name for cafe in closest] == ["Coffee lab"] and nearby == 2 and hit
   the sphere, as MongoDB reads them, and neither needs an index, though a 2dsphere index makes
   them fast. Distances use MongoDB's radius of the earth, 6,378.1 km (`geo.EARTH_RADIUS`).
 
-The in-memory MongoDB refuses these conditions (`UnsupportedFeatureError`): tests of them need a
-server ([Testing](testing.md#what-it-refuses)).
+The in-memory MongoDB answers `within()`, `within_distance()` and `intersects()` on fields of
+points (`geo.Point`, `geo.MultiPoint`) as a server does, and refuses `text_search()`, `near()` and
+the others (`UnsupportedFeatureError`), whose tests need a server ([Testing](testing.md#what-it-refuses)).
 
 ## Values from user input
 

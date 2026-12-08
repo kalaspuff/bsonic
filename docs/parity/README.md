@@ -37,6 +37,7 @@ each against each release.
 | `let` | 47 | The `let` variables of `aggregate`: each evaluated once, in order, before any document is read (their errors come after the names of the stages and before the stages are parsed), the variables before it visible, field paths refused (`4890500`); stages read them, and paths into them, as constants the optimizer folds, and so is `$$NOW`; their names as `$let` takes them, the system variables they may not set (`4738901`), `CURRENT`, which they may; and the slot-based engine they leave a `$group` in |
 | `distinct` | 32 | `distinct`: what a field gives (an array its elements, an array inside it one value, a missing field nothing, `null` a value), paths through embedded documents, arrays of documents and positions, equal values of several numeric types (the first read is kept), the order the values come in (MongoDB's order of comparison, not the order read), the query (and its errors while it runs), and what the command refuses: its fields' types (named `distinct.` on 7.0 and `distinctCommandRequest.` on 8.0), the key as a field path, checked after the query |
 | `index` | 76 | Reads through the index of `_id` and through other indexes, on the in-memory MongoDB too: equalities and `$in`s of numbers of every type (signed zeros, NaN of both types, a long beyond 2^53 and the nearest double, a decimal and the double it prints as), arrays (an element, and the array whole, which an index holds as its elements), `null` and missing fields, regular expressions beside values, strings and symbols, documents (their fields' order), MinKey and MaxKey, an empty `$in`, conditions beside them, under `$and` and `$or`, `$nin` and `$not`; paths through arrays and numeric parts, compound, sparse, partial, hidden and collated indexes; updates, an upsert and an aggregate's leading `$match` |
+| `geo` | 39 | `$geoWithin` of a polygon (holes, a multipolygon, a ring in either direction, a large one whose edges are great circles rather than parallels, points a thousandth of a degree from an edge) or of a `$centerSphere` (across the antimeridian, of no radius), the legacy `$within`, and `$geoIntersects` of a polygon, on GeoJSON points and multipoints, legacy pairs and arrays of them, values that are no geometry, paths through arrays, `$elemMatch`, `$not`, `$or`, an aggregate's `$match` and an update; without an index and with a 2dsphere index, on the in-memory MongoDB too; and what the engine refuses (stored lines, a point on an edge, `$box`, `$near`, a polygon larger than a hemisphere) |
 | `generated-filter` | 300 locally, 1,000 in CI | Random filters over random documents |
 | `generated-update` | 300 locally, 1,000 in CI | Random updates (a quarter of them upserts) over random documents |
 
@@ -46,8 +47,12 @@ The engine answers `Error::NotImplemented`, naming what it does not implement, r
 guess. These cases are in the logs too (marked "the engine refuses this on purpose"), so that what
 the server does there is on record:
 
-- Query operators: `$where`, `$text`, `$jsonSchema`, `$sampleRate`, the geospatial
-  operators, the bitwise operators (`$bitsAllSet` and the others) and the server's internal ones.
+- Query operators: `$where`, `$text`, `$jsonSchema`, `$sampleRate`, `$near` and `$nearSphere`,
+  `$geoWithin` and `$geoIntersects` of stored lines and polygons (they answer for stored points
+  only), of polygons larger than a hemisphere or that S2 would refuse, and of the legacy `$box`,
+  `$polygon` and `$center`, or of a point within a centimeter of the region's boundary (whose side
+  only S2's exact arithmetic tells: [ADR 0048](../adr/0048-text-and-geospatial-indexes-on-models.md)),
+  the bitwise operators (`$bitsAllSet` and the others) and the server's internal ones.
 - Regular expressions that use what PCRE has and the engine's regular expressions do not: `\C`,
   `\G`, `\K`, `\X`, recursion and subroutine calls, callouts, conditional groups, backtracking
   control verbs, branch reset groups, duplicate group names (`(?J)`), references to groups that

@@ -1150,8 +1150,9 @@ async def client():
 - `testing.MemoryStore` shared between clients (`memory_client(store=store)`), `store.reset()`;
   `testing.purge_expired(client)` for TTL indexes; `testing.capture_events(client, "operation.*")`.
 - It refuses, with `UnsupportedFeatureError`: change streams, collations other than the simple
-  one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text`,
-  geospatial and bitwise operators, `2d` and wildcard indexes, positional (`$`)
+  one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text` (`text_search()`),
+  `$near` (`near()`), geospatial operators on stored lines and polygons, bitwise operators, `2d`
+  and wildcard indexes, positional (`$`)
   updates and projections, and stages, accumulators and expression operators it does not
   implement yet. Its clock is the real one (`created_at` and `updated_at` are real timestamps, so two
   writes in one millisecond can share one: a test that needs `updated_at` to move waits a few

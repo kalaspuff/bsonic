@@ -77,6 +77,19 @@ such a document.
   condition needs is left to the server, whose error says so, since an index may also be created
   outside the models.
 
+* **The in-memory MongoDB answers `$geoWithin` and `$geoIntersects` on stored points**, exactly or
+  not at all: a `$geometry` polygon or multipolygon, whose edges are great circles, is projected
+  gnomonically from the center of its vertices, which maps great circles to straight lines, so a
+  point is inside on the sphere when its projection is inside the projected rings; a
+  `$centerSphere` compares angles. A point within 1e-9 radians (about 6 mm) of the boundary is
+  refused by name, since only S2's exact predicates tell its side, and so are stored lines and
+  polygons, polygons larger than a hemisphere or that S2 would refuse, and the legacy shapes.
+  Differential cases hold it to 7.0 and 8.0, with and without a 2dsphere index. `$near` stays
+  refused: its order by distance would have to drive every command that reads (finds, updates
+  of one document, `findAndModify`, deletes of one), for a condition whose tests can use
+  `within_distance()`. `$text` stays refused: its stemming (Snowball, 15 languages), stop words
+  and scores are not cheap to reproduce exactly.
+
 ## Consequences
 
 * A model declares the index its searches need next to its fields, and a deployment step creates
