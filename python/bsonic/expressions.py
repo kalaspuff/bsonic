@@ -2363,6 +2363,14 @@ class _Context:
         context.element = element
         return context
 
+    def missing(self, operand: object) -> bool:
+        """Whether an operand of an expression may be null or missing here where its type says it is not.
+
+        Never in a filter or an update; in an aggregation, where an earlier stage left it out
+        (``unwind()`` with ``preserve_empty=True``).
+        """
+        return False
+
     def key(self, path: Path[Any]) -> str:
         """The stored path to put in a filter or an update, checked for this context."""
         if not self.lenient:

@@ -9,7 +9,7 @@ from typing import Any, assert_type
 from pydantic import BaseModel
 
 import bsonic
-from bsonic import Accumulator, Aggregation, AggregationCursor, Attr, F, field
+from bsonic import Accumulator, Aggregation, AggregationCursor, Attr, F, expr, field
 
 
 class Address(bsonic.Document):
@@ -60,6 +60,23 @@ def accumulators() -> None:
     bsonic.avg(User.online)  # type: ignore[arg-type]
     bsonic.min("$age")  # type: ignore[arg-type]
     bsonic.add_to_set(User)  # type: ignore[arg-type]
+
+
+def accumulators_of_expressions(users: Aggregation[dict[str, Any]]) -> None:
+    assert_type(bsonic.sum(User.score * 2), Accumulator[float])
+    assert_type(bsonic.sum(User.balance + 1), Accumulator[Decimal])
+    assert_type(bsonic.avg(User.score * 2), Accumulator[float | None])
+    assert_type(bsonic.max(User.score + 1), Accumulator[float | None])
+    assert_type(bsonic.first(expr.upper(User.name)), Accumulator[str | None])
+    assert_type(bsonic.push(expr.lower(User.name)), Accumulator[list[str]])
+    assert_type(bsonic.push(User.age + 1), Accumulator[list[int | None]])
+    assert_type(bsonic.add_to_set(User.age.if_null(0)), Accumulator[list[int]])
+    assert_type(users.group(User.age + 1, total=bsonic.sum(User.score * 2)), Aggregation[dict[str, Any]])
+    assert_type(users.group({"age": User.age + 1, "name": User.name}), Aggregation[dict[str, Any]])
+    assert_type(users.project(CityStats, users=User.age.if_null(0) + 1), Aggregation[CityStats])
+    bsonic.sum(expr.lower(User.name))  # type: ignore[arg-type]
+    bsonic.avg(User.online + User.online)  # type: ignore[arg-type]
+    users.group(User.score > User.age.if_null(0))  # type: ignore[arg-type]
 
 
 async def aggregations(client: bsonic.Client, session: bsonic.Session, name: str) -> None:
