@@ -727,3 +727,34 @@ async def test_when_rules_refer_to_both_models_of_a_collection_the_refusal_names
             )
             assert "delete through" not in message
         assert await client.model(Ship).delete(ship.id, rules=False)
+
+
+class Shipper(bsonic.Model, collection="dr_unit_shippers"):
+    name: Attr[str] = field(default="")
+
+
+class Crate(bsonic.Model, collection="dr_unit_crates"):
+    shipper: Attr[Ref[Shipper]] = field(on_delete="cascade")
+
+
+class CrateLabel(bsonic.Model, collection="dr_unit_crates"):  # another model of the crates
+    label: Attr[str] = field(default="")
+
+
+class Lid(bsonic.Model, collection="dr_unit_lids"):  # a rule of the crates' own
+    crate: Attr[Ref[Crate] | None] = field(default=None, on_delete="nullify")
+
+
+class Stamp(bsonic.Model, collection="dr_unit_stamps"):
+    crate: Attr[Ref[CrateLabel]] = field(on_delete="cascade")
+
+
+async def test_a_cascade_into_a_collection_whose_models_both_have_rules_is_told_to_refer_to_its_model() -> None:
+    async with memory_client() as client:
+        shipper = await client.model(Shipper).create(Shipper(name="Ada"))
+        await client.model(Crate).create(Crate(shipper=Ref(shipper)))
+        with pytest.raises(TypeError) as raised:
+            await client.model(Shipper).delete(shipper.id, atomic=False)
+        assert str(raised.value).endswith(
+            "have Stamp.crate refer to Crate instead, or delete with rules=False to delete without the rules"
+        )

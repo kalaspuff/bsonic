@@ -382,13 +382,13 @@ def check_shared(
         subject = f"the deletes of {_a(model)}" if cascade is None else f"{cascade} to {model.__name__} documents"
         own = [rule for rule in _index().get(root, ()) if rule.holder() is not None]
         without = f"{'say' if cascade is None else 'delete with'} rules=False to delete without the rules"
-        if own:  # rules refer to both models, so a delete through either would skip the other's
+        if own and cascade is None:  # rules refer to both models, so a delete through either would skip the other's
             refer = ", ".join(sorted({rule.where for rule in (*live, *own)}))
             one = f"one model of the collection ({other.__name__} or {model.__name__})"
             way_out = f"have {refer} refer to {one}, or {without}"
         elif cascade is None:
             way_out = f"delete through {other.__name__}, or {without}"
-        else:  # the cascade cannot go through the other model: its references can refer to this one
+        else:  # a cascade deletes through this model: the other's references must refer to it
             refer = ", ".join(sorted({rule.where for rule in live}))
             way_out = f"have {refer} refer to {model.__name__} instead, or {without}"
         raise TypeError(
