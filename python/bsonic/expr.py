@@ -180,15 +180,18 @@ def _info_of_spec(spec: TypeSpec | None) -> _Info:
 def _missing_above(path: Path[Any]) -> bool:
     """Whether the value of ``path`` may be missing because a document or dict it is in may be.
 
-    ``Order.address.city`` is missing where ``address`` is ``None`` or missing, and ``Order.meta["k"]``
-    where the dict has no key ``k``: an expression reads both as missing, whatever the leaf's type.
+    ``Order.address.city`` is missing where ``address`` is ``None`` or missing, ``Order.meta["k"]``
+    where the dict has no key ``k``, and ``Owner.pet.lives`` of a ``Cat | Dog`` where the pet is a
+    ``Dog``: an expression reads them as missing, whatever the leaf's type.
     """
     stored = path._stored
     for depth in range(1, len(stored)):
         parent = _type_at(path, stored[:depth])
         base = _unwrap(parent)
-        if parent is None or base is None or base.form in ("any", "dict") or parent is not base or parent.nullable:
+        if parent is None or base is None or parent is not base or parent.nullable:
             return True
+        if base.form in ("any", "dict", "union", "tagged"):
+            return True  # a key of a dict, or a field that only some of a union's types have
     return False
 
 
@@ -910,6 +913,12 @@ def cond(condition: Condition, /, then: Any, otherwise: Any) -> Expression[Any]:
         pass
     elif forms and all(form in _NUMBERS for form in forms):
         # an int and a float are both numbers: the result is the widest, each branch keeps its own values
+        if "decimal" in forms and "float" in forms:
+            # a double where Decimal values are expected: a Decimal field refuses it when read
+            raise TypeError(
+                f"{what}: one branch is Decimal and the other float, and the float branch would give doubles where "
+                "Decimal values are expected: give both branches the same type (Decimal(\"1.5\"), not 1.5)"
+            )
         spec = _spec(functools.reduce(_widest, cast("list[str]", forms)), nullable)
     elif known:
         by = known[0].spec

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -162,6 +162,33 @@ async def test_cond_matches_what_the_filter_matches(orders: bsonic.Client, condi
     matched = {order.qty for order in await Order.find(orders, condition()).all()}
     results = await evaluate(orders, qty=Order.qty + 0, test=expr.cond(condition(), then=True, otherwise=False))
     assert {result["qty"] for result in results if result["test"]} == matched
+
+
+class Cat(bsonic.Document):
+    kind: Attr[Literal["cat"]] = field(default="cat")
+    lives: Attr[int] = field(default=9)
+
+
+class Dog(bsonic.Document):
+    kind: Attr[Literal["dog"]] = field(default="dog")
+
+
+class Owner(bsonic.Model, collection="owners"):
+    name: Attr[str]
+    pet: Attr[Cat | Dog]
+
+
+async def test_cond_reads_a_field_that_only_some_types_of_a_union_have_as_missing(models: bsonic.Client) -> None:
+    owners = models.model(Owner)
+    await owners.create(Owner(name="cat", pet=Cat(lives=3)))
+    await owners.create(Owner(name="dog", pet=Dog()))
+    condition = Owner.pet.lives < 5
+    matched = {owner.name for owner in await Owner.find(models, condition).all()}
+    test = expr.cond(condition, then=True, otherwise=False).to_expression()
+    stage = {"$project": {"_id": 0, "name": 1, "test": test}}
+    results = await owners.collection.aggregate([stage]).to_list()
+    assert matched == {"cat"}
+    assert {result["name"] for result in results if result["test"]} == matched
 
 
 async def test_numbers_and_sizes(orders: bsonic.Client) -> None:
