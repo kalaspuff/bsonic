@@ -33,11 +33,6 @@ fixes (codecs, unique indexes, GridFS, `join()`, delete rules without a transact
   than `simple` raises `ValueError` when the target's ids may be text (`str` ids, codec or `Any`
   ids, document ids); `$lookup` would compare them by the collation. Read the target's ids with the
   collation first and filter by them ([#280](https://github.com/kalaspuff/bsonic/pull/280)).
-- **Calls that name the wrong call**: `Model.delete(client, id)` on the class, and
-  `client.model(Model).create(field=value)` of field values (the repository's `create()` takes an
-  instance), raise `TypeError` naming the call to make: `await client.model(Model).delete(id)` or
-  `await instance.delete()`, and `await Model.create(client, **values)`
-  ([#286](https://github.com/kalaspuff/bsonic/pull/286)).
 - **A `strawberry.auto` field of a `Literal`** (or of a PEP 695 alias of one) raises `TypeError` where
   the class is declared, with what to write instead (declare `str`, or an `enum.Enum`); Strawberry
   failed with "Unexpected type" when the schema was built
@@ -149,11 +144,13 @@ fixes (codecs, unique indexes, GridFS, `join()`, delete rules without a transact
   `bool`, as the values are) or to make the model's field an `enum.Enum`
   ([#289](https://github.com/kalaspuff/bsonic/pull/289),
   [#224](https://github.com/kalaspuff/bsonic/issues/224)).
-- **The class forms that did not exist name the call to make**: `Model.delete(client, id)` raises
-  `TypeError` naming `await client.model(Model).delete(id)` and `await instance.delete()` (an
-  instance's `delete()` is unchanged, and so is overriding it), and `client.model(Model).create(...)`
-  given field values says it takes an instance, and that `Model.create(client, **values)` takes
-  values ([#286](https://github.com/kalaspuff/bsonic/pull/286),
+- **The `TypeError`s of calls by analogy name the call to make**: `Model.delete(client, id)` and
+  `client.model(Model).create(field=value)` raised `TypeError` before too (Python's "takes 1
+  positional argument", "unexpected keyword argument"); the messages now name
+  `await client.model(Model).delete(id)` and `await instance.delete()`, and say that `create()`
+  takes an instance and `Model.create(client, **values)` takes field values. An instance's
+  `delete()` is unchanged, and so is overriding it
+  ([#286](https://github.com/kalaspuff/bsonic/pull/286),
   [#284](https://github.com/kalaspuff/bsonic/issues/284)).
 
 ### Bug fixes
