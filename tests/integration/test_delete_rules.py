@@ -11,7 +11,7 @@ import pytest
 import bsonic
 from bsonic import Attr, Ref, field
 from bsonic._delete_rules import MAX_DEPTH, Applying
-from tests.integration.conftest import FailPoints
+from tests.integration.conftest import FailPoints, cancel_once_held
 
 
 class Author(bsonic.Model, collection="dr_authors"):
@@ -361,6 +361,23 @@ async def test_a_failing_step_of_a_rule_rolls_the_delete_back(library: bsonic.Cl
         with pytest.raises(bsonic.BsonicError):
             await shelved.author.delete()
     await shelved.untouched()
+
+
+async def test_a_delete_cancelled_while_its_commit_runs_is_settled_once_the_commit_ended(
+    library: bsonic.Client, fail_points: FailPoints
+) -> None:
+    shelved = await Shelved(library).make()
+    author = shelved.author
+    async with fail_points.fail(["commitTransaction"], blockConnection=True, blockTimeMS=500):
+        await cancel_once_held(author.delete(), fail_points)  # the commit goes on without its caller
+        # The instance remembers a delete whose call was cancelled: its next write waits for the
+        # core to end the commit before the read that settles it.
+        unresolved = author._bsonic_unresolved  # pyright: ignore[reportAttributeAccessIssue]
+        assert (unresolved.kind, unresolved.cancelled) == ("delete", True)
+        with bsonic.collect() as seen:
+            assert await author.delete() is None  # applied, with its rules: nothing more is sent
+    assert [record.command for record in seen.records] == ["find"]
+    await shelved.applied()
 
 
 async def test_without_rules_the_references_are_left_dangling(ready: bsonic.Client) -> None:

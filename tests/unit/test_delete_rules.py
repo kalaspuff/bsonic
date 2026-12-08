@@ -570,6 +570,30 @@ async def test_an_atomic_false_delete_whose_answer_was_lost_applies_its_rules_on
         assert (await notes.get_or_raise(note.id)).writer is None
 
 
+async def test_a_delete_whose_commit_was_cancelled_waits_for_the_commit_before_it_settles() -> None:
+    async with memory_client() as client:
+        writers, novels = client.model(Writer), client.model(Novel)
+        ada = await writers.create(Writer(name="Ada"))
+        novel = await novels.create(Novel(writer=Ref(ada)))
+        # The transaction's commit is sent and takes a while; the task is cancelled meanwhile, and
+        # the core finishes the commit on its own.
+        bsonic.testing.inject_fault(client, commands="commitTransaction", latency=0.5)
+        task = asyncio.ensure_future(writers.delete(ada))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        unresolved = ada._bsonic_unresolved  # pyright: ignore[reportAttributeAccessIssue]
+        assert (unresolved.kind, unresolved.cancelled) == ("delete", True)
+        # The instance's next delete waits for the commit before the read that settles it, and
+        # finds it applied: the delete and its rules.
+        assert await writers.delete(ada) is None
+        assert ada._bsonic_unresolved is None  # pyright: ignore[reportAttributeAccessIssue]
+        assert await writers.get(ada.id) is None
+        assert await novels.get(novel.id) is None
+        bsonic.testing.clear_faults(client)
+
+
 async def test_a_delete_found_applied_writes_its_rules_before_its_hooks_and_only_those_it_asked_for() -> None:
     async with memory_client() as client:
         writers, novels = client.model(Writer), client.model(Novel)
