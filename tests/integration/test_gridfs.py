@@ -494,8 +494,31 @@ async def test_an_abort_that_fails_is_noted_on_the_error(
     async with fail_points.fail(["delete"], errorCode=2):
         with pytest.raises(ValueError, match="the source failed") as caught:
             await bucket.upload("noted", source())
-    assert "could not delete the chunks the GridFS upload wrote" in caught.value.__notes__[0]
     assert await bucket.files.count_documents({}) == 0
+    # The note names the chunks left behind (with the id bsonic made, which the caller never saw),
+    # and how to delete them.
+    left = await bucket.chunks.find_one({})
+    assert left is not None
+    (note,) = caught.value.__notes__
+    assert note.startswith("bsonic could not delete what the GridFS upload wrote (")
+    assert f"its chunks stay in {database.name}.noted.chunks with files_id the file id {left['files_id']!r}" in note
+    assert "Delete them with bucket.delete(id)" in note
+    assert "bucket.chunks.delete_many({'files_id': {'$eq': id}})" in note
+    # As it says: delete() deletes them, though no files document has the id.
+    with pytest.raises(bsonic.GridFSFileNotFoundError):
+        await bucket.delete(left["files_id"])
+    assert await counts(bucket) == (0, 0)
+
+    # An id the caller gave is theirs: the note leaves it out.
+    named = client.database(database.name).gridfs("named", id_type=str)
+    async with fail_points.fail(["delete"], errorCode=2):
+        with pytest.raises(ValueError, match="the source failed") as caught:
+            await named.upload("given", source(), id="ada-passport-scan")
+    (note,) = caught.value.__notes__
+    assert "with files_id the upload's file id (the id= it was given)" in note
+    assert "ada-passport-scan" not in note
+    await named.chunks.delete_many({"files_id": {"$eq": "ada-passport-scan"}})  # as it says
+    assert await counts(named) == (0, 0)
 
 
 async def test_a_failed_write_raises_its_error_and_leaves_chunks_no_download_finds(
