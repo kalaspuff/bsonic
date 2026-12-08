@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import gc
 import threading
 import typing
+import weakref
 from typing import Any
 
 import pytest
@@ -14,6 +16,7 @@ import bsonic
 import bsonic.testing
 from bsonic import Attr
 from bsonic.hooks import HookContext
+from bsonic.repository import Repository
 
 
 class Animal(bsonic.Model, collection="unit_hook_animals"):
@@ -289,3 +292,29 @@ async def test_a_before_hook_that_raises_still_stops_the_write_and_the_hooks_aft
         assert not getattr(caught.value, "__notes__", None)
         assert ran == []
         assert await audited.find().count() == 1
+
+
+async def test_the_hooks_of_a_client_keep_no_model_class_alive() -> None:
+    async with bsonic.testing.memory_client() as client:
+        seen: list[str] = []
+        client.hook("after_save", None, lambda instance, context: seen.append(type(instance).__name__), name="seen")
+        client.hook("after_load", None, nothing)
+
+        async def write_and_read() -> weakref.ref[type]:
+            class Plugin(bsonic.Model, collection="unit_hook_plugins"):  # a class of a test, or a plugin's
+                name: Attr[str]
+
+            plugins = Repository(client, Plugin)  # client.model() keeps its repositories, and so their models
+            plugin = await plugins.create(Plugin(name="made in a function"))
+            assert await plugins.get(plugin.id) == plugin
+            assert client._hooks.matching("after_save", Plugin)
+            assert client._hooks.reaches("after_load", Plugin)
+            return weakref.ref(Plugin)
+
+        plugin = await write_and_read()
+        assert seen == ["Plugin"]
+        gc.collect()
+        assert plugin() is None
+        # Their entries went with it.
+        assert all(key() is not None for _, key in client._hooks._matches)
+        assert all(key() is not None for _, key in client._hooks._reaches)

@@ -24,8 +24,11 @@ from __future__ import annotations
 
 import inspect
 import threading
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
+
+from bsonic import _delete_rules
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -104,6 +107,9 @@ class _ClientHooks:
     model class is created (a subclass that inherits a hook's mixin). Adding or removing a hook
     replaces the tuples and the cache as a whole (under a lock), so that a write running meanwhile
     sees the hooks before or after the change, never part of it.
+
+    The caches hold their classes by weak references, so that a model class made in a function (a
+    test's, a plugin's) is collected once nothing else holds it: its entries go with it.
     """
 
     __slots__ = ("_lock", "_matches", "_reaches", "hooks", "points")
@@ -113,10 +119,12 @@ class _ClientHooks:
         self.hooks: tuple[_Hook, ...] = ()
         #: The points that have at least one hook.
         self.points: frozenset[str] = frozenset()
-        self._matches: dict[tuple[str, type], tuple[_Hook, ...]] = {}
+        #: The hooks of a point that run for a class (``weakref.ref(cls)``: a live reference equals,
+        #: and hashes as, any other of the same class).
+        self._matches: dict[tuple[str, weakref.ref[type]], tuple[_Hook, ...]] = {}
         #: Whether hooks of a point reach the reads of a model, and the token of the model classes
         #: that existed when that was found (``bsonic._delete_rules._generation``).
-        self._reaches: dict[tuple[str, type], tuple[object, bool]] = {}
+        self._reaches: dict[tuple[str, weakref.ref[type]], tuple[object, bool]] = {}
 
     def add(self, hook: _Hook) -> Callable[[], None]:
         """Registers ``hook``, and returns the function that removes it (removing it twice does nothing)."""
@@ -141,13 +149,13 @@ class _ClientHooks:
     def matching(self, point: str, cls: type) -> tuple[_Hook, ...]:
         """The hooks of ``point`` that run for instances of ``cls``, in the order they were registered."""
         matches = self._matches
-        found = matches.get((point, cls))
+        found = matches.get((point, _ref(cls)))
         if found is None:
             from bsonic.models import _Persistence
 
             # Hooks run for models: not for the documents or pydantic classes that a projection
             # reads into, even those that inherit a hook's mixin.
-            found = matches[(point, cls)] = (
+            found = (
                 tuple(
                     hook
                     for hook in self.hooks
@@ -156,20 +164,19 @@ class _ClientHooks:
                 if issubclass(cls, _Persistence)
                 else ()
             )
+            _store(matches, point, cls, found)
         return found
 
     def reaches(self, point: str, model: type) -> bool:
         """Whether hooks of ``point`` may run on what a repository of ``model`` reads (it, or its subclasses)."""
-        from bsonic import _delete_rules
-
         generation = _delete_rules._generation  # read first: a class created meanwhile makes the answer stale
         reaches = self._reaches
-        found = reaches.get((point, model))
+        found = reaches.get((point, _ref(model)))
         if found is None or found[0] is not generation:
             from bsonic._schema import subclasses
 
             hierarchy = (model, *subclasses(model))
-            found = reaches[(point, model)] = (
+            found = (
                 generation,
                 any(
                     hook.point == point
@@ -177,7 +184,26 @@ class _ClientHooks:
                     for hook in self.hooks
                 ),
             )
+            _store(reaches, point, model, found)
         return found[1]
+
+
+#: The weak reference of a class: CPython hands out the one a class already has, without a callback.
+_ref: Final = weakref.ref
+
+
+def _store[V](cache: dict[tuple[str, weakref.ref[type]], V], point: str, cls: type, value: V) -> None:
+    """Caches ``value`` for ``point`` and ``cls`` in ``cache``, until the class is collected.
+
+    The key's reference has a callback that removes the entry from this cache (a dead reference
+    equals only itself, and keeps the hash it had). The callback holds the cache, never the
+    registry: a cache that hooks replaced meanwhile is dropped with its entries.
+    """
+
+    def forget(dead: weakref.ref[type]) -> None:
+        cache.pop((point, dead), None)
+
+    cache[(point, _ref(cls, forget))] = value
 
 
 def check_target(point: object, model: object, name: object) -> None:
