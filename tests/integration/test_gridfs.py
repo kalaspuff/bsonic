@@ -898,6 +898,26 @@ async def test_a_download_whose_get_more_failed_raises_that_error_again(
     await download.close()
 
 
+class _UncopyableError(Exception):
+    """An error that copy.copy cannot make again (a keyword-only argument without a default)."""
+
+    def __init__(self, message: str, *, detail: int) -> None:
+        super().__init__(message)
+        self.detail = detail
+
+
+async def test_a_download_that_failed_with_an_error_it_cannot_copy_names_it_at_later_reads(
+    bucket: bsonic.GridFSBucket[Any],
+) -> None:
+    file_id = await bucket.upload("f", data(3 * CHUNK), chunk_size=CHUNK)
+    download = bucket.download(file_id)
+    download._failed(_UncopyableError("boom", detail=1))
+    for _ in range(2):
+        with pytest.raises(bsonic.ShutdownError, match=r"a read of this download failed \(_UncopyableError: boom\)"):
+            await download.read()
+    await download.close()
+
+
 @pytest.fixture
 def replicated(topology: str) -> None:
     if topology == "standalone":
