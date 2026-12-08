@@ -130,8 +130,16 @@ def test_a_hook_refuses_a_class_that_no_model_inherits_or_issubclass_cannot_test
         with pytest.raises(TypeError, match=f"model takes a class: .*; {reason}"):
             client.hook("after_save", target, nothing)  # type: ignore[call-overload,arg-type]
     assert client._hooks.hooks == ()
+
+    @typing.final
+    class Receipt(bsonic.Model, collection="unit_hook_receipts"):
+        total: Attr[int]
+
+    client.hook("after_save", Receipt, other)  # a final model is its own target
+    assert [hook.function for hook in client._hooks.matching("after_save", Receipt)] == [other]
     client.hook("after_save", object, nothing)  # every model inherits object: as None does
     assert [hook.function for hook in client._hooks.matching("after_save", Dog)] == [nothing]
+    assert [hook.function for hook in client._hooks.matching("after_save", Receipt)] == [other, nothing]
     assert client._hooks.matching("after_save", Card) == ()
 
 

@@ -186,7 +186,8 @@ def check_target(point: object, model: object, name: object) -> None:
     Raises:
         ValueError: ``point`` is no hook point, or ``name`` is an empty string.
         TypeError: ``model`` is no class, or one that no model can inherit or ``issubclass()`` cannot
-            test (a final class, a protocol that is not ``runtime_checkable``), or ``name`` is no string.
+            test (a final class that is no model, a protocol that is not ``runtime_checkable``), or
+            ``name`` is no string.
     """
     if point not in HOOK_POINTS:
         raise ValueError(f"client.hook({point!r}): unknown hook point; use one of {', '.join(HOOK_POINTS)}")
@@ -219,7 +220,9 @@ def _check_class(point: object, model: object) -> None:
             f"{usage}; {model.__name__} cannot be checked with issubclass() ({error}): make it a plain class "
             "that the models inherit"
         ) from None
-    if not model.__flags__ & _BASETYPE or getattr(model, "__final__", False) is True:
+    # A final model is a target of its own; a final class that is no model never matches one.
+    final = not model.__flags__ & _BASETYPE or getattr(model, "__final__", False) is True
+    if final and not issubclass(model, _Persistence):
         raise TypeError(f"{usage}; {model.__name__} is final, so no model inherits it")
 
 

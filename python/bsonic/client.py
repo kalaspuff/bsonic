@@ -803,9 +803,9 @@ class Client:
         Raises:
             ValueError: ``point`` is no hook point.
             TypeError: ``model`` is no class, or one that no model can inherit or ``issubclass()``
-                cannot test (a final class, a protocol that is not ``runtime_checkable``), the hook
-                is not callable or cannot be called with ``(instance, context)``, or an
-                ``after_load`` hook is async.
+                cannot test (a final class that is no model, a protocol that is not
+                ``runtime_checkable``), the hook is not callable or cannot be called with
+                ``(instance, context)``, or an ``after_load`` hook is async.
         """
         if hook is None:
             check_target(point, model, name)  # a wrong point or class fails where the decorator is written
