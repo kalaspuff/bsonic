@@ -1004,6 +1004,18 @@ def _problems_of(error: PydanticValidationError, names: Mapping[str, str]) -> li
     return found
 
 
+def field_is_plain(model: type[BaseModel], name: str) -> bool:
+    """Whether only its type checks a pydantic field's values: no ``Field`` constraints, no validators of its own."""
+    found = model.model_fields.get(name)
+    if found is None or found.metadata:
+        return False
+    for decorator in model.__pydantic_decorators__.field_validators.values():
+        fields = decorator.info.fields
+        if name in fields or "*" in fields:
+            return False
+    return True
+
+
 class _FieldCheck:
     """Validates a value of one field given outside an instance (a value an update action sets).
 

@@ -2253,7 +2253,8 @@ class Repository[M: _Persistence]:
         update = write.update
         if isinstance(update, list):
             raise TypeError(
-                f"{method}() of {name} with a raw_pipeline(): bsonic computes its stored properties "
+                f"{method}() of {name} with a pipeline (a raw_pipeline(), or a set() of a path or an expression): "
+                "bsonic computes its stored properties "
                 f"({_names(schema.computed)}) from the document, and cannot tell what a pipeline stores; change the "
                 "fields on the instance and save() it"
             )
@@ -2361,6 +2362,10 @@ class Repository[M: _Persistence]:
             return {"$set": stamps}, [], []
         compiled = compile_update(typing.cast("Sequence[UpdateAction]", actions), cls)
         update = compiled.update
+        if isinstance(update, list):  # an action sets an expression: a pipeline
+            if stamps:
+                update.append({"$set": {key: {"$literal": value} for key, value in stamps.items()}})
+            return update, compiled.array_filters, compiled.guards
         if stamps:
             sets = update.setdefault("$set", {})
             for key, value in stamps.items():
@@ -2390,7 +2395,10 @@ class Repository[M: _Persistence]:
                 filter changes part of a field that an insert would create with that part only.
         """
         if isinstance(update, list):
-            raise TypeError("update(upsert=True) takes update actions, not a raw_pipeline()")
+            raise TypeError(
+                "an upsert takes update operators, not a pipeline (a raw_pipeline(), or a set() of a path or an "
+                "expression, whose pipeline has no $setOnInsert to fill an inserted document with)"
+            )
         for source, target in update.get("$rename", {}).items():
             for key in (source, target):
                 if key.partition(".")[0] in kind.schema.by_stored:
@@ -2549,7 +2557,9 @@ class Repository[M: _Persistence]:
                 if value is None and field is not None and field.omit_none:
                     continue  # a None that the model leaves out: the new document has no key
                 actions.append(path.set_on_insert(value))
-            update: dict[str, Any] = compile_update(actions, model).update if actions else {}
+            compiled = compile_update(actions, model).update if actions else {}
+            assert isinstance(compiled, dict)  # set_on_insert() values only
+            update: dict[str, Any] = compiled
             inserts = update.setdefault("$setOnInsert", {})
             now = _now()
             for spec, value in ((kind.created_at, now), (kind.updated_at, now), (kind.version, None)):

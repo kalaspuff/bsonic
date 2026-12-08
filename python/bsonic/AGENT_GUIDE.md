@@ -1152,7 +1152,7 @@ async def client():
 - `testing.MemoryStore` shared between clients (`memory_client(store=store)`), `store.reset()`;
   `testing.purge_expired(client)` for TTL indexes; `testing.capture_events(client, "operation.*")`.
 - It refuses, with `UnsupportedFeatureError`: change streams, collations other than the simple
-  one, pipeline-style updates, `$lookup` with a pipeline, `$where`, `$text` (`text_search()`),
+  one, `$lookup` with a pipeline, `$where`, `$text` (`text_search()`),
   `$near` (`near()`), geospatial operators on stored lines and polygons, bitwise operators, `2d`
   and wildcard indexes, positional (`$`)
   updates and projections, and stages, accumulators and expression operators it does not

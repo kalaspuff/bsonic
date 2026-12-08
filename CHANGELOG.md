@@ -56,6 +56,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a null or missing side matches no `<`, `<=`, `>` or `>=`, and `==`/`!=` treat null and missing
   alike. bsonic refuses `$expr` where MongoDB does (`elem_match()`, `pull()`, `where()`, partial
   index filters, upserts) before anything is sent. See [Comparing fields](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#comparing-fields).
+- **Computed updates** ([ADR 0051](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0051-pipeline-updates-of-computed-values.md)):
+  `path.set(expression)` (`Order.total.set(Order.price * Order.qty)`) has MongoDB compute the
+  value from the document, in a pipeline update, through every write that takes update actions
+  (repositories, models, instances, queries, batches and transactions). The field's type must hold
+  the values (type checkers and bsonic refuse a float into an `int` field, or a value that may be
+  `None` into a required one), and its bounds become guards. The in-memory MongoDB runs
+  pipeline-style updates. See [Computed updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#computed-updates).
 
 ### Changes in behaviour
 
