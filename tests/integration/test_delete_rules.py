@@ -400,6 +400,131 @@ async def test_atomic_false_applies_only_the_rules_of_the_documents_it_deleted(
     assert await ready.model(Book).get(bob_book.id) is not None
 
 
+async def test_atomic_false_applies_only_the_rules_of_the_documents_its_cascades_deleted(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authors = ready.model(Author)
+    ada = await authors.create(Author(name="Ada"))
+    bob = await authors.create(Author(name="Bob"))
+    books = ready.model(Book)
+    gone = await books.create(Book(title="gone", author=Ref(ada)))
+    moved = await books.create(Book(title="moved", author=Ref(ada)))
+    reviews = [await ready.model(Review).create(Review(book=Ref(book))) for book in (gone, moved)]
+    shelf = await ready.model(Shelf).create(Shelf(books=[Ref(gone), Ref(moved)]))
+    check_denies = Applying.check_denies
+
+    async def moving_a_book(self: Applying) -> None:  # another writer, between the plan and the delete
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await books.update(moved.id, Book.author.set(Ref(bob)))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", moving_a_book)
+    await authors.delete(ada.id, atomic=False)
+    assert await books.get(gone.id) is None
+    assert await books.get(moved.id) is not None  # Bob's now: kept by the cascade
+    # The rules of the book it deleted were applied, and those of the book it kept were not.
+    gone_review, moved_review = [await ready.model(Review).get_or_raise(review.id) for review in reviews]
+    assert gone_review.book is None
+    assert moved_review.book == Ref(moved)
+    assert [ref.id for ref in (await ready.model(Shelf).get_or_raise(shelf.id)).books] == [moved.id]
+
+
+async def test_atomic_false_keeps_what_is_below_a_document_a_cascade_kept(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nodes = ready.model(Node)
+    root = await nodes.create(Node())
+    other = await nodes.create(Node())
+    chain = [root]
+    for _ in range(3):  # root <- n1 <- n2 <- n3
+        chain.append(await nodes.create(Node(parent=Ref(chain[-1]))))
+    check_denies = Applying.check_denies
+
+    async def moving_n1(self: Applying) -> None:  # another writer, between the plan and the delete
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await nodes.update(chain[1].id, Node.parent.set(Ref(other)))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", moving_n1)
+    await nodes.delete(root.id, atomic=False)
+    assert [await nodes.get(node.id) is not None for node in chain] == [False, True, True, True]
+
+
+class Patron(bsonic.Model, collection="dr_patrons"):
+    name: Attr[str] = field(default="")
+
+
+class Work(bsonic.Model, collection="dr_works"):
+    author: Attr[Ref[Patron] | None] = field(default=None, on_delete="cascade")
+    editor: Attr[Ref[Patron] | None] = field(default=None, on_delete="cascade")
+    steward: Attr[Ref[Steward] | None] = field(default=None, on_delete="cascade")
+
+
+# Declared after Work: the rules of a Work (Remark.work) come before the cascade of a Steward's at the
+# level below a Patron, so that the cascade deletes the Work after its rules were held back.
+class Steward(bsonic.Model, collection="dr_stewards"):
+    patron: Attr[Ref[Patron] | None] = field(default=None, on_delete="cascade")
+
+
+class Remark(bsonic.Model, collection="dr_remarks"):
+    work: Attr[Ref[Work] | None] = field(default=None, on_delete="nullify")
+
+
+class Chapter(bsonic.Model, collection="dr_chapters"):
+    work: Attr[Ref[Work] | None] = field(default=None, on_delete="cascade")
+
+
+class Footnote(bsonic.Model, collection="dr_footnotes"):
+    chapter: Attr[Ref[Chapter] | None] = field(default=None, on_delete="nullify")
+
+
+async def test_atomic_false_applies_the_rules_of_a_document_one_cascade_kept_and_another_deleted(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await ready.model(Patron).create(Patron(name="Ada"))
+    works = ready.model(Work)
+    work = await works.create(Work(author=Ref(ada), editor=Ref(ada)))
+    remark = await ready.model(Remark).create(Remark(work=Ref(work)))
+    check_denies = Applying.check_denies
+
+    async def changing_the_author(self: Applying) -> None:  # the author rule keeps it, the editor rule deletes it
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await works.update(work.id, Work.author.set(None))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", changing_the_author)
+    await ready.model(Patron).delete(ada.id, atomic=False)
+    assert await works.get(work.id) is None
+    assert (await ready.model(Remark).get_or_raise(remark.id)).work is None
+
+
+async def test_atomic_false_applies_the_rules_of_a_document_a_cascade_kept_and_one_further_down_deleted(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await ready.model(Patron).create(Patron(name="Ada"))
+    steward = await ready.model(Steward).create(Steward(patron=Ref(ada)))
+    works = ready.model(Work)
+    work = await works.create(Work(author=Ref(ada), steward=Ref(steward)))
+    remark = await ready.model(Remark).create(Remark(work=Ref(work)))
+    chapter = await ready.model(Chapter).create(Chapter(work=Ref(work)))  # a cascade that waits for the Work
+    footnote = await ready.model(Footnote).create(Footnote(chapter=Ref(chapter)))
+    check_denies = Applying.check_denies
+
+    async def changing_the_author(self: Applying) -> None:  # the author rule keeps it, the steward's deletes it
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await works.update(work.id, Work.author.set(None))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", changing_the_author)
+    await ready.model(Patron).delete(ada.id, atomic=False)
+    assert await ready.model(Steward).get(steward.id) is None
+    assert await works.get(work.id) is None
+    assert (await ready.model(Remark).get_or_raise(remark.id)).work is None
+    # The Chapter's cascade, sent once the Work was deleted, deleted it, and its rules applied.
+    assert await ready.model(Chapter).get(chapter.id) is None
+    assert (await ready.model(Footnote).get_or_raise(footnote.id)).chapter is None
+
+
 async def test_a_standalone_server_refuses_rules_that_need_a_transaction(ready: bsonic.Client, topology: str) -> None:
     if topology != "standalone":
         pytest.skip("only a standalone server refuses transactions")
