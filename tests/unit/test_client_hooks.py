@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import threading
+import typing
 from typing import Any
 
 import pytest
@@ -61,11 +62,77 @@ def test_a_decorator_refuses_a_wrong_point_or_model_before_it_takes_the_function
     client = bsonic.Client()
     with pytest.raises(ValueError, match="unknown hook point"):
         client.hook("before_insert")  # type: ignore[call-overload]
-    with pytest.raises(TypeError, match="model takes a model class"):
-        client.hook("after_save", Card)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="model takes a class"):
+        client.hook("after_save", Dog(name="rex"))  # type: ignore[call-overload]
     with pytest.raises(TypeError, match="name takes a non-empty string"):
         client.hook("after_save", None, name=3)  # type: ignore[call-overload]
     assert client._hooks.hooks == ()
+
+
+def test_a_hook_of_a_mixin_runs_for_the_models_that_inherit_it_and_reaches_the_reads_of_their_bases() -> None:
+    class Auditable:
+        pass
+
+    class Pet(bsonic.Model, collection="unit_hook_pets"):
+        name: Attr[str]
+
+    class Parrot(Pet, Auditable, entity="parrot"):
+        pass
+
+    class Badge(bsonic.Document, Auditable):  # an embedded document runs no client hook
+        label: Attr[str]
+
+    client = bsonic.Client()
+    hooks = client._hooks
+    client.hook("after_load", Auditable, nothing)
+    client.hook("after_save", Auditable, other)
+    assert [hook.function for hook in hooks.matching("after_load", Parrot)] == [nothing]
+    assert [hook.function for hook in hooks.matching("after_save", Parrot)] == [other]
+    assert hooks.matching("after_save", Pet) == ()
+    assert hooks.matching("after_save", Badge) == ()
+    assert hooks.reaches("after_load", Parrot)
+    assert hooks.reaches("after_load", Pet)  # a repository of Pet reads parrots
+    assert not hooks.reaches("after_load", Animal)
+
+    # A subclass created after a read of the base found that hooks did not reach it.
+    class Toy(bsonic.Model, collection="unit_hook_toys"):
+        name: Attr[str]
+
+    assert not hooks.reaches("after_load", Toy)
+
+    class Robot(Toy, Auditable, entity="robot"):
+        pass
+
+    assert hooks.reaches("after_load", Toy)
+    assert hooks.reaches("after_load", Robot)
+
+
+def test_a_hook_refuses_a_class_that_no_model_inherits_or_issubclass_cannot_test() -> None:
+    @typing.runtime_checkable
+    class Named(typing.Protocol):
+        name: str
+
+    class Auditing(typing.Protocol):
+        def audit(self) -> None: ...
+
+    @typing.final
+    class Final:
+        pass
+
+    client = bsonic.Client()
+    for target, reason in (
+        (list[int], "got list\\[int\\]"),
+        (bool, "bool is final"),
+        (Final, "Final is final"),
+        (Named, "Named cannot be checked with issubclass"),
+        (Auditing, "Auditing cannot be checked with issubclass"),
+    ):
+        with pytest.raises(TypeError, match=f"model takes a class: .*; {reason}"):
+            client.hook("after_save", target, nothing)  # type: ignore[call-overload,arg-type]
+    assert client._hooks.hooks == ()
+    client.hook("after_save", object, nothing)  # every model inherits object: as None does
+    assert [hook.function for hook in client._hooks.matching("after_save", Dog)] == [nothing]
+    assert client._hooks.matching("after_save", Card) == ()
 
 
 def test_the_context_is_frozen() -> None:

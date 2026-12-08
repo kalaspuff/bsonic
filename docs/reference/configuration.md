@@ -360,7 +360,7 @@ client](../guides/repositories.md#hooks-of-the-client).
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `point` | required | `"before_save"`, `"after_save"`, `"before_update"`, `"after_update"`, `"before_delete"`, `"after_delete"` or `"after_load"`, positional only |
-| `model` | `None` (every model) | The model class whose instances (and its subclasses') the hook runs for, positional or `model=` (dynamoxy's form) |
+| `model` | `None` (every model) | The class whose models the hook runs for, tested with `issubclass()`: a model class (and its subclasses), or a mixin that models inherit (every model that inherits it); positional or `model=` (dynamoxy's form). A final class, or a protocol that `issubclass()` cannot test, is refused |
 | `hook` | `None` (a decorator) | A function of `(instance, context)`, sync or async (`after_load`: sync), checked to take them when it is registered; positional or `hook=` |
 | `name` | `None` (the function's `__name__`) | The name `without_hooks()` skips it by |
 

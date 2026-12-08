@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Features
+
+- **A hook of the client may be a mixin's**: `client.hook(point, Auditable)` takes any class and runs
+  for every model that inherits it, as dynamoxy's hooks do, also on what the repository of a
+  polymorphic base reads and writes of its subclasses that inherit it. A class that no model can
+  inherit (`bool`, a final class) or that `issubclass()` cannot test (a protocol that is not
+  `runtime_checkable`) is refused when the hook is registered
+  ([#251](https://github.com/kalaspuff/bsonic/issues/251)).
+
 ### Performance
 
 - **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`
