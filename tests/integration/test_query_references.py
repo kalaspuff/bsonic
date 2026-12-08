@@ -198,7 +198,9 @@ class Bundle(bsonic.Model, collection="qr_bundles"):
     main: Attr[Ref[Blob] | None] = field(default=None)
 
 
-async def test_first_and_one_with_fetch_read_targets_over_16_mib_as_all_does(models: bsonic.Client) -> None:
+async def test_first_and_one_with_fetch_read_targets_over_16_mib_as_all_does(
+    models: bsonic.Client, topology: str
+) -> None:
     # One aggregate would put every target in one result, over the 16 MiB a server's document
     # holds: first() and one() read the document, then its targets, as all() does.
     await models.model(Blob).batch_create(Blob(id=number, data="x" * 200_000) for number in range(100))
@@ -210,6 +212,18 @@ async def test_first_and_one_with_fetch_read_targets_over_16_mib_as_all_does(mod
         assert read.main is not None
         assert read.main.value is not None
         assert read.main.value.id == 0
+    # In a transaction, which a refused command aborts, they read as all() does from the start.
+    if topology != "standalone":
+
+        async def read(session: bsonic.Session) -> None:
+            in_transaction = Bundle.find(session).fetch(Bundle.blobs).filter(Bundle.number == 1)
+            with bsonic.collect() as calls:
+                for found in (await in_transaction.first(), await in_transaction.one()):
+                    assert found is not None
+                    assert len([blob for blob in found.blobs if blob.value is not None]) == 100
+            assert "aggregate" not in _commands(calls)  # finds of the documents and of their targets
+
+        await models.run_transaction(read, timeout=30)
     # A document with few targets still reads with one aggregate.
     await Bundle.create(models, number=2, blobs=[Ref(Blob, 1)])
     with bsonic.collect() as calls:

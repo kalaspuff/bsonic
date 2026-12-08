@@ -759,9 +759,13 @@ class Query[M: _Persistence]:
         return instances
 
     def _one_read(self) -> Self:
-        """A read of one or two documents: with ``fetch()``, one aggregate that loads the references too."""
+        """A read of one or two documents: with ``fetch()``, one aggregate that loads the references too.
+
+        Not in a transaction: a result the server refuses as too large aborts it, so that no read
+        could follow (:meth:`_one_documents`); the read there is the document, then its targets.
+        """
         fetch = self._fetch
-        if fetch and not self._lookup and not _joins.fetched_apart(self):
+        if fetch and not self._lookup and not _joins.fetched_apart(self) and not self._repository._in_transaction():
             return self._replace(_lookup=True)
         return self
 
