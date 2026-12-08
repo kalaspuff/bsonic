@@ -195,6 +195,11 @@ impl Record {
 pub(super) struct Collection {
     records: BTreeMap<u64, Record>,
     next_record: u64,
+    /// The records that keep more than one committed version (while a reader holds an older
+    /// one): the only records whose version a reader may see is neither their latest nor their
+    /// pending change, which the indexes hold ([`Collection::read`]). A record of one version is
+    /// read as its latest, or not at all.
+    versioned: BTreeSet<u64>,
     /// The indexes, `_id_` first.
     pub indexes: Vec<Index>,
     /// Whether it keeps pre- and post-images for change streams (`changeStreamPreAndPostImages`):
@@ -204,7 +209,13 @@ pub(super) struct Collection {
 
 impl Collection {
     fn new() -> Self {
-        Collection { records: BTreeMap::new(), next_record: 1, indexes: vec![Index::id()], images: false }
+        Collection {
+            records: BTreeMap::new(),
+            next_record: 1,
+            versioned: BTreeSet::new(),
+            indexes: vec![Index::id()],
+            images: false,
+        }
     }
 
     /// The documents `reader` sees, in the collection's order, with their records.
@@ -242,7 +253,8 @@ impl Collection {
     /// The documents `reader` sees of the records [`Collection::candidates`] gave (sorted), in the
     /// collection's order: what [`Collection::scan`] gives of them, and of every record whose
     /// version that `reader` sees is not one the indexes hold (a snapshot older than the record's
-    /// latest change), whose keys the indexes do not know.
+    /// latest change, which only a record of several versions has), whose keys the indexes do not
+    /// know.
     pub(super) fn read(&self, candidates: &[u64], reader: Reader) -> Vec<(u64, Stored)> {
         if reader == Reader::Latest {
             return candidates
@@ -250,14 +262,30 @@ impl Collection {
                 .filter_map(|id| Some((*id, Arc::clone(self.records.get(id)?.latest()?))))
                 .collect();
         }
-        self.records
-            .iter()
-            .filter_map(|(id, record)| {
+        let mut ids: Vec<u64> = candidates.iter().chain(&self.versioned).copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .filter_map(|id| {
+                let record = self.records.get(&id)?;
                 let document = record.read(reader)?;
                 let indexed = record.current().any(|current| Arc::ptr_eq(current, document));
-                (!indexed || candidates.binary_search(id).is_ok()).then(|| (*id, Arc::clone(document)))
+                (!indexed || candidates.binary_search(&id).is_ok()).then(|| (id, Arc::clone(document)))
             })
             .collect()
+    }
+
+    /// Notes whether record `id` keeps several versions ([`Collection::versioned`]), after a
+    /// change of its versions; drops it when nothing of it is left (`remove`).
+    fn versions_changed(&mut self, id: u64, remove: bool) {
+        if remove {
+            self.records.remove(&id);
+        }
+        if self.records.get(&id).is_some_and(|record| record.versions.len() > 1) {
+            self.versioned.insert(id);
+        } else {
+            self.versioned.remove(&id);
+        }
     }
 
     /// The record.
@@ -462,9 +490,7 @@ impl State {
             }
             Writer::Transaction { id: transaction, .. } => record.pending = Some((transaction, document)),
         }
-        if remove {
-            collection.records.remove(&id);
-        }
+        collection.versions_changed(id, remove);
         collection.reindex(id, &before);
         match writer {
             Writer::Direct => {
@@ -519,9 +545,7 @@ impl State {
             let before: Vec<Stored> = record.latest().cloned().into_iter().chain(document.clone()).collect();
             record.versions.push((time, document));
             let remove = record.prune(oldest);
-            if remove {
-                collection.records.remove(&record_id);
-            }
+            collection.versions_changed(record_id, remove);
             collection.reindex(record_id, &before);
             if oldest.is_some() && !remove {
                 self.unpruned.push((namespace, record_id));
@@ -599,9 +623,10 @@ impl State {
         for (namespace, record_id) in unpruned {
             let Some(collection) = self.existing_mut(&namespace) else { continue };
             let Some(record) = collection.records.get_mut(&record_id) else { continue };
-            if record.prune(oldest) {
-                collection.records.remove(&record_id);
-            } else if oldest.is_some() && record.versions.len() > 1 {
+            let remove = record.prune(oldest);
+            let keep = !remove && oldest.is_some() && record.versions.len() > 1;
+            collection.versions_changed(record_id, remove);
+            if keep {
                 self.unpruned.push((namespace, record_id));
             }
         }

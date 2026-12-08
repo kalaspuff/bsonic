@@ -41,19 +41,26 @@ field, regular expressions in `$in`, symbols, collations) have to hold exactly.
   updates, deletes, `findAndModify` and an aggregate's leading `$match` read this way; a hint reads
   what it names.
 * **Snapshots read what the indexes no longer hold.** A transaction or a snapshot read sees
-  versions older than the latest: a record whose version it sees is not one the indexes hold is
-  read whatever its keys, so that a document changed or deleted since the snapshot is still found
-  by the value it had. This also brought the lookup by `_id` of a write to transactions, which
-  scanned before.
+  versions older than the latest, which only a record that keeps several committed versions has
+  (while a reader holds an older one): each collection keeps the set of those records, and a
+  snapshot reads them besides what the index finds, whatever their keys, so that a document changed
+  or deleted since the snapshot is still found by the value it had. A record of one version is read
+  as its latest or not at all, and the indexes hold its keys. A read by `_id` or through an index in
+  a transaction therefore reads the records found and those changed since the oldest open snapshot,
+  rather than scan the collection as it did.
 * **Held to the server.** The differential tests run cases with indexes on the in-memory MongoDB
   too (`index/...`), on 7.0 and 8.0, for each rule above, and the cases of `$in` on the engine.
 
 ## Consequences
 
-* On the sandbox VM, a find, update or delete by a `$in` of 1,000 values takes 1.5 to 5 ms on a
-  collection of 100,000 documents when an index (or `_id`) holds the path, and about 20 ms when none
-  does, against 870 ms; the 50,000-document cascade takes about 0.16 s rather than 10 s
-  (`scripts/benchmark_memory.py`; the pull request has the numbers of both builds).
+* Measured with `scripts/benchmark_memory.py` on the 4-CPU sandbox VM (pinned to two CPUs, the
+  median of three calls, the extension of `uv run` and the `--profile dist` wheel alike): a find,
+  update or delete by a `$in` of 1,000 values takes 1.3 to 5 ms on a collection of 100,000
+  documents when an index (or `_id`) holds the path, and about 20 ms when none does, against
+  780 to 860 ms; the `atomic=False` delete whose cascade deletes 50,000 documents takes 0.16 s
+  rather than 10 s. The same cascade in a transaction (the default) deletes by the cascade's filter
+  alone and took 0.1 s before as after. [Pull request #300](https://github.com/kalaspuff/bsonic/pull/300)
+  has every figure.
 * Writes keep the entries of every index, not only unique ones: a little more work per write for
   each index a collection has.
 * A query whose filter an index answers no longer runs on the other documents, so an `$expr` that

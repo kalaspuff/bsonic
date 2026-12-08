@@ -546,8 +546,8 @@ makes, as it does to a server. A query with an equality or a `$in` on `_id` or o
 of an index reads only the documents the index holds with those values, as a server does: on the
 same machine, a `find`, `update_many` or `delete_many` by a `$in` of 1,000 `_id`s takes 1.5 to 5 ms
 of a collection of 100,000 documents (about 20 ms by a field without an index), and a delete whose
-delete rules cascade to 50,000 documents with `atomic=False` about 0.16 s
-(`scripts/benchmark_memory.py`). bsonic's integration tests take about 3.5 s on the in-memory
+delete rules cascade to 50,000 documents about 0.16 s with `atomic=False` and 0.1 s in a
+transaction (`scripts/benchmark_memory.py`: the median of three calls, on two CPUs). bsonic's integration tests take about 3.5 s on the in-memory
 MongoDB (`pytest -n 4`: 224 passed, and 76 that need a server or another topology skipped).
 
 ## Testing models without I/O

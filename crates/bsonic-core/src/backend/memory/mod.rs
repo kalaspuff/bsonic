@@ -2388,9 +2388,11 @@ mod tests {
         assert_eq!((all, ids.len()), (None, 40));
     }
 
-    /// A transaction reads the version of its snapshot, which a later write may have changed or
-    /// deleted, and its own writes: the records whose version it reads are not those the indexes
-    /// hold are read whatever their keys.
+    /// A transaction reads the version of its snapshot, which a later write (or another
+    /// transaction's commit) may have changed or deleted, and its own writes: the records whose
+    /// version it reads are not those the indexes hold, which only records of several versions
+    /// have, are read whatever their keys. Those are all it reads besides what the index finds, and
+    /// they keep one version again once no snapshot needs the older ones.
     #[test]
     fn a_transaction_reads_the_versions_of_its_snapshot_through_an_index() {
         let (mut state, namespace) = collection_of(200);
@@ -2404,13 +2406,29 @@ mod tests {
         let own = Arc::new(bson::rawdoc! {"_id": 5, "key": 4, "plain": 5, "version": 2});
         let writer = Writer::Transaction { id: transaction, snapshot };
         state.write(&namespace, Some(6), Some(own), writer).expect("the transaction's update");
-        let filter = bson::doc! {"key": {"$in": [3, 4]}};
+        // Another transaction moves `_id` 7 from key 7 to key 3, and commits.
+        let (other, other_snapshot) = state.begin();
+        let moved = Arc::new(bson::rawdoc! {"_id": 7, "key": 3, "plain": 7, "version": 2});
+        let other_writer = Writer::Transaction { id: other, snapshot: other_snapshot };
+        state.write(&namespace, Some(8), Some(moved), other_writer).expect("the other's update");
+        state.commit(other).expect("committed");
+
         let reader = Reader::Transaction { id: transaction, snapshot };
-        let (_, mut ids) = read(&state, &namespace, filter.clone(), reader);
-        ids.sort_unstable();
-        assert_eq!(ids, vec![3, 4, 5, 103, 104]);
-        let (_, mut ids) = read(&state, &namespace, filter, Reader::Latest);
-        ids.sort_unstable();
-        assert_eq!(ids, vec![103, 104, 1000]);
+        let ids = |filter: bson::Document, reader: Reader| {
+            let (_, mut ids) = read(&state, &namespace, filter, reader);
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(bson::doc! {"key": {"$in": [3, 4]}}, reader), vec![3, 4, 5, 103, 104]);
+        assert_eq!(ids(bson::doc! {"key": 7}, reader), vec![7, 107]);
+        assert_eq!(ids(bson::doc! {"_id": {"$in": [3, 4, 7, 1000]}}, reader), vec![3, 4, 7]);
+        assert_eq!(ids(bson::doc! {"key": {"$in": [3, 4]}}, Reader::Latest), vec![7, 103, 104, 1000]);
+        assert_eq!(ids(bson::doc! {"key": 7}, Reader::Latest), vec![107]);
+        // The records of `_id` 3, 4 and 7 keep their older versions for the snapshot.
+        let collection = state.collection(&namespace).expect("collection");
+        assert_eq!(collection.read(&[], reader).len(), 3);
+        state.commit(transaction).expect("committed");
+        let collection = state.collection(&namespace).expect("collection");
+        assert_eq!(collection.read(&[], Reader::At(state.clock)).len(), 0);
     }
 }

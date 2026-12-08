@@ -19,8 +19,9 @@ transaction (``atomic=False``) and in one (the default).
 
 Each figure is the median wall-clock time of ``--rounds`` calls (one for the cascade). The
 in-memory MongoDB runs in the client's process, so the time is its CPU time too. ``uv run`` builds
-the debug extension that the tests use; the wheel built with ``--profile dist`` (see
-``scripts/benchmark.py``) shows what an installed bsonic does.
+the extension that the tests use with Cargo's ``release`` profile (without link-time
+optimization); the wheel built with ``--profile dist`` (see ``scripts/benchmark.py``) shows what
+an installed bsonic does.
 """
 
 from __future__ import annotations
