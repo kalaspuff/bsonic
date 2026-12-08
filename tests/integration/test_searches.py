@@ -134,3 +134,27 @@ async def test_the_in_memory_mongodb_refuses_what_it_cannot_answer_exactly(model
     corner = geo.Polygon([(10.75, 59.91), (10.8, 59.0), (10.8, 60.0), (10.75, 59.91)])  # Bean there is a vertex
     with pytest.raises(bsonic.UnsupportedFeatureError, match="boundary"):
         await Cafe.find(models, Cafe.location.within(corner)).all()
+
+
+class Zone(bsonic.Model, collection="zones"):
+    name: Attr[str]
+    area: Attr[geo.Polygon]
+
+    shapes = bsonic.Index(bsonic.geosphere("area"))
+
+
+@pytest.mark.server("the in-memory MongoDB refuses $near")
+async def test_near_and_within_distance_differ_on_shapes(models: bsonic.Client) -> None:
+    # About 110 m square around the center: near() finds a shape that comes within the distance,
+    # within_distance() only one that lies inside the circle, so the guides send counts of shapes to $geoNear.
+    await models.ensure_indexes(Zone)
+    square = geo.Polygon(
+        [(10.749, 59.9095), (10.751, 59.9095), (10.751, 59.9105), (10.749, 59.9105), (10.749, 59.9095)]
+    )
+    await Zone.create(models, name="square", area=square)
+    assert [zone.name for zone in await Zone.find(models, Zone.area.near(CENTER, max_distance=20)).all()] == ["square"]
+    assert await Zone.find(models, Zone.area.within_distance(CENTER, 20)).count() == 0
+    assert await Zone.find(models, Zone.area.within_distance(CENTER, 1000)).count() == 1
+    geo_near = {"near": CENTER.to_geojson(), "key": "area", "distanceField": "distance", "maxDistance": 20}
+    counted = models.model(Zone).aggregate().stage(bsonic.raw_pipeline([{"$geoNear": geo_near}, {"$count": "n"}]))
+    assert await counted.all() == [{"n": 1}]

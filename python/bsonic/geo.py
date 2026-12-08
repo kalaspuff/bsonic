@@ -14,7 +14,7 @@ the geospatial conditions of paths query (``near()``, ``within()``, ``intersects
         by_location = bsonic.Index(bsonic.geosphere("location"))
 
 
-    cafe = Place(name="Café", location=geo.Point(13.4050, 52.5200))  # longitude first, as GeoJSON
+    cafe = Place(name="Café", location=geo.Point(longitude=13.4050, latitude=52.5200))  # GeoJSON order
 
 Values are immutable and checked when they are made: coordinates are numbers within the ranges of
 longitude (-180 to 180) and latitude (-90 to 90), lines have two different positions or more, and the rings
@@ -31,6 +31,7 @@ Their codec of type (ADR 0040) stores them, so documents of the dict-level API t
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, override
 
@@ -63,7 +64,12 @@ EARTH_RADIUS: Final[float] = 6378.1 * 1000
 def _number(value: object, what: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{what} must be a number, got {type(value).__name__}")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        # An int beyond any double (a JSON body may hold one of 400 digits) is beyond every range
+        # here: the largest double of its sign fails the range check that follows, as a ValueError.
+        return sys.float_info.max if value > 0 else -sys.float_info.max
     if not math.isfinite(number):
         raise ValueError(f"{what} must be a finite number")
     return number
@@ -167,17 +173,20 @@ class Geometry:
     def from_geojson(cls, value: Mapping[str, Any]) -> Self:
         """The geometry of a GeoJSON object (``{"type": "Point", "coordinates": [13.4, 52.5]}``).
 
+        A ``bbox`` member, which other tools may write and MongoDB ignores, is read and left out:
+        the value, and what a write of it stores, has none.
+
         Raises:
             ValueError: ``value`` is no GeoJSON object of this class (of any geometry on
                 :class:`Geometry`), or its coordinates are not valid.
         """
         if not isinstance(value, Mapping):
             raise ValueError(f"expected a GeoJSON object (a mapping), got {type(value).__name__}")
-        keys = set(value)
+        keys = set(value) - {"bbox"}  # a bounding box, which MongoDB ignores: the value leaves it out
         if keys != {"type", "coordinates"}:
             extra = sorted(str(key) for key in keys - {"type", "coordinates"})
             if extra:
-                raise ValueError(f"a GeoJSON geometry has the keys type and coordinates, not {', '.join(extra)}")
+                raise ValueError(f"a GeoJSON geometry has the keys type, coordinates and bbox, not {', '.join(extra)}")
             raise ValueError("a GeoJSON geometry needs its type and coordinates")
         kind = value["type"]
         found = _TYPES.get(kind) if isinstance(kind, str) else None
@@ -276,7 +285,7 @@ def _json_schema(cls: type[Geometry]) -> dict[str, Any]:
 
 
 class Point(Geometry):
-    """A position on the Earth: ``geo.Point(13.4050, 52.5200)``, longitude first (GeoJSON's order).
+    """A position on the Earth: ``geo.Point(longitude=13.4050, latitude=52.5200)``, longitude first (GeoJSON's order).
 
     Attributes:
         longitude: Degrees east of Greenwich, from -180 to 180.

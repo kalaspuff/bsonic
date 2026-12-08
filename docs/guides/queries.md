@@ -279,8 +279,15 @@ assert [cafe.name for cafe in closest] == ["Coffee lab"] and nearby == 2 and hit
 - **`near()` orders by distance**, in meters, with `min_distance=` and `max_distance=`, and needs a
   2dsphere index. A query has one, at the top of its filter or under `&`: never under `|` or `~`,
   inside `elem_match()`, in `count()`, in a `join()` (the query's or the join's own conditions,
-  which refuse `text_search()` too), or in an aggregation's `match()`, where MongoDB refuses it. `within_distance(center, meters)` is the same set of documents without the order,
-  and goes everywhere: `count()`, `|`, `~` and aggregations.
+  which refuse `text_search()` too), in an aggregation's `match()`, where MongoDB refuses it, or in
+  pages without a `sort()` (which replaces its order). On a field of points,
+  `within_distance(center, meters)` finds the same documents as `max_distance=` without the order,
+  and goes everywhere: `count()`, `|`, `~` (`~within_distance(center, meters)` for
+  `min_distance=`) and aggregations. On lines and polygons it does not: `near()` finds a shape that
+  comes within the distance, `within_distance()` only one that lies entirely inside the circle.
+  Count or aggregate those with a `$geoNear` stage first:
+  `aggregate().stage(bsonic.raw_pipeline([{"$geoNear": {"near": point.to_geojson(), "key": "area",
+  "distanceField": "distance", "maxDistance": 500}}, {"$count": "n"}]))`.
 - **`within(area)` and `intersects(geometry)`** find the geometries entirely inside a polygon (or
   a multipolygon), and those that share a point with any geometry. Edges are great circles on
   the sphere, as MongoDB reads them, and neither needs an index, though a 2dsphere index makes
