@@ -148,3 +148,24 @@ async def test_near_and_within_distance_differ_on_shapes(models: bsonic.Client) 
     geo_near = {"near": CENTER.to_geojson(), "key": "area", "distanceField": "distance", "maxDistance": 20}
     counted = models.model(Zone).aggregate().stage(bsonic.raw_pipeline([{"$geoNear": geo_near}, {"$count": "n"}]))
     assert await counted.all() == [{"n": 1}]
+
+
+class Stop(bsonic.Model, collection="stops"):
+    name: Attr[str]
+    location: Attr[geo.Point | None] = field(default=None)
+
+    nearby = bsonic.Index(bsonic.geosphere("location"))
+
+
+@pytest.mark.server("the in-memory MongoDB refuses $near")
+async def test_beyond_a_distance_needs_the_field_as_near_does(models: bsonic.Client) -> None:
+    # near(min_distance=) never finds a document without the field; ~within_distance() alone does.
+    await models.ensure_indexes(Stop)
+    await Stop.create(models, name="here", location=CENTER)
+    await Stop.create(models, name="further", location=FURTHER)
+    await Stop.create(models, name="nowhere")
+    beyond = [stop.name for stop in await Stop.find(models, Stop.location.near(CENTER, min_distance=1000)).all()]
+    assert beyond == ["further"]
+    outside = ~Stop.location.within_distance(CENTER, 1000)
+    assert {stop.name for stop in await Stop.find(models, outside).all()} == {"further", "nowhere"}
+    assert [stop.name for stop in await Stop.find(models, (Stop.location != None) & outside).all()] == beyond  # noqa: E711
