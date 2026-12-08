@@ -189,7 +189,7 @@ awaited. Queries are immutable, so they can be kept and extended; each builder r
 | `await query.one()` | The only instance; `DocumentNotFoundError` for none, `ValueError` for several |
 | `await query.all()` | A list of every instance |
 | `await query.count()` | How many documents match (`countDocuments`: exact; `skip` and `limit` apply) |
-| `await query.exists()` | Whether any document matches |
+| `await query.exists()` | Whether any document matches (after those `skip()` passes over, as `count()` counts) |
 | `await query.distinct(User.city)` | The distinct values of a field among the documents that match ([below](#distinct-values-and-ids)) |
 | `await query.ids()` | The ids of the documents the query finds, in its order ([below](#distinct-values-and-ids)) |
 | `await query.explain(verbosity)` | The server's plan of the query, a `bsonic.QueryPlan` or `bsonic.ExecutionPlan` ([below](#collations-disk-use-read-preferences-and-plans)) |

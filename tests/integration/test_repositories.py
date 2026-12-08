@@ -781,6 +781,10 @@ async def test_queries_read_in_the_order_given(models: bsonic.Client) -> None:
     assert [user.id for user in await adults.skip(2).limit(3).all()] == [user.id for user in found[2:5]]
     assert await adults.exists()
     assert not await users.find(User.age > 100).exists()
+    # skip() applies, as it does to count(): whether a document follows the skipped ones.
+    assert await adults.skip(len(found) - 1).exists()
+    assert not await adults.skip(len(found)).exists()
+    assert await adults.skip(len(found)).count() == 0
     assert await users.find(User.age > 100).first() is None
     only = await users.find(User.email == "001@example.com").one()
     assert only.email == "001@example.com"
