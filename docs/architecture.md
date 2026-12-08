@@ -583,6 +583,7 @@ These are relied upon across layers; tests cover each of them.
 | Aggregations of models | `python/bsonic/aggregation.py` |
 | Change streams of models | `python/bsonic/changes.py`, `crates/bsonic-py/src/change.rs` |
 | Indexes and shard keys of models | `python/bsonic/indexes.py` |
+| GeoJSON values (`bsonic.geo`) | `python/bsonic/geo.py`; the server's reading of stored geometries in the in-memory MongoDB, `crates/bsonic-core/src/mql/geo.rs` |
 | Delete rules of references | `python/bsonic/_delete_rules.py` |
 | GridFS buckets | `python/bsonic/gridfs.py`, `crates/bsonic-py/src/gridfs.rs`, `crates/bsonic-core/src/gridfs/` |
 | The test deployments, and the MongoDB releases they run | `scripts/mongodb.py`, `tests/conftest.py`, `tests/integration/conftest.py` |

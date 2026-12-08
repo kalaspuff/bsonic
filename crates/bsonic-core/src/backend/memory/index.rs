@@ -41,6 +41,57 @@ impl Ord for Key {
     }
 }
 
+/// What a text or geospatial index checks of the documents it holds; it keeps no entries, so it
+/// finds no records and orders no hint.
+#[derive(Debug)]
+pub(super) enum Plugin {
+    /// A text index: the field of a document (and of the embedded documents on its text fields'
+    /// paths) that names its language, and those paths.
+    Text { language_override: String, paths: Vec<String> },
+    /// A `2dsphere` index: the paths of its geospatial fields.
+    Sphere(Vec<String>),
+}
+
+/// The languages of text indexes, as MongoDB names them (it takes them in any case).
+pub(super) const LANGUAGES: [&str; 31] = [
+    "none",
+    "danish",
+    "da",
+    "dutch",
+    "nl",
+    "english",
+    "en",
+    "finnish",
+    "fi",
+    "french",
+    "fr",
+    "german",
+    "de",
+    "hungarian",
+    "hu",
+    "italian",
+    "it",
+    "norwegian",
+    "nb",
+    "portuguese",
+    "pt",
+    "romanian",
+    "ro",
+    "russian",
+    "ru",
+    "spanish",
+    "es",
+    "swedish",
+    "sv",
+    "turkish",
+    "tr",
+];
+
+/// Whether MongoDB's text search knows `language` (in any case).
+pub(super) fn known_language(language: &str) -> bool {
+    LANGUAGES.iter().any(|known| known.eq_ignore_ascii_case(language))
+}
+
 /// An index of a collection.
 #[derive(Debug)]
 pub(super) struct Index {
@@ -64,6 +115,8 @@ pub(super) struct Index {
     pub collation: Option<RawDocumentBuf>,
     /// The specification `listIndexes` reports.
     pub spec: RawDocumentBuf,
+    /// What a text or `2dsphere` index checks.
+    plugin: Option<Plugin>,
     /// The records whose latest version or pending change has each key.
     entries: BTreeMap<Key, BTreeSet<u64>>,
 }
@@ -82,6 +135,7 @@ impl Index {
             expire_after: None,
             collation: None,
             spec: rawdoc! { "v": 2, "key": { "_id": 1 }, "name": "_id_" },
+            plugin: None,
             entries: BTreeMap::new(),
         }
     }
@@ -95,7 +149,9 @@ impl Index {
         };
         let mut fields = Vec::new();
         let mut hashed = None;
-        for element in spec.keys.iter() {
+        let mut text: Vec<(usize, String)> = Vec::new();
+        let mut sphere: Vec<String> = Vec::new();
+        for (position, element) in spec.keys.iter().enumerate() {
             let (field, kind) = element.map_err(invalid)?;
             // A wildcard index names its fields by `$**` (`{"$**": 1}`, `{"tags.$**": 1}`), whatever
             // the kind: refused before the kind, which would accept it as an ascending key.
@@ -107,7 +163,9 @@ impl Index {
             match kind {
                 RawBsonRef::Int32(_) | RawBsonRef::Int64(_) | RawBsonRef::Double(_) | RawBsonRef::Decimal128(_) => {}
                 RawBsonRef::String("hashed") => hashed = Some(field.as_str().to_owned()),
-                RawBsonRef::String(kind @ ("text" | "2d" | "2dsphere" | "geoHaystack" | "wildcard")) => {
+                RawBsonRef::String("text") => text.push((position, field.as_str().to_owned())),
+                RawBsonRef::String("2dsphere") => sphere.push(field.as_str().to_owned()),
+                RawBsonRef::String(kind @ ("2d" | "geoHaystack" | "wildcard")) => {
                     return Err(Error::unsupported(format!(
                         "bsonic's in-memory MongoDB does not implement {kind} indexes; run this against a MongoDB server"
                     )));
@@ -125,6 +183,120 @@ impl Index {
                 }
             }
             fields.push(field.as_str().to_owned());
+        }
+        let plugins = usize::from(hashed.is_some()) + usize::from(!text.is_empty()) + usize::from(!sphere.is_empty());
+        if plugins > 1 {
+            return Err(cannot_create(format!(
+                "Error in specification {} :: caused by :: Can't use more than one index plugin for a single index.",
+                request(spec, &name)
+            )));
+        }
+        let text_options =
+            spec.weights.is_some() || spec.default_language.is_some() || spec.language_override.is_some();
+        if text.is_empty() && spec.weights.is_some() {
+            let shown = request(spec, &name);
+            return Err(cannot_create(format!(
+                "Error in specification {shown} :: caused by :: Invalid index specification {shown}; the field \
+                 'weights' can only be specified with text indexes"
+            )));
+        }
+        let plugin_kind = if !text.is_empty() {
+            Some("text")
+        } else if !sphere.is_empty() {
+            Some("2dsphere")
+        } else {
+            None
+        };
+        if let Some(kind) = plugin_kind {
+            if spec.unique == Some(true) {
+                return Err(super::not_implemented(format!("unique {kind} indexes")));
+            }
+            if spec.expire_after.is_some() {
+                return Err(super::not_implemented(format!("TTL {kind} indexes")));
+            }
+            if crate::backend::parse_collation(spec.collation.as_ref())?.is_some_and(|found| found.locale != "simple") {
+                return Err(super::not_implemented(format!("{kind} indexes with a collation")));
+            }
+        }
+        // A text index: its fields replaced by `_fts` and `_ftsx` in the key pattern, its options listed.
+        let mut keys = spec.keys.clone();
+        let mut text_listing: Option<RawDocumentBuf> = None;
+        let mut plugin = None;
+        if !text.is_empty() {
+            let refuse = |reason: &str| {
+                cannot_create(format!(
+                    "Error in specification {} :: caused by :: {reason}",
+                    request_with_version(spec, &name)
+                ))
+            };
+            let first = text[0].0;
+            if text.iter().enumerate().any(|(offset, (position, _))| *position != first + offset) {
+                return Err(refuse("'text' fields in index must all be adjacent"));
+            }
+            let mut weights: BTreeMap<String, RawBson> =
+                text.iter().map(|(_, field)| (field.clone(), RawBson::Int32(1))).collect();
+            if let Some(given) = &spec.weights {
+                for element in given.iter() {
+                    let (field, weight) = element.map_err(invalid)?;
+                    let number = match weight {
+                        RawBsonRef::Int32(number) => f64::from(number),
+                        RawBsonRef::Int64(number) => number as f64,
+                        RawBsonRef::Double(number) => number,
+                        _ => return Err(refuse("weight for text index needs numeric type")),
+                    };
+                    if !(number > 0.0 && number < 100_000.0) {
+                        return Err(refuse(&format!(
+                            "text index weight must be in the exclusive interval (0,100000) but found: {}",
+                            mql::display::printf_g(number, 6)
+                        )));
+                    }
+                    if field.as_str().split('.').any(|part| part.starts_with('$')) {
+                        return Err(refuse("weight cannot have path component with $ prefix"));
+                    }
+                    weights.insert(field.as_str().to_owned(), RawBson::from(weight));
+                }
+            }
+            let language = spec.default_language.clone().unwrap_or_else(|| "english".to_owned());
+            if !known_language(&language) {
+                return Err(refuse("default_language is not valid"));
+            }
+            let language_override = spec.language_override.clone().unwrap_or_else(|| "language".to_owned());
+            if language_override.is_empty() || language_override.contains('.') || language_override.starts_with('$') {
+                return Err(refuse("language_override is not valid"));
+            }
+            let mut normalized = RawDocumentBuf::new();
+            for (position, element) in spec.keys.iter().enumerate() {
+                let (field, kind) = element.map_err(invalid)?;
+                if position == first {
+                    normalized.append(cstr!("_fts"), "text");
+                    normalized.append(cstr!("_ftsx"), 1);
+                } else if !text.iter().any(|(at, _)| *at == position) {
+                    normalized.append(field, RawBson::from(kind));
+                }
+            }
+            keys = normalized;
+            fields = spec
+                .keys
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| !text.iter().any(|(at, _)| at == position))
+                .filter_map(|(_, element)| element.ok().map(|(field, _)| field.as_str().to_owned()))
+                .collect();
+            let mut listing = RawDocumentBuf::new();
+            let mut listed_weights = RawDocumentBuf::new();
+            for (field, weight) in &weights {
+                if let Ok(field) = bson::raw::CString::try_from(field.as_str()) {
+                    listed_weights.append(field, weight.clone());
+                }
+            }
+            listing.append(cstr!("weights"), listed_weights);
+            listing.append(cstr!("default_language"), language.as_str());
+            listing.append(cstr!("language_override"), language_override.as_str());
+            listing.append(cstr!("textIndexVersion"), 3);
+            text_listing = Some(listing);
+            plugin = Some(Plugin::Text { language_override, paths: weights.into_keys().collect() });
+        } else if !sphere.is_empty() {
+            plugin = Some(Plugin::Sphere(sphere));
         }
         // A collation as the driver sends it (the simple one: none); one that is not simple changes
         // nothing the in-memory backend answers unless the index is unique, or a TTL index with a
@@ -189,7 +361,7 @@ impl Index {
             None
         };
         let expire_after = spec.expire_after.map(|after| after.as_secs_f64());
-        let mut listed = rawdoc! { "v": 2, "key": spec.keys.clone(), "name": name.as_str() };
+        let mut listed = rawdoc! { "v": 2, "key": keys.clone(), "name": name.as_str() };
         if let Some(after) = spec.expire_after {
             listed.append(cstr!("expireAfterSeconds"), i64::try_from(after.as_secs()).unwrap_or(i64::MAX));
         }
@@ -208,9 +380,27 @@ impl Index {
         if spec.hidden == Some(true) {
             listed.append(cstr!("hidden"), true);
         }
+        match (&text_listing, &plugin) {
+            (Some(listing), _) => {
+                for (key, value) in listing.iter().flatten() {
+                    listed.append(key, RawBson::from(value));
+                }
+            }
+            (None, Some(Plugin::Sphere(_))) => listed.append(cstr!("2dsphereIndexVersion"), 3),
+            _ if text_options => {
+                // Other indexes keep the text options they are given, which change nothing.
+                if let Some(language) = &spec.default_language {
+                    listed.append(cstr!("default_language"), language.as_str());
+                }
+                if let Some(field) = &spec.language_override {
+                    listed.append(cstr!("language_override"), field.as_str());
+                }
+            }
+            _ => {}
+        }
         Ok(Index {
             name,
-            keys: spec.keys.clone(),
+            keys,
             fields,
             hashed,
             unique,
@@ -219,8 +409,19 @@ impl Index {
             expire_after,
             collation,
             spec: listed,
+            plugin,
             entries: BTreeMap::new(),
         })
+    }
+
+    /// Whether the index is a text or a geospatial one, which keeps no entries.
+    pub(super) fn is_plugin(&self) -> bool {
+        self.plugin.is_some()
+    }
+
+    /// Whether this is a text index, of which a collection has one.
+    pub(super) fn is_text(&self) -> bool {
+        matches!(self.plugin, Some(Plugin::Text { .. }))
     }
 
     /// Whether `other` asks for this index: the same specification.
@@ -272,6 +473,31 @@ impl Index {
         if !self.holds(document) {
             return Ok(Vec::new());
         }
+        match &self.plugin {
+            Some(Plugin::Text { language_override, paths }) => {
+                check_languages(Doc::Raw(document), language_override, paths)?;
+                return Ok(Vec::new());
+            }
+            Some(Plugin::Sphere(paths)) => {
+                for path in paths {
+                    let mut values = Vec::new();
+                    mql::geo::values_at(Doc::Raw(document), path, &mut values);
+                    let name = path.rsplit('.').next().unwrap_or(path);
+                    for value in values {
+                        if let Err(reason) = mql::geo::stored(name, value) {
+                            let shown = mql::display::document(Doc::Raw(document), mql::display::Length::Short);
+                            return Err(Error::server(
+                                16755,
+                                Some("Location16755".to_owned()),
+                                format!("Can't extract geo keys: {shown}  {reason}"),
+                            ));
+                        }
+                    }
+                }
+                return Ok(Vec::new());
+            }
+            None => {}
+        }
         let fields: Vec<&str> = self.fields.iter().map(String::as_str).collect();
         if let Some(path) = &self.hashed
             && let Some(found) = array_at(document, path)
@@ -305,7 +531,8 @@ impl Index {
     /// with none of its fields), its keys compare strings as bytes (no collation), and the query
     /// planner may use it (not hidden: the server would read the collection otherwise).
     pub(super) fn looks_up(&self, path: &str) -> bool {
-        self.fields.first().is_some_and(|first| first == path)
+        self.plugin.is_none()
+            && self.fields.first().is_some_and(|first| first == path)
             && self.partial.is_none()
             && self.collation.is_none()
             && !self.hidden()
@@ -378,6 +605,55 @@ pub(super) fn default_name(keys: &RawDocument) -> Result<String> {
     Ok(parts.join("_"))
 }
 
+/// Refuses a document whose language a text index cannot read: the value of `field` in it, and in
+/// the embedded documents on the way to its text fields, must be a language MongoDB knows.
+fn check_languages(document: Doc<'_>, field: &str, paths: &[String]) -> Result<()> {
+    fn check(document: Doc<'_>, field: &str) -> Result<()> {
+        match document.get(field) {
+            None => Ok(()),
+            Some(mql::value::Value::String(language)) if known_language(language) => Ok(()),
+            Some(mql::value::Value::String(language)) => {
+                Err(Error::server(17262, None, format!("language override unsupported: {language}")))
+            }
+            Some(_) => {
+                Err(Error::server(17261, None, "found language override field in document with non-string type"))
+            }
+        }
+    }
+    fn walk(value: mql::value::Value<'_>, field: &str, parts: &[&str]) -> Result<()> {
+        match value {
+            mql::value::Value::Document(document) => {
+                check(document, field)?;
+                if let Some((first, rest)) = parts.split_first()
+                    && !rest.is_empty()
+                    && let Some(next) = document.get(first)
+                {
+                    walk(next, field, rest)?;
+                }
+                Ok(())
+            }
+            mql::value::Value::Array(array) => {
+                for element in array.iter() {
+                    walk(element, field, parts)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    check(document, field)?;
+    for path in paths {
+        let parts: Vec<&str> = path.split('.').collect();
+        if let Some((first, rest)) = parts.split_first()
+            && !rest.is_empty()
+            && let Some(next) = document.get(first)
+        {
+            walk(next, field, rest)?;
+        }
+    }
+    Ok(())
+}
+
 /// The path of the first array on `path` in `document`, as far as it goes (the server's
 /// `getFieldDottedOrArray`).
 fn array_at(document: &RawDocument, path: &str) -> Option<String> {
@@ -442,6 +718,15 @@ fn request(spec: &IndexSpec, name: &str) -> String {
     if let Some(unique) = spec.unique {
         request.insert("unique", unique);
     }
+    if let Some(language) = &spec.default_language {
+        request.insert("default_language", language.as_str());
+    }
+    if let Some(field) = &spec.language_override {
+        request.insert("language_override", field.as_str());
+    }
+    if let Some(weights) = &spec.weights {
+        request.insert("weights", document(weights));
+    }
     if let Some(filter) = &spec.partial_filter {
         request.insert("partialFilterExpression", document(filter));
     }
@@ -452,6 +737,12 @@ fn request(spec: &IndexSpec, name: &str) -> String {
         request.insert("hidden", hidden);
     }
     mql::display::document(Doc::Owned(&request), mql::display::Length::Short)
+}
+
+/// [`request`] as the server shows it once it added the index version (the errors of text indexes).
+fn request_with_version(spec: &IndexSpec, name: &str) -> String {
+    let shown = request(spec, name);
+    format!("{}, v: 2 }}", shown.strip_suffix(" }").unwrap_or(&shown))
 }
 
 fn cannot_create(message: String) -> Error {
