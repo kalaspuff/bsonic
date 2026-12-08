@@ -38,12 +38,12 @@ adults = await users.find(User.age >= 18).sort(User.name).limit(50).all()
 | | |
 | --- | --- |
 | `client.model(User)` | The repository of `User` on the client, built on first use without I/O |
-| `User.get(client, id)`, `User.find(client, ...)`, `User.create(client, **values)` | `client.model(User).get(id)`, `.find(...)`, `.create(User(**values))`: the client comes first, so a field can be named `client` |
+| `User.get(client, id)`, `User.get_or_raise(client, id)`, `User.find(client, ...)`, `User.create(client, **values)` | `client.model(User).get(id)`, `.get_or_raise(id)`, `.find(...)`, `.create(User(**values))` (the repository's `create()` takes an instance): the client comes first, so a field can be named `client`. Every other operation is the repository's, deletes by id included (`client.model(User).delete(id)`) |
 | `instance.create(client)` | Inserts an instance built elsewhere and binds it |
 | `client.model(User).with_options(read_preference=..., ...)` | The repository with other settings for its collection |
 | `class UserRepository(bsonic.Repository[User])` | A repository of your own, for the queries of an aggregate: `UserRepository(client)`, or for every call of the model with `repository=` ([a repository of your own](#a-repository-of-your-own)) |
 | `session.model(User)`, `User.get(session, id)` | The repository of `User` in a session, and in its transaction: a session goes wherever a client goes ([transactions of a function](transactions-and-sessions.md#transactions-of-a-function)) |
-| `User.get(id)`, `User.find(...)`, `User.aggregate()`, `User.create(**values)`, `instance.create()` | The same calls without the client: the current client, of the innermost `bsonic.use(client)` block, else `bsonic.set_default_client(client)` ([without passing the client](#without-passing-the-client)) |
+| `User.get(id)`, `User.get_or_raise(id)`, `User.find(...)`, `User.aggregate()`, `User.create(**values)`, `instance.create()` | The same calls without the client: the current client, of the innermost `bsonic.use(client)` block, else `bsonic.set_default_client(client)` ([without passing the client](#without-passing-the-client)) |
 
 A model's collection is in the database its class names (`database="..."`), else in the client's
 default database: `Client(default_database="app")`, or the connection string's
@@ -980,7 +980,8 @@ Methods marked `@bsonic.before_save`, `after_save`, `before_update`, `after_upda
 hook that raises aborts the write (no hook after it runs), and an `after_*` one raises after it: the
 write is applied, the `after_*` hooks after it still run (the client's too), and the first error is
 raised with a note that says so. Writes by filter and by id run
-no instance hooks, and [`without_hooks()`](#writes-without-hooks) skips them in writes of instances. `@bsonic.after_load` methods (sync) run on every instance built or refilled from
+no instance hooks, nor do the documents that a [delete rule](modeling.md#delete-rules) deletes or
+changes (a cascade deletes them by filter), and [`without_hooks()`](#writes-without-hooks) skips them in writes of instances. `@bsonic.after_load` methods (sync) run on every instance built or refilled from
 a stored document: those that reads and queries return, an instance that `refresh()` or `update()`
 refilled, and the documents that deletes and writes by filter return. [Hooks of the
 client](#hooks-of-the-client) run at the same points, after the model's, for one model or for every
@@ -1089,7 +1090,10 @@ assert audit_log[-2:] == ["create grace@example.com", "save grace@example.com"]
 They run where the model's own hooks run, after them: around the writes of instances (`create`,
 `put`, `save`, `update`, `delete`, the `batch_*` methods, [batch writers](#batches) and
 [transactions](transactions-and-sessions.md)), and on every instance a read builds or refills
-(`after_load`). Writes by id or filter run none. A `before_*` hook that raises aborts the write
+(`after_load`). Writes by id or filter run none, nor do the documents that a delete rule deletes or
+changes: an audit log sees `await doc.delete()` and `docs.delete(doc)`, never `docs.delete(doc_id)`,
+so the code that deletes reads the instance first (`await (await docs.get_or_raise(doc_id)).delete()`)
+and, before a cascade, the ids of the documents it will delete. A `before_*` hook that raises aborts the write
 (in a batch or a transaction, before anything is sent), and an `after_*` one raises after the
 other `after_*` hooks ran, the model's and the client's. Hooks
 of one point run in the order they were registered. Every repository of the client runs them,

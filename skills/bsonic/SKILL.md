@@ -30,8 +30,9 @@ ship in the package too: `bsonic guide patterns`, `bsonic guide errors`, and
    `ttl()`; the id is `id` (stored as `_id`), redeclared with `bsonic.id_field()`, or another
    field made the id (`sku: Attr[str] = bsonic.id_field()`; a field named `id` is then an ordinary one).
 3. All access goes through the model's classmethods (`User.create(client, ...)`,
-   `User.get(client, id)`, `User.find(client, ...)`, `User.aggregate(client)`), the client's
-   repository (`client.model(User)`) or a `bsonic.Repository[User]` subclass with domain methods (name it with `repository=` in the
+   `User.get(client, id)`, `User.get_or_raise(client, id)`, `User.find(client, ...)`,
+   `User.aggregate(client)`), the client's repository (`client.model(User)`, for every other
+   operation: `delete(id)`, ...; its `create()` takes an instance) or a `bsonic.Repository[User]` subclass with domain methods (name it with `repository=` in the
    model's class keywords, and `client.model(User)` and `User.find()` use it).
    Instances a repository read or wrote write themselves: `await user.save()`,
    `await user.update(*actions)`, `await user.increment(User.visits)`, `await user.delete()`.
@@ -73,7 +74,9 @@ ship in the package too: `bsonic guide patterns`, `bsonic guide errors`, and
     async iterator of its bytes (`await bucket.upload(name, source)`) and stream downloads
     (`async for chunk in bucket.download(file_id)`) rather than holding whole files; a model keeps
     the id in an `Attr[bsonic.ObjectId]` field, and the code that deletes the document deletes the
-    file too (nothing cascades).
+    file too, after it. Hooks (`after_delete`, `client.hook()`) run for writes of instances only:
+    never for writes by id or filter, nor for the documents a delete rule (`on_delete="cascade"`)
+    deletes, so read their file ids before such a delete (`bsonic guide gridfs#files-and-models`).
 
 ## Skeleton
 

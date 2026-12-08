@@ -9,7 +9,7 @@ import sys
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import Annotated, assert_type
+from typing import Annotated, Any, assert_type, override
 
 import pytest
 
@@ -279,6 +279,88 @@ def test_threads_see_the_default_as_it_is_set_and_cleared() -> None:
     assert wrong == []
 
 
+async def test_get_or_raise_on_the_class(clients: tuple[bsonic.Client, bsonic.Client]) -> None:
+    a, b = clients
+    with bsonic.use(a):
+        found = await Player.get_or_raise(P1)
+        assert_type(found, Player)
+        assert found.name == "A"
+        assert (await Player.get_or_raise(b, P1)).name == "B", "a client passed explicitly wins over the scope"
+        missing = ObjectId()
+        with pytest.raises(bsonic.DocumentNotFoundError) as raised:
+            await Player.get_or_raise(missing)
+        assert raised.value.id == missing
+        member = await Member.create(handle="ada")
+        assert_type(await Member.get_or_raise(member.id), Member)
+        assert await Member.get_or_raise(a, member.id) == member
+        async with b.start_session() as session:
+            assert (await Player.get_or_raise(session, P1)).name == "B"
+
+
+async def test_delete_on_the_class_names_the_calls_that_delete(models: bsonic.Client) -> None:
+    deleted: list[str] = []
+    remove = models.hook("after_delete", Player, lambda player, context: deleted.append(player.name))
+    try:
+        ada = await Player.create(models, name="Ada")
+        member = await Member.create(models, handle="ada")
+        refusal = (
+            r"^Player\.delete\(\) deletes an instance, and the class has no delete by id: "
+            r"`await client\.model\(Player\)\.delete\(id\)` deletes the document with the id \(no hooks run\), "
+            r"`await instance\.delete\(\)` an instance that was read \(its hooks run\)$"
+        )
+        with bsonic.collect() as usage:
+            for call in (
+                lambda: Player.delete(models, ada.id),  # type: ignore[call-overload]
+                lambda: Player.delete(ada.id),
+                lambda: Player.delete(),  # type: ignore[call-overload]
+            ):
+                with pytest.raises(TypeError, match=refusal):
+                    await call()
+            with pytest.raises(TypeError, match=r"^Member\.delete\(\) deletes an instance"):
+                await Member.delete(models, member.id)  # type: ignore[call-overload]
+            with pytest.raises(
+                TypeError, match=r"Player\.delete\(\) of an instance deletes that instance and takes no id"
+            ):
+                await ada.delete(ada.id)  # type: ignore[call-overload]
+        assert usage.calls == 0
+        assert await Player.delete(ada) == ada, "the instance method called through the class deletes it"
+        assert deleted == ["Ada"]
+    finally:
+        remove()
+
+
+class Archived(bsonic.Model, collection="archived_players"):
+    """A soft delete: its own delete() marks the document, and hard=True deletes it through super()."""
+
+    name: Attr[str]
+    archived: Attr[bool] = field(default=False)
+
+    @override
+    async def delete(self, *, hard: bool = False, **options: Any) -> Any:
+        if hard:
+            return await super().delete(**options)
+        self.archived = True
+        return await self.save()
+
+
+async def test_a_model_overrides_delete_and_reaches_the_instance_method_through_super(models: bsonic.Client) -> None:
+    deleted: list[str] = []
+    remove = models.hook("after_delete", Archived, lambda archived, context: deleted.append(archived.name))
+    try:
+        ada = await Archived.create(models, name="Ada")
+        await ada.delete()  # its own delete(): a soft one
+        stored = await Archived.get_or_raise(models, ada.id)
+        assert stored.archived
+        assert await stored.delete(hard=True, returning=False) is True  # super().delete(**options)
+        assert await Archived.get(models, ada.id) is None
+        bo = await Archived.create(models, name="Bo")
+        assert await bsonic.Model.delete(bo) == bo  # the base's method, called through its class
+        assert await Archived.get(models, bo.id) is None
+        assert deleted == ["Ada", "Bo"], "the instance method ran the hooks"
+    finally:
+        remove()
+
+
 async def test_calls_without_a_client_fail_before_any_io(client: bsonic.Client) -> None:
     hint = r"or set one with `with bsonic\.use\(client\):` or `bsonic\.set_default_client\(client\)`"
     with bsonic.collect() as usage:
@@ -298,6 +380,12 @@ async def test_calls_without_a_client_fail_before_any_io(client: bsonic.Client) 
             await Player(name="Ada").create()
         with pytest.raises(TypeError, match=r"Member\.get\(\) needs a client"):
             await Member.get(P1)
+        with pytest.raises(
+            TypeError, match=r"^Player\.get_or_raise\(\) needs a client: pass one \(`await Player\.get_or"
+        ):
+            await Player.get_or_raise(P1)
+        with pytest.raises(TypeError, match=r"^Member\.get_or_raise\(\) needs a client: .*" + hint):
+            await Member.get_or_raise(P1)
         with pytest.raises(TypeError, match=r"Member\.create\(\) needs a client"):
             await Member.create(handle="ada")
         for method in ("save", "delete", "refresh"):
@@ -330,6 +418,10 @@ async def refuse_wrong_first_arguments(client: bsonic.Client) -> None:
         await Player.get(client)
     with pytest.raises(TypeError, match=r"Player\.get\(\) takes an id, after the client"):
         await Player.get()  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match=r"Player\.get_or_raise" + first + "str"):
+        await Player.get_or_raise("client", P1)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match=r"Player\.get_or_raise\(\) takes an id, after the client"):
+        await Player.get_or_raise(client)
 
 
 async def test_wrong_first_arguments_are_refused_whatever_the_current_client(client: bsonic.Client) -> None:
