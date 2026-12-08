@@ -1294,15 +1294,22 @@ class Repository[M: _Persistence]:
 
         It sends ``{"_id": {"$in": [...]}}`` for every thousand ids.
         """
+        from bsonic.refs import _same, id_key
+
         with self.client._model_span(self.model_class, "batch_get"):
-            keys = [self._id_path._encode(value) for value in ids]
+            # Each id checked and in its stored form (an ObjectId's text as the ObjectId); a Decimal's
+            # normalized, since MongoDB compares Decimal("1.5") and the stored 1.50 as one number.
+            key = id_key(self)
+            if key is _same:
+                key = self._id_path._encode
+            keys = [key(value) for value in ids]
             found: dict[Any, M] = {}
             unique = list(dict.fromkeys(keys))
             for start in range(0, len(unique), _BATCH_GET_CHUNK):
                 chunk = unique[start : start + _BATCH_GET_CHUNK]
                 query = self.find().filter(raw_filter({"_id": {"$in": chunk}}))
                 async for instance in query:
-                    found[self._id_path._encode(_get(instance, self._id_name))] = instance
+                    found[key(_get(instance, self._id_name))] = instance
             return [found[key] for key in keys if key in found]
 
     def find(self, *conditions: Condition | bool) -> Query[M]:

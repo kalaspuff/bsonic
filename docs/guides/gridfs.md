@@ -241,6 +241,11 @@ acknowledged: no download ever finds a file whose chunks are not all there.
   leaves what it wrote: `close()` again finishes the upload and returns the file, also when the
   cancelled close had written the files document already (the file is read back, not written
   twice), and `abort()` deletes it.
+* A `write()` of an upload of `open_upload()` that is cancelled outside an `async with` block may
+  have taken part of its bytes (those before the batch of chunks it was sending, and that batch,
+  which the server may have stored): `upload.length` counts the bytes the upload took. Writing the
+  same bytes again would store them twice; write what follows them (`data[upload.length - before:]`,
+  where `before` is the length before the cancelled write), or `abort()` the upload.
 * An upload whose write fails (a network error, a timeout, a write the server refused) raises that
   error and leaves the chunks it wrote, as the GridFS specification asks: the failure that stopped
   it would likely stop a cleanup too. Without a files document no download finds them;

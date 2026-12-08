@@ -168,6 +168,32 @@ def test_join_refuses_conditions_of_another_model_and_other_databases(client: bs
     houses.fetch(House.archive)  # fetch() reads it with a find
 
 
+class Slug(bsonic.Model, collection="slugs"):
+    slug: Attr[str] = bsonic.id_field()
+    label: Attr[str] = field(default="")
+
+
+class Article(bsonic.Model, collection="articles"):
+    topic: Attr[Ref[Slug] | None] = field(default=None)
+    owner: Attr[Ref[Owner] | None] = field(default=None)
+    tag: Attr[Ref[Tag] | None] = field(default=None)
+
+
+def test_join_conditions_refuse_a_collation_that_would_compare_string_ids(client: bsonic.Client) -> None:
+    # $lookup compares the ids with the query's collation: "abc" would meet the document "ABC".
+    folded = {"locale": "en", "strength": 2}
+    articles = Article.find(client)
+    message = r"join\(Article.topic, \.\.\.\) with collation\(.*\): \$lookup compares the ids of Slug"
+    with pytest.raises(ValueError, match=message):
+        articles.join(Article.topic, Slug.label == "x").collation(folded)
+    with pytest.raises(ValueError, match=message):
+        articles.collation(folded).join(Article.topic, Slug.label == "x")
+    # Ids that are not text, a join that only loads (by exact ids), and the simple collation are fine.
+    articles.collation(folded).join(Article.owner, Owner.name == "x").join(Article.tag, Tag.label == "x")
+    articles.collation(folded).join(Article.topic)
+    articles.collation({"locale": "simple"}).join(Article.topic, Slug.label == "x")
+
+
 def test_a_query_orders_by_its_own_fields(client: bsonic.Client) -> None:
     with pytest.raises(TypeError, match=r"orders \(and pages\) by the fields of House.*aggregation"):
         House.find(client).join(House.owner, Owner.name == "a").sort(Owner.name)
