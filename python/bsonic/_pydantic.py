@@ -728,16 +728,22 @@ def _trusted_validator(cls: Any) -> Callable[..., Any]:
 
 
 def _without_input_check(node: Any, check: Callable[..., Any]) -> Any:
-    """A copy of a core schema without bsonic's check of input keys, ``check`` (of every model it holds)."""
+    """A core schema without bsonic's check of input keys, ``check`` (of every model it holds).
+
+    Only the dicts and lists on the way to a check are copied: the rest (default values among
+    them, which may be of a subclass of ``dict``) are the schema's own objects.
+    """
     if isinstance(node, list):
-        return [_without_input_check(entry, check) for entry in node]
+        entries = [_without_input_check(entry, check) for entry in node]
+        return node if all(made is entry for made, entry in zip(entries, node, strict=True)) else entries
     if not isinstance(node, dict):
         return node
     if node.get("type") == "function-before":
         function = node.get("function")
         if isinstance(function, dict) and getattr(function.get("function"), "__func__", None) is check:
             return _without_input_check(node["schema"], check)
-    return {key: _without_input_check(value, check) for key, value in node.items()}
+    values = {key: _without_input_check(value, check) for key, value in node.items()}
+    return node if all(values[key] is value for key, value in node.items()) else values
 
 
 def _builds_separate_validators() -> bool:

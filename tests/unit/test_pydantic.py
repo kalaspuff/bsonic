@@ -1545,6 +1545,20 @@ def test_reads_validate_with_a_validator_that_leaves_the_input_check_out() -> No
     assert "_refuse_stored_input" not in repr(validate.func.__self__)  # pyright: ignore[reportAttributeAccessIssue]
 
 
+def test_validated_reads_keep_the_defaults_of_a_model_as_they_are() -> None:
+    from collections import OrderedDict
+
+    from bsonic._pydantic import _trusted_validator
+
+    class Ordered(bsonic.PydanticModel, collection="ordered_defaults", validate_reads=True):
+        name: str
+        ranks: dict[str, int] = OrderedDict(a=1)  # noqa: RUF012 - pydantic copies it
+
+    read = _trusted_validator(Ordered)({"name": "a"})  # a document without the field
+    assert type(read.ranks) is OrderedDict
+    assert read.ranks == Ordered(name="a").ranks
+
+
 async def test_validated_reads_of_a_model_and_its_subclasses_take_the_fields_bsonic_set() -> None:
     class Audited(bsonic.PydanticModel, collection="audited_reads", validate_reads=True):
         name: str
