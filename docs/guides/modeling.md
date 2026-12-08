@@ -740,7 +740,7 @@ transaction: the `"deny"` rules are checked first, then the document is deleted,
 rules are written, level by level. A document that changed after it was read is kept, and so is
 what refers to it: a `delete_many()` deletes only the documents that still meet its filter, and a
 cascade only those that still refer to what it deletes, and the rules below apply to what they
-deleted only. A failure part way leaves what was written: the error that follows the
+deleted only (a document that one cascade kept and another deleted gets its rules). A failure part way leaves what was written: the error that follows the
 delete has a note saying what was deleted and that its rules were not all applied. Development servers are best run
 as a single-node replica set ([Deployment](deployment.md)), where deletes behave as in production.
 

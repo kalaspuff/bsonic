@@ -457,6 +457,13 @@ class Patron(bsonic.Model, collection="dr_patrons"):
 class Work(bsonic.Model, collection="dr_works"):
     author: Attr[Ref[Patron] | None] = field(default=None, on_delete="cascade")
     editor: Attr[Ref[Patron] | None] = field(default=None, on_delete="cascade")
+    steward: Attr[Ref[Steward] | None] = field(default=None, on_delete="cascade")
+
+
+# Declared after Work: the rules of a Work (Remark.work) come before the cascade of a Steward's at the
+# level below a Patron, so that the cascade deletes the Work after its rules were held back.
+class Steward(bsonic.Model, collection="dr_stewards"):
+    patron: Attr[Ref[Patron] | None] = field(default=None, on_delete="cascade")
 
 
 class Remark(bsonic.Model, collection="dr_remarks"):
@@ -479,6 +486,28 @@ async def test_atomic_false_applies_the_rules_of_a_document_one_cascade_kept_and
 
     monkeypatch.setattr(Applying, "check_denies", changing_the_author)
     await ready.model(Patron).delete(ada.id, atomic=False)
+    assert await works.get(work.id) is None
+    assert (await ready.model(Remark).get_or_raise(remark.id)).work is None
+
+
+async def test_atomic_false_applies_the_rules_of_a_document_a_cascade_kept_and_one_further_down_deleted(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ada = await ready.model(Patron).create(Patron(name="Ada"))
+    steward = await ready.model(Steward).create(Steward(patron=Ref(ada)))
+    works = ready.model(Work)
+    work = await works.create(Work(author=Ref(ada), steward=Ref(steward)))
+    remark = await ready.model(Remark).create(Remark(work=Ref(work)))
+    check_denies = Applying.check_denies
+
+    async def changing_the_author(self: Applying) -> None:  # the author rule keeps it, the steward's deletes it
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await works.update(work.id, Work.author.set(None))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", changing_the_author)
+    await ready.model(Patron).delete(ada.id, atomic=False)
+    assert await ready.model(Steward).get(steward.id) is None
     assert await works.get(work.id) is None
     assert (await ready.model(Remark).get_or_raise(remark.id)).work is None
 

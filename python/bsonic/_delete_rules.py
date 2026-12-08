@@ -476,6 +476,11 @@ class Applying:
         #: encoded form (the cycle check), with its value.
         self.deleted: dict[type, dict[bytes, Any]] = {}
         self.writes: list[_Write] = []
+        #: While :meth:`write` runs without a transaction: the documents that a cascade kept, by the
+        #: class that declares their collection, and the writes of their rules, which wait for a
+        #: later cascade that deletes them.
+        self._kept: dict[type, set[bytes]] = {}
+        self._waiting: dict[type, dict[bytes, list[tuple[_Write, Any]]]] = {}
         self.denies: list[_Deny] = []
         #: What the delete being planned is told by (see :meth:`plan`), and the one refused.
         self._tag: Any = None
@@ -626,36 +631,57 @@ class Applying:
 
         Without a transaction, a cascade's delete keeps a document that no longer refers to what
         is deleted: what it deleted is read after it, and the writes of the levels below apply the
-        rules of those only (the documents kept keep what refers to them).
+        rules of those only (the documents kept keep what refers to them). The writes of a kept
+        document wait, and are sent when a later cascade deletes it after all.
         """
+        for write in self.writes:
+            await self._send(write, write.ids)
+
+    async def _send(self, write: _Write, ids: Sequence[Any]) -> None:
+        """Sends ``write`` for the documents of ``ids`` that were not kept; those kept wait."""
         from bsonic.indexes import collection_root
 
-        kept: dict[type, set[bytes]] = {}
-        for write in self.writes:
-            send: Callable[[], Awaitable[object]] | None = write.send
-            if kept:
-                root = collection_root(write.deleted)
-                out = kept.get(root)
-                if out:
-                    key = self._key(root)
-                    ids = [value for value in write.ids if key(value) not in out]
-                    if not ids:
-                        send = None  # every document it applies to was kept
-                    elif len(ids) < len(write.ids):
-                        send = write.make(ids)
-            if send is not None:
-                await send()
-            if write.children is not None:
-                # What the cascade was to delete: those still there are kept (also when its write was
-                # skipped), and those gone are not, though another rule of the level kept them first.
-                repository, found = write.children
-                gone = await _gone(repository, found)
-                root = collection_root(repository.model_class)
-                key = self._key(root)
-                left = {key(value) for value in gone}
-                marked = kept.setdefault(root, set())
-                marked.difference_update(left)
-                marked.update(key(value) for value in found if key(value) not in left)
+        root = collection_root(write.deleted)
+        out = self._kept.get(root)
+        sending = ids
+        if out:
+            key = self._key(root)
+            waiting = self._waiting.setdefault(root, {})
+            sending = []
+            for value in ids:
+                marked = key(value)
+                if marked in out:
+                    waiting.setdefault(marked, []).append((write, value))
+                else:
+                    sending.append(value)
+        if sending:
+            await (write.send if sending is write.ids else write.make(sending))()
+        if write.children is not None:
+            # What the cascade was to delete: those still there are kept (also when its write was
+            # skipped), and those gone are not, though a write before kept them.
+            repository, found = write.children
+            gone = await _gone(repository, found)
+            child = collection_root(repository.model_class)
+            key = self._key(child)
+            left = {key(value) for value in gone}
+            marked = self._kept.setdefault(child, set())
+            freed = marked & left
+            marked -= left
+            marked.update(key(value) for value in found if key(value) not in left)
+            if freed:
+                await self._release(child, freed)
+
+    async def _release(self, root: type, freed: set[bytes]) -> None:
+        """Sends the writes that waited for the documents of ``root`` with ``freed`` ids, which a cascade deleted."""
+        waiting = self._waiting.get(root, {})
+        grouped: dict[int, list[Any]] = {}
+        for marked in freed:
+            for write, value in waiting.pop(marked, ()):
+                grouped.setdefault(id(write), []).append(value)
+        for write in self.writes:  # in the order planned
+            ids = grouped.get(id(write))
+            if ids:
+                await self._send(write, ids)
 
     def _key(self, root: type) -> Callable[[Any], bytes]:
         """What tells the ids of the documents of ``root``'s collection apart (as :meth:`deleting` keys them)."""
