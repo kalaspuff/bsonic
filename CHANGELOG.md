@@ -41,6 +41,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   a nullable operand makes a nullable result), every constant is a `$literal`, and
   `expression.to_expression()` gives the compiled form. See [Queries and updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#expressions).
 
+### Documentation
+
+- **The guide for moving from another ODM** gains a recipe for filter layers that edit dict filters
+  (a list of conditions combined at the end, sort names through an allowlist, cache keys from
+  `repr()`), the minimum releases of pydantic (2.11) and Strawberry (0.345) in its first step, and
+  `count()` of a paged query among the traps
+  ([#322](https://github.com/kalaspuff/bsonic/issues/322)).
+
 ### Bug fixes
 
 - **`ensure_indexes()`, `plan_indexes()` and `verify_indexes()` take every model of a collection**:

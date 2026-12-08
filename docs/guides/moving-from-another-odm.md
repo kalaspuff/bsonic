@@ -92,7 +92,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | `async with session.start_transaction()` around every save | Nothing: a write of one document is atomic ([below](#a-transaction-per-save-becomes-an-atomic-write)); `client.transaction()` for several |
 | A mongod in Docker for the tests | `bsonic.testing.memory_client()` |
 | A hash of `model_dump_json()` | A hash of a pinned set of fields ([below](#hashes-of-a-models-json)) |
-| Code that depends on `ref.id` being the application's id, on a `Ref` or a model comparing by id, on a reference dumping as its document, on indexes created on first use, or on a save cascading | Each runs and returns something else, with no error: [the traps](#traps-that-change-data-or-results-without-an-error), with the bsonic way of each |
+| Code that depends on `ref.id` being the application's id, on a `Ref` or a model comparing by id, on a reference dumping as its document, on a count that ignores `skip()` and `limit()`, on indexes created on first use, or on a save cascading | Each runs and returns something else, with no error: [the traps](#traps-that-change-data-or-results-without-an-error), with the bsonic way of each |
 
 ## A plan, step by step
 
@@ -100,9 +100,14 @@ Move one model at a time: bsonic reads and writes the documents your application
 and `client.collection("name")` gives collections of dicts through the same client for what is
 not moved yet, so both can run in one process while you migrate.
 
-1. **Install and read.** `uv add bsonic` (or `'bsonic[pydantic]'` if your models are pydantic's);
-   read [Getting started](getting-started.md) and the [usage guide](../../python/bsonic/AGENT_GUIDE.md)
-   (`bsonic guide`).
+1. **Check the dependencies, install and read.** bsonic needs pydantic 2.11 or later (the
+   `pydantic` extra) and, for `bsonic.strawberry`, Strawberry 0.345 or later (the `strawberry`
+   extra). An application pinned below them upgrades first, on its old library, as a change of its
+   own: if the old library does not run on those releases, the two cannot share one environment
+   while the port goes on, and the port has to wait for the upgrade (or move the old library's code
+   in one step). Then `uv add bsonic` (or `'bsonic[pydantic]'` if your models are pydantic's,
+   `'bsonic[strawberry]'` with Strawberry types); read [Getting started](getting-started.md) and the
+   [usage guide](../../python/bsonic/AGENT_GUIDE.md) (`bsonic guide`).
 2. **Make the client** where the old engine or client is made, with the same connection string, in
    the application's start-up, and close it at shutdown. Pass `app_name`. See [Deployment](deployment.md)
    for pool sizes, timeouts and the checklist. Call `await client.ping()` at startup.
@@ -295,6 +300,50 @@ updates](queries.md#conditions); a filter that has no typed form is wrapped, mar
 that a reader sees it: `bsonic.raw_filter({...})`, `bsonic.raw_update({...})`, `bsonic.raw_pipeline([...])`.
 Raw is for constants, never for a request's values. Field names that a client chooses go through
 `bsonic.path(Model, name, allow=...)`.
+
+### Filter layers that edit dicts
+
+An application whose filter layer builds a dict filter from a request and edits it afterwards
+(removes a key, adds an `$or`, renames the sort fields) moves in two steps:
+
+1. **First, only where the values are constants**, its output can be wrapped as it is,
+   `Model.find(client, bsonic.raw_filter(built))`, to move the calls before the layer. Never with a
+   request's values in it: a raw filter is sent as written, so `{"$ne": None}` from a body is an
+   operator there.
+2. **Then the layer builds a list of conditions** rather than a dict, and combines them at the end:
+   each step appends or leaves out a condition instead of editing a combined filter (conditions
+   are immutable, and `a & b` builds a new one), alternatives become `bsonic.or_(*choices)`,
+   and `Model.find(client, *parts)` takes all of them (none: every document). Sort names that the
+   request chooses go through an allowlist, `bsonic.path(Model, name, allow=(...))`, which
+   refuses any other name with `ValueError`. A cache of results keyed by the filter takes the
+   condition's `repr()`, which is stable and shows the values, not the condition itself, which
+   compares by identity.
+
+<!-- check -->
+```python
+def customer_filter(name: str | None, emails: list[str], exclude_ada: bool) -> list[bsonic.Condition]:
+    parts: list[bsonic.Condition] = []
+    if name is not None:
+        parts.append(bsonic.attr(Customer.name) == name)  # was: built["name"] = name
+    if emails:
+        parts.append(bsonic.or_(*(bsonic.attr(Customer.email) == email for email in emails)))  # was: built["$or"]
+    if exclude_ada:
+        parts.append(bsonic.attr(Customer.name) != "Ada")  # was: del built["name"] / built["name"] = {"$ne": ...}
+    return parts
+
+
+dee = await Customer.create(client, email="dee@example.com", name="Dee")
+parts = customer_filter(None, ["ada@example.com", "dee@example.com"], exclude_ada=True)
+sort_by = bsonic.path(Customer, "name", allow=(bsonic.attr(Customer.name), bsonic.attr(Customer.email)))
+matching = await Customer.find(client, *parts).sort(sort_by).all()
+assert matching == [dee]
+cache_key = repr(bsonic.and_(*parts))  # the same text for the same filter, on every run
+assert cache_key == repr(bsonic.and_(*customer_filter(None, ["ada@example.com", "dee@example.com"], True)))
+try:
+    bsonic.path(Customer, "credit", allow=(bsonic.attr(Customer.name),))  # a name the request chose
+except ValueError:
+    pass  # refused: not in the allowlist
+```
 
 When the old code used the driver directly, `client.collection("customers")` keeps a PyMongo-like
 API (`find`, `insert_one`, `update_one`, `aggregate`, ...) on dicts through the same client, with
@@ -711,6 +760,28 @@ assert json.loads(invoice.model_dump_json())["customer"] == str(ada.id)  # the i
 A content hash over `model_dump_json(exclude={...})` covers every field that is not listed, so a
 field added by the port (`version`, `created_at`) or by the next feature changes every hash. List
 the fields the hash **includes** instead: [Hashes of a model's JSON](#hashes-of-a-models-json).
+
+### `count()` of a paged query counts the page
+
+bsonic's `count()` counts what the query reads, `skip()` and `limit()` included (`countDocuments`
+with them), where some ODMs' count ignored them. A total taken from the query that reads a page is
+then at most the page size: count the query before it is paged, and page a copy of it (queries are
+immutable, so the unpaged one stays as it was):
+
+<!-- check -->
+```python
+for n in range(3):
+    await Customer.create(client, email=f"page{n}@example.com", name=f"Page {n}")
+paged_names = Customer.find(client, bsonic.attr(Customer.name).starts_with("Page ")).sort(bsonic.attr(Customer.name))
+first_page = paged_names.skip(0).limit(2)
+assert await first_page.count() == 2  # the page, not the total
+total = await paged_names.count()  # before skip() and limit(): every match
+assert total == 3
+rows = await first_page.all()
+```
+
+[Pages](repositories.md#pages) (`page_size(n).page()`) read by key rather than by `skip()`, and say
+whether a next page exists without a count.
 
 ### Indexes exist only after `ensure_indexes()`
 
