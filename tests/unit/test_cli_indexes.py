@@ -138,11 +138,17 @@ async def test_a_module_that_cannot_be_imported_or_defines_no_models_fails(modul
             ("raising", "raise RuntimeError('set MYAPP_SETTINGS first')"),
             ("misspelt", "undefined_name"),
             ("invalid", "def ("),
+            ("exiting", "import sys; sys.exit('MYAPP_SETTINGS is not set')"),  # would exit 1, as "differs"
+            ("done", "import sys; sys.exit(0)"),  # would exit 0, as "in sync"
         ):
             Path(sys.modules[module].__file__ or "").with_name(f"{broken}.py").write_text(line + "\n")
             status, lines, err = await run(client, f"{module}.{broken}")
             assert (status, lines) == (FAILED, [])
             assert "Traceback (most recent call last)" in err or "SyntaxError" in err
+        assert err.endswith("importing the models raised SystemExit: 0\n")
+        status, _, err = await run(client, f"{module}.exiting")
+        assert err.endswith("importing the models raised SystemExit: MYAPP_SETTINGS is not set\n")
+        status, _, err = await run(client, f"{module}.invalid")
         assert err.endswith("importing the models raised SyntaxError: invalid syntax (invalid.py, line 1)\n")
         status, _, err = await run(client, f"{module}.raising")
         assert err.endswith("importing the models raised RuntimeError: set MYAPP_SETTINGS first\n")
