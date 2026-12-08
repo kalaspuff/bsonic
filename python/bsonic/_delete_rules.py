@@ -789,11 +789,12 @@ async def delete_many(
             applying = Applying(client, session, method, model)
             await applying.plan(model, await _gone(repository, ids))
         except Exception as error:
-            error.add_note(
-                f"atomic=False: {count} {model.__name__} documents were deleted, and the delete rules of their "
-                "references were not applied: the references to them remain (a delete again with the same filter "
-                "finds nothing to delete)"
-            )
+            if count:
+                error.add_note(
+                    f"atomic=False: {count} {model.__name__} documents were deleted, and the delete rules of their "
+                    "references were not applied: the references to them remain (a delete again with the same "
+                    "filter finds nothing to delete)"
+                )
             raise
     await _write_after(applying, f"{count} {model.__name__} documents were deleted")
     return count
