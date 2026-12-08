@@ -793,6 +793,10 @@ class Path[T]:
         path = _path(self)
         encoded = path._encode_element(value, "contains")
         typed = path._unique_type() if value is not None else None
+        from bsonic.indexes import NON_EMPTY
+
+        if typed == NON_EMPTY:  # elements of any type: the index takes the arrays with a first element
+            return _And((_Field(path, (("$eq", encoded),)), _NonEmpty(path)))
         if typed is not None:  # so that the query planner can use the array's partial unique index
             return _Field(path, (("$eq", encoded), ("$type", typed)))
         return _Field(path, (("$eq", encoded),))
@@ -2050,6 +2054,19 @@ class _Field(Condition):
         else:
             document = dict(self.operators)
         return {key: document} if key else document
+
+
+class _NonEmpty(Condition):
+    """``{"path.0": {"$exists": true}}``: the array at the path has an element (its unique index's partial filter)."""
+
+    __slots__ = ("path",)
+
+    def __init__(self, path: Path[Any]) -> None:
+        self.path = path
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        return {f"{context.key(self.path)}.0": {"$exists": True}}
 
 
 class _ElemMatch(Condition):

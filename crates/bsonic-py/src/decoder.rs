@@ -662,6 +662,18 @@ impl<'py> Decoder<'py> {
                     {
                         problem(format!("{} cannot read the stored value: {}", codec.name, error.value(py)))
                     }
+                    // Any other exception of a codec's `decode()` (a `KeyError` of a document that
+                    // lacks a key, an `AttributeError`, ...) is a value it cannot read too, which
+                    // `on_decode_error` decides about, named with its type. Not `MemoryError`, nor
+                    // what is not an `Exception` (`KeyboardInterrupt`, `SystemExit`): those stop the read.
+                    Err(error)
+                        if error.is_instance_of::<pyo3::exceptions::PyException>(py)
+                            && !error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py) =>
+                    {
+                        let kind = error.get_type(py).qualname().map(|name| name.to_string());
+                        let kind = kind.unwrap_or_else(|_| "an exception".to_owned());
+                        problem(format!("{} cannot read the stored value: {kind}: {}", codec.name, error.value(py)))
+                    }
                     Err(error) => Err(Problem::Fatal(error)),
                 }
             }

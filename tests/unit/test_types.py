@@ -50,9 +50,11 @@ def test_object_ids_take_only_str_bytes_or_object_ids() -> None:
 
 
 def test_object_ids_know_when_they_were_created() -> None:
-    before = datetime.now(UTC).replace(microsecond=0)
+    # The id's seconds and datetime.now() are read from clocks that may disagree by their granularity
+    # (Windows': an id made at 18:18:24.998885 said 18:18:25, #205): a second of room on both sides.
+    before = datetime.now(UTC) - timedelta(seconds=1)
     oid = ObjectId()
-    assert before <= oid.generation_time <= datetime.now(UTC)
+    assert before <= oid.generation_time <= datetime.now(UTC) + timedelta(seconds=1)
     assert oid.generation_time.tzinfo is UTC
 
 
