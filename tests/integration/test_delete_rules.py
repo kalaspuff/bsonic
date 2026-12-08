@@ -11,7 +11,7 @@ import pytest
 import bsonic
 from bsonic import Attr, Ref, field
 from bsonic._delete_rules import MAX_DEPTH, Applying
-from tests.integration.conftest import FailPoints
+from tests.integration.conftest import FailPoints, cancel_once_held
 
 
 class Author(bsonic.Model, collection="dr_authors"):
@@ -53,6 +53,15 @@ class Prize(bsonic.Model, collection="dr_prizes"):
 
 class Node(bsonic.Model, collection="dr_nodes"):
     parent: Attr[Ref[Node] | None] = field(default=None, on_delete="cascade", index=True)
+
+
+class Series(bsonic.Model, collection="dr_series"):
+    name: Attr[str] = field(default="")
+
+
+class Volume(bsonic.Model, collection="dr_volumes"):
+    series: Attr[Ref[Series]] = field(on_delete="cascade", index=True)
+    sequel_of: Attr[Ref[Volume] | None] = field(default=None, on_delete="deny", index=True)
 
 
 class Pet(bsonic.Model, collection="dr_pets"):
@@ -131,7 +140,7 @@ class Pin(bsonic.Model, collection="dr_pins", repository=PinRepository):
 
 
 MODELS = (
-    *(Author, Book, Review, Shelf, Loan, Prize, Node, Pet, Collar, Owner, Item, Writer, Post),
+    *(Author, Book, Review, Shelf, Loan, Prize, Node, Series, Volume, Pet, Collar, Owner, Item, Writer, Post),
     *(Board, Card, Sticker, Pin),
 )
 
@@ -352,6 +361,23 @@ async def test_a_failing_step_of_a_rule_rolls_the_delete_back(library: bsonic.Cl
         with pytest.raises(bsonic.BsonicError):
             await shelved.author.delete()
     await shelved.untouched()
+
+
+async def test_a_delete_cancelled_while_its_commit_runs_is_settled_once_the_commit_ended(
+    library: bsonic.Client, fail_points: FailPoints
+) -> None:
+    shelved = await Shelved(library).make()
+    author = shelved.author
+    async with fail_points.fail(["commitTransaction"], blockConnection=True, blockTimeMS=500):
+        await cancel_once_held(author.delete(), fail_points)  # the commit goes on without its caller
+        # The instance remembers a delete whose call was cancelled: its next write waits for the
+        # core to end the commit before the read that settles it.
+        unresolved = author._bsonic_unresolved  # pyright: ignore[reportAttributeAccessIssue]
+        assert (unresolved.kind, unresolved.cancelled) == ("delete", True)
+        with bsonic.collect() as seen:
+            assert await author.delete() is None  # applied, with its rules: nothing more is sent
+    assert [record.command for record in seen.records] == ["find"]
+    await shelved.applied()
 
 
 async def test_without_rules_the_references_are_left_dangling(ready: bsonic.Client) -> None:
@@ -654,6 +680,49 @@ async def test_a_cascade_follows_its_rules_down_to_the_depth_limit(library: bson
     assert await nodes.find(Node.id.is_in([node.id for node in deeper])).count() == 0
 
 
+@pytest.mark.parametrize("where", ["atomic=False", "a session's transaction"])
+async def test_the_deny_checks_of_a_cascade_past_a_thousand_ids_leave_out_what_it_deletes(
+    ready: bsonic.Client, topology: str, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    if where != "atomic=False" and topology == "standalone":
+        pytest.skip("a session's transaction needs a replica set or a sharded cluster")
+    # Past a thousand ids (here 2), a check reads the ids of the documents that refer, rather than
+    # send a $nin of every id the delete deletes: those the cascade deletes do not refuse it.
+    monkeypatch.setattr(bsonic._delete_rules, "_CHUNK", 2)
+    series, volumes = ready.model(Series), ready.model(Volume)
+
+    async def delete(target: Series) -> None:
+        if where == "atomic=False":
+            await series.delete(target, atomic=False)
+            return
+
+        async def work(session: bsonic.Session) -> None:
+            await session.model(Series).delete(target.id)
+
+        await ready.run_transaction(work)
+
+    async def make(owner: Series, count: int) -> list[Volume]:
+        made: list[Volume] = []
+        for _ in range(count):
+            made.append(await volumes.create(Volume(series=Ref(owner), sequel_of=Ref(made[-1]) if made else None)))
+        return made
+
+    one, other = await series.create(Series(name="one")), await series.create(Series(name="other"))
+    await make(one, 7)
+    kept = await make(other, 2)
+    await delete(one)  # every sequel of its volumes is one of them
+    assert await series.get(one.id) is None
+    assert await volumes.find().count() == 2
+
+    third = await series.create(Series(name="third"))
+    mine = await make(third, 7)
+    await volumes.create(Volume(series=Ref(other), sequel_of=Ref(mine[4])))  # another series' sequel
+    with pytest.raises(bsonic.ReferencedError, match=r"Volume.sequel_of refers to a Volume that it deletes in cascade"):
+        await delete(third)
+    assert await series.get(third.id) is not None  # nothing was deleted
+    assert await volumes.find().count() == len(kept) + 7 + 1
+
+
 @pytest.mark.parametrize("atomic", [True, False])
 async def test_a_cascade_in_a_cycle_deletes_each_document_once(library: bsonic.Client, atomic: bool) -> None:
     nodes = library.model(Node)
@@ -667,6 +736,40 @@ async def test_a_cascade_in_a_cycle_deletes_each_document_once(library: bsonic.C
     assert await nodes.find(Node.id.is_in([first.id, second.id, third.id])).count() == 0
     await nodes.delete(alone.id, atomic=atomic)
     assert await nodes.get(alone.id) is None
+
+
+async def test_a_delete_whose_cascades_delete_more_than_max_cascade_is_refused(library: bsonic.Client) -> None:
+    shelved = await Shelved(library).make()  # its author's delete cascades to two books (whose ids are read)
+    too_many = r"its cascades delete more than max_cascade=1 documents .*, so nothing was deleted"
+    with pytest.raises(bsonic.ReferencedError, match=too_many):
+        await shelved.author.delete(max_cascade=1)
+    await shelved.untouched()
+
+    async def work(session: bsonic.Session) -> None:  # the application's: refused before anything is sent
+        with pytest.raises(bsonic.ReferencedError, match=too_many):
+            await session.model(Author).delete(shelved.author.id, max_cascade=1)
+
+    await library.run_transaction(work)
+    await shelved.untouched()
+    with pytest.raises(bsonic.TransactionCanceledError) as canceled:
+        async with library.transaction() as tx:
+            tx.delete(shelved.author, max_cascade=1)
+    assert [type(error) for error in canceled.value.errors] == [bsonic.ReferencedError]
+    await shelved.untouched()
+    with pytest.raises(bsonic.ReferencedError, match=too_many):
+        await shelved.author.delete(atomic=False, max_cascade=1)
+    await shelved.untouched()
+    await shelved.author.delete(max_cascade=2)
+    await shelved.applied()
+
+    # A cascade deleted by its filter alone (no rule refers to collars) counts what it deleted.
+    dog = await library.model(Dog).create(Dog(name="rex"))
+    await library.model(Collar).batch_create([Collar(dog=Ref(dog)), Collar(dog=Ref(dog))])
+    with pytest.raises(bsonic.ReferencedError, match=r"max_cascade=1 .* Collar\.dog .* reached 2"):
+        await library.model(Pet).delete(dog.id, max_cascade=1)
+    assert await library.model(Collar).find(Collar.dog == Ref(dog)).count() == 2
+    await library.model(Pet).delete(dog.id, max_cascade=2)
+    assert await library.model(Collar).find(Collar.dog == Ref(dog)).count() == 0
 
 
 async def test_the_rules_of_polymorphic_models_follow_their_entities(library: bsonic.Client) -> None:

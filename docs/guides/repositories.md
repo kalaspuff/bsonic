@@ -561,7 +561,9 @@ A delete of a model that fields of references declare [delete rules](modeling.md
 (`field(on_delete="cascade")`, ...) applies them in one transaction with it: the session's, when
 it runs in one, else its own, which a standalone server refuses (`UnsupportedTopologyError`).
 `delete(..., rules=False)` deletes without them, and `atomic=False` applies them without a
-transaction. A model that no rule refers to deletes with its one command.
+transaction. `max_cascade=` bounds how many documents the cascades of one delete delete (10,000 by
+default, `None` for no bound): a delete whose cascades would delete more raises `ReferencedError`
+and deletes nothing. A model that no rule refers to deletes with its one command.
 
 `delete(..., returning=False)` sends `deleteOne` rather than `findOneAndDelete`, for a caller that
 only wants the document gone: no document comes back to decode, and it returns `True`, or `False`
@@ -833,8 +835,9 @@ their actions join the filter: a document whose field an action would take out o
 matched. `delete_many()` needs a condition; `bsonic.raw_filter({})` deletes every document of the
 model. `delete_many()`, `find(...).delete()` and `find_one_and_delete()` apply the [delete
 rules](modeling.md#delete-rules) of references to the model as `delete()` does: a delete by filter
-reads the ids of what it deletes first, in the same transaction (`rules=False` and `atomic=False`
-as there). `update_many()` and `delete_many()` are not retryable writes. They settle nothing: a write
+reads the ids of what it deletes first, in the same transaction (`rules=False`, `atomic=False` and
+`max_cascade=` as there; `max_cascade` counts what the cascades of every document it deletes
+delete together). `update_many()` and `delete_many()` are not retryable writes. They settle nothing: a write
 by filter whose outcome is unknown raises `WriteOutcomeUnknownError`, and reading the documents is
 up to the caller.
 

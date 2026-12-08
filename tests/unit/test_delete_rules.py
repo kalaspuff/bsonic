@@ -473,6 +473,80 @@ def test_import_models_imports_a_package_with_its_submodules(tmp_path: Path, mon
             del sys.modules[name]
 
 
+# ---- the deny checks of a large cascade ---------------------------------------------------------
+
+
+class Saga(bsonic.Model, collection="dr_unit_sagas"):
+    writer: Attr[Ref[Writer]] = field(on_delete="cascade", index=True)
+    sequel_of: Attr[Ref[Saga] | None] = field(default=None, on_delete="deny", index=True)
+
+
+async def _sagas(client: bsonic.Client, writer: Writer, count: int) -> list[Saga]:
+    """``count`` sagas of ``writer``, each but the first the sequel of the one before."""
+    made: list[Saga] = []
+    for _ in range(count):
+        made.append(Saga(writer=Ref(writer), sequel_of=Ref(made[-1]) if made else None))
+    await client.model(Saga).batch_create(made)
+    return made
+
+
+@pytest.mark.parametrize("where", ["atomic=False", "a transaction of the application's"])
+async def test_the_deny_checks_of_a_cascade_past_a_thousand_documents_leave_out_what_it_deletes(
+    monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    # Past a thousand ids (here 2), the checks read the ids that refer rather than send a $nin of every
+    # id the delete deletes: what the cascade deletes itself still does not refuse it, anything else does.
+    monkeypatch.setattr(bsonic._delete_rules, "_CHUNK", 2)
+    checked: list[bool] = []
+    besides = bsonic._delete_rules.Applying._refers_besides
+
+    async def counted(self: bsonic._delete_rules.Applying, query: Any, excluded: dict[bytes, Any]) -> bool:
+        checked.append(refers := await besides(self, query, excluded))
+        return refers
+
+    monkeypatch.setattr(bsonic._delete_rules.Applying, "_refers_besides", counted)
+    topology = "standalone" if where == "atomic=False" else "replset"
+    async with memory_client(store=MemoryStore(topology=topology)) as client:
+        writers, sagas = client.model(Writer), client.model(Saga)
+
+        async def delete(writer: Writer) -> None:
+            if where == "atomic=False":
+                await writers.delete(writer, atomic=False)
+                return
+            async with client.start_session() as session:
+                await session.start_transaction()
+                await session.model(Writer).delete(writer)
+                await session.commit_transaction()
+
+        ada, bob = await writers.create(Writer(name="Ada")), await writers.create(Writer(name="Bob"))
+        await _sagas(client, ada, 7)
+        kept = await _sagas(client, bob, 3)
+        await delete(ada)  # every sequel of Ada's sagas is one of them
+        assert await writers.get(ada.id) is None
+        assert sorted(await sagas.find().ids(), key=str) == sorted((saga.id for saga in kept), key=str)
+        assert checked  # a check for each chunk of the sagas
+        assert not any(checked)  # none refusing
+
+        cy = await writers.create(Writer(name="Cy"))
+        mine = await _sagas(client, cy, 7)
+        await sagas.create(Saga(writer=Ref(bob), sequel_of=Ref(mine[3])))  # Bob's sequel of one of Cy's
+        with pytest.raises(bsonic.ReferencedError, match=r"Saga.sequel_of refers to a Saga that it deletes in cascade"):
+            await delete(cy)
+        assert await writers.get(cy.id) is not None  # nothing was deleted
+        assert checked[-1]
+        assert await sagas.find().count() == 3 + 7 + 1
+
+        # A document whose _id does not fit the model's id type is none the delete read: it refuses too.
+        await sagas.delete_many(Saga.writer == Ref(bob), rules=False)
+        dee = await writers.create(Writer(name="Dee"))
+        theirs = await _sagas(client, dee, 7)
+        await sagas.collection.insert_one({"_id": "not an ObjectId", "sequel_of": theirs[2].id})
+        with pytest.raises(bsonic.ReferencedError, match=r"Saga.sequel_of refers to a Saga that it deletes in cascade"):
+            await delete(dee)
+        assert await writers.get(dee.id) is not None
+        assert checked[-1]
+
+
 # ---- a delete found applied -----------------------------------------------------------------------
 
 
@@ -494,6 +568,30 @@ async def test_an_atomic_false_delete_whose_answer_was_lost_applies_its_rules_on
         assert await writers.delete(ada, atomic=False, returning=False) is True
         assert await novels.get(novel.id) is None
         assert (await notes.get_or_raise(note.id)).writer is None
+
+
+async def test_a_delete_whose_commit_was_cancelled_waits_for_the_commit_before_it_settles() -> None:
+    async with memory_client() as client:
+        writers, novels = client.model(Writer), client.model(Novel)
+        ada = await writers.create(Writer(name="Ada"))
+        novel = await novels.create(Novel(writer=Ref(ada)))
+        # The transaction's commit is sent and takes a while; the task is cancelled meanwhile, and
+        # the core finishes the commit on its own.
+        bsonic.testing.inject_fault(client, commands="commitTransaction", latency=0.5)
+        task = asyncio.ensure_future(writers.delete(ada))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        unresolved = ada._bsonic_unresolved  # pyright: ignore[reportAttributeAccessIssue]
+        assert (unresolved.kind, unresolved.cancelled) == ("delete", True)
+        # The instance's next delete waits for the commit before the read that settles it, and
+        # finds it applied: the delete and its rules.
+        assert await writers.delete(ada) is None
+        assert ada._bsonic_unresolved is None  # pyright: ignore[reportAttributeAccessIssue]
+        assert await writers.get(ada.id) is None
+        assert await novels.get(novel.id) is None
+        bsonic.testing.clear_faults(client)
 
 
 async def test_a_delete_found_applied_writes_its_rules_before_its_hooks_and_only_those_it_asked_for() -> None:
@@ -838,3 +936,149 @@ async def test_a_cascade_into_a_collection_whose_models_both_have_rules_is_told_
         assert str(raised.value).endswith(
             "have Stamp.crate refer to Crate instead, or delete with rules=False to delete without the rules"
         )
+
+
+# ---- the bound of a cascade's volume ---------------------------------------------------------------
+
+
+class Shop(bsonic.Model, collection="dr_unit_shops"):
+    name: Attr[str] = field(default="")
+
+
+class Order(bsonic.Model, collection="dr_unit_orders"):  # no rule refers to it: deleted by its filter alone
+    shop: Attr[Ref[Shop]] = field(on_delete="cascade", index=True)
+
+
+class Basket(bsonic.Model, collection="dr_unit_baskets"):  # its items' rule refers to it: its ids are read
+    shop: Attr[Ref[Shop]] = field(on_delete="cascade", index=True)
+
+
+class BasketItem(bsonic.Model, collection="dr_unit_basket_items"):
+    basket: Attr[Ref[Basket]] = field(on_delete="cascade", index=True)
+
+
+async def _shop(client: bsonic.Client, name: str, orders: int = 2, baskets: int = 2, items: int = 2) -> Shop:
+    """A shop whose delete cascades to ``orders + baskets * (1 + items)`` documents."""
+    shop = await client.model(Shop).create(Shop(name=name))
+    if orders:
+        await client.model(Order).batch_create([Order(shop=Ref(shop)) for _ in range(orders)])
+    for _ in range(baskets):
+        basket = await client.model(Basket).create(Basket(shop=Ref(shop)))
+        if items:
+            await client.model(BasketItem).batch_create([BasketItem(basket=Ref(basket)) for _ in range(items)])
+    return shop
+
+
+async def _left(client: bsonic.Client) -> tuple[int, int, int, int]:
+    return (
+        await client.model(Shop).find().count(),
+        await client.model(Order).find().count(),
+        await client.model(Basket).find().count(),
+        await client.model(BasketItem).find().count(),
+    )
+
+
+TOO_MANY = (
+    r"its cascades delete more than max_cascade=7 documents \(the cascade of (Order\.shop|Basket\.shop|"
+    r"BasketItem\.basket) \(on_delete='cascade'\) reached 8\), so nothing was deleted: say max_cascade= with a "
+    r"larger bound \(or None for no bound\)"
+)
+
+
+@pytest.mark.parametrize("atomic", [True, False])
+async def test_a_delete_whose_cascades_delete_more_than_max_cascade_is_refused_and_deletes_nothing(
+    atomic: bool,
+) -> None:
+    store = MemoryStore(topology="replset" if atomic else "standalone")
+    async with memory_client(store=store) as client:
+        shops = client.model(Shop)
+        shop = await _shop(client, "one")  # 2 orders, 2 baskets, 4 items: 8 documents at every level together
+        with bsonic.collect() as seen, pytest.raises(bsonic.ReferencedError, match=TOO_MANY) as raised:
+            await shops.delete(shop, atomic=atomic, max_cascade=7)
+        assert raised.value.model in (Order, Basket, BasketItem)
+        assert await _left(client) == (1, 2, 2, 4)
+        if not atomic:  # without a transaction, refused before any write
+            assert not [record for record in seen.records if record.command in ("delete", "findAndModify", "update")]
+        assert await shops.delete(shop, atomic=atomic, max_cascade=8) is not None  # its document as it was
+        assert await _left(client) == (0, 0, 0, 0)
+        # None: no bound; 0: no cascade may delete anything, a delete that cascades to nothing may.
+        await shops.delete(await _shop(client, "two"), atomic=atomic, max_cascade=None)
+        with pytest.raises(bsonic.ReferencedError, match=r"max_cascade=0"):
+            await shops.delete(await _shop(client, "three", orders=1, baskets=0), atomic=atomic, max_cascade=0)
+        lone = await _shop(client, "lone", orders=0, baskets=0)
+        assert await shops.delete(lone.id, atomic=atomic, max_cascade=0, returning=False) is True
+
+
+async def test_every_delete_takes_max_cascade() -> None:
+    async with memory_client() as client:
+        shops = client.model(Shop)
+        await _shop(client, "one")
+        for delete in (
+            lambda: shops.delete_many(Shop.name == "one", max_cascade=7),
+            lambda: shops.find(Shop.name == "one").delete(max_cascade=7),
+            lambda: shops.find_one_and_delete(Shop.name == "one", max_cascade=7),
+            lambda: shops.delete_many(Shop.name == "one", atomic=False, max_cascade=7),
+            lambda: shops.find_one_and_delete(Shop.name == "one", atomic=False, max_cascade=7),
+        ):
+            with pytest.raises(bsonic.ReferencedError, match=TOO_MANY):
+                await delete()
+            assert await _left(client) == (1, 2, 2, 4)
+        shop = await shops.find(Shop.name == "one").one()
+        with pytest.raises(bsonic.ReferencedError, match=TOO_MANY):
+            await shop.delete(max_cascade=7)
+
+        # In a transaction of the application's: refused before anything is sent, so it may commit.
+        async def work(session: bsonic.Session) -> None:
+            with pytest.raises(bsonic.ReferencedError, match=TOO_MANY):
+                await session.model(Shop).delete(shop.id, max_cascade=7)
+
+        await client.run_transaction(work)
+        assert await _left(client) == (1, 2, 2, 4)
+
+        # client.transaction(): the delete's error is in the cancellation's.
+        for register in (
+            lambda tx: tx.delete(shop, max_cascade=7),
+            lambda tx: tx.delete_many(Shop.name == "one", max_cascade=7),
+        ):
+            with pytest.raises(bsonic.TransactionCanceledError) as canceled:
+                async with client.transaction() as tx:
+                    register(tx)
+            assert any(isinstance(error, bsonic.ReferencedError) for error in canceled.value.errors)
+            assert await _left(client) == (1, 2, 2, 4)
+        assert await shops.delete_many(Shop.name == "one", max_cascade=8) == 1
+        assert await _left(client) == (0, 0, 0, 0)
+
+
+async def test_the_default_bound_is_ten_thousand_documents() -> None:
+    async with memory_client() as client:
+        shop = await _shop(client, "big", orders=10_001, baskets=0)
+        with pytest.raises(bsonic.ReferencedError, match=r"more than max_cascade=10000 documents"):
+            await shop.delete()
+        assert await client.model(Order).find().count() == 10_001
+        await shop.delete(max_cascade=None)
+        assert await client.model(Order).find().count() == 0
+
+
+async def test_max_cascade_is_a_count_of_documents_or_none_checked_before_any_io() -> None:
+    client = bsonic.Client("mongodb://127.0.0.1:9/app")  # nothing listens: refused before any request
+    shops = client.model(Shop)
+    shop = Shop.from_document({"_id": bsonic.ObjectId(), "name": "x"})
+    cases: list[tuple[Any, type[Exception]]] = [
+        ("10", TypeError),
+        (True, TypeError),
+        (1.5, TypeError),
+        (-1, ValueError),
+    ]
+    for value, error in cases:
+        for delete in (
+            lambda: shops.delete(shop.id, max_cascade=value),  # noqa: B023
+            lambda: shops.delete_many(Shop.name == "x", max_cascade=value),  # noqa: B023
+            lambda: shops.find(Shop.name == "x").delete(max_cascade=value),  # noqa: B023
+            lambda: shops.find_one_and_delete(Shop.name == "x", max_cascade=value),  # noqa: B023
+        ):
+            with pytest.raises(error, match=r"max_cascade"):
+                await delete()
+        with pytest.raises(error, match=r"max_cascade"):
+            client.transaction().delete(shop, max_cascade=value)
+        with pytest.raises(error, match=r"max_cascade"):
+            client.transaction().delete_many(Shop.name == "x", max_cascade=value)

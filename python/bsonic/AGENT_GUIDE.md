@@ -338,7 +338,9 @@ adas = await (
   `bsonic.OnDelete(...)` in pydantic `Annotated`), with `index=True`. Every delete of the referenced
   model (`delete()`, `delete_many()`, `find(...).delete()`, `tx.delete()`) applies them in one
   transaction (a replica set; `atomic=False` on a standalone server); batches refuse them
-  (`rules=False` opts out). `"deny"` raises `bsonic.ReferencedError`. Import the models' modules at
+  (`rules=False` opts out). `"deny"` raises `bsonic.ReferencedError`, and so do cascades that would
+  delete more than 10,000 documents (nothing is deleted): a delete meant to take more says
+  `max_cascade=50_000` or `max_cascade=None`. Import the models' modules at
   start-up (`bsonic.import_models("app.models")`), or a process that never imported a referring
   model skips its rule.
 - A cascade deletes (and `"nullify"`/`"pull"` change) the referring documents by filter: their

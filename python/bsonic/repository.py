@@ -2624,6 +2624,7 @@ class Repository[M: _Persistence]:
         rules: bool = True,
         atomic: bool = True,
         returning: Literal[True] = True,
+        max_cascade: int | None = _rules.MAX_CASCADE,
         **shard_key: Any,
     ) -> M | None: ...
     @overload
@@ -2636,6 +2637,7 @@ class Repository[M: _Persistence]:
         rules: bool = True,
         atomic: bool = True,
         returning: Literal[False],
+        max_cascade: int | None = _rules.MAX_CASCADE,
         **shard_key: Any,
     ) -> bool: ...
     async def delete(
@@ -2647,6 +2649,7 @@ class Repository[M: _Persistence]:
         rules: bool = True,
         atomic: bool = True,
         returning: bool = True,
+        max_cascade: int | None = _rules.MAX_CASCADE,
         **shard_key: Any,
     ) -> M | bool | None:
         """Deletes one document and returns it as it was, or ``None`` when it was gone already.
@@ -2665,6 +2668,8 @@ class Repository[M: _Persistence]:
         session's, when one is in progress): ``"cascade"`` deletes the documents that refer to it
         (applying their own rules), ``"nullify"`` and ``"pull"`` remove the reference, and
         ``"deny"`` refuses the delete. A model that no rule refers to deletes as before.
+        ``max_cascade`` bounds how many documents the cascades delete, at every level together:
+        a delete whose cascades would delete more is refused, and nothing is deleted.
 
         Args:
             target: An instance of the model, or an id.
@@ -2679,6 +2684,8 @@ class Repository[M: _Persistence]:
                 An earlier delete of the instance whose outcome was unknown, found applied,
                 counts as this one's: ``True``, as ``batch_delete()`` counts it.
                 Hooks, checks and rules are those of the default.
+            max_cascade: How many documents the cascades of the delete may delete, at every
+                level together (10,000 by default); ``None`` for no bound.
             shard_key: The values of the shard key's fields, for a delete by id.
 
         Returns:
@@ -2688,12 +2695,15 @@ class Repository[M: _Persistence]:
         Raises:
             VersionConflictError: Another writer changed the instance's document since it was read.
             ConditionalCheckFailedError: ``condition`` does not hold.
-            ReferencedError: A reference to the document says ``on_delete="deny"``, or a cascade
-                goes deeper than bsonic follows (nothing is deleted).
+            ReferencedError: A reference to the document says ``on_delete="deny"``, a cascade
+                goes deeper than bsonic follows, or the cascades would delete more documents than
+                ``max_cascade`` (nothing is deleted).
             UnsupportedTopologyError: Rules apply, and the server is standalone (say ``atomic=False``).
             DocumentDecodeError: The deleted document does not fit the model (it is deleted).
             ValueError: MongoDB 7.0 would refuse the delete without the shard key.
         """
+        if max_cascade is not _rules.MAX_CASCADE:
+            _rules.check_max_cascade(max_cascade, "delete")
         with self.client._model_span(self.model_class, "delete"):
             planned = self._plan_delete(target, condition, shard_key, "delete")
             instance = planned.instance
@@ -2705,7 +2715,9 @@ class Repository[M: _Persistence]:
             applied = self._delete_rules(planned.cls) if ruled else ()
             data: bytes | bool | None
             if applied:
-                data, write = await _rules.delete_one(self, planned, applied, atomic=atomic, returning=returning)
+                data, write = await _rules.delete_one(
+                    self, planned, applied, atomic=atomic, returning=returning, max_cascade=max_cascade
+                )
             else:
                 write = await self._prepare_delete(planned)
                 assert write.filter is not None
@@ -2722,7 +2734,12 @@ class Repository[M: _Persistence]:
                     if settled == "done":
                         return None if returning else True  # its earlier delete deleted it
                     return await self.delete(
-                        instance, condition=condition, rules=rules, atomic=atomic, returning=returning
+                        instance,
+                        condition=condition,
+                        rules=rules,
+                        atomic=atomic,
+                        returning=returning,
+                        max_cascade=max_cascade,
                     )
                 refusal = await write.refusal("delete")
                 if not isinstance(refusal, DocumentNotFoundError):
@@ -2942,24 +2959,30 @@ class Repository[M: _Persistence]:
         sort: SortKey | Path[Any] | Sequence[SortKey | Path[Any]] | None = None,
         rules: bool = True,
         atomic: bool = True,
+        max_cascade: int | None = _rules.MAX_CASCADE,
     ) -> M | None:
         """Deletes the first document that meets ``filter`` (in ``sort`` order) and returns it, or ``None``.
 
         The delete rules of the references to the model apply with it, as with :meth:`delete`
-        (``rules=False`` and ``atomic=False`` as there).
+        (``rules=False``, ``atomic=False`` and ``max_cascade`` as there).
 
         Raises:
             DocumentDecodeError: The deleted document does not fit the model (it is deleted).
-            ReferencedError: A reference to the document says ``on_delete="deny"`` (nothing is deleted).
+            ReferencedError: A reference to the document says ``on_delete="deny"``, or its
+                cascades would delete more than ``max_cascade`` documents (nothing is deleted).
             UnsupportedTopologyError: Rules apply, and the server is standalone (say ``atomic=False``).
             ValueError: The model is sharded, the server is MongoDB 7.0, and the filter has no
                 equality on the whole shard key.
         """
+        if max_cascade is not _rules.MAX_CASCADE:
+            _rules.check_max_cascade(max_cascade, "find_one_and_delete")
         with self.client._model_span(self.model_class, "find_one_and_delete"):
             model = self.model_class
             applied = self._delete_rules(model) if rules else ()
             if applied:
-                data = await _rules.find_one_and_delete(self, filter, sort, applied, atomic=atomic)
+                data = await _rules.find_one_and_delete(
+                    self, filter, sort, applied, atomic=atomic, max_cascade=max_cascade
+                )
                 return None if data is None else self._deleted(data)
             query = self._scoped(compile_filter(_condition(filter), model))
             await self._check_shard_key(query, "find_one_and_delete")
@@ -3066,7 +3089,15 @@ class Repository[M: _Persistence]:
                 raise named from error
             raise
 
-    async def delete_many(self, filter: Condition | bool, /, *, rules: bool = True, atomic: bool = True) -> int:
+    async def delete_many(
+        self,
+        filter: Condition | bool,
+        /,
+        *,
+        rules: bool = True,
+        atomic: bool = True,
+        max_cascade: int | None = _rules.MAX_CASCADE,
+    ) -> int:
         """Deletes every document that meets ``filter`` (no instance hooks) and returns how many.
 
         To delete every document of the model, pass ``bsonic.raw_filter({})``. It is not a
@@ -3074,16 +3105,23 @@ class Repository[M: _Persistence]:
 
         When references to the model declare delete rules, it reads the ids of the documents
         that meet the filter, deletes them and applies the rules to those, in one transaction, as
-        :meth:`delete` does (``rules=False`` and ``atomic=False`` as there).
+        :meth:`delete` does (``rules=False``, ``atomic=False`` and ``max_cascade`` as there:
+        ``max_cascade`` counts what the cascades of all of them delete, not the documents that
+        meet the filter).
 
         Raises:
-            ReferencedError: A reference to a document says ``on_delete="deny"`` (nothing is deleted).
+            ReferencedError: A reference to a document says ``on_delete="deny"``, or the cascades
+                would delete more than ``max_cascade`` documents (nothing is deleted).
             UnsupportedTopologyError: Rules apply, and the server is standalone (say ``atomic=False``).
         """
+        if max_cascade is not _rules.MAX_CASCADE:
+            _rules.check_max_cascade(max_cascade, "delete_many")
         applied = self._delete_rules(self.model_class) if rules else ()
         if applied:
             with self.client._model_span(self.model_class, "delete_many"):
-                return await _rules.delete_many(self, filter, applied, atomic=atomic, method="delete_many")
+                return await _rules.delete_many(
+                    self, filter, applied, atomic=atomic, method="delete_many", max_cascade=max_cascade
+                )
         return await self._send_delete_many(self._plan_delete_many(filter))
 
     def _plan_delete_many(self, filter: Condition | bool) -> _Prepared:
