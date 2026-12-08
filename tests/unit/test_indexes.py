@@ -1164,3 +1164,106 @@ async def test_ensure_indexes_creates_text_and_2dsphere_indexes_once() -> None:
         again = await client.ensure_indexes(Article)
         assert again.created == ()
         assert len(again.unchanged) == 4
+
+
+async def test_unrelated_models_on_one_collection_have_all_their_indexes_ensured() -> None:
+    # Issue #308: the second model of a collection was skipped, its indexes neither planned nor created.
+    class Order(bsonic.Model, collection="shared_records"):
+        number: Attr[int]
+        by_number = bsonic.Index("number")
+        by_day = bsonic.Index("day")
+        day: Attr[int] = field(default=0)
+
+    class Invoice(bsonic.Model, collection="shared_records"):
+        total: Attr[int]
+        day: Attr[int] = field(default=0)
+        by_total = bsonic.Index("total")
+        by_day = bsonic.Index("day")  # the same index as Order's: created once
+
+    async with bsonic.testing.memory_client() as client:
+        plan = await client.plan_indexes(Order, Invoice)
+        assert sorted(entry.name for entry in plan.created) == ["day_1", "number_1", "total_1"]
+        report = await client.ensure_indexes(Invoice, Order)
+        assert sorted(entry.name for entry in report.created) == ["day_1", "number_1", "total_1"]
+        names = {index["name"] for index in await client.model(Order).collection.list_indexes()}
+        assert names == {"_id_", "day_1", "number_1", "total_1"}
+        # Either model alone does not call the other's indexes undeclared.
+        again = await client.ensure_indexes(Order, Invoice)
+        assert (again.created, again.undeclared) == ((), ())
+        assert sorted(entry.name for entry in again.unchanged) == ["day_1", "number_1", "total_1"]
+        assert (await client.verify_indexes(Order, Invoice)).undeclared == ()
+
+
+async def test_unrelated_models_on_one_collection_must_agree_on_an_index_name() -> None:
+    class Ticket(bsonic.Model, collection="shared_tickets"):
+        code: Attr[str]
+        lookup = bsonic.Index("code", name="lookup")
+
+    class Pass(bsonic.Model, collection="shared_tickets"):
+        holder: Attr[str]
+        lookup = bsonic.Index("holder", name="lookup")
+
+    async with bsonic.testing.memory_client() as client:
+        message = (
+            "Pass.lookup: the index lookup of test.shared_tickets is declared twice (also by Ticket.lookup) with other"
+        )
+        with pytest.raises(TypeError, match=re.escape(message)):
+            await client.plan_indexes(Ticket, Pass)
+        names = {index["name"] for index in await client.model(Ticket).collection.list_indexes()}
+        assert names <= {"_id_"}  # refused before anything is created
+
+
+async def test_unrelated_models_on_one_collection_share_its_one_text_index() -> None:
+    class Article(bsonic.Model, collection="shared_texts"):
+        title: Attr[str]
+        search = bsonic.Index(bsonic.text("title"))
+
+    class Note(bsonic.Model, collection="shared_texts"):
+        body: Attr[str]
+        search = bsonic.Index(bsonic.text("body"), name="notes_text")
+
+    async with bsonic.testing.memory_client() as client:
+        message = "Note.search: a collection has one text index, and Article.search declares one already"
+        with pytest.raises(TypeError, match=re.escape(message)):
+            await client.ensure_indexes(Article, Note)
+        names = {index["name"] for index in await client.model(Article).collection.list_indexes()}
+        assert names <= {"_id_"}  # refused before anything is created
+
+
+async def test_unrelated_models_on_one_collection_are_checked_against_its_text_index_language() -> None:
+    # MongoDB reads every document of the collection's language from the override's field, the
+    # documents of a model that declares no text index too.
+    class Story(bsonic.Model, collection="shared_languages"):
+        title: Attr[str]
+        search = bsonic.Index(bsonic.text("title"))
+
+    class Comment(bsonic.Model, collection="shared_languages"):
+        body: Attr[str]
+        language: Attr[str] = field(default="en-US")
+
+    async with bsonic.testing.memory_client() as client:
+        message = "Story.search: Comment.language is stored as 'language', the text index's language_override"
+        with pytest.raises(TypeError, match=re.escape(message)):
+            await client.ensure_indexes(Story, Comment)
+
+
+async def test_unrelated_models_on_one_collection_share_its_shard_key() -> None:
+    class Event(bsonic.Model, collection="shared_sharded"):
+        tenant: Attr[str]
+        shard_key = bsonic.ShardKey("tenant", "id")
+
+    class Alert(bsonic.Model, collection="shared_sharded"):
+        tenant: Attr[str]
+        code: Attr[str] = field(unique=True)
+
+    class Audit(bsonic.Model, collection="shared_sharded"):
+        actor: Attr[str]
+        shard_key = bsonic.ShardKey("actor")
+
+    async with bsonic.testing.memory_client() as client:
+        message = "Alert.code: MongoDB cannot enforce the unique index code_1 across shards"
+        with pytest.raises(TypeError, match=re.escape(message)):
+            await client.plan_indexes(Event, Alert)
+        message = "Audit.shard_key: test.shared_sharded has one shard key, and Event.shard_key declares another"
+        with pytest.raises(TypeError, match=re.escape(message)):
+            await client.plan_indexes(Event, Audit)

@@ -1077,6 +1077,12 @@ anything, and `client.verify_indexes(*models, strict=False)` is the start-up ass
 step ran: it raises `MissingIndexError` naming each model and index when a unique or TTL index is
 missing (every declared index with `strict=True`), since an unbuilt `unique=True` is silently not
 enforced. The classes of a polymorphic model share a collection, so any of them stands for all.
+Unrelated models that share a collection each declare their own indexes, and all of them are
+ensured together: an index both declare alike is one index, and one name declared with other
+keys or options, a second text index, a second shard key, a unique index that does not start
+with the shard key, or a field of another model at the text index's language override that may
+hold no language is refused (`TypeError`) before anything is created. Name
+every such model (or none), since `undeclared` lists the indexes of the models left out.
 
 Given no models, both take every model that has been defined (`bsonic.declared_models()`), or
 those of a module and its submodules with `module=`, so that a deployment step needs no list to
