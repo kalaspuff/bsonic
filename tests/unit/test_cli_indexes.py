@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import io
 import sys
 import uuid
@@ -142,6 +143,7 @@ async def test_a_module_that_cannot_be_imported_or_defines_no_models_fails(modul
             ("done", "import sys; sys.exit(0)"),  # would exit 0, as "in sync"
         ):
             Path(sys.modules[module].__file__ or "").with_name(f"{broken}.py").write_text(line + "\n")
+            importlib.invalidate_caches()  # the directory's listing, cached as the package imported (Windows)
             status, lines, err = await run(client, f"{module}.{broken}")
             assert (status, lines) == (FAILED, [])
             assert "Traceback (most recent call last)" in err or "SyntaxError" in err
