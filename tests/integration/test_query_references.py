@@ -411,6 +411,70 @@ async def test_after_load_hooks_of_the_client_run_on_the_loaded_targets(models: 
         remove()
 
 
+class Animal(bsonic.Model, collection="qr_animals"):
+    number: Attr[int] = field(default=0)
+    vet: Attr[Ref[Owner] | None] = field(default=None)
+
+
+class Bird(Animal, entity="bird"):
+    wings: Attr[int] = field(default=2)
+
+
+async def test_a_path_through_a_subclass_loads_the_references_of_every_class_that_has_the_field(
+    models: bsonic.Client,
+) -> None:
+    ann = await Owner.create(models, name="Ann")
+    await Animal.create(models, number=0, vet=Ref(ann))
+    await Bird.create(models, number=1, vet=Ref(ann))
+    for query in (
+        Animal.find(models).sort(Animal.number).join(Bird.vet, Owner.name == "Ann"),
+        Animal.find(models).sort(Animal.number).fetch(Bird.vet),
+    ):
+        animals = await query.all()
+        assert [type(animal) for animal in animals] == [Animal, Bird]
+        assert [animal.vet.value if animal.vet is not None else None for animal in animals] == [ann, ann]
+
+
+class DogVisit(Visit, entity="dog_visit"):
+    pet: Attr[Ref[Dog]]  # pyrefly: ignore[bad-override]
+
+
+async def test_a_subclass_that_declares_the_field_again_loads_only_its_own_references(models: bsonic.Client) -> None:
+    rex = await Dog.create(models, name="Rex")
+    tom = await Cat.create(models, name="Tom")
+    await Visit.create(models, pet=Ref(Pet, tom.id))
+    await DogVisit.create(models, pet=Ref(rex))
+    visits = await Visit.find(models).fetch(DogVisit.pet).all()
+    assert [type(visit) for visit in visits] == [Visit, DogVisit]
+    assert visits[1].pet.value == rex
+    with pytest.raises(bsonic.RefNotFetchedError):
+        _ = visits[0].pet.value  # a reference to a Pet, which the Dog scope of DogVisit.pet does not read
+
+
+class Lease(bsonic.Model, collection="qr_leases"):
+    tenant: Attr[Ref[Owner]]
+
+    @bsonic.stored
+    def payer(self) -> Ref[Owner]:
+        return self.tenant
+
+
+class SubLease(Lease, entity="sub"):
+    note: Attr[str] = field(default="")
+
+
+async def test_a_stored_property_of_a_reference_is_joined(models: bsonic.Client) -> None:
+    ann = await Owner.create(models, name="Ann")
+    await Lease.create(models, tenant=Ref(ann))
+    (lease,) = await Lease.find(models).join(Lease.payer, Owner.name == "Ann").all()
+    assert lease.tenant.id == ann.id
+    assert await Lease.find(models).join(Lease.payer, Owner.name == "Bo").count() == 0
+    # Inherited, and reached through a subclass: the base's documents get theirs too.
+    await SubLease.create(models, tenant=Ref(ann))
+    leases = await Lease.find(models).fetch(SubLease.payer).all()
+    assert [lease.payer.value for lease in leases] == [ann, ann]
+
+
 class Day(bsonic.Model, collection="qr_days"):
     day: Attr[datetime] = bsonic.id_field()
     label: Attr[str] = field(default="")
