@@ -470,6 +470,14 @@ class Remark(bsonic.Model, collection="dr_remarks"):
     work: Attr[Ref[Work] | None] = field(default=None, on_delete="nullify")
 
 
+class Chapter(bsonic.Model, collection="dr_chapters"):
+    work: Attr[Ref[Work] | None] = field(default=None, on_delete="cascade")
+
+
+class Footnote(bsonic.Model, collection="dr_footnotes"):
+    chapter: Attr[Ref[Chapter] | None] = field(default=None, on_delete="nullify")
+
+
 async def test_atomic_false_applies_the_rules_of_a_document_one_cascade_kept_and_another_deleted(
     ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -498,6 +506,8 @@ async def test_atomic_false_applies_the_rules_of_a_document_a_cascade_kept_and_o
     works = ready.model(Work)
     work = await works.create(Work(author=Ref(ada), steward=Ref(steward)))
     remark = await ready.model(Remark).create(Remark(work=Ref(work)))
+    chapter = await ready.model(Chapter).create(Chapter(work=Ref(work)))  # a cascade that waits for the Work
+    footnote = await ready.model(Footnote).create(Footnote(chapter=Ref(chapter)))
     check_denies = Applying.check_denies
 
     async def changing_the_author(self: Applying) -> None:  # the author rule keeps it, the steward's deletes it
@@ -510,6 +520,9 @@ async def test_atomic_false_applies_the_rules_of_a_document_a_cascade_kept_and_o
     assert await ready.model(Steward).get(steward.id) is None
     assert await works.get(work.id) is None
     assert (await ready.model(Remark).get_or_raise(remark.id)).work is None
+    # The Chapter's cascade, sent once the Work was deleted, deleted it, and its rules applied.
+    assert await ready.model(Chapter).get(chapter.id) is None
+    assert (await ready.model(Footnote).get_or_raise(footnote.id)).chapter is None
 
 
 async def test_a_standalone_server_refuses_rules_that_need_a_transaction(ready: bsonic.Client, topology: str) -> None:
