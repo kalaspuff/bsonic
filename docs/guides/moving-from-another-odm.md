@@ -301,6 +301,10 @@ that a reader sees it: `bsonic.raw_filter({...})`, `bsonic.raw_update({...})`, `
 Raw is for constants, never for a request's values. Field names that a client chooses go through
 `bsonic.path(Model, name, allow=...)`.
 
+When the old code used the driver directly, `client.collection("customers")` keeps a PyMongo-like
+API (`find`, `insert_one`, `update_one`, `aggregate`, ...) on dicts through the same client, with
+bsonic's errors, events and retries: move code to typed models at the pace you choose.
+
 ### Filter layers that edit dicts
 
 An application whose filter layer builds a dict filter from a request and edits it afterwards
@@ -316,8 +320,8 @@ An application whose filter layer builds a dict filter from a request and edits 
    and `Model.find(client, *parts)` takes all of them (none: every document). Sort names that the
    request chooses go through an allowlist, `bsonic.path(Model, name, allow=(...))`, which
    refuses any other name with `ValueError`. A cache of results keyed by the filter takes the
-   condition's `repr()`, which is stable and shows the values, not the condition itself, which
-   compares by identity.
+   `repr()` of the list of conditions, which is stable and shows the values, not the conditions
+   themselves, which compare by identity.
 
 <!-- check -->
 ```python
@@ -337,17 +341,14 @@ parts = customer_filter(None, ["ada@example.com", "dee@example.com"], exclude_ad
 sort_by = bsonic.path(Customer, "name", allow=(bsonic.attr(Customer.name), bsonic.attr(Customer.email)))
 matching = await Customer.find(client, *parts).sort(sort_by).all()
 assert matching == [dee]
-cache_key = repr(bsonic.and_(*parts))  # the same text for the same filter, on every run
-assert cache_key == repr(bsonic.and_(*customer_filter(None, ["ada@example.com", "dee@example.com"], True)))
+cache_key = repr(parts)  # the same text for the same filter, on every run (and for no filter at all)
+assert cache_key == repr(customer_filter(None, ["ada@example.com", "dee@example.com"], True))
+assert repr(customer_filter(None, [], exclude_ada=False)) == "[]"
 try:
     bsonic.path(Customer, "credit", allow=(bsonic.attr(Customer.name),))  # a name the request chose
 except ValueError:
     pass  # refused: not in the allowlist
 ```
-
-When the old code used the driver directly, `client.collection("customers")` keeps a PyMongo-like
-API (`find`, `insert_one`, `update_one`, `aggregate`, ...) on dicts through the same client, with
-bsonic's errors, events and retries: move code to typed models at the pace you choose.
 
 ## Validators, hooks and types
 
