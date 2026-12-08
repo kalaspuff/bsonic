@@ -400,6 +400,35 @@ async def test_atomic_false_applies_only_the_rules_of_the_documents_it_deleted(
     assert await ready.model(Book).get(bob_book.id) is not None
 
 
+async def test_atomic_false_applies_only_the_rules_of_the_documents_its_cascades_deleted(
+    ready: bsonic.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authors = ready.model(Author)
+    ada = await authors.create(Author(name="Ada"))
+    bob = await authors.create(Author(name="Bob"))
+    books = ready.model(Book)
+    gone = await books.create(Book(title="gone", author=Ref(ada)))
+    moved = await books.create(Book(title="moved", author=Ref(ada)))
+    reviews = [await ready.model(Review).create(Review(book=Ref(book))) for book in (gone, moved)]
+    shelf = await ready.model(Shelf).create(Shelf(books=[Ref(gone), Ref(moved)]))
+    check_denies = Applying.check_denies
+
+    async def moving_a_book(self: Applying) -> None:  # another writer, between the plan and the delete
+        monkeypatch.setattr(Applying, "check_denies", check_denies)
+        await books.update(moved.id, Book.author.set(Ref(bob)))
+        await check_denies(self)
+
+    monkeypatch.setattr(Applying, "check_denies", moving_a_book)
+    await authors.delete(ada.id, atomic=False)
+    assert await books.get(gone.id) is None
+    assert await books.get(moved.id) is not None  # Bob's now: kept by the cascade
+    # The rules of the book it deleted were applied, and those of the book it kept were not.
+    gone_review, moved_review = [await ready.model(Review).get_or_raise(review.id) for review in reviews]
+    assert gone_review.book is None
+    assert moved_review.book == Ref(moved)
+    assert [ref.id for ref in (await ready.model(Shelf).get_or_raise(shelf.id)).books] == [moved.id]
+
+
 async def test_a_standalone_server_refuses_rules_that_need_a_transaction(ready: bsonic.Client, topology: str) -> None:
     if topology != "standalone":
         pytest.skip("only a standalone server refuses transactions")

@@ -422,6 +422,30 @@ class _Deny:
     tag: Any
 
 
+@dataclass(slots=True)
+class _Write:
+    """A write of a rule, for the documents of ``deleted`` with ``ids``, which the delete deletes.
+
+    Without a transaction, a cascade may keep a document it planned to delete (it no longer
+    refers to what is deleted): :meth:`Applying.write` then sends the writes of the next level
+    for the documents deleted only, by :attr:`make` with fewer ids.
+
+    Attributes:
+        deleted: The class of the documents whose rule the write applies.
+        ids: Their ids.
+        make: Builds the write for some of ``ids``: what sends it.
+        send: The write for every one of ``ids``.
+        children: For a cascade without a transaction: the repository and the ids of what its
+            delete deletes, read afterwards to tell which were kept.
+    """
+
+    deleted: type
+    ids: Sequence[Any]
+    make: Callable[[Sequence[Any]], Callable[[], Awaitable[object]]]
+    send: Callable[[], Awaitable[object]]
+    children: tuple[Repository[Any], Sequence[Any]] | None = None
+
+
 class Applying:
     """The rules that a delete applies: planned by reading what they reach, then written.
 
@@ -451,7 +475,7 @@ class Applying:
         #: What the delete deletes, by the class that declares the collection: each id by its
         #: encoded form (the cycle check), with its value.
         self.deleted: dict[type, dict[bytes, Any]] = {}
-        self.writes: list[Callable[[], Awaitable[object]]] = []
+        self.writes: list[_Write] = []
         self.denies: list[_Deny] = []
         #: What the delete being planned is told by (see :meth:`plan`), and the one refused.
         self._tag: Any = None
@@ -517,18 +541,31 @@ class Applying:
 
         repository = self._repository(holder)
         path = _path(holder, rule.field)
+
+        def referring(part: Sequence[Any]) -> Condition:
+            return path.contains_any(part) if rule.many else path.is_in(part)
+
+        def nullify(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
+            return self._update(repository, referring(part), path.set(None))
+
+        def pull(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
+            return self._update(repository, referring(part), path.pull(lambda element: element.is_in(part)))
+
+        def delete(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
+            return self._delete(repository, referring(part))
+
         for part in _chunks(ids):
-            condition = path.contains_any(part) if rule.many else path.is_in(part)
+            condition = referring(part)
             if rule.action == "deny":
                 self.denies.append(
                     _Deny(rule, repository, condition, deleted, depth, self.method, self.model, self._tag)
                 )
             elif rule.action == "nullify":
-                self._update(repository, condition, path.set(None))
+                self._add(deleted, part, nullify)
             elif rule.action == "pull":
-                self._update(repository, condition, path.pull(lambda element, part=part: element.is_in(part)))
+                self._add(deleted, part, pull)
             elif not self.ahead and depth < MAX_DEPTH and not rules_for(holder):
-                self._delete(repository, condition)  # nothing to follow, nor to leave out of the denies
+                self._add(deleted, part, delete)  # nothing to follow, nor to leave out of the denies
             else:
                 found = await self._ids(repository, condition)
                 new = self.deleting(holder, found)
@@ -545,19 +582,38 @@ class Applying:
                 if new:
                     following.append((holder, new))
                 if self.transaction:
-                    self._delete(repository, condition)
+                    self._add(deleted, part, delete)
                 else:
-                    # What was read, and still refers to what is deleted.
+                    # What was read, and still refers to what is deleted; what it deleted is read
+                    # after it when the documents have rules of their own, which apply to those only.
+                    followed = bool(rules_for(holder))
                     for found_part in _chunks(found):
-                        self._delete(repository, and_(condition, repository._id_path.is_in(found_part)))
 
-    def _update(self, repository: Repository[Any], condition: Condition, action: Any) -> None:
+                        def cascade(part: Sequence[Any], found_part: Sequence[Any] = found_part) -> Any:
+                            return self._delete(
+                                repository, and_(referring(part), repository._id_path.is_in(found_part))
+                            )
+
+                        self._add(deleted, part, cascade, (repository, found_part) if followed else None)
+
+    def _add(
+        self,
+        deleted: type,
+        ids: Sequence[Any],
+        make: Callable[[Sequence[Any]], Callable[[], Awaitable[object]]],
+        children: tuple[Repository[Any], Sequence[Any]] | None = None,
+    ) -> None:
+        self.writes.append(_Write(deleted, ids, make, make(ids), children))
+
+    def _update(
+        self, repository: Repository[Any], condition: Condition, action: Any
+    ) -> Callable[[], Awaitable[object]]:
         write = repository._plan_update_many(condition, (action,), False, "update_many")
-        self.writes.append(lambda: repository._send_update_many(write))
+        return lambda: repository._send_update_many(write)
 
-    def _delete(self, repository: Repository[Any], condition: Condition) -> None:
+    def _delete(self, repository: Repository[Any], condition: Condition) -> Callable[[], Awaitable[object]]:
         write = repository._plan_delete_many(condition)
-        self.writes.append(lambda: repository._send_delete_many(write))
+        return lambda: repository._send_delete_many(write)
 
     async def _ids(self, repository: Repository[Any], condition: Condition) -> list[Any]:
         query = stored(repository, condition)
@@ -566,9 +622,41 @@ class Applying:
         return await query.ids()
 
     async def write(self) -> None:
-        """Sends the writes of the rules, in order: level by level, as planned."""
+        """Sends the writes of the rules, in order: level by level, as planned.
+
+        Without a transaction, a cascade's delete keeps a document that no longer refers to what
+        is deleted: what it deleted is read after it, and the writes of the levels below apply the
+        rules of those only (the documents kept keep what refers to them).
+        """
+        from bsonic.indexes import collection_root
+
+        kept: dict[type, set[bytes]] = {}
         for write in self.writes:
-            await write()
+            send = write.send
+            if kept:
+                root = collection_root(write.deleted)
+                out = kept.get(root)
+                if out:
+                    key = self._key(root)
+                    ids = [value for value in write.ids if key(value) not in out]
+                    if not ids:
+                        continue
+                    if len(ids) < len(write.ids):
+                        send = write.make(ids)
+            await send()
+            if write.children is not None:
+                repository, found = write.children
+                gone = await _gone(repository, found)
+                if len(gone) < len(found):
+                    root = collection_root(repository.model_class)
+                    key = self._key(root)
+                    left = {key(value) for value in gone}
+                    kept.setdefault(root, set()).update(key(value) for value in found if key(value) not in left)
+
+    def _key(self, root: type) -> Callable[[Any], bytes]:
+        """What tells the ids of the documents of ``root``'s collection apart (as :meth:`deleting` keys them)."""
+        id_path = self._repository(root)._id_path
+        return lambda value: _core.encode({"_id": id_path._encode(value)})
 
     async def check_denies(self) -> None:
         """Refuses the delete while a document holds a reference whose field says ``"deny"``.
