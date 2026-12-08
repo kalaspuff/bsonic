@@ -3,7 +3,9 @@
 What :meth:`bsonic.Query.fetch` and :meth:`bsonic.Query.join` build (ADR 0042). A query with
 ``fetch()`` reads as it does without, then the references of each batch with one ``batch_get()`` per
 model they refer to (as :func:`bsonic.fetch_refs` reads them); its ``first()`` and ``one()`` read the
-document and its references with one ``aggregate`` instead, which saves a round trip. A query with
+document and its references with one ``aggregate`` instead, which saves a round trip (outside a
+transaction, which a refused command would abort; when the server refuses that result as larger than
+16 MiB, they read the document, then its references, as ``all()`` does). A query with
 ``join()`` is one ``aggregate``: the query's ``$match`` and ``$sort``, then each document wrapped as
 ``{"d": <document>}``, a ``$lookup`` of each joined path into ``j0``, ``j1``, ... and a ``$match``
 of the conditions on them (``$elemMatch``: one referenced document meets all of a join's
@@ -136,6 +138,43 @@ class Join:
 
     reference: Reference
     conditions: tuple[Condition, ...]
+
+
+#: The BSON types of ids that a collation compares other than exactly: text, and what holds text.
+_COLLATED: Final = frozenset({"string", "symbol", "object", "array", "*"})
+
+
+def check_collation(query: Query[Any]) -> None:
+    """Refuses a ``collation()`` of a query whose join conditions are on targets whose ids may be text.
+
+    ``$lookup`` compares the references with the ids of their targets by the aggregate's collation:
+    with a case-insensitive one, a reference to ``"abc"`` meets the conditions of the document
+    ``"ABC"``, and the query returns and counts a document whose reference reads ``None``. A join
+    that only loads keys what it found by the exact ids, and ids of other types compare exactly.
+
+    Raises:
+        ValueError: The collation is not ``{"locale": "simple"}`` and a join with conditions
+            points to a model whose ids may be text.
+    """
+    from bsonic.expressions import _unwrap
+
+    collation = query._collation
+    if collation is None or dict(collation) == {"locale": "simple"}:
+        return
+    for join in query._joins:
+        if not join.conditions:
+            continue
+        target = join.reference.target
+        spec = _unwrap(target_repository(query, target)._id_path._type())
+        if spec is None or not spec.bson.isdisjoint(_COLLATED):
+            name = target.__name__
+            raise ValueError(
+                f"join({join.reference.path!r}, ...) with collation({collation!r}): $lookup compares the ids of {name} "
+                f"with the collation too, and {name}'s ids may be text, so a reference would meet the conditions of a "
+                f"document whose id differs (in case, say): find the ids of the {name} documents that meet the "
+                f"conditions with the collation first ({name}.find(...).collation(...).ids()), then filter by them "
+                "(is_in()), or drop collation()"
+            )
 
 
 def compile_join(join: Join) -> dict[str, Any] | None:

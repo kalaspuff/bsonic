@@ -8,7 +8,7 @@ import collections.abc
 import functools
 import inspect
 import typing
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -249,3 +249,81 @@ def test_the_id_of_a_reference_to_a_model_with_an_int_id_is_the_number() -> None
     assert StickerIn(label=strawberry.ID("5"), more=[], maybe=None, abstract=None).to_pydantic().maybe is None
     with pytest.raises(pydantic.ValidationError, match="Label"):
         StickerIn(label=strawberry.ID("five"), more=[], maybe=None, abstract=None).to_pydantic()
+
+
+type Status = Literal["todo", "doing", "done"]
+type Statuses = list[Status]
+
+
+class Task(bsonic.PydanticModel, collection="gql_tasks"):
+    title: str
+    status: Status
+    plain: Literal["a", "b"] = "a"
+    maybe: Status | None = None
+    several: Statuses = pydantic.Field(default_factory=list)
+    annotated: typing.Annotated[Status, "doc"] = "todo"
+    options: list[Literal["x", "y"]] = pydantic.Field(default_factory=list)
+    level: Literal[1, 2] = 1
+    flag: Literal[True] = True
+    mixed: Literal["a", 1] = "a"
+
+
+@pytest.mark.parametrize("name", ["status", "plain", "maybe", "several", "annotated", "options"])
+@pytest.mark.parametrize("decorator", [bsonic_strawberry.type, bsonic_strawberry.input])
+def test_a_literal_field_as_auto_is_refused_with_what_to_write_instead(name: str, decorator: Any) -> None:
+    # GraphQL has no Literal, and Strawberry's own message names the alias ("Unexpected type 'Status'") when the schema
+    # is built: the decorator says it when the type is declared (#224), for a Literal written in the model or behind
+    # a PEP 695 alias, alone or in an optional, a list or an Annotated.
+    class Declared:
+        __annotations__ = {"title": strawberry.auto, name: strawberry.auto}
+
+    with pytest.raises(TypeError, match=rf"Task\.{name} is a Literal.*declare it `{name}: str`") as caught:
+        decorator(model=Task)(Declared)
+    assert "enum" in str(caught.value)
+    shown = {"status": "Status", "several": "Statuses", "options": "list[typing.Literal['x', 'y']]"}.get(name)
+    if shown:  # the annotation as written (an alias by its name), not the name of the type that holds it
+        assert f"is a Literal ({shown})" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "advice"),
+    [
+        ("level", "declare it `level: int`"),
+        ("flag", "declare it `flag: bool`"),
+        ("mixed", "declare it with the type of its values"),
+    ],
+)
+def test_the_advice_for_a_literal_of_other_values_is_not_str(name: str, advice: str) -> None:
+    class Declared:
+        __annotations__ = {name: strawberry.auto}
+
+    with pytest.raises(TypeError, match=rf"Task\.{name} is a Literal") as caught:
+        bsonic_strawberry.type(model=Task)(Declared)
+    assert advice in str(caught.value)
+    assert "`str`" not in str(caught.value)
+
+
+def test_all_fields_refuses_a_literal_field_too_and_a_field_declared_by_hand_is_left_alone() -> None:
+    with pytest.raises(TypeError, match=r"Task\.status is a Literal"):
+
+        @bsonic_strawberry.type(model=Task, all_fields=True, name="TaskAll")
+        class All:
+            pass
+
+    @bsonic_strawberry.type(model=Task, name="TaskByHand")
+    class ByHand:
+        title: strawberry.auto
+        status: str  # as the guide says
+        plain: str
+        maybe: str | None
+        several: list[str]
+        annotated: str
+        options: list[str]
+        level: int
+        flag: bool
+        mixed: str
+
+    printed = str(strawberry.Schema(query=_query_of(ByHand)))
+    assert "  status: String!\n" in printed
+    task = Task(title="t", status="doing", options=["x"])
+    assert ByHand.from_pydantic(task).status == "doing"

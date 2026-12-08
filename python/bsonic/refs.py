@@ -25,6 +25,7 @@ Example::
 
 from __future__ import annotations
 
+import decimal
 import typing
 from typing import TYPE_CHECKING, Any, Final, overload
 
@@ -389,11 +390,38 @@ _PLAIN_IDS: Final = frozenset({"objectid", "str", "int", "uuid"})
 
 
 def id_key(repository: Repository[Any]) -> Callable[[Any], Any]:
-    """What tells the ids of the repository's model apart: the id itself, or its stored form (a ``Decimal``'s, ...)."""
+    """What tells the ids of the repository's model apart: the id itself, or its stored form (a ``datetime``'s, ...).
+
+    MongoDB compares a ``Decimal`` as a number, so ``Decimal("1.5")`` finds the document of
+    ``Decimal("1.50")`` (and 0 that of -0, which the unique index of ids takes for one value):
+    a ``Decimal`` id is told apart by the stored form of its normalized value.
+    """
     spec = repository._id_path._type()
     if spec is not None and spec.kind in _PLAIN_IDS:
         return _same
-    return repository._id_path._encode
+    encode = repository._id_path._encode
+    if spec is not None and spec.kind == "decimal":
+
+        def decimal_key(value: Any) -> Any:
+            encoded = encode(value)  # checked first: a value it refuses raises as it would without the key
+            if isinstance(value, (decimal.Decimal, int)) and not isinstance(value, bool):
+                return encode(_normalized(decimal.Decimal(value)))
+            return encoded
+
+        return decimal_key
+    return encode
+
+
+#: Normalizes Decimal128 values exactly: 34 digits (Python's default context rounds to 28), and
+#: exponents clamped as IEEE decimal128's are (``10E+6111`` stays ``1.0E+6112`` with exponent 6111).
+_DECIMAL128: Final = decimal.Context(prec=34, Emax=6144, Emin=-6143, clamp=1)
+
+
+def _normalized(value: decimal.Decimal) -> decimal.Decimal:
+    """A ``Decimal`` that a ``Decimal128`` holds, without trailing zeros (``1.50`` as ``1.5``, ``-0`` as ``0``)."""
+    if not value.is_finite():
+        return value
+    return decimal.Decimal(0) if value.is_zero() else value.normalize(_DECIMAL128)
 
 
 def _same(value: Any) -> Any:

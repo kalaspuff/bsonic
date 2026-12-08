@@ -8,6 +8,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Performance
+
+- **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`
+  that pydantic validates on reads (`validate_reads=True`, or a model with validators) validates
+  them with a validator of its own, without the check that refuses `_id` and the fields bsonic sets
+  as input, which pydantic ran for every document since 0.3.0. Reading 10,000 documents takes
+  42.2 ms of client CPU rather than 49.3 ms, and 100,000 take 499 ms rather than 764 ms; the
+  constructor, `model_validate()`, nested models and request bodies refuse those keys as before
+  (pydantic 2.13 and later; [#244](https://github.com/kalaspuff/bsonic/issues/244)).
+
+## [0.3.0] - 2026-12-08
+
 bsonic 0.3.0 loads references with the read and filters through them, applies delete rules that
 references declare, stores files in GridFS buckets, takes a codec once per type, and adds the
 hooks of the client, a repository class per model, `bsonic.schema_of()`, Strawberry GraphQL types
@@ -24,7 +36,9 @@ raises (the ones after it were skipped); a document over 16 MiB raises `Document
 `PydanticModel.model_validate({"_id": ...})` raises rather than ignore the key; a write of a model
 that holds a `Ref` to an instance never written is refused; a `float` field refuses an `int` a
 double cannot hold exactly, and an `Enum` field a value of another type than its members'; and
-`after()` raises `InvalidCursorError`, still a `ValueError`; a document with a string that is not
+`after()` raises `InvalidCursorError`, still a `ValueError`; `is_in()`, `not_in()`,
+`contains_any()`, `contains_all()`, `discard()` and `==` of a set refuse a value that its codec
+stores as a regular expression (`ValidationError`; compare such values one at a time); a document with a string that is not
 valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, which
 `on_decode_error()` covers) where the read raised `InvalidResponseError`.
 
@@ -303,6 +317,20 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
 
 ### Bug fixes
 
+- **A value stored as a regular expression is refused where MongoDB would read it as a pattern**:
+  `$in`, `$nin`, `$all` and `$pull` take a regex among their values as a pattern, so a value whose
+  codec stores it as one (a `Tag(".*")` from a request) matched every string through `is_in()`,
+  `not_in()`, `contains_any()`, `contains_all()`, `discard()` or `==` of a set. These now raise
+  `ValidationError` for such a value, where they sent it; `==` and `contains()` compare it as a
+  value, one at a time ([#230](https://github.com/kalaspuff/bsonic/pull/230)).
+
+- **A field that `only()` or `exclude()` read, and the document lacks, reads as its default**: a
+  projected field that is absent from the stored document (written before the field existed, or by
+  another writer) raised `FieldNotLoadedError` although the projection asked for it. It now gives
+  the field's default, as a whole read does, and `save()` and `update()` of the partial instance
+  compare with it as after a whole read; a default that needs a field the projection left out
+  leaves the field unread ([#256](https://github.com/kalaspuff/bsonic/pull/256)).
+
 - **A document that holds keys of other writers can be saved**: a stored `dict` or `Any` field with
   a key MongoDB reads as a path or an operator (`"example.com"`, `""`), which other writers store
   (hostnames as keys), could be read, but `save()`, `update()` of the instance and `put()` raised
@@ -445,7 +473,6 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
 - **Soak**: `scripts/soak.py` runs about a million mixed operations and checks that memory, objects,
   file descriptors and the client's gauges hold steady (in CI on the in-memory MongoDB and a replica
   set).
-
 
 ## [0.2.0] - 2026-12-06
 

@@ -737,8 +737,17 @@ OpenTelemetry as the delete's.
 **On a standalone server**, which has no transactions, a delete that rules apply to raises
 `UnsupportedTopologyError` before anything runs. `atomic=False` applies them without a
 transaction: the `"deny"` rules are checked first, then the document is deleted, then the other
-rules are written, and a failure part way leaves what was written: the error that follows the
-delete has a note saying what was deleted and that its rules were not all applied. Development servers are best run
+rules are written, level by level. A document that changed after it was read is kept, and so is
+what refers to it: a `delete_many()` deletes only the documents that still meet its filter, and a
+cascade only those that still refer to what it deletes, and the rules below apply to what they
+deleted only (a document that one cascade kept and another deleted gets its rules). A failure part
+way leaves what was written: the error that follows the delete has a note saying what was deleted
+and that its rules were not all applied. A `delete_many()` or `find_one_and_delete()` whose delete
+was applied but not acknowledged (`WriteConcernError`) or has an unknown outcome
+(`WriteOutcomeUnknownError`, or a cancellation once it was sent) deleted, or may have deleted,
+documents whose rules nothing will apply: its error has a note saying so (`find_one_and_delete()`'s
+names the document's id) (an instance's `delete()` applies them when a later write finds it
+applied, [Repositories](repositories.md)). Development servers are best run
 as a single-node replica set ([Deployment](deployment.md)), where deletes behave as in production.
 
 **The rules follow the class they refer to.** `Ref[Author]` applies its rule to the deletes of
@@ -961,6 +970,11 @@ report = await client.ensure_indexes(Member)  # a deployment step: creates what 
   The same goes for every unique key that a document can lack: a field of an optional embedded
   document (`"work.city"`), a path through an array (`"reviews.author"`, which an empty array
   lacks), and an array field, whose index holds its elements (`{"aliases": {"$type": "string"}}`).
+  A field whose values a codec stores, or of `Any`, can be stored as any type, so its filter names
+  every BSON type but null and undefined. The elements of such an array may be arrays themselves (a
+  codec that stores `[x, y]`), which no `$type` but `array` matches, and an empty array matches
+  that: its filter takes the arrays that have a first element (`{"points.0": {"$exists": true}}`),
+  and `contains()` on it adds that condition.
   The query planner uses such an index only for a filter that implies its partial filter, so
   `Member.handle == "ada"` compiles to `{"handle": {"$eq": "ada", "$type": "string"}}`, and
   `contains()` on such an array adds the `$type` too; it changes no result, and without it a lookup
@@ -1145,6 +1159,13 @@ class Invoice(bsonic.Model, collection="invoices"):
     total: Attr[Money] = field(codec=MoneyCodec())
 ```
 
+A stored value that `decode()` cannot read, whatever it raises (the `KeyError` of a document
+without `cents` here, or a `ValueError`), is a document that does not fit its field: the read
+raises `DocumentDecodeError`, naming the field, the codec and the exception (with its type, unless
+it is a `ValueError` or a `TypeError`: `total: Money cannot read the stored value: KeyError: 'cents'`),
+or does what its `on_decode_error` says ([Documents that do not fit](repositories.md#documents-that-do-not-fit)).
+`MemoryError`, and what is not an `Exception` (`KeyboardInterrupt`), stop the read.
+
 `bsonic.UUIDCodec(legacy="java")` reads and writes UUIDs as binary subtype 3, in the byte order
 that older drivers of a language wrote (`"python"`, `"java"` or `"csharp"`).
 
@@ -1290,8 +1311,9 @@ Either way:
   pydantic model, an embedded document or a projection's class created before it stores in another
   way, naming its fields. A field of a parameterized generic class (`Box[int]`) is stored with the
   codec of its class (`Box`). A second codec for a
-  registered class is refused too (the same one again is fine): documents written already hold
-  the first one's form.
+  registered class is refused too: documents written already hold the first one's form. The same
+  codec again is fine, and so is an instance of its class with the same attributes, as a module
+  that registers is imported twice or reloaded (`importlib.reload`) makes it; the first stays.
 
 See [ADR 0040](../adr/0040-codecs-declared-once-per-type.md) for why the registry is process-wide.
 

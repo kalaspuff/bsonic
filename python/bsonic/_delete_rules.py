@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from bsonic import _core
-from bsonic.errors import ReferencedError, UnsupportedTopologyError, WriteOutcomeUnknownError
+from bsonic.errors import ReferencedError, UnsupportedTopologyError, WriteConcernError, WriteOutcomeUnknownError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Sequence
@@ -474,6 +474,30 @@ class _Deny:
     tag: Any
 
 
+@dataclass(slots=True)
+class _Write:
+    """A write of a rule, for the documents of ``deleted`` with ``ids``, which the delete deletes.
+
+    Without a transaction, a cascade may keep a document it planned to delete (it no longer
+    refers to what is deleted): :meth:`Applying.write` then sends the writes of the next level
+    for the documents deleted only, by :attr:`make` with fewer ids.
+
+    Attributes:
+        deleted: The class of the documents whose rule the write applies.
+        ids: Their ids.
+        make: Builds the write for some of ``ids``: what sends it.
+        send: The write for every one of ``ids``.
+        children: For a cascade without a transaction: the repository and the ids of what its
+            delete deletes, read afterwards to tell which were kept.
+    """
+
+    deleted: type
+    ids: Sequence[Any]
+    make: Callable[[Sequence[Any]], Callable[[], Awaitable[object]]]
+    send: Callable[[], Awaitable[object]]
+    children: tuple[Repository[Any], Sequence[Any]] | None = None
+
+
 class Applying:
     """The rules that a delete applies: planned by reading what they reach, then written.
 
@@ -503,7 +527,12 @@ class Applying:
         #: What the delete deletes, by the class that declares the collection: each id by its
         #: encoded form (the cycle check), with its value.
         self.deleted: dict[type, dict[bytes, Any]] = {}
-        self.writes: list[Callable[[], Awaitable[object]]] = []
+        self.writes: list[_Write] = []
+        #: While :meth:`write` runs without a transaction: the documents that a cascade kept, by the
+        #: class that declares their collection, and the writes of their rules, which wait for a
+        #: later cascade that deletes them.
+        self._kept: dict[type, set[bytes]] = {}
+        self._waiting: dict[type, dict[bytes, list[tuple[_Write, Any]]]] = {}
         self.denies: list[_Deny] = []
         #: What the delete being planned is told by (see :meth:`plan`), and the one refused.
         self._tag: Any = None
@@ -571,18 +600,31 @@ class Applying:
         path = _path(holder, rule.field)
         if rule.action == "cascade":
             self._check_cascade(holder, rule)
+
+        def referring(part: Sequence[Any]) -> Condition:
+            return path.contains_any(part) if rule.many else path.is_in(part)
+
+        def nullify(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
+            return self._update(repository, referring(part), path.set(None))
+
+        def pull(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
+            return self._update(repository, referring(part), path.pull(lambda element: element.is_in(part)))
+
+        def delete(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
+            return self._delete(repository, referring(part))
+
         for part in _chunks(ids):
-            condition = path.contains_any(part) if rule.many else path.is_in(part)
+            condition = referring(part)
             if rule.action == "deny":
                 self.denies.append(
                     _Deny(rule, repository, condition, deleted, depth, self.method, self.model, self._tag)
                 )
             elif rule.action == "nullify":
-                self._update(repository, condition, path.set(None))
+                self._add(deleted, part, nullify)
             elif rule.action == "pull":
-                self._update(repository, condition, path.pull(lambda element, part=part: element.is_in(part)))
+                self._add(deleted, part, pull)
             elif not self.ahead and depth < MAX_DEPTH and not rules_for(holder):
-                self._delete(repository, condition)  # nothing to follow, nor to leave out of the denies
+                self._add(deleted, part, delete)  # nothing to follow, nor to leave out of the denies
             else:
                 found = await self._ids(repository, condition)
                 new = self.deleting(holder, found)
@@ -599,11 +641,28 @@ class Applying:
                 if new:
                     following.append((holder, new))
                 if self.transaction:
-                    self._delete(repository, condition)
+                    self._add(deleted, part, delete)
                 else:
-                    # What was read, and still refers to what is deleted.
+                    # What was read, and still refers to what is deleted; what it deleted is read
+                    # after it when the documents have rules of their own, which apply to those only.
+                    followed = bool(rules_for(holder))
                     for found_part in _chunks(found):
-                        self._delete(repository, and_(condition, repository._id_path.is_in(found_part)))
+
+                        def cascade(part: Sequence[Any], found_part: Sequence[Any] = found_part) -> Any:
+                            return self._delete(
+                                repository, and_(referring(part), repository._id_path.is_in(found_part))
+                            )
+
+                        self._add(deleted, part, cascade, (repository, found_part) if followed else None)
+
+    def _add(
+        self,
+        deleted: type,
+        ids: Sequence[Any],
+        make: Callable[[Sequence[Any]], Callable[[], Awaitable[object]]],
+        children: tuple[Repository[Any], Sequence[Any]] | None = None,
+    ) -> None:
+        self.writes.append(_Write(deleted, ids, make, make(ids), children))
 
     def _check_cascade(self, holder: type, rule: Rule) -> None:
         """Refuses a cascade to documents that another model of their collection is the target of rules for.
@@ -619,13 +678,15 @@ class Applying:
             f"{self.method}() of {_a(self.model)} cascades through {rule.where}",
         )
 
-    def _update(self, repository: Repository[Any], condition: Condition, action: Any) -> None:
+    def _update(
+        self, repository: Repository[Any], condition: Condition, action: Any
+    ) -> Callable[[], Awaitable[object]]:
         write = repository._plan_update_many(condition, (action,), False, "update_many")
-        self.writes.append(lambda: repository._send_update_many(write))
+        return lambda: repository._send_update_many(write)
 
-    def _delete(self, repository: Repository[Any], condition: Condition) -> None:
+    def _delete(self, repository: Repository[Any], condition: Condition) -> Callable[[], Awaitable[object]]:
         write = repository._plan_delete_many(condition)
-        self.writes.append(lambda: repository._send_delete_many(write))
+        return lambda: repository._send_delete_many(write)
 
     async def _ids(self, repository: Repository[Any], condition: Condition) -> list[Any]:
         query = stored(repository, condition)
@@ -634,9 +695,66 @@ class Applying:
         return await query.ids()
 
     async def write(self) -> None:
-        """Sends the writes of the rules, in order: level by level, as planned."""
+        """Sends the writes of the rules, in order: level by level, as planned.
+
+        Without a transaction, a cascade's delete keeps a document that no longer refers to what
+        is deleted: what it deleted is read after it, and the writes of the levels below apply the
+        rules of those only (the documents kept keep what refers to them). The writes of a kept
+        document wait, and are sent when a later cascade deletes it after all.
+        """
         for write in self.writes:
-            await write()
+            await self._send(write, write.ids)
+
+    async def _send(self, write: _Write, ids: Sequence[Any]) -> None:
+        """Sends ``write`` for the documents of ``ids`` that were not kept; those kept wait."""
+        from bsonic.indexes import collection_root
+
+        root = collection_root(write.deleted)
+        out = self._kept.get(root)
+        sending = ids
+        if out:
+            key = self._key(root)
+            waiting = self._waiting.setdefault(root, {})
+            sending = []
+            for value in ids:
+                marked = key(value)
+                if marked in out:
+                    waiting.setdefault(marked, []).append((write, value))
+                else:
+                    sending.append(value)
+        if sending:
+            await (write.send if sending is write.ids else write.make(sending))()
+        if write.children is not None:
+            # What the cascade was to delete: those still there are kept (also when its write was
+            # skipped), and those gone are not, though a write before kept them.
+            repository, found = write.children
+            gone = await _gone(repository, found)
+            child = collection_root(repository.model_class)
+            key = self._key(child)
+            left = {key(value) for value in gone}
+            marked = self._kept.setdefault(child, set())
+            freed = marked & left
+            marked -= left
+            marked.update(key(value) for value in found if key(value) not in left)
+            if freed:
+                await self._release(child, freed)
+
+    async def _release(self, root: type, freed: set[bytes]) -> None:
+        """Sends the writes that waited for the documents of ``root`` with ``freed`` ids, which a cascade deleted."""
+        waiting = self._waiting.get(root, {})
+        grouped: dict[int, list[Any]] = {}
+        for marked in freed:
+            for write, value in waiting.pop(marked, ()):
+                grouped.setdefault(id(write), []).append(value)
+        for write in self.writes:  # in the order planned
+            ids = grouped.get(id(write))
+            if ids:
+                await self._send(write, ids)
+
+    def _key(self, root: type) -> Callable[[Any], bytes]:
+        """What tells the ids of the documents of ``root``'s collection apart (as :meth:`deleting` keys them)."""
+        id_path = self._repository(root)._id_path
+        return lambda value: _core.encode({"_id": id_path._encode(value)})
 
     async def check_denies(self) -> None:
         """Refuses the delete while a document holds a reference whose field says ``"deny"``.
@@ -875,6 +993,17 @@ async def delete_many(
         write = repository._plan_delete_many(and_(filter, repository._id_path.is_in(part)))
         try:
             count += await repository._send_delete_many(write, hint=hint, collation=collation, comment=comment)
+        except (WriteOutcomeUnknownError, WriteConcernError, asyncio.CancelledError) as error:
+            # Sent, applied or perhaps applied: the documents may be gone, and nothing will apply their rules.
+            before = f", nor those of the {count} deleted before" if count else ""
+            error.add_note(
+                f"atomic=False: the delete of {len(part)} {model.__name__} documents {_outcome(error)}, and the "
+                f"delete rules of their references were not applied{before}: the references to them may remain. "
+                "A delete again with the same filter deletes those still there, and applies their "
+                "rules; the rules of those already gone are left to apply by hand (delete with atomic=True on a "
+                "replica set, whose transaction applies them with the delete or not at all)"
+            )
+            raise
         except Exception as error:
             if count:
                 error.add_note(
@@ -962,15 +1091,35 @@ async def find_one_and_delete(
     applying = Applying(client, session, method, model, ahead=users)
     await applying.plan(model, [found])
     await applying.check_denies()
-    data = await repository.collection._find_and_modify_raw(
-        compiled(repository, and_(filter, repository._id_path == found)), sort=order
-    )
+    try:
+        data = await repository.collection._find_and_modify_raw(
+            compiled(repository, and_(filter, repository._id_path == found)), sort=order
+        )
+    except (WriteOutcomeUnknownError, WriteConcernError, asyncio.CancelledError) as error:
+        if not users:  # (in the application's transaction, an unknown outcome is its commit's to settle)
+            error.add_note(
+                f"atomic=False: the delete of the {model.__name__} document with the id {found!r} {_outcome(error)}, "
+                "and its delete rules were not applied: the references to it may remain, and "
+                "find_one_and_delete() again finds another document; delete it by its id (which applies the rules "
+                "if it is still there) or apply them by hand (delete with atomic=True on a replica set, whose "
+                "transaction applies them with the delete or not at all)"
+            )
+        raise
     if data is not None:  # (None: changed since it was read, and no longer meets the filter)
         if users:
             await applying.write()
         else:
             await _write_after(applying, f"the {model.__name__} document was deleted")
     return data
+
+
+def _outcome(error: BaseException) -> str:
+    """What a delete that raised ``error`` did: applied, or perhaps."""
+    if isinstance(error, WriteConcernError):
+        return "was applied (not acknowledged as the write concern asks)"
+    if isinstance(error, asyncio.CancelledError):
+        return "may have been applied (it was cancelled once sent)"
+    return "may have been applied (its outcome is unknown)"
 
 
 async def _write_after(applying: Applying, deleted: str) -> None:
