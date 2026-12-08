@@ -470,10 +470,37 @@ def _expression_path(path: Path[Any], context: _Shape, what: str) -> str:
 def _expression(expression: Expression[Any], context: _Shape, what: str) -> Any:
     """An expression as a stage reads it, its paths checked for the documents there (as :func:`_expression_path`)."""
     try:
-        return expression._compile(context)
+        compiled = expression._compile(context)
     except TypeError as error:
         message = str(error).removeprefix("an expression: ")
         raise TypeError(message if message.startswith(what) else f"{what}: {message}") from None
+    if context.preserved:
+        _refuse_failing(expression, context, what)
+    return compiled
+
+
+#: Operators that fail on a null or missing operand, which bsonic refuses where the operand's type
+#: says it may be None: after unwind(preserve_empty=True), also where an earlier stage left it out.
+_FAIL_ON_NULL: Final = frozenset({"$strLenCP", "$size"})
+
+
+def _refuse_failing(expression: Expression[Any], context: _Shape, what: str) -> None:
+    """Refuses ``str_len()`` and ``size()`` of a field that ``unwind(preserve_empty=True)`` left out.
+
+    Raises:
+        TypeError: MongoDB would fail the aggregation on the documents without the field.
+    """
+    children = expression._children()
+    if expression._operator in _FAIL_ON_NULL and children:
+        where = _null_where(children[0], context, context.preserved)
+        if where is not None:
+            raise TypeError(
+                f"{what}: {children[0]!r} is missing where {where}, and {expression._operator} fails on a missing "
+                "value: give it a default with if_null()"
+            )
+    for child in children[1:] if expression._operator == "$ifNull" else children:
+        if isinstance(child, Expression):
+            _refuse_failing(child, context, what)
 
 
 #: Operators whose value is never null, whatever their operands: "" for a null or missing string.

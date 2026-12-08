@@ -806,3 +806,14 @@ def test_lookups_and_unwinds_keep_what_pushes_of_expressions_may_add(client: bso
     with pytest.raises(TypeError, match="whose elements cannot be None"):
         pushed.unwind(F("tags"), include_index="position").into(Pushed)
     pushed.unwind(F("tags"), include_index="values").into(Unpushed)  # the index replaces the list
+
+
+def test_str_len_and_size_of_a_field_that_unwind_left_out_are_refused(client: bsonic.Client) -> None:
+    kept = client.model(Order).aggregate().unwind(Order.lines, preserve_empty=True)
+    # $strLenCP fails on the documents without lines, where lines.sku is missing.
+    with pytest.raises(TypeError, match=r"Order.lines.sku is missing where Order.lines is empty.*\$strLenCP fails"):
+        kept.group(None, n=bsonic.sum(bsonic.expr.str_len(Order.lines.sku)))
+    with pytest.raises(TypeError, match=r"\$strLenCP fails"):
+        kept.project(Kept, qty=bsonic.expr.str_len(Order.lines.sku) + 1)
+    kept.group(None, n=bsonic.sum(bsonic.expr.str_len(Order.lines.sku.if_null(""))))
+    client.model(Order).aggregate().unwind(Order.lines).group(None, n=bsonic.sum(bsonic.expr.str_len(Order.lines.sku)))
