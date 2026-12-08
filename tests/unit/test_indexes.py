@@ -1211,3 +1211,37 @@ async def test_unrelated_models_on_one_collection_must_agree_on_an_index_name() 
             await client.plan_indexes(Ticket, Pass)
         names = {index["name"] for index in await client.model(Ticket).collection.list_indexes()}
         assert names <= {"_id_"}  # refused before anything is created
+
+
+async def test_unrelated_models_on_one_collection_share_its_one_text_index() -> None:
+    class Article(bsonic.Model, collection="shared_texts"):
+        title: Attr[str]
+        search = bsonic.Index(bsonic.text("title"))
+
+    class Note(bsonic.Model, collection="shared_texts"):
+        body: Attr[str]
+        search = bsonic.Index(bsonic.text("body"), name="notes_text")
+
+    async with bsonic.testing.memory_client() as client:
+        message = "Note.search: a collection has one text index, and Article.search declares one already"
+        with pytest.raises(TypeError, match=re.escape(message)):
+            await client.ensure_indexes(Article, Note)
+        names = {index["name"] for index in await client.model(Article).collection.list_indexes()}
+        assert names <= {"_id_"}  # refused before anything is created
+
+
+async def test_unrelated_models_on_one_collection_are_checked_against_its_text_index_language() -> None:
+    # MongoDB reads every document of the collection's language from the override's field, the
+    # documents of a model that declares no text index too.
+    class Story(bsonic.Model, collection="shared_languages"):
+        title: Attr[str]
+        search = bsonic.Index(bsonic.text("title"))
+
+    class Comment(bsonic.Model, collection="shared_languages"):
+        body: Attr[str]
+        language: Attr[str] = field(default="en-US")
+
+    async with bsonic.testing.memory_client() as client:
+        message = "Story.search: Comment.language is stored as 'language', the text index's language_override"
+        with pytest.raises(TypeError, match=re.escape(message)):
+            await client.ensure_indexes(Story, Comment)

@@ -1376,7 +1376,8 @@ def _merged(collection: str, models: Sequence[type]) -> tuple[DeclaredIndex, ...
     refused, as two indexes of one name in a hierarchy are when its classes are created.
 
     Raises:
-        TypeError: Two declarations of one name that differ, or more indexes than MongoDB allows.
+        TypeError: Two declarations of one name that differ, two text indexes, or more indexes than
+            MongoDB allows.
     """
     if len(models) == 1:
         return model_indexes(models[0])
@@ -1392,6 +1393,14 @@ def _merged(collection: str, models: Sequence[type]) -> tuple[DeclaredIndex, ...
                     f"{other.declared_by}) with other keys or options; declare it alike in both models, or give "
                     "one another name="
                 )
+    texts = [index for index in names.values() if index.text]
+    if len(texts) > 1:
+        raise TypeError(
+            f"{texts[1].declared_by}: a collection has one text index, and {texts[0].declared_by} declares one "
+            f"already on {collection}; declare one text index with every field a search reads, alike in both models"
+        )
+    if texts:
+        _check_language_fields(collection, texts[0], models)
     if len(names) + 1 > MAX_INDEXES:
         shown = ", ".join(model.__name__ for model in models)
         raise TypeError(
@@ -1399,6 +1408,29 @@ def _merged(collection: str, models: Sequence[type]) -> tuple[DeclaredIndex, ...
             f"{MAX_INDEXES} with the _id index"
         )
     return tuple(names.values())
+
+
+def _check_language_fields(collection: str, text: DeclaredIndex, models: Sequence[type]) -> None:
+    """Refuses a field at the text index's language override in the models of the collection that do not declare it.
+
+    MongoDB reads the language of every document of the collection from that field, the documents
+    of an unrelated model too; the hierarchy that declares the index was checked as its classes
+    were created.
+    """
+    from bsonic._schema import schema_of
+
+    name = text.language_override or "language"
+    option = "language_override" if text.language_override is not None else "language_override (by default 'language')"
+    declaring = collection_root(text.model) if text.model is not None else None
+    for model in models:
+        root = collection_root(model)
+        if root is declaring:
+            continue
+        for klass in [root, *(other for other in _subclasses(root) if not _abstract(other))]:
+            found = schema_of(klass).by_stored.get(name)
+            if found is not None:
+                what = f", the text index's {option} on {collection}"
+                _check_language_field(klass, found, text.declared_by, what)
 
 
 def _report(plans: Sequence[_CollectionPlan]) -> IndexReport:
