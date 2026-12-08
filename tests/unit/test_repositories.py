@@ -149,6 +149,19 @@ async def test_unbound_instances_name_the_call_to_use(client: bsonic.Client) -> 
         await client.model(User).save(Note(title="t"))  # type: ignore[arg-type]
 
 
+async def test_create_of_a_repository_given_field_values_names_the_calls_that_take_them(client: bsonic.Client) -> None:
+    users = client.model(User)
+    with pytest.raises(TypeError) as refused:
+        await users.create(email="a@example.com", name="A")  # type: ignore[call-arg]
+    assert str(refused.value) == (
+        "Repository.create() takes an instance, got field values (email, name): "
+        "`await repository.create(User(field=value, ...))`, or `await User.create(client, field=value, ...)`, which "
+        "builds it from field values"
+    )
+    with pytest.raises(TypeError, match=r"^Repository\.create\(\) takes an instance, got no instance"):
+        await users.create()  # type: ignore[call-arg]
+
+
 def test_model_calls_take_the_client_passed_then_the_scope_then_the_default() -> None:
     scoped, default, explicit = bsonic.Client(URI), bsonic.Client(URI), bsonic.Client(URI)
     session = explicit.start_session()

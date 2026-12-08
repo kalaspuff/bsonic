@@ -33,8 +33,9 @@ testing · recipes of a web application · limits of this release.
    client:` or `await client.close()`). Creating it sends nothing; the first operation waits up to
    `server_selection_timeout` (30 s) for a server.
 2. **Declare models, and reach them through the client.** `User.create(client, ...)`,
-   `User.get(client, id)`, `User.find(client, ...)` and `User.aggregate(client)`, or
-   `client.model(User)` (a `bsonic.Repository[User]`) for every typed operation. Collect an
+   `User.get(client, id)`, `User.get_or_raise(client, id)`, `User.find(client, ...)` and
+   `User.aggregate(client)`, or `client.model(User)` (a `bsonic.Repository[User]`) for every
+   typed operation, deletes by id included (section 5 has a table of which is where). Collect an
    aggregate's queries in a `bsonic.Repository[User]` subclass rather than scattering raw calls.
    Instances a repository read or wrote write themselves: `await user.save()`,
    `await user.increment(User.visits)`, `await user.delete()`. The client is optional in model
@@ -489,6 +490,17 @@ when built.
 
 ## 5. Reading
 
+What is on the class, what on the repository and what on an instance:
+
+| On the class: `User.x(client, ...)` (the client optional) | On the repository: `client.model(User).x(...)` | On an instance a repository read or wrote |
+| --- | --- | --- |
+| `get(id)`, `get_or_raise(id)`, `find(*conditions)`, `aggregate()`, `create(**values)` (field values) | the same, but `create(instance)` (an instance, never values); and every other operation: `exists`, `refresh`, `batch_get`, `estimated_count`, `put`, `save`, `update(instance or id, ...)`, `delete(instance or id)` (by id: no hooks), `get_or_create`, `find_one_and_update`, `find_one_and_delete`, `update_many`, `delete_many`, `batch_create`/`batch_put`/`batch_delete`, `without_hooks()`, `with_options()`, `watch()` | `save()`, `update(*actions)`, `increment()`, `decrement()`, `add()`, `refresh()`, `delete()` (its hooks run), `create([client])` for a new one |
+
+A model's own `delete()` (a soft delete that sets `deleted_at` and saves) overrides the instance
+method as any method: with its two overloads (`returning: Literal[True]` gives `Self | None`,
+`Literal[False]` gives `bool`), or as `async def delete(self, **options: Any) -> Any` passing them
+on to `super().delete(**options)`; a signature without the keywords fails type checks.
+
 <!-- check-setup
 await User.create(client, email="vip@example.com", name="Vip", age=40, tags=["vip"])
 -->
@@ -497,7 +509,7 @@ await User.create(client, email="vip@example.com", name="Vip", age=40, tags=["vi
 users = client.model(User)  # the same repository on every call
 
 user = await users.get(user_id)  # None when missing (User.get(client, user_id) is the same)
-user = await users.get_or_raise(user_id)  # DocumentNotFoundError (.id)
+user = await users.get_or_raise(user_id)  # DocumentNotFoundError (.id); User.get_or_raise(client, user_id) too
 await users.exists(user_id)
 await users.refresh(user)  # read again, in place
 many = await users.batch_get([id1, id2])  # in the order given; missing ones left out
