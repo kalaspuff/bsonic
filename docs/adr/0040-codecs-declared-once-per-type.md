@@ -56,7 +56,9 @@ client's codec options), and ODMs built on it inherit that.
     other codec.
   The registry holds what an application declares as it starts, as an import declares a class,
   and nothing changes it later: a registration adds a class, a second codec for one class is
-  refused (the same codec again is a no-op, for a module imported twice), and there is no
+  refused (the same codec again is a no-op, for a module imported twice or reloaded: the same
+  object, one equal to it, or an instance of the same class, by module and name, with the same
+  attributes), and there is no
   unregistration, since documents written already hold the codec's form.
 * **Registration comes before the model classes that hold the type.** A native model refuses a
   field of a class with no codec when it is created (`TypeError`, whose message now names

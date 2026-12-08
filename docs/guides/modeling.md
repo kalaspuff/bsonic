@@ -1286,8 +1286,9 @@ Either way:
   pydantic model, an embedded document or a projection's class created before it stores in another
   way, naming its fields. A field of a parameterized generic class (`Box[int]`) is stored with the
   codec of its class (`Box`). A second codec for a
-  registered class is refused too (the same one again is fine): documents written already hold
-  the first one's form.
+  registered class is refused too: documents written already hold the first one's form. The same
+  codec again is fine, and so is an instance of its class with the same attributes, as a module
+  that registers is imported twice or reloaded (`importlib.reload`) makes it; the first stays.
 
 See [ADR 0040](../adr/0040-codecs-declared-once-per-type.md) for why the registry is process-wide.
 
