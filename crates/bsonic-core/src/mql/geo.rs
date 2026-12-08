@@ -470,16 +470,19 @@ impl Projected {
         self.rings.iter().flat_map(|ring| ring.windows(2).map(|pair| (pair[0], pair[1])))
     }
 
-    /// Whether two edges that do not share a vertex as neighbours cross or touch.
+    /// Whether two edges that do not share a vertex cross or touch: a sweep along the first
+    /// axis compares only the edges whose spans on it overlap, so that a detailed boundary (a
+    /// coastline of thousands of vertices) parses in about `n log n` rather than `n²` steps.
     fn edges_cross(&self) -> bool {
-        let edges: Vec<_> = self.edges().collect();
+        let mut edges: Vec<((f64, f64), (f64, f64))> = self.edges().collect();
+        let low = |edge: &((f64, f64), (f64, f64))| edge.0.0.min(edge.1.0);
+        let high = |edge: &((f64, f64), (f64, f64))| edge.0.0.max(edge.1.0);
+        edges.sort_by(|a, b| low(a).total_cmp(&low(b)));
         for (i, first) in edges.iter().enumerate() {
-            for second in &edges[i + 1..] {
+            let reach = high(first) + BOUNDARY;
+            for second in edges[i + 1..].iter().take_while(|second| low(second) <= reach) {
                 let shared = first.0 == second.0 || first.0 == second.1 || first.1 == second.0 || first.1 == second.1;
-                if shared {
-                    continue;
-                }
-                if segments_meet(*first, *second) {
+                if !shared && segments_meet(*first, *second) {
                     return true;
                 }
             }
@@ -642,6 +645,23 @@ mod tests {
         let reversed: Vec<Point> = square.iter().rev().copied().collect();
         let region = Region::polygons(&Geometry::Polygon(vec![reversed])).unwrap();
         assert_eq!(region.side(at(10.5, 59.5)), Side::Inside);
+    }
+
+    #[test]
+    fn detailed_rings_parse_without_comparing_every_pair_of_edges() {
+        // A circle of 50,000 vertices around (10, 59): its edges overlap few others along x.
+        let count = 50_000;
+        let mut points: Vec<(f64, f64)> = (0..count)
+            .map(|index| {
+                let turn = std::f64::consts::TAU * f64::from(index) / f64::from(count);
+                (10.0 + 0.5 * turn.cos(), 59.0 + 0.25 * turn.sin())
+            })
+            .collect();
+        points.push(points[0]);
+        let started = std::time::Instant::now();
+        let region = Region::polygons(&Geometry::Polygon(vec![ring(&points)])).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(region.side(at(10.0, 59.0)), Side::Inside);
     }
 
     #[test]
