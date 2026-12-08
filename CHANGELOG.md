@@ -8,13 +8,22 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+**Upgrading from 0.3.0.** Nothing in the API was removed or renamed. Two calls that did the wrong
+thing are now refused: a delete through a model that shares its collection with another, unrelated
+model that delete rules refer to raises `TypeError` (the rules are keyed by class and would not
+apply), unless it says `rules=False`, and a cascade into such a collection is refused the same way;
+and `Query.join(path, *conditions)` with a `collation()` other than `simple` raises `ValueError` when
+the target's ids may be text (`$lookup` would compare them with the collation). The messages say
+what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
+[#280](https://github.com/kalaspuff/bsonic/pull/280)).
+
 ### Features
 
 - **A hook of the client may be a mixin's**: `client.hook(point, Auditable)` takes any class and runs
   for every model that inherits it, as dynamoxy's hooks do, also on what the repository of a
   polymorphic base reads and writes of its subclasses that inherit it. A class that no model can
-  inherit (`bool`, a final class that is no model) or that `issubclass()` cannot test (a protocol that is not
-  `runtime_checkable`) is refused when the hook is registered
+  inherit (`bool`, a final class that is no model) or that `issubclass()` cannot test (a protocol
+  that is not `runtime_checkable`) is refused when the hook is registered
   ([#251](https://github.com/kalaspuff/bsonic/issues/251)).
 
 ### Performance

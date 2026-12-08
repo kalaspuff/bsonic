@@ -347,6 +347,58 @@ def rules_for(model: type) -> tuple[Rule, ...]:
     return tuple(rule for rule in rules if rule.holder() is not None and related(rule, model))
 
 
+def check_shared(
+    model: type,
+    namespace: tuple[str, str],
+    namespace_of: Callable[[type], tuple[str, str]],
+    cascade: str | None = None,
+) -> None:
+    """Refuses deletes of ``model`` while another model of its collection, of another class hierarchy, has rules.
+
+    The rules are keyed by class: a reference to an ``Author`` follows the deletes of ``Author``
+    and its subclasses. A model of the same documents that is not one of them
+    (``class AuthorName(bsonic.Model, collection="authors")``) would delete them without the
+    rules, whether the delete starts there or a cascade reaches them (``cascade`` names it:
+    ``"delete() of an Author cascades through Book.author"``).
+
+    Raises:
+        TypeError: Another root model of the collection (``namespace_of`` gives the database and
+            collection a model's repository writes to) is the target of rules.
+    """
+    from bsonic.indexes import collection_root
+
+    root = collection_root(model)
+    for other, rules in _index().items():
+        live = [rule for rule in rules if rule.holder() is not None]
+        if other is root or not live:
+            continue
+        try:
+            shared = namespace_of(other) == namespace
+        except Exception:  # noqa: BLE001 - a model this client cannot place is not of its collections
+            shared = False
+        if not shared:
+            continue
+        named = [f"{rule.where} (on_delete={rule.action!r})" for rule in live]
+        subject = f"the deletes of {_a(model)}" if cascade is None else f"{cascade} to {model.__name__} documents"
+        own = [rule for rule in _index().get(root, ()) if rule.holder() is not None]
+        without = f"{'say' if cascade is None else 'delete with'} rules=False to delete without the rules"
+        if own and cascade is None:  # rules refer to both models, so a delete through either would skip the other's
+            refer = ", ".join(sorted({rule.where for rule in (*live, *own)}))
+            one = f"one model of the collection ({other.__name__} or {model.__name__})"
+            way_out = f"have {refer} refer to {one}, or {without}"
+        elif cascade is None:
+            way_out = f"delete through {other.__name__}, or {without}"
+        else:  # a cascade deletes through this model: the other's references must refer to it
+            refer = ", ".join(sorted({rule.where for rule in live}))
+            way_out = f"have {refer} refer to {model.__name__} instead, or {without}"
+        raise TypeError(
+            f"{subject}: {other.__name__} is a model of the same collection ({namespace[1]}), and "
+            f"{', '.join(named)} {'refers' if len(named) == 1 else 'refer'} to its documents, whose rules bsonic "
+            f"keys by class and would not apply to a delete of {model.__name__} documents, so nothing was deleted: "
+            f"{way_out}"
+        )
+
+
 def held_by(root: type) -> tuple[Rule, ...]:
     """The rules of the fields of the models of ``root``'s collection (for the index lint)."""
     from bsonic.indexes import collection_root
@@ -422,6 +474,30 @@ class _Deny:
     tag: Any
 
 
+@dataclass(slots=True)
+class _Write:
+    """A write of a rule, for the documents of ``deleted`` with ``ids``, which the delete deletes.
+
+    Without a transaction, a cascade may keep a document it planned to delete (it no longer
+    refers to what is deleted): :meth:`Applying.write` then sends the writes of the next level
+    for the documents deleted only, by :attr:`make` with fewer ids.
+
+    Attributes:
+        deleted: The class of the documents whose rule the write applies.
+        ids: Their ids.
+        make: Builds the write for some of ``ids``: what sends it.
+        send: The write for every one of ``ids``.
+        children: For a cascade without a transaction: the repository and the ids of what its
+            delete deletes, read afterwards to tell which were kept.
+    """
+
+    deleted: type
+    ids: Sequence[Any]
+    make: Callable[[Sequence[Any]], Callable[[], Awaitable[object]]]
+    send: Callable[[], Awaitable[object]]
+    children: tuple[Repository[Any], Sequence[Any]] | None = None
+
+
 class Applying:
     """The rules that a delete applies: planned by reading what they reach, then written.
 
@@ -451,7 +527,12 @@ class Applying:
         #: What the delete deletes, by the class that declares the collection: each id by its
         #: encoded form (the cycle check), with its value.
         self.deleted: dict[type, dict[bytes, Any]] = {}
-        self.writes: list[Callable[[], Awaitable[object]]] = []
+        self.writes: list[_Write] = []
+        #: While :meth:`write` runs without a transaction: the documents that a cascade kept, by the
+        #: class that declares their collection, and the writes of their rules, which wait for a
+        #: later cascade that deletes them.
+        self._kept: dict[type, set[bytes]] = {}
+        self._waiting: dict[type, dict[bytes, list[tuple[_Write, Any]]]] = {}
         self.denies: list[_Deny] = []
         #: What the delete being planned is told by (see :meth:`plan`), and the one refused.
         self._tag: Any = None
@@ -517,18 +598,33 @@ class Applying:
 
         repository = self._repository(holder)
         path = _path(holder, rule.field)
+        if rule.action == "cascade":
+            self._check_cascade(holder, rule)
+
+        def referring(part: Sequence[Any]) -> Condition:
+            return path.contains_any(part) if rule.many else path.is_in(part)
+
+        def nullify(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
+            return self._update(repository, referring(part), path.set(None))
+
+        def pull(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
+            return self._update(repository, referring(part), path.pull(lambda element: element.is_in(part)))
+
+        def delete(part: Sequence[Any]) -> Callable[[], Awaitable[object]]:
+            return self._delete(repository, referring(part))
+
         for part in _chunks(ids):
-            condition = path.contains_any(part) if rule.many else path.is_in(part)
+            condition = referring(part)
             if rule.action == "deny":
                 self.denies.append(
                     _Deny(rule, repository, condition, deleted, depth, self.method, self.model, self._tag)
                 )
             elif rule.action == "nullify":
-                self._update(repository, condition, path.set(None))
+                self._add(deleted, part, nullify)
             elif rule.action == "pull":
-                self._update(repository, condition, path.pull(lambda element, part=part: element.is_in(part)))
+                self._add(deleted, part, pull)
             elif not self.ahead and depth < MAX_DEPTH and not rules_for(holder):
-                self._delete(repository, condition)  # nothing to follow, nor to leave out of the denies
+                self._add(deleted, part, delete)  # nothing to follow, nor to leave out of the denies
             else:
                 found = await self._ids(repository, condition)
                 new = self.deleting(holder, found)
@@ -545,19 +641,52 @@ class Applying:
                 if new:
                     following.append((holder, new))
                 if self.transaction:
-                    self._delete(repository, condition)
+                    self._add(deleted, part, delete)
                 else:
-                    # What was read, and still refers to what is deleted.
+                    # What was read, and still refers to what is deleted; what it deleted is read
+                    # after it when the documents have rules of their own, which apply to those only.
+                    followed = bool(rules_for(holder))
                     for found_part in _chunks(found):
-                        self._delete(repository, and_(condition, repository._id_path.is_in(found_part)))
 
-    def _update(self, repository: Repository[Any], condition: Condition, action: Any) -> None:
+                        def cascade(part: Sequence[Any], found_part: Sequence[Any] = found_part) -> Any:
+                            return self._delete(
+                                repository, and_(referring(part), repository._id_path.is_in(found_part))
+                            )
+
+                        self._add(deleted, part, cascade, (repository, found_part) if followed else None)
+
+    def _add(
+        self,
+        deleted: type,
+        ids: Sequence[Any],
+        make: Callable[[Sequence[Any]], Callable[[], Awaitable[object]]],
+        children: tuple[Repository[Any], Sequence[Any]] | None = None,
+    ) -> None:
+        self.writes.append(_Write(deleted, ids, make, make(ids), children))
+
+    def _check_cascade(self, holder: type, rule: Rule) -> None:
+        """Refuses a cascade to documents that another model of their collection is the target of rules for.
+
+        Raises:
+            TypeError: See :func:`check_shared`.
+        """
+        client = self.client
+        check_shared(
+            holder,
+            self._repository(holder)._namespace(),
+            lambda other: client.model(other)._namespace(),
+            f"{self.method}() of {_a(self.model)} cascades through {rule.where}",
+        )
+
+    def _update(
+        self, repository: Repository[Any], condition: Condition, action: Any
+    ) -> Callable[[], Awaitable[object]]:
         write = repository._plan_update_many(condition, (action,), False, "update_many")
-        self.writes.append(lambda: repository._send_update_many(write))
+        return lambda: repository._send_update_many(write)
 
-    def _delete(self, repository: Repository[Any], condition: Condition) -> None:
+    def _delete(self, repository: Repository[Any], condition: Condition) -> Callable[[], Awaitable[object]]:
         write = repository._plan_delete_many(condition)
-        self.writes.append(lambda: repository._send_delete_many(write))
+        return lambda: repository._send_delete_many(write)
 
     async def _ids(self, repository: Repository[Any], condition: Condition) -> list[Any]:
         query = stored(repository, condition)
@@ -566,9 +695,66 @@ class Applying:
         return await query.ids()
 
     async def write(self) -> None:
-        """Sends the writes of the rules, in order: level by level, as planned."""
+        """Sends the writes of the rules, in order: level by level, as planned.
+
+        Without a transaction, a cascade's delete keeps a document that no longer refers to what
+        is deleted: what it deleted is read after it, and the writes of the levels below apply the
+        rules of those only (the documents kept keep what refers to them). The writes of a kept
+        document wait, and are sent when a later cascade deletes it after all.
+        """
         for write in self.writes:
-            await write()
+            await self._send(write, write.ids)
+
+    async def _send(self, write: _Write, ids: Sequence[Any]) -> None:
+        """Sends ``write`` for the documents of ``ids`` that were not kept; those kept wait."""
+        from bsonic.indexes import collection_root
+
+        root = collection_root(write.deleted)
+        out = self._kept.get(root)
+        sending = ids
+        if out:
+            key = self._key(root)
+            waiting = self._waiting.setdefault(root, {})
+            sending = []
+            for value in ids:
+                marked = key(value)
+                if marked in out:
+                    waiting.setdefault(marked, []).append((write, value))
+                else:
+                    sending.append(value)
+        if sending:
+            await (write.send if sending is write.ids else write.make(sending))()
+        if write.children is not None:
+            # What the cascade was to delete: those still there are kept (also when its write was
+            # skipped), and those gone are not, though a write before kept them.
+            repository, found = write.children
+            gone = await _gone(repository, found)
+            child = collection_root(repository.model_class)
+            key = self._key(child)
+            left = {key(value) for value in gone}
+            marked = self._kept.setdefault(child, set())
+            freed = marked & left
+            marked -= left
+            marked.update(key(value) for value in found if key(value) not in left)
+            if freed:
+                await self._release(child, freed)
+
+    async def _release(self, root: type, freed: set[bytes]) -> None:
+        """Sends the writes that waited for the documents of ``root`` with ``freed`` ids, which a cascade deleted."""
+        waiting = self._waiting.get(root, {})
+        grouped: dict[int, list[Any]] = {}
+        for marked in freed:
+            for write, value in waiting.pop(marked, ()):
+                grouped.setdefault(id(write), []).append(value)
+        for write in self.writes:  # in the order planned
+            ids = grouped.get(id(write))
+            if ids:
+                await self._send(write, ids)
+
+    def _key(self, root: type) -> Callable[[Any], bytes]:
+        """What tells the ids of the documents of ``root``'s collection apart (as :meth:`deleting` keys them)."""
+        id_path = self._repository(root)._id_path
+        return lambda value: _core.encode({"_id": id_path._encode(value)})
 
     async def check_denies(self) -> None:
         """Refuses the delete while a document holds a reference whose field says ``"deny"``.
