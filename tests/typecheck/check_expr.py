@@ -118,3 +118,23 @@ def comparisons() -> None:
     assert_type((Order.qty > 1) & (Order.price > Order.qty), bsonic.Condition)
     _ = Order.price > Order.name  # type: ignore[operator]
     _ = Order.paid_at > Order.window  # type: ignore[operator]
+
+
+def updates() -> None:
+    assert_type(Order.total.set(Order.price * Order.qty), bsonic.UpdateAction)
+    assert_type(Order.total.set(Order.qty * 2), bsonic.UpdateAction)
+    assert_type(Order.total.set(Order.price), bsonic.UpdateAction)
+    assert_type(Order.discount.set(Order.price - Order.discount), bsonic.UpdateAction)
+    assert_type(Order.discount.set(Order.price), bsonic.UpdateAction)
+    assert_type(Order.balance.set(Order.balance * Order.qty), bsonic.UpdateAction)
+    assert_type(Order.balance.set(Order.qty), bsonic.UpdateAction)
+    assert_type(Order.name.set(expr.upper(Order.name)), bsonic.UpdateAction)
+    assert_type(Order.note.set(Order.note + "!"), bsonic.UpdateAction)
+    assert_type(Order.shipped_at.set(Order.paid_at + timedelta(days=1)), bsonic.UpdateAction)
+    assert_type(Order.shipped_at.set(expr.now()), bsonic.UpdateAction)
+    assert_type(Order.window.set(Order.paid_at - Order.paid_at), bsonic.UpdateAction)
+    Order.qty.set(Order.price)  # type: ignore[arg-type]
+    Order.total.set(Order.discount)  # type: ignore[arg-type]
+    Order.name.set(Order.qty)  # type: ignore[arg-type]
+    Order.paid_at.set(Order.shipped_at)  # type: ignore[arg-type]
+    Order.qty.set(Order.balance)  # type: ignore[arg-type]

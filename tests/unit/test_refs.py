@@ -267,6 +267,7 @@ def where(condition: bsonic.Condition) -> dict[str, Any]:
 
 def updated(*actions: bsonic.UpdateAction) -> dict[str, Any]:
     compiled = compile_update(actions, Order)
+    assert isinstance(compiled.update, dict)
     return {key: {path: _plain(value) for path, value in fields.items()} for key, fields in compiled.update.items()}
 
 

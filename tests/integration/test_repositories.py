@@ -443,7 +443,6 @@ async def test_upserts_create_complete_documents(models: bsonic.Client) -> None:
     assert (built.visits, built.tags, built.is_loaded) == (1, ["t"], True)
 
 
-@pytest.mark.server("pipeline-style updates")
 async def test_raw_pipelines_update_and_set_the_automatic_fields(models: bsonic.Client) -> None:
     users = models.model(User)
     ada = await users.create(User(email="ada@example.com", name="Ada"))

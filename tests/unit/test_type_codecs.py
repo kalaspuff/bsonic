@@ -132,7 +132,8 @@ class Own(bsonic.Model, collection="type_codec_own"):
     other: Attr[Millis]
 
 
-def roundtrip(document: dict[str, Any]) -> dict[str, Any]:
+def roundtrip(document: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
+    assert isinstance(document, dict)
     return _core.decode(_core.encode(document))
 
 

@@ -471,6 +471,7 @@ when the action is built, before any I/O:
 | `User.lines[0].qty.set(3)` | `$set` of `lines.0.qty` |
 | `User.lines.each().qty.increment()` | `$inc` of `lines.$[].qty` |
 | `User.lines.where(Line.sku == "x").qty.set(0)` | `$set` of `lines.$[l0].qty`, with `arrayFilters: [{"l0.sku": {"$eq": "x"}}]` |
+| `User.display.set(User.first + " " + User.last)` | a pipeline update: the value MongoDB computes from the document ([below](#computed-updates)) |
 
 * **What an update cannot change is refused when the action is built**: the id, `updated_at`
   and `version` (which bsonic sets), a required field's `remove()`, an array element's
@@ -512,3 +513,62 @@ when the action is built, before any I/O:
 * **Actions that no guard can bound are refused**: `mul()` of a number with bounds, `pull()` and
   `discard()` of a field with `min_length=`, and bounds of `each()` and `where()` paths, which
   change several elements at once.
+
+### Computed updates
+
+`set()` of a path or an expression has MongoDB compute the value from the document it updates:
+the update is sent as a pipeline (`update`'s `u` an array), one `$set` stage of every `set()`, then
+an `$unset` stage of every `remove()`. Each expression reads the document as it was before the
+update, and the values set beside them are `$literal`s.
+
+<!-- check -->
+```python
+from datetime import UTC, datetime
+
+from bsonic import expr
+
+
+class Item(bsonic.Model, collection="items"):
+    price: Attr[float]
+    qty: Attr[int] = field(default=0, ge=0, le=1_000)
+    total: Attr[float] = field(default=0.0)
+    sku: Attr[str] = field(default="")
+    checked_at: Attr[datetime | None] = field(default=None)
+
+
+Item.total.set(Item.price * Item.qty)
+# UpdateAction([{"$set": {"total": {"$multiply": ["$price", "$qty"]}}}])
+
+item = await Item.create(client, price=2.5, qty=4, sku="ab-1")
+await item.update(
+    Item.total.set(Item.price * Item.qty),
+    Item.sku.set(expr.upper(Item.sku)),
+    Item.checked_at.set(expr.now()),
+)
+assert (item.total, item.sku) == (10.0, "AB-1")  # the instance holds the stored result
+await client.model(Item).update_many(Item.qty > 0, Item.qty.set(Item.qty + 1))
+```
+
+* **The field's type holds the values.** pyright, mypy and pyrefly refuse `Item.qty.set(Item.price)`
+  (a float into an `int` field) and `Order.price.set(Order.discount)` (a value that may be `None`
+  into a field that takes none), and so does bsonic when the action is built; give such a value a
+  default with `if_null()`. An `int` result in a `float` or `Decimal` field stays an int, as MongoDB
+  computes it, which those fields read. A `None` result is stored as `set(None)` stores it: no key
+  in a field with `store_none=False`, and `null` otherwise, also where the expression's field is
+  missing.
+* **Bounds become guards.** A field's `ge=`, `gt=`, `le=` and `lt=`, and a string's `min_length=`
+  and `max_length=`, are checked by the update's filter on the value computed from the same
+  document (`$expr`): an `update()` whose value is out of bounds changes nothing and raises
+  `ValidationError`, and `update_many()` leaves those documents as they are. A field with
+  validators or a `pattern=` (or pydantic constraints) refuses an expression, since bsonic never
+  sees the value to check; so does a field with a codec.
+* **Only `set()` and `remove()` join it.** A pipeline takes no update operators: an increment,
+  `append()` or `raw_update()` beside a `set()` of an expression is refused (write the increment as
+  `Item.qty.set(Item.qty + 1)`), as are positions and paths through arrays.
+* **Rules across fields do not run** before such an `update()` of an instance, as for increments:
+  bsonic does not know the values. A model with stored properties refuses it, upserts refuse it (a
+  pipeline has no `$setOnInsert` to complete the inserted document), and `save()` writes the values
+  an instance holds, never an expression.
+* **Everywhere an update goes**: `update()` and `find_one_and_update()` of a repository, a model
+  and an instance, `update_many()`, a query's `update()`, `BatchWriter.update()` and a
+  transaction's `update()`. The in-memory MongoDB runs these pipelines too.

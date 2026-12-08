@@ -610,10 +610,10 @@ await user.refresh()  # user still had the version before that update: refresh()
 await users.update(user, User.visits.increment())
 ```
 
-An update can also be a pipeline in MongoDB's own language (servers run it; the in-memory MongoDB
-refuses it):
+An update can also be a pipeline in MongoDB's own language, or of values that MongoDB computes
+from the document ([Computed updates](queries.md#computed-updates)):
 
-<!-- check: server -->
+<!-- check -->
 ```python
 await users.update(user, bsonic.raw_pipeline([{"$set": {"name": {"$toUpper": "$name"}}}]))
 ```
