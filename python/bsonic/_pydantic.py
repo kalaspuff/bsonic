@@ -71,6 +71,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic import ValidationError as PydanticValidationError
+from pydantic._internal._config import ConfigWrapper
 from pydantic._internal._model_construction import ModelMetaclass, build_lenient_weakvaluedict
 from pydantic._internal._typing_extra import parent_frame_namespace
 from pydantic.fields import FieldInfo as PydanticFieldInfo
@@ -690,13 +691,72 @@ _ASSIGNING: Final[contextvars.ContextVar[type | None]] = contextvars.ContextVar(
 
 
 def _trusted_validator(cls: Any) -> Callable[..., Any]:
-    """``validate_python`` of the model for what bsonic read or wrote, which its check of input keys passes.
+    """``validate_python`` of the model for what bsonic read or wrote, without its check of input keys.
 
     Reads, refills and the revalidation of a write hand pydantic the values bsonic stored, the
     automatic fields' included, under the fields' names (or aliases), never ``_id``. Every model
-    validator runs; only bsonic's own check of input keys knows the context.
+    validator of the application runs, with an empty context (:data:`_TRUSTED`).
+
+    The class's own validator (``__pydantic_validator__``) refuses what is not input, for every way
+    input reaches it (the constructor, ``model_validate()``, nested models, a ``TypeAdapter``), and
+    pydantic-core reuses it for any schema that names the class. So a
+    :class:`PydanticModel`'s reads validate with a validator of their own, built once from the
+    class's core schema less bsonic's check and with no validator reused (``_use_prebuilt=False``):
+    the check would cost each document a Python call (#244). Reads take the class's validator,
+    whose check returns at once for the trusted context, where pydantic-core cannot build one
+    (before pydantic 2.13), and where pydantic plugins wrap it (so that they see reads, as before).
     """
-    return functools.partial(cls.__pydantic_validator__.validate_python, context=_TRUSTED)
+    validator = cls.__pydantic_validator__
+    if not (
+        _SEPARATE_READ_VALIDATORS
+        and type(validator) is SchemaValidator  # not a plugin's
+        and _INPUT_CHECK in cls.__pydantic_decorators__.model_validators
+    ):
+        return functools.partial(validator.validate_python, context=_TRUSTED)
+    # Kept on the class with the validator it was made beside: a forced `model_rebuild()` replaces both.
+    found = type.__getattribute__(cls, "__dict__").get("__bsonic_trusted__")
+    if found is not None and found[0] is validator:
+        return found[1]
+    reading = SchemaValidator(
+        _without_input_check(cls.__pydantic_core_schema__, vars(PydanticModel)[_INPUT_CHECK].__func__),
+        ConfigWrapper(cls.model_config, check=False).core_config(title=cls.__name__),
+        _use_prebuilt=False,
+    )
+    made = functools.partial(reading.validate_python, context=_TRUSTED)
+    type.__setattr__(cls, "__bsonic_trusted__", (validator, made))
+    return made
+
+
+def _without_input_check(node: Any, check: Callable[..., Any]) -> Any:
+    """A core schema without bsonic's check of input keys, ``check`` (of every model it holds).
+
+    Only the dicts and lists on the way to a check are copied: the rest (default values among
+    them, which may be of a subclass of ``dict``) are the schema's own objects.
+    """
+    if isinstance(node, list):
+        entries = [_without_input_check(entry, check) for entry in node]
+        return node if all(made is entry for made, entry in zip(entries, node, strict=True)) else entries
+    if not isinstance(node, dict):
+        return node
+    if node.get("type") == "function-before":
+        function = node.get("function")
+        if isinstance(function, dict) and getattr(function.get("function"), "__func__", None) is check:
+            return _without_input_check(node["schema"], check)
+    values = {key: _without_input_check(value, check) for key, value in node.items()}
+    return node if all(values[key] is value for key, value in node.items()) else values
+
+
+def _builds_separate_validators() -> bool:
+    """Whether pydantic-core builds validators that reuse no class's (``_use_prebuilt``: pydantic 2.13 on)."""
+    try:
+        SchemaValidator({"type": "any"}, None, _use_prebuilt=False)
+    except TypeError:
+        return False
+    return True
+
+
+#: Whether reads of models validate with a validator of their own (:func:`_trusted_validator`).
+_SEPARATE_READ_VALIDATORS: Final = _builds_separate_validators()
 
 
 def _inexact(cls: type[BaseModel], options: ModelOptions) -> list[str]:
@@ -1329,7 +1389,11 @@ def build_schema(cls: type) -> Schema:
             entity=(entity_key, options.entity) if is_model and options.entity is not None else None,
             pydantic=(
                 exact,
-                _trusted_validator(cls),
+                # Exact models are validated only embedded in a read that validates: their class's
+                # validator spares them building another.
+                functools.partial(cls.__pydantic_validator__.validate_python, context=_TRUSTED)
+                if exact
+                else _trusted_validator(cls),
                 [*(inputs[spec.name] for spec in specs), *(spec.name for spec in computed)],  # never read
                 extra_allow,
                 PydanticValidationError,

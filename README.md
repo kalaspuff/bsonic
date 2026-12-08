@@ -212,15 +212,15 @@ same server, with documents of 10 fields and an embedded document:
 
 | | bsonic models | bsonic + pydantic | PyMongo dicts | PyMongo + dataclasses | PyMongo + pydantic |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| get one by id | 81 µs | 82 µs | 136 µs | 138 µs | 142 µs |
-| find 100 | 265 µs | 297 µs | 335 µs | 456 µs | 522 µs |
-| find 10,000 | 20.6 ms | 30.2 ms | 26.1 ms | 41.6 ms | 60.6 ms |
-| find 100,000 | 239 ms | 362 ms | 336 ms | 500 ms | 1,005 ms |
-| insert one | 81 µs | 87 µs | 127 µs | 145 µs | 136 µs |
-| insert 1,000 in one call | 6.6 ms | 8.3 ms | 3.8 ms | 11.9 ms | 7.5 ms |
+| get one by id | 80 µs | 80 µs | 137 µs | 140 µs | 142 µs |
+| find 100 | 263 µs | 295 µs | 336 µs | 459 µs | 524 µs |
+| find 10,000 | 20.3 ms | 30.0 ms | 25.9 ms | 41.5 ms | 61.1 ms |
+| find 100,000 | 239 ms | 369 ms | 339 ms | 503 ms | 1,019 ms |
+| insert one | 81 µs | 88 µs | 126 µs | 144 µs | 136 µs |
+| insert 1,000 in one call | 6.5 ms | 8.7 ms | 3.8 ms | 11.8 ms | 7.5 ms |
 
 "bsonic + pydantic" reads `bsonic.PydanticModel`s that bsonic builds as `model_construct()` does
-(those that pydantic validates on reads take 616 ms for 100,000); writes include building the
+(those that pydantic validates on reads take 499 ms for 100,000); writes include building the
 objects, which bsonic's models and pydantic's check as they are made.
 
 Against the other ODMs, on the same documents and server, client CPU per call (the
