@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+**Upgrading from 0.4.0.** Check these (details below, under "Changes in behaviour"):
+
+- **A codec field that defaults to `None` declares `None` in its type**
+  ([#319](https://github.com/kalaspuff/bsonic/issues/319)): `due: Moment = None` (pydantic) or
+  `due: Attr[Moment] = field(default=None)` of a type stored by a codec is refused when the class is
+  created, and so is a pydantic field of a type bsonic stores as pydantic dumps it or as a secret
+  (`website: HttpUrl = None`, `email: EmailStr = None`, `password: SecretStr = None`); write
+  `Moment | None` (`HttpUrl | None`).
+
 ### Features
 
 - **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
@@ -54,6 +63,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the values (type checkers and bsonic refuse a float into an `int` field, or a value that may be
   `None` into a required one), and its bounds become guards. The in-memory MongoDB runs
   pipeline-style updates. See [Computed updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#computed-updates).
+
+### Changes in behaviour
+
+- **A codec field whose default is `None` must allow `None`**: a field stored by a codec (its own,
+  or its type's) whose default was `None` while its type did not allow `None` was accepted when the
+  codec's `validate()` or the type's pydantic schema took `None`, and a write then handed `None` to
+  the codec's `encode()`, which failed with whatever it raised (`'NoneType' object has no attribute
+  ...`), far from the declaration; a pydantic field of a type bsonic stores as pydantic dumps it
+  (`website: HttpUrl = None`, `EmailStr`, `SecretStr`) failed the same way (`expected str, got
+  NoneType`). Such a class is now refused when it is created, with a message that says to declare
+  `X | None`, which stores `None` as `null`
+  ([#319](https://github.com/kalaspuff/bsonic/issues/319)).
 
 ### Bug fixes
 
