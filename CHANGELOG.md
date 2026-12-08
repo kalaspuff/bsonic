@@ -17,6 +17,17 @@ the target's ids may be text (`$lookup` would compare them with the collation). 
 what to do instead ([#282](https://github.com/kalaspuff/bsonic/pull/282),
 [#280](https://github.com/kalaspuff/bsonic/pull/280)).
 
+### Features
+
+- **`bsonic ensure-indexes`, the deployment step of indexes in one line**:
+  `bsonic ensure-indexes myapp.models` (or `python -m bsonic ensure-indexes`) imports the modules
+  (`bsonic.import_models()`) and creates the indexes their models declare; `--plan` prints what it
+  would do, `--verify` checks them (`--strict`: every one), and `--modify` changes a TTL in place.
+  It takes the connection string from `--uri` or `MONGODB_URI`, never prints its password, and exits
+  0 when in sync, 1 when something differs and 2 when it cannot run. The deployment guide shows it,
+  and the start-up check that catches `(MissingIndexError, IndexConflictError)`
+  ([#252](https://github.com/kalaspuff/bsonic/issues/252)).
+
 ### Performance
 
 - **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`

@@ -71,6 +71,9 @@ CONFIGURATION: dict[str, Any] = {
     "`bsonic.testing.inject_fault(...)`": bsonic.testing.inject_fault,
 }
 
+#: The section of docs/reference/configuration.md that lists the commands and options of the `bsonic` command.
+COMMAND_SECTION = "The `bsonic` command"
+
 Check = Callable[[], Iterator[str]]
 CHECKS: list[Check] = []
 
@@ -146,8 +149,40 @@ def configuration_reference() -> Iterator[str]:
                 yield f"docs/reference/configuration.md section {section} does not document `{name}`"
         for name in sorted(documented - set(names)):
             yield f"docs/reference/configuration.md section {section} documents unknown parameter `{name}`"
-    for section in sorted(set(docs) - set(CONFIGURATION) - {""}):
+    for section in sorted(set(docs) - set(CONFIGURATION) - {COMMAND_SECTION, ""}):
         yield f"docs/reference/configuration.md section {section} is not checked: add it to CONFIGURATION"
+
+
+@check
+def command_reference() -> Iterator[str]:
+    """Every command and long option of `bsonic` (python/bsonic/__main__.py) is in the reference, and no other."""
+    import argparse
+
+    from bsonic.__main__ import _parser
+
+    text = sections(read("docs/reference/configuration.md")).get(COMMAND_SECTION)
+    if text is None:
+        yield f"docs/reference/configuration.md has no section {COMMAND_SECTION}"
+        return
+    where = f"docs/reference/configuration.md section {COMMAND_SECTION}"
+    commands = next(action for action in _parser()._actions if isinstance(action, argparse._SubParsersAction))
+    options: dict[str, set[str]] = {}
+    for name, parser in commands.choices.items():
+        if f"| `bsonic {name}" not in text:
+            yield f"{where} does not list the command `bsonic {name}`"
+        for action in parser._actions:
+            for option in action.option_strings:
+                if option.startswith("--") and option != "--help":
+                    options.setdefault(option, set()).add(name)
+    documented = {
+        option: set(re.findall(r"`([a-z-]+)`", of))
+        for option, of in re.findall(r"^\| `(--[a-z-]+)` \| ([^|]+) \|", text, re.MULTILINE)
+    }
+    for option, names in sorted(options.items()):
+        if documented.get(option) != names:
+            yield f"{where} does not document `{option}` of {', '.join(sorted(names))}"
+    for option in sorted(set(documented) - set(options)):
+        yield f"{where} documents unknown option `{option}`"
 
 
 @check
