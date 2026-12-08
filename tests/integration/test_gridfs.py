@@ -10,7 +10,7 @@ import os
 import sysconfig
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -59,7 +59,7 @@ async def test_files_of_every_size_go_up_and_come_back(
 async def test_files_documents_and_chunks_are_those_of_the_specification(
     bucket: bsonic.GridFSBucket[bsonic.ObjectId],
 ) -> None:
-    before = datetime.now(UTC).replace(microsecond=0)
+    before = datetime.now(UTC) - timedelta(seconds=1)
     file_id = await bucket.upload(
         "ada.png", data(CHUNK + 10), metadata={"user": "ada", "tags": ["a"]}, chunk_size=CHUNK
     )
@@ -67,7 +67,7 @@ async def test_files_documents_and_chunks_are_those_of_the_specification(
     assert list(stored) == ["_id", "length", "chunkSize", "uploadDate", "filename", "metadata"]
     assert stored["_id"] == file_id
     assert (stored["length"], stored["chunkSize"], stored["filename"]) == (CHUNK + 10, CHUNK, "ada.png")
-    assert before <= stored["uploadDate"] <= datetime.now(UTC)
+    assert before <= stored["uploadDate"] <= datetime.now(UTC) + timedelta(seconds=1)  # room for clocks (#205)
     assert stored["metadata"] == {"user": "ada", "tags": ["a"]}
     chunks = await bucket.chunks.find({}, sort={"n": 1}).to_list()
     assert [list(chunk) for chunk in chunks] == [["_id", "files_id", "n", "data"]] * 2
