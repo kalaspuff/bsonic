@@ -109,7 +109,8 @@ they cascade to is deleted, references are set to `None` or pulled, and then eac
 looks for a document that still refers to what was deleted. So a transaction that deletes an
 author and the contract that denies it commits, and one that leaves the contract is refused:
 `TransactionCanceledError`, whose `.errors` holds the `ReferencedError` of the delete
-(`"ConditionalCheckFailed"`). `rules=False` deletes without them.
+(`"ConditionalCheckFailed"`), as is a delete whose cascades delete more documents than its
+`max_cascade=` (10,000 by default; `None` for no bound). `rules=False` deletes without them.
 
 ### Checks
 

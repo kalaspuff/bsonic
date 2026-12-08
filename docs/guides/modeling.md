@@ -734,6 +734,30 @@ document the call deletes, not for the documents of a cascade (deleted by filter
 `delete_many()` deletes). The commands of the rules are seen by `bsonic.collect()`, events and
 OpenTelemetry as the delete's.
 
+**Cascades are bounded.** One delete's cascades may delete at most 10,000 documents, at every
+level together (the documents the call names, the filter's of a `delete_many()`, do not count). A
+delete whose cascades would delete more raises `ReferencedError`, naming the rule whose cascade
+reached the bound, and deletes nothing, so that a rule declared by mistake (a `"cascade"` meant as
+`"nullify"`), or a delete of the wrong document, cannot empty a collection. Every delete takes
+`max_cascade=`: a larger bound, `None` for none (a delete meant to take everything below it, such
+as a tenant's), or `0` for a delete that may cascade to nothing. Without a transaction
+(`atomic=False`), or in a transaction of the application's, a delete reads the ids of everything
+its cascades delete before it writes anything, and refuses before any write; in the transaction
+bsonic opens, a cascade whose documents no rule refers to deletes by its filter alone and counts
+what it deleted, and a refusal aborts the transaction
+([ADR 0046](../adr/0046-a-bound-on-the-documents-a-cascade-deletes.md)):
+
+<!-- check -->
+```python
+octavia = await Author.create(client, name="Octavia")
+await client.model(Book).batch_create([Book(title=f"Vol. {n}", author=bsonic.Ref(octavia)) for n in range(3)])
+try:
+    await octavia.delete(max_cascade=2)
+except bsonic.ReferencedError:  # three books: more than the bound, so nothing was deleted
+    assert await client.model(Book).find(Book.author == bsonic.Ref(octavia)).count() == 3
+await octavia.delete(max_cascade=None)  # no bound: this delete is meant to take them all
+```
+
 **On a standalone server**, which has no transactions, a delete that rules apply to raises
 `UnsupportedTopologyError` before anything runs. `atomic=False` applies them without a
 transaction: the `"deny"` rules are checked first, then the document is deleted, then the other

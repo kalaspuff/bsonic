@@ -669,6 +669,40 @@ async def test_a_cascade_in_a_cycle_deletes_each_document_once(library: bsonic.C
     assert await nodes.get(alone.id) is None
 
 
+async def test_a_delete_whose_cascades_delete_more_than_max_cascade_is_refused(library: bsonic.Client) -> None:
+    shelved = await Shelved(library).make()  # its author's delete cascades to two books (whose ids are read)
+    too_many = r"its cascades delete more than max_cascade=1 documents .*, so nothing was deleted"
+    with pytest.raises(bsonic.ReferencedError, match=too_many):
+        await shelved.author.delete(max_cascade=1)
+    await shelved.untouched()
+
+    async def work(session: bsonic.Session) -> None:  # the application's: refused before anything is sent
+        with pytest.raises(bsonic.ReferencedError, match=too_many):
+            await session.model(Author).delete(shelved.author.id, max_cascade=1)
+
+    await library.run_transaction(work)
+    await shelved.untouched()
+    with pytest.raises(bsonic.TransactionCanceledError) as canceled:
+        async with library.transaction() as tx:
+            tx.delete(shelved.author, max_cascade=1)
+    assert [type(error) for error in canceled.value.errors] == [bsonic.ReferencedError]
+    await shelved.untouched()
+    with pytest.raises(bsonic.ReferencedError, match=too_many):
+        await shelved.author.delete(atomic=False, max_cascade=1)
+    await shelved.untouched()
+    await shelved.author.delete(max_cascade=2)
+    await shelved.applied()
+
+    # A cascade deleted by its filter alone (no rule refers to collars) counts what it deleted.
+    dog = await library.model(Dog).create(Dog(name="rex"))
+    await library.model(Collar).batch_create([Collar(dog=Ref(dog)), Collar(dog=Ref(dog))])
+    with pytest.raises(bsonic.ReferencedError, match=r"max_cascade=1 .* Collar\.dog .* reached 2"):
+        await library.model(Pet).delete(dog.id, max_cascade=1)
+    assert await library.model(Collar).find(Collar.dog == Ref(dog)).count() == 2
+    await library.model(Pet).delete(dog.id, max_cascade=2)
+    assert await library.model(Collar).find(Collar.dog == Ref(dog)).count() == 0
+
+
 async def test_the_rules_of_polymorphic_models_follow_their_entities(library: bsonic.Client) -> None:
     dog = await library.model(Dog).create(Dog(name="rex"))
     cat = await library.model(Cat).create(Cat(name="tom"))

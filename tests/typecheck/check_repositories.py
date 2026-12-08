@@ -288,6 +288,7 @@ class SoftDeleted(bsonic.Model, collection="soft_deleted"):
         rules: bool = True,
         atomic: bool = True,
         returning: Literal[True] = True,
+        max_cascade: int | None = 10_000,
     ) -> Self | None: ...
     @overload
     async def delete(
@@ -297,6 +298,7 @@ class SoftDeleted(bsonic.Model, collection="soft_deleted"):
         rules: bool = True,
         atomic: bool = True,
         returning: Literal[False],
+        max_cascade: int | None = 10_000,
     ) -> bool: ...
     @override
     async def delete(
@@ -306,6 +308,7 @@ class SoftDeleted(bsonic.Model, collection="soft_deleted"):
         rules: bool = True,
         atomic: bool = True,
         returning: bool = True,
+        max_cascade: int | None = 10_000,
     ) -> Self | bool | None:
         self.deleted_at = datetime.now(UTC)
         await self.save(condition=condition)

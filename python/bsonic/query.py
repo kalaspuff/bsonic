@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, overload, override
 
 from bsonic import _core, _joins
+from bsonic._delete_rules import MAX_CASCADE, check_max_cascade
 from bsonic._schema import epoch_millis, is_pydantic, schema_of, subclasses
 from bsonic._utils import count, seconds
 from bsonic.concerns import read_preference_argument
@@ -1134,14 +1135,15 @@ class Query[M: _Persistence]:
             write, hint=self._hint, collation=self._collation, comment=self._comment
         )
 
-    async def delete(self, *, rules: bool = True, atomic: bool = True) -> int:
+    async def delete(self, *, rules: bool = True, atomic: bool = True, max_cascade: int | None = MAX_CASCADE) -> int:
         """Deletes every document the query finds, as :meth:`Repository.delete_many` does, and returns how many.
 
         It runs no instance hooks. A polymorphic subclass's query deletes its own entities only;
         ``hint()``, ``collation()`` and ``comment()`` go with the write. When references to the
         model declare delete rules, it applies them as ``delete_many()`` does: it reads the ids
         it deletes first, in one transaction with the delete (``rules=False`` deletes without
-        them, ``atomic=False`` applies them without a transaction).
+        them, ``atomic=False`` applies them without a transaction, and ``max_cascade`` bounds how
+        many documents their cascades delete: 10,000 by default, ``None`` for no bound).
 
         Example::
 
@@ -1151,9 +1153,12 @@ class Query[M: _Persistence]:
             ValueError: The query has a ``sort()``, ``skip()``, ``limit()``, a projection or any
                 other setting of a read that a delete would ignore (nothing is sent), or no
                 condition (use the repository's ``delete_many(bsonic.raw_filter({}))``).
-            ReferencedError: A reference to a document says ``on_delete="deny"`` (nothing is deleted).
+            ReferencedError: A reference to a document says ``on_delete="deny"``, or the cascades
+                would delete more than ``max_cascade`` documents (nothing is deleted).
             UnsupportedTopologyError: Rules apply, and the server is standalone (say ``atomic=False``).
         """
+        if max_cascade is not MAX_CASCADE:
+            check_max_cascade(max_cascade, "delete")
         self._check_write("delete")
         repository = self._repository
         applied = repository._delete_rules(repository.model_class) if rules else ()
@@ -1167,6 +1172,7 @@ class Query[M: _Persistence]:
                     applied,
                     atomic=atomic,
                     method="delete",
+                    max_cascade=max_cascade,
                     hint=self._hint,
                     collation=self._collation,
                     comment=self._comment,

@@ -1210,7 +1210,7 @@ classes that exist, so an application imports its models as it starts (`bsonic.i
 `delete()`, `find_one_and_delete()`, `delete_many()`, `Query.delete()` and a transaction's
 `tx.delete()` and `tx.delete_many()` apply them in one transaction with the delete (the session's,
 when one is in progress): cascades delete by filter level by level (a document once, so cycles end;
-at most 32 levels), and `"deny"` is checked once everything else was written, so that what the
+at most 32 levels, and at most `max_cascade=` documents, 10,000 by default), and `"deny"` is checked once everything else was written, so that what the
 transaction deletes or changes does not count. A refusal or a failure aborts it: nothing is
 deleted. Batches cannot apply them and refuse before any I/O. `rules=False` deletes without them;
 `atomic=False` applies them without a transaction, for a standalone server, which otherwise raises
