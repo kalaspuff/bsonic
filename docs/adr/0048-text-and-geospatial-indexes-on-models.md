@@ -71,7 +71,9 @@ such a document.
   query is refused when it is built, with the alternative in the message: two text searches, a
   text search under `~`, in `elem_match()`, beside `near()` or with `hint()`; two `near()`, or one
   under `|` or `~`, in `elem_match()`, in `count()`, `join()` or an aggregation's `match()` (all
-  sent as aggregations, where `$near` is refused: `within_distance()` finds the same documents);
+  sent as aggregations, where `$near` is refused: on fields of points `within_distance()` finds
+  the same documents, and on lines and polygons, which it finds only when they lie inside the
+  circle, a `$geoNear` stage does), and pages ordered by it (without a `sort()`);
   a sort or projection of the text score without a text search, a page ordered by it, and an
   aggregation whose text search is not its first stage. Whether the collection has the index a
   condition needs is left to the server, whose error says so, since an index may also be created

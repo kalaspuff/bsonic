@@ -928,9 +928,14 @@ class Path[T]:
         (``bsonic.Index(bsonic.geosphere("location"))``).
 
         A query has one ``near()``, at the top of its filter or under ``&``: never under ``|`` or
-        ``~``, in ``elem_match()``, beside ``bsonic.text_search()``, or in a ``count()`` or a
-        ``join()``, which MongoDB sends as an aggregation where ``$near`` is refused; count with
-        :meth:`within_distance`, which is the same set of documents without the order.
+        ``~``, in ``elem_match()``, beside ``bsonic.text_search()``, in a ``count()`` or a
+        ``join()`` (which MongoDB sends as an aggregation, where ``$near`` is refused), or in pages
+        without a ``sort()``. On a field of points, :meth:`within_distance` finds the same
+        documents as ``max_distance=``, without the order, and goes in all of those (``~`` of it
+        for ``min_distance=``). On lines and polygons it does not: ``near()`` finds a shape that
+        comes within the distance, ``within_distance()`` only one that lies entirely inside it;
+        count or aggregate those with a ``$geoNear`` stage
+        (``aggregate().stage(bsonic.raw_pipeline([{"$geoNear": ...}, ...]))``).
 
         Raises:
             TypeError: The field holds no :mod:`bsonic.geo` values, or ``point`` is no ``geo.Point``.
@@ -973,7 +978,9 @@ class Path[T]:
 
         The distance is on the sphere of MongoDB's radius of the earth (``bsonic.geo.EARTH_RADIUS``,
         6,378.1 km), sent as an angle in radians. Unlike :meth:`near`, it keeps the query's order,
-        combines with ``|`` and ``~``, and counts.
+        combines with ``|`` and ``~``, and counts. A line or a polygon must lie entirely inside the
+        circle, where ``near()`` finds one that comes within the distance: the two find the same
+        documents on fields of points only.
 
         Raises:
             TypeError: The field holds no :mod:`bsonic.geo` values, or ``center`` is no ``geo.Point``.
@@ -2191,7 +2198,8 @@ class _Near(_Field):
         if context.documents is not None:
             raise TypeError(
                 f"{self.path!r}.near() orders a query's documents by distance: it cannot be inside elem_match(), "
-                "pull() or where(); use within_distance()"
+                "pull() or where(); use within_distance() (which finds a line or a polygon only when it lies inside "
+                "the distance)"
             )
         return super()._compile(context)
 
@@ -2316,7 +2324,7 @@ class _Or(Condition):
         if any(_has(part, _Near) for part in self.parts):
             raise TypeError(
                 "near() orders a query's documents by distance, and MongoDB takes it at the top of a filter or under "
-                "& only: use within_distance() under |"
+                "& only: on a field of points, within_distance() finds the same documents and goes under |"
             )
         parts = [_compile(part, context) for part in self.parts]
         if any(_is_operators(part) for part in parts):
@@ -2346,7 +2354,10 @@ class _Not(Condition):
                 "(text_search('coffee -decaf'))"
             )
         if _has(inner, _Near):
-            raise TypeError("near() cannot be under ~ (or not_()): use ~path.within_distance(center, meters)")
+            raise TypeError(
+                "near() cannot be under ~ (or not_()): on a field of points, ~path.within_distance(center, meters) "
+                "finds the documents further than the distance"
+            )
         if isinstance(inner, _Or):
             parts = [_compile(part, context) for part in inner.parts]
             if any(_is_operators(part) for part in parts):

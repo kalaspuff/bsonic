@@ -1072,7 +1072,10 @@ def test_text_search_refuses_what_mongodb_would(make: Any, error: type[Exception
             "cannot be inside elem_match(), pull() or where()",
         ),
         (lambda: bsonic.text_search("a") & Venue.location.near(CENTER), "no text_search() and near() in one query"),
-        (lambda: Venue.location.near(CENTER) | (Venue.rating > 1), "use within_distance() under |"),
+        (
+            lambda: Venue.location.near(CENTER) | (Venue.rating > 1),
+            "within_distance() finds the same documents and goes under |",
+        ),
         (lambda: ~Venue.location.near(CENTER), "near() cannot be under ~"),
         (lambda: Venue.location.near(CENTER) & Venue.location.near(CENTER), "a query has one near()"),
         (

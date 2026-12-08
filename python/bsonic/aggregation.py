@@ -805,8 +805,9 @@ class Aggregation[R]:
         text, near = searches((condition,))
         if near:
             raise TypeError(
-                "MongoDB refuses near() in an aggregation's $match: use within_distance() (or a $geoNear stage, "
-                "first, with stage(bsonic.raw_pipeline([...])))"
+                "MongoDB refuses near() in an aggregation's $match: start the aggregation with a $geoNear stage "
+                "(stage(bsonic.raw_pipeline([{'$geoNear': ...}]))), or, on a field of points, match "
+                "within_distance(), which finds the same documents without the order"
             )
         if text and self._stages:
             raise TypeError(

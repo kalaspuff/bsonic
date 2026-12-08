@@ -494,8 +494,10 @@ Text search and places follow MongoDB's rules, checked when built: one `text_sea
 never under `~` (use `-word` in the search), with `hint()` or beside `near()`;
 `sort(bsonic.text_score())` needs one, and takes no pages; in an aggregation
 `match(bsonic.text_search(...))` comes first and `project(Hit, score=bsonic.text_score())` reads the
-score. One `near()` per query, never under `|`/`~`, in `count()`, `join()` or an aggregation: use
-`within_distance(center, meters)` there.
+score. One `near()` per query, never under `|`/`~`, in `count()`, `join()`, an aggregation or pages
+without a `sort()`: on a field of points use `within_distance(center, meters)` there (the same
+documents); on lines and polygons it finds only shapes entirely inside the circle, so use a
+`$geoNear` stage (`aggregate().stage(bsonic.raw_pipeline([{"$geoNear": ...}]))`).
 
 Update actions: `set(v)`, `remove()`, `increment(n)`, `decrement(n)`, `add(n)` (numbers),
 `mul(n)`, `min(v)`, `max(v)`, `append([...])`, `prepend([...])`, `push(*v, slice=, sort=)`,

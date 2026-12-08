@@ -87,8 +87,9 @@ _RAW: Final[Any] = object()
 
 #: Why a query with near() takes no join(): the join's read is an aggregate.
 _NEAR_JOINED: Final = (
-    "join() reads through an aggregation, where MongoDB refuses near(): use within_distance() (and sort by "
-    "the documents' distance in Python), or aggregate()"
+    "join() reads through an aggregation, where MongoDB refuses near(): on a field of points, use "
+    "within_distance() (and sort by distance in Python); on lines and polygons, an aggregation that starts with "
+    "a $geoNear stage (aggregate().stage(bsonic.raw_pipeline([{'$geoNear': ...}])).lookup(...))"
 )
 
 # BSON types that MongoDB sorts as one (numbers compare by value, whatever their type).
@@ -874,6 +875,11 @@ class Query[M: _Persistence]:
             TypeError: A sort field may hold values of several kinds, arrays, or secrets.
         """
         model = self._repository.model_class
+        if not self._sort and searches(self._given)[1]:
+            raise TypeError(
+                "pages follow the order of fields, and near() orders by distance: read the nearest with limit() and "
+                "skip(), or give the query a sort() of fields, which replaces near()'s order as MongoDB's does"
+            )
         keys: list[tuple[str, int, Path[Any] | None]] = []
         for key in self._sort:
             if isinstance(key, TextScore):
@@ -1081,12 +1087,15 @@ class Query[M: _Persistence]:
 
         Raises:
             TypeError: The query has a ``near()``, which MongoDB refuses in the aggregation that
-                counts: count with ``within_distance()``.
+                counts: on a field of points, count with ``within_distance()``; on lines and
+                polygons, with a ``$geoNear`` stage.
         """
         if searches(self._given)[1]:
             raise TypeError(
-                "count() counts through an aggregation, where MongoDB refuses near(): count the same documents "
-                "with within_distance(center, max_distance)"
+                "count() counts through an aggregation, where MongoDB refuses near(): on a field of points, count "
+                "the same documents with within_distance(center, max_distance); on lines and polygons, which "
+                "within_distance() finds only when they lie inside the distance, count with a $geoNear stage: "
+                "aggregate().stage(bsonic.raw_pipeline([{'$geoNear': {..., 'maxDistance': ...}}, {'$count': 'n'}]))"
             )
         if self._empty():
             return 0

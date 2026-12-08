@@ -82,9 +82,22 @@ def test_a_query_refuses_what_mongodb_refuses_with_searches(client: bsonic.Clien
     assert joined._joins
 
 
+def test_pages_refuse_the_order_of_near(client: bsonic.Client) -> None:
+    query = Cafe.find(client, Cafe.location.near(CENTER, max_distance=500)).page_size(2)
+    message = "pages follow the order of fields, and near() orders by distance"
+    with pytest.raises(TypeError, match=re.escape(message)):
+        query._check_pages()
+    with pytest.raises(TypeError, match=re.escape(message)):
+        query.after("anything")._filter()
+    # A sort of fields replaces near()'s order (as MongoDB's does), and pages follow it.
+    assert query.sort(Cafe.rating.desc())._check_pages()[0][0] == "rating"
+
+
 async def test_count_refuses_near_and_counts_within_distance() -> None:
     async with memory_client() as client:
-        with pytest.raises(TypeError, match=re.escape("count the same documents with within_distance(")):
+        with pytest.raises(
+            TypeError, match=re.escape("on a field of points, count the same documents with within_distance(")
+        ):
             await Cafe.find(client, Cafe.location.near(CENTER, max_distance=100)).count()
 
 
