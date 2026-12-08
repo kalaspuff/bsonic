@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Annotated, override
 
 import pydantic
@@ -471,3 +473,44 @@ async def test_a_stored_property_of_a_reference_is_joined(models: bsonic.Client)
     await SubLease.create(models, tenant=Ref(ann))
     leases = await Lease.find(models).fetch(SubLease.payer).all()
     assert [lease.payer.value for lease in leases] == [ann, ann]
+
+
+class Day(bsonic.Model, collection="qr_days"):
+    day: Attr[datetime] = bsonic.id_field()
+    label: Attr[str] = field(default="")
+
+
+class Price(bsonic.Model, collection="qr_prices"):
+    amount: Attr[Decimal] = bsonic.id_field()
+
+
+class Digest(bsonic.Model, collection="qr_digests"):
+    value: Attr[bytes] = bsonic.id_field()
+
+
+class Entry(bsonic.Model, collection="qr_entries"):
+    number: Attr[int] = field(default=0)
+    day: Attr[Ref[Day] | None] = field(default=None)
+    price: Attr[Ref[Price] | None] = field(default=None)
+    digests: Attr[list[Ref[Digest]]] = field(default_factory=list)
+
+
+async def test_fetch_loads_targets_whose_ids_are_stored_in_another_form(models: bsonic.Client) -> None:
+    day = await Day.create(models, day=datetime(2026, 1, 2, tzinfo=UTC), label="d")
+    price = await Price.create(models, amount=Decimal("1.50"))
+    digest = await Digest.create(models, value=b"\x01\x02")
+    entry = await Entry.create(
+        models, number=1, day=Ref(day), price=Ref(price), digests=[Ref(digest), Ref(Digest, b"\x03")]
+    )
+    await bsonic.fetch_refs([entry.day, entry.price, *entry.digests])
+    assert entry.day is not None
+    assert entry.price is not None
+    assert (entry.day.value, entry.price.value) == (day, price)
+    assert [ref.value for ref in entry.digests] == [digest, None]
+    paths = (Entry.day, Entry.price, Entry.digests)
+    for query in (Entry.find(models).fetch(*paths), Entry.find(models).join(Entry.day).fetch(*paths)):
+        (read,) = await query.all()
+        assert read.day is not None
+        assert read.price is not None
+        assert (read.day.value, read.price.value) == (day, price)
+        assert [ref.value for ref in read.digests] == [digest, None]

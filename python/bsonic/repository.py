@@ -139,6 +139,60 @@ def _unknown_value(cls: type, name: str, error: KeyError) -> str:
     )
 
 
+def _read_defaults(instances: list[Any], fields: tuple[bool, frozenset[str]]) -> None:
+    """Gives the fields that a projection read and the documents lack their defaults, as a whole read does.
+
+    A partial decode leaves every field a document lacks empty (not read); those the projection
+    asked for are absent from the document itself (a ``None`` that ``store_none=False`` left out,
+    a document written before the field existed). A default that reads the earlier fields gets those
+    the instance has, and the field stays unread when it needs one the projection left out. The
+    stored values of the defaults join the bytes the instance read, so that writes compare with
+    them as with what a whole read decodes, and leave them out.
+    """
+    include, keys = fields
+    found: dict[type, list[tuple[Any, tuple[str, ...]]]] = {}
+    for instance in instances:
+        cls = type(instance)
+        defaults = found.get(cls)
+        if defaults is None:
+            # The read fields with a default, once per class, each with the names of the fields before it.
+            defaults = found[cls] = []
+            names: list[str] = []
+            for spec in _schema(instance).fields.values():
+                if (
+                    (spec.stored in keys) == include
+                    and spec.role not in ("computed", "id")
+                    and spec.missing[0] in ("value", "factory", "factory_values")
+                ):
+                    defaults.append((spec, tuple(names)))
+                names.append(spec.name)
+        if not defaults:
+            continue
+        added: dict[str, Any] = {}
+        for spec, before in defaults:
+            if _get(instance, spec.name) is not MISSING:
+                continue
+            how, payload = spec.missing
+            if how == "value":
+                value = payload
+            elif how == "factory":
+                value = payload()
+            else:
+                earlier = {name: value for name in before if (value := _get(instance, name)) is not MISSING}
+                try:
+                    value = payload(earlier)
+                except KeyError:  # the default reads a field that the projection left out
+                    continue
+            object.__setattr__(instance, spec.name, value)
+            if value is not None or not spec.omit_none:
+                added[spec.stored] = spec.type.encode(value, f"{cls.__name__}.{spec.name}")
+        raw = _get(instance, "_bsonic_raw")
+        if added and isinstance(raw, bytes):
+            elements = bytes(_core.encode(added))[4:-1]
+            body = raw[4:-1] + elements
+            object.__setattr__(instance, "_bsonic_raw", (len(body) + 5).to_bytes(4, "little") + body + b"\x00")
+
+
 def _model_of_class(cls: type) -> type | None:
     """The model of a repository class: its ``model``, or ``M`` of a ``Repository[M]`` base."""
     for klass in cls.__mro__:
@@ -1038,12 +1092,19 @@ class Repository[M: _Persistence]:
         object.__setattr__(instance, "_bsonic_raw", None if read & _READ_ONLY else data)
         return instance
 
-    def _load_batch(self, batch: RawBatch, policy: DecodeErrorPolicy, read: int = 0) -> list[M]:
+    def _load_batch(
+        self,
+        batch: RawBatch,
+        policy: DecodeErrorPolicy,
+        read: int = 0,
+        fields: tuple[bool, frozenset[str]] | None = None,
+    ) -> list[M]:
         """The documents of a batch as bound instances, those that do not fit handled by ``policy``.
 
         ``read``: how the query read them (``_PARTIAL``: a projection left fields out, which stay
         empty; ``_READ_ONLY``: the instances keep no copy of their bytes), kept in their
-        ``_bsonic_read`` slot.
+        ``_bsonic_read`` slot. ``fields``: the projection of a partial read (``Query._fields``), whose
+        fields a document lacks read as their defaults, as a whole read gives them.
         """
         if read:
             options: dict[str, Any] = {
@@ -1063,6 +1124,8 @@ class Repository[M: _Persistence]:
             instances = _core.decode_models(self._plan, batch, errors=failures, **options)
             if failures:
                 instances = self._recover(batch, instances, dict(failures), policy, read)
+        if fields is not None and read & _PARTIAL:
+            _read_defaults(instances, fields)
         if self._loading():
             _after_loads(instances, self)
         return instances
@@ -2097,11 +2160,13 @@ class Repository[M: _Persistence]:
         if write.upsert:
             given: set[str] = {"_id"}
             partial: dict[str, str] = {}
+            nulls: set[str] = set()
             for part in (*write.conditions, write.shard or {}):
-                whole, parts = _equalities(part, kind)
+                whole, parts, empty = _equalities(part, kind)
                 given |= whole
                 partial.update(parts)
-            self._complete(write.update, write.cls, kind, instance, frozenset(given), partial)
+                nulls |= empty
+            self._complete(write.update, write.cls, kind, instance, frozenset(given), partial, frozenset(nulls))
         return write
 
     def _check_unwritten(self, write: _Prepared, queued: Container[int] | None) -> None:
@@ -2257,6 +2322,7 @@ class Repository[M: _Persistence]:
         instance: Any,
         given: frozenset[str],
         partial: Mapping[str, str] | None = None,
+        nulls: frozenset[str] = frozenset(),
     ) -> None:
         """Completes an upsert's update: what an insert needs and the actions leave alone, by ``$setOnInsert``.
 
@@ -2281,6 +2347,9 @@ class Repository[M: _Persistence]:
         touched: set[str] = set(given)
         set_whole: set[str] = set()
         schema = kind.schema
+        # MongoDB copies an equality with None into the insert as a null: a field that leaves None
+        # out has no key then (and documents that match keep none).
+        removed = [key for key in sorted(nulls) if not any(key in fields for fields in update.values())]
         for operator, fields in update.items():
             for key in fields:
                 top, dot, rest = key.partition(".")
@@ -2304,6 +2373,8 @@ class Repository[M: _Persistence]:
                     f"the condition on {key} would create {top} as part of its value; set {top} whole with an "
                     "action, put an equality on the whole field in the filter, or create the document first"
                 )
+        if removed:
+            update.setdefault("$unset", {}).update(dict.fromkeys(removed, ""))
         inserts: dict[str, Any] = {}
         known: dict[str, Any] = {}  # the values of the fields before this one, for defaults that take them
         for spec in schema.fields.values():
@@ -2429,8 +2500,8 @@ class Repository[M: _Persistence]:
             for spec, value in ((kind.created_at, now), (kind.updated_at, now), (kind.version, None)):
                 if spec is not None:
                     inserts[spec.stored] = _token() if value is None else _stamp(spec, value)
-            given, partial = _equalities(document, kind)
-            self._complete(update, model, kind, None, given, partial)
+            given, partial, nulls = _equalities(document, kind)
+            self._complete(update, model, kind, None, given, partial, nulls)
             query = self._scoped(document)
             await self._check_shard_key(query, "get_or_create")
             try:
@@ -2762,8 +2833,8 @@ class Repository[M: _Persistence]:
             guard_filters = [compile_filter(guard, model) for guard, _ in guards]
             query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
             if upsert:
-                given, partial = _equalities(document, kind)
-                self._complete(update, model, kind, None, given, partial)
+                given, partial, nulls = _equalities(document, kind)
+                self._complete(update, model, kind, None, given, partial, nulls)
             await self._check_shard_key(query, "find_one_and_update")
             try:
                 data = await self.collection._find_and_modify_raw(
@@ -2876,8 +2947,8 @@ class Repository[M: _Persistence]:
         guard_filters = [compile_filter(guard, model) for guard, _ in guards]
         query = self._scoped({"$and": [document, *guard_filters]} if guard_filters else document)
         if upsert:
-            given, partial = _equalities(document, kind)
-            self._complete(update, model, kind, None, given, partial)
+            given, partial, nulls = _equalities(document, kind)
+            self._complete(update, model, kind, None, given, partial, nulls)
         return _Prepared(
             "update",
             self,
@@ -3844,28 +3915,33 @@ def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Reposito
     )
 
 
-def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], dict[str, str]]:
+def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], dict[str, str], frozenset[str]]:
     """What an upsert's insert takes from a filter's equalities (``$eq``), which MongoDB copies into it.
 
     Returns:
-        The top-level fields it takes whole, and those it would make of part of their value,
-        with the key that would: a path into an embedded document (``address.city``), or one
-        element of an array field (``tags.contains("x")`` is ``{"tags": {"$eq": "x"}}``). A
-        key of a dict field makes a dict of one key, which is whole.
+        The top-level fields it takes whole, those it would make of part of their value, with
+        the key that would: a path into an embedded document (``address.city``), or one element
+        of an array field (``tags.contains("x")`` is ``{"tags": {"$eq": "x"}}``), and the fields
+        that leave ``None`` out (``store_none=False``) that it would take as nulls. A key of a
+        dict field makes a dict of one key, which is whole.
     """
     whole: set[str] = set()
     partial: dict[str, str] = {}
+    nulls: set[str] = set()
     for key, value in document.items():
         if key == "$and" and isinstance(value, list):
             for part in value:
                 if isinstance(part, dict):
-                    found, parts = _equalities(part, kind)
+                    found, parts, empty = _equalities(part, kind)
                     whole |= found
                     partial.update(parts)
+                    nulls |= empty
         elif not key.startswith("$") and isinstance(value, dict) and "$eq" in value:
             top, dot, rest = key.partition(".")
             spec = kind.schema.by_stored.get(top)
             base = _unwrap(spec.type) if spec is not None else None
+            if not dot and value["$eq"] is None and spec is not None and spec.omit_none:
+                nulls.add(top)
             if dot:
                 if base is not None and base.form == "dict" and "." not in rest:
                     whole.add(top)
@@ -3875,7 +3951,7 @@ def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], 
                 partial.setdefault(top, key)  # an element: MongoDB would store it as the whole array
             else:
                 whole.add(top)
-    return frozenset(whole), partial
+    return frozenset(whole), partial, frozenset(nulls)
 
 
 def _equal_values(document: Mapping[str, Any], *, only: bool = True) -> dict[str, Any] | None:

@@ -334,7 +334,8 @@ async for document in users.find().only(User.email).raw():  # bsonic.RawDocument
   (`ValueError`). They take top-level fields: for part of an embedded document, read the field
   that holds it, or project into a smaller class. A later call replaces an earlier one.
 - A field that was not read raises `bsonic.FieldNotLoadedError`, an `AttributeError` that names
-  it. `save()` writes only the changes to the fields it read (and to fields you assign); the
+  it. A field that was read and that the document lacks (a `None` that `store_none=False` left
+  out, a document written before the field existed) reads as its default, as in a whole read. `save()` writes only the changes to the fields it read (and to fields you assign); the
   others stay as stored. `put()`, `create()` and `copy()` refuse a partial instance, in batches
   and transactions too, since they would store the document without the fields not read;
   `refresh()` and `update()` make it whole. Model validators that read a field not read do not

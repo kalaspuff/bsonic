@@ -719,7 +719,10 @@ await client.model(Author).batch_delete([carl], rules=False)  # its books keep a
 
 **In one transaction.** The delete and its rules run in one transaction (the session's, when the
 delete runs in one): a `"deny"` that holds, or any step that fails, aborts it, and nothing is
-deleted. Cascades go level by level, and delete each document once, so a cycle of references ends;
+deleted. In a transaction of the application's (`client.run_transaction()`,
+`session.start_transaction()`), which the application may go on with and commit after catching the
+error, a delete checks its `"deny"` rules and its depth before it sends anything, with reads in the
+transaction (which see its earlier writes): a refusal leaves the transaction as it was. Cascades go level by level, and delete each document once, so a cycle of references ends;
 a cascade deeper than 32 levels is refused (`ReferencedError`) rather than followed. `"deny"` is
 checked once the rest was written, in the transaction: a transaction of `client.transaction()` that
 deletes an author and the contract that refers to it commits, and one that leaves a reference

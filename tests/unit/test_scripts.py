@@ -575,12 +575,26 @@ def test_the_soak_test_tells_a_steady_state_from_a_leak() -> None:
     soak = load("soak")
 
     def samples(
-        objects: list[int], rss: list[float], in_flight: int = 0, connections: list[int] | None = None
+        objects: list[int],
+        rss: list[float],
+        in_flight: int = 0,
+        connections: list[int] | None = None,
+        threads: list[int] | None = None,
     ) -> list[object]:
         pool = connections or [1] * len(objects)
+        counts = threads or [4] * len(objects)
         return [
             soak.Sample(
-                index * 1000, float(index), rss[index], count, 10 + pool[index], 4, 1, in_flight, 0, pool[index]
+                index * 1000,
+                float(index),
+                rss[index],
+                count,
+                10 + pool[index],
+                counts[index],
+                1,
+                in_flight,
+                0,
+                pool[index],
             )
             for index, count in enumerate(objects)
         ]
@@ -597,3 +611,15 @@ def test_the_soak_test_tells_a_steady_state_from_a_leak() -> None:
     assert soak._check(pooled, 1, bounds) == []
     stuck = samples([40_000, 44_000, 44_000], [50, 60, 60], in_flight=2)
     assert any("calls in flight" in problem for problem in soak._check(stuck, 1, bounds))
+    # The runtime's blocking pool plateaus above the baseline while operations run, and its idle
+    # threads end once they stop (#247): a plateau passes, if the count then falls back.
+    objects, rss = [40_000, 44_000, 44_000, 44_000, 44_000, 44_000, 44_000], [50.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0]
+    plateau = samples(objects, rss, threads=[2, 4, 4, 7, 7, 7, 7])
+    assert soak._check(plateau, 1, bounds, settled=2) == []
+    assert soak._check(plateau, 1, bounds, settled=4) == []
+    assert any("more threads than the fewest" in problem for problem in soak._check(plateau, 1, bounds, settled=7))
+    # Leaked threads that the blocking pool's threads in the baseline would hide.
+    pooled_base = samples(objects, rss, threads=[2, 5, 5, 5, 5, 5, 5])
+    assert any("more threads than the fewest" in problem for problem in soak._check(pooled_base, 1, bounds, 5))
+    climbing = samples(objects, rss, threads=[2, 4, 5, 6, 7, 8, 9])
+    assert any("threads grew at every checkpoint" in problem for problem in soak._check(climbing, 1, bounds, 2))
