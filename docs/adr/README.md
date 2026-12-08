@@ -33,7 +33,7 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0021](0021-unknown-write-outcomes.md) | A write sent without an answer is never sent again: it raises `WriteOutcomeUnknownError`, a cancelled one finishes detached, and a model instance settles it with a read | Accepted, amended by 0027 |
 | [0022](0022-model-change-streams.md) | Model change streams decode raw events by route and entity, join split events, and move their token only past whole changes | Accepted |
 | [0023](0023-model-transactions.md) | Model transactions send prepared writes again rather than run code again, checks write a version, and sessions go where clients go | Accepted |
-| [0024](0024-model-aggregations.md) | Model aggregations are immutable builders whose paths follow the documents of each stage, with results decoded by result models' plans | Accepted, amended by 0025 and 0026 |
+| [0024](0024-model-aggregations.md) | Model aggregations are immutable builders whose paths follow the documents of each stage, with results decoded by result models' plans | Accepted, amended by 0025, 0026 and 0052 |
 | [0025](0025-in-memory-collations.md) | The in-memory MongoDB keeps refusing collations other than the simple one, since a server's come from ICU 57.1 | Accepted |
 | [0026](0026-a-default-client-for-model-calls.md) | A default client for model calls: `bsonic.use(client)` (a scope of the current context) and `bsonic.set_default_client(client)` (process-wide); a client passed explicitly wins | Accepted |
 | [0027](0027-batches-settle-unknown-writes.md) | Batches settle an instance's earlier unknown write before they send its new one, and `WriteOutcomeUnknownError.document` is the document found | Accepted |

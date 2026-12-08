@@ -13,7 +13,7 @@ builder, its fourth pull request.
 
 ## Decision
 
-* **Where a stage takes a path, it takes an expression.** `project(Model, field=expression)` computes
+* **Where a stage takes a path, it takes an expression** (amending [ADR 0024](0024-model-aggregations.md)). `project(Model, field=expression)` computes
   a field of the result model, `group(expression)` (or a mapping of names to paths and
   expressions) groups by its value, and `count()` aside, the accumulators take an expression where
   they take a path: `bsonic.sum(Order.price * Order.qty)`. Their overloads take `Path[V] |
