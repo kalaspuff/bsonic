@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import functools
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -60,7 +60,7 @@ def calls(client: bsonic.Client, operation: str) -> int:
 async def test_create_sets_the_automatic_fields_and_binds_the_instance(models: bsonic.Client) -> None:
     users = models.model(User)
     assert models.model(User) is users
-    before = datetime.now(UTC).replace(microsecond=0)
+    before = datetime.now(UTC) - timedelta(seconds=1)  # room for clocks that disagree (#205)
     ada = await users.create(User(email="ada@example.com", name="Ada"))
     assert ada.is_loaded
     assert ada.created_at == ada.updated_at

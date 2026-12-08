@@ -154,7 +154,9 @@ many = await users.batch_get([id1, id2, id3])  # in the order given; missing one
 
 An id is checked by the id field's type, and sent as `{"_id": {"$eq": id}}`, whatever the field's
 name (`sku: Attr[str] = bsonic.id_field()` makes `users.get("lamp")` read the document whose
-`_id` is `"lamp"`; [The id](modeling.md#the-id)). `batch_get()` sends `$in` for every thousand ids. A sharded model takes the values of its shard key as keywords, so
+`_id` is `"lamp"`; [The id](modeling.md#the-id)). `batch_get()` sends `$in` for every thousand ids. MongoDB compares `Decimal` ids as numbers, so
+`batch_get([Decimal("1.5")])` returns the document stored as `Decimal("1.50")`, and so do
+references to it (`fetch()`, `join()`, `fetch_refs()`). A sharded model takes the values of its shard key as keywords, so
 that the read goes to one shard: `orders.get(order_id, customer_id=customer_id)`
 ([Shard keys](modeling.md#shard-keys)).
 
