@@ -4029,6 +4029,20 @@ def _refuse_unsaved(instance: Any, kind: _Kind, raw: bytes, repository: Reposito
     )
 
 
+def _refuse_expr(document: Mapping[str, Any]) -> None:
+    """Refuses ``$expr`` in an upsert's filter, which MongoDB refuses (a comparison of fields or expressions)."""
+    for key, value in document.items():
+        if key == "$expr":
+            raise TypeError(
+                "an upsert's filter cannot compare fields or expressions ($expr, which MongoDB refuses in the query of "
+                "an upsert): upsert by equalities, or find the document first"
+            )
+        if key in ("$and", "$or", "$nor") and isinstance(value, list):
+            for part in value:
+                if isinstance(part, Mapping):
+                    _refuse_expr(part)
+
+
 def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], dict[str, str], frozenset[str]]:
     """What an upsert's insert takes from a filter's equalities (``$eq``), which MongoDB copies into it.
 
@@ -4039,6 +4053,7 @@ def _equalities(document: dict[str, Any], kind: _Kind) -> tuple[frozenset[str], 
         that leave ``None`` out (``store_none=False``) that it would take as nulls. A key of a
         dict field makes a dict of one key, which is whole.
     """
+    _refuse_expr(document)
     whole: set[str] = set()
     partial: dict[str, str] = {}
     nulls: set[str] = set()

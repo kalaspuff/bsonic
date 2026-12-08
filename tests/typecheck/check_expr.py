@@ -99,3 +99,22 @@ def functions() -> None:
     expr.date_trunc(Order.day, "day")  # type: ignore[call-overload]
     expr.size(Order.name)  # type: ignore[arg-type]
     expr.abs(Order.name)  # type: ignore[arg-type]
+
+
+def comparisons() -> None:
+    assert_type(Order.price * Order.qty > 100, bsonic.Condition)
+    assert_type(Order.price * Order.qty > 99.5, bsonic.Condition)
+    assert_type(Order.shipped_at > Order.paid_at, bsonic.Condition)
+    assert_type(Order.paid_at < Order.shipped_at, bsonic.Condition)
+    assert_type(Order.price >= Order.qty, bsonic.Condition)
+    assert_type(Order.qty <= Order.price, bsonic.Condition)
+    assert_type(Order.discount == Order.price, bsonic.Condition)
+    assert_type(Order.balance > Order.qty, bsonic.Condition)
+    assert_type(Order.shipped_at - Order.paid_at > timedelta(days=2), bsonic.Condition)
+    assert_type(expr.lower(Order.name) == "a", bsonic.Condition)
+    assert_type(expr.year(Order.paid_at) == 2026, bsonic.Condition)
+    assert_type((Order.price - Order.discount) == None, bsonic.Condition)  # noqa: E711
+    assert_type(Order.balance * 2 < Decimal(5), bsonic.Condition)
+    assert_type((Order.qty > 1) & (Order.price > Order.qty), bsonic.Condition)
+    _ = Order.price > Order.name  # type: ignore[operator]
+    _ = Order.paid_at > Order.window  # type: ignore[operator]

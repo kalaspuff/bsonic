@@ -963,6 +963,14 @@ functions of `bsonic.expr` build the other operators ([expressions.md](expressio
   result until `if_null()`, and `str + int`, `str * 2` and `datetime * 2` are refused by pyright,
   mypy and pyrefly, and by bsonic when the expression is built.
 - `expression.to_expression()` is the compiled form, as `condition.to_filter()` is a filter's.
+- A comparison of a path or an expression with another path or expression is a condition,
+  `{"$expr": {op: [left, right]}}` ([ADR 0050](../adr/0050-comparisons-of-fields-as-expr-conditions.md)):
+  `Order.shipped_at > Order.paid_at`, `Order.price * Order.qty > 100`,
+  `expr.lower(User.email) == text`. It keeps the meaning of a filter (`<`, `<=`, `>`, `>=` need
+  both values: `{"$gt": [side, null]}` guards the smaller side where it may be null; `==` and `!=`
+  read missing as null through `$ifNull` where both sides may lack a value), and is refused in
+  `elem_match()`, `pull()`, `where()`, partial index filters and upserts, where MongoDB refuses
+  `$expr`.
 
 ## 5. Reads
 
