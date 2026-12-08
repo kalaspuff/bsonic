@@ -35,7 +35,7 @@ from typing import (
 )
 
 from bsonic import _core
-from bsonic._delete_rules import model_created
+from bsonic._delete_rules import MAX_CASCADE, model_created
 from bsonic._schema import (
     COPY,
     DEFAULT,
@@ -1740,7 +1740,7 @@ async def _delete_instance(instance: Any, /, *args: Any, **options: Any) -> Any:
             f"{name}.delete() of an instance deletes that instance and takes no id: `await instance.delete()`, or "
             f"`await client.model({name}).delete(id)` to delete another document by its id"
         )
-    shard = set(options) - {"condition", "rules", "atomic", "returning"}
+    shard = set(options) - {"condition", "rules", "atomic", "returning", "max_cascade"}
     if shard:
         raise TypeError(f"delete() of an instance got unexpected keyword arguments: {', '.join(sorted(shard))}")
     return await _repository_of(instance, "delete").delete(instance, **options)
@@ -1979,6 +1979,7 @@ class _Persistence:
             rules: bool = True,
             atomic: bool = True,
             returning: Literal[True] = True,
+            max_cascade: int | None = MAX_CASCADE,
         ) -> Self | None: ...
         @overload
         async def delete(
@@ -1988,6 +1989,7 @@ class _Persistence:
             rules: bool = True,
             atomic: bool = True,
             returning: Literal[False],
+            max_cascade: int | None = MAX_CASCADE,
         ) -> bool: ...
         async def delete(
             self,
@@ -1996,18 +1998,22 @@ class _Persistence:
             rules: bool = True,
             atomic: bool = True,
             returning: bool = True,
+            max_cascade: int | None = MAX_CASCADE,
         ) -> Self | bool | None:
             """Deletes the document (``repository.delete``) and returns it as it was, or ``None``.
 
             The delete rules of the references to it (``field(on_delete=...)``) apply with it, in a
             transaction: ``rules=False`` deletes it without them, ``atomic=False`` applies them
-            without a transaction (a standalone server). ``returning=False`` sends ``deleteOne``, which
-            costs less, and returns whether it deleted the document. A delete by id is the
-            repository's: ``await client.model(Model).delete(id)``.
+            without a transaction (a standalone server), and ``max_cascade`` bounds how many
+            documents their cascades delete (10,000 by default; ``None`` for no bound).
+            ``returning=False`` sends ``deleteOne``, which costs less, and returns whether it
+            deleted the document. A delete by id is the repository's:
+            ``await client.model(Model).delete(id)``.
 
             Raises:
                 RuntimeError: No repository read or wrote the instance, and no client is set.
-                ReferencedError: A reference to it says ``on_delete="deny"`` (nothing is deleted).
+                ReferencedError: A reference to it says ``on_delete="deny"``, or its cascades would
+                    delete more than ``max_cascade`` documents (nothing is deleted).
             """
     else:
         delete = _DeleteMethod()

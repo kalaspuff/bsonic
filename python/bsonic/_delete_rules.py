@@ -42,6 +42,10 @@ if TYPE_CHECKING:
 #: and nothing is deleted. A document is deleted once however many paths lead to it, so cycles end.
 MAX_DEPTH: Final = 32
 
+#: How many documents the cascades of one delete may delete by default (``max_cascade=``): more,
+#: and the delete is refused (``ReferencedError``), and nothing is deleted.
+MAX_CASCADE: Final = 10_000
+
 #: Ids per command of a rule: a ``$in`` of each thousand (as ``batch_get()`` reads them).
 _CHUNK: Final = 1000
 
@@ -419,6 +423,24 @@ def describe(rules: Sequence[Rule]) -> str:
     return f"{', '.join(names[:-1])} and {names[-1]} refer to it"
 
 
+def check_max_cascade(value: object, method: str) -> None:
+    """Refuses a ``max_cascade=`` that is not a count of documents or ``None``, before any I/O.
+
+    Raises:
+        TypeError: Not an ``int`` (a ``bool`` is none) or ``None``.
+        ValueError: A negative count.
+    """
+    if value is None:
+        return
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(
+            f"{method}(max_cascade=...) takes how many documents the delete's cascades may delete (an int), or None "
+            f"for no bound, not {type(value).__name__}"
+        )
+    if value < 0:
+        raise ValueError(f"{method}(max_cascade={value}): the bound is a count of documents, 0 or more (or None)")
+
+
 def refuse_batch(model: type, rules: Sequence[Rule], method: str) -> None:
     """Refuses a delete of a batch whose model has rules: a batch cannot apply them.
 
@@ -489,6 +511,8 @@ class _Write:
         send: The write for every one of ``ids``.
         children: For a cascade without a transaction: the repository and the ids of what its
             delete deletes, read afterwards to tell which were kept.
+        counts: For a cascade in a transaction that deletes by its filter without reading the
+            ids: the bound of its delete, which counts what it deleted once sent.
     """
 
     deleted: type
@@ -496,6 +520,19 @@ class _Write:
     make: Callable[[Sequence[Any]], Callable[[], Awaitable[object]]]
     send: Callable[[], Awaitable[object]]
     children: tuple[Repository[Any], Sequence[Any]] | None = None
+    #: A cascade's delete by filter whose documents were not read: what it deletes counts then.
+    counts: tuple[_Budget, Rule, type] | None = None
+
+
+@dataclass(slots=True)
+class _Budget:
+    """How many documents the cascades of one delete deleted, and how many they may (``max_cascade=``)."""
+
+    limit: int | None
+    method: str
+    model: type
+    tag: Any
+    count: int = 0
 
 
 class Applying:
@@ -537,6 +574,8 @@ class Applying:
         #: What the delete being planned is told by (see :meth:`plan`), and the one refused.
         self._tag: Any = None
         self.refused: Any = None
+        #: How many documents the cascades of the delete being planned deleted, and may.
+        self._budget = _Budget(None, method, model, None)
 
     def _repository(self, model: type) -> Repository[Any]:
         session = self.session
@@ -557,20 +596,32 @@ class Applying:
                 new.append(value)
         return new
 
-    async def plan(self, model: type, ids: Sequence[Any], *, method: str | None = None, tag: Any = None) -> None:
+    async def plan(
+        self,
+        model: type,
+        ids: Sequence[Any],
+        *,
+        method: str | None = None,
+        tag: Any = None,
+        max_cascade: int | None = None,
+    ) -> None:
         """Plans the rules of the documents of ``model`` with ``ids`` (which the delete deletes) and of their cascades.
 
         One :class:`Applying` may plan the rules of several deletes (the writes of a transaction):
         ``method`` names each, and ``tag`` is what :attr:`refused` holds when one of its rules
-        refuses it.
+        refuses it. ``max_cascade`` bounds how many documents its cascades delete (``None``: no
+        bound): those read are counted here, and those a cascade in a transaction deletes by its
+        filter without reading them as :meth:`write` sends it.
 
         Raises:
-            ReferencedError: A cascade goes deeper than :data:`MAX_DEPTH`.
+            ReferencedError: A cascade goes deeper than :data:`MAX_DEPTH`, or the cascades delete
+                more documents than ``max_cascade``.
         """
         self.model = model
         if method is not None:
             self.method = method
         self._tag = tag
+        self._budget = _Budget(max_cascade, self.method, model, tag)
         level: list[tuple[type, list[Any]]] = [(model, self.deleting(model, ids))]
         depth = 0
         while level:
@@ -624,10 +675,14 @@ class Applying:
             elif rule.action == "pull":
                 self._add(deleted, part, pull)
             elif not self.ahead and depth < MAX_DEPTH and not rules_for(holder):
-                self._add(deleted, part, delete)  # nothing to follow, nor to leave out of the denies
+                # Nothing to follow, nor to leave out of the denies: what it deletes counts once sent.
+                self._add(deleted, part, delete)
+                if self._budget.limit is not None:
+                    self.writes[-1].counts = (self._budget, rule, holder)
             else:
                 found = await self._ids(repository, condition)
                 new = self.deleting(holder, found)
+                self._count(self._budget, len(new), rule, holder, deleted)
                 if new and depth >= MAX_DEPTH:
                     self.refused = self._tag
                     raise ReferencedError(
@@ -654,6 +709,27 @@ class Applying:
                             )
 
                         self._add(deleted, part, cascade, (repository, found_part) if followed else None)
+
+    def _count(self, budget: _Budget, count: int, rule: Rule, holder: type, deleted: type) -> None:
+        """Counts ``count`` documents that the cascade of ``rule`` deletes, against the bound of their delete.
+
+        Raises:
+            ReferencedError: The cascades of the delete delete more documents than it allows.
+        """
+        budget.count += count
+        limit = budget.limit
+        if limit is None or budget.count <= limit:
+            return
+        self.refused = budget.tag
+        raise ReferencedError(
+            f"{budget.method}() of {_a(budget.model)}: its cascades delete more than max_cascade={limit} documents "
+            f"(the cascade of {rule.where} (on_delete='cascade') reached {budget.count}), so nothing was deleted: "
+            f"say max_cascade= with a larger bound (or None for no bound) to delete them in this one delete, or "
+            f"delete the {holder.__name__} documents that refer to it first",
+            model=holder,
+            field=rule.field,
+            target=deleted,
+        )
 
     def _add(
         self,
@@ -723,7 +799,10 @@ class Applying:
                 else:
                     sending.append(value)
         if sending:
-            await (write.send if sending is write.ids else write.make(sending))()
+            sent = await (write.send if sending is write.ids else write.make(sending))()
+            if write.counts is not None:
+                budget, rule, holder = write.counts
+                self._count(budget, sent if isinstance(sent, int) else 0, rule, holder, write.deleted)
         if write.children is not None:
             # What the cascade was to delete: those still there are kept (also when its write was
             # skipped), and those gone are not, though a write before kept them.
@@ -771,14 +850,15 @@ class Applying:
 
         for deny in self.denies:
             rule, repository, condition = deny.rule, deny.repository, deny.condition
+            excluded = self.deleted.get(collection_root(repository.model_class)) if self.ahead else None
+            few = excluded is not None and 0 < len(excluded) <= _CHUNK
+            if few:
+                condition = and_(condition, repository._id_path.not_in(list(excluded.values())))
             query = stored(repository, condition)
-            if self.ahead:
-                excluded = self.deleted.get(collection_root(repository.model_class))
-                if excluded:
-                    query = stored(repository, and_(condition, repository._id_path.not_in(list(excluded.values()))))
             if not self.transaction:
                 query = query.read_preference("primary")
-            if await query.exists():
+            refers = await (self._refers_besides(query, excluded) if excluded and not few else query.exists())
+            if refers:
                 via = "it" if deny.depth == 0 else f"a {deny.deleted.__name__} that it deletes in cascade"
                 holder = rule.holder()
                 self.refused = deny.tag
@@ -790,6 +870,31 @@ class Applying:
                     field=rule.field,
                     target=deny.deleted,
                 )
+
+    async def _refers_besides(self, query: Query[Any], excluded: dict[bytes, Any]) -> bool:
+        """Whether ``query`` finds a document that the delete does not delete itself (not in ``excluded``).
+
+        A ``$nin`` of what the delete deletes, in every check of every rule and level, would grow
+        with the square of a cascade's size: past a thousand ids, the ids that the check's
+        condition finds are read instead, batch by batch, until one is not among them. Those it
+        reads hold a reference to the documents of this check, so a delete reads each at most
+        once for each check of its rules, as many as their references. A stored ``_id`` that
+        does not fit the model's id type is no id that the delete read: it refuses the delete.
+        """
+        from bsonic.indexes import collection_root
+        from bsonic.query import _value_kind_of
+
+        repository = query._repository
+        kind = _value_kind_of(repository._id_path._type())
+        key = self._key(collection_root(repository.model_class))
+        errors: list[tuple[str, str]] = []
+        async with query._raw_cursor(projection={"_id": 1}, batch_size=_CHUNK + 1) as raw:
+            async for batch in raw:
+                for data in batch.documents():
+                    found = _core.decode_fields(data, lambda _: kind, errors)
+                    if errors or key(found.get("_id")) not in excluded:
+                        return True
+        return False
 
 
 def _a(model: type) -> str:
@@ -835,7 +940,13 @@ def _inside(repository: Repository[Any], session: Session) -> Repository[Any]:
 
 
 async def delete_one(
-    repository: Repository[Any], planned: _Prepared, rules: Sequence[Rule], *, atomic: bool, returning: bool = True
+    repository: Repository[Any],
+    planned: _Prepared,
+    rules: Sequence[Rule],
+    *,
+    atomic: bool,
+    returning: bool = True,
+    max_cascade: int | None = MAX_CASCADE,
 ) -> tuple[bytes | bool | None, _Prepared]:
     """The delete of one document (``repository._plan_delete``) with its rules.
 
@@ -868,7 +979,7 @@ async def delete_one(
         if not data:
             return data  # gone, or its version or condition does not hold: the caller reads why
         applying = Applying(client, session, "delete", write.cls)
-        await applying.plan(write.cls, [write.id_value])
+        await applying.plan(write.cls, [write.id_value], max_cascade=max_cascade)
         await applying.write()
         await applying.check_denies()
         return data
@@ -879,7 +990,7 @@ async def delete_one(
         assert write.filter is not None
         applying = Applying(client, session, "delete", write.cls, ahead=True)
         try:
-            await applying.plan(write.cls, [write.id_value])
+            await applying.plan(write.cls, [write.id_value], max_cascade=max_cascade)
             await applying.check_denies()
         except ReferencedError:
             if await repository.collection._find_one_raw(write.filter, projection={"_id": 1}) is None:
@@ -895,7 +1006,7 @@ async def delete_one(
         assert write.filter is not None
         write.rules_after = True  # an unknown outcome leaves them to the delete that finds it applied
         applying = Applying(client, session, "delete", write.cls)
-        await applying.plan(write.cls, [write.id_value])
+        await applying.plan(write.cls, [write.id_value], max_cascade=max_cascade)
         await applying.check_denies()
         with _sending(write, "delete"):
             data = await _remove(repository.collection, write.filter, returning)
@@ -920,7 +1031,9 @@ async def delete_one(
         raise _unknown_outcome(prepared, "delete", error) from error
     except asyncio.CancelledError:
         if prepared is not None and sent and instance is not None:
-            _remember(prepared)
+            # Cancelled once its commit may have been sent: the core finishes that commit on its
+            # own, and the read that settles the instance's delete waits for it (as _sending marks it).
+            _remember(prepared, cancelled=True)
         raise
     assert prepared is not None
     return data, prepared
@@ -933,6 +1046,7 @@ async def delete_many(
     *,
     atomic: bool,
     method: str,
+    max_cascade: int | None = MAX_CASCADE,
     hint: str | dict[str, Any] | None = None,
     collation: Any = None,
     comment: str | None = None,
@@ -962,7 +1076,7 @@ async def delete_many(
             inside._plan_delete_many(filter), hint=hint, collation=collation, comment=comment
         )
         applying = Applying(client, session, method, model)
-        await applying.plan(model, ids)
+        await applying.plan(model, ids, max_cascade=max_cascade)
         await applying.write()
         await applying.check_denies()
         return count
@@ -973,7 +1087,7 @@ async def delete_many(
         if not ids:
             return 0
         applying = Applying(client, session, method, model, ahead=True)
-        await applying.plan(model, ids)
+        await applying.plan(model, ids, max_cascade=max_cascade)
         await applying.check_denies()
         count = await repository._send_delete_many(
             repository._plan_delete_many(filter), hint=hint, collation=collation, comment=comment
@@ -986,7 +1100,7 @@ async def delete_many(
     if not ids:
         return 0
     applying = Applying(client, session, method, model)
-    await applying.plan(model, ids)
+    await applying.plan(model, ids, max_cascade=max_cascade)
     await applying.check_denies()
     count = 0
     for part in _chunks(ids):  # what was read, and still meets the filter
@@ -1015,6 +1129,7 @@ async def delete_many(
     if count < len(ids):  # some changed since they were read and were kept: only the rules of those it deleted
         try:
             applying = Applying(client, session, method, model)
+            # (No bound: the plan before the delete counted the cascades of every id read, these among them.)
             await applying.plan(model, await _gone(repository, ids))
         except Exception as error:
             if count:
@@ -1051,7 +1166,13 @@ async def _gone(repository: Repository[Any], ids: Sequence[Any]) -> list[Any]:
 
 
 async def find_one_and_delete(
-    repository: Repository[Any], filter: Condition | bool, sort: Any, rules: Sequence[Rule], *, atomic: bool
+    repository: Repository[Any],
+    filter: Condition | bool,
+    sort: Any,
+    rules: Sequence[Rule],
+    *,
+    atomic: bool,
+    max_cascade: int | None = MAX_CASCADE,
 ) -> bytes | None:
     """Deletes the first document that meets ``filter`` (in ``sort`` order) with its rules: its bytes, or ``None``."""
     from bsonic.expressions import _condition, and_, compile_filter
@@ -1073,7 +1194,7 @@ async def find_one_and_delete(
         if data is None:
             return None
         applying = Applying(client, session, method, model)
-        await applying.plan(model, [_id_of(repository, data)])
+        await applying.plan(model, [_id_of(repository, data)], max_cascade=max_cascade)
         await applying.write()
         await applying.check_denies()
         return data
@@ -1089,7 +1210,7 @@ async def find_one_and_delete(
         return None
     found = _id_of(repository, first)
     applying = Applying(client, session, method, model, ahead=users)
-    await applying.plan(model, [found])
+    await applying.plan(model, [found], max_cascade=max_cascade)
     await applying.check_denies()
     try:
         data = await repository.collection._find_and_modify_raw(
