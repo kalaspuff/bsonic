@@ -754,3 +754,34 @@ def test_expressions_read_paths_that_unwind_left_out_as_missing(client: bsonic.C
     assert orders.unwind(Order.lines).match(Order.lines.qty < Order.total).to_pipeline()[-1] == {
         "$match": {"$expr": {"$gt": ["$total", "$lines.qty"]}}
     }
+
+
+class Pushed(bsonic.Document):
+    key: Attr[str | None] = field(stored_name="_id")
+    values: Attr[list[int]] = field(default_factory=list)
+    maybe: Attr[list[int | None]] = field(default_factory=list)
+
+
+def test_pushes_of_expressions_that_may_be_none_need_elements_that_hold_none(client: bsonic.Client) -> None:
+    users = client.model(User).aggregate()
+    # $push adds the null of an expression, where a path's missing value adds nothing.
+    users.group(None, values=bsonic.push(User.age.if_null(0) + 1), maybe=bsonic.push(User.age + 1)).into(Pushed)
+    with pytest.raises(TypeError, match=r"Pushed.values is list\[int\], whose elements cannot be None, and .*if_null"):
+        users.group(None, values=bsonic.push(User.age + 1)).into(Pushed)
+    with pytest.raises(TypeError, match="whose elements cannot be None"):
+        users.group(None, values=bsonic.add_to_set(User.age + 1)).into(Pushed)
+    users.group(None, values=bsonic.push(User.age)).into(Pushed)  # a path: a missing value adds nothing
+    kept = client.model(Order).aggregate().unwind(Order.lines, preserve_empty=True)
+    with pytest.raises(TypeError, match=r"adds None for the documents where Order.lines is empty"):
+        kept.group(None, values=bsonic.push(Order.lines.qty * 2)).into(Pushed)
+    kept.group(None, maybe=bsonic.push(Order.lines.qty * 2)).into(Pushed)
+
+
+def test_upper_lower_and_substr_of_a_missing_string_are_empty(client: bsonic.Client) -> None:
+    kept = client.model(Order).aggregate().unwind(Order.lines, preserve_empty=True)
+    # MongoDB gives "" for a null or missing string: a str field holds it.
+    kept.project(Line, sku=bsonic.expr.upper(Order.lines.sku), qty=Order.lines.qty.if_null(0))
+    kept.project(Line, sku=bsonic.expr.substr(Order.lines.sku, 0, 2), qty=Order.lines.qty.if_null(0))
+    kept.group(bsonic.expr.lower(Order.lines.sku)).into(Named)
+    with pytest.raises(TypeError, match="cannot hold None"):
+        kept.project(Line, sku=Order.lines.sku + "!", qty=Order.lines.qty.if_null(0))

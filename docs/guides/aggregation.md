@@ -299,7 +299,9 @@ Expressions read the fields of the documents at their stage, as paths do: a path
 needs `unwind()` first, and a field that `unwind(preserve_empty=True)` left out of a document reads
 as missing there, which comparisons and projections take into account (a comparison holds only
 where both sides have a value, as in a filter). A `push()` or `add_to_set()` of an expression adds
-its value where it is `None` too, where a path adds nothing for a missing field.
+its value where it is `None` too, where a path adds nothing for a missing field: the list field of
+`into()` then needs elements that hold `None`, or the expression a default (`if_null()`).
+`upper()`, `lower()` and `substr()` of a missing string give `""`, never `None`.
 
 ## Lookups
 

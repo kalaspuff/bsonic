@@ -474,12 +474,17 @@ def _expression(expression: Expression[Any], context: _Shape, what: str) -> Any:
         raise TypeError(message if message.startswith(what) else f"{what}: {message}") from None
 
 
+#: Operators whose value is never null, whatever their operands: "" for a null or missing string.
+_NEVER_NULL: Final = frozenset({"$toUpper", "$toLower", "$substrCP"})
+
+
 def _null_where(value: object, context: _Shape, preserved: frozenset[str]) -> str | None:
     """Where an expression is null although its type says it is not: a path missing because of an earlier stage.
 
     An array that :meth:`Aggregation.unwind` kept documents without elements of (``preserve_empty=True``)
     is missing there, which the paths' types do not say. A default of ``if_null()`` covers its
-    operand, and a condition (of ``cond()``) is true or false.
+    operand, a condition (of ``cond()``) is true or false, and ``upper()``, ``lower()`` and
+    ``substr()`` give ``""`` for a missing string.
     """
     if isinstance(value, Path):
         null = _optional_on(value, context, preserved)
@@ -488,6 +493,8 @@ def _null_where(value: object, context: _Shape, preserved: frozenset[str]) -> st
         info = _info(value)
         return None if info is None or info.nullable else null[0]
     if isinstance(value, Expression):
+        if value._operator in _NEVER_NULL:
+            return None
         children = value._children()
         for child in children[1:] if value._operator == "$ifNull" else children:
             found = _null_where(child, context, preserved)
@@ -557,12 +564,15 @@ class _Fields:
         exact: The documents have these fields and no others (after a group or a projection).
         nulls: Stored name → why its value can be ``None`` where its type says it cannot (the
             ``_id`` of a group by a path through an optional field), for messages.
+        element_nulls: Stored name → why an element of its list can be ``None`` (a ``push()`` of
+            an expression that may be ``None``), for messages.
     """
 
     names: Mapping[str, Accumulator[Any] | TypeSpec | None]
     made_by: str
     exact: bool
     nulls: Mapping[str, str] = _NO_NULLS
+    element_nulls: Mapping[str, str] = _NO_NULLS
 
 
 def _class_fields(cls: type, made_by: str, *, exact: bool) -> _Fields:
@@ -637,6 +647,14 @@ def _check_fit(cls: type, fields: _Fields | None, given: Mapping[str, Any], what
             raise TypeError(
                 f"{what}: {name}.{spec.name} is {spec.type.name}, which cannot hold None, and {null}: declare it "
                 f"as {spec.type.name} | None"
+            )
+        null = next((fields.element_nulls[key] for key in stored if key in fields.element_nulls), None)
+        base = _unwrap(spec.type)
+        element = base.element if base is not None and base.form in _ARRAY_FORMS else None
+        if null is not None and element is not None and not _holds_none(element):
+            raise TypeError(
+                f"{what}: {name}.{spec.name} is {spec.type.name}, whose elements cannot be None, and {null}: give "
+                f"the expression a default with if_null(), or declare the elements as {element.name} | None"
             )
     if keeps and fields.exact and _undeclared(cls) == "forbid":
         known = {key for spec in schema.fields.values() for key in (spec.stored, *spec.info.read_names)}
@@ -910,6 +928,7 @@ class Aggregation[R]:
         what = "group()"
         names: dict[str, Accumulator[Any] | TypeSpec | None] = {}
         nulls: dict[str, str] = {}
+        element_nulls: dict[str, str] = {}
         if by is None:
             key: Any = None
             names["_id"] = None
@@ -960,12 +979,22 @@ class Aggregation[R]:
                 )
             document[_name(name, what)] = accumulator._compile(context, f"group(): {name}=")
             names[name] = accumulator
+            operand = accumulator._operand
+            if isinstance(operand, Expression) and accumulator._operator in ("$push", "$addToSet"):
+                # $push adds the null of an expression, where a path's missing value adds nothing
+                info = _info(operand)
+                if info is not None and info.nullable:
+                    element_nulls[name] = f"{accumulator!r} adds None where the expression is"
+                else:
+                    where = _null_where(operand, context, self._preserved)
+                    if where is not None:
+                        element_nulls[name] = f"{accumulator!r} adds None for the documents where {where}"
         return self._then(
             {"$group": document},
             _shape=None,
             _joined=(),
             _unwound=frozenset(),
-            _fields=_Fields(names, "group()", exact=True, nulls=nulls),
+            _fields=_Fields(names, "group()", exact=True, nulls=nulls, element_nulls=element_nulls),
             _result=None,
         )
 

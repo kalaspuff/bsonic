@@ -38,7 +38,9 @@ builder, its fourth pull request.
 ## Consequences
 
 * `push()` and `add_to_set()` of an expression add its value where it is `None` too, where a path
-  adds nothing for a missing field; their type (`list[V]`) says so when the expression may be `None`.
+  adds nothing for a missing field: `into()` refuses a list field whose elements cannot be `None`
+  where the expression may be (by its type, or by an earlier `unwind(preserve_empty=True)`).
+  `upper()`, `lower()` and `substr()` give `""` for a missing string, and count as never `None`.
 * The in-memory MongoDB evaluates these stages with the operators it implements; date parts,
   `trim()`, `substr()` and `round()` need a server, as in other expressions.
 * Sorting by an expression, and expressions in a query's projection, stay left out (the design's

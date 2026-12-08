@@ -328,6 +328,22 @@ async def test_groups_and_accumulators_compute_expressions(models: bsonic.Client
     ]
 
 
+async def test_what_expressions_give_for_missing_values(models: bsonic.Client) -> None:
+    await people(models)
+    await models.model(User).create(User(name="Nobody"))  # no address
+    # upper() of a missing string is "", and push() of an expression adds its None.
+    cards = (
+        await User.aggregate(models)
+        .match(User.name.is_in(["Ada", "Nobody"]))
+        .sort(User.name)
+        .project(Card, label=expr.upper(User.address.city))
+        .all()
+    )
+    assert cards == [Card(name="Ada", label="LONDON"), Card(name="Nobody", label="")]
+    ages = await User.aggregate(models).sort(User.name).group(None, ages=bsonic.push(User.age + 1)).all()
+    assert ages == [{"_id": None, "ages": [37, None, 73, 86, None]}]
+
+
 async def test_comparisons_after_a_lookup_hold_where_both_sides_have_a_value(models: bsonic.Client) -> None:
     ada, grace, *_ = await people(models)
     orders = models.model(Order)
