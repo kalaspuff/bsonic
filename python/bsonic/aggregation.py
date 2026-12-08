@@ -688,6 +688,10 @@ _MISSING: Final[Any] = object()
 # ---- the builder --------------------------------------------------------------------------------
 
 
+#: Why a pipeline with a text search takes no hint().
+_TEXT_HINTED: Final = "MongoDB takes no hint() in a pipeline with bsonic.text_search(), which uses the text index"
+
+
 class Aggregation[R]:
     """An aggregation pipeline over a model's documents, built with typed paths; immutable, read on demand.
 
@@ -810,7 +814,7 @@ class Aggregation[R]:
                 "call it first"
             )
         if text and self._hint is not None:
-            raise TypeError("MongoDB takes no hint() in a pipeline with bsonic.text_search(), which uses the text index")
+            raise TypeError(_TEXT_HINTED)
         compiled = _compile(condition, self._context())
         return cast("Self", self._then({"$match": compiled}, _searched=self._searched or text))
 
@@ -1186,7 +1190,7 @@ class Aggregation[R]:
         """
         model = self._repository.model_class
         if self._searched:
-            raise TypeError("MongoDB takes no hint() in a pipeline with bsonic.text_search(), which uses the text index")
+            raise TypeError(_TEXT_HINTED)
         if isinstance(index, Index):
             declared = declared_index(model, index)
             if declared is None:

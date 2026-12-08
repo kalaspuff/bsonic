@@ -1050,10 +1050,10 @@ def test_text_search_compiles_to_text_with_its_options() -> None:
 @pytest.mark.parametrize(
     ("make", "error", "message"),
     [
-        (lambda: bsonic.text_search(3), TypeError, "takes the text as a str, got int"),
+        (lambda: bsonic.text_search(3), TypeError, "takes the text as a str, got int"),  # type: ignore[arg-type]
         (lambda: bsonic.text_search("a\0b"), ValueError, "cannot hold NUL"),
-        (lambda: bsonic.text_search("a", language="klingon"), ValueError, "must be a language of MongoDB's text search"),
-        (lambda: bsonic.text_search("a", case_sensitive=1), TypeError, "case_sensitive= takes a bool, got int"),
+        (lambda: bsonic.text_search("a", language="klingon"), ValueError, "must be a language of MongoDB's text"),
+        (lambda: bsonic.text_search("a", case_sensitive=1), TypeError, "case_sensitive= takes a bool, got int"),  # type: ignore[arg-type]
     ],
 )
 def test_text_search_refuses_what_mongodb_would(make: Any, error: type[Exception], message: str) -> None:
@@ -1120,12 +1120,12 @@ def test_geo_conditions_compile_to_geojson_operands() -> None:
 @pytest.mark.parametrize(
     ("make", "error", "message"),
     [
-        (lambda: Venue.name.near(CENTER), TypeError, "Venue.name is str: near() is for fields of bsonic.geo values"),
-        (lambda: Venue.rating.within(SQUARE), TypeError, "within() is for fields of bsonic.geo values"),
-        (lambda: Venue.location.near((1, 2)), TypeError, "near() takes a geo.Point, got tuple"),
-        (lambda: Venue.location.within(CENTER), TypeError, "takes a geo.Polygon or a geo.MultiPolygon, got Point"),
-        (lambda: Venue.location.intersects({"type": "Point"}), TypeError, "takes a bsonic.geo geometry, got dict"),
-        (lambda: Venue.location.within_distance((1, 2), 5), TypeError, "takes a geo.Point, got tuple"),
+        (lambda: Venue.name.near(CENTER), TypeError, "Venue.name is str: near() is for fields of bsonic.geo values"),  # type: ignore[misc]
+        (lambda: Venue.rating.within(SQUARE), TypeError, "within() is for fields of bsonic.geo values"),  # type: ignore[misc]
+        (lambda: Venue.location.near((1, 2)), TypeError, "near() takes a geo.Point, got tuple"),  # type: ignore[arg-type]
+        (lambda: Venue.location.within(CENTER), TypeError, "takes a geo.Polygon or a geo.MultiPolygon, got Point"),  # type: ignore[arg-type]
+        (lambda: Venue.location.intersects({"type": "Point"}), TypeError, "takes a bsonic.geo geometry, got dict"),  # type: ignore[arg-type]
+        (lambda: Venue.location.within_distance((1, 2), 5), TypeError, "takes a geo.Point, got tuple"),  # type: ignore[arg-type]
         (lambda: Venue.location.near(CENTER, max_distance=-1), ValueError, "max_distance= is a distance in meters"),
         (lambda: Venue.location.near(CENTER, min_distance=float("inf")), ValueError, "0 or more, got inf"),
         (lambda: Venue.location.near(CENTER, max_distance=True), TypeError, "takes a number of meters, got bool"),

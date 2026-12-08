@@ -479,6 +479,8 @@ actions; values are checked by the field when they are built.
 | `User.lines.elem_match(Line.sku == "x", Line.qty >= 2)` | `$elemMatch` |
 | `User.email.starts_with(text)`, `.ends_with(text)`, `.contains_text(text)`; case-sensitive, each takes `ignore_case=True` | escaped `$regex`: safe for user input |
 | `User.email.regex("^ada", ignore_case=True)` | `$regex` of a `LiteralString` pattern |
+| `bsonic.text_search("flat white -decaf")`, `.sort(bsonic.text_score())` | `$text` (needs a text index; the search is a value, safe for user input); best first |
+| `Cafe.location.near(point, max_distance=500)`, `.within(polygon)`, `.within_distance(point, 500)`, `.intersects(geometry)` | `$near` (nearest first, meters, 2dsphere index), `$geoWithin`, `$centerSphere`, `$geoIntersects` |
 | `a & b`, `a \| b`, `~a`; `bsonic.and_()`, `or_()`, `not_()` | `$and`, `$or`, `$not`/`$nor` |
 | `bsonic.F("legacy.code")` | an undeclared key (a `LiteralString`) |
 | `bsonic.path(User, name, allow=(User.email, User.age))` | a path chosen by an API client, through an allowlist |
@@ -487,6 +489,13 @@ actions; values are checked by the field when they are built.
 
 A condition is not a `bool`: `and`, `or`, `not` and `if condition` raise `TypeError`.
 `condition.to_filter()` shows the filter (and passes it to a `Collection`).
+
+Text search and places follow MongoDB's rules, checked when built: one `text_search()` per query,
+never under `~` (use `-word` in the search), with `hint()` or beside `near()`;
+`sort(bsonic.text_score())` needs one, and takes no pages; in an aggregation
+`match(bsonic.text_search(...))` comes first and `project(Hit, score=bsonic.text_score())` reads the
+score. One `near()` per query, never under `|`/`~`, in `count()`, `join()` or an aggregation: use
+`within_distance(center, meters)` there.
 
 Update actions: `set(v)`, `remove()`, `increment(n)`, `decrement(n)`, `add(n)` (numbers),
 `mul(n)`, `min(v)`, `max(v)`, `append([...])`, `prepend([...])`, `push(*v, slice=, sort=)`,

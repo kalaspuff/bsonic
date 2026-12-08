@@ -1,0 +1,126 @@
+"""Text search, text scores and geospatial conditions on a real server: what they find, and in which order (#146)."""
+
+from __future__ import annotations
+
+import pytest
+
+import bsonic
+from bsonic import Attr, field, geo
+
+CENTER = geo.Point(10.75, 59.91)
+# About 557 m, 2.8 km and 45 km east of the center.
+NEAR = geo.Point(10.76, 59.91)
+FURTHER = geo.Point(10.80, 59.91)
+FAR = geo.Point(11.5, 60.0)
+AREA = geo.Polygon([(10.74, 59.90), (10.77, 59.90), (10.77, 59.92), (10.74, 59.92), (10.74, 59.90)])
+
+
+class Cafe(bsonic.Model, collection="cafes"):
+    name: Attr[str]
+    about: Attr[str] = field(default="")
+    location: Attr[geo.Point]
+    rating: Attr[float] = field(default=0.0)
+
+    search = bsonic.Index(bsonic.text("name"), bsonic.text("about"), weights={"name": 5})
+    nearby = bsonic.Index(bsonic.geosphere("location"))
+
+
+class Hit(bsonic.Document):
+    name: Attr[str]
+    score: Attr[float]
+
+
+async def cafes(models: bsonic.Client) -> None:
+    await models.ensure_indexes(Cafe)
+    await Cafe.create(models, name="Bean there", about="coffee and cake", location=CENTER, rating=4)
+    await Cafe.create(models, name="Tea house", about="tea, and coffee for guests", location=NEAR, rating=3)
+    await Cafe.create(models, name="Coffee lab", about="coffee, coffee and more coffee", location=FURTHER, rating=5)
+    await Cafe.create(models, name="Café crème", about="croissants", location=FAR, rating=2)
+
+
+def names(found: list[Cafe]) -> list[str]:
+    return [cafe.name for cafe in found]
+
+
+@pytest.mark.server("the in-memory MongoDB refuses $text")
+async def test_text_search_finds_the_matches_best_first(models: bsonic.Client) -> None:
+    await cafes(models)
+    found = await Cafe.find(models, bsonic.text_search("coffee")).sort(bsonic.text_score()).all()
+    assert names(found)[0] == "Coffee lab"  # in its name, weighted 5
+    assert set(names(found)) == {"Coffee lab", "Bean there", "Tea house"}
+    assert names(await Cafe.find(models, bsonic.text_search("coffee -tea")).sort(Cafe.name).all()) == [
+        "Bean there",
+        "Coffee lab",
+    ]
+    assert await Cafe.find(models, bsonic.text_search('"more coffee"')).count() == 1
+    # Diacritics: insensitive by default.
+    assert names(await Cafe.find(models, bsonic.text_search("creme")).all()) == ["Café crème"]
+    assert await Cafe.find(models, bsonic.text_search("creme", diacritic_sensitive=True)).count() == 0
+    assert await Cafe.find(models, bsonic.text_search("COFFEE", case_sensitive=True)).count() == 0
+    # Stemming follows the language: "cakes" finds "cake" in English, not without a language.
+    assert await Cafe.find(models, bsonic.text_search("cakes", language="english")).count() == 1
+    assert await Cafe.find(models, bsonic.text_search("cakes", language="none")).count() == 0
+    # A search that looks like an operator is text.
+    assert await Cafe.find(models, bsonic.text_search('{"$gt": ""}')).count() == 0
+
+
+@pytest.mark.server("the in-memory MongoDB refuses $text")
+async def test_text_scores_sort_and_project_in_aggregations(models: bsonic.Client) -> None:
+    await cafes(models)
+    hits = await (
+        models.model(Cafe)
+        .aggregate()
+        .match(bsonic.text_search("coffee"), Cafe.rating >= 4)
+        .sort(bsonic.text_score())
+        .project(Hit, score=bsonic.text_score())
+        .all()
+    )
+    assert [hit.name for hit in hits] == ["Coffee lab", "Bean there"]
+    assert hits[0].score > hits[1].score > 0
+
+
+@pytest.mark.server("the in-memory MongoDB refuses $text")
+async def test_updates_and_deletes_take_a_text_search(models: bsonic.Client) -> None:
+    await cafes(models)
+    result = await Cafe.find(models, bsonic.text_search("tea")).update(Cafe.rating.set(1.0))
+    assert result.modified_count == 1
+    assert await Cafe.find(models, bsonic.text_search("croissants")).delete() == 1
+
+
+@pytest.mark.server("the in-memory MongoDB refuses $near")
+async def test_near_finds_the_nearest_first_within_its_distances(models: bsonic.Client) -> None:
+    await cafes(models)
+    assert names(await Cafe.find(models, Cafe.location.near(CENTER)).all()) == [
+        "Bean there",
+        "Tea house",
+        "Coffee lab",
+        "Café crème",
+    ]
+    assert names(await Cafe.find(models, Cafe.location.near(CENTER, max_distance=3000)).all()) == [
+        "Bean there",
+        "Tea house",
+        "Coffee lab",
+    ]
+    within = Cafe.location.near(CENTER, min_distance=100, max_distance=3000)
+    assert names(await Cafe.find(models, within, Cafe.rating >= 4).all()) == ["Coffee lab"]
+    assert names(await Cafe.find(models, Cafe.location.near(FAR)).limit(1).all()) == ["Café crème"]
+    assert await Cafe.find(models, Cafe.location.near(CENTER, max_distance=1000)).delete() == 2
+
+
+@pytest.mark.server("the in-memory MongoDB refuses geospatial operators")
+async def test_within_and_intersects_find_the_geometries_in_an_area(models: bsonic.Client) -> None:
+    await cafes(models)
+    assert names(await Cafe.find(models, Cafe.location.within(AREA)).sort(Cafe.name).all()) == [
+        "Bean there",
+        "Tea house",
+    ]
+    assert names(await Cafe.find(models, ~Cafe.location.within(AREA)).sort(Cafe.name).all()) == [
+        "Café crème",
+        "Coffee lab",
+    ]
+    assert await Cafe.find(models, Cafe.location.within(geo.MultiPolygon([AREA]))).count() == 2
+    assert await Cafe.find(models, Cafe.location.intersects(AREA)).count() == 2
+    assert await Cafe.find(models, Cafe.location.within_distance(CENTER, 3000)).count() == 3
+    assert await Cafe.find(models, Cafe.location.within_distance(CENTER, 500)).count() == 1
+    either = Cafe.location.within_distance(FAR, 10) | (Cafe.rating == 5)
+    assert names(await Cafe.find(models, either).sort(Cafe.name).all()) == ["Café crème", "Coffee lab"]

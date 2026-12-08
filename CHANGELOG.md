@@ -33,8 +33,14 @@ method with its overloads adds `max_cascade: int | None = 10_000` to them
   `MultiLineString`, `Polygon`, `MultiPolygon` and `Geometry`: immutable values checked as they are made
   (ranges, closed rings), stored as GeoJSON objects and read back equal, in models, pydantic models and
   documents without a model. The in-memory MongoDB creates text and 2dsphere indexes and refuses the
-  documents a server would refuse for them
-  ([modeling guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/modeling.md#text-and-geospatial-indexes),
+  documents a server would refuse for them. Typed conditions search them: `bsonic.text_search("flat white
+  -decaf", language=..., case_sensitive=..., diacritic_sensitive=...)` with `sort(bsonic.text_score())` and
+  an aggregation's `project(Hit, score=bsonic.text_score())`, and `near(point, min_distance=, max_distance=)`,
+  `within(polygon)`, `within_distance(point, meters)` and `intersects(geometry)` on `bsonic.geo` fields; what
+  MongoDB refuses (two text searches, a text search under `~` or with `hint()`, `near()` under `|`, in a
+  `count()` or an aggregation, ...) is refused when the query is built
+  ([queries guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#text-search-and-places),
+  [modeling guide](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/modeling.md#text-and-geospatial-indexes),
   [ADR 0048](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0048-text-and-geospatial-indexes-on-models.md),
   [#146](https://github.com/kalaspuff/bsonic/issues/146)).
 - **A hook of the client may be a mixin's**: `client.hook(point, Auditable)` takes any class and runs

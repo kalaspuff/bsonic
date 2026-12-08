@@ -58,6 +58,25 @@ such a document.
   duplicate vertices of a loop), which a server applies as it indexes one: tests of such values
   need a server. Unique, TTL and collated ones, and hints of them, are refused by name.
 
+* **Typed conditions, refused where MongoDB refuses them.** `bsonic.text_search(text, language=,
+  case_sensitive=, diacritic_sensitive=)` is a module function, since `$text` searches the
+  collection's one text index rather than a field; its text is a value (MongoDB's search syntax of
+  words, phrases and `-words`, never an operator). `bsonic.text_score()` is a sort key and a value
+  of an aggregation's `project()`. The geospatial conditions are methods of paths of `bsonic.geo`
+  fields: `near(point, min_distance=, max_distance=)`, `within(polygon or multipolygon)`,
+  `within_distance(point, meters)` (`$centerSphere`, meters over MongoDB's radius of the earth,
+  6,378.1 km) and `intersects(geometry)`, all in meters on the sphere. One `near()` serves both
+  `$near` and `$nearSphere`, which find the same documents in the same order for GeoJSON points
+  with a 2dsphere index; legacy pairs and `2d` indexes are not modelled. What MongoDB refuses in a
+  query is refused when it is built, with the alternative in the message: two text searches, a
+  text search under `~`, in `elem_match()`, beside `near()` or with `hint()`; two `near()`, or one
+  under `|` or `~`, in `elem_match()`, in `count()`, `join()` or an aggregation's `match()` (all
+  sent as aggregations, where `$near` is refused: `within_distance()` finds the same documents);
+  a sort or projection of the text score without a text search, a page ordered by it, and an
+  aggregation whose text search is not its first stage. Whether the collection has the index a
+  condition needs is left to the server, whose error says so, since an index may also be created
+  outside the models.
+
 ## Consequences
 
 * A model declares the index its searches need next to its fields, and a deployment step creates

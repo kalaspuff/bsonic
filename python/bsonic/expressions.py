@@ -969,7 +969,7 @@ class Path[T]:
         return _Field(path, (("$geoWithin", {"$geometry": area.to_geojson()}),))
 
     def within_distance(self: _Value[Geometry], center: Point, distance: float) -> Condition:
-        """The documents whose geometry lies within ``distance`` meters of ``center`` (``$geoWithin`` ``$centerSphere``).
+        """The documents whose geometry lies within ``distance`` meters of ``center`` (``$centerSphere``).
 
         The distance is on the sphere of MongoDB's radius of the earth (``bsonic.geo.EARTH_RADIUS``,
         6,378.1 km), sent as an angle in radians. Unlike :meth:`near`, it keeps the query's order,

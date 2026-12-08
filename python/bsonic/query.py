@@ -268,7 +268,9 @@ class Query[M: _Persistence]:
                 key.path._model
                 for key in normalized
                 if isinstance(key, SortKey)
-                and isinstance(key.path, Path) and key.path._root == _ABSOLUTE and key.path._model is not None
+                and isinstance(key.path, Path)
+                and key.path._root == _ABSOLUTE
+                and key.path._model is not None
             ]
             if any(not (issubclass(other, model) or issubclass(model, other)) for other in others):
                 raise TypeError(
