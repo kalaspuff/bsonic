@@ -55,6 +55,15 @@ class Node(bsonic.Model, collection="dr_nodes"):
     parent: Attr[Ref[Node] | None] = field(default=None, on_delete="cascade", index=True)
 
 
+class Series(bsonic.Model, collection="dr_series"):
+    name: Attr[str] = field(default="")
+
+
+class Volume(bsonic.Model, collection="dr_volumes"):
+    series: Attr[Ref[Series]] = field(on_delete="cascade", index=True)
+    sequel_of: Attr[Ref[Volume] | None] = field(default=None, on_delete="deny", index=True)
+
+
 class Pet(bsonic.Model, collection="dr_pets"):
     name: Attr[str] = field(default="")
 
@@ -131,7 +140,7 @@ class Pin(bsonic.Model, collection="dr_pins", repository=PinRepository):
 
 
 MODELS = (
-    *(Author, Book, Review, Shelf, Loan, Prize, Node, Pet, Collar, Owner, Item, Writer, Post),
+    *(Author, Book, Review, Shelf, Loan, Prize, Node, Series, Volume, Pet, Collar, Owner, Item, Writer, Post),
     *(Board, Card, Sticker, Pin),
 )
 
@@ -652,6 +661,49 @@ async def test_a_cascade_follows_its_rules_down_to_the_depth_limit(library: bson
     await deeper[-1].delete()  # from below, it is in reach
     await deeper[0].delete()
     assert await nodes.find(Node.id.is_in([node.id for node in deeper])).count() == 0
+
+
+@pytest.mark.parametrize("where", ["atomic=False", "a session's transaction"])
+async def test_the_deny_checks_of_a_cascade_past_a_thousand_ids_leave_out_what_it_deletes(
+    ready: bsonic.Client, topology: str, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    if where != "atomic=False" and topology == "standalone":
+        pytest.skip("a session's transaction needs a replica set or a sharded cluster")
+    # Past a thousand ids (here 2), a check reads the ids of the documents that refer, rather than
+    # send a $nin of every id the delete deletes: those the cascade deletes do not refuse it.
+    monkeypatch.setattr(bsonic._delete_rules, "_CHUNK", 2)
+    series, volumes = ready.model(Series), ready.model(Volume)
+
+    async def delete(target: Series) -> None:
+        if where == "atomic=False":
+            await series.delete(target, atomic=False)
+            return
+
+        async def work(session: bsonic.Session) -> None:
+            await session.model(Series).delete(target.id)
+
+        await ready.run_transaction(work)
+
+    async def make(owner: Series, count: int) -> list[Volume]:
+        made: list[Volume] = []
+        for _ in range(count):
+            made.append(await volumes.create(Volume(series=Ref(owner), sequel_of=Ref(made[-1]) if made else None)))
+        return made
+
+    one, other = await series.create(Series(name="one")), await series.create(Series(name="other"))
+    await make(one, 7)
+    kept = await make(other, 2)
+    await delete(one)  # every sequel of its volumes is one of them
+    assert await series.get(one.id) is None
+    assert await volumes.find().count() == 2
+
+    third = await series.create(Series(name="third"))
+    mine = await make(third, 7)
+    await volumes.create(Volume(series=Ref(other), sequel_of=Ref(mine[4])))  # another series' sequel
+    with pytest.raises(bsonic.ReferencedError, match=r"Volume.sequel_of refers to a Volume that it deletes in cascade"):
+        await delete(third)
+    assert await series.get(third.id) is not None  # nothing was deleted
+    assert await volumes.find().count() == len(kept) + 7 + 1
 
 
 @pytest.mark.parametrize("atomic", [True, False])
