@@ -419,6 +419,11 @@ impl Index {
         self.plugin.is_some()
     }
 
+    /// Whether this is a text index, of which a collection has one.
+    pub(super) fn is_text(&self) -> bool {
+        matches!(self.plugin, Some(Plugin::Text { .. }))
+    }
+
     /// Whether `other` asks for this index: the same specification.
     pub(super) fn same_spec(&self, other: &Index) -> bool {
         self.spec == other.spec

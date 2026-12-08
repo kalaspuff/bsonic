@@ -407,7 +407,7 @@ class Member(bsonic.Model, collection="members"):
   operators) are checked when the class is created. Text keys `bsonic.text("title")` (on `str` or
   `list[str]` fields, one text index per collection, `weights={"title": 10}`, `default_language=`,
   `language_override=`; a model field stored at the override, `language` by default, must be a
-  `Literal` of MongoDB's languages) and 2dsphere keys `bsonic.geosphere("place")` (on `bsonic.geo`
+  `Literal` of MongoDB's languages, with `store_none=False` if optional) and 2dsphere keys `bsonic.geosphere("place")` (on `bsonic.geo`
   fields) are declared the same way; `2d` and wildcard indexes are created with
   `Collection.create_indexes()`.
 - GeoJSON values: `from bsonic import geo`, fields of `geo.Point`, `geo.Polygon`, `geo.Geometry`

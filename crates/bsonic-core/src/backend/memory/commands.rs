@@ -722,6 +722,16 @@ pub(super) fn add_indexes(state: &mut State, namespace: &Namespace, indexes: Vec
             });
             break;
         }
+        if index.is_text()
+            && let Some(existing) = collection.indexes.iter().find(|existing| existing.is_text())
+        {
+            outcome = Err(Error::server(
+                67,
+                Some("CannotCreateIndex".to_owned()),
+                format!("only one text index per collection allowed, found existing text index \"{}\"", existing.name),
+            ));
+            break;
+        }
         let name = index.name.clone();
         if let Err(error) = collection.add_index(index) {
             outcome = Err(error);

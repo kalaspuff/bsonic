@@ -241,8 +241,9 @@ geo.Polygon([(0, 0), (1, 0), (1, 1)])  # ValueError: the exterior ring needs at 
 
 A geometry is an immutable value, checked as it is made: positions are a longitude from -180 to 180
 and a latitude from -90 to 90, in that order (GeoJSON's, and MongoDB's), as finite numbers, which
-are stored as doubles; a line has two positions or more, and a polygon's rings four or more, the
-last the same as the first (its holes follow its exterior ring: `geo.Polygon(exterior, *holes)`).
+are stored as doubles; a line has two different positions or more, and a polygon's rings four or
+more, three of them different and the last the same as the first (its holes follow its exterior
+ring: `geo.Polygon(exterior, *holes)`).
 Fields take a geometry or its GeoJSON object as a mapping, and a field of `geo.Point` refuses other
 geometries; a read checks the stored value the same way. Positions have two coordinates: an
 altitude is refused, since MongoDB's queries ignore it. MongoDB also checks a polygon's edges on
@@ -1140,8 +1141,9 @@ assert [entry.name for entry in report.created] == ["title_text_body_text_tags_t
   (`"english"` by default, `"none"` for neither).
 - **The language override.** A document names its own language in its `language` field
   (`language_override=` names another): MongoDB refuses to store a document whose value there is no
-  language it knows (`"en-US"`, or a number), so a model field stored there must be a `Literal` of
-  MongoDB's languages, as `language` above.
+  language it knows (`"en-US"`, a number or null), so a model field stored there must be a `Literal`
+  of MongoDB's languages, as `language` above, and an optional one must leave `None` out of the
+  document (`field(default=None, store_none=False)`).
 - **A 2dsphere key** is on a field of `bsonic.geo` values (`geo.Point`, `geo.Geometry`, ...), and
   MongoDB refuses to store a document whose value there is no GeoJSON geometry. A list of them is
   refused: MongoDB would read an array there as one legacy pair of coordinates. A model that stores

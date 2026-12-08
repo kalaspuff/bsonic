@@ -17,7 +17,7 @@ the geospatial conditions of paths query (``near()``, ``within()``, ``intersects
     cafe = Place(name="Café", location=geo.Point(13.4050, 52.5200))  # longitude first, as GeoJSON
 
 Values are immutable and checked when they are made: coordinates are numbers within the ranges of
-longitude (-180 to 180) and latitude (-90 to 90), lines have two positions or more, and the rings
+longitude (-180 to 180) and latitude (-90 to 90), lines have two different positions or more, and the rings
 of polygons are closed (their first position is their last) with four positions or more, three of
 them different, as MongoDB requires. They compare by value, and read back equal to what was written: coordinates are
 stored as doubles. A field of :class:`Geometry` holds any of them. Fields also take a GeoJSON
@@ -99,6 +99,14 @@ def _positions(value: object, what: str, *, least: int) -> tuple[Position, ...]:
         noun = "position" if least == 1 else "positions"
         raise ValueError(f"{what} needs at least {least} {noun}, got {len(positions)}")
     return positions
+
+
+def _line(value: object, what: str) -> tuple[Position, ...]:
+    """A line checked: two positions or more, not all the same (MongoDB drops repeated neighbours first)."""
+    line = _positions(value, what, least=2)
+    if len(set(line)) < 2:
+        raise ValueError(f"{what} needs at least 2 different positions, got 1")
+    return line
 
 
 def _ring(value: object, what: str) -> tuple[Position, ...]:
@@ -352,7 +360,7 @@ class LineString(Geometry):
 
     def __init__(self, positions: Iterable[Point | Position]) -> None:
         """Raises ``ValueError`` for fewer than two positions, or a position that is not valid."""
-        self._coordinates = _positions(positions, "the line", least=2)
+        self._coordinates = _line(positions, "the line")
 
     @property
     @override
@@ -363,7 +371,7 @@ class LineString(Geometry):
     @classmethod
     @override
     def _parse(cls, coordinates: Any) -> tuple[Position, ...]:
-        return _positions(coordinates, "the coordinates of a LineString", least=2)
+        return _line(coordinates, "the coordinates of a LineString")
 
 
 class MultiLineString(Geometry):
@@ -379,7 +387,7 @@ class MultiLineString(Geometry):
         """Raises ``ValueError`` for a line that is not valid."""
         self._coordinates = _some(
             tuple(
-                line.coordinates if isinstance(line, LineString) else _positions(line, f"line {index}", least=2)
+                line.coordinates if isinstance(line, LineString) else _line(line, f"line {index}")
                 for index, line in enumerate(_sequence(lines, "the lines"))
             ),
             "a MultiLineString",
@@ -404,9 +412,7 @@ class MultiLineString(Geometry):
     @override
     def _parse(cls, coordinates: Any) -> tuple[tuple[Position, ...], ...]:
         items = _sequence(coordinates, "the coordinates of a MultiLineString")
-        lines = tuple(
-            _positions(line, f"line {index} of a MultiLineString", least=2) for index, line in enumerate(items)
-        )
+        lines = tuple(_line(line, f"line {index} of a MultiLineString") for index, line in enumerate(items))
         return _some(lines, "a MultiLineString")
 
 

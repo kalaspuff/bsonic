@@ -42,6 +42,11 @@ def test_a_point_is_longitude_then_latitude_as_floats() -> None:
         (lambda: geo.Point(True, 0), "the longitude of the point must be a number, got bool"),
         (lambda: geo.Point("1", 0), "the longitude of the point must be a number, got str"),  # type: ignore[arg-type]
         (lambda: geo.LineString([(0, 0)]), "the line needs at least 2 positions, got 1"),
+        (lambda: geo.LineString([(1, 2), (1, 2)]), "the line needs at least 2 different positions, got 1"),
+        (
+            lambda: geo.MultiLineString([[(0, 0), (1, 1)], [(3, 3), (3, 3)]]),
+            "line 1 needs at least 2 different positions",
+        ),
         (
             lambda: geo.LineString([(0, 0, 0), (1, 1)]),  # type: ignore[list-item]
             "position 0 of the line must be a position of two numbers",
@@ -69,7 +74,7 @@ def test_geometries_are_immutable_values() -> None:
     assert polygon == geo.Polygon([geo.Point(*position) for position in SQUARE], HOLE)
     assert hash(polygon) == hash(geo.Polygon(SQUARE, HOLE))
     assert polygon != geo.Polygon(SQUARE)
-    assert geo.MultiPoint([(1, 2)]) != geo.LineString([(1, 2), (1, 2)])
+    assert geo.MultiPoint([(1, 2), (3, 4)]) != geo.LineString([(1, 2), (3, 4)])
     assert polygon.exterior == tuple((float(x), float(y)) for x, y in SQUARE)
     assert len(polygon.holes) == 1
     with pytest.raises(AttributeError, match="immutable"):
