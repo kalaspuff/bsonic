@@ -13,7 +13,7 @@ The snippets share one program (the models of the page), and run on the in-memor
 import hashlib
 import json
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import bsonic
 from bsonic import Attr, field
@@ -37,7 +37,8 @@ class MoneyCodec(bsonic.Codec[Money]):
     def decode(self, value: object) -> Money:
         if not isinstance(value, dict):
             raise ValueError("expected a document")
-        return Money(cents=value["cents"], currency=value["currency"])
+        document = cast("dict[str, Any]", value)  # isinstance() leaves its keys and values unknown
+        return Money(cents=document["cents"], currency=document["currency"])
 
 
 class Customer(bsonic.PydanticModel, collection="customers"):
@@ -324,7 +325,9 @@ except Exception as error:
 `@bsonic.before_save` and `@bsonic.after_save` (and `before_update`, `after_update`,
 `before_delete`, `after_delete`; sync or async). They run around the writes of instances: `create()`,
 `put()` and `save()` run the save hooks, `update()` and the `increment()` family the update hooks, and
-writes by filter or id run none. A `before_*` hook that raises aborts the write. A callback that
+writes by filter or id run none, nor do the documents that a [delete rule](modeling.md#delete-rules)
+deletes (an ODM whose cascade ran each document's delete callbacks becomes code that reads what the
+cascade will delete first). A `before_*` hook that raises aborts the write. A callback that
 the old ODM ran on several events keeps one method, with a decorator for each event stacked on it.
 Callbacks registered outside the model classes (signals, event listeners) become hooks of the
 client, `client.hook("after_save", User, handler)` or `client.hook("after_delete", None, handler)`

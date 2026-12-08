@@ -23,7 +23,8 @@ description: Write or review the documents that show how to use bsonic (guides, 
    and what it needs that the reader does not a `<!-- check-setup ... -->` comment;
    `uv run python scripts/check_guides.py [PAGE...]` runs and type-checks the marked blocks on the
    in-memory MongoDB (`--server` runs the ones that need a server). Options after a colon:
-   `alone`, `script`, `raises TypeError`, `types`, `server`. Names defined in a block are not
+   `alone`, `script`, `raises TypeError`, `types`, `server`, `strict` (pyright's strict mode, with
+   `script` or `alone`). Names defined in a block are not
    visible to classes of a later block, and imports come only from checked blocks. Leave a block
    unmarked only when it needs what the checks cannot have (FastAPI, an exporter), and say so in
    the pull request.
