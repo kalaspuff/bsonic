@@ -402,12 +402,16 @@ def _same_codec(found: Codec[Any], codec: Codec[Any]) -> bool:
     """Whether ``codec`` is the codec registered already, made again: by a module imported twice, or reloaded.
 
     Either object, or one equal to it, or an instance of the same class (or of a class of the same
-    module and name: a reload or a second import makes a new class) with the same attributes.
+    module and name: a reload or a second import makes a new class) with the same attributes. Two
+    classes that a function makes (``make_codec.<locals>.C``) share a name, but each may keep its
+    own settings in a closure: they are different codecs.
     """
     if found is codec or found == codec:
         return True
     old, new = type(found), type(codec)
-    if (old.__module__, old.__qualname__) != (new.__module__, new.__qualname__):
+    if old is not new and (
+        (old.__module__, old.__qualname__) != (new.__module__, new.__qualname__) or "<locals>" in new.__qualname__
+    ):
         return False
     try:
         return _attributes(found) == _attributes(codec)

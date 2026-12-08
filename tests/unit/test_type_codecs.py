@@ -397,6 +397,21 @@ def test_register_codec_refuses_a_second_codec_and_a_declared_one() -> None:
     bsonic.register_codec(Lib, LibCodec(1))
     with pytest.raises(TypeError, match="has a codec registered already"):
         bsonic.register_codec(Lib, LibCodec(2))
+
+    # Classes that a function makes share their name, and keep their settings in a closure.
+    def make_codec(scale: int) -> bsonic.Codec[Any]:
+        class Scaled(bsonic.Codec[Any]):
+            def encode(self, value: Any) -> int:
+                return scale
+
+        return Scaled()
+
+    class Other:
+        pass
+
+    bsonic.register_codec(Other, make_codec(1))
+    with pytest.raises(TypeError, match="has a codec registered already"):
+        bsonic.register_codec(Other, make_codec(2))
     with pytest.raises(TypeError, match=r"declares its own codec \(__bsonic_codec__\)"):
         bsonic.register_codec(Millis, MillisCodec())
 
