@@ -744,10 +744,11 @@ as a single-node replica set ([Deployment](deployment.md)), where deletes behave
 **The rules follow the class they refer to.** `Ref[Author]` applies its rule to the deletes of
 `Author` and its subclasses. Another model of the same collection that is not one of them
 (`class AuthorName(bsonic.Model, collection="authors")`, a narrower view of the same documents)
-would delete them without the rules, so its deletes raise `TypeError` before anything is sent,
-naming the rules: delete through `Author`, or with `rules=False` to skip them on purpose. One shape
-in several places is an abstract base with a model of each collection
-([ADR 0041](../adr/0041-a-subclass-keeps-its-bases-collection.md)).
+would delete them without the rules, so its deletes raise `TypeError` before anything is written,
+naming the rules: delete through `Author`, or with `rules=False` to skip them on purpose. A cascade
+that reaches the documents of such a collection is refused the same way. (An abstract base,
+[ADR 0041](../adr/0041-a-subclass-keeps-its-bases-collection.md), shares a shape between models
+of different collections; two models of one collection share their documents, and so their rules.)
 
 **The rules come from the models that exist.** The rule of `Book.author` is known once the class
 `Book` exists, that is once its module was imported: a worker that deletes authors without ever

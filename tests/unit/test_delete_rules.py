@@ -662,3 +662,35 @@ async def test_a_model_sharing_the_collection_of_a_model_with_rules_refuses_dele
         await client.model(Pen).create(Pen(owner=Ref(ben)))
         await client.model(Person).delete(ben.id)  # through the model the rules are of: applied
         assert await client.model(Pen).collection.count_documents({}) == 1
+
+
+class Owner(bsonic.Model, collection="dr_unit_owners"):
+    name: Attr[str] = field(default="")
+
+
+class Bag(bsonic.Model, collection="dr_unit_bags"):
+    owner: Attr[Ref[Owner]] = field(on_delete="cascade")
+
+
+class BagLabel(bsonic.Model, collection="dr_unit_bags"):  # another model of the bags
+    label: Attr[str] = field(default="")
+
+
+class Tag(bsonic.Model, collection="dr_unit_tags"):
+    bag: Attr[Ref[BagLabel]] = field(on_delete="cascade")
+
+
+async def test_a_cascade_to_documents_another_model_of_their_collection_has_rules_for_is_refused() -> None:
+    async with memory_client() as client:
+        ada = await client.model(Owner).create(Owner(name="Ada"))
+        bag = await client.model(Bag).create(Bag(owner=Ref(ada)))
+        await client.model(Tag).create(Tag(bag=Ref(BagLabel, bag.id)))
+        message = (
+            r"delete\(\) of an Owner cascades through Bag.owner to Bag documents: BagLabel is a model of the same "
+            r"collection \(dr_unit_bags\), and Tag.bag \(on_delete='cascade'\) refers to its documents.*rules=False"
+        )
+        for atomic in (True, False):
+            with pytest.raises(TypeError, match=message):
+                await client.model(Owner).delete(ada.id, atomic=atomic)
+        counts = [await client.model(model).collection.count_documents({}) for model in (Owner, Bag, Tag)]
+        assert counts == [1, 1, 1]  # nothing was deleted
