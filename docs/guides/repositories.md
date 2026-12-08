@@ -38,12 +38,12 @@ adults = await users.find(User.age >= 18).sort(User.name).limit(50).all()
 | | |
 | --- | --- |
 | `client.model(User)` | The repository of `User` on the client, built on first use without I/O |
-| `User.get(client, id)`, `User.find(client, ...)`, `User.create(client, **values)` | `client.model(User).get(id)`, `.find(...)`, `.create(User(**values))`: the client comes first, so a field can be named `client` |
+| `User.get(client, id)`, `User.get_or_raise(client, id)`, `User.find(client, ...)`, `User.create(client, **values)`, `User.delete(client, id)` | `client.model(User).get(id)`, `.get_or_raise(id)`, `.find(...)`, `.create(User(**values))` (the repository's `create()` takes an instance), `.delete(id)` (by id: no hooks run): the client comes first, so a field can be named `client`. Every other operation is the repository's |
 | `instance.create(client)` | Inserts an instance built elsewhere and binds it |
 | `client.model(User).with_options(read_preference=..., ...)` | The repository with other settings for its collection |
 | `class UserRepository(bsonic.Repository[User])` | A repository of your own, for the queries of an aggregate: `UserRepository(client)`, or for every call of the model with `repository=` ([a repository of your own](#a-repository-of-your-own)) |
 | `session.model(User)`, `User.get(session, id)` | The repository of `User` in a session, and in its transaction: a session goes wherever a client goes ([transactions of a function](transactions-and-sessions.md#transactions-of-a-function)) |
-| `User.get(id)`, `User.find(...)`, `User.aggregate()`, `User.create(**values)`, `instance.create()` | The same calls without the client: the current client, of the innermost `bsonic.use(client)` block, else `bsonic.set_default_client(client)` ([without passing the client](#without-passing-the-client)) |
+| `User.get(id)`, `User.get_or_raise(id)`, `User.find(...)`, `User.aggregate()`, `User.create(**values)`, `User.delete(id)`, `instance.create()` | The same calls without the client: the current client, of the innermost `bsonic.use(client)` block, else `bsonic.set_default_client(client)` ([without passing the client](#without-passing-the-client)) |
 
 A model's collection is in the database its class names (`database="..."`), else in the client's
 default database: `Client(default_database="app")`, or the connection string's

@@ -21,7 +21,19 @@ import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, dataclass_transform, overload, override
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Final,
+    Literal,
+    Protocol,
+    Self,
+    cast,
+    dataclass_transform,
+    overload,
+    override,
+)
 
 from bsonic import _core
 from bsonic._delete_rules import model_created
@@ -460,6 +472,7 @@ _MODEL_API: Final = _DOCUMENT_API | frozenset(
     {
         "create",
         "get",
+        "get_or_raise",
         "find",
         "aggregate",
         "save",
@@ -1557,6 +1570,8 @@ _USAGE: Final = {
     "create": "`await {name}.create(client, field=value, ...)`; to write an instance, `await instance.create(client)`",
     "instance.create": "`await instance.create(client)`",
     "get": "`await {name}.get(client, id)`",
+    "get_or_raise": "`await {name}.get_or_raise(client, id)`",
+    "delete": "`await {name}.delete(client, id)`; to delete an instance, `await instance.delete()`",
     "find": "`{name}.find(client, {name}.field == value, ...)`",
     "aggregate": "`{name}.aggregate(client).match({name}.field == value)...`",
 }
@@ -1694,13 +1709,158 @@ class _CreateMethod:
         return types.MethodType(_create_instance, instance)
 
 
+async def _delete_by_id(model: Any, /, *args: Any, **options: Any) -> Any:
+    """``Model.delete(client, id)``: deletes the document with this id, as ``client.model(Model).delete(id)`` does.
+
+    It returns the document as it was, or ``None`` when no document had the id
+    (``returning=False``: whether it deleted one). The delete rules of references to the model
+    apply, and, as for every delete by id, no hooks run: ``await instance.delete()`` runs them.
+    ``condition=``, ``rules=``, ``atomic=``, ``returning=`` and the values of a shard key are those
+    of :meth:`bsonic.Repository.delete`. Without a client (``await Model.delete(id)``), the current
+    client is used (:func:`bsonic.use`, else :func:`bsonic.set_default_client`). Given an instance of
+    the model rather than an id, it deletes that instance as ``instance.delete()`` does, hooks
+    included.
+
+    Raises:
+        TypeError: Before any I/O: the first of two positional arguments is not a ``bsonic.Client``
+            or a ``bsonic.Session``, no id is given, or no client is passed or set.
+        ReferencedError: A reference to the document says ``on_delete="deny"`` (nothing is deleted).
+    """
+    if len(args) == 2:
+        return await _model_on(model, args[0], "delete").delete(args[1], **options)
+    if len(args) == 1 and not isinstance(args[0], (Client, Session)):
+        target = args[0]
+        if isinstance(target, model):  # `Model.delete(instance)`, as a call of the instance method through its class
+            return await _delete_instance(target, **options)
+        return await _default_model(model, "delete").delete(target, **options)
+    usage = _USAGE["delete"].format(name=model.__name__)
+    raise TypeError(f"{model.__name__}.delete() takes an id, after the client when one is passed: {usage}")
+
+
+async def _delete_instance(instance: Any, /, *args: Any, **options: Any) -> Any:
+    """``instance.delete()``: deletes this instance's document (``repository.delete``).
+
+    Raises:
+        TypeError: An argument is positional: the instance deletes itself, and takes no id.
+    """
+    if args:
+        name = type(instance).__name__
+        raise TypeError(
+            f"{name}.delete() of an instance deletes that instance and takes no id: `await instance.delete()`, or "
+            f"`await {name}.delete(client, id)` to delete another document by its id"
+        )
+    shard = set(options) - {"condition", "rules", "atomic", "returning"}
+    if shard:
+        raise TypeError(f"delete() of an instance got unexpected keyword arguments: {', '.join(sorted(shard))}")
+    return await _repository_of(instance, "delete").delete(instance, **options)
+
+
+class _DeleteById[M](Protocol):
+    """``Model.delete([client], id)``: deletes the document with this id (``client.model(Model).delete(id)``)."""
+
+    @overload
+    async def __call__(
+        self,
+        client: Client | Session,
+        target: Any,
+        /,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[True] = True,
+        **shard_key: Any,
+    ) -> M | None: ...
+    @overload
+    async def __call__(
+        self,
+        client: Client | Session,
+        target: Any,
+        /,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[False],
+        **shard_key: Any,
+    ) -> bool: ...
+    @overload
+    async def __call__(
+        self,
+        target: Any,
+        /,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[True] = True,
+        **shard_key: Any,
+    ) -> M | None: ...
+    @overload
+    async def __call__(
+        self,
+        target: Any,
+        /,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[False],
+        **shard_key: Any,
+    ) -> bool: ...
+
+
+class _DeleteThis[M](Protocol):
+    """``instance.delete()``: deletes this instance's document and returns it as it was, or ``None``."""
+
+    @overload
+    async def __call__(
+        self,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[True] = True,
+    ) -> M | None: ...
+    @overload
+    async def __call__(
+        self,
+        *,
+        condition: Condition | bool | None = None,
+        rules: bool = True,
+        atomic: bool = True,
+        returning: Literal[False],
+    ) -> bool: ...
+
+
+class _DeleteMethod:
+    """``delete`` of models: ``Model.delete([client], id)`` on the class, ``instance.delete()`` on an instance.
+
+    The class form deletes by id, as ``Model.get(client, id)`` reads by id; the instance form
+    deletes the instance, with its hooks and version check.
+    """
+
+    __slots__ = ()
+
+    @overload
+    def __get__[M](self, instance: None, owner: type[M], /) -> _DeleteById[M]: ...
+    @overload
+    def __get__[M](self, instance: M, owner: type[M] | None = None, /) -> _DeleteThis[M]: ...
+    def __get__(self, instance: Any, owner: Any = None, /) -> Any:
+        if instance is None:
+            return types.MethodType(_delete_by_id, owner)
+        return types.MethodType(_delete_instance, instance)
+
+
 class _Persistence:
     """The persistence methods of models, through ``client.model(Model)``.
 
     :class:`Model` and :class:`bsonic.PydanticModel` share them: ``Model.create(client, ...)``,
-    ``Model.get(client, id)``, ``Model.find(client, ...)`` and ``Model.aggregate(client)`` on the
-    class, and ``save()``, ``delete()``, ``update()``, ``refresh()``, ``increment()``,
-    ``decrement()`` and ``add()`` on instances that a repository read or wrote. Repositories,
+    ``Model.get(client, id)``, ``Model.get_or_raise(client, id)``, ``Model.find(client, ...)``,
+    ``Model.aggregate(client)`` and ``Model.delete(client, id)`` on the class, and ``save()``,
+    ``delete()``, ``update()``, ``refresh()``, ``increment()``, ``decrement()`` and ``add()`` on
+    instances that a repository read or wrote. The other operations are the repository's
+    (``client.model(Model)``). Repositories,
     queries and batches take the classes that derive from it.
 
     The client is optional: without one, the classmethods and ``instance.create()`` use the
@@ -1778,6 +1938,36 @@ class _Persistence:
             return await _default_model(cls, "get").get(args[0], **shard_key)
         usage = _USAGE["get"].format(name=cls.__name__)
         raise TypeError(f"{cls.__name__}.get() takes an id, after the client when one is passed: {usage}")
+
+    @overload
+    @classmethod
+    async def get_or_raise(cls, client: Client | Session, id: Any, /, **shard_key: Any) -> Self: ...
+    @overload
+    @classmethod
+    async def get_or_raise(cls, id: Any, /, **shard_key: Any) -> Self: ...
+    @classmethod
+    async def get_or_raise(cls, /, *args: Any, **shard_key: Any) -> Self:
+        """The document with this id (``client.model(Model).get_or_raise(id)``); the client as in :meth:`get`.
+
+        Example::
+
+            ada = await User.get_or_raise(client, user_id)  # DocumentNotFoundError when missing
+
+        Raises:
+            DocumentNotFoundError: No document of the model has the id (it is in ``.id``).
+            TypeError: Before any I/O: the client is not a ``bsonic.Client`` or a
+                ``bsonic.Session``, no client is passed or set, or a keyword is not a field of
+                the shard key.
+        """
+        if len(args) == 2:
+            client = args[0]
+            if isinstance(client, (Client, Session)):
+                return await client.model(cls).get_or_raise(args[1], **shard_key)
+            raise _not_a_client(cls, "get_or_raise", client)
+        if len(args) == 1 and not isinstance(args[0], (Client, Session)):
+            return await _default_model(cls, "get_or_raise").get_or_raise(args[0], **shard_key)
+        usage = _USAGE["get_or_raise"].format(name=cls.__name__)
+        raise TypeError(f"{cls.__name__}.get_or_raise() takes an id, after the client when one is passed: {usage}")
 
     @overload
     @classmethod
@@ -1870,46 +2060,15 @@ class _Persistence:
         """
         return await _repository_of(self, "save").save(self, condition=condition)
 
-    @overload
-    async def delete(
-        self,
-        *,
-        condition: Condition | bool | None = None,
-        rules: bool = True,
-        atomic: bool = True,
-        returning: Literal[True] = True,
-    ) -> Self | None: ...
-    @overload
-    async def delete(
-        self,
-        *,
-        condition: Condition | bool | None = None,
-        rules: bool = True,
-        atomic: bool = True,
-        returning: Literal[False],
-    ) -> bool: ...
-    async def delete(
-        self,
-        *,
-        condition: Condition | bool | None = None,
-        rules: bool = True,
-        atomic: bool = True,
-        returning: bool = True,
-    ) -> Self | bool | None:
-        """Deletes the document (``repository.delete``) and returns it as it was, or ``None``.
-
-        The delete rules of the references to it (``field(on_delete=...)``) apply with it, in a
-        transaction: ``rules=False`` deletes it without them, ``atomic=False`` applies them
-        without a transaction (a standalone server). ``returning=False`` sends ``deleteOne``, which
-        costs less, and returns whether it deleted the document.
-
-        Raises:
-            RuntimeError: No repository read or wrote the instance, and no client is set.
-            ReferencedError: A reference to it says ``on_delete="deny"`` (nothing is deleted).
-        """
-        return await _repository_of(self, "delete").delete(
-            self, condition=condition, rules=rules, atomic=atomic, returning=returning
-        )
+    #: ``Model.delete([client], id)`` deletes the document with the id (no hooks, as every delete by
+    #: id); ``await instance.delete()`` deletes the instance and returns it as it was, or ``None``:
+    #: its ``before_delete``/``after_delete`` hooks run, its version is checked, and the delete
+    #: rules of the references to it apply, in a transaction (``rules=False`` deletes it without
+    #: them, ``atomic=False`` applies them without one, on a standalone server).
+    #: ``returning=False`` sends ``deleteOne``, which costs less, and returns whether it deleted the
+    #: document. An instance no repository read or wrote goes through ``client.model(Model)`` of
+    #: the current client, and raises ``RuntimeError`` without one.
+    delete = _DeleteMethod()
 
     @overload
     async def update(

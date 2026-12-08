@@ -212,7 +212,12 @@ async def queries(client: bsonic.Client) -> None:
 
 async def models(client: bsonic.Client, user_id: Any) -> None:
     assert_type(await User.get(client, user_id), User | None)
+    assert_type(await User.get_or_raise(client, user_id), User)
+    assert_type(await User.delete(client, user_id), User | None)
+    assert_type(await User.delete(client, user_id, condition=User.age == 1, rules=False, atomic=False), User | None)
+    assert_type(await User.delete(client, user_id, returning=False), bool)
     assert_type(User.find(client, User.age >= 18), Query[User])
+    await client.model(User).create(email="a@example.com")  # type: ignore[call-arg]
     assert_type(await User.create(client, email="a@example.com", age=3), User)
     assert_type(await User(email="a@example.com").create(client), User)
     await User.create(client, email=3)  # type: ignore[call-overload]
@@ -232,6 +237,8 @@ async def models(client: bsonic.Client, user_id: Any) -> None:
     assert_type(await user.add(User.roles, {"admin", "owner"}), User)
     assert_type(await user.add(User.tags, "x"), User)
     assert_type(await user.add(User.visits, 2), User)
+    await user.delete(user_id)  # type: ignore[call-overload]
+    await user.delete(client)  # type: ignore[call-overload]
     await user.increment(User.name)  # type: ignore[arg-type]
     await user.add(User.tags, 3)  # type: ignore[arg-type]
     await user.add(User.roles, 3)  # type: ignore[misc]
@@ -242,6 +249,11 @@ async def models_without_client(client: bsonic.Client, session: bsonic.Session, 
     # it, with the same result types and refusals; a session still goes first where one is passed.
     assert_type(await User.get(user_id), User | None)
     assert_type(await User.get(session, user_id), User | None)
+    assert_type(await User.get_or_raise(user_id), User)
+    assert_type(await User.get_or_raise(session, user_id), User)
+    assert_type(await User.delete(user_id), User | None)
+    assert_type(await User.delete(user_id, returning=False), bool)
+    assert_type(await User.delete(session, user_id), User | None)
     assert_type(User.find(), Query[User])
     assert_type(User.find(User.age >= 18), Query[User])
     assert_type(User.find(User.age >= 18, User.visits > 3), Query[User])
@@ -260,6 +272,11 @@ async def models_without_client(client: bsonic.Client, session: bsonic.Session, 
     await User.get()  # type: ignore[call-overload]
     await User.get("client", user_id)  # type: ignore[call-overload]
     await User.get(client, user_id, user_id)  # type: ignore[call-overload]
+    await User.get_or_raise()  # type: ignore[call-overload]
+    await User.get_or_raise("client", user_id)  # type: ignore[call-overload]
+    await User.delete()  # type: ignore[call-overload]
+    await User.delete("client", user_id)  # type: ignore[call-overload]
+    await User.delete(client, user_id, user_id)  # type: ignore[call-overload]
     User.find(None)  # type: ignore[call-overload]
     User.find("age > 3")  # type: ignore[call-overload]
     User.find(client, client)  # type: ignore[call-overload]

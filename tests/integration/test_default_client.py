@@ -279,6 +279,52 @@ def test_threads_see_the_default_as_it_is_set_and_cleared() -> None:
     assert wrong == []
 
 
+async def test_get_or_raise_and_delete_by_id_on_the_class(clients: tuple[bsonic.Client, bsonic.Client]) -> None:
+    a, b = clients
+    with bsonic.use(a):
+        found = await Player.get_or_raise(P1)
+        assert_type(found, Player)
+        assert found.name == "A"
+        assert (await Player.get_or_raise(b, P1)).name == "B", "a client passed explicitly wins over the scope"
+        missing = ObjectId()
+        with pytest.raises(bsonic.DocumentNotFoundError) as raised:
+            await Player.get_or_raise(missing)
+        assert raised.value.id == missing
+        member = await Member.create(handle="ada")
+        assert_type(await Member.get_or_raise(member.id), Member)
+        assert await Member.get_or_raise(a, member.id) == member
+
+        deleted = await Player.delete(b, P1)  # by id: returns the document as it was
+        assert_type(deleted, Player | None)
+        assert deleted is not None
+        assert deleted.name == "B"
+        assert await Player.delete(b, P1) is None, "gone already"
+        assert_type(await Player.delete(P1, returning=False), bool)
+        assert await a.model(Player).get(P1) is None, "the scope's client deleted its own"
+        assert await Member.delete(member.id) == member
+        cy = await Player.create(name="Cy")
+        assert await Player.delete(cy) == cy, "an instance given to the class deletes it as cy.delete() does"
+        async with b.start_session() as session:
+            di = await Player.create(b, name="Di")
+            assert await Player.delete(session, di.id, condition=Player.name == "Di") == di
+    assert await b.model(Player).find().count() == 0
+    assert await a.model(Member).find().count() == 0
+
+
+async def test_delete_by_id_on_the_class_runs_no_hooks_and_the_instance_runs_them(models: bsonic.Client) -> None:
+    client = models
+    deleted: list[str] = []
+    remove = client.hook("after_delete", Player, lambda player, context: deleted.append(player.name))
+    try:
+        ada = await Player.create(client, name="Ada")
+        bo = await Player.create(client, name="Bo")
+        await Player.delete(client, ada.id)
+        await bo.delete()
+        assert deleted == ["Bo"]
+    finally:
+        remove()
+
+
 async def test_calls_without_a_client_fail_before_any_io(client: bsonic.Client) -> None:
     hint = r"or set one with `with bsonic\.use\(client\):` or `bsonic\.set_default_client\(client\)`"
     with bsonic.collect() as usage:
@@ -298,6 +344,18 @@ async def test_calls_without_a_client_fail_before_any_io(client: bsonic.Client) 
             await Player(name="Ada").create()
         with pytest.raises(TypeError, match=r"Member\.get\(\) needs a client"):
             await Member.get(P1)
+        with pytest.raises(
+            TypeError, match=r"^Player\.get_or_raise\(\) needs a client: pass one \(`await Player\.get_or"
+        ):
+            await Player.get_or_raise(P1)
+        with pytest.raises(TypeError, match=r"^Member\.get_or_raise\(\) needs a client: .*" + hint):
+            await Member.get_or_raise(P1)
+        with pytest.raises(
+            TypeError, match=r"^Player\.delete\(\) needs a client: pass one \(`await Player\.delete\(client"
+        ):
+            await Player.delete(P1)
+        with pytest.raises(TypeError, match=r"^Member\.delete\(\) needs a client: .*" + hint):
+            await Member.delete(P1)
         with pytest.raises(TypeError, match=r"Member\.create\(\) needs a client"):
             await Member.create(handle="ada")
         for method in ("save", "delete", "refresh"):
@@ -330,6 +388,21 @@ async def refuse_wrong_first_arguments(client: bsonic.Client) -> None:
         await Player.get(client)
     with pytest.raises(TypeError, match=r"Player\.get\(\) takes an id, after the client"):
         await Player.get()  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match=r"Player\.get_or_raise" + first + "str"):
+        await Player.get_or_raise("client", P1)  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match=r"Player\.get_or_raise\(\) takes an id, after the client"):
+        await Player.get_or_raise(client)
+    with pytest.raises(TypeError, match=r"Player\.delete" + first + "str"):
+        await Player.delete("client", P1)  # type: ignore[call-overload]
+    with pytest.raises(
+        TypeError,
+        match=r"Player\.delete\(\) takes an id, after the client when one is passed: .*`await instance\.delete\(\)`",
+    ):
+        await Player.delete(client)
+    with pytest.raises(TypeError, match=r"Player\.delete\(\) takes an id, after the client"):
+        await Player.delete()  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match=r"Player\.delete\(\) of an instance deletes that instance and takes no id"):
+        await Player(name="Ada").delete(P1)  # type: ignore[call-overload]
 
 
 async def test_wrong_first_arguments_are_refused_whatever_the_current_client(client: bsonic.Client) -> None:

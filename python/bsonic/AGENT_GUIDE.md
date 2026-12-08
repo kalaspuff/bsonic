@@ -33,8 +33,9 @@ testing · recipes of a web application · limits of this release.
    client:` or `await client.close()`). Creating it sends nothing; the first operation waits up to
    `server_selection_timeout` (30 s) for a server.
 2. **Declare models, and reach them through the client.** `User.create(client, ...)`,
-   `User.get(client, id)`, `User.find(client, ...)` and `User.aggregate(client)`, or
-   `client.model(User)` (a `bsonic.Repository[User]`) for every typed operation. Collect an
+   `User.get(client, id)`, `User.get_or_raise(client, id)`, `User.find(client, ...)`,
+   `User.aggregate(client)` and `User.delete(client, id)`, or `client.model(User)` (a
+   `bsonic.Repository[User]`) for every typed operation (section 5 has a table of which is where). Collect an
    aggregate's queries in a `bsonic.Repository[User]` subclass rather than scattering raw calls.
    Instances a repository read or wrote write themselves: `await user.save()`,
    `await user.increment(User.visits)`, `await user.delete()`. The client is optional in model
@@ -479,6 +480,12 @@ when built.
 
 ## 5. Reading
 
+What is on the class, what on the repository and what on an instance:
+
+| On the class: `User.x(client, ...)` (the client optional) | On the repository: `client.model(User).x(...)` | On an instance a repository read or wrote |
+| --- | --- | --- |
+| `get(id)`, `get_or_raise(id)`, `find(*conditions)`, `aggregate()`, `create(**values)` (field values), `delete(id)` (by id: no hooks) | the same, but `create(instance)` (an instance, never values); and every other operation: `exists`, `refresh`, `batch_get`, `estimated_count`, `put`, `save`, `update(instance or id, ...)`, `delete(instance or id)`, `get_or_create`, `find_one_and_update`, `find_one_and_delete`, `update_many`, `delete_many`, `batch_create`/`batch_put`/`batch_delete`, `without_hooks()`, `with_options()`, `watch()` | `save()`, `update(*actions)`, `increment()`, `decrement()`, `add()`, `refresh()`, `delete()` (its hooks run), `create([client])` for a new one |
+
 <!-- check-setup
 await User.create(client, email="vip@example.com", name="Vip", age=40, tags=["vip"])
 -->
@@ -487,7 +494,7 @@ await User.create(client, email="vip@example.com", name="Vip", age=40, tags=["vi
 users = client.model(User)  # the same repository on every call
 
 user = await users.get(user_id)  # None when missing (User.get(client, user_id) is the same)
-user = await users.get_or_raise(user_id)  # DocumentNotFoundError (.id)
+user = await users.get_or_raise(user_id)  # DocumentNotFoundError (.id); User.get_or_raise(client, user_id) too
 await users.exists(user_id)
 await users.refresh(user)  # read again, in place
 many = await users.batch_get([id1, id2])  # in the order given; missing ones left out
@@ -598,7 +605,7 @@ bsonic.set_default_client(None)  # clears it
 | `users.put(user)` | `replaceOne` with upsert, by id | `UniqueConstraintError` |
 | `users.save(user)` / `user.save()` | new: `create()`; loaded: `updateOne` of what changed, filtered on id and version read | `DocumentNotFoundError`, `VersionConflictError` |
 | `users.update(user or id, *actions)` / `user.update(...)` | `findOneAndUpdate`, returns the stored result | `DocumentNotFoundError`, `VersionConflictError` (a stale instance), `ConditionalCheckFailedError` (a `condition=` that does not hold, a version you compare included), `ValidationError` (a guard) |
-| `users.delete(user or id)` / `user.delete()` | `findOneAndDelete`, returns what it deleted or `None` (`returning=False`: `deleteOne`, returns whether it deleted) | `VersionConflictError` |
+| `users.delete(user or id)` / `user.delete()` / `User.delete(client, id)` | `findOneAndDelete`, returns what it deleted or `None` (`returning=False`: `deleteOne`, returns whether it deleted) | `VersionConflictError` |
 
 - `save()`, `update()` and `delete()` take `condition=` (`ConditionalCheckFailedError`, with the
   stored document in `.document`). Every write of a model raises `UniqueConstraintError` when a

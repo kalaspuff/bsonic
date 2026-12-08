@@ -1436,22 +1436,55 @@ class Repository[M: _Persistence]:
 
     # ---- writes of instances -------------------------------------------------------------------
 
-    async def create(self, instance: M, /) -> M:
-        """Inserts the instance as a new document; it never overwrites one.
+    if TYPE_CHECKING:
 
-        ``before_save`` hooks and model validators run first; the instance gets its automatic
-        fields (``created_at``, ``updated_at``, ``version``) and is bound to this repository.
+        async def create(self, instance: M, /) -> M:
+            """Inserts the instance as a new document; it never overwrites one.
 
-        Raises:
-            DocumentAlreadyExistsError: A document has the instance's id (``put()`` replaces it).
-            UniqueConstraintError: Another document has the value of a unique field (or of the
-                fields of a unique index).
-            ValidationError: A model validator refused the instance, or a value cannot be stored.
-        """
-        with self.client._model_span(self.model_class, "create"):
-            if await self._settle(instance, "create") == "done":
-                return instance
-            return await self._create(await self._prepare_create(instance, "create"), "create")
+            ``before_save`` hooks and model validators run first; the instance gets its automatic
+            fields (``created_at``, ``updated_at``, ``version``) and is bound to this repository.
+            It takes an instance: ``Model.create(client, **values)`` builds one from field values.
+
+            Raises:
+                DocumentAlreadyExistsError: A document has the instance's id (``put()`` replaces it).
+                UniqueConstraintError: Another document has the value of a unique field (or of the
+                    fields of a unique index).
+                ValidationError: A model validator refused the instance, or a value cannot be stored.
+            """
+            ...
+
+    else:
+
+        async def create(self, instance: M = MISSING, /, **values: Any) -> M:
+            """Inserts the instance as a new document; it never overwrites one.
+
+            ``before_save`` hooks and model validators run first; the instance gets its automatic
+            fields (``created_at``, ``updated_at``, ``version``) and is bound to this repository.
+            It takes an instance: ``Model.create(client, **values)`` builds one from field values.
+
+            Raises:
+                DocumentAlreadyExistsError: A document has the instance's id (``put()`` replaces it).
+                UniqueConstraintError: Another document has the value of a unique field (or of the
+                    fields of a unique index).
+                ValidationError: A model validator refused the instance, or a value cannot be stored.
+                TypeError: Field values rather than an instance, before any I/O.
+            """
+            if values or instance is MISSING:
+                raise self._values_refused(values)
+            with self.client._model_span(self.model_class, "create"):
+                if await self._settle(instance, "create") == "done":
+                    return instance
+                return await self._create(await self._prepare_create(instance, "create"), "create")
+
+    def _values_refused(self, values: Mapping[str, Any]) -> TypeError:
+        """The error of ``create()`` given field values (or nothing) rather than an instance."""
+        name = self.model_class.__name__
+        got = f"field values ({', '.join(values)})" if values else "no instance"
+        return TypeError(
+            f"{type(self).__name__}.create() takes an instance, got {got}: "
+            f"`await repository.create({name}(field=value, ...))`, "
+            f"or `await {name}.create(client, field=value, ...)`, which builds it from field values"
+        )
 
     async def _prepare_create(self, instance: Any, method: str, queued: Container[int] | None = None) -> _Prepared:
         cls = self._own(instance, method)

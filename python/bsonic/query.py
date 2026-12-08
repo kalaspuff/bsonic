@@ -231,6 +231,9 @@ class Query[M: _Persistence]:
     def sort(self, *keys: SortKey | Path[Any]) -> Self:
         """The query in this order (``User.name``, ``User.age.desc()``), replacing any order given before.
 
+        On a :class:`bsonic.PydanticModel`, type checkers see a class attribute as the field's value
+        (``str``): pass ``bsonic.attr(Task.title)`` (or ``bsonic.attr(Task.title).desc()``).
+
         Raises:
             TypeError: A key is a path of another model, or names elements (``each()``).
             ValueError: A path is given twice.
