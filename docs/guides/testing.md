@@ -324,7 +324,19 @@ What bsonic sends, the way a server answers it:
   (`DuplicateKeyError`, `UniqueConstraintError`) as the driver reports a server's, with the
   index's name, and its key pattern and the key for updates, replacements and
   `find_one_and_*()`; the server's refusals of conflicting indexes (codes 85 and 86); `collMod`
-  of an index.
+  of an index; text and 2dsphere indexes, listed as a server lists them, with the server's
+  refusals of the documents they cannot hold (a language override that is no language MongoDB
+  knows; a value at a 2dsphere key that is no GeoJSON geometry or legacy pair, or out of bounds)
+  and of a second text index.
+- **Places**: `within()`, `within_distance()` and `intersects()` (`$geoWithin` of a `$geometry`
+  polygon or multipolygon or of a `$centerSphere`, and `$geoIntersects` of a polygon or
+  multipolygon) on stored points: GeoJSON points and multipoints, and legacy pairs, with or
+  without a 2dsphere index, their edges great circles as on a server
+  ([ADR 0048](../adr/0048-text-and-geospatial-indexes-on-models.md)). A point within a centimeter
+  of the region's boundary, whose side only S2's exact arithmetic tells, is refused rather than
+  guessed. A polygon the server refuses (a ring that crosses itself or has a vertex twice, a hole
+  outside its polygon) fails with the server's `CommandError` (code 2, the same message), and a
+  vertex repeated in a row counts once, as on a server.
 - **Sessions and transactions**: snapshot isolation, write conflicts (`WriteConflict`, labelled
   `TransientTransactionError`, which `run_transaction` retries), writes outside a transaction
   that wait for the transaction holding their document, as MongoDB's do, and transactions that
@@ -368,8 +380,13 @@ answers with a guess.
   about 100 locales the engine would have to reproduce exactly; [ADR
   0025](../adr/0025-in-memory-collations.md) says why it refuses them instead.
 - The `$bit` update operator, positional (`$`) updates and projections, and sorts by `$meta`.
-- The query operators `$where`, `$text`, `$jsonSchema`, `$sampleRate`, the geospatial and the
-  bitwise ones; text, geospatial and wildcard indexes.
+- The query operators `$where`, `$text` (`bsonic.text_search()`: stemming and stop words in 15
+  languages), `$jsonSchema`, `$sampleRate` and the bitwise ones; `$near` and `$nearSphere`
+  (`near()`, whose order by distance every command would have to follow); `$geoWithin` and
+  `$geoIntersects` of stored lines and polygons, of polygons larger than a hemisphere, and the
+  legacy `$box`, `$polygon` and `$center`; `2d` and wildcard indexes, and hints of text and
+  2dsphere indexes. A server also refuses stored polygons whose edges cross, which the in-memory
+  MongoDB stores. Unique, TTL and collated text and 2dsphere indexes are refused.
 - Stages other than those [above](#what-it-covers): among them `$facet`, `$bucket`,
   `$bucketAuto`, `$sortByCount`, `$sample`, `$out`, `$merge`, `$unionWith`, `$graphLookup`,
   `$geoNear`, `$setWindowFields`, `$densify`, `$fill`, `$redact`, `$search` and

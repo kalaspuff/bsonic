@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from bsonic._core import Ref
-from bsonic.expressions import _ABSOLUTE, Condition, Path, _compile, _Context, and_
+from bsonic.expressions import _ABSOLUTE, Condition, Path, _compile, _Context, and_, searches
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -193,6 +193,17 @@ def check_conditions(target: type, conditions: Sequence[object], shown: str) -> 
     if not conditions:
         return ()
     condition = and_(*typing.cast("tuple[Condition | bool, ...]", tuple(conditions)))
+    try:
+        text, near = searches((condition,))
+    except TypeError:
+        text, near = True, False
+    if text or near:
+        # The conditions go in an $elemMatch of the looked-up documents, where MongoDB refuses both.
+        raise TypeError(
+            f"join({shown}, ...): MongoDB takes no bsonic.text_search() or near() in the conditions on the documents "
+            "a join looks up: use within() or within_distance() there, or search the target model first and filter "
+            "on references to the ids it finds (House.owner.is_in(ids))"
+        )
     try:
         compiled = _compile(condition, _Context(target))
     except TypeError as error:

@@ -1335,6 +1335,9 @@ impl Backend for DriverBackend {
                 options.partial_filter_expression = optional_document(index.partial_filter.as_ref())?;
                 options.hidden = index.hidden;
                 options.collation = collation(index.collation.as_ref())?;
+                options.weights = optional_document(index.weights.as_ref())?;
+                options.default_language = index.default_language;
+                options.language_override = index.language_override;
                 let mut model = IndexModel::default();
                 model.keys = document(&index.keys)?;
                 model.options = Some(options);

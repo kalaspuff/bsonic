@@ -846,6 +846,9 @@ async fn memory_answer(case: &Case, version: mql::Version, database: &str) -> An
             partial_filter: spec.get_document("partialFilterExpression").ok().map(raw),
             hidden: spec.get_bool("hidden").ok(),
             collation: spec.get_document("collation").ok().map(raw),
+            weights: spec.get_document("weights").ok().map(raw),
+            default_language: spec.get_str("default_language").ok().map(str::to_owned),
+            language_override: spec.get_str("language_override").ok().map(str::to_owned),
             ..IndexSpec::default()
         })
         .collect();

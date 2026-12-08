@@ -884,6 +884,7 @@ fn hinted(collection: &Collection, namespace: &Namespace, hint: &Hint) -> Result
         Some(index) if index.collation.is_some() => {
             Err(not_implemented("hints of indexes with a collation other than the simple one"))
         }
+        Some(index) if index.is_plugin() => Err(not_implemented("hints of text and 2dsphere indexes")),
         Some(index) => Ok(ReadOrder::Index(index.name.clone())),
         None => Err(Error::server(
             2,

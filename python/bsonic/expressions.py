@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import datetime as _datetime
 import difflib
+import math
 import re
 import uuid as _uuid
 from collections.abc import Callable, Iterable, Mapping, MutableSequence, MutableSet, Sequence
@@ -41,6 +42,7 @@ from typing import (
 from bsonic._core import EncodedValue, Ref, ValueKind
 from bsonic._schema import Invalid, check_key, field_errors, mask_keys, schema_of
 from bsonic.errors import FieldError, validation_error
+from bsonic.geo import EARTH_RADIUS, Geometry, GeometryCodec, MultiPolygon, Point, Polygon
 from bsonic.refs import find_unwritten
 from bsonic.types import ObjectId, Regex
 
@@ -60,6 +62,7 @@ __all__ = [
     "RawPipeline",
     "Size",
     "SortKey",
+    "TextScore",
     "UpdateAction",
     "and_",
     "attr",
@@ -69,6 +72,8 @@ __all__ = [
     "raw_filter",
     "raw_pipeline",
     "raw_update",
+    "text_score",
+    "text_search",
 ]
 
 _UNRESOLVED: Final[Any] = object()
@@ -1188,6 +1193,115 @@ class Path[T](_Operand[T]):
             operators += (("$options", "i"),)
         return _Field(self, operators)
 
+    # ---- geospatial conditions --------------------------------------------------------------
+
+    def near(
+        self: _Value[Geometry],
+        point: Point,
+        *,
+        min_distance: float | None = None,
+        max_distance: float | None = None,
+    ) -> Condition:
+        """The documents whose geometry is within the distances of ``point``, nearest first (``$near``).
+
+        Distances are in meters, on the sphere. MongoDB orders the results by distance (a
+        ``sort()`` replaces that order) and needs a 2dsphere index of the field
+        (``bsonic.Index(bsonic.geosphere("location"))``).
+
+        A query has one ``near()``, at the top of its filter or under ``&``: never under ``|`` or
+        ``~``, in ``elem_match()``, beside ``bsonic.text_search()``, in a ``count()`` or a
+        ``join()`` (which MongoDB sends as an aggregation, where ``$near`` is refused), or in pages
+        without a ``sort()``. On a field of points, :meth:`within_distance` finds the same
+        documents as ``max_distance=``, without the order, and goes in all of those (for
+        ``min_distance=``, ``(path != None) & ~path.within_distance(...)``: ``~`` alone also
+        matches the documents without the field). On lines and polygons it does not: ``near()`` finds a shape that
+        comes within the distance, ``within_distance()`` only one that lies entirely inside it;
+        count or aggregate those with a ``$geoNear`` stage
+        (``aggregate().stage(bsonic.raw_pipeline([{"$geoNear": ...}, ...]))``).
+
+        Raises:
+            TypeError: The field holds no :mod:`bsonic.geo` values, or ``point`` is no ``geo.Point``.
+            ValueError: A distance that is negative or not finite, or a ``min_distance`` above the
+                ``max_distance``.
+        """
+        path = _path(self)
+        path._geo_field("near")
+        if not isinstance(point, Point):
+            raise TypeError(f"{path!r}.near() takes a geo.Point, got {type(point).__name__}")
+        near: dict[str, Any] = {"$geometry": point.to_geojson()}
+        low = _distance(path, "near", "min_distance", min_distance)
+        high = _distance(path, "near", "max_distance", max_distance)
+        if low is not None and high is not None and low > high:
+            raise ValueError(f"{path!r}.near(): min_distance={low} is above max_distance={high}")
+        if low is not None:
+            near["$minDistance"] = low
+        if high is not None:
+            near["$maxDistance"] = high
+        return _Near(path, (("$near", near),))
+
+    def within(self: _Value[Geometry], area: Polygon | MultiPolygon) -> Condition:
+        """The documents whose geometry lies entirely inside ``area`` (``$geoWithin`` of a ``$geometry``).
+
+        Edges are the shortest paths on the sphere (great circles), as MongoDB reads them. Works
+        without an index; a 2dsphere index of the field makes it fast.
+
+        Raises:
+            TypeError: The field holds no :mod:`bsonic.geo` values, or ``area`` is no ``geo.Polygon``
+                or ``geo.MultiPolygon``.
+        """
+        path = _path(self)
+        path._geo_field("within")
+        if not isinstance(area, (Polygon, MultiPolygon)):
+            raise TypeError(f"{path!r}.within() takes a geo.Polygon or a geo.MultiPolygon, got {type(area).__name__}")
+        return _Field(path, (("$geoWithin", {"$geometry": area.to_geojson()}),))
+
+    def within_distance(self: _Value[Geometry], center: Point, distance: float) -> Condition:
+        """The documents whose geometry lies within ``distance`` meters of ``center`` (``$centerSphere``).
+
+        The distance is on the sphere of MongoDB's radius of the earth (``bsonic.geo.EARTH_RADIUS``,
+        6,378.1 km), sent as an angle in radians. Unlike :meth:`near`, it keeps the query's order,
+        combines with ``|`` and ``~``, and counts. A line or a polygon must lie entirely inside the
+        circle, where ``near()`` finds one that comes within the distance: the two find the same
+        documents on fields of points only.
+
+        Raises:
+            TypeError: The field holds no :mod:`bsonic.geo` values, or ``center`` is no ``geo.Point``.
+            ValueError: A distance that is negative or not finite.
+        """
+        path = _path(self)
+        path._geo_field("within_distance")
+        if not isinstance(center, Point):
+            raise TypeError(f"{path!r}.within_distance() takes a geo.Point, got {type(center).__name__}")
+        meters = _distance(path, "within_distance", "distance", distance)
+        assert meters is not None
+        sphere = [list(center.coordinates), meters / EARTH_RADIUS]
+        return _Field(path, (("$geoWithin", {"$centerSphere": sphere}),))
+
+    def intersects(self: _Value[Geometry], geometry: Geometry) -> Condition:
+        """The documents whose geometry shares a point with ``geometry`` (``$geoIntersects``).
+
+        Raises:
+            TypeError: The field holds no :mod:`bsonic.geo` values, or ``geometry`` is no
+                :mod:`bsonic.geo` value.
+        """
+        path = _path(self)
+        path._geo_field("intersects")
+        if not isinstance(geometry, Geometry):
+            raise TypeError(f"{path!r}.intersects() takes a bsonic.geo geometry, got {type(geometry).__name__}")
+        return _Field(path, (("$geoIntersects", {"$geometry": geometry.to_geojson()}),))
+
+    def _geo_field(self, what: str) -> None:
+        spec = _unwrap(self._type())
+        if spec is None or spec.form == "any":
+            return
+        kind = spec.kind
+        if isinstance(kind, tuple) and kind[0] == "codec" and isinstance(kind[3], GeometryCodec):
+            return
+        raise TypeError(
+            f"{self!r} is {spec.name}: {what}() is for fields of bsonic.geo values (geo.Point, geo.Polygon, ..., "
+            "geo.Geometry)"
+        )
+
     # ---- sorting ----------------------------------------------------------------------------
 
     def asc(self) -> SortKey:
@@ -1759,6 +1873,18 @@ class Path[T](_Operand[T]):
     @override
     def __str__(self) -> str:
         return ".".join(segment if isinstance(segment, str) else repr(segment) for segment in self._stored)
+
+
+def _distance(path: Path[Any], method: str, name: str, value: object) -> float | None:
+    """A distance in meters: a finite number, 0 or more."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{path!r}.{method}(): {name}= takes a number of meters, got {type(value).__name__}")
+    meters = float(value)
+    if not math.isfinite(meters) or meters < 0:
+        raise ValueError(f"{path!r}.{method}(): {name}= is a distance in meters, 0 or more, got {value!r}")
+    return meters
 
 
 def _path(value: object) -> Path[Any]:
@@ -2361,10 +2487,17 @@ def models_of(condition: Condition | bool | None, actions: Iterable[Any] = ()) -
 
 
 def compile_filter(condition: Condition | None, model: type | None = None) -> dict[str, Any]:
-    """The filter document of ``condition`` (``{}`` for ``None``) for a query of ``model``, values encoded."""
+    """The filter document of ``condition`` (``{}`` for ``None``) for a query of ``model``, values encoded.
+
+    Raises:
+        TypeError: The condition is no condition, uses a path of another model, or holds what
+            MongoDB refuses in a filter (two text searches, ``near()`` under ``|``, ...).
+    """
     if condition is None:
         return {}
-    return _compile(_condition(condition), _Context(model))
+    checked = _condition(condition)
+    searches((checked,))
+    return _compile(checked, _Context(model))
 
 
 class _Field(Condition):
@@ -2384,6 +2517,79 @@ class _Field(Condition):
         else:
             document = dict(self.operators)
         return {key: document} if key else document
+
+
+class _Near(_Field):
+    """``$near``: a query has one, at its top level or under ``&`` (MongoDB's rule)."""
+
+    __slots__ = ()
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        if context.documents is not None:
+            raise TypeError(
+                f"{self.path!r}.near() orders a query's documents by distance: it cannot be inside elem_match(), "
+                "pull() or where(); use within_distance() (which finds a line or a polygon only when it lies inside "
+                "the distance)"
+            )
+        return super()._compile(context)
+
+
+class _TextSearch(Condition):
+    """``$text``: a query has one, never under ``~`` or inside ``elem_match()`` (MongoDB's rule)."""
+
+    __slots__ = ("operand",)
+
+    def __init__(self, operand: dict[str, Any]) -> None:
+        self.operand = operand
+
+    @override
+    def _compile(self, context: _Context) -> dict[str, Any]:
+        if context.documents is not None:
+            raise TypeError(
+                "bsonic.text_search() searches the text index of the query's collection: it cannot be inside "
+                "elem_match(), pull() or where()"
+            )
+        return {"$text": dict(self.operand)}
+
+
+def _parts(condition: Condition) -> Iterable[Condition]:
+    """The condition and every condition inside it."""
+    yield condition
+    if isinstance(condition, (_And, _Or, _ElemMatch)):
+        for part in condition.parts:
+            yield from _parts(part)
+    elif isinstance(condition, _Not):
+        yield from _parts(condition.inner)
+
+
+def _has(condition: Condition, kind: type[Condition] | tuple[type[Condition], ...]) -> bool:
+    return any(isinstance(part, kind) for part in _parts(condition))
+
+
+def searches(conditions: Iterable[Condition]) -> tuple[bool, bool]:
+    """Whether the conditions of a query hold a ``text_search()`` and a ``near()``, checked as MongoDB takes them.
+
+    Raises:
+        TypeError: Two text searches, two ``near()``, or one of each: MongoDB takes one of them per query.
+    """
+    texts = nears = 0
+    for condition in conditions:
+        for part in _parts(condition):
+            if isinstance(part, _TextSearch):
+                texts += 1
+            elif isinstance(part, _Near):
+                nears += 1
+    if texts > 1:
+        raise TypeError("a query has one bsonic.text_search(): search for all the words in one (text_search('a b'))")
+    if nears > 1:
+        raise TypeError("a query has one near(), which orders its documents: use within_distance() for the others")
+    if texts and nears:
+        raise TypeError(
+            "MongoDB takes no text_search() and near() in one query: use within_distance() or within() beside a "
+            "text search"
+        )
+    return bool(texts), bool(nears)
 
 
 class _NonEmpty(Condition):
@@ -2446,6 +2652,11 @@ class _Or(Condition):
 
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
+        if any(_has(part, _Near) for part in self.parts):
+            raise TypeError(
+                "near() orders a query's documents by distance, and MongoDB takes it at the top of a filter or under "
+                "& only: on a field of points, within_distance() finds the same documents and goes under |"
+            )
         parts = [_compile(part, context) for part in self.parts]
         if any(_is_operators(part) for part in parts):
             raise TypeError(
@@ -2468,6 +2679,17 @@ class _Not(Condition):
     @override
     def _compile(self, context: _Context) -> dict[str, Any]:
         inner = self.inner
+        if _has(inner, _TextSearch):
+            raise TypeError(
+                "MongoDB takes no bsonic.text_search() under ~ (or not_()): exclude words in the search itself "
+                "(text_search('coffee -decaf'))"
+            )
+        if _has(inner, _Near):
+            raise TypeError(
+                "near() cannot be under ~ (or not_()): on a field of points, "
+                "(path != None) & ~path.within_distance(center, meters) finds the documents further than the "
+                "distance (~ alone also matches the documents without the field)"
+            )
         if isinstance(inner, _Or):
             parts = [_compile(part, context) for part in inner.parts]
             if any(_is_operators(part) for part in parts):
@@ -2579,6 +2801,85 @@ def not_(condition: Condition | bool) -> Condition:
     return _Not(_condition(condition))
 
 
+def text_search(
+    text: str, /, *, language: str | None = None, case_sensitive: bool = False, diacritic_sensitive: bool = False
+) -> Condition:
+    """The documents whose text index matches ``text`` (``$text``), on the query's collection.
+
+    ``text`` is the search as a user types it: words (any of them matches, stemmed in the
+    index's language), ``"phrases in quotes"`` (all of them must match) and ``-words`` to exclude.
+    It is a value, never read as an operator: user input is safe here. The collection needs a
+    text index (``bsonic.Index(bsonic.text("title"), ...)``), and the score of each match orders
+    a query by :func:`text_score`.
+
+    A query has one text search, never under ``~``, inside ``elem_match()``, beside ``near()``
+    or with ``hint()``; in an aggregation, its ``match()`` is the first stage.
+
+    Args:
+        text: What to search for.
+        language: The language that stems the search's words and drops its stop words (the
+            index's ``default_language`` when not given): ``"none"``, ``"english"``, ``"french"``,
+            ..., or their two-letter codes.
+        case_sensitive: Match the case of the words too.
+        diacritic_sensitive: Match diacritics too (``café`` is not ``cafe``).
+
+    Raises:
+        TypeError: ``text`` is not a ``str``, or a flag not a ``bool``.
+        ValueError: A ``language`` that MongoDB does not know, or ``text`` holds a NUL character.
+    """
+    from bsonic.collection import text_language
+
+    if not isinstance(text, str):
+        raise TypeError(f"text_search() takes the text as a str, got {type(text).__name__}")
+    if "\0" in text:
+        raise ValueError("text_search(): the text cannot hold NUL characters")
+    operand: dict[str, Any] = {"$search": text}
+    if language is not None:
+        operand["$language"] = text_language(language, "text_search(language=...)")
+    for name, flag, key in (
+        ("case_sensitive", case_sensitive, "$caseSensitive"),
+        ("diacritic_sensitive", diacritic_sensitive, "$diacriticSensitive"),
+    ):
+        if not isinstance(flag, bool):
+            raise TypeError(f"text_search(): {name}= takes a bool, got {type(flag).__name__}")
+        if flag:
+            operand[key] = True
+    return _TextSearch(operand)
+
+
+class TextScore:
+    """The score of a document's match of :func:`text_search`: what :func:`text_score` returns.
+
+    ``query.sort(bsonic.text_score())`` orders a query's documents by it, best first, and
+    ``aggregate().match(bsonic.text_search(...)).project(Hit, score=bsonic.text_score())`` puts
+    it in a ``float`` field of the results.
+    """
+
+    __slots__ = ()
+
+    #: The key of the score in a sort document; MongoDB orders by the ``$meta`` whatever the key.
+    key: ClassVar[str] = "_textScore"
+
+    def _compile(self) -> dict[str, str]:
+        return {"$meta": "textScore"}
+
+    @override
+    def __repr__(self) -> str:
+        return "bsonic.text_score()"
+
+
+_TEXT_SCORE: Final = TextScore()
+
+
+def text_score() -> TextScore:
+    """The score of each document's match of the query's :func:`text_search`, for ``sort()`` and ``project()``.
+
+    Higher is better: sorting by it puts the best matches first. A query that sorts by it needs a
+    text search, and pages (``page()``, ``pages()``) take no such order.
+    """
+    return _TEXT_SCORE
+
+
 # ---- sorting -----------------------------------------------------------------------------------
 
 
@@ -2608,15 +2909,20 @@ class SortKey:
         return f"{self.path!r}.{'asc' if self.direction == 1 else 'desc'}()"
 
 
-def compile_sort(keys: Iterable[SortKey | Path[Any]], model: type | None = None) -> dict[str, int]:
-    """The sort document of ``keys`` (bare paths sort ascending).
+def compile_sort(keys: Iterable[SortKey | Path[Any] | TextScore], model: type | None = None) -> dict[str, Any]:
+    """The sort document of ``keys`` (bare paths sort ascending; :func:`text_score` best first).
 
     Raises:
         ValueError: A path is given twice.
     """
     context = _Context(model)
-    document: dict[str, int] = {}
+    document: dict[str, Any] = {}
     for key in keys:
+        if isinstance(key, TextScore):
+            if key.key in document:
+                raise ValueError("sort(): bsonic.text_score() is given twice")
+            document[key.key] = key._compile()
+            continue
         sort_key = key if isinstance(key, SortKey) else SortKey(key, 1)
         name = context.key(sort_key.path)
         if name in document:

@@ -20,6 +20,7 @@ pub mod expression;
 pub mod field_path;
 pub mod filter;
 pub mod find;
+pub mod geo;
 pub mod order;
 pub mod path;
 pub mod pipeline;

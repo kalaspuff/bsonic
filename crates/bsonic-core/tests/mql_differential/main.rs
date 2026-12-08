@@ -26,6 +26,7 @@ mod expressions;
 mod filters;
 mod finds;
 mod generated;
+mod geo;
 mod harness;
 mod indexes;
 mod pipelines;
@@ -49,6 +50,7 @@ fn main() {
             ("let", variables::cases),
             ("distinct", distincts::cases),
             ("index", indexes::cases),
+            ("geo", geo::cases),
         ],
         &[("generated-filter", generated::filters), ("generated-update", generated::updates)],
     );
