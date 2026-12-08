@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from bsonic import _core
-from bsonic.errors import ReferencedError, UnsupportedTopologyError, WriteOutcomeUnknownError
+from bsonic.errors import ReferencedError, UnsupportedTopologyError, WriteConcernError, WriteOutcomeUnknownError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Sequence
@@ -807,13 +807,13 @@ async def delete_many(
         write = repository._plan_delete_many(and_(filter, repository._id_path.is_in(part)))
         try:
             count += await repository._send_delete_many(write, hint=hint, collation=collation, comment=comment)
-        except (WriteOutcomeUnknownError, asyncio.CancelledError) as error:
-            # Sent, perhaps applied: the documents may be gone, and nothing will apply their rules.
+        except (WriteOutcomeUnknownError, WriteConcernError, asyncio.CancelledError) as error:
+            # Sent, applied or perhaps applied: the documents may be gone, and nothing will apply their rules.
             before = f", nor those of the {count} deleted before" if count else ""
             error.add_note(
-                f"atomic=False: the delete of {len(part)} {model.__name__} documents may have been applied (its "
-                f"outcome is unknown), and the delete rules of their references were not{before}: the references to "
-                "them may remain. A delete again with the same filter deletes those still there, and applies their "
+                f"atomic=False: the delete of {len(part)} {model.__name__} documents {_outcome(error)}, and the "
+                f"delete rules of their references were not applied{before}: the references to them may remain. "
+                "A delete again with the same filter deletes those still there, and applies their "
                 "rules; the rules of those already gone are left to apply by hand (delete with atomic=True on a "
                 "replica set, whose transaction applies them with the delete or not at all)"
             )
@@ -909,13 +909,14 @@ async def find_one_and_delete(
         data = await repository.collection._find_and_modify_raw(
             compiled(repository, and_(filter, repository._id_path == found)), sort=order
         )
-    except (WriteOutcomeUnknownError, asyncio.CancelledError) as error:
+    except (WriteOutcomeUnknownError, WriteConcernError, asyncio.CancelledError) as error:
         if not users:  # (in the application's transaction, an unknown outcome is its commit's to settle)
             error.add_note(
-                f"atomic=False: the {model.__name__} document may have been deleted (the outcome is unknown), and its "
-                "delete rules were not applied: if it was, the references to it remain, and find_one_and_delete() "
-                "again finds another document; apply its rules by hand (delete with atomic=True on a replica set, "
-                "whose transaction applies them with the delete or not at all)"
+                f"atomic=False: the delete of the {model.__name__} document with the id {found!r} {_outcome(error)}, "
+                "and its delete rules were not applied: the references to it may remain, and "
+                "find_one_and_delete() again finds another document; delete it by its id (which applies the rules "
+                "if it is still there) or apply them by hand (delete with atomic=True on a replica set, whose "
+                "transaction applies them with the delete or not at all)"
             )
         raise
     if data is not None:  # (None: changed since it was read, and no longer meets the filter)
@@ -924,6 +925,15 @@ async def find_one_and_delete(
         else:
             await _write_after(applying, f"the {model.__name__} document was deleted")
     return data
+
+
+def _outcome(error: BaseException) -> str:
+    """What a delete that raised ``error`` did: applied, or perhaps."""
+    if isinstance(error, WriteConcernError):
+        return "was applied (not acknowledged as the write concern asks)"
+    if isinstance(error, asyncio.CancelledError):
+        return "may have been applied (it was cancelled once sent)"
+    return "may have been applied (its outcome is unknown)"
 
 
 async def _write_after(applying: Applying, deleted: str) -> None:
