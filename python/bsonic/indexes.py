@@ -13,7 +13,7 @@ import difflib
 import hashlib
 import sys
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -991,8 +991,12 @@ def _check_collection(root: type, declared: list[DeclaredIndex]) -> None:
             "with the _id index"
         )
     key = shard_key_of(root)
-    if key is None:
-        return
+    if key is not None:
+        _check_unique_with_shard_key(root, key, declared)
+
+
+def _check_unique_with_shard_key(root: type, key: ShardKey, declared: Iterable[DeclaredIndex]) -> None:
+    """Refuses a unique index that does not start with the shard key of ``root``'s collection."""
     shard = [_stored(root, field, f"{root.__name__}.shard_key")[0] for field, _ in key.keys]
     for index in declared:
         if not index.unique:
@@ -1376,8 +1380,8 @@ def _merged(collection: str, models: Sequence[type]) -> tuple[DeclaredIndex, ...
     refused, as two indexes of one name in a hierarchy are when its classes are created.
 
     Raises:
-        TypeError: Two declarations of one name that differ, two text indexes, or more indexes than
-            MongoDB allows.
+        TypeError: Two declarations of one name that differ, two text indexes, two shard keys, a
+            unique index that does not start with the shard key, or more indexes than MongoDB allows.
     """
     if len(models) == 1:
         return model_indexes(models[0])
@@ -1401,6 +1405,23 @@ def _merged(collection: str, models: Sequence[type]) -> tuple[DeclaredIndex, ...
         )
     if texts:
         _check_language_fields(collection, texts[0], models)
+    # A collection has one shard key, and each unique index of every model must start with it.
+    sharded: tuple[type, ShardKey, tuple[tuple[str, int | str], ...]] | None = None
+    for model in models:
+        root = collection_root(model)
+        key = shard_key_of(root)
+        if key is None:
+            continue
+        stored = tuple((_stored(root, field, f"{root.__name__}.shard_key")[0], kind) for field, kind in key.keys)
+        if sharded is None:
+            sharded = (root, key, stored)
+        elif stored != sharded[2]:
+            raise TypeError(
+                f"{root.__name__}.shard_key: {collection} has one shard key, and {sharded[0].__name__}.shard_key "
+                "declares another; declare it alike in both models, or in one of them only"
+            )
+    if sharded is not None:
+        _check_unique_with_shard_key(sharded[0], sharded[1], names.values())
     if len(names) + 1 > MAX_INDEXES:
         shown = ", ".join(model.__name__ for model in models)
         raise TypeError(

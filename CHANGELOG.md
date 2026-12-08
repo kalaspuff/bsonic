@@ -39,8 +39,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **`ensure_indexes()`, `plan_indexes()` and `verify_indexes()` take every model of a collection**:
   given two unrelated models stored in one collection, they skipped the second, whose indexes were
   neither created nor reported. The indexes of all of them are now ensured together: an index both
-  declare alike is one index, and one name declared with other keys or options, a second text index,
-  or a field of another model at the text index's language override that may hold no language is
+  declare alike is one index, and one name declared with other keys or options, a second text index, a
+  second shard key, a unique index that does not start with the shard key, or a field of another model at the text index's language override that may hold no language is
   refused before anything is created ([#308](https://github.com/kalaspuff/bsonic/issues/308)).
 
 ## [0.4.0] - 2026-12-08

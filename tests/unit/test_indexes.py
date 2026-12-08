@@ -1245,3 +1245,25 @@ async def test_unrelated_models_on_one_collection_are_checked_against_its_text_i
         message = "Story.search: Comment.language is stored as 'language', the text index's language_override"
         with pytest.raises(TypeError, match=re.escape(message)):
             await client.ensure_indexes(Story, Comment)
+
+
+async def test_unrelated_models_on_one_collection_share_its_shard_key() -> None:
+    class Event(bsonic.Model, collection="shared_sharded"):
+        tenant: Attr[str]
+        shard_key = bsonic.ShardKey("tenant", "id")
+
+    class Alert(bsonic.Model, collection="shared_sharded"):
+        tenant: Attr[str]
+        code: Attr[str] = field(unique=True)
+
+    class Audit(bsonic.Model, collection="shared_sharded"):
+        actor: Attr[str]
+        shard_key = bsonic.ShardKey("actor")
+
+    async with bsonic.testing.memory_client() as client:
+        message = "Alert.code: MongoDB cannot enforce the unique index code_1 across shards"
+        with pytest.raises(TypeError, match=re.escape(message)):
+            await client.plan_indexes(Event, Alert)
+        message = "Audit.shard_key: test.shared_sharded has one shard key, and Event.shard_key declares another"
+        with pytest.raises(TypeError, match=re.escape(message)):
+            await client.plan_indexes(Event, Audit)
