@@ -112,6 +112,17 @@ async def test_the_classmethods_and_instance_create_go_through_client_model(mode
         await User.create(models, "positional")  # type: ignore[call-arg]
 
 
+async def test_find_one_reads_the_first_document_that_meets_the_conditions(models: bsonic.Client) -> None:
+    # #323: one call for find(...).first(), on the class and the repository.
+    eve = await User.create(models, email="eve@example.com", name="Eve")
+    assert await User.find_one(models, User.email == "eve@example.com") == eve
+    assert await models.model(User).find_one(User.name == "Eve", User.email == "eve@example.com") == eve
+    assert await User.find_one(models, User.name == "Nobody") is None
+    reads = calls(models, "find_one")
+    await User.find_one(models, User.name == "Eve")
+    assert calls(models, "find_one") == reads + 1  # one read, as first() sends
+
+
 # ---- save ----------------------------------------------------------------------------------------
 
 

@@ -64,7 +64,7 @@ class Customer(bsonic.PydanticModel, collection="customers"):
 | --- | --- |
 | A global engine or database object | One `bsonic.Client` per process; `bsonic.set_default_client(client)` keeps the global style ([below](#a-global-engine-becomes-a-client)) |
 | `engine.find(User, User.age >= 18)` | `User.find(client, User.age >= 18)` (or `client.model(User).find(...)`); read with `await ...all()`, `.first()`, `.one()`, `async for` |
-| `engine.find_one(User, User.id == x)` | `await User.get(client, x)` (`None` when missing) |
+| `engine.find_one(User, User.id == x)` | `await User.get(client, x)` (`None` when missing); by other conditions `await User.find_one(client, User.email == e)` |
 | `engine.save(user)` (an upsert) | `User.create(client, ...)` for a new document, `await user.save()` for one that was read (sends what changed), `put()` to replace by id |
 | `engine.save_all(users)`, `insert_many` | `client.model(User).batch_create(users)`, `batch_put(users)`, `client.batch_writer()` |
 | `engine.delete(user)` | `await user.delete()` |
@@ -261,7 +261,14 @@ first = await adults.first()  # Customer | None
 everyone = await adults.all()  # list[Customer]
 how_many = await Customer.find(client).count()
 by_id = await Customer.get(client, ada.id)  # Customer | None, also when the id is a string of a 24-digit ObjectId
+by_name = await Customer.find_one(client, bsonic.attr(Customer.name) == "Ada")  # find(...).first(): Customer | None
 ```
+
+The commonest read, one document by a condition, is one call, `await Model.find_one(client,
+*conditions)` (and `client.model(Model).find_one(...)`), so that the old `find_one(condition)` calls
+move by search and replace. It is `find(...).first()`: without a sort, which of several documents it
+returns is the server's choice, as it was; `find(...).sort(...).first()` picks one, and
+`find(...).one()` raises when a second one exists.
 
 `save()` is the call that needs the most care. An ODM whose `save()` upserts the whole document
 sends everything it holds, possibly over what another writer wrote since. In bsonic the writes say what
@@ -1006,7 +1013,7 @@ Beanie is pydantic-based and async, so its models carry over closely: a Beanie `
 | `init_beanie(database=db, document_models=[...])` | `client = bsonic.Client(uri)` and `await client.ensure_indexes(User, Post)`; the client goes to the call (`User.find(client, ...)`), or `bsonic.set_default_client(client)` |
 | `class Settings: name = "users"` | `class User(bsonic.PydanticModel, collection="users")` |
 | `Indexed(str, unique=True)`, `Settings.indexes = [IndexModel(...)]` | `Annotated[str, bsonic.Unique()]`, `Annotated[str, bsonic.Indexed()]`, `bsonic.Index("a", bsonic.desc("b"))` class attributes (partial, TTL, collation options too); `allow_index_dropping` has no counterpart: `plan_indexes().undeclared` lists strays and `Collection.drop_index()` drops them |
-| `await User.get(id)`, `find_one(User.email == x)`, `find(...).to_list()` | `await User.get(client, id)`, `User.find(client, cond).first()`, `.all()` |
+| `await User.get(id)`, `find_one(User.email == x)`, `find(...).to_list()` | `await User.get(client, id)`, `await User.find_one(client, cond)` (`find(client, cond).first()`), `.all()` |
 | `User.find(User.age > 3)` | `User.find(client, bsonic.attr(User.age) > 3)` (type checkers need `bsonic.attr()` on a pydantic model's field; native models do not) |
 | `.sort("-age")`, `.skip().limit()`, `.project(Smaller)` | `.sort(bsonic.attr(User.age).desc())`, `.skip().limit()`, `.project(Smaller)`; keyset paging with `.page_size(20).page()` |
 | `await user.insert()`, `insert_many([...])` | `await User.create(client, ...)`, `repo.batch_create([...])` (counts, not documents) |

@@ -164,6 +164,10 @@ that the read goes to one shard: `orders.get(order_id, customer_id=customer_id)`
 
 `find(*conditions)` returns a `Query`: nothing is read until it is iterated or one of its reads is
 awaited. Queries are immutable, so they can be kept and extended; each builder returns a new one.
+`await users.find_one(*conditions)` (and `await User.find_one(client, *conditions)`) is the commonest
+read in one call, `find(*conditions).first()`: the first document that meets the conditions, or
+`None`, through the repository's `find()`, so a repository of your own that hides documents hides
+them here too.
 
 | Builder | |
 | --- | --- |

@@ -473,6 +473,7 @@ _MODEL_API: Final = _DOCUMENT_API | frozenset(
         "get",
         "get_or_raise",
         "find",
+        "find_one",
         "aggregate",
         "save",
         "delete",
@@ -1571,6 +1572,7 @@ _USAGE: Final = {
     "get": "`await {name}.get(client, id)`",
     "get_or_raise": "`await {name}.get_or_raise(client, id)`",
     "find": "`{name}.find(client, {name}.field == value, ...)`",
+    "find_one": "`await {name}.find_one(client, {name}.field == value, ...)`",
     "aggregate": "`{name}.aggregate(client).match({name}.field == value)...`",
 }
 
@@ -1908,6 +1910,40 @@ class _Persistence:
             if not isinstance(first, (Condition, bool)):
                 raise _not_a_client(cls, "find", first)
         return _default_model(cls, "find").find(*conditions)
+
+    @overload
+    @classmethod
+    async def find_one(cls, client: Client | Session, /, *conditions: Condition | bool) -> Self | None: ...
+    @overload
+    @classmethod
+    async def find_one(cls, /, *conditions: Condition | bool) -> Self | None: ...
+    @classmethod
+    async def find_one(cls, /, *conditions: Any) -> Self | None:
+        """The first document that meets every condition, or ``None``: ``Model.find(...).first()`` in one call.
+
+        It reads through ``client.model(Model).find_one(...)``, so a repository of the model's own
+        (``repository=``) whose ``find()`` hides documents (a soft delete) hides them here too.
+        Without a sort, which document of several comes first is the server's choice: sort with
+        ``Model.find(...).sort(...).first()``, or use ``Model.find(...).one()`` where a second one
+        would be a bug.
+
+        Example::
+
+            ada = await User.find_one(client, User.email == "ada@example.com")
+            with bsonic.use(client):
+                ada = await User.find_one(User.email == "ada@example.com")
+
+        Raises:
+            TypeError: The first argument is neither a client, a session nor a condition, no
+                client is passed or set, or a condition uses a path of another model; before any I/O.
+        """
+        if conditions:
+            first = conditions[0]
+            if isinstance(first, (Client, Session)):
+                return await first.model(cls).find_one(*conditions[1:])
+            if not isinstance(first, (Condition, bool)):
+                raise _not_a_client(cls, "find_one", first)
+        return await _default_model(cls, "find_one").find_one(*conditions)
 
     @overload
     @classmethod

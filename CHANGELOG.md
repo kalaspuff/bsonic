@@ -8,7 +8,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+**Upgrading from 0.4.0.** Check these (details below, under "Changes in behaviour"):
+
+- **`find_one` is a name of the model API** ([#323](https://github.com/kalaspuff/bsonic/issues/323)):
+  a field named `find_one` is refused when the class is created; keep its stored name with
+  `bsonic.StoredName("find_one")` on a field of another name.
+
 ### Features
+
+- **`Model.find_one(client, *conditions)`** and `client.model(Model).find_one(*conditions)`: the
+  first document that meets the conditions, or `None`, in one call, as `find(...).first()` (and on
+  `PydanticModel`), through the repository's `find()`
+  ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
 
 - **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
   bsonic.text("body"), weights={"title": 10})` and `bsonic.Index(bsonic.geosphere("place"))` are created,
@@ -40,6 +51,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   pyright, mypy and pyrefly follow the value types (numbers stay numbers, `str + int` is refused,
   a nullable operand makes a nullable result), every constant is a `$literal`, and
   `expression.to_expression()` gives the compiled form. See [Queries and updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#expressions).
+
+### Changes in behaviour
+
+- **`find_one` is reserved**: a field named `find_one` is refused when the class is created, as
+  other names of the model API are ([#323](https://github.com/kalaspuff/bsonic/issues/323)).
 
 ### Bug fixes
 

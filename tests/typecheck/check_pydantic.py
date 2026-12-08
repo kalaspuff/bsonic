@@ -221,3 +221,7 @@ async def stored_properties(client: bsonic.Client, post: Post) -> None:
     assert_type(Post.slug == "hello", Condition)
     assert_type(await Post.find(client, Post.slug == "hello").all(), list[Post])
     assert_type(bsonic.changed(post), frozenset[str])
+
+
+async def find_one_of_pydantic_models(client: bsonic.Client) -> None:
+    assert_type(await Customer.find_one(client, bsonic.attr(Customer.name) == "Ada"), Customer | None)
