@@ -13,7 +13,7 @@ import difflib
 import hashlib
 import sys
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -991,8 +991,12 @@ def _check_collection(root: type, declared: list[DeclaredIndex]) -> None:
             "with the _id index"
         )
     key = shard_key_of(root)
-    if key is None:
-        return
+    if key is not None:
+        _check_unique_with_shard_key(root, key, declared)
+
+
+def _check_unique_with_shard_key(root: type, key: ShardKey, declared: Iterable[DeclaredIndex]) -> None:
+    """Refuses a unique index that does not start with the shard key of ``root``'s collection."""
     shard = [_stored(root, field, f"{root.__name__}.shard_key")[0] for field, _ in key.keys]
     for index in declared:
         if not index.unique:
@@ -1301,19 +1305,25 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
     """
     from bsonic.errors import IndexConflictError
 
-    seen: set[str] = set()
-    plans: list[_CollectionPlan] = []
+    # The models of each collection, one of each hierarchy: a subclass's indexes are its root's
+    # (model_indexes() of either has them all), and unrelated models may share a collection.
+    groups: dict[str, tuple[Collection, list[type]]] = {}
     for model in models:
         collection = client.model(model).collection
-        if collection.full_name in seen:
-            continue
-        seen.add(collection.full_name)
-        declared = model_indexes(model)
+        _, group = groups.setdefault(collection.full_name, (collection, []))
+        if all(collection_root(other) is not collection_root(model) for other in group):
+            group.append(model)
+    # Every declaration is read and checked before anything is listed or created.
+    declarations = [(collection, group, _merged(collection.full_name, group)) for collection, group in groups.values()]
+    plans: list[_CollectionPlan] = []
+    for collection, group, declared in declarations:
         existing = {index["name"]: index for index in await collection.list_indexes()}
-        lint = lint_indexes(collection.full_name, declared, _shard_keys(model))
-        lint.extend(lint_rules(collection.full_name, model, declared))
+        shard_keys = next((keys for model in group if (keys := _shard_keys(model))), ())
+        lint = lint_indexes(collection.full_name, declared, shard_keys)
+        for model in group:
+            lint.extend(lint_rules(collection.full_name, model, declared))
         plan = _CollectionPlan(collection, [], [], [], [], [], lint)
-        if type.__getattribute__(model, "__bsonic_options__").change_stream_images:
+        if any(type.__getattribute__(model, "__bsonic_options__").change_stream_images for model in group):
             info = await _collection_info(collection)
             plan.exists = info is not None
             options = (info or {}).get("options") or {}
@@ -1361,6 +1371,87 @@ async def _plans(client: Client, models: Sequence[type], *, modify: bool) -> lis
                 plan.undeclared.append(_entry(collection, name, other.get("key") or {}))
         plans.append(plan)
     return plans
+
+
+def _merged(collection: str, models: Sequence[type]) -> tuple[DeclaredIndex, ...]:
+    """The indexes that the models of one collection declare, from unrelated hierarchies.
+
+    An index that two of them declare alike is one index; one name with other keys or options is
+    refused, as two indexes of one name in a hierarchy are when its classes are created.
+
+    Raises:
+        TypeError: Two declarations of one name that differ, two text indexes, two shard keys, a
+            unique index that does not start with the shard key, or more indexes than MongoDB allows.
+    """
+    if len(models) == 1:
+        return model_indexes(models[0])
+    names: dict[str, DeclaredIndex] = {}
+    for model in models:
+        for index in model_indexes(model):
+            other = names.get(index.name)
+            if other is None:
+                names[index.name] = index
+            elif replace(other, fields=(), declared_by="") != replace(index, fields=(), declared_by=""):
+                raise TypeError(
+                    f"{index.declared_by}: the index {index.name} of {collection} is declared twice (also by "
+                    f"{other.declared_by}) with other keys or options; declare it alike in both models, or give "
+                    "one another name="
+                )
+    texts = [index for index in names.values() if index.text]
+    if len(texts) > 1:
+        raise TypeError(
+            f"{texts[1].declared_by}: a collection has one text index, and {texts[0].declared_by} declares one "
+            f"already on {collection}; declare one text index with every field a search reads, alike in both models"
+        )
+    if texts:
+        _check_language_fields(collection, texts[0], models)
+    # A collection has one shard key, and each unique index of every model must start with it.
+    sharded: tuple[type, ShardKey, tuple[tuple[str, int | str], ...]] | None = None
+    for model in models:
+        root = collection_root(model)
+        key = shard_key_of(root)
+        if key is None:
+            continue
+        stored = tuple((_stored(root, field, f"{root.__name__}.shard_key")[0], kind) for field, kind in key.keys)
+        if sharded is None:
+            sharded = (root, key, stored)
+        elif stored != sharded[2]:
+            raise TypeError(
+                f"{root.__name__}.shard_key: {collection} has one shard key, and {sharded[0].__name__}.shard_key "
+                "declares another; declare it alike in both models, or in one of them only"
+            )
+    if sharded is not None:
+        _check_unique_with_shard_key(sharded[0], sharded[1], names.values())
+    if len(names) + 1 > MAX_INDEXES:
+        shown = ", ".join(model.__name__ for model in models)
+        raise TypeError(
+            f"{shown}: {len(names)} indexes are declared on their collection {collection}; MongoDB allows "
+            f"{MAX_INDEXES} with the _id index"
+        )
+    return tuple(names.values())
+
+
+def _check_language_fields(collection: str, text: DeclaredIndex, models: Sequence[type]) -> None:
+    """Refuses a field at the text index's language override in the models of the collection that do not declare it.
+
+    MongoDB reads the language of every document of the collection from that field, the documents
+    of an unrelated model too; the hierarchy that declares the index was checked as its classes
+    were created.
+    """
+    from bsonic._schema import schema_of
+
+    name = text.language_override or "language"
+    option = "language_override" if text.language_override is not None else "language_override (by default 'language')"
+    declaring = collection_root(text.model) if text.model is not None else None
+    for model in models:
+        root = collection_root(model)
+        if root is declaring:
+            continue
+        for klass in [root, *(other for other in _subclasses(root) if not _abstract(other))]:
+            found = schema_of(klass).by_stored.get(name)
+            if found is not None:
+                what = f", the text index's {option} on {collection}"
+                _check_language_field(klass, found, text.declared_by, what)
 
 
 def _report(plans: Sequence[_CollectionPlan]) -> IndexReport:

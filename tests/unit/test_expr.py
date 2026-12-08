@@ -679,3 +679,7 @@ def test_cond_refuses_decimal_beside_float() -> None:
     with pytest.raises(TypeError, match="one value is Decimal and the other float"):
         Owner.saved.if_null(Owner.ratio)  # type: ignore[arg-type]
     Owner.saved.if_null(Owner.balance)
+    # A float default of an int gives doubles where the int is missing: the result is a float.
+    widened = Owner.pet.lives.if_null(Owner.ratio)._type
+    assert widened is not None
+    assert (widened.form, widened.nullable) == ("float", False)
