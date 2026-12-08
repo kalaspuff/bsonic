@@ -89,7 +89,6 @@ async def test_upserts_return_the_new_id(collection: bsonic.Collection) -> None:
     assert replaced.upserted_id == "grace"
 
 
-@pytest.mark.server("pipeline-style updates")
 async def test_pipeline_updates(collection: bsonic.Collection) -> None:
     await collection.insert_one({"_id": 1, "first": "Ada", "last": "Lovelace"})
     await collection.update_one({"_id": 1}, [{"$set": {"full": {"$concat": ["$first", " ", "$last"]}}}])
