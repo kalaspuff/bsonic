@@ -24,7 +24,7 @@ import functools
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload, override
 
-from bsonic._schema import Invalid, resolve_type
+from bsonic._schema import Invalid, resolve_type, schema_of
 from bsonic.expressions import (
     _ANY,
     _SECRET,
@@ -47,7 +47,7 @@ from bsonic.expressions import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import MutableSequence, MutableSet
+    from collections.abc import MutableSequence, MutableSet, Sequence
     from datetime import date, datetime
 
     from bsonic._core import EncodedValue
@@ -186,8 +186,27 @@ def _missing_above(path: Path[Any]) -> bool:
         base = _unwrap(parent)
         if parent is None or base is None or parent is not base or parent.nullable:
             return True
-        if base.form in ("any", "dict", "union", "tagged"):
-            return True  # a key of a dict, or a field that only some of a union's types have
+        if base.form in ("any", "dict"):
+            return True  # a key of a dict
+        if base.form in ("union", "tagged") and _some_member_lacks(base, stored[depth]):
+            return True
+    return False
+
+
+def _some_member_lacks(union: TypeSpec, segment: object) -> bool:
+    """Whether a member of a union lacks the field ``segment``, or may hold ``None`` in it: its value may be missing.
+
+    ``Owner.pet.lives`` of a ``Cat | Dog`` is missing where the pet is a ``Dog``.
+    """
+    if not isinstance(segment, str):
+        return True
+    members = union.members or ()
+    if not union.documents or any(not member.documents for member in members):
+        return True  # a member that is no document (Cat | str) has no fields
+    for cls in union.documents:
+        field = schema_of(cls).by_stored.get(segment)
+        if field is None or field.type.nullable or field.type.form == "optional":
+            return True
     return False
 
 
@@ -346,6 +365,16 @@ def _build(value: object, context: _Context, hide: bool) -> Any:
 # ---- arithmetic ---------------------------------------------------------------------------------
 
 
+def _refuse_decimal_beside_float(forms: Sequence[str | None], what: str) -> None:
+    """Refuses a choice between a Decimal and a float value (cond(), if_null()): it would give doubles as Decimal."""
+    if "decimal" in forms and "float" in forms:
+        # a double where Decimal values are expected: a Decimal field refuses it when read
+        raise TypeError(
+            f"{what}: one value is Decimal and the other float, and the float one would give doubles where Decimal "
+            'values are expected: give both the same type (Decimal("1.5"), not 1.5)'
+        )
+
+
 def _widest(left: str, right: str) -> str:
     if "decimal" in (left, right):
         return "decimal"
@@ -446,6 +475,7 @@ def _if_null(self: object, default: object) -> Expression[Any]:
         other = _info(default)
         assert other is not None
         _check_alike(info, other, what)
+        _refuse_decimal_beside_float((info.form, other.form), what)
         fallback = default
         nullable = other.nullable
     elif isinstance(operand, Path) and base is not None:
@@ -591,12 +621,7 @@ def cond(condition: Condition, /, then: Any, otherwise: Any) -> Expression[Any]:
         pass
     elif forms and all(form in _NUMBERS for form in forms):
         # an int and a float are both numbers: the result is the widest, each branch keeps its own values
-        if "decimal" in forms and "float" in forms:
-            # a double where Decimal values are expected: a Decimal field refuses it when read
-            raise TypeError(
-                f"{what}: one branch is Decimal and the other float, and the float branch would give doubles where "
-                "Decimal values are expected: give both branches the same type (Decimal(\"1.5\"), not 1.5)"
-            )
+        _refuse_decimal_beside_float(forms, what)
         spec = _spec(functools.reduce(_widest, cast("list[str]", forms)), nullable)
     elif known:
         by = known[0].spec
