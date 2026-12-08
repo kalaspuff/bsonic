@@ -26,7 +26,9 @@ raises (the ones after it were skipped); a document over 16 MiB raises `Document
 `PydanticModel.model_validate({"_id": ...})` raises rather than ignore the key; a write of a model
 that holds a `Ref` to an instance never written is refused; a `float` field refuses an `int` a
 double cannot hold exactly, and an `Enum` field a value of another type than its members'; and
-`after()` raises `InvalidCursorError`, still a `ValueError`; a document with a string that is not
+`after()` raises `InvalidCursorError`, still a `ValueError`; `is_in()`, `not_in()`,
+`contains_any()`, `contains_all()`, `discard()` and `==` of a set refuse a value that its codec
+stores as a regular expression (`ValidationError`; compare such values one at a time); a document with a string that is not
 valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, which
 `on_decode_error()` covers) where the read raised `InvalidResponseError`.
 
@@ -304,6 +306,13 @@ valid UTF-8 fails its own read with `DocumentDecodeError` (a `ValidationError`, 
   ([#129](https://github.com/kalaspuff/bsonic/issues/129)).
 
 ### Bug fixes
+
+- **A value stored as a regular expression is refused where MongoDB would read it as a pattern**:
+  `$in`, `$nin`, `$all` and `$pull` take a regex among their values as a pattern, so a value whose
+  codec stores it as one (a `Tag(".*")` from a request) matched every string through `is_in()`,
+  `not_in()`, `contains_any()`, `contains_all()`, `discard()` or `==` of a set. These now raise
+  `ValidationError` for such a value, where they sent it; `==` and `contains()` compare it as a
+  value, one at a time ([#230](https://github.com/kalaspuff/bsonic/pull/230)).
 
 - **A field that `only()` or `exclude()` read, and the document lacks, reads as its default**: a
   projected field that is absent from the stored document (written before the field existed, or by
