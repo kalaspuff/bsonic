@@ -931,11 +931,11 @@ def _ref_spec(annotation: Any, where: str) -> TypeSpec:
             model = value.model
             if model is target or (isinstance(model, type) and issubclass(model, target)):
                 # A reference of its own: a fetch through one holder does not change another's.
-                return make(target, value.id, value._source, (value.value,) if value.fetched else None)
+                return make(target, value.key, value._source, (value.value,) if value.fetched else None)
             raise ValueError(f"expected {name}, got a reference to {model.__name__}")
         if isinstance(value, target):
             built = Ref(value)
-            return make(target, built.id, built._source, (value,))
+            return make(target, built.key, built._source, (value,))
         if isinstance(value, _Persistence):
             raise ValueError(f"expected {name} (a {target.__name__} or its id), got {_got(value)}")
         try:

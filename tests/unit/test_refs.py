@@ -756,3 +756,81 @@ def test_a_reference_takes_the_model_of_its_collection_not_another_that_shares_i
     assert Holder(target=current).target == Ref(current)  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]
     with pytest.raises(bsonic.ValidationError, match=r"expected Ref\[Current\] \(a Current or its id\), got Archive"):
         Holder(target=Archive(label="a"))  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]
+
+
+# ---- ref.id and ref.key (#317) ------------------------------------------------------------------
+
+
+class Account(bsonic.Model, collection="ref_accounts"):
+    pk: Attr[ObjectId] = bsonic.id_field(default_factory=ObjectId)
+    id: Attr[str]  # the application's own id, not the _id
+
+
+class Holding(bsonic.Model, collection="ref_holdings"):
+    account: Attr[Ref[Account]]
+    accounts: Attr[list[Ref[Account]]] = field(default_factory=list)
+
+
+class PAccount(bsonic.PydanticModel, collection="ref_paccounts"):
+    pk: Annotated[ObjectId, bsonic.Id()] = pydantic.Field(default_factory=ObjectId)
+    id: str
+
+
+class PHolding(bsonic.PydanticModel, collection="ref_pholdings"):
+    account: Ref[PAccount]
+
+
+AMBIGUOUS = (
+    r"Ref\[{name}\]\.id: {name} keeps its _id in the field pk and has a field named id, which a reference does not "
+    r"hold: read ref\.key for the stored _id \({name}\.pk\), or ref\.value\.id for the field id"
+)
+
+
+async def test_ref_id_refuses_a_target_whose_id_has_another_name_and_that_has_a_field_named_id(
+    client: bsonic.Client,
+) -> None:
+    account = await Account.create(client, id="acc-7f3k")
+    holding = await Holding.create(client, account=Ref(account), accounts=[Ref(account)])
+    with pytest.raises(AttributeError, match=AMBIGUOUS.format(name="Account")):
+        _ = holding.account.id
+    assert holding.account.key == account.pk  # the stored _id
+    read = await Holding.get_or_raise(client, holding.id)
+    with pytest.raises(AttributeError, match=AMBIGUOUS.format(name="Account")):
+        _ = read.account.id
+    assert read.account.key == account.pk
+    # bsonic's own reads of the _id never meet the refusal.
+    assert repr(read.account) == f"Ref(Account, {account.pk!r})"
+    assert read.account == Ref(Account, account.pk)
+    fetched = await read.account.fetch()
+    assert fetched is not None
+    assert fetched.id == "acc-7f3k"
+    assert read.account.value is not None
+    assert read.account.value.id == "acc-7f3k"
+    again = await Holding.get_or_raise(client, holding.id)
+    assert await bsonic.fetch_refs([again], Holding.accounts) == {Ref(account): account}
+    joined = await Holding.find(client).join(Holding.account).all()
+    assert joined[0].account.value == account
+    assert await Holding.find(client, Holding.account == account).count() == 1
+    assert copy.deepcopy(read.account).key == account.pk
+    assert pickle.loads(pickle.dumps(read.account)) == read.account
+    assert read.to_document()["account"] == account.pk
+
+
+async def test_ref_id_refuses_it_for_pydantic_targets_too(client: bsonic.Client) -> None:
+    account = await PAccount.create(client, id="acc-1")
+    holding = await PHolding.create(client, account=account)
+    with pytest.raises(AttributeError, match=AMBIGUOUS.format(name="PAccount")):
+        _ = holding.account.id
+    assert holding.account.key == account.pk
+    assert json.loads(holding.model_dump_json())["account"] == str(account.pk)
+    assert holding.model_dump()["account"] == account.pk
+    read = await PHolding.get_or_raise(client, holding.id)
+    assert await read.account.fetch() == account
+
+
+def test_ref_id_and_key_are_the_id_of_every_other_target() -> None:
+    ada = Customer(name="Ada")
+    assert Ref(ada).id == Ref(ada).key == ada.id
+    product = Product(sku="abc")
+    assert Ref(product).id == Ref(product).key == "abc"  # an id of another name, and no field named id
+    assert Ref(Tag, 3).id == Ref(Tag, 3).key == 3

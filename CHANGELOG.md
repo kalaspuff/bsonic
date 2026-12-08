@@ -8,7 +8,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+**Upgrading from 0.4.0.** Check these (details below, under "Changes in behaviour"):
+
+- **`ref.id` refuses on targets that keep their `_id` under another name and declare a field named
+  `id`** ([#317](https://github.com/kalaspuff/bsonic/issues/317)): read `ref.key` for the stored
+  `_id`, or `ref.value.id` for the field once fetched.
+
 ### Features
+
+- **`ref.key`**: the stored `_id` of the document a `bsonic.Ref` refers to, whatever its model names
+  its id field; code that handles references to any model reads it
+  ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
 
 - **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
   bsonic.text("body"), weights={"title": 10})` and `bsonic.Index(bsonic.geosphere("place"))` are created,
@@ -40,6 +50,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   pyright, mypy and pyrefly follow the value types (numbers stay numbers, `str + int` is refused,
   a nullable operand makes a nullable result), every constant is a `$literal`, and
   `expression.to_expression()` gives the compiled form. See [Queries and updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#expressions).
+
+### Changes in behaviour
+
+- **`ref.id` on a target with a field named `id` raises `AttributeError`**: a model that keeps its
+  `_id` in a field of another name (`pk: Attr[ObjectId] = bsonic.id_field(...)`) and declares a field
+  named `id` (the id its API shows) gave its `_id` as `ref.id` of a reference to it, so code that read
+  it as the application's id ran on with the wrong value. It now raises `AttributeError` naming
+  `ref.key` (the stored `_id`) and `ref.value.id` (the field, once fetched); other targets keep
+  `ref.id` ([#317](https://github.com/kalaspuff/bsonic/issues/317)).
 
 ### Bug fixes
 

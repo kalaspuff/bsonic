@@ -143,6 +143,7 @@ from bsonic.models import (
     check_repository_model,
     collect_methods,
     hides_id,
+    refuse_ref_id,
     resolve_options,
 )
 from bsonic.types import ObjectId
@@ -488,6 +489,7 @@ def _install(cls: type[PydanticModel]) -> None:
         paths[field_name] = Attr(cls, field_name, declared.info.stored_name or field_name)
     if "id" not in infos and infos and hides_id(cls):
         type.__setattr__(cls, "id", _NoField(next(iter(infos))))  # its id has another name
+    refuse_ref_id(cls, infos)
     type.__setattr__(cls, "__bsonic_infos__", infos)
     type.__setattr__(cls, "__bsonic_paths__", paths)
     type.__setattr__(cls, "__bsonic_schema__", None)
