@@ -547,11 +547,12 @@ class Query[M: _Persistence]:
         it holds with one ``batch_get()`` per model they point to, as :func:`bsonic.fetch_refs`
         does (through the query's session or client, with its read preference), and
         :meth:`first` and :meth:`one` read the document and its references with one ``aggregate``
-        (a ``$lookup`` of each path). A reference whose document does not exist has the value
-        ``None``; a polymorphic target is read as the subclass its document is. Instances that
-        point to the same document share its instance. Order, pages, cursors, projections and
-        every other setting apply as without ``fetch()``; counts, ids and distinct values
-        ignore it.
+        (a ``$lookup`` of each path), or, in a transaction or when the server refuses that result as
+        larger than 16 MiB, the document and then its references as :meth:`all` does. A
+        reference whose document does not exist has the value ``None``; a polymorphic target is
+        read as the subclass its document is. Instances that point to the same document share its
+        instance. Order, pages, cursors, projections and every other setting apply as without
+        ``fetch()``; counts, ids and distinct values ignore it.
 
         Raises:
             TypeError: A path is not a field of references of the model, or names elements
