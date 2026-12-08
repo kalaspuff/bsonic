@@ -875,7 +875,7 @@ class GridFSUpload[I]:
 
     @property
     def length(self) -> int:
-        """The bytes written so far."""
+        """The bytes written so far (taken by :meth:`write`, also by a write that was cancelled)."""
         return 0 if self._core is None else self._core.length
 
     @property
@@ -951,6 +951,10 @@ class GridFSUpload[I]:
 
     async def write(self, data: Buffer) -> None:
         """Writes the next bytes of the file: whole chunks are written once about 8 MiB of them are ready.
+
+        A write that is cancelled may have taken part of ``data`` (:attr:`length` counts the bytes
+        the upload took): go on with the bytes after them, or :meth:`abort` the upload; writing
+        ``data`` again would store its first bytes twice.
 
         Raises:
             TypeError: ``data`` is not bytes-like.
