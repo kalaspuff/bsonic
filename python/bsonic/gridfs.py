@@ -810,6 +810,7 @@ class GridFSUpload[I]:
     __slots__ = (
         "_bucket",
         "_chunk_size",
+        "_closing",
         "_core",
         "_failed",
         "_file",
@@ -849,6 +850,8 @@ class GridFSUpload[I]:
         self._file: GridFSFile[I] | None = None
         # A write failed: what it stored stays, as the specification asks.
         self._failed = False
+        # A close started to write the files document.
+        self._closing = False
 
     @override
     def __repr__(self) -> str:
@@ -975,17 +978,40 @@ class GridFSUpload[I]:
     async def close(self) -> GridFSFile[I]:
         """Writes the last chunks and the files document, which makes the file visible, and returns the file.
 
-        Closing again returns the file. A close that is cancelled leaves what the upload wrote, which
-        :meth:`abort` deletes (``async with`` and :meth:`GridFSBucket.upload` abort it).
+        Closing again returns the file, also after a close that was cancelled once its files document
+        was written. A close that is cancelled leaves what the upload wrote, which :meth:`abort`
+        deletes (``async with`` and :meth:`GridFSBucket.upload` abort it).
         """
         if self._file is not None:
             return self._file
         core = self._core or await self._upload()
         bucket = self._bucket
+        if self._closing and not self._failed and (file := await self._written(core)) is not None:
+            return file
         if core.finish():
             await self._flush(core)
         await bucket._ready()
+        self._closing = True
         document = await self._send("insert_one", bucket._files, lambda stats: core.insert_file(stats=stats))
+        self._file = bucket._file_of(document)
+        return self._file
+
+    async def _written(self, core: CoreGridFSUpload) -> GridFSFile[I] | None:
+        """The file of an earlier close that was cancelled once it wrote the files document, else ``None``.
+
+        Such a close leaves a complete file in the bucket (its caller stopped waiting before the
+        write's answer): the file is read back by its id rather than written again, which the
+        upload would refuse. An upload that :meth:`abort` deleted has no file to read back.
+        """
+        _, stored = await core.settle()
+        if stored != "yes":
+            return None
+        bucket = self._bucket
+        document = await bucket._files.find_one(
+            {"_id": {"$eq": self._id}}, read_preference="primary", session=self._session
+        )
+        if document is None:
+            return None
         self._file = bucket._file_of(document)
         return self._file
 

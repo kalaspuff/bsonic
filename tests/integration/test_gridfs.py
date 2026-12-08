@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import contextlib
 import io
 import os
 import sysconfig
@@ -581,6 +582,67 @@ async def test_an_abort_spares_another_file_of_the_id_in_a_bucket_without_indexe
 
 async def _more_chunks_than(bucket: bsonic.GridFSBucket[Any], count: int) -> bool:
     return await bucket.chunks.count_documents({}) > count
+
+
+async def test_closing_again_after_a_close_whose_files_insert_failed_raises_again(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("failed_close")
+    await bucket.ensure_indexes()
+    upload = bucket.open_upload("failed")
+    await upload.write(data(3 * CHUNK))
+    core = upload._core
+    assert core is not None
+    if core.finish():
+        await upload._flush(core)  # the chunks are written: the next insert is the files document's
+    concern = {"code": 64, "codeName": "WriteConcernFailed", "errmsg": "waiting for replication timed out"}
+    async with fail_points.fail(["insert"], writeConcernError=concern):
+        with pytest.raises(bsonic.WriteConcernError):
+            await upload.close()
+    # Applied but not acknowledged: closing again does not turn the failure into a success.
+    with pytest.raises(bsonic.BsonicError, match="a write of this GridFS upload failed"):
+        await upload.close()
+    assert upload.file is None
+
+
+async def test_closing_again_after_a_close_cancelled_once_it_wrote_the_file_returns_the_file(
+    client: bsonic.Client, database: bsonic.Database, fail_points: FailPoints
+) -> None:
+    bucket = client.database(database.name).gridfs("again")
+    await bucket.ensure_indexes()
+    content = data(3 * CHUNK)
+    upload = bucket.open_upload("again")
+    await upload.write(content)
+    # close() writes the chunks, then the files document: it is cancelled while the server holds the second.
+    async with fail_points.fail(["insert"], times=2, blockConnection=True, blockTimeMS=300):
+        await cancel_once_held(upload.close(), fail_points, commands=2)
+    file = await upload.close()  # the file is stored: closing again returns it
+    assert (file.id, file.length, upload.file) == (upload.id, len(content), file)
+    assert await counts(bucket) == (1, 3)
+    assert await bucket.read(upload.id) == content
+    await upload.abort()  # it is an upload whose file is stored, which an abort deletes
+    assert await counts(bucket) == (0, 0)
+
+
+async def test_closing_again_after_a_cancelled_close_stores_the_file_once(
+    bucket: bsonic.GridFSBucket[Any],
+) -> None:
+    await bucket.ensure_indexes()
+    content = data(9 * MIB + 5)  # a batch of chunks written by write(), the rest and the files document by close()
+    for steps in range(0, 60, 2):
+        upload = bucket.open_upload("again", chunk_size=MIB)
+        await upload.write(content)
+        task = asyncio.ensure_future(upload.close())
+        for _ in range(steps):  # cancelled at each step of the close
+            await asyncio.sleep(0)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        file = await upload.close()
+        assert file.id == upload.id, steps
+        assert await bucket.read(upload.id) == content, steps
+        assert await bucket.files.count_documents({"_id": upload.id}) == 1, steps
+        assert await bucket.chunks.count_documents({"files_id": upload.id}) == 10, steps
 
 
 # ---- downloads ------------------------------------------------------------------------------
