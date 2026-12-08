@@ -215,7 +215,11 @@ source = await client.run_transaction(transfer, timeout=30)
 the session's repository of the model: its reads, aggregations and writes run in the session,
 and in its transaction. Instances it reads or
 writes are bound to it, so that `await source.update(...)` above runs in the transaction too,
-until the session ends; then they write themselves through the client's repository. A
+until the session ends; then they write themselves through the client's repository. An instance
+read before, outside the session, takes the session as its first argument:
+`await order.save(session)`, `put(session)`, `update(session, ...)`, `delete(session)` and
+`refresh(session)` run in the transaction, and bind it to the session as its reads do; without
+it, the write runs outside the transaction. A
 repository of a session raises `ValueError` for batches in a transaction (`batch_create()`; a
 batch's writes each have their own outcome, and `client.batch_writer()` writes outside any
 session), and for change streams (`watch()`), which do not run in a session.

@@ -8,7 +8,22 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+**Upgrading from 0.4.0.** Check these (details below, under "Changes in behaviour"):
+
+- **Instance writes take a client or a session first**
+  ([#321](https://github.com/kalaspuff/bsonic/issues/321)): a model's own `delete()` that overrides
+  the instance method adds `client: bsonic.Client | bsonic.Session | None = None, /` before its other
+  parameters (`async def delete(self, client=None, /, *, soft=False, **options)`), or type checkers
+  refuse the override; and `put` is a name of the model API, which a field cannot take (keep its
+  stored name with `bsonic.StoredName("put")` on a field of another name).
+
 ### Features
+
+- **Instance writes in a session**: `await order.save(session)`, `put(session)` (new on instances),
+  `update(session, ...)`, `delete(session)` and `refresh(session)` take a client or a session first,
+  as the classmethods do, and write through `session.model(Order)`: in the session and its
+  transaction, binding the instance to it. Without it, an instance read outside a transaction wrote
+  outside it, with no error ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
 
 - **Text and 2dsphere indexes declared on models, and GeoJSON values**: `bsonic.Index(bsonic.text("title"),
   bsonic.text("body"), weights={"title": 10})` and `bsonic.Index(bsonic.geosphere("place"))` are created,
@@ -40,6 +55,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   pyright, mypy and pyrefly follow the value types (numbers stay numbers, `str + int` is refused,
   a nullable operand makes a nullable result), every constant is a `$literal`, and
   `expression.to_expression()` gives the compiled form. See [Queries and updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#expressions).
+
+### Changes in behaviour
+
+- **A model's `delete()` override keeps the client first, and `put` is reserved**: since instance
+  writes take a client or a session as their first argument, an override of `delete()` written
+  without it no longer type-checks as an override, and a field named `put` is refused when the class
+  is created, as other names of the model API are
+  ([#321](https://github.com/kalaspuff/bsonic/issues/321)).
 
 ### Bug fixes
 

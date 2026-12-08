@@ -235,8 +235,21 @@ async def models(client: bsonic.Client, user_id: Any) -> None:
     assert_type(await user.add(User.roles, {"admin", "owner"}), User)
     assert_type(await user.add(User.tags, "x"), User)
     assert_type(await user.add(User.visits, 2), User)
-    await user.delete(user_id)  # type: ignore[call-overload]
-    await user.delete(client)  # type: ignore[call-overload]
+    await user.delete(bsonic.ObjectId())  # type: ignore[call-overload]
+    # A client or a session first: the write runs through it (#321).
+    session = client.start_session()
+    assert_type(await user.save(session), User)
+    assert_type(await user.save(client, condition=User.visits > 0), User)
+    assert_type(await user.put(session), User)
+    assert_type(await user.put(), User)
+    assert_type(await user.update(session, User.tags.append(["x"])), User)
+    assert_type(await user.update(client, User.visits.increment(), returning=False), None)
+    assert_type(await user.refresh(session), User)
+    assert_type(await user.delete(session), User | None)
+    assert_type(await user.delete(client, returning=False), bool)
+    await user.save("client")  # type: ignore[arg-type]
+    await user.put(user_id, user_id)  # type: ignore[call-arg]
+    await user.refresh(3)  # type: ignore[arg-type]
     await user.increment(User.name)  # type: ignore[arg-type]
     await user.add(User.tags, 3)  # type: ignore[arg-type]
     await user.add(User.roles, 3)  # type: ignore[misc]
@@ -275,50 +288,64 @@ async def models_without_client(client: bsonic.Client, session: bsonic.Session, 
 
 
 # A model's own delete() (a soft delete) overrides the instance method as any method does: with its
-# overloads, or passing the keywords on. One signature with the union of the results, or one that
-# drops the keywords, is refused by every checker, as for any base method.
+# overloads, or passing the arguments on, keeping the client or session that comes first, and adding
+# keywords of its own. One signature with the union of the results, or one that drops the client or
+# the keywords, is refused by every checker, as for any base method.
 class SoftDeleted(bsonic.Model, collection="soft_deleted"):
     deleted_at: Attr[datetime | None] = field(default=None)
 
     @overload
     async def delete(
         self,
+        client: bsonic.Client | bsonic.Session | None = None,
+        /,
         *,
         condition: Condition | bool | None = None,
         rules: bool = True,
         atomic: bool = True,
         returning: Literal[True] = True,
         max_cascade: int | None = 10_000,
+        soft: bool = True,
     ) -> Self | None: ...
     @overload
     async def delete(
         self,
+        client: bsonic.Client | bsonic.Session | None = None,
+        /,
         *,
         condition: Condition | bool | None = None,
         rules: bool = True,
         atomic: bool = True,
         returning: Literal[False],
         max_cascade: int | None = 10_000,
+        soft: bool = True,
     ) -> bool: ...
     @override
     async def delete(
         self,
+        client: bsonic.Client | bsonic.Session | None = None,
+        /,
         *,
         condition: Condition | bool | None = None,
         rules: bool = True,
         atomic: bool = True,
         returning: bool = True,
         max_cascade: int | None = 10_000,
+        soft: bool = True,
     ) -> Self | bool | None:
+        if not soft:
+            if returning:
+                return await super().delete(client, condition=condition, rules=rules, atomic=atomic)
+            return await super().delete(client, condition=condition, rules=rules, returning=False)
         self.deleted_at = datetime.now(UTC)
-        await self.save(condition=condition)
+        await self.save(client, condition=condition)
         return self if returning else True
 
 
 class Audited(bsonic.Model, collection="audited"):
     @override
-    async def delete(self, **options: Any) -> Any:
-        return await super().delete(**options)
+    async def delete(self, client: bsonic.Client | bsonic.Session | None = None, /, **options: Any) -> Any:
+        return await super().delete(client, **options)
 
 
 class Dropped(bsonic.Model, collection="dropped"):
@@ -326,7 +353,19 @@ class Dropped(bsonic.Model, collection="dropped"):
         await self.save()
 
 
+class Unaware(bsonic.Model, collection="unaware"):
+    # An override written before instance writes took a client: refused, as it drops the positional client.
+    async def delete(self, **options: Any) -> Any:  # type: ignore[override]
+        return await super().delete(**options)
+
+
 async def overridden_deletes(soft: SoftDeleted, audited: Audited) -> None:
     assert_type(await soft.delete(), SoftDeleted | None)
     assert_type(await soft.delete(returning=False), bool)
+    assert_type(await soft.delete(audited_client(), soft=False), SoftDeleted | None)
     await audited.delete(rules=False)
+    await audited.delete(audited_client(), rules=False)
+
+
+def audited_client() -> bsonic.Client:
+    return bsonic.Client("mongodb://localhost")
