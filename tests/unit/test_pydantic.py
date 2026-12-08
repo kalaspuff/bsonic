@@ -1562,6 +1562,35 @@ async def test_validated_reads_of_a_model_and_its_subclasses_take_the_fields_bso
         assert read == [plain, card]
 
 
+async def test_pydantic_plugins_see_the_reads_of_the_models_whose_validators_they_wrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic.plugin import _loader
+
+    seen: list[object] = []
+
+    class Handler:
+        def on_enter(self, input: object, **kwargs: object) -> None:
+            seen.append(input)
+
+    class Plugin:
+        def new_schema_validator(self, *args: object, **kwargs: object) -> tuple[Handler, None, None]:
+            return Handler(), None, None
+
+    monkeypatch.setattr(_loader, "_plugins", {"watching": Plugin()})
+
+    class Watched(bsonic.PydanticModel, collection="watched_reads", validate_reads=True):
+        name: str
+        created: Annotated[datetime | None, bsonic.CreatedAt()] = None
+
+    monkeypatch.undo()
+    async with memory_client() as client:
+        made = await Watched.create(client, name="a")
+        seen.clear()
+        assert await Watched.get(client, made.id) == made
+    assert [entry["name"] for entry in seen] == ["a"]  # pyright: ignore[reportIndexIssue]
+
+
 def test_a_subclass_cannot_name_a_collection_and_an_abstract_base_gives_two_collections_one_shape() -> None:
     class Account(bsonic.PydanticModel, collection="accounts_shape"):
         name: str

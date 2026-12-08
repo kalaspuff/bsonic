@@ -8,6 +8,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Performance
+
+- **Validated reads of pydantic models leave out the check of input keys**: a `bsonic.PydanticModel`
+  that pydantic validates on reads (`validate_reads=True`, or a model with validators) validates
+  them with a validator of its own, without the check that refuses `_id` and the fields bsonic sets
+  as input, which pydantic ran for every document since 0.3.0. Reading 10,000 documents takes
+  42.2 ms of client CPU rather than 49.3 ms, and 100,000 take 499 ms rather than 764 ms; the
+  constructor, `model_validate()`, nested models and request bodies refuse those keys as before
+  (pydantic 2.13 and later; [#244](https://github.com/kalaspuff/bsonic/issues/244)).
+
 ## [0.3.0] - 2026-12-08
 
 bsonic 0.3.0 loads references with the read and filters through them, applies delete rules that

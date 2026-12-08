@@ -702,18 +702,23 @@ def _trusted_validator(cls: Any) -> Callable[..., Any]:
     pydantic-core reuses it for any schema that names the class. So a
     :class:`PydanticModel`'s reads validate with a validator of their own, built once from the
     class's core schema less bsonic's check and with no validator reused (``_use_prebuilt=False``):
-    the check would cost each document a Python call (#244). pydantic-core versions that cannot
-    build one reuse the class's validator, whose check returns at once for the trusted context.
+    the check would cost each document a Python call (#244). Reads take the class's validator,
+    whose check returns at once for the trusted context, where pydantic-core cannot build one
+    (before pydantic 2.13), and where pydantic plugins wrap it (so that they see reads, as before).
     """
     validator = cls.__pydantic_validator__
-    if not (_SEPARATE_READ_VALIDATORS and _INPUT_CHECK in cls.__pydantic_decorators__.model_validators):
+    if not (
+        _SEPARATE_READ_VALIDATORS
+        and type(validator) is SchemaValidator  # not a plugin's
+        and _INPUT_CHECK in cls.__pydantic_decorators__.model_validators
+    ):
         return functools.partial(validator.validate_python, context=_TRUSTED)
     # Kept on the class with the validator it was made beside: a forced `model_rebuild()` replaces both.
     found = type.__getattribute__(cls, "__dict__").get("__bsonic_trusted__")
     if found is not None and found[0] is validator:
         return found[1]
     reading = SchemaValidator(
-        _without_input_check(cls.__pydantic_core_schema__),
+        _without_input_check(cls.__pydantic_core_schema__, vars(PydanticModel)[_INPUT_CHECK].__func__),
         ConfigWrapper(cls.model_config, check=False).core_config(title=cls.__name__),
         _use_prebuilt=False,
     )
@@ -722,18 +727,17 @@ def _trusted_validator(cls: Any) -> Callable[..., Any]:
     return made
 
 
-def _without_input_check(node: Any) -> Any:
-    """A copy of a core schema without bsonic's check of input keys (of every model it holds)."""
+def _without_input_check(node: Any, check: Callable[..., Any]) -> Any:
+    """A copy of a core schema without bsonic's check of input keys, ``check`` (of every model it holds)."""
     if isinstance(node, list):
-        return [_without_input_check(entry) for entry in node]
+        return [_without_input_check(entry, check) for entry in node]
     if not isinstance(node, dict):
         return node
     if node.get("type") == "function-before":
         function = node.get("function")
-        check = vars(PydanticModel)[_INPUT_CHECK].__func__
         if isinstance(function, dict) and getattr(function.get("function"), "__func__", None) is check:
-            return _without_input_check(node["schema"])
-    return {key: _without_input_check(value) for key, value in node.items()}
+            return _without_input_check(node["schema"], check)
+    return {key: _without_input_check(value, check) for key, value in node.items()}
 
 
 def _builds_separate_validators() -> bool:
