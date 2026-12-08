@@ -14,8 +14,8 @@ index holds and a ``plain`` copy of it that no index holds, and times the comman
   again (not timed).
 
 Then the delete of one document that ``--cascade`` documents (50,000 by default; 0 leaves it out)
-refer to with ``on_delete="cascade"``, through bsonic's models, without a transaction
-(``atomic=False``) and in one (the default).
+refer to with ``on_delete="cascade"``, through bsonic's models (``max_cascade=None``), without a
+transaction (``atomic=False``) and in one (the default).
 
 Each figure is the median wall-clock time of ``--rounds`` calls (one for the cascade). The
 in-memory MongoDB runs in the client's process, so the time is its CPU time too. ``uv run`` builds
@@ -109,7 +109,7 @@ async def cascade(count: int, atomic: bool) -> None:
             numbers = range(start, min(count, start + 10_000))
             await novels.batch_create([Novel(writer=Ref(writer), title=str(number)) for number in numbers])
         started = time.perf_counter()
-        await client.model(Writer).delete(writer, atomic=atomic)
+        await client.model(Writer).delete(writer, atomic=atomic, max_cascade=None)
         elapsed = time.perf_counter() - started
         left = await novels.find().count()
     assert left == 0, left
