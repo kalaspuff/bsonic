@@ -69,6 +69,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the values (type checkers and bsonic refuse a float into an `int` field, or a value that may be
   `None` into a required one), and its bounds become guards. The in-memory MongoDB runs
   pipeline-style updates. See [Computed updates](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/queries.md#computed-updates).
+- **Expressions in aggregations** ([ADR 0052](https://github.com/kalaspuff/bsonic/blob/main/docs/adr/0052-expressions-in-aggregation-stages.md)):
+  `project(Model, field=expression)`, `group(expression)` and the accumulators
+  (`bsonic.sum(Order.price * Order.qty)`) take typed expressions; a projected field's type must hold
+  the expression's values. See [Computed values](https://github.com/kalaspuff/bsonic/blob/main/docs/guides/aggregation.md#computed-values).
 
 ### Changes in behaviour
 

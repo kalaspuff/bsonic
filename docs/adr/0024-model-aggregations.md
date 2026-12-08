@@ -1,7 +1,8 @@
 # 0024: Model aggregations are immutable builders whose paths follow the documents of each stage, with results decoded by result models' plans
 
-Status: Accepted, amended by [0025](0025-in-memory-collations.md) and
-[0026](0026-a-default-client-for-model-calls.md) (a model result's `save()` uses the current client)
+Status: Accepted, amended by [0025](0025-in-memory-collations.md),
+[0026](0026-a-default-client-for-model-calls.md) (a model result's `save()` uses the current client) and
+[0052](0052-expressions-in-aggregation-stages.md) (stages take typed expressions where they take paths)
 
 ## Context
 
