@@ -297,6 +297,287 @@ fn walk<'a>(value: Value<'a>, parts: &[&str], out: &mut Vec<Value<'a>>) {
     }
 }
 
+// ---- query regions ----------------------------------------------------------------------------
+
+/// How close to a region's boundary, in radians on the unit sphere (about 6 mm on the earth), a
+/// point is too close for the engine to say which side of it a server finds: S2's exact predicates
+/// and these floating-point ones may disagree there, so the answer would be a guess.
+const BOUNDARY: f64 = 1e-9;
+
+/// A region of `$geoWithin` or `$geoIntersects`, on the unit sphere.
+#[derive(Clone, Debug)]
+pub(crate) enum Region {
+    /// The polygons of a GeoJSON `Polygon` or `MultiPolygon`.
+    Polygons(Vec<Projected>),
+    /// A `$centerSphere`: the points within `radius` radians of `center`.
+    Cap {
+        /// The center, a unit vector.
+        center: [f64; 3],
+        /// The angle, in radians.
+        radius: f64,
+    },
+}
+
+/// A polygon in the gnomonic projection centered on its vertices, which maps great circles (its
+/// edges, as MongoDB reads them) to straight lines: a point is inside it on the sphere when its
+/// projection is inside the projected rings.
+#[derive(Clone, Debug)]
+pub(crate) struct Projected {
+    center: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    rings: Vec<Vec<(f64, f64)>>,
+}
+
+/// Which side of a region a point is on, or that it is too close to tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    Inside,
+    Outside,
+    Boundary,
+}
+
+fn unit(point: Point) -> [f64; 3] {
+    let (lng, lat) = (point.lng.to_radians(), point.lat.to_radians());
+    [lat.cos() * lng.cos(), lat.cos() * lng.sin(), lat.sin()]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalized(a: [f64; 3]) -> Option<[f64; 3]> {
+    let length = dot(a, a).sqrt();
+    (length > 1e-12).then(|| [a[0] / length, a[1] / length, a[2] / length])
+}
+
+/// The angle between two unit vectors, accurate for small and large angles alike.
+fn angle(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let sine = dot(cross(a, b), cross(a, b)).sqrt();
+    sine.atan2(dot(a, b))
+}
+
+impl Region {
+    /// The region of a `$geometry` of `$geoWithin` or `$geoIntersects`: a `Polygon` or a
+    /// `MultiPolygon`. `Err` says what the engine does not answer: other geometries, polygons
+    /// larger than a hemisphere, and polygons S2 would refuse (edges that cross, holes outside).
+    pub(crate) fn polygons(geometry: &Geometry) -> Result<Region, String> {
+        let polygons: Vec<&Vec<Vec<Point>>> = match geometry {
+            Geometry::Polygon(rings) => vec![rings],
+            Geometry::MultiPolygon(polygons) => polygons.iter().collect(),
+            _ => return Err("a $geometry other than a Polygon or a MultiPolygon".to_owned()),
+        };
+        let mut projected = Vec::with_capacity(polygons.len());
+        for rings in polygons {
+            projected.push(Projected::new(rings)?);
+        }
+        Ok(Region::Polygons(projected))
+    }
+
+    /// The region of a `$centerSphere`.
+    pub(crate) fn cap(center: Point, radius: f64) -> Region {
+        Region::Cap { center: unit(center), radius }
+    }
+
+    /// Which side of the region a point is on.
+    pub(crate) fn side(&self, point: Point) -> Side {
+        let at = unit(point);
+        match self {
+            Region::Cap { center, radius } => {
+                let distance = angle(*center, at);
+                if distance == 0.0 {
+                    Side::Inside // the center itself, even of a cap of no radius
+                } else if (distance - radius).abs() < BOUNDARY {
+                    Side::Boundary
+                } else if distance < *radius {
+                    Side::Inside
+                } else {
+                    Side::Outside
+                }
+            }
+            Region::Polygons(polygons) => {
+                let mut side = Side::Outside;
+                for polygon in polygons {
+                    match polygon.side(at) {
+                        Side::Inside => side = Side::Inside,
+                        Side::Boundary => return Side::Boundary,
+                        Side::Outside => {}
+                    }
+                }
+                side
+            }
+        }
+    }
+}
+
+impl Projected {
+    fn new(rings: &[Vec<Point>]) -> Result<Projected, String> {
+        let exterior = &rings[0];
+        let vertices = &exterior[..exterior.len() - 1]; // closed: the last is the first
+        let sum = vertices
+            .iter()
+            .map(|point| unit(*point))
+            .fold([0.0; 3], |sum, at| [sum[0] + at[0], sum[1] + at[1], sum[2] + at[2]]);
+        let too_large = || "a polygon whose vertices are not all within a hemisphere".to_owned();
+        let center = normalized(sum).ok_or_else(too_large)?;
+        let helper = if center[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let u = normalized(cross(helper, center)).ok_or_else(too_large)?;
+        let v = cross(center, u);
+        let mut projected = Projected { center, u, v, rings: Vec::with_capacity(rings.len()) };
+        for ring in rings {
+            let mut flat = Vec::with_capacity(ring.len());
+            for point in ring {
+                flat.push(projected.project(unit(*point)).ok_or_else(too_large)?);
+            }
+            // S2 refuses a loop with a vertex twice (but the closing one) and edges that cross.
+            let mut seen = flat[..flat.len() - 1].to_vec();
+            seen.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            if seen.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err("a polygon whose ring has a vertex twice".to_owned());
+            }
+            projected.rings.push(flat);
+        }
+        if projected.edges_cross() {
+            return Err("a polygon whose edges cross or touch, which S2 refuses".to_owned());
+        }
+        for hole in &projected.rings[1..] {
+            if !inside(&projected.rings[0], hole[0]) {
+                return Err("a polygon with a hole outside its exterior ring, which S2 refuses".to_owned());
+            }
+        }
+        for (index, hole) in projected.rings.iter().enumerate().skip(1) {
+            let nested =
+                projected.rings.iter().enumerate().skip(1).any(|(other, ring)| other != index && inside(ring, hole[0]));
+            if nested {
+                return Err("a polygon with a hole inside another hole, which S2 refuses".to_owned());
+            }
+        }
+        Ok(projected)
+    }
+
+    /// A unit vector in the projection's plane, when it is in the open hemisphere of its
+    /// center (well inside it, so that the projection stays well-conditioned).
+    fn project(&self, at: [f64; 3]) -> Option<(f64, f64)> {
+        let depth = dot(at, self.center);
+        (depth > 1e-3).then(|| (dot(at, self.u) / depth, dot(at, self.v) / depth))
+    }
+
+    fn edges(&self) -> impl Iterator<Item = ((f64, f64), (f64, f64))> + '_ {
+        self.rings.iter().flat_map(|ring| ring.windows(2).map(|pair| (pair[0], pair[1])))
+    }
+
+    /// Whether two edges that do not share a vertex as neighbours cross or touch.
+    fn edges_cross(&self) -> bool {
+        let edges: Vec<_> = self.edges().collect();
+        for (i, first) in edges.iter().enumerate() {
+            for second in &edges[i + 1..] {
+                let shared = first.0 == second.0 || first.0 == second.1 || first.1 == second.0 || first.1 == second.1;
+                if shared {
+                    continue;
+                }
+                if segments_meet(*first, *second) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn side(&self, at: [f64; 3]) -> Side {
+        let depth = dot(at, self.center);
+        if depth <= 0.0 {
+            return Side::Outside; // the polygon lies in the hemisphere of its center
+        }
+        let point = (dot(at, self.u) / depth, dot(at, self.v) / depth);
+        // A distance in the plane is at least the angle on the sphere: closer than BOUNDARY here
+        // may be closer there; further is further.
+        if self.edges().any(|edge| segment_distance(point, edge) < BOUNDARY) {
+            return Side::Boundary;
+        }
+        let crossings = self.rings.iter().filter(|ring| inside(ring, point)).count();
+        if crossings % 2 == 1 { Side::Inside } else { Side::Outside }
+    }
+}
+
+/// Whether a point is inside a closed ring in the plane (even-odd rule).
+fn inside(ring: &[(f64, f64)], point: (f64, f64)) -> bool {
+    let mut result = false;
+    for pair in ring.windows(2) {
+        let ((x1, y1), (x2, y2)) = (pair[0], pair[1]);
+        if (y1 > point.1) != (y2 > point.1) && point.0 < (x2 - x1) * (point.1 - y1) / (y2 - y1) + x1 {
+            result = !result;
+        }
+    }
+    result
+}
+
+fn segment_distance(point: (f64, f64), (start, end): ((f64, f64), (f64, f64))) -> f64 {
+    let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+    let length = dx * dx + dy * dy;
+    let t = if length > 0.0 {
+        (((point.0 - start.0) * dx + (point.1 - start.1) * dy) / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (x, y) = (start.0 + t * dx, start.1 + t * dy);
+    ((point.0 - x).powi(2) + (point.1 - y).powi(2)).sqrt()
+}
+
+fn orientation(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+/// Whether two segments cross or touch (within [`BOUNDARY`]).
+fn segments_meet(first: ((f64, f64), (f64, f64)), second: ((f64, f64), (f64, f64))) -> bool {
+    let (a, b) = first;
+    let (c, d) = second;
+    let (o1, o2) = (orientation(a, b, c), orientation(a, b, d));
+    let (o3, o4) = (orientation(c, d, a), orientation(c, d, b));
+    if (o1 > 0.0) != (o2 > 0.0) && (o3 > 0.0) != (o4 > 0.0) && o1 != 0.0 && o2 != 0.0 && o3 != 0.0 && o4 != 0.0 {
+        return true;
+    }
+    segment_distance(c, first) < BOUNDARY
+        || segment_distance(d, first) < BOUNDARY
+        || segment_distance(a, second) < BOUNDARY
+        || segment_distance(b, second) < BOUNDARY
+}
+
+/// The points of a stored geometry that a region test reads, or `None` for a geometry the engine
+/// does not test (lines, polygons, collections).
+pub(crate) fn points(geometry: &Geometry) -> Option<&[Point]> {
+    match geometry {
+        Geometry::Point(point) => Some(std::slice::from_ref(point)),
+        Geometry::MultiPoint(points) => Some(points),
+        _ => None,
+    }
+}
+
+/// The name of a stored geometry's type, for refusals.
+pub(crate) fn kind(geometry: &Geometry) -> &'static str {
+    match geometry {
+        Geometry::Point(_) => "Point",
+        Geometry::MultiPoint(_) => "MultiPoint",
+        Geometry::LineString(_) => "LineString",
+        Geometry::MultiLineString(_) => "MultiLineString",
+        Geometry::Polygon(_) => "Polygon",
+        Geometry::MultiPolygon(_) => "MultiPolygon",
+        Geometry::Collection(_) => "GeometryCollection",
+    }
+}
+
+/// A position of a query (`$centerSphere`'s center): two numbers in range.
+pub(crate) fn query_position(value: Value<'_>) -> Option<Point> {
+    let Value::Array(array) = value else { return None };
+    if array.len() != 2 {
+        return None;
+    }
+    position(Some(value)).ok().filter(|point| in_bounds(*point))
+}
+
 #[cfg(test)]
 mod tests {
     use bson::{Bson, doc};
