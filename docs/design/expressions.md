@@ -157,7 +157,7 @@ Division and the remainder need care that Python's operators do not:
 
 * **A zero divisor is an error of the command**, not of one document: `$divide` by zero fails with
   code 2 ("can't $divide by zero"; 4848401 in MongoDB 8.0's slot-based engine) and `$mod` with
-  16610 (5733415 of a `Decimal`), so `Order.price / Order.qty > 10` in `find()` or `update_many()`
+  16610 (5733415 of a `Decimal`; 4848403 in the slot-based engine), so `Order.price / Order.qty > 10` in `find()` or `update_many()`
   fails as a whole on one document whose `qty` is 0. A constant zero divisor is refused when the
   expression is built; a divisor that may be zero takes a branch that never divides, which
   MongoDB does not evaluate:
