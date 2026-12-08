@@ -849,3 +849,23 @@ async def test_documents_a_text_or_2dsphere_index_cannot_hold_are_refused(models
         models, title="ok", place=geo.Point(1, 2), area=geo.Polygon([(0, 0), (1, 0), (1, 1), (0, 0)])
     )
     assert (await Note.get(models, note.id)) == note
+
+
+class Shipment(bsonic.Model, collection="shared_logistics"):
+    tracking: Attr[str]
+    day: Attr[int] = field(default=0)
+    by_day = bsonic.Index("day")
+
+
+class Return(bsonic.Model, collection="shared_logistics"):
+    reason: Attr[str] = field(index=True)
+    day: Attr[int] = field(default=0)
+    by_day = bsonic.Index("day")
+
+
+async def test_unrelated_models_of_one_collection_have_their_indexes_ensured_together(models: bsonic.Client) -> None:
+    report = await models.ensure_indexes(Shipment, Return)
+    assert names(report.created) == {"day_1", "reason_1"}
+    assert set(await indexes(models, Shipment)) == {"_id_", "day_1", "reason_1"}
+    again = await models.ensure_indexes(Return, Shipment)
+    assert (names(again.created), names(again.unchanged), again.undeclared) == (set(), {"day_1", "reason_1"}, ())
